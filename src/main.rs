@@ -97,6 +97,23 @@ fn apply_cold_start_deeplink(uri: &str, opts: &mut LaunchOptions) {
     }
 }
 
+const MAIN_USAGE: &str = "\
+Draftr — pure-Rust local voice dictation, Prompt Lab & meeting notetaker
+
+USAGE:
+  Draftr.exe [OPTIONS]
+  Draftr.exe mcp
+  Draftr.exe --deeplink <draftr://...>
+
+OPTIONS:
+  -h, --help                 Show this help message
+  -V, --version              Print Draftr version
+  --check-updates            Check GitHub Releases for updates immediately on startup
+  --deeplink <uri>           Open an allowlisted draftr:// link
+  --page <name>              Open a specific page on launch
+  --settings-section <name>  Open a specific Settings section
+  --dictation-only           Start in Dictation Only mode";
+
 fn main() -> eframe::Result<()> {
     let first_arg = std::env::args().nth(1);
     if first_arg.as_deref() == Some("--speech-worker") {
@@ -112,6 +129,15 @@ fn main() -> eframe::Result<()> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "-h" | "--help" => {
+                println!("{MAIN_USAGE}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("Draftr {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--check-updates" => opts.check_updates_on_start = true,
             "--after-update" => {
                 after_update_pid = args.next().and_then(|v| v.parse::<u32>().ok());
             }
@@ -185,10 +211,13 @@ fn main() -> eframe::Result<()> {
             "--demo-recording" => opts.demo_recording = true,
             "--demo-score-tooltip" => opts.demo_score_tooltip = true,
             other => {
-                if deeplink_uri.is_none() {
-                    if let Some(clean) = sanitize_deeplink_uri(other) {
+                if let Some(clean) = sanitize_deeplink_uri(other) {
+                    if deeplink_uri.is_none() {
                         deeplink_uri = Some(clean);
                     }
+                } else if other.starts_with('-') {
+                    eprintln!("Unknown option '{other}'. Run 'Draftr.exe --help' for usage.");
+                    std::process::exit(2);
                 }
             }
         }

@@ -524,7 +524,7 @@ pub struct Core {
     assistant_cancel: Mutex<Option<Arc<AtomicBool>>>,
     command_cancel: Mutex<Option<Arc<AtomicBool>>>,
     transform_cancel: Mutex<Option<Arc<AtomicBool>>>,
-    vibe_index: Mutex<Arc<crate::vibe_code::WorkspaceCodeIndex>>,
+    pub(crate) vibe_index: Mutex<Arc<crate::vibe_code::WorkspaceCodeIndex>>,
     vibe_indexing: AtomicBool,
     vibe_index_dirty: AtomicBool,
     toolbox_index: Mutex<Arc<crate::toolbox::ToolboxIndex>>,

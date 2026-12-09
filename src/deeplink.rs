@@ -248,12 +248,65 @@ pub fn unregister_protocol() -> Result<(), String> {
     }
 }
 
+/// HKCU `draftr://` registration status relative to the running executable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProtocolRegistrationState {
+    #[default]
+    NotRegistered,
+    RegisteredCurrentExe,
+    RegisteredOtherExe,
+}
+
+fn extract_exe_from_shell_command(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(&rest[..end])
+    } else {
+        trimmed.split_whitespace().next()
+    }
+}
+
+/// Checks whether `HKEY_CURRENT_USER\Software\Classes\draftr` is absent, points to `expected_exe`,
+/// or points to a different executable path.
+pub fn protocol_registration_state(expected_exe: &Path) -> ProtocolRegistrationState {
+    #[cfg(windows)]
+    {
+        match win::registered_command_hkcu() {
+            None => ProtocolRegistrationState::NotRegistered,
+            Some(cmd) => {
+                if !cmd.contains("--deeplink") {
+                    return ProtocolRegistrationState::RegisteredOtherExe;
+                }
+                match extract_exe_from_shell_command(&cmd) {
+                    Some(reg_exe)
+                        if crate::storage::normalized_paths_equal(
+                            Path::new(reg_exe),
+                            expected_exe,
+                        ) =>
+                    {
+                        ProtocolRegistrationState::RegisteredCurrentExe
+                    }
+                    _ => ProtocolRegistrationState::RegisteredOtherExe,
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected_exe;
+        ProtocolRegistrationState::NotRegistered
+    }
+}
+
 /// Returns `true` when `HKEY_CURRENT_USER\Software\Classes\draftr` is registered with a
 /// `--deeplink` command handler.
+#[allow(dead_code)]
 pub fn is_protocol_registered() -> bool {
     #[cfg(windows)]
     {
-        win::is_protocol_registered_hkcu()
+        win::registered_command_hkcu()
+            .is_some_and(|cmd| !cmd.trim().is_empty() && cmd.contains("--deeplink"))
     }
     #[cfg(not(windows))]
     {
@@ -451,29 +504,26 @@ mod win {
         }
     }
 
-    pub(super) fn is_protocol_registered_hkcu() -> bool {
+    pub(super) fn registered_command_hkcu() -> Option<String> {
         let base_w = wide(BASE_SUBKEY);
         let mut base_key: HKEY = null_mut();
         if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, base_w.as_ptr(), 0, KEY_READ, &mut base_key) }
             != ERROR_SUCCESS
         {
-            return false;
+            return None;
         }
         let _base_guard = RegKeyGuard(base_key);
-        if query_sz_value(base_key, Some("URL Protocol")).is_none() {
-            return false;
-        }
+        query_sz_value(base_key, Some("URL Protocol"))?;
 
         let cmd_w = wide(CMD_SUBKEY);
         let mut cmd_key: HKEY = null_mut();
         if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, cmd_w.as_ptr(), 0, KEY_READ, &mut cmd_key) }
             != ERROR_SUCCESS
         {
-            return false;
+            return None;
         }
         let _cmd_guard = RegKeyGuard(cmd_key);
-        query_sz_value(cmd_key, None)
-            .is_some_and(|cmd| !cmd.trim().is_empty() && cmd.contains("--deeplink"))
+        query_sz_value(cmd_key, None).filter(|cmd| !cmd.trim().is_empty())
     }
 
     fn find_running_draftr_window() -> Option<HWND> {

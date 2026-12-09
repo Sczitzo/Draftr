@@ -532,6 +532,10 @@ pub struct Settings {
     pub toolbox_enabled: bool,
     #[serde(default)]
     pub toolbox_file_path: String,
+    /// Set when CLI/MCP creates `settings.json` before the user has ever launched the Draftr GUI,
+    /// so the first GUI launch still presents the Mode Picker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_first_gui_launch: bool,
     #[serde(flatten)]
     pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -786,6 +790,7 @@ impl Default for Settings {
             lab_recent_folders: Vec::new(),
             toolbox_enabled: true,
             toolbox_file_path: String::new(),
+            pending_first_gui_launch: false,
             extra_fields: serde_json::Map::new(),
         }
     }
@@ -915,8 +920,8 @@ pub struct SettingsLoadOutcome {
     pub read_only_on_disk: bool,
 }
 
-fn load_settings_with_outcome_from(path: &Path) -> SettingsLoadOutcome {
-    let is_fresh_install =
+pub(crate) fn load_settings_with_outcome_from(path: &Path) -> SettingsLoadOutcome {
+    let missing_on_disk =
         std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     let (settings, warning, read_only_on_disk) = load_json_with_quarantine_ex(
         path,
@@ -924,6 +929,7 @@ fn load_settings_with_outcome_from(path: &Path) -> SettingsLoadOutcome {
         |s| serde_json::from_str::<Settings>(s),
         Settings::default,
     );
+    let is_fresh_install = missing_on_disk || settings.pending_first_gui_launch;
     SettingsLoadOutcome {
         settings,
         warning,
@@ -1045,6 +1051,19 @@ pub(crate) fn strip_verbatim_prefix(raw: &str) -> String {
 /// Window property marker set by the live (non-preview) Draftr GUI window in `win_ipc::install`.
 #[cfg(windows)]
 pub(crate) const GUI_IPC_WINDOW_PROP: &str = "DraftrGuiIpc";
+
+/// Compares two filesystem paths normalized for Windows case-insensitivity, slash direction,
+/// trailing separators, and `\\?\` extended-length prefixes.
+pub(crate) fn normalized_paths_equal(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let raw = resolved.to_string_lossy();
+        let stripped = strip_verbatim_prefix(&raw);
+        let unified = stripped.replace('/', "\\");
+        unified.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
 
 /// Verifies whether `candidate_exe` is a live Draftr executable sitting in the same installation
 /// directory as `own_exe` (matching `Draftr.exe` or an in-flight `Draftr.exe.old*` update image).

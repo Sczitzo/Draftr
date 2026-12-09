@@ -275,6 +275,7 @@ pub struct LaunchOptions {
     pub dictation_only: Option<bool>,
     pub opened_by_deeplink: bool,
     pub after_update: bool,
+    pub check_updates_on_start: bool,
 }
 
 #[derive(Clone)]
@@ -639,6 +640,9 @@ pub struct DraftrApp {
     last_file_import_ver: u64,
     file_picker_rx: Option<Receiver<Option<PathBuf>>>,
     toolbox_file_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    vibe_folder_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    mcp_probe_rx: Option<Receiver<Result<String, String>>>,
+    integrations_status_refreshed: bool,
     export_md_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
     lab_folder_picker_rx: Option<(u64, Option<String>, Receiver<Option<PathBuf>>)>,
     lab_project_index: Option<ProjectFolderIndex>,
@@ -1100,11 +1104,20 @@ impl DraftrApp {
                 .map(|e| e.id.to_owned())
                 .collect()
         };
-        let deeplink_os_registered = if preview {
-            false
+        let deeplink_reg_state = if preview {
+            deeplink::ProtocolRegistrationState::NotRegistered
         } else {
-            deeplink::is_protocol_registered()
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Draftr.exe"));
+            deeplink::protocol_registration_state(&exe)
         };
+        settings_ui.deeplink_reg_state = deeplink_reg_state;
+        settings_ui.cli_binary_present = if preview {
+            Some(true)
+        } else {
+            storage::exe_dir().map(|d| d.join("draftr-cli.exe").is_file())
+        };
+        let deeplink_os_registered =
+            deeplink_reg_state == deeplink::ProtocolRegistrationState::RegisteredCurrentExe;
         let mut transforms_ui = TransformsUiState::default();
         if let Some(first) = transforms_store.recipes.first() {
             transforms_ui.selected_recipe_id = first.id.clone();
@@ -1129,7 +1142,9 @@ impl DraftrApp {
 
         let updater = Arc::new(updater::UpdateManager::new());
         updater.set_ctx(cc.egui_ctx.clone());
-        if !preview && settings.auto_check_updates {
+        if !preview && opts.check_updates_on_start {
+            updater.check_async(Duration::ZERO, false);
+        } else if !preview && settings.auto_check_updates {
             updater.check_async(Duration::from_secs(3), true);
         }
 
@@ -1178,6 +1193,9 @@ impl DraftrApp {
             );
         if opts.is_fresh_install && !preview && settings.last_seen_version.is_empty() {
             settings.last_seen_version = updater::CURRENT_VERSION.to_owned();
+        }
+        if !preview && settings.pending_first_gui_launch {
+            settings.pending_first_gui_launch = false;
         }
         let pending_start_hidden = !preview
             && opts.hardware_trial.is_none()
@@ -1256,6 +1274,9 @@ impl DraftrApp {
             last_file_import_ver: 0,
             file_picker_rx: None,
             toolbox_file_picker_rx: None,
+            vibe_folder_picker_rx: None,
+            mcp_probe_rx: None,
+            integrations_status_refreshed: false,
             export_md_rx: None,
             lab_folder_picker_rx: None,
             lab_project_index: None,
@@ -2046,6 +2067,58 @@ impl DraftrApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.vibe_folder_picker_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.vibe_folder_picker_rx = None;
+                    actions.push(UiAction::AddVibeCodingRoot(
+                        path.to_string_lossy().into_owned(),
+                    ));
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.vibe_folder_picker_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.mcp_probe_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.mcp_probe_rx = None;
+                    self.settings_ui.mcp_test_running = false;
+                    let toast_msg = match &result {
+                        Ok(m) => m.clone(),
+                        Err(e) => e.clone(),
+                    };
+                    self.settings_ui.mcp_test_status = Some(result.clone());
+                    self.help_ui.mcp_test_result = Some(result);
+                    self.toast(toast_msg);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.mcp_probe_rx = None;
+                    self.settings_ui.mcp_test_running = false;
+                    let err: Result<String, String> =
+                        Err("MCP handshake probe ended unexpectedly.".into());
+                    self.settings_ui.mcp_test_status = Some(err.clone());
+                    self.help_ui.mcp_test_result = Some(err);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn refresh_integrations_status(&mut self) {
+        if self.preview() {
+            self.settings_ui.cli_binary_present = Some(true);
+            return;
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Draftr.exe"));
+        let state = deeplink::protocol_registration_state(&exe);
+        self.settings_ui.deeplink_reg_state = state;
+        self.deeplink_os_registered =
+            state == deeplink::ProtocolRegistrationState::RegisteredCurrentExe;
+        self.settings_ui.cli_binary_present =
+            storage::exe_dir().map(|d| d.join("draftr-cli.exe").is_file());
     }
 
     fn poll_export_md_rx(&mut self) {
@@ -8743,6 +8816,29 @@ impl DraftrApp {
                     self.settings.vibe_coding_enabled = v;
                     if v {
                         self.core.refresh_vibe_index();
+                    } else {
+                        *self.core.vibe_index.lock().unwrap() =
+                            Arc::new(crate::vibe_code::WorkspaceCodeIndex::default());
+                        self.vibe_stats = crate::vibe_code::VibeIndexStats::default();
+                    }
+                }
+                UiAction::BrowseVibeCodingRoot => {
+                    if self.preview() {
+                        self.toast("Folder picker disabled in preview mode");
+                    } else if self.vibe_folder_picker_rx.is_none() {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let repaint_ctx = ctx.clone();
+                        match std::thread::Builder::new()
+                            .name("vibe-folder-picker".into())
+                            .spawn(move || {
+                                let picked = file_import::pick_folder("Select workspace folder for Vibe Coding");
+                                let _ = tx.send(picked);
+                                repaint_ctx.request_repaint();
+                            })
+                        {
+                            Ok(_) => self.vibe_folder_picker_rx = Some(rx),
+                            Err(e) => self.toast(format!("Could not open folder picker: {e}")),
+                        }
                     }
                 }
                 UiAction::AddVibeCodingRoot(path) => {
@@ -8889,6 +8985,7 @@ impl DraftrApp {
                     self.settings.mcp_allow_writes = v;
                 }
                 UiAction::CopyMcpConfig(client) => {
+                    self.settings_ui.mcp_client_copied = Some(client.clone());
                     let exe = std::env::current_exe()
                         .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\Draftr\Draftr.exe"));
                     let json_cfg = automation::mcp_client_config_json(&client, &exe);
@@ -8898,40 +8995,93 @@ impl DraftrApp {
                     );
                 }
                 UiAction::TestMcpHandshake => {
-                    let test_ctx = automation::AutomationContext::for_dir(
-                        storage::data_dir(),
-                        Some(self.settings.mcp_allow_writes),
-                    );
-                    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
-                    let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
-                    let init_ok = crate::mcp::handle_message(init_req, &test_ctx)
-                        .and_then(|v| v.get("result").and_then(|r| r.get("serverInfo")).cloned())
-                        .is_some();
-                    let tool_count = crate::mcp::handle_message(list_req, &test_ctx)
-                        .and_then(|v| {
-                            v.get("result")
-                                .and_then(|r| r.get("tools"))
-                                .and_then(|t| t.as_array())
-                                .map(Vec::len)
-                        })
-                        .unwrap_or(0);
-                    let result: Result<String, String> = if init_ok && tool_count > 0 {
-                        Ok(format!("MCP handshake OK ({tool_count} tools ready)"))
-                    } else {
-                        Err("MCP handshake did not return expected tools.".into())
+                    if self.preview() {
+                        let test_ctx = automation::AutomationContext::for_dir(
+                            storage::data_dir(),
+                            Some(self.settings.mcp_allow_writes),
+                        );
+                        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
+                        let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+                        let init_ok = crate::mcp::handle_message(init_req, &test_ctx)
+                            .and_then(|v| v.get("result").and_then(|r| r.get("serverInfo")).cloned())
+                            .is_some();
+                        let tool_count = crate::mcp::handle_message(list_req, &test_ctx)
+                            .and_then(|v| {
+                                v.get("result")
+                                    .and_then(|r| r.get("tools"))
+                                    .and_then(|t| t.as_array())
+                                    .map(Vec::len)
+                            })
+                            .unwrap_or(0);
+                        let result: Result<String, String> = if init_ok && tool_count > 0 {
+                            Ok(format!("MCP handshake OK ({tool_count} tools ready)"))
+                        } else {
+                            Err("MCP handshake did not return expected tools.".into())
+                        };
+                        let toast_msg = match &result {
+                            Ok(m) => m.clone(),
+                            Err(e) => e.clone(),
+                        };
+                        self.settings_ui.mcp_test_status = Some(result.clone());
+                        self.help_ui.mcp_test_result = Some(result);
+                        self.toast(toast_msg);
+                    } else if !self.settings_ui.mcp_test_running {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let repaint_ctx = ctx.clone();
+                        let exe = std::env::current_exe()
+                            .unwrap_or_else(|_| PathBuf::from("Draftr.exe"));
+                        self.settings_ui.mcp_test_running = true;
+                        match std::thread::Builder::new()
+                            .name("mcp-handshake-probe".into())
+                            .spawn(move || {
+                                let res = run_live_mcp_stdio_probe(&exe);
+                                let _ = tx.send(res);
+                                repaint_ctx.request_repaint();
+                            })
+                        {
+                            Ok(_) => self.mcp_probe_rx = Some(rx),
+                            Err(e) => {
+                                self.settings_ui.mcp_test_running = false;
+                                let err: Result<String, String> =
+                                    Err(format!("Could not start MCP probe: {e}"));
+                                self.settings_ui.mcp_test_status = Some(err.clone());
+                                self.help_ui.mcp_test_result = Some(err);
+                            }
+                        }
+                    }
+                }
+                UiAction::TestDeeplink(uri) => {
+                    let target = match deeplink::parse_deeplink(&uri) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.toast(format!("Invalid deep link: {e}"));
+                            continue;
+                        }
                     };
-                    let toast_msg = match &result {
-                        Ok(m) => m.clone(),
-                        Err(e) => e.clone(),
-                    };
-                    self.settings_ui.mcp_test_status = Some(result.clone());
-                    self.help_ui.mcp_test_result = Some(result);
-                    self.toast(toast_msg);
+                    if !self.settings.deeplink_registered {
+                        self.toast("Register draftr:// links first to test deep-link routing.");
+                        continue;
+                    }
+                    if !self.preview() {
+                        self.refresh_integrations_status();
+                        if self.settings_ui.deeplink_reg_state
+                            != deeplink::ProtocolRegistrationState::RegisteredCurrentExe
+                        {
+                            self.toast("Windows HKCU draftr:// registration is missing or points to another exe — click Re-register first.");
+                            continue;
+                        }
+                    }
+                    self.handle_deeplink_target(target);
                 }
                 UiAction::SetDeeplinkRegistered(enable) => {
                     if self.preview() {
                         self.settings.deeplink_registered = enable;
                         self.deeplink_os_registered = enable;
+                        self.settings_ui.deeplink_reg_state = if enable {
+                            deeplink::ProtocolRegistrationState::RegisteredCurrentExe
+                        } else {
+                            deeplink::ProtocolRegistrationState::NotRegistered
+                        };
                         self.toast(if enable {
                             "Deep links enabled (preview)"
                         } else {
@@ -8942,7 +9092,7 @@ impl DraftrApp {
                         match deeplink::register_protocol(&exe) {
                             Ok(()) => {
                                 self.settings.deeplink_registered = true;
-                                self.deeplink_os_registered = true;
+                                self.refresh_integrations_status();
                                 #[cfg(windows)]
                                 win_ipc::set_deeplinks_enabled(true);
                                 self.toast("Registered draftr:// links for this user");
@@ -8953,7 +9103,7 @@ impl DraftrApp {
                         match deeplink::unregister_protocol() {
                             Ok(()) => {
                                 self.settings.deeplink_registered = false;
-                                self.deeplink_os_registered = false;
+                                self.refresh_integrations_status();
                                 #[cfg(windows)]
                                 win_ipc::set_deeplinks_enabled(false);
                                 self.toast("Unregistered draftr:// links");
@@ -10366,10 +10516,14 @@ impl DraftrApp {
         }
         if self.file_picker_rx.is_some()
             || self.toolbox_file_picker_rx.is_some()
+            || self.vibe_folder_picker_rx.is_some()
             || self.export_md_rx.is_some()
             || self.lab_folder_picker_rx.is_some()
         {
             return Some("Close the open file picker dialog before restarting.");
+        }
+        if self.mcp_probe_rx.is_some() {
+            return Some("Wait for the MCP handshake check to finish first.");
         }
         if phase == Phase::Working
             || self.workspace.busy()
@@ -15589,12 +15743,24 @@ impl eframe::App for DraftrApp {
         self.apply_ready_update_step(ctx);
         self.persist();
 
+        if self.page == Page::Settings
+            && self.settings_ui.section == SettingsSection::Integrations
+        {
+            if !self.integrations_status_refreshed {
+                self.integrations_status_refreshed = true;
+                self.refresh_integrations_status();
+            }
+        } else {
+            self.integrations_status_refreshed = false;
+        }
         let busy = self.snap.phase != Phase::Idle
             || self.workspace.busy()
             || self.meeting_ui.active
             || self.meeting_ui.summarizing
             || self.file_import.active
             || self.toolbox_file_picker_rx.is_some()
+            || self.vibe_folder_picker_rx.is_some()
+            || self.mcp_probe_rx.is_some()
             || self.export_md_rx.is_some()
             || self.lab_folder_picker_rx.is_some()
             || self.lab_ui.project_scanning
@@ -16620,6 +16786,111 @@ fn palette_clip(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn run_live_mcp_stdio_probe(exe: &std::path::Path) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let child = Arc::new(Mutex::new(
+        cmd.spawn()
+            .map_err(|e| format!("Could not launch {} mcp: {e}", exe.display()))?,
+    ));
+    let (mut stdin, stdout) = {
+        let mut guard = child.lock().unwrap();
+        let stdin = guard
+            .stdin
+            .take()
+            .ok_or_else(|| "MCP probe stdin unavailable.".to_owned())?;
+        let stdout = guard
+            .stdout
+            .take()
+            .ok_or_else(|| "MCP probe stdout unavailable.".to_owned())?;
+        (stdin, stdout)
+    };
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let child_bg = Arc::clone(&child);
+    let _watchdog = std::thread::Builder::new()
+        .name("mcp-probe-watchdog".into())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !done_bg.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    if let Ok(mut guard) = child_bg.lock() {
+                        let _ = guard.kill();
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+    let write_res = (|| -> std::io::Result<()> {
+        stdin.write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+        )?;
+        stdin.write_all(b"\n")?;
+        stdin.write_all(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
+        stdin.write_all(b"\n")?;
+        stdin.write_all(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        Ok(())
+    })();
+    drop(stdin);
+
+    let mut init_ok = false;
+    let mut tool_count = 0usize;
+    if write_res.is_ok() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().take(8).flatten() {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if val.get("id") == Some(&serde_json::json!(1))
+                    && val
+                        .get("result")
+                        .and_then(|r| r.get("serverInfo"))
+                        .is_some()
+                {
+                    init_ok = true;
+                } else if val.get("id") == Some(&serde_json::json!(2)) {
+                    tool_count = val
+                        .get("result")
+                        .and_then(|r| r.get("tools"))
+                        .and_then(|t| t.as_array())
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    break;
+                }
+            }
+        }
+    }
+
+    done.store(true, Ordering::Release);
+    if let Ok(mut guard) = child.lock() {
+        let _ = guard.kill();
+        let _ = guard.wait();
+    }
+
+    if let Err(e) = write_res {
+        return Err(format!("MCP stdio write failed: {e}"));
+    }
+    if init_ok && tool_count > 0 {
+        Ok(format!("MCP stdio OK ({tool_count} tools ready)"))
+    } else {
+        Err("MCP stdio handshake timed out or returned unexpected tools.".into())
+    }
+}
+
 pub(crate) fn persist_settings_rmw_at(
     path: &std::path::Path,
     settings: &mut Settings,
@@ -17296,6 +17567,9 @@ mod close_policy_tests {
             last_file_import_ver: 0,
             file_picker_rx: None,
             toolbox_file_picker_rx: None,
+            vibe_folder_picker_rx: None,
+            mcp_probe_rx: None,
+            integrations_status_refreshed: false,
             export_md_rx: None,
             lab_folder_picker_rx: None,
             lab_project_index: None,
@@ -26725,6 +26999,27 @@ mod close_policy_tests {
             "reconcile_startup_stores_at_with_mode clobbered concurrent disk settings"
         );
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn f13_slice3_disabling_vibe_coding_clears_ram_index() {
+        let path = test_profile("f13_s3_vibe_clear");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        let seeded = crate::vibe_code::WorkspaceCodeIndex::from_entries(
+            vec!["src/main.rs".into()],
+            vec!["DraftrApp".into()],
+        );
+        *app.core.vibe_index.lock().unwrap() = std::sync::Arc::new(seeded);
+        assert!(app.core.vibe_index.lock().unwrap().stats().files_count > 0);
+
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::SetVibeCodingEnabled(false)]);
+        assert_eq!(
+            app.core.vibe_index.lock().unwrap().stats().files_count,
+            0,
+            "SetVibeCodingEnabled(false) must clear vibe_index from RAM"
+        );
         remove_test_profile(&path);
     }
 }

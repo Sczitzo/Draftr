@@ -504,7 +504,7 @@ pub fn mcp_tools_list() -> Vec<Value> {
                     "trigger": {"type": "string"},
                     "expansion": {"type": "string"},
                     "category": {"type": "string"},
-                    "format": {"type": "string", "enum": ["plain", "markdown", "rich_html"]},
+                    "format": {"type": "string", "enum": ["plain", "markdown"]},
                     "recipe_id": {"type": "string"},
                     "text": {"type": "string"}
                 },
@@ -664,24 +664,36 @@ fn tool_search_dictations(ctx: &AutomationContext, args: &Value) -> Result<Value
     let query = opt_str(args, "query")?.unwrap_or("").trim();
     let app_filter = opt_str(args, "app")?.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let days = opt_u64(args, "days")?;
-    let limit = opt_u64(args, "limit")?
+    if days == Some(0) {
+        return Err(ToolError::InvalidParams(
+            "Parameter 'days' must be at least 1.".into(),
+        ));
+    }
+    let raw_limit = opt_u64(args, "limit")?;
+    if raw_limit == Some(0) {
+        return Err(ToolError::InvalidParams(
+            "Parameter 'limit' must be at least 1.".into(),
+        ));
+    }
+    let limit = raw_limit
         .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT))
         .unwrap_or(DEFAULT_LIST_LIMIT);
 
     let tokens = storage::query_tokens(query);
 
     let now_unix = storage::now_unix();
-    let cutoff_unix = days
-        .filter(|&d| d > 0)
-        .map(|d| now_unix.saturating_sub(d.saturating_mul(86_400)));
+    let cutoff_unix = days.map(|d| now_unix.saturating_sub(d.saturating_mul(86_400)));
 
     let history = load_history_in(&ctx.data_dir)?;
     let mut matches: Vec<&HistoryEntry> = history
         .iter()
         .rev()
         .filter(|entry| {
+            if entry.is_non_dictation() {
+                return false;
+            }
             if let Some(cutoff) = cutoff_unix {
-                if entry.unix > 0 && entry.unix < cutoff {
+                if entry.unix == 0 || entry.unix < cutoff {
                     return false;
                 }
             }
@@ -744,7 +756,7 @@ fn tool_search_dictations(ctx: &AutomationContext, args: &Value) -> Result<Value
 fn tool_get_last_dictation(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
     let want_raw = opt_bool(args, "raw", false)?;
     let history = load_history_in(&ctx.data_dir)?;
-    let Some(last) = history.last() else {
+    let Some(last) = history.iter().rev().find(|e| !e.is_non_dictation()) else {
         return Ok(json!({
             "found": false,
             "entry": Value::Null,
@@ -785,7 +797,13 @@ fn tool_get_last_dictation(ctx: &AutomationContext, args: &Value) -> Result<Valu
 fn tool_list_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
     let folder_param = opt_str(args, "folder")?.map(str::trim).filter(|s| !s.is_empty());
     let query = opt_str(args, "query")?.unwrap_or("").trim();
-    let limit = opt_u64(args, "limit")?
+    let raw_limit = opt_u64(args, "limit")?;
+    if raw_limit == Some(0) {
+        return Err(ToolError::InvalidParams(
+            "Parameter 'limit' must be at least 1.".into(),
+        ));
+    }
+    let limit = raw_limit
         .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT))
         .unwrap_or(DEFAULT_LIST_LIMIT);
 
@@ -1345,13 +1363,16 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
 
 fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
     let days = opt_u64(args, "days")?;
+    if days == Some(0) {
+        return Err(ToolError::InvalidParams(
+            "Parameter 'days' must be at least 1.".into(),
+        ));
+    }
     let include_profile = opt_bool(args, "include_profile", false)?;
 
     let (now_when, now_unix) = storage::now_stamp();
     let all_history = load_history_in(&ctx.data_dir)?;
-    let window_days = days
-        .filter(|&d| d > 0)
-        .map(|d| d.min(u64::from(u32::MAX)) as u32);
+    let window_days = days.map(|d| d.min(u64::from(u32::MAX)) as u32);
 
     let settings = load_settings_in(&ctx.data_dir)?;
     let meetings = load_meetings_in(&ctx.data_dir)?;
@@ -1362,28 +1383,49 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         total_dictionary_hits: total_dict_hits,
     };
 
+    let is_live_data_dir = storage::normalized_paths_equal(&ctx.data_dir, &storage::data_dir());
+    let local_root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Draftr");
     let speech_dir = ctx.data_dir.join("models").join("speech");
-    let llm_dir = ctx.data_dir.join("models").join("llm");
+    let llm_dir = if is_live_data_dir {
+        local_root.join("models").join("llm")
+    } else {
+        ctx.data_dir.join("models").join("llm")
+    };
     let whisper_rt = ctx.data_dir.join("runtimes").join("whisper-cpp");
-    let is_live_data_dir = ctx.data_dir == storage::data_dir();
     let llama_rt = if is_live_data_dir {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Draftr")
-            .join("runtimes")
-            .join("llama-cpp")
+        local_root.join("runtimes").join("llama-cpp")
     } else {
         ctx.data_dir.join("runtimes").join("llama-cpp")
     };
-    let active_speech_label = if settings.speech_engine == storage::SpeechChoice::WhisperCli {
-        let file = Path::new(&settings.whisper_model)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if file.is_empty() { "Whisper".into() } else { file.to_owned() }
-    } else {
-        "Parakeet Unified English 0.6B".into()
+    let active_speech_label = match settings.speech_engine {
+        storage::SpeechChoice::WhisperCli => {
+            let file = Path::new(&settings.whisper_model)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if file.is_empty() {
+                "Whisper".into()
+            } else {
+                file.to_owned()
+            }
+        }
+        storage::SpeechChoice::Transcribe => "Parakeet Unified English 0.6B".into(),
+        storage::SpeechChoice::Auto => {
+            if !settings.whisper_model.trim().is_empty()
+                && Path::new(settings.whisper_model.trim()).is_file()
+            {
+                Path::new(settings.whisper_model.trim())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Whisper")
+                    .to_owned()
+            } else {
+                "Parakeet Unified English 0.6B".into()
+            }
+        }
     };
     let active_local_ai_label = match settings.local_ai_backend {
         LocalAiBackend::Ollama => {
@@ -1406,13 +1448,38 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             speech_paths.push(pf.as_path());
         }
     }
-    let model_storage = measure_local_model_storage_in_dirs(
+    let mut model_storage = measure_local_model_storage_in_dirs(
         &speech_paths,
         &[llm_dir.as_path()],
         &[whisper_rt.as_path(), llama_rt.as_path()],
         active_speech_label,
         active_local_ai_label,
     );
+    if is_live_data_dir {
+        let transcribe_dir = storage::effective_transcribe_dir(&settings.transcribe_dir);
+        if transcribe_dir != whisper_rt && transcribe_dir != llama_rt {
+            let mut extra_rt = 0u64;
+            if let Ok(entries) = std::fs::read_dir(&transcribe_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name == "transcribe.dll"
+                        || (name.starts_with("ggml") && name.ends_with(".dll"))
+                    {
+                        if let Ok(meta) = entry.metadata() {
+                            if meta.is_file() {
+                                extra_rt = extra_rt.saturating_add(meta.len());
+                            }
+                        }
+                    }
+                }
+            }
+            model_storage.runtime_bytes = model_storage.runtime_bytes.saturating_add(extra_rt);
+            model_storage.total_bytes = model_storage
+                .speech_bytes
+                .saturating_add(model_storage.local_ai_bytes)
+                .saturating_add(model_storage.runtime_bytes);
+        }
+    }
 
     let snap = insights::compute_insights_with_options(
         &all_history,
@@ -1551,11 +1618,15 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             let case_sensitive = opt_bool(args, "case_sensitive", false)?;
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
+            let settings_path = ctx.data_dir.join("settings.json");
+            let settings_existed = settings_path.exists();
             let mut store = dictionary::load_from_strict(&ctx.data_dir.join("dictionary.json"))
                 .map_err(ToolError::Execution)?;
-            let mut settings =
-                storage::load_settings_from_strict(&ctx.data_dir.join("settings.json"))
-                    .map_err(ToolError::Execution)?;
+            let mut settings = storage::load_settings_from_strict(&settings_path)
+                .map_err(ToolError::Execution)?;
+            if !settings_existed {
+                settings.pending_first_gui_launch = true;
+            }
             if !store.migrated_vocab {
                 dictionary::migrate_from_vocab_csv(&mut store, &settings.vocab);
             }
@@ -1602,9 +1673,13 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                 .map_err(ToolError::InvalidParams)?;
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
-            let mut settings =
-                storage::load_settings_from_strict(&ctx.data_dir.join("settings.json"))
-                    .map_err(ToolError::Execution)?;
+            let settings_path = ctx.data_dir.join("settings.json");
+            let settings_existed = settings_path.exists();
+            let mut settings = storage::load_settings_from_strict(&settings_path)
+                .map_err(ToolError::Execution)?;
+            if !settings_existed {
+                settings.pending_first_gui_launch = true;
+            }
             snippets::add_snippet(
                 &mut settings.snippets,
                 trigger,
@@ -2606,6 +2681,102 @@ mod tests {
         assert!(
             res["transcript"].as_str().unwrap().chars().count() <= 256_000,
             "get_meeting transcript must be capped at 256_000 chars"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_slice3_non_dictation_filtering_zero_params_and_fresh_mode_picker() {
+        let dir = std::env::temp_dir().join(format!("draftr-f13-s3-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        let now = storage::now_unix();
+        let rows = [
+            HistoryEntry {
+                when: "2026-12-09 08:59".into(),
+                unix: 0,
+                raw: "legacy undated".into(),
+                cleaned: "Legacy undated.".into(),
+                kind: String::new(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                when: "2026-12-09 09:00".into(),
+                unix: now,
+                raw: "real dictation".into(),
+                cleaned: "Real dictation.".into(),
+                kind: String::new(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                when: "2026-12-09 09:02".into(),
+                unix: now + 1,
+                raw: "command".into(),
+                cleaned: "Command output".into(),
+                kind: "command".into(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                when: "2026-12-09 09:03".into(),
+                unix: now + 2,
+                raw: "file import".into(),
+                cleaned: "File transcript".into(),
+                kind: "file_import".into(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                when: "2026-12-09 09:04".into(),
+                unix: now + 3,
+                raw: "mic test".into(),
+                cleaned: "Mic test".into(),
+                kind: "voice_test".into(),
+                ..Default::default()
+            },
+        ];
+        let jsonl: String = rows
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("history.jsonl"), format!("{jsonl}\n")).unwrap();
+
+        // 1. search_dictations excludes command/file_import/voice_test and excludes unix==0 when days is set.
+        let search = execute_tool(&ctx, "search_dictations", &json!({"days": 7})).unwrap();
+        assert_eq!(search["total_matches"], json!(1));
+        assert_eq!(search["entries"][0]["text"], json!("Real dictation."));
+
+        // 2. get_last_dictation skips non-dictation rows (never returns voice_test).
+        let last = execute_tool(&ctx, "get_last_dictation", &json!({})).unwrap();
+        assert_eq!(last["text"], json!("Real dictation."));
+
+        // 3. days == 0 and limit == 0 fail with ToolError::InvalidParams.
+        assert!(matches!(
+            execute_tool(&ctx, "search_dictations", &json!({"days": 0})),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            execute_tool(&ctx, "search_dictations", &json!({"limit": 0})),
+            Err(ToolError::InvalidParams(_))
+        ));
+
+        // 4. mcp_tools_list() must not advertise removed rich_html.
+        let schema_str = serde_json::to_string(&mcp_tools_list()).unwrap();
+        assert!(!schema_str.contains("rich_html"));
+
+        // 5. add_dict on fresh profile (no settings.json) must preserve is_fresh_install == true for first GUI launch.
+        execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "draftr", "right": "Draftr"}),
+        )
+        .unwrap();
+        let outcome = storage::load_settings_with_outcome_from(&dir.join("settings.json"));
+        assert!(
+            outcome.is_fresh_install,
+            "fresh CLI/MCP add_dict must not suppress first-run Mode Picker on initial GUI launch"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

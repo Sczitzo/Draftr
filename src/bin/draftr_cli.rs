@@ -181,7 +181,7 @@ COMMANDS:
   dict list
   dict add [--wrong <spoken>] --right <replacement> [--case-sensitive]
   snippets list
-  snippets add --trigger <phrase> --expansion <text> [--category <cat>] [--format plain|markdown|rich_html]
+  snippets add --trigger <phrase> --expansion <text> [--category <cat>] [--format plain|markdown]
   transforms list
   transforms run <recipe_id> --text <text>
   mcp-config <claude|cursor|antigravity|vscode> [--exe <path/to/Draftr.exe>]";
@@ -241,6 +241,34 @@ fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, S
         .map_err(|_| format!("Flag '{flag}' expects a non-negative integer, got '{raw}'."))
 }
 
+fn flag_takes_subcommand_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--query"
+            | "--app"
+            | "--days"
+            | "--limit"
+            | "--folder"
+            | "--folder-id"
+            | "--id"
+            | "--status"
+            | "--source"
+            | "--priority"
+            | "--due"
+            | "--title"
+            | "--body"
+            | "--wrong"
+            | "--right"
+            | "--trigger"
+            | "--expansion"
+            | "--category"
+            | "--format"
+            | "--recipe"
+            | "--text"
+            | "--exe"
+    )
+}
+
 fn parse_cli(raw_args: &[String]) -> Result<ParsedCommand, String> {
     let mut global = GlobalOpts {
         json: false,
@@ -250,7 +278,18 @@ fn parse_cli(raw_args: &[String]) -> Result<ParsedCommand, String> {
     let mut rest: Vec<String> = Vec::with_capacity(raw_args.len());
     let mut i = 0usize;
     while i < raw_args.len() {
-        match raw_args[i].as_str() {
+        let arg = raw_args[i].as_str();
+        if flag_takes_subcommand_value(arg) {
+            rest.push(raw_args[i].clone());
+            if let Some(val) = raw_args.get(i + 1) {
+                rest.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match arg {
             "-h" | "--help" => {
                 return Ok(ParsedCommand {
                     global,
@@ -267,6 +306,9 @@ fn parse_cli(raw_args: &[String]) -> Result<ParsedCommand, String> {
             "--allow-writes" => global.allow_writes = true,
             "--data-dir" => {
                 let val = next_flag_value(raw_args, &mut i, "--data-dir")?;
+                if val.trim().is_empty() {
+                    return Err("Flag '--data-dir' cannot be empty.".into());
+                }
                 global.data_dir = Some(PathBuf::from(val));
             }
             other => rest.push(other.to_owned()),
@@ -640,7 +682,13 @@ fn parse_notes(args: &[String]) -> Result<ParsedAction, String> {
                 }
                 i += 1;
             }
-            if body.is_none() && !positional.is_empty() {
+            if !positional.is_empty() {
+                if body.is_some() {
+                    return Err(format!(
+                        "Unexpected extra argument '{}' for notes add (already received --body).",
+                        positional[0]
+                    ));
+                }
                 body = Some(positional.join(" "));
             }
             if title.as_deref().map(str::trim).unwrap_or("").is_empty()
@@ -724,16 +772,25 @@ fn parse_dict(args: &[String]) -> Result<ParsedAction, String> {
                 }
                 i += 1;
             }
-            if right.is_none() {
+            if !positional.is_empty() {
+                if right.is_some() {
+                    return Err(format!(
+                        "Unexpected extra argument '{}' for dict add.",
+                        positional[0]
+                    ));
+                }
                 match positional.as_slice() {
                     [only] => right = Some(only.clone()),
-                    [w, r] => {
-                        if wrong.is_none() {
-                            wrong = Some(w.clone());
-                        }
+                    [w, r] if wrong.is_none() => {
+                        wrong = Some(w.clone());
                         right = Some(r.clone());
                     }
-                    _ => {}
+                    _ => {
+                        return Err(format!(
+                            "Unexpected extra arguments for dict add: '{}'.",
+                            positional.join(" ")
+                        ));
+                    }
                 }
             }
             let right = right.ok_or_else(|| {
@@ -788,12 +845,19 @@ fn parse_snippets(args: &[String]) -> Result<ParsedAction, String> {
                 }
                 i += 1;
             }
-            if trigger.is_none() && expansion.is_none() && positional.len() == 2 {
-                trigger = Some(positional[0].clone());
-                expansion = Some(positional[1].clone());
+            if !positional.is_empty() {
+                if trigger.is_none() && expansion.is_none() && positional.len() == 2 {
+                    trigger = Some(positional[0].clone());
+                    expansion = Some(positional[1].clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected extra argument '{}' for snippets add.",
+                        positional[0]
+                    ));
+                }
             }
             let (Some(trigger), Some(expansion)) = (trigger, expansion) else {
-                return Err("Usage: draftr-cli snippets add --trigger <phrase> --expansion <text> [--category <cat>] [--format plain|markdown|rich_html]".into());
+                return Err("Usage: draftr-cli snippets add --trigger <phrase> --expansion <text> [--category <cat>] [--format plain|markdown]".into());
             };
             let mut map = serde_json::Map::new();
             map.insert("action".into(), Value::String("add_snippet".into()));
@@ -846,7 +910,13 @@ fn parse_transforms(args: &[String]) -> Result<ParsedAction, String> {
                 }
                 i += 1;
             }
-            if text.is_none() && !extra_text.is_empty() {
+            if !extra_text.is_empty() {
+                if text.is_some() {
+                    return Err(format!(
+                        "Unexpected extra argument '{}' for transforms run (already received --text).",
+                        extra_text[0]
+                    ));
+                }
                 text = Some(extra_text.join(" "));
             }
             let (Some(recipe_id), Some(text)) = (recipe_id, text) else {
@@ -1134,11 +1204,11 @@ fn execute_cli(raw_args: &[String]) -> (i32, String, String) {
         }
         ParsedAction::Tool { name, args } => {
             let data_dir = parsed.global.data_dir.unwrap_or_else(storage::data_dir);
-            let notify_gui = data_dir == storage::data_dir();
+            let notify_gui = storage::normalized_paths_equal(&data_dir, &storage::data_dir());
             let ctx = AutomationContext {
                 data_dir,
                 allow_writes_override: parsed.global.allow_writes.then_some(true),
-                allow_local_llm: true,
+                allow_local_llm: false,
                 notify_gui,
                 caller_source: "cli".into(),
             };
@@ -1149,7 +1219,17 @@ fn execute_cli(raw_args: &[String]) -> (i32, String, String) {
                     } else {
                         format_human(name, &val)
                     };
-                    (0, format!("{out}\n"), String::new())
+                    let stderr_note = if !parsed.global.json {
+                        val.get("note")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|n| format!("Note: {n}\n"))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    (0, format!("{out}\n"), stderr_note)
                 }
                 Err(ToolError::InvalidParams(msg)) | Err(ToolError::UnknownTool(msg)) => {
                     (2, String::new(), format!("draftr-cli error: {msg}\n"))
@@ -1437,6 +1517,73 @@ mod cli_tests {
         assert_eq!(code, 0, "err: {err}");
         assert!(out.contains("[HIGH]"), "expected [HIGH] in: {out}");
         assert!(out.contains("[due: 2026-12-20]"), "expected [due: 2026-12-20] in: {out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_slice3_cli_parser_hardening_and_tier0_honesty() {
+        let dir = temp_dir("f13-s3-cli");
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        // 1. Empty --data-dir must fail with exit code 2 (never write to CWD).
+        let (code, _, _) = execute_cli(&sv(&["--data-dir", "", "tasks", "list"]));
+        assert_eq!(code, 2, "empty --data-dir must exit 2");
+
+        // 2. --help inside --body value must be treated as the body value, not global --help.
+        let (code, out, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "notes",
+            "add",
+            "--title",
+            "HelpFlagTest",
+            "--body",
+            "--help",
+        ]));
+        assert_eq!(code, 0, "notes add with --body --help must succeed: {err}");
+        assert!(
+            !out.contains("USAGE:"),
+            "--body --help was hijacked as global --help: {out}"
+        );
+
+        // 3. Extra trailing positional args must fail with exit code 2.
+        let (code, _, _) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "dict",
+            "add",
+            "--right",
+            "Draftr",
+            "stray_extra",
+        ]));
+        assert_eq!(code, 2, "dict add must reject stray extra positional args");
+
+        // 4. transforms run must run honest offline Tier-0 (no fake "Local AI failed" error, note on stderr).
+        let (code, out, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "transforms",
+            "run",
+            "prompt-engineer",
+            "--text",
+            "Draft text",
+        ]));
+        assert_eq!(code, 0);
+        assert_eq!(out.trim(), "Draft text");
+        assert!(
+            !err.contains("Local AI failed"),
+            "must not emit fake Local AI failed error: {err}"
+        );
+        assert!(
+            !err.trim().is_empty(),
+            "human mode must surface Tier-0 note to stderr when text is unchanged"
+        );
+
+        // 5. USAGE must not advertise removed rich_html format.
+        assert!(!USAGE.contains("rich_html"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

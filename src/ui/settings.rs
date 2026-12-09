@@ -291,9 +291,18 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Integrations,
-        title: "Deep Links & Call Auto-Detect",
-        location: "Integrations",
-        keywords: "deep links protocol hkcu call auto detect zoom teams discord slack",
+        title: "Deep Links (draftr://)",
+        location: "Integrations · Deep Links",
+        keywords: "deep links protocol hkcu draftr url scheme",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.deeplinks",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Call Auto-Detect",
+        location: "Integrations · Calls",
+        keywords: "call auto detect zoom teams meet discord slack wasapi",
         dictation_only_ok: false,
         target: SettingsSearchTarget::Tab,
         target_key: "integrations.calls",
@@ -1346,6 +1355,9 @@ fn render_section_content(
 }
 
 fn resolve_draftr_exe_path() -> std::path::PathBuf {
+    if std::env::args_os().any(|a| a == "--screenshot" || a == "--ui-check") {
+        return std::path::PathBuf::from(r"%LOCALAPPDATA%\Draftr\Draftr.exe");
+    }
     std::env::current_exe()
         .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Program Files\Draftr\Draftr.exe"))
 }
@@ -1382,15 +1394,15 @@ fn render_integrations(
                 maybe_highlight_search_target(ui, p, state, "integrations.mcp", mcp_sc.response.rect);
                 ui.add_space(12.0);
                 let cli_sc = ui.scope(|ui| {
-                    render_integrations_cli_card(ui, p, actions);
+                    render_integrations_cli_card(ui, p, state, actions);
                 });
                 maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
             },
             |ui, state, actions| {
                 let dl_sc = ui.scope(|ui| {
-                    render_integrations_deeplink_card(ui, p, view, actions);
+                    render_integrations_deeplink_card(ui, p, view, state, actions);
                 });
-                maybe_highlight_search_target(ui, p, state, "integrations.calls", dl_sc.response.rect);
+                maybe_highlight_search_target(ui, p, state, "integrations.deeplinks", dl_sc.response.rect);
                 ui.add_space(12.0);
                 let cd_sc = ui.scope(|ui| {
                     render_integrations_call_detect_card(ui, p, view, actions);
@@ -1415,14 +1427,14 @@ fn render_integrations(
         maybe_highlight_search_target(ui, p, state, "integrations.mcp", mcp_sc.response.rect);
         ui.add_space(12.0);
         let cli_sc = ui.scope(|ui| {
-            render_integrations_cli_card(ui, p, actions);
+            render_integrations_cli_card(ui, p, state, actions);
         });
         maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
         ui.add_space(12.0);
         let dl_sc = ui.scope(|ui| {
-            render_integrations_deeplink_card(ui, p, view, actions);
+            render_integrations_deeplink_card(ui, p, view, state, actions);
         });
-        maybe_highlight_search_target(ui, p, state, "integrations.calls", dl_sc.response.rect);
+        maybe_highlight_search_target(ui, p, state, "integrations.deeplinks", dl_sc.response.rect);
         ui.add_space(12.0);
         let cd_sc = ui.scope(|ui| {
             render_integrations_call_detect_card(ui, p, view, actions);
@@ -1473,7 +1485,7 @@ fn render_integrations_mcp_card(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     for &(client_id, client_label) in MCP_CLIENT_BUTTONS {
-                        let is_selected = state.mcp_client_tab == client_id;
+                        let is_selected = state.mcp_client_copied.as_deref() == Some(client_id);
                         let fill = if is_selected {
                             blend(p.surface, p.accent, 0.18)
                         } else {
@@ -1607,7 +1619,12 @@ fn render_integrations_mcp_card(
                 ui.add_space(10.0);
 
                 ui.horizontal_wrapped(|ui| {
-                    if widgets::secondary_btn(ui, p, "Test MCP Handshake", true).clicked() {
+                    let test_lbl = if state.mcp_test_running {
+                        "Testing MCP…"
+                    } else {
+                        "Test MCP Handshake"
+                    };
+                    if widgets::secondary_btn(ui, p, test_lbl, !state.mcp_test_running).clicked() {
                         actions.push(UiAction::TestMcpHandshake);
                     }
                     if let Some(status) = &state.mcp_test_status {
@@ -1652,12 +1669,23 @@ fn render_integrations_mcp_card(
     view.tour_registry.track("settings.integrations", &scope.response);
 }
 
-fn render_integrations_cli_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
-    widgets::frame_titled_help(
+fn render_integrations_cli_card(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let (cli_badge, cli_tint) = match state.cli_binary_present {
+        Some(true) => ("Installed", Some(p.green)),
+        Some(false) => ("Not found", Some(p.amber)),
+        None => ("CLI", None),
+    };
+    widgets::frame_titled_badge_help(
         ui,
         p,
         "Local CLI (draftr-cli.exe)",
-        None,
+        cli_badge,
+        cli_tint,
         Some("Script your local Draftr data directly from PowerShell or terminal pipelines with JSON output."),
         false,
         |ui| {
@@ -1750,13 +1778,21 @@ fn render_integrations_deeplink_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let registered = view.deeplink_os_registered;
-    let (status_lbl, status_tint) = if registered {
-        ("Registered (HKCU)", Some(p.green))
+    use crate::deeplink::ProtocolRegistrationState;
+    let reg_state = if view.deeplink_os_registered
+        && state.deeplink_reg_state == ProtocolRegistrationState::NotRegistered
+    {
+        ProtocolRegistrationState::RegisteredCurrentExe
     } else {
-        ("Not registered", None)
+        state.deeplink_reg_state
+    };
+    let (status_lbl, status_tint) = match reg_state {
+        ProtocolRegistrationState::RegisteredCurrentExe => ("Registered (HKCU)", Some(p.green)),
+        ProtocolRegistrationState::RegisteredOtherExe => ("Other exe (HKCU)", Some(p.amber)),
+        ProtocolRegistrationState::NotRegistered => ("Not registered", None),
     };
     widgets::frame_titled_badge_help(
         ui,
@@ -1768,16 +1804,31 @@ fn render_integrations_deeplink_card(
         false,
         |ui| {
             ui.horizontal_wrapped(|ui| {
-                if registered {
-                    if widgets::secondary_btn(ui, p, "Unregister draftr:// protocol", true)
-                        .clicked()
-                    {
-                        actions.push(UiAction::SetDeeplinkRegistered(false));
+                match reg_state {
+                    ProtocolRegistrationState::RegisteredCurrentExe => {
+                        if widgets::secondary_btn(ui, p, "Unregister draftr:// protocol", true)
+                            .clicked()
+                        {
+                            actions.push(UiAction::SetDeeplinkRegistered(false));
+                        }
                     }
-                } else if widgets::primary_btn(ui, p, "Register draftr:// protocol", true)
-                    .clicked()
-                {
-                    actions.push(UiAction::SetDeeplinkRegistered(true));
+                    ProtocolRegistrationState::RegisteredOtherExe => {
+                        if widgets::secondary_btn(ui, p, "Re-register draftr:// protocol", true)
+                            .clicked()
+                        {
+                            actions.push(UiAction::SetDeeplinkRegistered(true));
+                        }
+                        if widgets::ghost_btn(ui, p, "Unregister", true).clicked() {
+                            actions.push(UiAction::SetDeeplinkRegistered(false));
+                        }
+                    }
+                    ProtocolRegistrationState::NotRegistered => {
+                        if widgets::secondary_btn(ui, p, "Register draftr:// protocol", true)
+                            .clicked()
+                        {
+                            actions.push(UiAction::SetDeeplinkRegistered(true));
+                        }
+                    }
                 }
             });
 
@@ -1790,16 +1841,16 @@ fn render_integrations_deeplink_card(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 if widgets::secondary_btn(ui, p, "draftr://page/insights", true)
-                    .on_hover_text("Jump straight to Insights & Voice Profile")
+                    .on_hover_text("Validate and dispatch draftr://page/insights")
                     .clicked()
                 {
-                    actions.push(UiAction::GoPage(Page::Insights));
+                    actions.push(UiAction::TestDeeplink("draftr://page/insights".into()));
                 }
                 if widgets::secondary_btn(ui, p, "draftr://tour/start", true)
-                    .on_hover_text("Launch the 2-minute Spotlight Tour")
+                    .on_hover_text("Validate and dispatch draftr://tour/start")
                     .clicked()
                 {
-                    actions.push(UiAction::TourStart);
+                    actions.push(UiAction::TestDeeplink("draftr://tour/start".into()));
                 }
             });
         },
@@ -1844,7 +1895,9 @@ fn render_integrations_vibe_coding_card(
     actions: &mut Vec<UiAction>,
 ) {
     let stats = view.vibe_stats;
-    let stats_badge = if stats.files_count > 0 || stats.symbols_count > 0 {
+    let stats_badge = if !view.settings.vibe_coding_enabled {
+        "Disabled".to_owned()
+    } else if stats.files_count > 0 || stats.symbols_count > 0 {
         format!("{} files · {} symbols", stats.files_count, stats.symbols_count)
     } else if view.settings.vibe_coding_roots.is_empty() {
         "No folders".to_owned()
@@ -1880,7 +1933,7 @@ fn render_integrations_vibe_coding_card(
 
             let mut submit_root = false;
             ui.horizontal_wrapped(|ui| {
-                let input_w = (ui.available_width() - 108.0).clamp(140.0, 320.0);
+                let input_w = (ui.available_width() - 188.0).clamp(130.0, 300.0);
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.vibe_root_input)
                         .hint_text(r"e.g. C:\dev\my-project")
@@ -1889,7 +1942,10 @@ fn render_integrations_vibe_coding_card(
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit_root = true;
                 }
-                if widgets::primary_btn(ui, p, "Add folder", true).clicked() {
+                if widgets::secondary_btn(ui, p, "Browse…", true).clicked() {
+                    actions.push(UiAction::BrowseVibeCodingRoot);
+                }
+                if widgets::secondary_btn(ui, p, "Add folder", true).clicked() {
                     submit_root = true;
                 }
             });
@@ -1966,7 +2022,9 @@ fn render_integrations_toolbox_card(
 ) {
     let stats = &state.toolbox_stats;
     let has_path = !view.settings.toolbox_file_path.trim().is_empty();
-    let (badge_text, badge_tint) = if stats.error.is_some() {
+    let (badge_text, badge_tint) = if !view.settings.toolbox_enabled {
+        ("Disabled".to_owned(), None)
+    } else if stats.error.is_some() {
         ("File error".to_owned(), Some(p.rec))
     } else if stats.commands_count > 0 {
         (format!("{} commands", stats.commands_count), Some(p.green))
@@ -2018,7 +2076,7 @@ fn render_integrations_toolbox_card(
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit_path = true;
                 }
-                if widgets::primary_btn(ui, p, "Save", true).clicked() {
+                if widgets::secondary_btn(ui, p, "Save", true).clicked() {
                     submit_path = true;
                 }
             });
@@ -14322,6 +14380,20 @@ mod tests {
         assert!(
             vibe.iter().any(|e| e.target_key == "integrations.vibe"),
             "vibe coding search must target integrations.vibe"
+        );
+    }
+
+    #[test]
+    fn f13_slice3_integrations_search_key_split() {
+        let dl = search_settings_entries("deep links", false);
+        assert!(
+            dl.iter().any(|e| e.target_key == "integrations.deeplinks"),
+            "deep links search must target distinct integrations.deeplinks"
+        );
+        let calls = search_settings_entries("zoom", false);
+        assert!(
+            calls.iter().any(|e| e.target_key == "integrations.calls"),
+            "call auto-detect search must target integrations.calls"
         );
     }
 }
