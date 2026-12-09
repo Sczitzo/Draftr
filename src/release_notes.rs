@@ -84,6 +84,10 @@ pub const RELEASES: &[ReleaseEntry] = &[
                 title: "Paginated History, Voice Profile & private Ask Screen",
                 detail: "Browse large dictation histories smoothly by Day or App with full theme contrast, cancel Voice Profile or Ask Screen runs anytime with Esc, and keep Ask Screen strictly scoped to your active window.",
             },
+            ReleaseHighlight {
+                title: "6 Textured Studio themes (24-theme Shader Jewel deck)",
+                detail: "Pick from six tactile studio finishes — Atelier Obsidian, Cobalt, Spruce, Archival Vellum, Linen Press, and Limestone Studio — with verified WCAG AA contrast across all 24 themes.",
+            },
         ],
     },
     ReleaseEntry {
@@ -635,6 +639,11 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             visual: HighlightVisual::InsightsAndPrivateAskScreen,
             cta_label: "Open History",
             target: HighlightTarget::InsightsHistory,
+        },
+        ("1.17.1", 3) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsShaderJewels,
+            cta_label: "Open Appearance",
+            target: HighlightTarget::SettingsAppearance,
         },
         ("1.16.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::MeetingsAdaptiveReader,

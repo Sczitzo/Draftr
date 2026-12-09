@@ -253,7 +253,7 @@ pub const RELEASE_1_17_0_TOUR_STEPS: &[TourStep] = &[
         page: Page::Insights,
         settings_section: None,
         title: "Faster Insights, History & private Ask Screen",
-        body: "Drill into paginated Day and App history with full 18-theme contrast, and press Esc anytime to cancel Voice Profile or active-window Ask Screen runs.",
+        body: "Drill into paginated Day and App history with full 24-theme contrast, and press Esc anytime to cancel Voice Profile or active-window Ask Screen runs.",
         sample_action: None,
     },
 ];
@@ -312,7 +312,7 @@ pub const RELEASE_1_15_0_TOUR_STEPS: &[TourStep] = &[
         target_id: "settings.theme_deck",
         page: Page::Settings,
         settings_section: Some(SettingsSection::Appearance),
-        title: "18-theme Shader Jewel deck",
+        title: "24-theme Shader Jewel deck",
         body: "Filter by All, Dark, or Light with compact icons and preview every theme's background, card, and accent colors interacting together.",
         sample_action: None,
     },

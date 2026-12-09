@@ -187,7 +187,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::Appearance,
         title: "Color scheme (24 Shader Jewels)",
         location: "Appearance · Color scheme",
-        keywords: "appearance theme color scheme palette dark light textured grain shuffle shader jewel warm charcoal paper midnight sage contrast espresso nordic plum ocean obsidian mist blossom blueprint cad atelier cobalt spruce archival vellum linen press limestone studio",
+        keywords: "appearance theme color scheme palette dark light textured grain shuffle shader jewel warm charcoal paper midnight sage high contrast espresso nordic plum ocean obsidian mist blossom classic blueprint cad slate graphite desk vellum graph atelier cobalt spruce archival linen press limestone studio",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.theme",
@@ -275,12 +275,30 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Integrations,
-        title: "Vibe Coding & My Tools (Toolbox)",
-        location: "Integrations",
-        keywords: "vibe coding workspace symbols @file toolbox plugins skills commands",
+        title: "Vibe Coding workspace",
+        location: "Integrations · Vibe Coding",
+        keywords: "vibe coding workspace symbols @file repo folder code",
         dictation_only_ok: false,
         target: SettingsSearchTarget::Tab,
         target_key: "integrations.vibe",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "My Tools (Toolbox)",
+        location: "Integrations · Toolbox",
+        keywords: "toolbox my tools plugins skills slash commands markdown json",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.toolbox",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Auto-learn dictionary edits",
+        location: "General · Experience",
+        keywords: "auto learn auto-learn dictionary edits spelling corrections suggestions",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.autolearn",
     },
 ];
 
@@ -886,7 +904,7 @@ pub fn render_settings(
         state.style_ui.exception_error = None;
     }
 
-    let query = state.filter.trim().to_ascii_lowercase();
+    let query = state.filter.trim().to_lowercase();
     let search_matches = search_settings_entries(&query, view.settings.dictation_only);
     let avail_w = ui.available_width().max(220.0);
     let compact_chrome = is_compact_settings_chrome(view, avail_w);
@@ -924,6 +942,7 @@ pub fn render_settings(
         let left_w = (avail_w - search_w - 8.0).max(120.0);
         let hdr = ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(vec2(left_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_width(left_w);
                 widgets::page_title(ui, p, "Settings");
             });
             ui.allocate_ui_with_layout(vec2(search_w, 34.0), Layout::top_down(Align::Min), |ui| {
@@ -1389,7 +1408,7 @@ fn render_integrations(
                 let tb_sc = ui.scope(|ui| {
                     render_integrations_toolbox_card(ui, p, view, state, actions);
                 });
-                maybe_highlight_search_target(ui, p, state, "integrations.vibe", tb_sc.response.rect);
+                maybe_highlight_search_target(ui, p, state, "integrations.toolbox", tb_sc.response.rect);
             });
         });
     } else {
@@ -1421,7 +1440,7 @@ fn render_integrations(
         let tb_sc = ui.scope(|ui| {
             render_integrations_toolbox_card(ui, p, view, state, actions);
         });
-        maybe_highlight_search_target(ui, p, state, "integrations.vibe", tb_sc.response.rect);
+        maybe_highlight_search_target(ui, p, state, "integrations.toolbox", tb_sc.response.rect);
     }
 }
 
@@ -2491,7 +2510,7 @@ fn render_general(
                 ui.set_width(col_w);
                 ui.set_max_width(col_w);
                 let beh_sc = ui.scope(|ui| {
-                    render_general_behavior_card(ui, p, view, actions);
+                    render_general_behavior_card(ui, p, view, state, actions);
                 });
                 maybe_highlight_search_target(ui, p, state, "general.behavior", beh_sc.response.rect);
             });
@@ -2503,7 +2522,7 @@ fn render_general(
         maybe_highlight_search_target(ui, p, state, "general.dictation", dict_sc.response.rect);
         ui.add_space(12.0);
         let beh_sc = ui.scope(|ui| {
-            render_general_behavior_card(ui, p, view, actions);
+            render_general_behavior_card(ui, p, view, state, actions);
         });
         maybe_highlight_search_target(ui, p, state, "general.behavior", beh_sc.response.rect);
         if !view.settings.dictation_only {
@@ -2537,7 +2556,7 @@ fn render_secondary_hotkey_combo(
 ) -> Option<Option<Hotkey>> {
     let selected_text = current.map_or("Off (not set)", Hotkey::label);
     let mut changed = false;
-    widgets::bounded_combo(ui, id_salt, selected_text, Some(selected_text), 175.0, |ui| {
+    widgets::bounded_combo(ui, id_salt, selected_text, None, 175.0, |ui| {
         if ui.selectable_value(&mut current, None, "Off (not set)").changed() {
             changed = true;
         }
@@ -2718,7 +2737,7 @@ fn render_general_dictation_card(
                     "settings_microphone",
                     &current_label,
                     Some(&current_label),
-                    185.0,
+                    240.0,
                     |ui| {
                         if ui
                             .selectable_value(&mut selected, String::new(), DEFAULT_MIC_LABEL)
@@ -2764,7 +2783,7 @@ fn render_general_dictation_card(
                         "settings_destination",
                         &mut dest,
                         _sel_lbl,
-                        185.0,
+                        220.0,
                         &opts,
                     ) {
                         actions.push(UiAction::SetDestination(dest));
@@ -2779,6 +2798,7 @@ fn render_general_behavior_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Behavior", None, false, |ui| {
@@ -2994,15 +3014,18 @@ fn render_general_behavior_card(
         ui.add_space(6.0);
 
         let mut auto_learn = view.settings.auto_learn_edits;
-        if setting_toggle_row(
-            ui,
-            p,
-            "Auto-learn dictionary edits",
-            Some("Read-only post-paste check proposes recurring word corrections for your Dictionary (skips password fields)."),
-            &mut auto_learn,
-        ) {
-            actions.push(UiAction::SetAutoLearnEdits(auto_learn));
-        }
+        let auto_sc = ui.scope(|ui| {
+            if setting_toggle_row(
+                ui,
+                p,
+                "Auto-learn dictionary edits",
+                Some("Read-only post-paste check proposes recurring word corrections for your Dictionary (skips password fields)."),
+                &mut auto_learn,
+            ) {
+                actions.push(UiAction::SetAutoLearnEdits(auto_learn));
+            }
+        });
+        maybe_highlight_search_target(ui, p, state, "integrations.autolearn", auto_sc.response.rect);
     });
 }
 
@@ -3128,7 +3151,7 @@ fn render_general_screen_assistant_card(
                     "settings_assistant_engine",
                     &mut selected_engine,
                     engine_lbl,
-                    195.0,
+                    245.0,
                     &engine_opts,
                 ) {
                     actions.push(UiAction::SetAssistantEngine {
@@ -3146,6 +3169,7 @@ fn render_general_screen_assistant_card(
                 p,
                 "settings_assistant_local_model",
                 "Local vision model (e.g. gemma3:4b)",
+                "Use default Ollama model",
                 &view.settings.assistant_local_model,
                 view.models,
                 |m| actions.push(UiAction::SetAssistantLocalModel(m)),
@@ -5079,8 +5103,29 @@ fn render_voice_ai(
                             p.muted
                         },
                         |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if !ai.selected_builtin && !view.ollama_available && builtin_ready {
+                                    if widgets::primary_btn(ui, p, "Use Built-in", true).clicked() {
+                                        actions.push(UiAction::SetLocalAiBackend(
+                                            LocalAiBackend::BuiltIn,
+                                        ));
+                                    }
+                                } else if builtin_missing
+                                    && !ms.install_active
+                                    && !ms.benchmark_active
+                                    && widgets::primary_btn(ui, p, "Install Built-in", true).clicked()
+                                {
+                                    let target_id = if ai.missing_selected
+                                        && local_llm::find_catalog_entry(resolved_builtin_model_id(view))
+                                            .is_some()
+                                    {
+                                        resolved_builtin_model_id(view).to_owned()
+                                    } else {
+                                        "qwen2.5-1.5b".into()
+                                    };
+                                    actions.push(UiAction::InstallLocalLlm(target_id));
+                                }
                                 let btn = widgets::secondary_btn(ui, p, "Change", true);
                                 change_ai_id = btn.id;
                                 if btn.clicked() {
@@ -5100,27 +5145,6 @@ fn render_voice_ai(
                                     actions.push(UiAction::RefreshModels);
                                 }
                             });
-                            if !ai.selected_builtin && !view.ollama_available && builtin_ready {
-                                if widgets::primary_btn(ui, p, "Use Built-in", true).clicked() {
-                                    actions.push(UiAction::SetLocalAiBackend(
-                                        LocalAiBackend::BuiltIn,
-                                    ));
-                                }
-                            } else if builtin_missing
-                                && !ms.install_active
-                                && !ms.benchmark_active
-                                && widgets::primary_btn(ui, p, "Install Built-in", true).clicked()
-                            {
-                                let target_id = if ai.missing_selected
-                                    && local_llm::find_catalog_entry(resolved_builtin_model_id(view))
-                                        .is_some()
-                                {
-                                    resolved_builtin_model_id(view).to_owned()
-                                } else {
-                                    "qwen2.5-1.5b".into()
-                                };
-                                actions.push(UiAction::InstallLocalLlm(target_id));
-                            }
                         },
                     );
                     if let Some(err) = st.last_error.as_deref().filter(|s| !s.is_empty()) {
@@ -6674,64 +6698,10 @@ fn render_appearance(
                         let inner_w = ui.available_width().max(180.0);
                         ui.set_width(inner_w);
                         let btns_w = 4.0 * 30.0 + 3.0 * 6.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let (j_rect, j_resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
-                            j_resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
-                                    true,
-                                    format!("{} · Toggle all Shader Jewels", view.settings.theme.label()),
-                                )
-                            });
-                            widgets::paint_shader_jewel(
-                                ui.painter(),
-                                j_rect,
-                                view.settings.theme,
-                                true,
-                                j_resp.hovered(),
-                                p,
-                            );
-                            if j_resp.has_focus() {
-                                ui.painter().rect_stroke(
-                                    j_rect.expand(2.0),
-                                    CornerRadius::same(9),
-                                    Stroke::new(2.0_f32, p.accent),
-                                    StrokeKind::Outside,
-                                );
-                            }
-                            if j_resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("{} · Toggle all Shader Jewels", view.settings.theme.label()))
-                                .clicked()
-                            {
-                                state.theme_deck_expanded = !state.theme_deck_expanded;
-                            }
-
-                            let info_w = (inner_w - 42.0 - btns_w - 18.0).max(60.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(info_w, 42.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.add_space(3.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(view.settings.theme.label())
-                                                .size(13.5)
-                                                .strong()
-                                                .color(p.fg),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(meta_line).size(11.5).color(p.muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-
+                        let stack_deck_actions = inner_w < 260.0;
+                        let mut toggle_deck_expanded = false;
+                        let deck_expanded = state.theme_deck_expanded;
+                        let mut render_deck_actions = |ui: &mut Ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if widgets::icon_action_btn(
                                 ui,
@@ -6785,7 +6755,7 @@ fn render_appearance(
                                 );
                                 actions.push(UiAction::SetTheme(picked));
                             }
-                            let grid_lbl = if state.theme_deck_expanded {
+                            let grid_lbl = if deck_expanded {
                                 "Hide all 24 Shader Jewels"
                             } else {
                                 "Show all 24 Shader Jewels"
@@ -6795,22 +6765,97 @@ fn render_appearance(
                                 p,
                                 widgets::Icon::Grid,
                                 grid_lbl,
-                                state.theme_deck_expanded,
+                                deck_expanded,
                                 vec2(28.0, 28.0),
                             )
                             .clicked()
                             {
+                                toggle_deck_expanded = true;
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (j_rect, j_resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
+                            j_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    format!("{} · Toggle all Shader Jewels", view.settings.theme.label()),
+                                )
+                            });
+                            widgets::paint_shader_jewel(
+                                ui.painter(),
+                                j_rect,
+                                view.settings.theme,
+                                true,
+                                j_resp.hovered(),
+                                p,
+                            );
+                            if j_resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    j_rect.expand(2.0),
+                                    CornerRadius::same(9),
+                                    Stroke::new(2.0_f32, p.accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            if j_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("{} · Toggle all Shader Jewels", view.settings.theme.label()))
+                                .clicked()
+                            {
                                 state.theme_deck_expanded = !state.theme_deck_expanded;
                             }
+
+                            let info_w = if stack_deck_actions {
+                                (inner_w - 42.0 - 10.0).max(80.0)
+                            } else {
+                                (inner_w - 42.0 - btns_w - 18.0).max(60.0)
+                            };
+                            ui.allocate_ui_with_layout(
+                                vec2(info_w, 42.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(view.settings.theme.label())
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(meta_line).size(11.5).color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+
+                            if !stack_deck_actions {
+                                render_deck_actions(ui);
+                            }
                         });
+                        if stack_deck_actions {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                render_deck_actions(ui);
+                            });
+                        }
+                        if toggle_deck_expanded {
+                            state.theme_deck_expanded = !state.theme_deck_expanded;
+                        }
                     });
 
-                // Expandable 6x3 pure-icon Shader Jewel drawer
+                // Expandable responsive pure-icon Shader Jewel drawer
                 if state.theme_deck_expanded {
                     ui.add_space(10.0);
                     let avail = ui.available_width();
-                    let cols: usize = 6;
                     let gap = 6.0_f32;
+                    let cols = ((avail + gap) / (38.0 + gap)).floor().clamp(3.0, 6.0) as usize;
                     let tile_size = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
                         .floor()
                         .clamp(38.0, 56.0);
@@ -7490,11 +7535,17 @@ fn render_prompt_lab_targets_card(
 
         if view.settings.prompt_engine == PromptProvider::Local {
             ui.add_space(6.0);
+            let default_lbl = if crate::engine::uses_builtin_local_ai(view.settings) {
+                "Use active Built-in local AI"
+            } else {
+                "Use default Ollama model"
+            };
             render_provider_local_model_row(
                 ui,
                 p,
                 "settings_engine_local_model",
                 "Local model for writing",
+                default_lbl,
                 &view.settings.engine_local_model,
                 view.models,
                 |m| actions.push(UiAction::SetEngineLocalModel(m)),
@@ -7552,11 +7603,17 @@ fn render_prompt_lab_targets_card(
 
         if view.settings.prompt_judge == PromptProvider::Local {
             ui.add_space(6.0);
+            let default_lbl = if crate::engine::uses_builtin_local_ai(view.settings) {
+                "Use active Built-in local AI"
+            } else {
+                "Use default Ollama model"
+            };
             render_provider_local_model_row(
                 ui,
                 p,
                 "settings_judge_local_model",
                 "Local model for checking",
+                default_lbl,
                 &view.settings.judge_local_model,
                 view.models,
                 |m| actions.push(UiAction::SetJudgeLocalModel(m)),
@@ -7904,6 +7961,7 @@ fn render_provider_local_model_row(
     p: &Palette,
     id: &str,
     label: &str,
+    default_label: &str,
     current: &str,
     models: &[String],
     mut on_change: impl FnMut(String),
@@ -7911,14 +7969,14 @@ fn render_provider_local_model_row(
     setting_row(ui, p, label, None, |ui| {
         let mut selected = current.to_owned();
         let display = if selected.is_empty() {
-            "Use default Ollama model".to_owned()
+            default_label.to_owned()
         } else {
             selected.clone()
         };
         let mut changed = false;
-        widgets::bounded_combo(ui, id, &display, Some(&display), 190.0, |ui| {
+        widgets::bounded_combo(ui, id, &display, Some(&display), 230.0, |ui| {
             if ui
-                .selectable_value(&mut selected, String::new(), "Use default Ollama model")
+                .selectable_value(&mut selected, String::new(), default_label)
                 .changed()
             {
                 changed = true;
@@ -8440,9 +8498,9 @@ pub fn render_hotkey_modal(
             }
         });
 
-    let modal_w = (screen.width() - 48.0).clamp(320.0, 440.0);
+    let modal_w = (screen.width() - 64.0).clamp(236.0, 440.0);
     let modal_max_h = (screen.height() - 24.0).max(240.0);
-    let modal_scroll_h = (screen.height() - 280.0).clamp(130.0, 320.0);
+    let modal_scroll_h = (screen.height() - 280.0).clamp(76.0, 320.0);
     let modal_title = match state.target {
         crate::settings_bridge::HotkeySlot::CleanDictation => "Change Dictate, Clean & Paste hotkey",
         _ => "Change Dictate & Paste hotkey",
@@ -8536,14 +8594,16 @@ pub fn render_hotkey_modal(
                     "clear" => p.green,
                     _ => p.muted,
                 };
+                let banner_fill = blend(p.surface, warn_col, 0.14);
+                let banner_fg = Palette::ensure_text_aa(warn_col, banner_fill, p.fg);
                 Frame::default()
-                    .fill(blend(p.surface, warn_col, 0.14))
+                    .fill(banner_fill)
                     .stroke(Stroke::new(1.0_f32, warn_col.gamma_multiply(0.6)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(&state.warning_message).size(12.5).color(warn_col));
+                        ui.label(RichText::new(&state.warning_message).size(12.5).color(banner_fg));
                         if state.warning_level == "warning" {
                             ui.add_space(4.0);
                             ui.checkbox(
@@ -14279,5 +14339,33 @@ mod tests {
             },
         );
         assert_eq!(sa_ctx.memory(|m| m.focused()), Some(sa_opener));
+    }
+
+    #[test]
+    fn f12_s4_settings_search_covers_all_24_themes_and_distinct_integration_targets() {
+        for theme in ThemeId::ALL {
+            let q = theme.label().to_lowercase();
+            let hits = search_settings_entries(&q, false);
+            assert!(
+                hits.iter().any(|e| e.target_key == "appearance.theme"),
+                "theme {:?} must match appearance.theme in SETTINGS_SEARCH_INDEX",
+                theme.label()
+            );
+        }
+        let tb = search_settings_entries("toolbox", false);
+        assert!(
+            tb.iter().any(|e| e.target_key == "integrations.toolbox"),
+            "toolbox search must target integrations.toolbox"
+        );
+        let al = search_settings_entries("auto-learn", false);
+        assert!(
+            al.iter().any(|e| e.target_key == "integrations.autolearn"),
+            "auto-learn search must target integrations.autolearn"
+        );
+        let vibe = search_settings_entries("vibe coding", false);
+        assert!(
+            vibe.iter().any(|e| e.target_key == "integrations.vibe"),
+            "vibe coding search must target integrations.vibe"
+        );
     }
 }

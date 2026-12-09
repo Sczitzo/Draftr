@@ -110,21 +110,34 @@ pub fn render_help(
 ) {
     let avail_w = ui.available_width().max(220.0);
 
-    // Header + search filter
+    // Header + search filter (2-slot L->R without Frame inside right_to_left)
     if avail_w >= 520.0 {
+        let search_w = 260.0_f32;
+        let left_w = (avail_w - search_w - 8.0).max(140.0);
         ui.horizontal(|ui| {
-            widgets::page_title(ui, p, "Help & Tour");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::search_box(
-                    ui,
-                    p,
-                    &mut state.search,
-                    "Search features or shortcuts…",
-                    Some(crate::ui::HELP_SEARCH_ID),
-                    "Clear search",
-                    Some(260.0),
-                );
-            });
+            ui.allocate_ui_with_layout(
+                vec2(left_w, 34.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(left_w);
+                    widgets::page_title(ui, p, "Help & Tour");
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(search_w, 34.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    widgets::search_box(
+                        ui,
+                        p,
+                        &mut state.search,
+                        "Search features or shortcuts…",
+                        Some(crate::ui::HELP_SEARCH_ID),
+                        "Clear search",
+                        Some(search_w),
+                    );
+                },
+            );
         });
     } else {
         if view.settings.layout != crate::theme::LayoutId::Compact {

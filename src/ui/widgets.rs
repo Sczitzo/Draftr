@@ -3367,6 +3367,7 @@ pub fn bounded_combo<R>(
             ui.set_width(box_w);
             let inner = ComboBox::from_id_salt(id)
                 .width(box_w)
+                .height(260.0)
                 .truncate()
                 .selected_text(selected_text)
                 .show_ui(ui, add_contents);

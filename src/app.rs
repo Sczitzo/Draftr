@@ -6305,17 +6305,6 @@ impl DraftrApp {
                 }
                 UiAction::OpenBugReport | UiAction::OpenCrashReport => {
                     let is_crash = matches!(action, UiAction::OpenCrashReport);
-                    if is_crash {
-                        if let Some(crash) = self.pending_crash.take() {
-                            if !self.preview() {
-                                crate::diagnostics::mark_crash_seen(
-                                    &storage::data_dir(),
-                                    &crash.stamp,
-                                );
-                                self.diagnostics_disk_dirty = true;
-                            }
-                        }
-                    }
                     let ctx_diag = self.build_diagnostic_context(true);
                     let kind = if is_crash {
                         crate::diagnostics::IssueKind::Crash
@@ -6328,7 +6317,17 @@ impl DraftrApp {
                     } else {
                         let copy_res = self.copy_diagnostics_report(report);
                         let url = crate::diagnostics::build_github_issue_url(kind, &ctx_diag);
-                        match crate::diagnostics::open_approved_github_url(&url) {
+                        let open_res = crate::diagnostics::open_approved_github_url(&url);
+                        if is_crash && (open_res.is_ok() || copy_res.is_ok()) {
+                            if let Some(crash) = self.pending_crash.take() {
+                                crate::diagnostics::mark_crash_seen(
+                                    &storage::data_dir(),
+                                    &crash.stamp,
+                                );
+                                self.diagnostics_disk_dirty = true;
+                            }
+                        }
+                        match open_res {
                             Ok(()) => match copy_res {
                                 Ok(()) => self.toast(
                                     "Opened GitHub — redacted diagnostics copied to clipboard",
@@ -6389,6 +6388,14 @@ impl DraftrApp {
                     self.settings.auto_check_updates = v;
                 }
                 UiAction::OpenWhatsNew => {
+                    let opener = ctx.memory(|m| m.focused());
+                    ctx.data_mut(|d| {
+                        if let Some(id) = opener {
+                            d.insert_temp(egui::Id::new("whats_new_opener_id"), id);
+                        } else {
+                            d.remove::<egui::Id>(egui::Id::new("whats_new_opener_id"));
+                        }
+                    });
                     self.whats_new_slide = 0;
                     self.show_whats_new = true;
                 }
@@ -9371,8 +9378,34 @@ impl DraftrApp {
                 self.last_layout = layout;
                 self.last_min_size_key = zoom_settled.then_some(min_key);
             } else if zoom_settled && self.last_min_size_key != Some(min_key) {
+                let prev_ppp = self
+                    .last_min_size_key
+                    .map(|(_, _, bits, _)| f32::from_bits(bits));
+                let cur_ppp = ctx.pixels_per_point();
                 let min_size = effective_app_min_inner_size(layout, dictation_only, monitor_size);
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
+                if self.screenshot.is_none() && self.ui_check.is_none() && monitor_size.is_some() {
+                    let cur = ctx.screen_rect().size();
+                    if cur.x.is_finite() && cur.y.is_finite() && cur.x > 0.0 && cur.y > 0.0 {
+                        if cur.x < min_size.x || cur.y < min_size.y {
+                            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+                                cur.x.max(min_size.x),
+                                cur.y.max(min_size.y),
+                            )));
+                        } else if layout == LayoutId::Compact
+                            && prev_ppp.is_some_and(|p| cur_ppp < p - 1e-4)
+                        {
+                            let target_w =
+                                LayoutId::Compact.default_inner_size()[0].max(min_size.x);
+                            if cur.x > target_w + 1.0 {
+                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+                                    target_w,
+                                    cur.y.max(min_size.y),
+                                )));
+                            }
+                        }
+                    }
+                }
                 self.last_min_size_key = Some(min_key);
             }
         } else if layout != self.last_layout {
@@ -12073,13 +12106,13 @@ impl DraftrApp {
 
         let show_walkthrough = !self.settings.dictation_only
             && crate::release_notes::has_release_walkthrough(entry.version);
-        let win_w = (screen.width() - 32.0).clamp(280.0, 520.0);
+        let win_w = (screen.width() - 48.0).clamp(240.0, 520.0);
         let footer_reserve = if show_walkthrough && win_w < 460.0 {
             212.0
         } else {
             165.0
         };
-        let scroll_max_h = (screen.height() - footer_reserve).clamp(115.0, 390.0);
+        let scroll_max_h = (screen.height() - footer_reserve).clamp(82.0, 390.0);
         let spotlight = crate::release_notes::spotlight_for(entry.version, self.whats_new_slide);
         let item = &entry.highlights[self.whats_new_slide];
         let cta_label_opt: Option<&str> = match spotlight.target {
@@ -12115,47 +12148,59 @@ impl DraftrApp {
                     .inner_margin(Margin::same(16)),
             )
             .show(ctx, |ui| {
-                let inner_w = (win_w - 32.0).max(240.0);
+                ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+                let inner_w = (win_w - 32.0).max(208.0);
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
 
-                // Header row (pinned above ScrollArea, no Frame inside right_to_left)
+                // Header row (pinned above ScrollArea, title bounded before Close X)
                 ui.horizontal(|ui| {
-                    let (ic_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                    ui::widgets::draw_icon(
+                    let close_slot_w = 28.0_f32;
+                    let left_w = (inner_w - close_slot_w - 6.0).max(140.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(left_w);
+                            let (ic_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                            ui::widgets::draw_icon(
+                                ui.painter(),
+                                ic_r,
+                                ui::widgets::Icon::Sparkle,
+                                p.accent,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("What's new in Draftr")
+                                        .size(if inner_w < 290.0 { 15.0 } else { 18.0 })
+                                        .strong()
+                                        .color(p.fg),
+                                )
+                                .truncate(),
+                            );
+                            if inner_w >= 290.0 {
+                                ui::widgets::badge(
+                                    ui,
+                                    p,
+                                    &format!("v{}", entry.version),
+                                    Some(p.accent),
+                                );
+                            }
+                        },
+                    );
+                    let (xr, xresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    ui::widgets::draw_close_x(
                         ui.painter(),
-                        ic_r,
-                        ui::widgets::Icon::Sparkle,
-                        p.accent,
+                        xr,
+                        if xresp.hovered() { p.fg } else { p.muted },
                     );
-                    ui.label(
-                        RichText::new("What's new in Draftr")
-                            .size(18.0)
-                            .strong()
-                            .color(p.fg),
-                    );
-                    ui::widgets::badge(
-                        ui,
-                        p,
-                        &format!("v{}", entry.version),
-                        Some(p.accent),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (xr, xresp) =
-                            ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                        ui::widgets::draw_close_x(
-                            ui.painter(),
-                            xr,
-                            if xresp.hovered() { p.fg } else { p.muted },
-                        );
-                        if xresp
-                            .on_hover_text("Close")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            dismiss = true;
-                        }
-                    });
+                    if xresp
+                        .on_hover_text("Close")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        dismiss = true;
+                    }
                 });
 
                 ui.add_space(10.0);
@@ -12219,11 +12264,19 @@ impl DraftrApp {
                                     let active = idx == self.whats_new_slide;
                                     let dot_w = if active { 20.0 } else { 8.0 };
                                     let (dr, dresp) = ui.allocate_exact_size(vec2(dot_w, 18.0), Sense::click());
+                                    dresp.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::RadioButton,
+                                            true,
+                                            active,
+                                            format!("Highlight {} of {}", idx + 1, slide_count),
+                                        )
+                                    });
                                     let pill_r = egui::Rect::from_center_size(dr.center(), vec2(dot_w, 7.0));
                                     ui.painter().rect_filled(
                                         pill_r,
                                         CornerRadius::same(4),
-                                        if active { p.accent } else { p.line },
+                                        if active { p.accent } else { p.segmented_track_stroke() },
                                     );
                                     if dresp
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -12346,6 +12399,14 @@ impl DraftrApp {
 
         if dismiss {
             self.dismiss_whats_new();
+            let opener = ctx.data_mut(|d| {
+                let id = d.get_temp::<egui::Id>(egui::Id::new("whats_new_opener_id"));
+                d.remove::<egui::Id>(egui::Id::new("whats_new_opener_id"));
+                id
+            });
+            if let Some(id) = opener {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
         }
     }
 
@@ -14165,13 +14226,16 @@ impl DraftrApp {
         }
 
         let mut picked: Option<PCmd> = None;
-        let palette_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 480.0);
+        let screen = ctx.screen_rect();
+        let palette_w = (screen.width() - 36.0).clamp(260.0, 480.0);
+        let top_off = (screen.height() * 0.10).clamp(18.0, 72.0);
+        let scroll_h = (screen.height() - top_off - 88.0).clamp(110.0, 300.0);
         let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
         egui::Window::new("Command Palette")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .anchor(Align2::CENTER_TOP, vec2(0.0, 72.0))
+            .anchor(Align2::CENTER_TOP, vec2(0.0, top_off))
             .default_width(palette_w)
             .min_width(palette_w)
             .max_width(palette_w)
@@ -14198,7 +14262,7 @@ impl DraftrApp {
                 if filtered.is_empty() {
                     ui.label(RichText::new("No matching commands or items").size(12.5).color(p.muted));
                 } else {
-                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(scroll_h).show(ui, |ui| {
                         for (row_idx, (kind, label, cmd)) in filtered.iter().enumerate() {
                             let selected = row_idx == self.palette_selected;
                             let fill = if selected {
@@ -26157,6 +26221,111 @@ mod close_policy_tests {
         assert!(
             !app_text.contains("Creator Mode"),
             "Unwired Creator Mode toggle must be hidden from Appearance"
+        );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn f12_s4_zoom_inner_size_growth_and_prompt_lab_builtin_label() {
+        use eframe::egui::{self, RawInput, ViewportCommand};
+
+        let path = test_profile("f12_s4_zoom");
+        let mut app = make_test_app_on_page(&path, super::Page::Settings);
+        app.settings.layout = crate::theme::LayoutId::Desk;
+        app.last_layout = crate::theme::LayoutId::Desk;
+        app.settings.zoom = 1.0;
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+
+        let make_raw = |scr: egui::Vec2, mon: egui::Vec2| {
+            let mut raw = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), scr)),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .monitor_size = Some(mon);
+            raw
+        };
+
+        // Frame 1: establish 800x600 screen_rect at zoom 1.0 on 1920x1080 monitor.
+        let _ = ctx.run(make_raw(egui::vec2(800.0, 600.0), egui::vec2(1920.0, 1080.0)), |ctx| {
+            app.apply_settings(ctx);
+        });
+        // Frame 2: bump zoom to 1.6 (queues set_zoom_factor(1.6)).
+        app.settings.zoom = 1.6;
+        let _ = ctx.run(make_raw(egui::vec2(800.0, 600.0), egui::vec2(1920.0, 1080.0)), |ctx| {
+            app.apply_settings(ctx);
+        });
+        // Frame 3: zoom settles at 1.6 -> egui scales 800x600 -> 500x375 (< 760x560 min_size),
+        // emitting both MinInnerSize and InnerSize growth.
+        let out = ctx.run(make_raw(egui::vec2(500.0, 375.0), egui::vec2(1200.0, 675.0)), |ctx| {
+            app.apply_settings(ctx);
+        });
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        let has_min = cmds
+            .iter()
+            .any(|cmd| matches!(cmd, ViewportCommand::MinInnerSize(sz) if (sz.x - 760.0).abs() < 1.0));
+        let has_grow = cmds.iter().any(|cmd| {
+            matches!(cmd, ViewportCommand::InnerSize(sz) if sz.x >= 760.0 && sz.y >= 560.0)
+        });
+        assert!(
+            has_min && has_grow,
+            "160% zoom must emit MinInnerSize and InnerSize growth: {cmds:?}"
+        );
+
+        // Compact zoom-down re-clamps width back to Compact default (480 pt).
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.last_layout = crate::theme::LayoutId::Compact;
+        app.last_min_size_key = None;
+        let _ = ctx.run(make_raw(egui::vec2(600.0, 760.0), egui::vec2(1200.0, 675.0)), |ctx| {
+            app.apply_settings(ctx);
+        });
+        app.settings.zoom = 1.0;
+        let _ = ctx.run(make_raw(egui::vec2(600.0, 760.0), egui::vec2(1200.0, 675.0)), |ctx| {
+            app.apply_settings(ctx);
+        });
+        let out_down = ctx.run(make_raw(egui::vec2(600.0, 760.0), egui::vec2(1920.0, 1080.0)), |ctx| {
+            app.apply_settings(ctx);
+        });
+        let down_cmds = &out_down.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            down_cmds.iter().any(|cmd| matches!(cmd, ViewportCommand::InnerSize(sz) if (sz.x - 480.0).abs() < 1.0)),
+            "Compact zoom-down must re-clamp width back to 480: {down_cmds:?}"
+        );
+
+        // Prompt Lab local model dropdown adapts to active Built-in Local AI.
+        app.settings.local_ai_backend = crate::storage::LocalAiBackend::BuiltIn;
+        app.settings.prompt_engine = crate::storage::PromptProvider::Local;
+        app.settings.engine_local_model.clear();
+        app.settings_ui.section = crate::ui::SettingsSection::PromptLab;
+        let lab_out = ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(960.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = app.settings.theme.palette();
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        let lab_text: String = lab_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            lab_text.contains("Use active Built-in local AI"),
+            "Prompt Lab dropdown must reflect active Built-in local AI: {lab_text}"
         );
 
         remove_test_profile(&path);

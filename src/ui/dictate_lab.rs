@@ -1302,7 +1302,8 @@ pub fn render_mic_quiz_modal(
     }
 
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 32.0).clamp(280.0, 468.0);
+    let modal_w = (screen.width() - 56.0).clamp(236.0, 468.0);
+    let body_max_h = (screen.height() - 110.0).clamp(150.0, 480.0);
 
     // Dimmed full-screen backdrop
     egui::Area::new(egui::Id::new("draftr_mic_quiz_backdrop"))
@@ -1310,8 +1311,11 @@ pub fn render_mic_quiz_modal(
         .fixed_pos(screen.min)
         .interactable(true)
         .show(ctx, |ui| {
-            let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter().rect_filled(bg_rect, CornerRadius::ZERO, p.spotlight_scrim());
+            if bg_resp.clicked() {
+                actions.push(UiAction::MicQuizClose);
+            }
         });
 
     let live_rms = mic_quiz_live_rms(quiz, view.levels);
@@ -1380,21 +1384,30 @@ pub fn render_mic_quiz_modal(
                     ui.add_space(10.0);
 
                     if let Some(err) = quiz.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let fill = blend(p.surface, p.rec, 0.14);
+                        let err_fg = Palette::ensure_text_aa(p.rec, fill, p.fg);
                         Frame::default()
-                            .fill(blend(p.surface, p.rec, 0.14))
+                            .fill(fill)
                             .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.rec, 0.55)))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(10, 7))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.add(
-                                    egui::Label::new(RichText::new(err).size(12.0).color(p.rec))
+                                    egui::Label::new(RichText::new(err).size(12.0).color(err_fg))
                                         .wrap(),
                                 );
                             });
                         ui.add_space(10.0);
                     }
 
+                    egui::ScrollArea::vertical()
+                        .id_salt("draftr_mic_quiz_scroll")
+                        .min_scrolled_height(body_max_h.min(380.0))
+                        .max_height(body_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(modal_w);
                     match quiz.step {
                             MicQuizStep::NoiseFloor => {
                                 ui.label(
@@ -1693,6 +1706,7 @@ pub fn render_mic_quiz_modal(
                                 });
                             }
                         }
+                    });
                 });
         });
 }

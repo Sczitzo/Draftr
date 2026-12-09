@@ -1222,6 +1222,7 @@ mod tests {
             let track_stroke = p.segmented_track_stroke();
             let track_bg_cr = contrast_ratio(track_stroke, p.bg);
             let track_nav_cr = contrast_ratio(track_stroke, p.nav);
+            let track_sf_cr = contrast_ratio(track_stroke, p.surface);
             assert!(inactive_tab_cr >= 4.5, "{name}: inactive tab fg vs nav = {inactive_tab_cr:.2} (< 4.5)");
             assert!(inactive_ico_cr >= 3.0, "{name}: inactive tab icon vs nav = {inactive_ico_cr:.2} (< 3.0)");
             assert!(active_tab_cr >= 4.5, "{name}: active tab fg vs surface2 = {active_tab_cr:.2} (< 4.5)");
@@ -1230,6 +1231,18 @@ mod tests {
             assert!(chip_sf2_cr >= 4.5, "{name}: AI chip fg vs surface2 = {chip_sf2_cr:.2} (< 4.5)");
             assert!(track_bg_cr >= 3.0, "{name}: track stroke vs bg = {track_bg_cr:.2} (< 3.0)");
             assert!(track_nav_cr >= 3.0, "{name}: track stroke vs nav = {track_nav_cr:.2} (< 3.0)");
+            assert!(track_sf_cr >= 3.0, "{name}: track stroke vs surface = {track_sf_cr:.2} (< 3.0)");
+
+            // Modal alert banners (0.14-blended tint on surface) must meet WCAG AA via ensure_text_aa.
+            for (kind, tint) in [("rec", p.rec), ("amber", p.amber), ("green", p.green)] {
+                let banner_bg = blend(p.surface, tint, 0.14);
+                let banner_fg = Palette::ensure_text_aa(tint, banner_bg, p.fg);
+                let cr = contrast_ratio(banner_fg, banner_bg);
+                assert!(
+                    cr >= 4.5,
+                    "{name}: modal {kind} banner fg vs fill = {cr:.2} (< 4.5)"
+                );
+            }
 
             for (tag_label, is_you, slot) in [
                 ("thread_you", true, 0u8),
