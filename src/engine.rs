@@ -5673,10 +5673,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
 }
 
 fn spawn_vibe_index_refresh(core: &Arc<Core>) {
-    core.vibe_index_dirty.store(true, Ordering::Release);
+    core.vibe_index_dirty.store(true, Ordering::SeqCst);
     if core
         .vibe_indexing
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return;
@@ -5685,31 +5685,43 @@ fn spawn_vibe_index_refresh(core: &Arc<Core>) {
     let spawn_res = std::thread::Builder::new()
         .name("vibe-code-index".into())
         .spawn(move || {
-            struct Guard(Arc<Core>);
+            struct Guard(Arc<Core>, bool);
             impl Drop for Guard {
                 fn drop(&mut self) {
-                    self.0.vibe_indexing.store(false, Ordering::Release);
+                    if self.1 {
+                        self.0.vibe_indexing.store(false, Ordering::SeqCst);
+                    }
                 }
             }
-            let _guard = Guard(c.clone());
+            let mut guard = Guard(c.clone(), true);
             loop {
                 c.vibe_index_dirty.store(false, Ordering::SeqCst);
                 let roots = c.settings().vibe_coding_roots;
                 let built = crate::vibe_code::WorkspaceCodeIndex::build_from_strings(&roots);
                 *c.vibe_index.lock().unwrap() = Arc::new(built);
                 c.repaint();
-                if !c.vibe_index_dirty.load(Ordering::Acquire) {
-                    break;
+                if c.vibe_index_dirty.load(Ordering::SeqCst) {
+                    continue;
                 }
+                c.vibe_indexing.store(false, Ordering::SeqCst);
+                if c.vibe_index_dirty.load(Ordering::SeqCst)
+                    && c.vibe_indexing
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                guard.1 = false;
+                break;
             }
         });
     if spawn_res.is_err() {
-        core.vibe_indexing.store(false, Ordering::Release);
+        core.vibe_indexing.store(false, Ordering::SeqCst);
     }
 }
 
 fn spawn_toolbox_index_refresh(core: &Arc<Core>) {
-    core.toolbox_index_dirty.store(true, Ordering::Release);
+    core.toolbox_index_dirty.store(true, Ordering::SeqCst);
     let s = core.settings();
     if !s.effective_toolbox() {
         *core.toolbox_index.lock().unwrap() = Arc::new(crate::toolbox::ToolboxIndex::default());
@@ -5718,7 +5730,7 @@ fn spawn_toolbox_index_refresh(core: &Arc<Core>) {
     }
     if core
         .toolbox_indexing
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return;
@@ -5727,13 +5739,15 @@ fn spawn_toolbox_index_refresh(core: &Arc<Core>) {
     let spawn_res = std::thread::Builder::new()
         .name("toolbox-index".into())
         .spawn(move || {
-            struct Guard(Arc<Core>);
+            struct Guard(Arc<Core>, bool);
             impl Drop for Guard {
                 fn drop(&mut self) {
-                    self.0.toolbox_indexing.store(false, Ordering::Release);
+                    if self.1 {
+                        self.0.toolbox_indexing.store(false, Ordering::SeqCst);
+                    }
                 }
             }
-            let _guard = Guard(c.clone());
+            let mut guard = Guard(c.clone(), true);
             loop {
                 c.toolbox_index_dirty.store(false, Ordering::SeqCst);
                 let cur = c.settings();
@@ -5751,13 +5765,23 @@ fn spawn_toolbox_index_refresh(core: &Arc<Core>) {
                     }
                     c.repaint();
                 }
-                if !c.toolbox_index_dirty.load(Ordering::Acquire) {
-                    break;
+                if c.toolbox_index_dirty.load(Ordering::SeqCst) {
+                    continue;
                 }
+                c.toolbox_indexing.store(false, Ordering::SeqCst);
+                if c.toolbox_index_dirty.load(Ordering::SeqCst)
+                    && c.toolbox_indexing
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                guard.1 = false;
+                break;
             }
         });
     if spawn_res.is_err() {
-        core.toolbox_indexing.store(false, Ordering::Release);
+        core.toolbox_indexing.store(false, Ordering::SeqCst);
     }
 }
 

@@ -3205,6 +3205,43 @@ impl DraftrApp {
         self.mic_quiz_monitor = None;
     }
 
+    fn sync_mic_quiz(&mut self, ctx: &egui::Context, dt_secs: f32) {
+        if self.mic_quiz.open
+            && (self.core.phase() != Phase::Idle
+                || self.snap.phase != Phase::Idle
+                || self.meeting_ui.active)
+        {
+            self.mic_quiz.open = false;
+            self.mic_quiz.sampling = false;
+            self.stop_mic_quiz_monitor();
+        } else if self.mic_quiz.open && self.mic_quiz.sampling {
+            let live_rms = if self.preview() {
+                0.014
+            } else {
+                self.mic_quiz_monitor
+                    .as_ref()
+                    .map_or(0.0, audio::MicLevelMonitor::level)
+            };
+            self.mic_quiz.push_rms_sample(live_rms, dt_secs);
+            if !self.mic_quiz.sampling {
+                self.stop_mic_quiz_monitor();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
+        } else if self.mic_quiz_monitor.is_some() {
+            self.stop_mic_quiz_monitor();
+        }
+    }
+
+    fn sync_capture_paused(&mut self, ctx: &egui::Context) {
+        let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let should_pause_capture = self.show_mode_picker
+            || (self.hotkey_modal.open && (window_focused || self.hotkey_modal.controller_mode));
+        self.core
+            .capture_paused
+            .store(should_pause_capture, Ordering::Release);
+    }
+
     fn cancel_hotkey_modal(&mut self) {
         self.hotkey_lease = None;
         *self.core.controller_capture.lock().unwrap() = None;
@@ -8633,7 +8670,6 @@ impl DraftrApp {
                 UiAction::UnloadLocalAiNow => {
                     if self.benchmarker.is_active() {
                         self.benchmarker.cancel();
-                        self.core.benchmark_active.store(false, Ordering::Relaxed);
                         self.invalidate_model_cache();
                     }
                     self.cancel_tone_comparison();
@@ -15200,7 +15236,8 @@ impl eframe::App for DraftrApp {
                         self.data_changed_retry = None;
                     }
                     Err(msg) => {
-                        let is_parse = msg.contains("Could not parse");
+                        let is_parse = msg.contains("Could not parse")
+                            || msg.contains("is invalid JSON");
                         if !is_parse && prev_attempt < 3 {
                             self.data_changed_retry = Some((
                                 prev_attempt + 1,
@@ -15212,6 +15249,9 @@ impl eframe::App for DraftrApp {
                         }
                     }
                 }
+            }
+            if let Some((_, next_at)) = self.data_changed_retry {
+                ctx.request_repaint_after(next_at.saturating_duration_since(Instant::now()));
             }
         }
 
@@ -15276,38 +15316,8 @@ impl eframe::App for DraftrApp {
 
         // Feed live RMS level to Mic Quiz while sampling, and immediately release hardware mic
         // if dictation or meeting recording starts.
-        if self.mic_quiz.open
-            && (self.core.phase() != Phase::Idle
-                || self.snap.phase != Phase::Idle
-                || self.meeting_ui.active)
-        {
-            self.mic_quiz.open = false;
-            self.mic_quiz.sampling = false;
-            self.stop_mic_quiz_monitor();
-        } else if self.mic_quiz.open && self.mic_quiz.sampling {
-            let live_rms = if self.preview() {
-                0.014
-            } else {
-                self.mic_quiz_monitor
-                    .as_ref()
-                    .map_or(0.0, audio::MicLevelMonitor::level)
-            };
-            self.mic_quiz.push_rms_sample(live_rms, dt_secs);
-            if !self.mic_quiz.sampling {
-                self.stop_mic_quiz_monitor();
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(33));
-            }
-        } else if self.mic_quiz_monitor.is_some() {
-            self.stop_mic_quiz_monitor();
-        }
-
-        let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        let should_pause_capture = self.show_mode_picker
-            || (self.hotkey_modal.open && (window_focused || self.hotkey_modal.controller_mode));
-        self.core
-            .capture_paused
-            .store(should_pause_capture, Ordering::Release);
+        self.sync_mic_quiz(ctx, dt_secs);
+        self.sync_capture_paused(ctx);
 
         self.core
             .benchmark_active
@@ -16385,6 +16395,7 @@ pub(crate) fn persist_settings_rmw_at(
         if desired.checklist_completed == baseline.checklist_completed {
             out.checklist_completed = disk.checklist_completed.clone();
         } else if disk.checklist_completed.iter().any(|id| id == "dict_or_snippet")
+            && !baseline.checklist_completed.iter().any(|id| id == "dict_or_snippet")
             && !out.checklist_completed.iter().any(|id| id == "dict_or_snippet")
         {
             out.checklist_completed.push("dict_or_snippet".into());
@@ -25846,6 +25857,17 @@ mod close_policy_tests {
             "explicit GUI snippet delete must win over disk"
         );
 
+        // 2b. Explicit GUI checklist reset clears "dict_or_snippet" instead of resurrecting it from disk.
+        gui_settings.checklist_completed = vec!["dict_or_snippet".into()];
+        super::persist_settings_rmw_at(&settings_path, &mut gui_settings, &mut gui_saved).unwrap();
+        assert!(gui_settings.checklist_completed.iter().any(|id| id == "dict_or_snippet"));
+        gui_settings.checklist_completed.clear();
+        super::persist_settings_rmw_at(&settings_path, &mut gui_settings, &mut gui_saved).unwrap();
+        assert!(
+            gui_settings.checklist_completed.is_empty(),
+            "ChecklistReset must clear dict_or_snippet instead of resurrecting it"
+        );
+
         // 3. ClearDrafts wipes retained, retained_ids, and lab_ui.last_undo, and models debounce cleanly.
         let path = test_profile("f12_s1_clear_and_debounce");
         let mut app = make_test_app(&path);
@@ -25929,19 +25951,11 @@ mod close_policy_tests {
         );
         app.benchmarker.set_active_for_test(false);
 
-        // 3. MicQuiz closes & stops sampling on recording start / meeting active / on_exit.
+        // 3. MicQuiz closes & stops sampling via real sync_mic_quiz when meeting/recording starts.
         app.mic_quiz.open = true;
         app.mic_quiz.sampling = true;
         app.meeting_ui.active = true;
-        if app.mic_quiz.open
-            && (app.core.phase() != crate::engine::Phase::Idle
-                || app.snap.phase != crate::engine::Phase::Idle
-                || app.meeting_ui.active)
-        {
-            app.mic_quiz.open = false;
-            app.mic_quiz.sampling = false;
-            app.stop_mic_quiz_monitor();
-        }
+        app.sync_mic_quiz(&ctx, 0.016);
         assert!(!app.mic_quiz.open && !app.mic_quiz.sampling);
 
         // 4. Rapid SetAssistantLiveVoice bumps lookup generation so stale threads cannot overwrite.
@@ -26022,7 +26036,7 @@ mod close_policy_tests {
             "acknowledged warning shortcut saves cleanly in preview"
         );
 
-        // 2. Focus loss unpauses capture_paused while modal remains open; re-focus pauses again.
+        // 2. Focus loss unpauses capture_paused via real sync_capture_paused while modal remains open.
         app.handle_actions(&ctx, vec![crate::ui::UiAction::OpenHotkeyPicker]);
         let mut unfocused_raw = RawInput::default();
         unfocused_raw
@@ -26031,12 +26045,7 @@ mod close_policy_tests {
             .or_default()
             .focused = Some(false);
         ctx.begin_pass(unfocused_raw);
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        let should_pause = app.show_mode_picker
-            || (app.hotkey_modal.open && (focused || app.hotkey_modal.controller_mode));
-        app.core
-            .capture_paused
-            .store(should_pause, std::sync::atomic::Ordering::Release);
+        app.sync_capture_paused(&ctx);
         let _ = ctx.end_pass();
         assert!(app.hotkey_modal.open);
         assert!(

@@ -117,9 +117,9 @@ fn secret_patterns() -> &'static [(Regex, &'static str)] {
                 "$1<user>",
             ),
             (
-                Regex::new(r#"(?:\\\\|(?:^|[\s"'=(])//)[^/\\\s"'<>|]+[/\\][^/\\\s"'<>|]+"#)
+                Regex::new(r#"(^|[\s"'=(])(?:\\\\|//)[^/\\\s"'<>|]+[/\\][^/\\\s"'<>|]+"#)
                     .expect("unc share regex"),
-                r"\\<host>\<share>",
+                r"$1\\<host>\<share>",
             ),
         ]
     })

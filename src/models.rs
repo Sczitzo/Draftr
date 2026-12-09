@@ -186,8 +186,8 @@ pub fn find_whisper_cli(settings: &Settings) -> Option<PathBuf> {
     if let Some(managed) = find_whisper_cli_in(&whisper_runtime_dir()) {
         return Some(managed);
     }
-    if !settings.whisper_cli.is_empty() {
-        let configured = PathBuf::from(&settings.whisper_cli);
+    if crate::speech::is_safe_custom_whisper_exe(&settings.whisper_cli) {
+        let configured = PathBuf::from(settings.whisper_cli.trim());
         if configured.is_file() {
             return Some(configured);
         }
@@ -3362,6 +3362,17 @@ mod tests {
             err.contains("SHA-256 verification failed"),
             "unexpected sha256 error: {err}"
         );
+
+        // 5. find_whisper_cli rejects custom UNC paths and non-.exe scripts.
+        let fake_bat = dir.join("payload.bat");
+        std::fs::write(&fake_bat, b"@echo off\r\n").unwrap();
+        let mut bad_s = Settings::default();
+        bad_s.whisper_cli = r"\\attacker\share\whisper-cli.exe".into();
+        if find_whisper_cli_in(&whisper_runtime_dir()).is_none() {
+            assert!(find_whisper_cli(&bad_s).is_none());
+            bad_s.whisper_cli = fake_bat.to_string_lossy().into_owned();
+            assert!(find_whisper_cli(&bad_s).is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

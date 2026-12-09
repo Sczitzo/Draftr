@@ -212,8 +212,8 @@ pub fn probe(s: &Settings) -> Result<String, String> {
     let cli_ok = || -> Result<String, String> {
         if is_safe_custom_whisper_exe(&s.whisper_cli)
             && is_safe_custom_speech_file(&s.whisper_model)
-            && Path::new(&s.whisper_cli).is_file()
-            && Path::new(&s.whisper_model).is_file()
+            && Path::new(s.whisper_cli.trim()).is_file()
+            && Path::new(s.whisper_model.trim()).is_file()
         {
             Ok("whisper.cpp".into())
         } else {
@@ -257,8 +257,8 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
         {
             return Err("no whisper.cpp program and model are set".to_string());
         }
-        let exe = PathBuf::from(&s.whisper_cli);
-        let model = PathBuf::from(&s.whisper_model);
+        let exe = PathBuf::from(s.whisper_cli.trim());
+        let model = PathBuf::from(s.whisper_model.trim());
         if exe.is_file() && model.is_file() {
             Ok(load_whisper_backend(
                 exe,
