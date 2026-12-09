@@ -49,6 +49,7 @@ mod transforms;
 mod tray;
 mod tts;
 mod ui;
+mod update_manifest;
 mod updater;
 mod vibe_code;
 mod voice_profile;

@@ -8062,7 +8062,13 @@ fn render_system_updates_card(
             }
             UpdatePhase::ReadyToApply { update, .. } => (
                 format!("Ready to install Draftr v{}", update.version),
-                "Verified and staged. Waiting for active work to finish before restarting.".to_owned(),
+                view.update_status
+                    .restart_block_reason
+                    .map(|reason| format!("Verified and staged. Waiting to restart: {reason}"))
+                    .unwrap_or_else(|| {
+                        "Verified and staged. Waiting for active work to finish before restarting."
+                            .to_owned()
+                    }),
                 false,
             ),
             UpdatePhase::Error(err) => ("Update failed".to_owned(), err.clone(), true),

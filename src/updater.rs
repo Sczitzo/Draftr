@@ -14,10 +14,12 @@
 //!   right before atomically swapping via Windows rename (`<exe>` -> `<exe>.old`,
 //!   `<exe>.new` -> `<exe>`), rolling back with retries on any failure.
 
-use base64::Engine;
+pub use crate::update_manifest::{
+    canonical_payload, companion_payload, is_symlink_or_reparse,
+    parse_manifest_bytes, sanitize_notes, verify_manifest_signature, SemVer, SignedManifest,
+    CLI_ASSET_NAME, EXE_ASSET_NAME, MAX_EXE_BYTES, MAX_MANIFEST_BYTES, UPDATE_PUBLIC_KEY_B64,
+};
 use ring::digest::{Context, SHA256};
-use ring::signature::{UnparsedPublicKey, ED25519};
-use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,88 +32,17 @@ pub const REPO_SLUG: &str = "Sczitzo/draftr";
 pub const ALLOWED_REPO_SLUGS: &[&str] = &[REPO_SLUG];
 const REPO_ID: &str = "1472242417";
 pub const MANIFEST_ASSET_NAME: &str = "update-manifest.json";
-pub const EXE_ASSET_NAME: &str = "Draftr.exe";
-pub const ALLOWED_EXE_ASSET_NAMES: &[&str] = &[EXE_ASSET_NAME];
-
-/// Base64-encoded 32-byte Ed25519 public key used to verify signed release manifests.
-/// Private signing key lives outside the repository.
-pub const UPDATE_PUBLIC_KEY_B64: &str = "9q484u2HNAx+XNPV0fyXm5rldUH+8Q2QR9fu1N4rFFM=";
 
 const MAX_API_BYTES: usize = 256 * 1024;
-const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-const MAX_NOTES_CHARS: usize = 160;
-const MIN_EXE_BYTES: u64 = 1024;
-const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct SemVer {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-}
-
-impl SemVer {
-    /// Parses a release tag or version string (`v1.2.3` or `1.2.3`), rejecting prereleases
-    /// and leading-zero components like `01.2.0`.
-    pub fn parse_tag(raw: &str) -> Option<Self> {
-        let s = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-        Self::parse_canonical(s)
-    }
-
-    /// Parses strictly canonical `MAJOR.MINOR.PATCH` (no leading `v`, no whitespace,
-    /// no leading zeros on multi-digit components).
-    pub fn parse_canonical(s: &str) -> Option<Self> {
-        let mut parts = s.split('.');
-        let major = parse_canonical_num(parts.next()?)?;
-        let minor = parse_canonical_num(parts.next()?)?;
-        let patch = parse_canonical_num(parts.next()?)?;
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Self { major, minor, patch })
-    }
-}
-
-fn parse_canonical_num(part: &str) -> Option<u64> {
-    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if part.len() > 1 && part.starts_with('0') {
-        return None;
-    }
-    part.parse::<u64>().ok()
-}
-
-pub fn sanitize_notes(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if ch.is_control() || ch.is_whitespace() {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-        if out.chars().count() >= MAX_NOTES_CHARS {
-            break;
-        }
-    }
-    out.trim().to_owned()
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SignedManifest {
-    pub version: String,
+#[derive(Clone, Debug)]
+pub struct CompanionUpdate {
     pub asset: String,
     pub sha256: String,
     pub size: u64,
     pub signature: String,
-    #[serde(default)]
-    pub notes: String,
+    pub download_url: String,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +54,24 @@ pub struct AvailableUpdate {
     pub signature: String,
     pub notes: String,
     pub download_url: String,
+    pub companion_cli: Option<CompanionUpdate>,
+}
+
+impl AvailableUpdate {
+    fn to_signed_manifest(&self) -> SignedManifest {
+        SignedManifest {
+            version: self.version.clone(),
+            asset: self.asset.clone(),
+            sha256: self.sha256.clone(),
+            size: self.size,
+            signature: self.signature.clone(),
+            notes: self.notes.clone(),
+            cli_asset: self.companion_cli.as_ref().map(|c| c.asset.clone()),
+            cli_sha256: self.companion_cli.as_ref().map(|c| c.sha256.clone()),
+            cli_size: self.companion_cli.as_ref().map(|c| c.size),
+            cli_signature: self.companion_cli.as_ref().map(|c| c.signature.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -148,11 +97,13 @@ pub enum UpdatePhase {
 pub struct UpdateSnapshot {
     pub phase: UpdatePhase,
     pub dismissed_version: Option<String>,
+    pub restart_block_reason: Option<&'static str>,
 }
 
 pub struct UpdateManager {
     state: Mutex<UpdateSnapshot>,
     check_gen: AtomicU64,
+    download_gen: AtomicU64,
     cancel: AtomicBool,
     repaint: Mutex<Option<eframe::egui::Context>>,
 }
@@ -162,6 +113,7 @@ impl UpdateManager {
         Self {
             state: Mutex::new(UpdateSnapshot::default()),
             check_gen: AtomicU64::new(0),
+            download_gen: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
             repaint: Mutex::new(None),
         }
@@ -195,12 +147,27 @@ impl UpdateManager {
         st.dismissed_version = Some(version.to_owned());
     }
 
+    pub fn clear_error(&self) {
+        let mut st = self.state.lock().unwrap();
+        if matches!(st.phase, UpdatePhase::Error(_)) {
+            st.phase = UpdatePhase::Idle;
+        }
+        drop(st);
+        self.wake();
+    }
+
     /// Cancels an active download OR postpones a `ReadyToApply` staged update back to `Available`.
     pub fn cancel_or_postpone(&self) {
         self.cancel.store(true, Ordering::Release);
+        self.download_gen.fetch_add(1, Ordering::AcqRel);
         let staged_to_remove = {
             let mut st = self.state.lock().unwrap();
             match &st.phase {
+                UpdatePhase::Downloading { update, .. } => {
+                    let u = update.clone();
+                    st.phase = UpdatePhase::Available(u);
+                    None
+                }
                 UpdatePhase::ReadyToApply { update, staged_path } => {
                     let u = update.clone();
                     let p = staged_path.clone();
@@ -212,6 +179,9 @@ impl UpdateManager {
         };
         if let Some(path) = staged_to_remove {
             let _ = remove_file_if_regular(&path);
+            if let Some(cli_staged) = companion_cli_staged_path_for_staged_exe(&path) {
+                let _ = remove_file_if_regular(&cli_staged);
+            }
         }
         self.wake();
     }
@@ -296,17 +266,19 @@ impl UpdateManager {
             .map_err(|e| format!("Could not locate the running Draftr executable: {e}"))?;
         let staged_path = staged_exe_path(&current_exe);
 
-        let update = {
+        let (update, my_dl_gen) = {
             let mut st = self.state.lock().unwrap();
             match &st.phase {
                 UpdatePhase::Available(u) => {
                     let u = u.clone();
+                    let total = u.size + u.companion_cli.as_ref().map_or(0, |c| c.size);
                     st.phase = UpdatePhase::Downloading {
                         update: u.clone(),
                         downloaded: 0,
-                        total: u.size,
+                        total,
                     };
-                    u
+                    let dl_gen = self.download_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    (u, dl_gen)
                 }
                 UpdatePhase::Downloading { .. } => {
                     return Err("An update is already downloading.".into());
@@ -333,6 +305,9 @@ impl UpdateManager {
                     UPDATE_PUBLIC_KEY_B64,
                     &mgr.cancel,
                     |downloaded, total| {
+                        if mgr.download_gen.load(Ordering::Acquire) != my_dl_gen {
+                            return;
+                        }
                         let mut st = mgr.state.lock().unwrap();
                         if let UpdatePhase::Downloading {
                             downloaded: d,
@@ -347,11 +322,13 @@ impl UpdateManager {
                         mgr.wake();
                     },
                 );
-                mgr.finish_download(update, staged_path, res);
+                mgr.finish_download(my_dl_gen, update, staged_path, res);
             });
         if let Err(err) = spawn {
             let mut st = self.state.lock().unwrap();
-            st.phase = UpdatePhase::Available(update_for_err);
+            if self.download_gen.load(Ordering::Acquire) == my_dl_gen {
+                st.phase = UpdatePhase::Available(update_for_err);
+            }
             drop(st);
             self.wake();
             return Err(format!("Could not start download thread: {err}"));
@@ -361,15 +338,16 @@ impl UpdateManager {
 
     fn finish_download(
         &self,
+        my_dl_gen: u64,
         update: AvailableUpdate,
         staged_path: PathBuf,
         res: Result<(), String>,
     ) {
         let should_delete_staged = {
             let mut st = self.state.lock().unwrap();
-            // Re-check cancellation under the state lock so a Cancel click near download
-            // completion can never race into ReadyToApply and trigger an unwanted restart.
-            if self.cancel.load(Ordering::Acquire) {
+            if self.download_gen.load(Ordering::Acquire) != my_dl_gen {
+                true
+            } else if self.cancel.load(Ordering::Acquire) {
                 st.phase = UpdatePhase::Available(update);
                 true
             } else {
@@ -394,6 +372,9 @@ impl UpdateManager {
         };
         if should_delete_staged {
             let _ = remove_file_if_regular(&staged_path);
+            if let Some(cli_staged) = companion_cli_staged_path_for_staged_exe(&staged_path) {
+                let _ = remove_file_if_regular(&cli_staged);
+            }
         }
         self.wake();
     }
@@ -415,21 +396,6 @@ impl UpdateManager {
         drop(st);
         self.wake();
     }
-}
-
-pub fn canonical_payload(
-    version: &str,
-    asset: &str,
-    size: u64,
-    sha256: &str,
-    notes: &str,
-) -> String {
-    let clean_notes = sanitize_notes(notes);
-    format!("listen-rs-update-v1\n{version}\n{asset}\n{size}\n{sha256}\n{clean_notes}\n")
-}
-
-pub fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -541,9 +507,13 @@ fn https_get_verified(
     kind: UrlKind,
     user_agent: &str,
     accept: Option<&str>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ureq::Response, HttpGetError> {
     let mut url = initial_url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(HttpGetError::Other("CANCELLED".into()));
+        }
         if !is_allowed_url(&url, kind) {
             return Err(HttpGetError::Other(
                 "Refused update request to an untrusted URL or host.".into(),
@@ -582,51 +552,6 @@ fn https_get_verified(
     ))
 }
 
-pub fn verify_manifest_signature(
-    manifest: &SignedManifest,
-    public_key_b64: &str,
-) -> Result<SemVer, String> {
-    let ver = SemVer::parse_canonical(&manifest.version)
-        .ok_or_else(|| format!("Invalid canonical update version '{}'.", manifest.version))?;
-    if !ALLOWED_EXE_ASSET_NAMES.contains(&manifest.asset.as_str()) {
-        return Err(format!("Unexpected update asset '{}'.", manifest.asset));
-    }
-    if !(MIN_EXE_BYTES..=MAX_EXE_BYTES).contains(&manifest.size) {
-        return Err(format!(
-            "Update size ({} bytes) is outside the allowed range.",
-            manifest.size
-        ));
-    }
-    if !is_valid_sha256_hex(&manifest.sha256) {
-        return Err("Update manifest has a malformed SHA-256 hash.".into());
-    }
-    let clean_notes = sanitize_notes(&manifest.notes);
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let pub_bytes = b64
-        .decode(public_key_b64.trim())
-        .map_err(|_| "Update public key is not configured.".to_owned())?;
-    if pub_bytes.len() != 32 {
-        return Err("Update public key has an invalid length.".into());
-    }
-    let sig_bytes = b64
-        .decode(manifest.signature.trim())
-        .map_err(|_| "Update manifest signature is malformed.".to_owned())?;
-    if sig_bytes.len() != 64 {
-        return Err("Update manifest signature has an invalid length.".into());
-    }
-    let payload = canonical_payload(
-        &manifest.version,
-        &manifest.asset,
-        manifest.size,
-        &manifest.sha256,
-        &clean_notes,
-    );
-    let key = UnparsedPublicKey::new(&ED25519, &pub_bytes);
-    key.verify(payload.as_bytes(), &sig_bytes)
-        .map_err(|_| "Update signature verification failed. Refusing to install.".to_owned())?;
-    Ok(ver)
-}
-
 fn check_latest_github_release(
     repo: &str,
     current_version: &str,
@@ -658,6 +583,7 @@ fn check_latest_github_release(
             UrlKind::GitHubApi,
             &ua,
             Some("application/vnd.github+json"),
+            None,
         ) {
             Ok(r) => {
                 found_resp = Some(r);
@@ -721,7 +647,7 @@ fn check_latest_github_release(
     }
 
     let manifest_resp =
-        https_get_verified(&agent, manifest_url, UrlKind::ReleaseAsset, &ua, None)
+        https_get_verified(&agent, manifest_url, UrlKind::ReleaseAsset, &ua, None, None)
             .map_err(|e| format!("Could not download update manifest: {}", e.into_message()))?;
 
     let mut raw = Vec::new();
@@ -730,11 +656,7 @@ fn check_latest_github_release(
         .take((MAX_MANIFEST_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|e| format!("Could not read update manifest: {e}"))?;
-    if raw.len() > MAX_MANIFEST_BYTES {
-        return Err("Update manifest exceeded the 64 KiB safety limit.".into());
-    }
-    let manifest: SignedManifest = serde_json::from_slice(&raw)
-        .map_err(|e| format!("Update manifest is not valid JSON: {e}"))?;
+    let manifest = parse_manifest_bytes(&raw)?;
 
     let manifest_ver = verify_manifest_signature(&manifest, public_key_b64)?;
     if manifest_ver != tag_ver {
@@ -756,6 +678,29 @@ fn check_latest_github_release(
         return Err("Refused update asset from an untrusted download host.".into());
     }
 
+    let companion_cli = if let Some(comp) = manifest.companion()? {
+        let cli_url = assets
+            .iter()
+            .find(|a| a["name"].as_str() == Some(comp.asset))
+            .and_then(|a| a["browser_download_url"].as_str());
+        if let Some(url) = cli_url {
+            if !is_allowed_download_url(url) {
+                return Err("Refused companion CLI asset from an untrusted download host.".into());
+            }
+            Some(CompanionUpdate {
+                asset: comp.asset.to_owned(),
+                sha256: comp.sha256.to_owned(),
+                size: comp.size,
+                signature: comp.signature.to_owned(),
+                download_url: url.to_owned(),
+            })
+        } else {
+            return Err(format!("Release {tag} does not include signed companion {}.", comp.asset));
+        }
+    } else {
+        None
+    };
+
     Ok(Some(AvailableUpdate {
         version: manifest.version,
         asset: manifest.asset,
@@ -764,27 +709,8 @@ fn check_latest_github_release(
         signature: manifest.signature,
         notes: sanitize_notes(&manifest.notes),
         download_url: exe_url.to_owned(),
+        companion_cli,
     }))
-}
-
-fn is_symlink_or_reparse(path: &Path) -> Result<bool, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("Could not inspect {}: {e}", path.display())),
-    };
-    if meta.file_type().is_symlink() {
-        return Ok(true);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn remove_file_if_regular(path: &Path) -> Result<(), String> {
@@ -804,54 +730,51 @@ fn remove_file_if_regular(path: &Path) -> Result<(), String> {
     fs::remove_file(path).map_err(|e| format!("Could not remove {}: {e}", path.display()))
 }
 
-fn download_and_verify_update(
-    update: &AvailableUpdate,
-    staged_path: &Path,
-    current_version: &str,
-    public_key_b64: &str,
-    cancel: &AtomicBool,
-    mut on_progress: impl FnMut(u64, u64),
-) -> Result<(), String> {
-    let current = SemVer::parse_canonical(current_version)
-        .ok_or_else(|| format!("Invalid local version '{current_version}'."))?;
-    if !is_allowed_download_url(&update.download_url) {
-        return Err("Refused download from an untrusted host.".into());
-    }
-    let manifest = SignedManifest {
-        version: update.version.clone(),
-        asset: update.asset.clone(),
-        sha256: update.sha256.clone(),
-        size: update.size,
-        signature: update.signature.clone(),
-        notes: update.notes.clone(),
-    };
-    let manifest_ver = verify_manifest_signature(&manifest, public_key_b64)?;
-    if manifest_ver <= current {
-        return Err("Refused downgrade or duplicate update version.".into());
-    }
+fn companion_cli_path_for_exe(current_exe: &Path) -> Option<PathBuf> {
+    current_exe.parent().map(|dir| dir.join(CLI_ASSET_NAME))
+}
 
-    // Refuse symlinks/reparse points and clear any stale partial file before creating atomically.
-    remove_file_if_regular(staged_path)?;
+fn companion_cli_staged_path_for_staged_exe(staged_exe: &Path) -> Option<PathBuf> {
+    staged_exe
+        .parent()
+        .map(|dir| staged_exe_path(&dir.join(CLI_ASSET_NAME)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_verified_pe_to_path(
+    agent: &ureq::Agent,
+    ua: &str,
+    asset_name: &str,
+    download_url: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    dest_path: &Path,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(u64),
+) -> Result<(), String> {
+    if !is_allowed_download_url(download_url) {
+        return Err(format!("Refused download of {asset_name} from an untrusted host."));
+    }
+    remove_file_if_regular(dest_path)?;
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(staged_path)
+        .open(dest_path)
         .map_err(|e| {
             format!(
                 "Draftr cannot write to its app folder ({e}). Download the latest release manually from GitHub."
             )
         })?;
 
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(120))
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
-        .build();
-    let ua = format!("draftr/{current_version}");
-
-    let resp = https_get_verified(&agent, &update.download_url, UrlKind::ReleaseAsset, &ua, None)
-        .map_err(|e| format!("Could not download {}: {}", update.asset, e.into_message()))?;
+    let resp = https_get_verified(agent, download_url, UrlKind::ReleaseAsset, ua, None, Some(cancel))
+        .map_err(|e| {
+            let msg = e.into_message();
+            if msg == "CANCELLED" {
+                msg
+            } else {
+                format!("Could not download {asset_name}: {msg}")
+            }
+        })?;
 
     let mut reader = resp.into_reader();
     let mut hasher = Context::new(&SHA256);
@@ -871,8 +794,8 @@ fn download_and_verify_update(
             break;
         }
         downloaded = downloaded.saturating_add(n as u64);
-        if downloaded > update.size || downloaded > MAX_EXE_BYTES {
-            return Err("Downloaded file exceeded the signed update size.".into());
+        if downloaded > expected_size || downloaded > MAX_EXE_BYTES {
+            return Err(format!("Downloaded {asset_name} exceeded the signed update size."));
         }
         if header_len < 2 {
             let take = (2 - header_len).min(n);
@@ -881,30 +804,88 @@ fn download_and_verify_update(
         }
         hasher.update(&buf[..n]);
         out.write_all(&buf[..n])
-            .map_err(|e| format!("Failed writing staged update: {e}"))?;
-        on_progress(downloaded, update.size);
+            .map_err(|e| format!("Failed writing staged {asset_name}: {e}"))?;
+        on_chunk(downloaded);
     }
 
     out.sync_all()
-        .map_err(|e| format!("Failed flushing staged update to disk: {e}"))?;
+        .map_err(|e| format!("Failed flushing staged {asset_name} to disk: {e}"))?;
     drop(out);
 
     if cancel.load(Ordering::Acquire) {
         return Err("CANCELLED".into());
     }
-    if downloaded != update.size {
+    if downloaded != expected_size {
         return Err(format!(
-            "Downloaded size ({downloaded} bytes) did not match signed size ({} bytes).",
-            update.size
+            "Downloaded {asset_name} size ({downloaded} bytes) did not match signed size ({expected_size} bytes)."
         ));
     }
     if header != *b"MZ" {
-        return Err("Downloaded file is not a valid Windows executable.".into());
+        return Err(format!("Downloaded {asset_name} is not a valid Windows executable."));
     }
     let digest = hasher.finish();
     let actual_sha: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    if actual_sha != update.sha256 {
-        return Err("Downloaded executable failed SHA-256 verification.".into());
+    if actual_sha != expected_sha256 {
+        return Err(format!("Downloaded {asset_name} failed SHA-256 verification."));
+    }
+    Ok(())
+}
+
+fn download_and_verify_update(
+    update: &AvailableUpdate,
+    staged_path: &Path,
+    current_version: &str,
+    public_key_b64: &str,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), String> {
+    let current = SemVer::parse_canonical(current_version)
+        .ok_or_else(|| format!("Invalid local version '{current_version}'."))?;
+    let manifest = update.to_signed_manifest();
+    let manifest_ver = verify_manifest_signature(&manifest, public_key_b64)?;
+    if manifest_ver <= current {
+        return Err("Refused downgrade or duplicate update version.".into());
+    }
+
+    let total_bytes = update.size + update.companion_cli.as_ref().map_or(0, |c| c.size);
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(120))
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(20))
+        .build();
+    let ua = format!("draftr/{current_version}");
+
+    stream_verified_pe_to_path(
+        &agent,
+        &ua,
+        &update.asset,
+        &update.download_url,
+        update.size,
+        &update.sha256,
+        staged_path,
+        cancel,
+        |dl| on_progress(dl, total_bytes),
+    )?;
+
+    if let Some(comp) = &update.companion_cli {
+        let Some(cli_staged) = companion_cli_staged_path_for_staged_exe(staged_path) else {
+            return Err("Could not determine companion CLI staging path.".into());
+        };
+        if let Err(err) = stream_verified_pe_to_path(
+            &agent,
+            &ua,
+            &comp.asset,
+            &comp.download_url,
+            comp.size,
+            &comp.sha256,
+            &cli_staged,
+            cancel,
+            |dl| on_progress(update.size.saturating_add(dl), total_bytes),
+        ) {
+            let _ = remove_file_if_regular(&cli_staged);
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -921,32 +902,17 @@ pub fn backup_exe_path(current_exe: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-pub fn verify_staged_file(
-    staged_path: &Path,
-    update: &AvailableUpdate,
-    current_version: &str,
-    public_key_b64: &str,
+fn verify_pe_file_matches(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    label: &str,
 ) -> Result<(), String> {
-    let current = SemVer::parse_canonical(current_version)
-        .ok_or_else(|| format!("Invalid local version '{current_version}'."))?;
-    let manifest = SignedManifest {
-        version: update.version.clone(),
-        asset: update.asset.clone(),
-        sha256: update.sha256.clone(),
-        size: update.size,
-        signature: update.signature.clone(),
-        notes: update.notes.clone(),
-    };
-    let manifest_ver = verify_manifest_signature(&manifest, public_key_b64)?;
-    if manifest_ver <= current {
-        return Err("Refused downgrade or duplicate update version.".into());
+    if is_symlink_or_reparse(path)? {
+        return Err(format!("Refusing to install a symlink or reparse point ({label})."));
     }
-    if is_symlink_or_reparse(staged_path)? {
-        return Err("Refusing to install a symlink or reparse point.".into());
-    }
-
-    let mut file = File::open(staged_path)
-        .map_err(|e| format!("Staged update file is missing: {e}"))?;
+    let mut file =
+        File::open(path).map_err(|e| format!("Staged {label} file is missing: {e}"))?;
     let mut hasher = Context::new(&SHA256);
     let mut buf = [0_u8; 65_536];
     let mut total = 0_u64;
@@ -955,13 +921,13 @@ pub fn verify_staged_file(
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| format!("Could not read staged update: {e}"))?;
+            .map_err(|e| format!("Could not read staged {label}: {e}"))?;
         if n == 0 {
             break;
         }
         total += n as u64;
-        if total > update.size || total > MAX_EXE_BYTES {
-            return Err("Staged update file exceeded signed size.".into());
+        if total > expected_size || total > MAX_EXE_BYTES {
+            return Err(format!("Staged {label} file exceeded signed size."));
         }
         if header_len < 2 {
             let take = (2 - header_len).min(n);
@@ -970,16 +936,39 @@ pub fn verify_staged_file(
         }
         hasher.update(&buf[..n]);
     }
-    if total != update.size {
-        return Err("Staged update size mismatch.".into());
+    if total != expected_size {
+        return Err(format!("Staged {label} size mismatch."));
     }
     if header != *b"MZ" {
-        return Err("Staged update is not a valid Windows executable.".into());
+        return Err(format!("Staged {label} is not a valid Windows executable."));
     }
     let digest = hasher.finish();
     let actual_sha: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    if actual_sha != update.sha256 {
-        return Err("Staged update failed SHA-256 verification.".into());
+    if actual_sha != expected_sha256 {
+        return Err(format!("Staged {label} failed SHA-256 verification."));
+    }
+    Ok(())
+}
+
+pub fn verify_staged_file(
+    staged_path: &Path,
+    update: &AvailableUpdate,
+    current_version: &str,
+    public_key_b64: &str,
+) -> Result<(), String> {
+    let current = SemVer::parse_canonical(current_version)
+        .ok_or_else(|| format!("Invalid local version '{current_version}'."))?;
+    let manifest = update.to_signed_manifest();
+    let manifest_ver = verify_manifest_signature(&manifest, public_key_b64)?;
+    if manifest_ver <= current {
+        return Err("Refused downgrade or duplicate update version.".into());
+    }
+    verify_pe_file_matches(staged_path, update.size, &update.sha256, "update")?;
+    if let Some(comp) = &update.companion_cli {
+        let Some(cli_staged) = companion_cli_staged_path_for_staged_exe(staged_path) else {
+            return Err("Could not determine companion CLI staging path.".into());
+        };
+        verify_pe_file_matches(&cli_staged, comp.size, &comp.sha256, "companion CLI")?;
     }
     Ok(())
 }
@@ -1054,8 +1043,8 @@ fn clear_or_retire_backup_with(
     }
 }
 
-/// Atomically swaps `current_exe` with `staged_path` (keeping `current_exe.old` as a backup
-/// for automatic rollback on any failure) and launches the replacement process.
+/// Atomically swaps `current_exe` (and signed companion `draftr-cli.exe` when present)
+/// with staged `.new` files, keeping `.old` backups for automatic rollback on any failure.
 pub fn swap_and_relaunch(
     current_exe: &Path,
     staged_path: &Path,
@@ -1069,10 +1058,60 @@ pub fn swap_and_relaunch(
     let backup = backup_exe_path(current_exe);
     clear_or_retire_backup_with(&backup, remove_file_if_regular)?;
 
-    retry_rename(current_exe, &backup)
-        .map_err(|e| format!("Could not move current Draftr executable aside for update: {e}"))?;
+    // Track companion CLI swap so both binaries roll back together on any failure.
+    let cli_swap = if update.companion_cli.is_some() {
+        let cli_target = companion_cli_path_for_exe(current_exe)
+            .ok_or_else(|| "Could not determine companion CLI install path.".to_owned())?;
+        let cli_staged = companion_cli_staged_path_for_staged_exe(staged_path)
+            .ok_or_else(|| "Could not determine companion CLI staging path.".to_owned())?;
+        let cli_backup = backup_exe_path(&cli_target);
+        clear_or_retire_backup_with(&cli_backup, remove_file_if_regular)?;
+        Some((cli_target, cli_staged, cli_backup))
+    } else {
+        None
+    };
+
+    let mut cli_had_original = false;
+    let mut cli_installed = false;
+    if let Some((ref cli_target, ref cli_staged, ref cli_backup)) = cli_swap {
+        if cli_target.exists() {
+            if is_symlink_or_reparse(cli_target)? {
+                return Err(format!("Refusing symlink companion CLI {}.", cli_target.display()));
+            }
+            retry_rename(cli_target, cli_backup).map_err(|e| {
+                format!("Could not move current draftr-cli.exe aside for update: {e}")
+            })?;
+            cli_had_original = true;
+        }
+        if let Err(err) = retry_rename(cli_staged, cli_target) {
+            if cli_had_original {
+                let _ = retry_rename(cli_backup, cli_target);
+            }
+            return Err(format!("Could not install new draftr-cli.exe (rolled back): {err}"));
+        }
+        cli_installed = true;
+    }
+
+    let rollback_cli = |installed: bool, had_original: bool| {
+        if installed {
+            if let Some((ref cli_target, ref cli_staged, ref cli_backup)) = cli_swap {
+                let _ = retry_rename(cli_target, cli_staged);
+                if had_original {
+                    let _ = retry_rename(cli_backup, cli_target);
+                }
+            }
+        }
+    };
+
+    if let Err(e) = retry_rename(current_exe, &backup) {
+        rollback_cli(cli_installed, cli_had_original);
+        return Err(format!(
+            "Could not move current Draftr executable aside for update: {e}"
+        ));
+    }
 
     if let Err(err) = retry_rename(staged_path, current_exe) {
+        rollback_cli(cli_installed, cli_had_original);
         return match retry_rename(&backup, current_exe) {
             Ok(()) => Err(format!("Could not install new Draftr update (rolled back): {err}")),
             Err(rb) => Err(format!(
@@ -1088,6 +1127,7 @@ pub fn swap_and_relaunch(
             .arg(std::process::id().to_string())
             .spawn();
         if let Err(err) = spawn {
+            rollback_cli(cli_installed, cli_had_original);
             let _ = retry_rename(current_exe, staged_path);
             return match retry_rename(&backup, current_exe) {
                 Ok(()) => Err(format!(
@@ -1120,7 +1160,7 @@ pub fn wait_for_previous_instance(wait_pid: Option<u32>) {
 
 /// Runs AFTER `single_instance()` returns `true` (sole instance ownership guaranteed).
 /// Removes leftover `<exe>.old` (plus unlocked retired `<exe>.old.*` files) and any stale
-/// `<exe>.new` files next to the executable.
+/// `<exe>.new` files next to `Draftr.exe` and companion `draftr-cli.exe` without blocking startup.
 pub fn cleanup_update_files() {
     let Ok(current) = std::env::current_exe() else {
         return;
@@ -1128,15 +1168,12 @@ pub fn cleanup_update_files() {
     cleanup_update_files_for(&current);
 }
 
-fn cleanup_update_files_for(current: &Path) {
-    let backup = backup_exe_path(current);
+fn cleanup_single_binary_update_files(target: &Path) {
+    let backup = backup_exe_path(target);
     if backup.exists() {
-        for _ in 0..15 {
-            if remove_file_if_regular(&backup).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        // Non-blocking single attempt so a long-lived IDE MCP session mapping `Draftr.exe.old`
+        // never stalls cold startup by 1.5 s.
+        let _ = remove_file_if_regular(&backup);
     }
     if let (Some(parent), Some(backup_name)) = (
         backup.parent(),
@@ -1156,10 +1193,25 @@ fn cleanup_update_files_for(current: &Path) {
             }
         }
     }
-    let stale_new = staged_exe_path(current);
+    let stale_new = staged_exe_path(target);
     if stale_new.exists() {
         let _ = remove_file_if_regular(&stale_new);
     }
+}
+
+fn cleanup_update_files_for(current: &Path) {
+    cleanup_single_binary_update_files(current);
+    if let Some(cli_target) = companion_cli_path_for_exe(current) {
+        cleanup_single_binary_update_files(&cli_target);
+    }
+}
+
+#[cfg(windows)]
+fn normalized_exe_paths_match(actual: &str, expected: &Path) -> bool {
+    let a = crate::storage::strip_verbatim_prefix(actual);
+    let exp_lossy = expected.to_string_lossy();
+    let e = crate::storage::strip_verbatim_prefix(&exp_lossy);
+    a.eq_ignore_ascii_case(&e)
 }
 
 #[cfg(windows)]
@@ -1181,8 +1233,7 @@ fn wait_for_pid_exit(pid: u32, expected_image: &Path, timeout_ms: u32) {
         let mut len = buf.len() as u32;
         let matches_image = if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
             let actual = String::from_utf16_lossy(&buf[..len as usize]);
-            let expected = expected_image.to_string_lossy();
-            actual.eq_ignore_ascii_case(&expected)
+            normalized_exe_paths_match(&actual, expected_image)
         } else {
             false
         };
@@ -1196,6 +1247,8 @@ fn wait_for_pid_exit(pid: u32, expected_image: &Path, timeout_ms: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update_manifest::MAX_NOTES_CHARS;
+    use base64::Engine;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
@@ -1234,6 +1287,10 @@ mod tests {
             size,
             signature: signature.clone(),
             notes: clean_notes.clone(),
+            cli_asset: None,
+            cli_sha256: None,
+            cli_size: None,
+            cli_signature: None,
         };
         let update = AvailableUpdate {
             version: version.to_owned(),
@@ -1245,6 +1302,7 @@ mod tests {
             download_url: format!(
                 "https://github.com/Sczitzo/draftr/releases/download/v{version}/{asset}"
             ),
+            companion_cli: None,
         };
         (manifest, update)
     }
@@ -1479,14 +1537,16 @@ mod tests {
         let staged = dir.join("Draftr.exe.new");
         fs::write(&staged, &fake_exe).unwrap();
         mgr.cancel.store(true, Ordering::Release);
-        mgr.finish_download(update.clone(), staged.clone(), Ok(()));
+        let gen = mgr.download_gen.load(Ordering::Acquire);
+        mgr.finish_download(gen, update.clone(), staged.clone(), Ok(()));
         assert!(matches!(mgr.snapshot().phase, UpdatePhase::Available(_)));
         assert!(!staged.exists());
 
         // ReadyToApply can be canceled/postponed back to Available cleanly.
         fs::write(&staged, &fake_exe).unwrap();
         mgr.cancel.store(false, Ordering::Release);
-        mgr.finish_download(update, staged.clone(), Ok(()));
+        let gen2 = mgr.download_gen.load(Ordering::Acquire);
+        mgr.finish_download(gen2, update, staged.clone(), Ok(()));
         assert!(matches!(mgr.snapshot().phase, UpdatePhase::ReadyToApply { .. }));
         mgr.cancel_or_postpone();
         assert!(matches!(mgr.snapshot().phase, UpdatePhase::Available(_)));
@@ -1587,5 +1647,111 @@ mod tests {
                 "expected traversal/encoded URL to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn f13_slice2_cancel_immediately_returns_to_available() {
+        let mgr = UpdateManager::new();
+        let sample = AvailableUpdate {
+            version: "1.99.0".into(),
+            asset: EXE_ASSET_NAME.into(),
+            sha256: "0".repeat(64),
+            size: 2048,
+            signature: "sig".into(),
+            notes: "Test".into(),
+            download_url: "https://github.com/Sczitzo/draftr/releases/download/v1.99.0/Draftr.exe"
+                .into(),
+            companion_cli: None,
+        };
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.phase = UpdatePhase::Downloading {
+                update: sample.clone(),
+                downloaded: 512,
+                total: 2048,
+            };
+        }
+        mgr.cancel_or_postpone();
+        assert!(
+            matches!(mgr.snapshot().phase, UpdatePhase::Available(ref u) if u.version == "1.99.0"),
+            "cancel_or_postpone must transition Downloading -> Available immediately, got: {:?}",
+            mgr.snapshot().phase
+        );
+    }
+
+    #[test]
+    fn f13_slice2_companion_cli_sign_verify_swap_and_verbatim_path() {
+        #[cfg(windows)]
+        assert!(normalized_exe_paths_match(
+            r"G:\Apps\Draftr\Draftr.exe.old",
+            Path::new(r"\\?\G:\Apps\Draftr\Draftr.exe.old"),
+        ));
+
+        let (pair, pub_b64) = test_keypair();
+        let mut new_exe = vec![0x77_u8; 2048];
+        new_exe[0] = b'M';
+        new_exe[1] = b'Z';
+        let mut new_cli = vec![0x88_u8; 1536];
+        new_cli[0] = b'M';
+        new_cli[1] = b'Z';
+
+        let (mut manifest, mut update) = sign_bytes(&pair, "1.18.0", &new_exe, "Companion test");
+        let mut c_ctx = Context::new(&SHA256);
+        c_ctx.update(&new_cli);
+        let cli_sha: String = c_ctx
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let cli_sig_payload = companion_payload("1.18.0", CLI_ASSET_NAME, new_cli.len() as u64, &cli_sha);
+        let cli_sig = base64::engine::general_purpose::STANDARD
+            .encode(pair.sign(cli_sig_payload.as_bytes()).as_ref());
+
+        manifest.cli_asset = Some(CLI_ASSET_NAME.into());
+        manifest.cli_sha256 = Some(cli_sha.clone());
+        manifest.cli_size = Some(new_cli.len() as u64);
+        manifest.cli_signature = Some(cli_sig.clone());
+        verify_manifest_signature(&manifest, &pub_b64).unwrap();
+
+        // Partial companion metadata must be rejected.
+        let mut partial = manifest.clone();
+        partial.cli_signature = None;
+        assert!(verify_manifest_signature(&partial, &pub_b64).is_err());
+
+        // Tampered companion signature must be rejected.
+        let mut bad_cli_sig = manifest.clone();
+        bad_cli_sig.cli_size = Some(new_cli.len() as u64 + 1);
+        assert!(verify_manifest_signature(&bad_cli_sig, &pub_b64).is_err());
+
+        update.companion_cli = Some(CompanionUpdate {
+            asset: CLI_ASSET_NAME.into(),
+            sha256: cli_sha,
+            size: new_cli.len() as u64,
+            signature: cli_sig,
+            download_url: "https://github.com/Sczitzo/draftr/releases/download/v1.18.0/draftr-cli.exe".into(),
+        });
+
+        let dir = std::env::temp_dir().join(format!("draftr_comp_swap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cur_exe = dir.join("Draftr.exe");
+        let cur_cli = dir.join("draftr-cli.exe");
+        let stg_exe = staged_exe_path(&cur_exe);
+        let stg_cli = staged_exe_path(&cur_cli);
+        fs::write(&cur_exe, b"MZ_old_gui").unwrap();
+        fs::write(&cur_cli, b"MZ_old_cli").unwrap();
+        fs::write(&stg_exe, &new_exe).unwrap();
+        fs::write(&stg_cli, &new_cli).unwrap();
+
+        swap_and_relaunch(&cur_exe, &stg_exe, &update, "1.17.1", &pub_b64, false).unwrap();
+        assert_eq!(fs::read(&cur_exe).unwrap(), new_exe);
+        assert_eq!(fs::read(&cur_cli).unwrap(), new_cli);
+        assert_eq!(fs::read(backup_exe_path(&cur_cli)).unwrap(), b"MZ_old_cli");
+
+        cleanup_update_files_for(&cur_exe);
+        assert!(!backup_exe_path(&cur_exe).exists());
+        assert!(!backup_exe_path(&cur_cli).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

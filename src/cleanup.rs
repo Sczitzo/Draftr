@@ -1926,7 +1926,7 @@ fn resolve_local_endpoint_for_settings_with(
                             let chosen = if reason.starts_with("Ollama must run locally")
                                 || reason.starts_with("Choose a model stored")
                             {
-                                reason
+                                format!("{err} ({reason})")
                             } else {
                                 err
                             };
@@ -8074,5 +8074,32 @@ mod local_tests {
 
         stop.store(true, Ordering::Release);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn f13_slice2_auto_fallback_preserves_builtin_and_ollama_policy_errors() {
+        let s = Settings {
+            local_ai_backend: crate::storage::LocalAiBackend::Auto,
+            local_ai_model_id: "qwen2.5-1.5b".into(),
+            ollama_url: "https://remote.example.com".into(),
+            ..Settings::default()
+        };
+        let resolved = resolve_local_endpoint_for_settings_with(
+            &s,
+            None,
+            |_, _| Err("Built-in local AI runtime (llama-server.exe) is not installed.".into()),
+            |_, _| ResolvedLocalEndpoint::DeterministicFallback {
+                reason: "Ollama must run locally on this PC (127.0.0.1 or localhost).".into(),
+            },
+        );
+        match resolved {
+            ResolvedLocalEndpoint::DeterministicFallback { reason } => {
+                assert!(
+                    reason.contains("llama-server.exe") && reason.contains("Ollama must run locally"),
+                    "Auto fallback must preserve both Built-in root cause and Ollama policy reason: {reason}"
+                );
+            }
+            other => panic!("expected DeterministicFallback, got {other:?}"),
+        }
     }
 }

@@ -181,12 +181,14 @@ fn prior_default_prompt(id: &str) -> Option<&'static str> {
 }
 
 /// Persisted catalog of built-in and custom Transform recipes (`%APPDATA%\Draftr\transforms.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransformStore {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub recipes: Vec<TransformRecipe>,
+    #[serde(flatten)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for TransformStore {
@@ -194,6 +196,7 @@ impl Default for TransformStore {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             recipes: builtin_recipes(),
+            extra_fields: serde_json::Map::new(),
         }
     }
 }
@@ -688,6 +691,7 @@ fn parse_transforms_json(raw: &str) -> Result<TransformStore, serde_json::Error>
         TransformStore {
             schema_version: CURRENT_SCHEMA_VERSION,
             recipes,
+            extra_fields: serde_json::Map::new(),
         }
     } else {
         serde_json::from_str(raw)?

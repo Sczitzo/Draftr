@@ -71,7 +71,7 @@ fn default_next_id() -> u64 {
 }
 
 /// Persistent container stored at `%APPDATA%\Draftr\dictionary.json`.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct DictionaryStore {
     #[serde(default = "default_schema_version")]
@@ -83,6 +83,8 @@ pub struct DictionaryStore {
     #[serde(default)]
     pub dismissed_suggestions: Vec<(String, String)>,
     pub migrated_vocab: bool,
+    #[serde(flatten)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for DictionaryStore {
@@ -94,6 +96,7 @@ impl Default for DictionaryStore {
             suggestions: Vec::new(),
             dismissed_suggestions: Vec::new(),
             migrated_vocab: false,
+            extra_fields: serde_json::Map::new(),
         }
     }
 }

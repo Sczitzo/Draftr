@@ -455,10 +455,39 @@ pub(crate) struct LocalLlmStatus {
     pub(crate) last_error: Option<String>,
 }
 
+#[cfg(windows)]
+fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .share_mode(0)
+        .open(path)
+        .map_err(|_| {
+            "Built-in local AI is already active in another Draftr process (skipping duplicate GPU load).".to_owned()
+        })
+}
+
+#[cfg(not(windows))]
+fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .open(path)
+        .map_err(|e| format!("could not open VRAM lease file: {e}"))
+}
+
 struct RunningChild {
     child: Child,
     #[cfg(windows)]
     _job: Option<JobGuard>,
+    _vram_lease: Option<std::fs::File>,
     model_id: String,
     port: u16,
     api_key: String,
@@ -1101,6 +1130,11 @@ fn spawn_and_wait_ready(
     {
         return Err(STARTUP_CANCELED_ERR.into());
     }
+    let lease_path = models_dir()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("builtin-llm.lock");
+    let vram_lease = try_acquire_vram_lease_at(&lease_path)?;
     let port = allocate_loopback_port()?;
     let api_key = generate_api_key()?;
     let args = build_llama_server_args(gguf, port, &api_key, cpu_fallback);
@@ -1137,7 +1171,7 @@ fn spawn_and_wait_ready(
         j
     };
 
-    wait_for_child_ready_ext(
+    let mut running = wait_for_child_ready_ext(
         child,
         #[cfg(windows)]
         job,
@@ -1149,7 +1183,9 @@ fn spawn_and_wait_ready(
         STARTUP_READY_TIMEOUT,
         cancel,
         external_cancel,
-    )
+    )?;
+    running._vram_lease = Some(vram_lease);
+    Ok(running)
 }
 
 #[cfg(test)]
@@ -1276,6 +1312,7 @@ fn wait_for_child_ready_ext(
                     child,
                     #[cfg(windows)]
                     _job: job,
+                    _vram_lease: None,
                     model_id: model_id.to_owned(),
                     port,
                     api_key,
@@ -1537,6 +1574,7 @@ mod tests {
             st.running = Some(RunningChild {
                 child,
                 _job: job,
+                _vram_lease: None,
                 model_id: "qwen2.5-1.5b".into(),
                 port: 50001,
                 api_key: "k".into(),
@@ -1586,6 +1624,7 @@ mod tests {
             st.running = Some(RunningChild {
                 child: child2,
                 _job: job2,
+                _vram_lease: None,
                 model_id: "qwen2.5-1.5b".into(),
                 port: 50002,
                 api_key: "k".into(),
@@ -1696,6 +1735,7 @@ mod tests {
             Ok(RunningChild {
                 child,
                 _job: job,
+                _vram_lease: None,
                 model_id: entry_a.id.into(),
                 port: 50003,
                 api_key: "k".into(),
@@ -1715,6 +1755,7 @@ mod tests {
             st.running = Some(RunningChild {
                 child: old_child,
                 _job: old_job,
+                _vram_lease: None,
                 model_id: entry_a.id.into(),
                 port: 50004,
                 api_key: "k".into(),
@@ -1737,6 +1778,7 @@ mod tests {
                 Ok(RunningChild {
                     child,
                     _job: job,
+                    _vram_lease: None,
                     model_id: entry_b.id.into(),
                     port: 50005,
                     api_key: "k2".into(),
@@ -1808,6 +1850,7 @@ mod tests {
             st.running = Some(RunningChild {
                 child: old_child,
                 _job: old_job,
+                _vram_lease: None,
                 model_id: entry_a.id.into(),
                 port: 50006,
                 api_key: "k".into(),
@@ -1853,6 +1896,7 @@ mod tests {
             st.running = Some(RunningChild {
                 child,
                 _job: job,
+                _vram_lease: None,
                 model_id: entry.id.into(),
                 port: 50007,
                 api_key: "k".into(),
@@ -1931,5 +1975,25 @@ mod tests {
 
         settings.local_ai_backend = crate::storage::LocalAiBackend::Ollama;
         assert!(selected_builtin_model_entry(&settings, &installed).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f13_slice2_vram_lease_blocks_duplicate_owner() {
+        let lock_path = std::env::temp_dir().join(format!(
+            "draftr-vram-lease-test-{}.lock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&lock_path);
+        let first = try_acquire_vram_lease_at(&lock_path).expect("first lease must succeed");
+        assert!(
+            try_acquire_vram_lease_at(&lock_path).is_err(),
+            "second concurrent owner must fail fast without spawning duplicate llama-server"
+        );
+        drop(first);
+        let second = try_acquire_vram_lease_at(&lock_path)
+            .expect("lease must be re-acquirable immediately after drop");
+        drop(second);
+        let _ = std::fs::remove_file(&lock_path);
     }
 }

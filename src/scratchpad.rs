@@ -59,13 +59,15 @@ pub struct Folder {
 }
 
 /// Persisted collection of folders (`%APPDATA%\Draftr\folders.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FolderStore {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub next_seq: u64,
     pub folders: Vec<Folder>,
+    #[serde(flatten)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for FolderStore {
@@ -74,6 +76,7 @@ impl Default for FolderStore {
             schema_version: CURRENT_SCHEMA_VERSION,
             next_seq: 1,
             folders: Vec::new(),
+            extra_fields: serde_json::Map::new(),
         }
     }
 }
@@ -255,6 +258,7 @@ pub fn load_folders_from_strict(path: &Path) -> Result<FolderStore, String> {
             schema_version: CURRENT_SCHEMA_VERSION,
             next_seq: folders.len() as u64 + 1,
             folders,
+            extra_fields: serde_json::Map::new(),
         }
     } else {
         serde_json::from_str::<FolderStore>(&raw)
@@ -325,13 +329,15 @@ pub struct ChecklistLine {
 }
 
 /// Persisted Scratchpad store (`%APPDATA%\Draftr\scratchpad.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScratchpadStore {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub next_id: u64,
     pub notes: Vec<ScratchNote>,
+    #[serde(flatten)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for ScratchpadStore {
@@ -340,6 +346,7 @@ impl Default for ScratchpadStore {
             schema_version: CURRENT_SCHEMA_VERSION,
             next_id: 1,
             notes: Vec::new(),
+            extra_fields: serde_json::Map::new(),
         }
     }
 }
@@ -777,6 +784,7 @@ pub fn load_scratchpad_from_strict(path: &Path) -> Result<ScratchpadStore, Strin
             schema_version: CURRENT_SCHEMA_VERSION,
             next_id,
             notes,
+            extra_fields: serde_json::Map::new(),
         }
     } else {
         serde_json::from_str::<ScratchpadStore>(&raw)

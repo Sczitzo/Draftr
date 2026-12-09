@@ -3976,10 +3976,12 @@ impl DraftrApp {
                 self.meeting_skills = meeting_qa::all_skills();
             }
             if is_live_dir || dir.join("meetings.json").exists() {
-                match self.core.reload_meetings_from_disk(dir) {
-                    Ok(_) => self.sync_meetings_ui(),
-                    Err(e) => self.push_storage_warning(format!("Could not reload meetings: {e}")),
+                if let Err(e) = self.core.reload_meetings_from_disk(dir) {
+                    let msg = format!("Could not reload meetings: {e}");
+                    self.push_storage_warning(msg.clone());
+                    return Err(msg);
                 }
+                self.sync_meetings_ui();
             }
             if is_live_dir {
                 self.history = storage::load_history();
@@ -6452,6 +6454,9 @@ impl DraftrApp {
                 UiAction::CancelAppUpdate => {
                     self.updater.cancel_or_postpone();
                     self.toast("Update canceled");
+                }
+                UiAction::ClearUpdateError => {
+                    self.updater.clear_error();
                 }
                 UiAction::DismissAppUpdate(ver) => {
                     self.updater.dismiss_banner(&ver);
@@ -9520,6 +9525,7 @@ impl DraftrApp {
                     }
                     Err(e) => {
                         self.push_storage_warning(format!("Could not save settings: {e}"));
+                        *self.core.settings.lock().unwrap() = self.settings.clone();
                         return;
                     }
                 }
@@ -10323,39 +10329,71 @@ impl DraftrApp {
         }
     }
 
-    fn can_safely_restart(&mut self) -> Result<(), &'static str> {
-        self.flush_all_debounced();
+    fn update_restart_block_reason(&self) -> Option<&'static str> {
         let phase = self.core.shared.lock().unwrap().phase;
         if phase == Phase::Recording {
-            return Err("Finish or cancel the recording first.");
+            return Some("Finish or cancel the recording first.");
         }
-        if self.core.meeting_active() {
-            return Err("Stop or cancel the active meeting recording first.");
+        if self.core.meeting_active() || self.meeting_ui.summarizing {
+            return Some("Stop or cancel the active meeting recording first.");
         }
         if self.core.file_import_active() {
-            return Err("Wait for or cancel the active audio file transcription first.");
+            return Some("Wait for or cancel the active audio file transcription first.");
         }
         if self.core.engine_loading() {
-            return Err("Wait for the speech engine to finish loading first.");
+            return Some("Wait for the speech engine to finish loading first.");
         }
         if self.core.speech_busy() {
-            return Err("Draftr is still working. Wait for it to finish first.");
+            return Some("Draftr is still working. Wait for it to finish first.");
         }
         if self.installer.is_active() || self.benchmarker.is_active() {
-            return Err("Wait for the active model install or benchmark to finish first.");
+            return Some("Wait for the active model install or benchmark to finish first.");
+        }
+        if self.mic_quiz.open || self.mic_quiz_monitor.is_some() {
+            return Some("Close the mic test before restarting.");
+        }
+        if self.core.tts_speaking() {
+            return Some("Wait for speech playback to finish first.");
+        }
+        if self.transform_run.running
+            || self.meeting_qa.running
+            || self.skill_rx.is_some()
+            || self.narrative_rx.is_some()
+            || self.tone_comparison_job.is_some()
+            || self.lab_ui.project_scanning
+        {
+            return Some("Wait for the active AI or project task to finish first.");
+        }
+        if self.file_picker_rx.is_some()
+            || self.toolbox_file_picker_rx.is_some()
+            || self.export_md_rx.is_some()
+            || self.lab_folder_picker_rx.is_some()
+        {
+            return Some("Close the open file picker dialog before restarting.");
         }
         if phase == Phase::Working
             || self.workspace.busy()
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
         {
-            return Err("Draftr is still working. Wait for it to finish first.");
+            return Some("Draftr is still working. Wait for it to finish first.");
         }
-        self.drain_events();
+        if self.scratchpad_ui.dirty_note.is_some() || self.meeting_ui.dirty_my_notes.is_some() {
+            return Some("Unsaved note edits could not be saved yet — resolve save errors first.");
+        }
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
-            return Err("Copy or save your recovered text first.");
+            return Some("Copy or save your recovered text first.");
         }
         if !self.preview() && winput::clipboard_recovery_pending() {
-            return Err("Clipboard recovery is pending. Resolve it first.");
+            return Some("Clipboard recovery is pending. Resolve it first.");
+        }
+        None
+    }
+
+    fn can_safely_restart(&mut self) -> Result<(), &'static str> {
+        self.flush_all_debounced();
+        self.drain_events();
+        if let Some(reason) = self.update_restart_block_reason() {
+            return Err(reason);
         }
         Ok(())
     }
@@ -10389,7 +10427,12 @@ impl DraftrApp {
                 return;
             }
         };
+        self.core.stop_tts();
+        self.core.live.shutdown();
+        self.call_detect_stop.store(true, Ordering::Release);
         self.core.shutdown_media_duck();
+        local_llm::supervisor().shutdown_blocking();
+        zonos::supervisor().shutdown_blocking();
         self.core.try_shutdown_speech();
         match updater::swap_and_relaunch(
             &current_exe,
@@ -10460,7 +10503,12 @@ impl DraftrApp {
         self.updater.cancel_or_postpone();
         storage::flush_history_updates();
         winput::shutdown_clipboard();
+        self.core.stop_tts();
+        self.core.live.shutdown();
+        self.call_detect_stop.store(true, Ordering::Release);
         self.core.shutdown_media_duck();
+        local_llm::supervisor().shutdown_blocking();
+        zonos::supervisor().shutdown_blocking();
         self.core.try_shutdown_speech();
         ctx.send_viewport_cmd(ViewportCommand::Close);
         Ok(())
@@ -13276,10 +13324,17 @@ impl DraftrApp {
         let vocab_suggestions = self.cached_vocab_suggestions.as_deref().unwrap_or(&[]);
         let history_stats = &self.cached_history_stats.as_ref().unwrap().1;
         let model_status = self.cached_model_status.as_ref().unwrap();
-        let update_status = self.updater.snapshot();
+        let mut update_status = self.updater.snapshot();
         let api_keys_present = self.cached_api_keys;
 
         let show_update_banner = !self.preview() && self.snap.phase != Phase::Recording;
+        let update_restart_block = matches!(
+            update_status.phase,
+            updater::UpdatePhase::ReadyToApply { .. }
+        )
+        .then(|| self.update_restart_block_reason())
+        .flatten();
+        update_status.restart_block_reason = update_restart_block;
         let toast_owned = self.toast.as_ref().map(|(s, _)| s.clone());
         let time_secs = ctx.input(|i| i.time);
         let mut combined_retained: Vec<(String, String)> = self.retained.clone();
@@ -13438,7 +13493,7 @@ impl DraftrApp {
                                 ui.set_max_width(w);
                                 ui.set_min_height(avail_h);
                                 if show_update_banner {
-                                    render_update_banner(ui, p, &update_status, actions);
+                                    render_update_banner(ui, p, &update_status, update_restart_block, actions);
                                     if let Some(crash) = self.pending_crash.as_ref() {
                                         render_crash_recovery_banner(ui, p, crash, actions);
                                     }
@@ -13610,7 +13665,7 @@ impl DraftrApp {
                             ui.set_width(w);
                             ui.set_max_width(w);
                             if show_update_banner {
-                                render_update_banner(ui, p, &update_status, actions);
+                                render_update_banner(ui, p, &update_status, update_restart_block, actions);
                                 if let Some(crash) = self.pending_crash.as_ref() {
                                     render_crash_recovery_banner(ui, p, crash, actions);
                                 }
@@ -15293,16 +15348,30 @@ impl eframe::App for DraftrApp {
                 match self.reload_external_stores() {
                     Ok(()) => {
                         self.data_changed_retry = None;
+                        self.storage_warnings
+                            .retain(|w| !w.starts_with("External sync paused"));
                     }
                     Err(msg) => {
                         let is_parse = msg.contains("Could not parse")
                             || msg.contains("is invalid JSON");
-                        if !is_parse && prev_attempt < 3 {
+                        if !is_parse {
+                            let next_attempt = prev_attempt.saturating_add(1);
+                            let delay_ms = match next_attempt {
+                                1 => 200,
+                                2 => 500,
+                                3 => 1500,
+                                _ => 5000,
+                            };
+                            if next_attempt == 3 {
+                                self.push_storage_warning(format!(
+                                    "External sync paused while another process holds the data lock; retrying automatically ({msg})."
+                                ));
+                            }
                             self.data_changed_retry = Some((
-                                prev_attempt + 1,
-                                Instant::now() + Duration::from_millis(500),
+                                next_attempt,
+                                Instant::now() + Duration::from_millis(delay_ms),
                             ));
-                            ctx.request_repaint_after(Duration::from_millis(500));
+                            ctx.request_repaint_after(Duration::from_millis(delay_ms));
                         } else {
                             self.data_changed_retry = None;
                         }
@@ -16232,6 +16301,7 @@ fn render_update_banner(
     ui: &mut Ui,
     p: &Palette,
     status: &updater::UpdateSnapshot,
+    restart_block_reason: Option<&str>,
     actions: &mut Vec<UiAction>,
 ) {
     use crate::updater::UpdatePhase;
@@ -16335,10 +16405,16 @@ fn render_update_banner(
             ui.add_space(10.0);
         }
         UpdatePhase::ReadyToApply { update, .. } => {
-            let msg = format!(
-                "Draftr v{} is verified and ready — waiting for current work to finish before restarting.",
-                update.version
-            );
+            let msg = match restart_block_reason {
+                Some(reason) => format!(
+                    "Draftr v{} is verified and ready — waiting to restart: {reason}",
+                    update.version
+                ),
+                None => format!(
+                    "Draftr v{} is verified and ready — restarting shortly.",
+                    update.version
+                ),
+            };
             Frame::default()
                 .fill(blend(p.surface, p.accent, 0.10))
                 .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65)))
@@ -16367,6 +16443,55 @@ fn render_update_banner(
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(msg).size(12.5).strong().color(p.fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    }
+                });
+            ui.add_space(10.0);
+        }
+        UpdatePhase::Error(err) => {
+            let msg = format!("Update failed — {err}");
+            Frame::default()
+                .fill(blend(p.surface, p.rec, 0.10))
+                .stroke(Stroke::new(1.0_f32, blend(p.surface, p.rec, 0.55)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if narrow {
+                        ui.add(egui::Label::new(RichText::new(msg).size(12.5).strong().color(p.rec)).wrap());
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui::widgets::secondary_btn(ui, p, "Retry", true).clicked() {
+                                actions.push(UiAction::CheckAppUpdates);
+                            }
+                            if ui::widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                                actions.push(UiAction::ClearUpdateError);
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui::widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                                    actions.push(UiAction::ClearUpdateError);
+                                }
+                                if ui::widgets::secondary_btn(ui, p, "Retry", true).clicked() {
+                                    actions.push(UiAction::CheckAppUpdates);
+                                }
+                                let text_w = (ui.available_width() - 8.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(text_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(text_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(msg).size(12.5).strong().color(p.rec),
                                             )
                                             .wrap(),
                                         );
@@ -16502,17 +16627,44 @@ pub(crate) fn persist_settings_rmw_at(
 ) -> Result<(), String> {
     let desired = settings.clone();
     let baseline = saved.clone();
+    let desired_val = serde_json::to_value(&desired).ok();
+    let baseline_val = serde_json::to_value(&baseline).ok();
     let merged = storage::mutate_settings_locked_at(path, |disk| {
-        let mut out = desired.clone();
-        if desired.snippets == baseline.snippets {
-            out.snippets = disk.snippets.clone();
-        }
-        if desired.vocab == baseline.vocab {
-            out.vocab = disk.vocab.clone();
-        }
-        if desired.checklist_completed == baseline.checklist_completed {
-            out.checklist_completed = disk.checklist_completed.clone();
-        } else if disk.checklist_completed.iter().any(|id| id == "dict_or_snippet")
+        let mut out = if let (
+            Some(Value::Object(d_map)),
+            Some(Value::Object(b_map)),
+            Ok(Value::Object(mut disk_map)),
+        ) = (desired_val.clone(), baseline_val.clone(), serde_json::to_value(&*disk))
+        {
+            // 3-way top-level JSON merge: apply only keys the GUI actually modified relative
+            // to `baseline` so concurrent external writes (MCP/CLI/unknown future fields) survive.
+            for (k, dv) in &d_map {
+                if b_map.get(k) != Some(dv) {
+                    disk_map.insert(k.clone(), dv.clone());
+                }
+            }
+            for k in b_map.keys() {
+                if !d_map.contains_key(k) {
+                    disk_map.remove(k);
+                }
+            }
+            serde_json::from_value::<Settings>(Value::Object(disk_map))
+                .unwrap_or_else(|_| desired.clone())
+        } else {
+            let mut fallback = desired.clone();
+            if desired.snippets == baseline.snippets {
+                fallback.snippets = disk.snippets.clone();
+            }
+            if desired.vocab == baseline.vocab {
+                fallback.vocab = disk.vocab.clone();
+            }
+            if desired.checklist_completed == baseline.checklist_completed {
+                fallback.checklist_completed = disk.checklist_completed.clone();
+            }
+            fallback
+        };
+        if desired.checklist_completed != baseline.checklist_completed
+            && disk.checklist_completed.iter().any(|id| id == "dict_or_snippet")
             && !baseline.checklist_completed.iter().any(|id| id == "dict_or_snippet")
             && !out.checklist_completed.iter().any(|id| id == "dict_or_snippet")
         {
@@ -16578,10 +16730,25 @@ pub(crate) fn reconcile_startup_stores_at_with_mode(
             || settings.checklist_completed != before_completed
             || settings.checklist_skipped != before_skipped)
     {
-        if let Ok(_write_lock) = storage::DataWriteLock::acquire() {
-            if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
-                let _ = storage::atomic_write(settings_path, &bytes);
+        let next_vocab = settings.vocab.clone();
+        let mark_dict_or_snippet = settings
+            .checklist_completed
+            .iter()
+            .any(|id| id == "dict_or_snippet")
+            && !before_completed.iter().any(|id| id == "dict_or_snippet");
+        let vocab_changed = settings.vocab != before_vocab;
+        if let Ok(updated) = storage::mutate_settings_locked_at(settings_path, |disk| {
+            if vocab_changed {
+                disk.vocab = next_vocab.clone();
             }
+            if mark_dict_or_snippet
+                && !disk.checklist_completed.iter().any(|id| id == "dict_or_snippet")
+            {
+                disk.checklist_completed.push("dict_or_snippet".into());
+            }
+        }) {
+            *settings = updated;
+            checklist = SetupChecklist::from_settings(settings);
         }
     }
     checklist
@@ -25580,6 +25747,7 @@ mod close_policy_tests {
             folder_id: Some(fid.clone()),
             my_notes: String::new(),
             template_id: None,
+            extra_fields: serde_json::Map::new(),
         });
 
         // Delete folder -> note & meeting unassigned -> Undo restores folder & both assignments!
@@ -26488,6 +26656,74 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![crate::ui::UiAction::RefreshVibeIndex]);
         assert_eq!(app.settings.vibe_coding_roots.len(), 1);
         assert!(app.settings_ui.vibe_root_input.is_empty());
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn f13_slice2_settings_rmw_and_reconcile_preserve_concurrent_disk_fields() {
+        let path = test_profile("f13_s2_rmw");
+        let settings_path = path.join("settings.json");
+
+        // 1. persist_settings_rmw_at must preserve concurrent disk edits to mcp_allow_writes,
+        // deeplink_registered, and vibe_coding_roots when the GUI only changed quiet_mode.
+        let mut saved = Settings::default();
+        let bytes = serde_json::to_vec_pretty(&saved).unwrap();
+        crate::storage::atomic_write(&settings_path, &bytes).unwrap();
+
+        let mut external = saved.clone();
+        external.mcp_allow_writes = true;
+        external.deeplink_registered = true;
+        external.vibe_coding_roots = vec![r"G:\Apps\Listen".into()];
+        crate::storage::atomic_write(&settings_path, &serde_json::to_vec_pretty(&external).unwrap()).unwrap();
+
+        let mut gui_settings = saved.clone();
+        gui_settings.quiet_mode = true;
+        super::persist_settings_rmw_at(&settings_path, &mut gui_settings, &mut saved).unwrap();
+        assert!(gui_settings.quiet_mode);
+        assert!(
+            gui_settings.mcp_allow_writes,
+            "persist_settings_rmw_at clobbered concurrent disk mcp_allow_writes"
+        );
+        assert!(
+            gui_settings.deeplink_registered,
+            "persist_settings_rmw_at clobbered concurrent disk deeplink_registered"
+        );
+        assert_eq!(
+            gui_settings.vibe_coding_roots,
+            vec![r"G:\Apps\Listen".to_owned()],
+            "persist_settings_rmw_at clobbered concurrent disk vibe_coding_roots"
+        );
+
+        // 2. reconcile_startup_stores_at_with_mode must NOT clobber concurrent disk edits.
+        let dict_path = path.join("dictionary.json");
+        let mut dict = crate::dictionary::DictionaryStore::default();
+        dict.migrated_vocab = true;
+        dict.entries.push(crate::dictionary::DictionaryEntry {
+            id: 1,
+            wrong: "draftr".into(),
+            right: "Draftr".into(),
+            ..Default::default()
+        });
+        let mut startup_settings = Settings::default();
+        let mut disk_now = Settings::default();
+        disk_now.mcp_allow_writes = true;
+        disk_now.quiet_mode = true;
+        crate::storage::atomic_write(&settings_path, &serde_json::to_vec_pretty(&disk_now).unwrap()).unwrap();
+        let io_lock = std::sync::Mutex::new(());
+        let _ = super::reconcile_startup_stores_at_with_mode(
+            &mut dict,
+            &mut startup_settings,
+            &io_lock,
+            &dict_path,
+            &settings_path,
+            false,
+        );
+        let after = crate::storage::load_settings_from_strict(&settings_path).unwrap();
+        assert!(
+            after.mcp_allow_writes && after.quiet_mode,
+            "reconcile_startup_stores_at_with_mode clobbered concurrent disk settings"
+        );
 
         remove_test_profile(&path);
     }

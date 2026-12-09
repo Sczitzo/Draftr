@@ -5029,6 +5029,7 @@ mod tests {
             completed_action_items: vec![true],
             my_notes: "Check GPU memory graph.".into(),
             speaker_names,
+            extra_fields: serde_json::Map::new(),
         };
 
         let qa = crate::engine::MeetingQaState {

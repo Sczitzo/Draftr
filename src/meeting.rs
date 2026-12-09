@@ -113,6 +113,29 @@ pub fn next_remote_speaker_id(current: Option<u8>) -> Option<u8> {
     }
 }
 
+/// Set `speaker_id` deterministically for all remote segments belonging to a turn and refresh
+/// `note.transcript`. Idempotent across retries.
+pub fn set_note_turn_speaker(
+    note: &mut MeetingNote,
+    seg_indices: &[usize],
+    next_id: Option<u8>,
+) -> bool {
+    let mut touched = false;
+    for &idx in seg_indices {
+        if let Some(seg) = note.segments.get_mut(idx) {
+            if seg.speaker == Speaker::SystemAudio {
+                seg.speaker_id = next_id;
+                touched = true;
+            }
+        }
+    }
+    if !touched {
+        return false;
+    }
+    note.transcript = format_segments_transcript(&note.segments);
+    true
+}
+
 /// Update `speaker_id` for all remote segments belonging to a turn and refresh `note.transcript`.
 pub fn cycle_note_turn_speaker(note: &mut MeetingNote, seg_indices: &[usize]) -> bool {
     let cur = seg_indices
@@ -124,18 +147,10 @@ pub fn cycle_note_turn_speaker(note: &mut MeetingNote, seg_indices: &[usize]) ->
         return false;
     };
     let next_id = next_remote_speaker_id(cur_id);
-    for &idx in seg_indices {
-        if let Some(seg) = note.segments.get_mut(idx) {
-            if seg.speaker == Speaker::SystemAudio {
-                seg.speaker_id = next_id;
-            }
-        }
-    }
-    note.transcript = format_segments_transcript(&note.segments);
-    true
+    set_note_turn_speaker(note, seg_indices, next_id)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeetingNote {
     pub id: u64,
@@ -158,6 +173,8 @@ pub struct MeetingNote {
     pub my_notes: String,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub speaker_names: HashMap<String, String>,
+    #[serde(flatten)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl MeetingNote {

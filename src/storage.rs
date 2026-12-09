@@ -532,6 +532,8 @@ pub struct Settings {
     pub toolbox_enabled: bool,
     #[serde(default)]
     pub toolbox_file_path: String,
+    #[serde(flatten)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Settings {
@@ -784,6 +786,7 @@ impl Default for Settings {
             lab_recent_folders: Vec::new(),
             toolbox_enabled: true,
             toolbox_file_path: String::new(),
+            extra_fields: serde_json::Map::new(),
         }
     }
 }
@@ -1155,6 +1158,28 @@ pub(crate) fn for_each_verified_draftr_gui_window<F: FnMut(isize) -> bool>(on_hw
             (&mut state as *mut State<'_, F>) as LPARAM,
         );
     }
+}
+
+/// Returns `true` when the primary Draftr GUI single-instance mutex (`Local\ListenRsSingleInstance`)
+/// is currently held by a running Draftr window.
+#[cfg(windows)]
+pub(crate) fn is_gui_single_instance_running() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name = to_wide_null("Local\\ListenRsSingleInstance");
+    let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if h.is_null() {
+        false
+    } else {
+        unsafe { CloseHandle(h) };
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_gui_single_instance_running() -> bool {
+    false
 }
 
 /// RAII guard holding the cross-process `Local\DraftrDataWriteLock` mutex.
@@ -2832,5 +2857,32 @@ mod tests {
         assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"C:\Temp\Draftr.exe")));
         assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\explorer.exe")));
         assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe.evil.exe")));
+    }
+
+    #[test]
+    fn f13_slice2_unknown_json_fields_preserved_across_stores() {
+        let s_raw = r#"{"schema_version":1,"future_v2_flag":true,"future_nested":{"k":42}}"#;
+        let s: Settings = serde_json::from_str(s_raw).unwrap();
+        let s_out: serde_json::Value = serde_json::to_value(&s).unwrap();
+        assert_eq!(s_out["future_v2_flag"], serde_json::json!(true));
+        assert_eq!(s_out["future_nested"]["k"], serde_json::json!(42));
+
+        let d: crate::dictionary::DictionaryStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&d).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let f: crate::scratchpad::FolderStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&f).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let sp: crate::scratchpad::ScratchpadStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&sp).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let t: crate::tasks::TaskStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&t).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let m: crate::meeting::MeetingNote = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&m).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let tr: crate::transforms::TransformStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&tr).unwrap()["future_v2_flag"], serde_json::json!(true));
     }
 }

@@ -1245,6 +1245,11 @@ impl Core {
         data_dir: &std::path::Path,
     ) -> Result<Vec<crate::meeting::MeetingNote>, String> {
         let _io = self.meetings_io.lock().unwrap();
+        let _lock = if !self.preview {
+            Some(crate::storage::DataWriteLock::acquire()?)
+        } else {
+            None
+        };
         let loaded = crate::meeting::load_meetings_from_strict(&data_dir.join("meetings.json"))?;
         {
             let mut m = self.meeting.lock().unwrap();
@@ -1744,14 +1749,47 @@ impl Core {
     }
 
     pub fn cycle_meeting_turn_speaker(&self, note_id: u64, seg_indices: &[usize]) -> bool {
-        let preview = self.preview;
-        self.cycle_meeting_turn_speaker_with_saver(note_id, seg_indices, move |notes| {
-            if preview {
-                Ok(())
-            } else {
-                crate::meeting::save_meetings(notes)
+        if seg_indices.is_empty() {
+            return false;
+        }
+        if self.preview {
+            return self.cycle_meeting_turn_speaker_with_saver(note_id, seg_indices, |_| Ok(()));
+        }
+        let target_id = {
+            let m = self.meeting.lock().unwrap();
+            let Some(note) = m.notes.iter().find(|n| n.id == note_id) else {
+                return false;
+            };
+            let Some(cur_id) = seg_indices
+                .iter()
+                .filter_map(|&idx| note.segments.get(idx))
+                .find(|seg| seg.speaker == crate::meeting::Speaker::SystemAudio)
+                .map(|seg| seg.speaker_id)
+            else {
+                return false;
+            };
+            crate::meeting::next_remote_speaker_id(cur_id)
+        };
+        match persist_meeting_notes_unconditional_disk(self, |notes| {
+            let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                return false;
+            };
+            crate::meeting::set_note_turn_speaker(note, seg_indices, target_id)
+        }) {
+            Ok(changed) => {
+                if changed {
+                    self.repaint();
+                }
+                changed
             }
-        })
+            Err(err) => {
+                let mut m = self.meeting.lock().unwrap();
+                m.status = format!("Couldn't update speaker tag: {err}");
+                drop(m);
+                self.repaint();
+                false
+            }
+        }
     }
 
     pub(crate) fn cycle_meeting_turn_speaker_with_saver<S>(
@@ -1767,6 +1805,22 @@ impl Core {
             return false;
         }
         let _io = self.meetings_io.lock().unwrap();
+        // Compute target speaker ONCE before any retry loop so concurrent notes_ver bumps never double-cycle.
+        let target_id = {
+            let m = self.meeting.lock().unwrap();
+            let Some(note) = m.notes.iter().find(|n| n.id == note_id) else {
+                return false;
+            };
+            let Some(cur_id) = seg_indices
+                .iter()
+                .filter_map(|&idx| note.segments.get(idx))
+                .find(|seg| seg.speaker == crate::meeting::Speaker::SystemAudio)
+                .map(|seg| seg.speaker_id)
+            else {
+                return false;
+            };
+            crate::meeting::next_remote_speaker_id(cur_id)
+        };
         loop {
             let (ver, candidate) = {
                 let m = self.meeting.lock().unwrap();
@@ -1774,7 +1828,7 @@ impl Core {
                 let Some(note) = cloned.iter_mut().find(|n| n.id == note_id) else {
                     return false;
                 };
-                if !crate::meeting::cycle_note_turn_speaker(note, seg_indices) {
+                if !crate::meeting::set_note_turn_speaker(note, seg_indices, target_id) {
                     return false;
                 }
                 (m.notes_ver, cloned)
@@ -3371,6 +3425,31 @@ where
     Ok(false)
 }
 
+fn persist_meeting_notes_unconditional_disk<M>(
+    core: &Core,
+    mut mutate: M,
+) -> Result<bool, String>
+where
+    M: FnMut(&mut Vec<crate::meeting::MeetingNote>) -> bool,
+{
+    if core.preview {
+        return persist_meeting_notes_unconditional(core, mutate, |_| Ok(()));
+    }
+    let _io = core.meetings_io.lock().unwrap();
+    let _lock = crate::storage::DataWriteLock::acquire()?;
+    let path = crate::storage::data_dir().join("meetings.json");
+    let mut disk_notes = crate::meeting::load_meetings_from_strict(&path)?;
+    if !mutate(&mut disk_notes) {
+        return Ok(false);
+    }
+    disk_notes.truncate(crate::meeting::MAX_MEETINGS);
+    crate::meeting::save_meetings_to(&path, &disk_notes).map_err(|e| e.to_string())?;
+    let mut m = core.meeting.lock().unwrap();
+    m.notes = disk_notes;
+    m.notes_ver = m.notes_ver.wrapping_add(1);
+    Ok(true)
+}
+
 fn persist_meeting_notes_unconditional<M, S>(
     core: &Core,
     mut mutate: M,
@@ -3447,6 +3526,7 @@ fn finalize_meeting_with<T, SM, SD, LD, CD, SUM>(
         load_draft,
         clear_draft,
         summarize,
+        false,
     );
 }
 
@@ -3469,6 +3549,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
     mut load_draft: LD,
     mut clear_draft: CD,
     summarize: SUM,
+    use_disk_rmw: bool,
 ) where
     T: FnOnce(&[f32], &[f32], u64, &mut crate::meeting::SpeakerClusterer) -> MeetingChunkResult,
     SM: FnMut(&[crate::meeting::MeetingNote]) -> std::io::Result<()>,
@@ -3547,43 +3628,48 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
     let fallback_title = format!("Meeting — {ts}");
     let mut saved_note_id = 0u64;
     let preview = core.preview;
-    let initial_save = persist_meeting_notes_unconditional(
-        core,
-        |notes| {
-            let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
-            let id = if draft_id != 0 && !notes.iter().any(|n| n.id == draft_id) {
-                draft_id
-            } else {
-                now_unix.max(max_existing.saturating_add(1))
-            };
-            saved_note_id = id;
-            notes.insert(
-                0,
-                crate::meeting::MeetingNote {
-                    id,
-                    ts: ts.clone(),
-                    title: fallback_title.clone(),
-                    duration_secs,
-                    loopback_used,
-                    transcript: transcript.clone(),
-                    segments: segments.clone(),
-                    summary: chunk_warning.clone().unwrap_or_default(),
-                    action_items: Vec::new(),
-                    template_id: template_id.clone(),
-                    my_notes: live_notes.clone(),
-                    ..Default::default()
-                },
-            );
-            true
-        },
-        |candidate| {
+    let upsert_initial = |notes: &mut Vec<crate::meeting::MeetingNote>| -> bool {
+        let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
+        let id = if saved_note_id != 0 {
+            saved_note_id
+        } else if draft_id != 0 && !notes.iter().any(|n| n.id == draft_id) {
+            draft_id
+        } else {
+            now_unix.max(max_existing.saturating_add(1))
+        };
+        saved_note_id = id;
+        let fresh = crate::meeting::MeetingNote {
+            id,
+            ts: ts.clone(),
+            title: fallback_title.clone(),
+            duration_secs,
+            loopback_used,
+            transcript: transcript.clone(),
+            segments: segments.clone(),
+            summary: chunk_warning.clone().unwrap_or_default(),
+            action_items: Vec::new(),
+            template_id: template_id.clone(),
+            my_notes: live_notes.clone(),
+            ..Default::default()
+        };
+        if let Some(existing) = notes.iter_mut().find(|n| n.id == id) {
+            *existing = fresh;
+        } else {
+            notes.insert(0, fresh);
+        }
+        true
+    };
+    let initial_save = if use_disk_rmw {
+        persist_meeting_notes_unconditional_disk(core, upsert_initial)
+    } else {
+        persist_meeting_notes_unconditional(core, upsert_initial, |candidate| {
             if preview {
                 Ok(())
             } else {
                 save_meetings(candidate)
             }
-        },
-    );
+        })
+    };
     match initial_save {
         Ok(true) => {
             if !preview {
@@ -3670,28 +3756,28 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
                 None => (sum, "Meeting note saved.".to_owned()),
             };
             let mut found = false;
-            let update_save = persist_meeting_notes_for_gen(
-                core,
-                my_gen,
-                |notes| {
-                    let Some(note) = notes.iter_mut().find(|n| n.id == saved_note_id) else {
-                        found = false;
-                        return false;
-                    };
-                    found = true;
-                    note.title = final_title.clone();
-                    note.summary = final_summary.clone();
-                    note.action_items = items.clone();
-                    true
-                },
-                |candidate| {
+            let apply_summary = |notes: &mut Vec<crate::meeting::MeetingNote>| -> bool {
+                let Some(note) = notes.iter_mut().find(|n| n.id == saved_note_id) else {
+                    found = false;
+                    return false;
+                };
+                found = true;
+                note.title = final_title.clone();
+                note.summary = final_summary.clone();
+                note.action_items = items.clone();
+                true
+            };
+            let update_save = if use_disk_rmw {
+                persist_meeting_notes_for_gen_disk(core, my_gen, apply_summary)
+            } else {
+                persist_meeting_notes_for_gen(core, my_gen, apply_summary, |candidate| {
                     if preview {
                         Ok(())
                     } else {
                         save_meetings(candidate)
                     }
-                },
-            );
+                })
+            };
             let mut m = core.meeting.lock().unwrap();
             if m.gen != my_gen {
                 return;
@@ -5231,6 +5317,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     },
                                 )
                             },
+                            true,
                         );
                     });
             }
@@ -11703,6 +11790,7 @@ mod tests {
                 assert_eq!(t, "Microphone: Testing draft id.\nSystem audio: Confirmed.");
                 Ok(("Synced".into(), "Summary.".into(), Vec::new()))
             },
+            false,
         );
         assert_eq!(disk_notes.len(), 1);
         assert_eq!(disk_notes[0].id, 42, "finalize_meeting_with must preserve draft_id");

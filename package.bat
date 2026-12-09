@@ -39,7 +39,7 @@ copy /y "target\release\draftr.exe" "%STAGE%\Draftr.exe" >nul || exit /b 1
 copy /y "target\release\draftr-cli.exe" "%STAGE%\draftr-cli.exe" >nul || exit /b 1
 xcopy /e /i /q /y "%RUNTIME%" "%STAGE%\runtime\transcribe-0.4.2-cpu-vulkan" >nul || exit /b 1
 copy /y "%MODEL%" "%STAGE%\models\" >nul || exit /b 1
-copy /y NOTICE.md "%STAGE%\" >nul
+copy /y NOTICE.md "%STAGE%\" >nul || exit /b 1
 copy /y LICENSE "%STAGE%\" >nul || exit /b 1
 
 set "OLD_OUT=dist\_old_Draftr"
@@ -61,9 +61,11 @@ powershell -NoProfile -Command "$src = (Get-FileHash -Algorithm SHA256 'target\r
 
 set "KEY_FILE=%USERPROFILE%\.draftr-release-key.b64"
 if defined DRAFTR_UPDATE_SIGNING_KEY (
-  "target\release\draftr-sign.exe" sign --asset Draftr.exe --exe "dist\Draftr.exe" --out "dist\update-manifest.json" || exit /b 1
+  "target\release\draftr-sign.exe" sign --asset Draftr.exe --exe "dist\Draftr.exe" --cli-exe "%OUT%\draftr-cli.exe" --out "dist\update-manifest.json" || exit /b 1
+  "target\release\draftr-sign.exe" verify --manifest "dist\update-manifest.json" --exe "dist\Draftr.exe" --cli-exe "%OUT%\draftr-cli.exe" || exit /b 1
 ) else if exist "%KEY_FILE%" (
-  "target\release\draftr-sign.exe" sign --key "%KEY_FILE%" --asset Draftr.exe --exe "dist\Draftr.exe" --out "dist\update-manifest.json" || exit /b 1
+  "target\release\draftr-sign.exe" sign --key "%KEY_FILE%" --asset Draftr.exe --exe "dist\Draftr.exe" --cli-exe "%OUT%\draftr-cli.exe" --out "dist\update-manifest.json" || exit /b 1
+  "target\release\draftr-sign.exe" verify --manifest "dist\update-manifest.json" --exe "dist\Draftr.exe" --cli-exe "%OUT%\draftr-cli.exe" || exit /b 1
 ) else (
   echo Note: no release signing key found; skipped dist\update-manifest.json.
 )

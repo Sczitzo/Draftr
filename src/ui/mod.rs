@@ -1562,6 +1562,7 @@ pub enum UiAction {
     CheckAppUpdates,
     InstallAppUpdate,
     CancelAppUpdate,
+    ClearUpdateError,
     DismissAppUpdate(String),
     SetAutoCheckUpdates(bool),
     OpenWhatsNew,

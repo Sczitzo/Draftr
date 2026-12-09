@@ -212,7 +212,7 @@ pub struct StandaloneTask {
 
 /// Persisted standalone tasks plus optional local completion states for meeting action items
 /// (`"{meeting_id}:{item_index}" -> bool`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskStore {
     #[serde(default = "default_schema_version")]
@@ -221,6 +221,8 @@ pub struct TaskStore {
     pub tasks: Vec<StandaloneTask>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub meeting_completions: HashMap<String, bool>,
+    #[serde(flatten)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for TaskStore {
@@ -230,6 +232,7 @@ impl Default for TaskStore {
             next_id: 1,
             tasks: Vec::new(),
             meeting_completions: HashMap::new(),
+            extra_fields: serde_json::Map::new(),
         }
     }
 }
@@ -709,6 +712,7 @@ pub fn load_tasks_from_strict(path: &Path) -> Result<TaskStore, String> {
             next_id,
             tasks,
             meeting_completions: HashMap::new(),
+            extra_fields: serde_json::Map::new(),
         }
     } else {
         serde_json::from_str::<TaskStore>(&raw)
