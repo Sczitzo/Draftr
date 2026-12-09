@@ -6,15 +6,15 @@
   <title>Draftr: Free Offline Voice Dictation and Meeting Notes for Windows</title>
   <meta name="description" content="Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, and Prompt Lab for 64-bit Windows 10 and 11. 36 ms median CPU paste, zero telemetry.">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
-  <link rel="canonical" href="https://sczitzo.github.io/draftr/">
+  <link rel="canonical" href="https://sczitzo.github.io/Draftr/">
   <link rel="icon" type="image/png" href="favicon.png">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Draftr">
   <meta property="og:title" content="Draftr: Free Offline Voice Dictation and Meeting Notes for Windows">
   <meta property="og:description" content="Hold Right Ctrl to dictate in any Windows app with a bundled local CPU speech model. Free, MIT open source, bot-free meeting notes, and zero telemetry.">
-  <meta property="og:url" content="https://sczitzo.github.io/draftr/">
-  <meta property="og:image" content="https://sczitzo.github.io/draftr/og-card.png">
+  <meta property="og:url" content="https://sczitzo.github.io/Draftr/">
+  <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
   <meta property="og:image:alt" content="Draftr Blueprint interface showing offline voice dictation and meeting notes for Windows">
@@ -22,7 +22,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Draftr: Free Offline Voice Dictation and Meeting Notes for Windows">
   <meta name="twitter:description" content="Free, MIT open-source offline voice dictation and bot-free meeting notes for Windows 10 and 11. 36 ms median local CPU paste.">
-  <meta name="twitter:image" content="https://sczitzo.github.io/draftr/og-card.png">
+  <meta name="twitter:image" content="https://sczitzo.github.io/Draftr/og-card.png">
 
   <link rel="stylesheet" href="./style.css">
 
@@ -32,15 +32,15 @@
     "@type": "SoftwareApplication",
     "name": "Draftr",
     "description": "Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, Ask Screen, and Prompt Lab for 64-bit Windows 10 and 11.",
-    "url": "https://sczitzo.github.io/draftr/",
-    "downloadUrl": "https://github.com/Sczitzo/draftr/releases/latest",
-    "codeRepository": "https://github.com/Sczitzo/draftr",
+    "url": "https://sczitzo.github.io/Draftr/",
+    "downloadUrl": "https://github.com/Sczitzo/Draftr/releases/latest",
+    "codeRepository": "https://github.com/Sczitzo/Draftr",
     "softwareVersion": "1.16.0",
     "operatingSystem": "Windows 10, Windows 11 (x64)",
     "applicationCategory": "UtilitiesApplication",
     "license": "https://opensource.org/licenses/MIT",
     "isAccessibleForFree": true,
-    "image": "https://sczitzo.github.io/draftr/og-card.png",
+    "image": "https://sczitzo.github.io/Draftr/og-card.png",
     "offers": {
       "@type": "Offer",
       "price": "0",
@@ -59,7 +59,7 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand-link" href="https://sczitzo.github.io/draftr/">
+      <a class="brand-link" href="https://sczitzo.github.io/Draftr/">
         <img src="images/draftr-icon.png" alt="" width="30" height="30">
         <span>Draft<span class="brand-accent">r</span></span>
       </a>
@@ -67,8 +67,8 @@
         <a href="#benchmarks">Benchmarks</a>
         <a href="#workflows">Workflows</a>
         <a href="#quickstart">Quickstart</a>
-        <a href="https://github.com/Sczitzo/draftr">GitHub</a>
-        <a href="https://github.com/Sczitzo/draftr/releases/latest">Download</a>
+        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
+        <a href="https://github.com/Sczitzo/Draftr/releases/latest">Download</a>
       </nav>
     </div>
   </header>
@@ -80,8 +80,8 @@
           <h1 id="hero-title">Offline voice typing for Windows</h1>
           <p class="lead">Hold Right Ctrl to dictate anywhere without cloud accounts or GPUs.</p>
           <div class="hero-actions">
-            <a class="btn-primary" href="https://github.com/Sczitzo/draftr/releases/latest">Download for Windows</a>
-            <a class="btn-secondary" href="https://github.com/Sczitzo/draftr">Source on GitHub</a>
+            <a class="btn-primary" href="https://github.com/Sczitzo/Draftr/releases/latest">Download for Windows</a>
+            <a class="btn-secondary" href="https://github.com/Sczitzo/Draftr">Source on GitHub</a>
           </div>
           <p class="hero-note">Windows 10 and 11 (64-bit), MIT license, v1.16.0 portable bundle.</p>
         </div>
@@ -182,7 +182,7 @@
           </table>
         </div>
 
-        <p class="method-note">Measured Dec 1, 2026 on Windows 11 (10.0.26300), Intel Core i5-14400F, 32 GB RAM, RTX 4060. Full protocol and raw trial logs live in <a href="https://github.com/Sczitzo/draftr/blob/main/tools/benchmark/README.md">tools/benchmark/README.md</a>.</p>
+        <p class="method-note">Measured Dec 1, 2026 on Windows 11 (10.0.26300), Intel Core i5-14400F, 32 GB RAM, RTX 4060. Full protocol and raw trial logs live in <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/README.md">tools/benchmark/README.md</a>.</p>
       </div>
     </section>
 
@@ -220,9 +220,9 @@
           <p>Downloads the portable Windows release archive into LocalAppData and launches Draftr.exe.</p>
         </div>
 
-        <pre class="code-block"><code>$r = Invoke-RestMethod "https://api.github.com/repos/Sczitzo/draftr/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "*-windows-x64.zip" } | Select-Object -First 1; if (-not $a) { throw "No Windows release archive found." }; $z = "$env:TEMP\$($a.name)"; Invoke-WebRequest $a.browser_download_url -OutFile $z; Expand-Archive $z "$env:LOCALAPPDATA" -Force; Start-Process "$env:LOCALAPPDATA\Draftr\Draftr.exe"</code></pre>
+        <pre class="code-block"><code>$r = Invoke-RestMethod "https://api.github.com/repos/Sczitzo/Draftr/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "*-windows-x64.zip" } | Select-Object -First 1; if (-not $a) { throw "No Windows release archive found." }; $z = "$env:TEMP\$($a.name)"; Invoke-WebRequest $a.browser_download_url -OutFile $z; Expand-Archive $z "$env:LOCALAPPDATA" -Force; Start-Process "$env:LOCALAPPDATA\Draftr\Draftr.exe"</code></pre>
 
-        <p class="cli-notes">Every release also includes headless <code>draftr-cli.exe</code> and the read-only-default <code>Draftr.exe mcp</code> server. See <a href="https://github.com/Sczitzo/draftr/blob/main/examples/README.md">examples/README.md</a> for ready-to-run automation scripts.</p>
+        <p class="cli-notes">Every release also includes headless <code>draftr-cli.exe</code> and the read-only-default <code>Draftr.exe mcp</code> server. See <a href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">examples/README.md</a> for ready-to-run automation scripts.</p>
       </div>
     </section>
   </main>
@@ -231,14 +231,14 @@
     <div class="container footer-grid">
       <div class="footer-brand">
         <strong>Draftr</strong>
-        <p>Built by <a href="https://github.com/Sczitzo">Cam (Sczitzo)</a> under the <a href="https://github.com/Sczitzo/draftr/blob/main/LICENSE">MIT License</a>. Pure Rust for 64-bit Windows 10 and 11.</p>
+        <p>Built by <a href="https://github.com/Sczitzo">Cam (Sczitzo)</a> under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. Pure Rust for 64-bit Windows 10 and 11.</p>
       </div>
       <div class="footer-links">
-        <a href="https://github.com/Sczitzo/draftr/releases/latest">Latest release (v1.16.0)</a>
-        <a href="https://github.com/Sczitzo/draftr">GitHub repository</a>
-        <a href="https://github.com/Sczitzo/draftr/blob/main/SECURITY.md">Security and privacy</a>
-        <a href="https://sczitzo.github.io/draftr/llms.txt">llms.txt</a>
-        <a href="https://sczitzo.github.io/draftr/sitemap.xml">sitemap.xml</a>
+        <a href="https://github.com/Sczitzo/Draftr/releases/latest">Latest release (v1.16.0)</a>
+        <a href="https://github.com/Sczitzo/Draftr">GitHub repository</a>
+        <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security and privacy</a>
+        <a href="https://sczitzo.github.io/Draftr/llms.txt">llms.txt</a>
+        <a href="https://sczitzo.github.io/Draftr/sitemap.xml">sitemap.xml</a>
       </div>
     </div>
   </footer>

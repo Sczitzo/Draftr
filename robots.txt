@@ -16,4 +16,4 @@ Allow: /
 User-agent: *
 Allow: /
 
-Sitemap: https://sczitzo.github.io/draftr/sitemap.xml
+Sitemap: https://sczitzo.github.io/Draftr/sitemap.xml
