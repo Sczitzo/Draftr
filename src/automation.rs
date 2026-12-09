@@ -193,21 +193,9 @@ fn save_settings_in(dir: &Path, settings: &Settings) -> Result<(), ToolError> {
         .map_err(|e| ToolError::Execution(format!("Failed to save settings.json: {e}")))
 }
 
-fn read_jsonl_file(path: &Path) -> Vec<HistoryEntry> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    bytes
-        .split(|b| *b == b'\n')
-        .filter_map(|row| serde_json::from_slice::<HistoryEntry>(row).ok())
-        .collect()
-}
-
 fn load_history_in(dir: &Path) -> Result<Vec<HistoryEntry>, ToolError> {
     let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
-    let mut rows = read_jsonl_file(&dir.join("history.1.jsonl"));
-    rows.extend(read_jsonl_file(&dir.join("history.jsonl")));
-    Ok(rows)
+    Ok(storage::load_history_from(dir))
 }
 
 fn load_meetings_in(dir: &Path) -> Result<Vec<MeetingNote>, ToolError> {
@@ -280,15 +268,6 @@ fn maybe_notify_gui(ctx: &AutomationContext) {
     }
 }
 
-#[cfg(test)]
-fn effective_ollama_url(settings: &Settings) -> &str {
-    if matches!(settings.local_ai_backend, LocalAiBackend::BuiltIn) {
-        ""
-    } else {
-        settings.ollama_url.as_str()
-    }
-}
-
 fn try_local_ai_chat_with_limit(
     ctx: &AutomationContext,
     settings: &Settings,
@@ -315,6 +294,7 @@ fn try_local_ai_chat_with_limit(
     let resolved = cleanup::resolve_local_endpoint_for_settings(&effective_settings, None);
     match resolved {
         cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => Err(reason),
+        #[allow(unreachable_patterns)]
         _ => {
             let raw = cleanup::run_resolved_local_chat(
                 &resolved,
@@ -2264,18 +2244,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_local_backend_suppresses_ollama_url_and_add_snippet_enforces_cap() {
-        let mut settings = Settings {
-            ollama_url: "http://127.0.0.1:11434".into(),
-            local_ai_backend: LocalAiBackend::BuiltIn,
-            ..Default::default()
-        };
-        assert_eq!(effective_ollama_url(&settings), "");
-        settings.local_ai_backend = LocalAiBackend::Auto;
-        assert_eq!(effective_ollama_url(&settings), "http://127.0.0.1:11434");
-        settings.local_ai_backend = LocalAiBackend::Ollama;
-        assert_eq!(effective_ollama_url(&settings), "http://127.0.0.1:11434");
-
+    fn add_snippet_enforces_cap() {
         let dir = temp_data_dir("snippet-cap");
         let seeded = Settings {
             snippets: (0..snippets::MAX_SNIPPETS)

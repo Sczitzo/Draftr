@@ -5759,10 +5759,18 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     core.media_duck.shutdown();
 }
 
-fn spawn_vibe_index_refresh(core: &Arc<Core>) {
-    core.vibe_index_dirty.store(true, Ordering::SeqCst);
-    if core
-        .vibe_indexing
+fn spawn_dirty_coalescing_worker<FlagFn, WorkFn>(
+    core: &Arc<Core>,
+    thread_name: &'static str,
+    flags: FlagFn,
+    mut work: WorkFn,
+) where
+    FlagFn: Fn(&Core) -> (&AtomicBool, &AtomicBool) + Copy + Send + 'static,
+    WorkFn: FnMut(&Arc<Core>) + Send + 'static,
+{
+    let (dirty, running) = flags(core);
+    dirty.store(true, Ordering::SeqCst);
+    if running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
@@ -5770,106 +5778,84 @@ fn spawn_vibe_index_refresh(core: &Arc<Core>) {
     }
     let c = core.clone();
     let spawn_res = std::thread::Builder::new()
-        .name("vibe-code-index".into())
+        .name(thread_name.into())
         .spawn(move || {
-            struct Guard(Arc<Core>, bool);
-            impl Drop for Guard {
+            struct Guard<F: Fn(&Core) -> (&AtomicBool, &AtomicBool)>(Arc<Core>, F, bool);
+            impl<F: Fn(&Core) -> (&AtomicBool, &AtomicBool)> Drop for Guard<F> {
                 fn drop(&mut self) {
-                    if self.1 {
-                        self.0.vibe_indexing.store(false, Ordering::SeqCst);
+                    if self.2 {
+                        (self.1)(&self.0).1.store(false, Ordering::SeqCst);
                     }
                 }
             }
-            let mut guard = Guard(c.clone(), true);
+            let mut guard = Guard(c.clone(), flags, true);
             loop {
-                c.vibe_index_dirty.store(false, Ordering::SeqCst);
-                let roots = c.settings().vibe_coding_roots;
-                let built = crate::vibe_code::WorkspaceCodeIndex::build_from_strings(&roots);
-                *c.vibe_index.lock().unwrap() = Arc::new(built);
-                c.repaint();
-                if c.vibe_index_dirty.load(Ordering::SeqCst) {
+                (guard.1)(&c).0.store(false, Ordering::SeqCst);
+                work(&c);
+                let (d, r) = (guard.1)(&c);
+                if d.load(Ordering::SeqCst) {
                     continue;
                 }
-                c.vibe_indexing.store(false, Ordering::SeqCst);
-                if c.vibe_index_dirty.load(Ordering::SeqCst)
-                    && c.vibe_indexing
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                r.store(false, Ordering::SeqCst);
+                if d.load(Ordering::SeqCst)
+                    && r.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
                     continue;
                 }
-                guard.1 = false;
+                guard.2 = false;
                 break;
             }
         });
     if spawn_res.is_err() {
-        core.vibe_indexing.store(false, Ordering::SeqCst);
+        flags(core).1.store(false, Ordering::SeqCst);
     }
 }
 
+fn spawn_vibe_index_refresh(core: &Arc<Core>) {
+    spawn_dirty_coalescing_worker(
+        core,
+        "vibe-code-index",
+        |c| (&c.vibe_index_dirty, &c.vibe_indexing),
+        |c| {
+            let roots = c.settings().vibe_coding_roots;
+            let built = crate::vibe_code::WorkspaceCodeIndex::build_from_strings(&roots);
+            *c.vibe_index.lock().unwrap() = Arc::new(built);
+            c.repaint();
+        },
+    );
+}
+
 fn spawn_toolbox_index_refresh(core: &Arc<Core>) {
-    core.toolbox_index_dirty.store(true, Ordering::SeqCst);
     let s = core.settings();
     if !s.effective_toolbox() {
+        core.toolbox_index_dirty.store(true, Ordering::SeqCst);
         *core.toolbox_index.lock().unwrap() = Arc::new(crate::toolbox::ToolboxIndex::default());
         core.repaint();
         return;
     }
-    if core
-        .toolbox_indexing
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    let c = core.clone();
-    let spawn_res = std::thread::Builder::new()
-        .name("toolbox-index".into())
-        .spawn(move || {
-            struct Guard(Arc<Core>, bool);
-            impl Drop for Guard {
-                fn drop(&mut self) {
-                    if self.1 {
-                        self.0.toolbox_indexing.store(false, Ordering::SeqCst);
-                    }
-                }
-            }
-            let mut guard = Guard(c.clone(), true);
-            loop {
-                c.toolbox_index_dirty.store(false, Ordering::SeqCst);
-                let cur = c.settings();
-                if !cur.effective_toolbox() {
+    spawn_dirty_coalescing_worker(
+        core,
+        "toolbox-index",
+        |c| (&c.toolbox_index_dirty, &c.toolbox_indexing),
+        |c| {
+            let cur = c.settings();
+            if !cur.effective_toolbox() {
+                *c.toolbox_index.lock().unwrap() =
+                    Arc::new(crate::toolbox::ToolboxIndex::default());
+            } else {
+                let built =
+                    crate::toolbox::ToolboxIndex::load_from_str_path(&cur.toolbox_file_path);
+                if c.settings().effective_toolbox() {
+                    *c.toolbox_index.lock().unwrap() = Arc::new(built);
+                } else {
                     *c.toolbox_index.lock().unwrap() =
                         Arc::new(crate::toolbox::ToolboxIndex::default());
-                    c.repaint();
-                } else {
-                    let built = crate::toolbox::ToolboxIndex::load_from_str_path(&cur.toolbox_file_path);
-                    if c.settings().effective_toolbox() {
-                        *c.toolbox_index.lock().unwrap() = Arc::new(built);
-                    } else {
-                        *c.toolbox_index.lock().unwrap() =
-                            Arc::new(crate::toolbox::ToolboxIndex::default());
-                    }
-                    c.repaint();
                 }
-                if c.toolbox_index_dirty.load(Ordering::SeqCst) {
-                    continue;
-                }
-                c.toolbox_indexing.store(false, Ordering::SeqCst);
-                if c.toolbox_index_dirty.load(Ordering::SeqCst)
-                    && c.toolbox_indexing
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
-                    continue;
-                }
-                guard.1 = false;
-                break;
             }
-        });
-    if spawn_res.is_err() {
-        core.toolbox_indexing.store(false, Ordering::SeqCst);
-    }
+            c.repaint();
+        },
+    );
 }
 
 fn vocab_could_match_raw(vocab: &str, raw: &str) -> bool {

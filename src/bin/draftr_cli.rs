@@ -59,22 +59,8 @@ mod cleanup {
     use std::sync::Arc;
     use std::time::Duration;
 
-    #[allow(dead_code)]
     pub enum ResolvedLocalEndpoint {
-        Ollama { url: String, model: String },
         DeterministicFallback { reason: String },
-    }
-
-    #[allow(dead_code)]
-    pub fn resolve_local_endpoint(
-        _prefer_builtin: bool,
-        _ollama_url: &str,
-        _model_id: &str,
-        _idle_secs: u64,
-    ) -> ResolvedLocalEndpoint {
-        ResolvedLocalEndpoint::DeterministicFallback {
-            reason: "CLI runs in instant offline Tier-0 mode.".into(),
-        }
     }
 
     pub fn resolve_local_endpoint_for_settings(
@@ -98,12 +84,8 @@ mod cleanup {
         _cancel: Option<&Arc<AtomicBool>>,
         _on_chunk: Option<&mut dyn FnMut(&str)>,
     ) -> Result<String, String> {
-        match resolved {
-            ResolvedLocalEndpoint::Ollama { .. } => {
-                Err("CLI runs in instant offline Tier-0 mode.".into())
-            }
-            ResolvedLocalEndpoint::DeterministicFallback { reason } => Err(reason.clone()),
-        }
+        let ResolvedLocalEndpoint::DeterministicFallback { reason } = resolved;
+        Err(reason.clone())
     }
 }
 

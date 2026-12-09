@@ -29,7 +29,6 @@ use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_SLUG: &str = "Sczitzo/draftr";
-pub const ALLOWED_REPO_SLUGS: &[&str] = &[REPO_SLUG];
 const REPO_ID: &str = "1472242417";
 pub const MANIFEST_ASSET_NAME: &str = "update-manifest.json";
 
@@ -472,15 +471,14 @@ fn is_allowed_url(url: &str, kind: UrlKind) -> bool {
     match kind {
         UrlKind::GitHubApi => {
             host == "api.github.com"
-                && (ALLOWED_REPO_SLUGS.iter().any(|slug| {
-                    matches_releases_prefix(path, &format!("/repos/{slug}/releases"))
-                }) || matches_releases_prefix(path, &format!("/repositories/{REPO_ID}/releases")))
+                && (matches_releases_prefix(path, &format!("/repos/{REPO_SLUG}/releases"))
+                    || matches_releases_prefix(path, &format!("/repositories/{REPO_ID}/releases")))
         }
         UrlKind::ReleaseAsset => match host.as_str() {
-            "github.com" => ALLOWED_REPO_SLUGS.iter().any(|slug| {
-                let prefix = format!("/{slug}/releases/download/");
+            "github.com" => {
+                let prefix = format!("/{REPO_SLUG}/releases/download/");
                 path.len() > prefix.len() && starts_with_ignore_ascii_case(path, &prefix)
-            }),
+            }
             "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
             _ => false,
         },
@@ -567,45 +565,16 @@ fn check_latest_github_release(
         .build();
     let ua = format!("draftr/{current_version}");
 
-    let mut candidates = vec![repo];
-    for &slug in ALLOWED_REPO_SLUGS {
-        if slug != repo {
-            candidates.push(slug);
-        }
-    }
-    let mut last_err = None;
-    let mut found_resp = None;
-    for slug in candidates {
-        let api_url = format!("https://api.github.com/repos/{slug}/releases/latest");
-        match https_get_verified(
-            &agent,
-            &api_url,
-            UrlKind::GitHubApi,
-            &ua,
-            Some("application/vnd.github+json"),
-            None,
-        ) {
-            Ok(r) => {
-                found_resp = Some(r);
-                break;
-            }
-            Err(HttpGetError::NotFound) => {
-                last_err = Some(HttpGetError::NotFound);
-            }
-            Err(e) => return Err(format!("Could not check GitHub Releases: {}", e.into_message())),
-        }
-    }
-    let resp = match found_resp {
-        Some(r) => r,
-        None => {
-            return Err(format!(
-                "Could not check GitHub Releases: {}",
-                last_err
-                    .unwrap_or(HttpGetError::NotFound)
-                    .into_message()
-            ));
-        }
-    };
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let resp = https_get_verified(
+        &agent,
+        &api_url,
+        UrlKind::GitHubApi,
+        &ua,
+        Some("application/vnd.github+json"),
+        None,
+    )
+    .map_err(|e| format!("Could not check GitHub Releases: {}", e.into_message()))?;
 
     let mut api_raw = Vec::new();
     resp.into_reader()

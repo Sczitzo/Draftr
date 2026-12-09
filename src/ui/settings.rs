@@ -1373,6 +1373,52 @@ fn resolve_cli_exe_path() -> String {
     format!(r"C:\Program Files\Draftr\{cli_name}")
 }
 
+fn render_integrations_left_col(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let mcp_sc = ui.scope(|ui| {
+        render_integrations_mcp_card(ui, p, view, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.mcp", mcp_sc.response.rect);
+    ui.add_space(12.0);
+    let cli_sc = ui.scope(|ui| {
+        render_integrations_cli_card(ui, p, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
+}
+
+fn render_integrations_right_col(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let dl_sc = ui.scope(|ui| {
+        render_integrations_deeplink_card(ui, p, view, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.deeplinks", dl_sc.response.rect);
+    ui.add_space(12.0);
+    let cd_sc = ui.scope(|ui| {
+        render_integrations_call_detect_card(ui, p, view, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.calls", cd_sc.response.rect);
+    ui.add_space(12.0);
+    let vibe_sc = ui.scope(|ui| {
+        render_integrations_vibe_coding_card(ui, p, view, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.vibe", vibe_sc.response.rect);
+    ui.add_space(12.0);
+    let tb_sc = ui.scope(|ui| {
+        render_integrations_toolbox_card(ui, p, view, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.toolbox", tb_sc.response.rect);
+}
+
 fn render_integrations(
     ui: &mut Ui,
     p: &Palette,
@@ -1387,69 +1433,13 @@ fn render_integrations(
             avail_w,
             state,
             actions,
-            |ui, state, actions| {
-                let mcp_sc = ui.scope(|ui| {
-                    render_integrations_mcp_card(ui, p, view, state, actions);
-                });
-                maybe_highlight_search_target(ui, p, state, "integrations.mcp", mcp_sc.response.rect);
-                ui.add_space(12.0);
-                let cli_sc = ui.scope(|ui| {
-                    render_integrations_cli_card(ui, p, state, actions);
-                });
-                maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
-            },
-            |ui, state, actions| {
-                let dl_sc = ui.scope(|ui| {
-                    render_integrations_deeplink_card(ui, p, view, state, actions);
-                });
-                maybe_highlight_search_target(ui, p, state, "integrations.deeplinks", dl_sc.response.rect);
-                ui.add_space(12.0);
-                let cd_sc = ui.scope(|ui| {
-                    render_integrations_call_detect_card(ui, p, view, actions);
-                });
-                maybe_highlight_search_target(ui, p, state, "integrations.calls", cd_sc.response.rect);
-                ui.add_space(12.0);
-                let vibe_sc = ui.scope(|ui| {
-                    render_integrations_vibe_coding_card(ui, p, view, state, actions);
-                });
-                maybe_highlight_search_target(ui, p, state, "integrations.vibe", vibe_sc.response.rect);
-                ui.add_space(12.0);
-                let tb_sc = ui.scope(|ui| {
-                    render_integrations_toolbox_card(ui, p, view, state, actions);
-                });
-                maybe_highlight_search_target(ui, p, state, "integrations.toolbox", tb_sc.response.rect);
-            },
+            |ui, state, actions| render_integrations_left_col(ui, p, view, state, actions),
+            |ui, state, actions| render_integrations_right_col(ui, p, view, state, actions),
         );
     } else {
-        let mcp_sc = ui.scope(|ui| {
-            render_integrations_mcp_card(ui, p, view, state, actions);
-        });
-        maybe_highlight_search_target(ui, p, state, "integrations.mcp", mcp_sc.response.rect);
+        render_integrations_left_col(ui, p, view, state, actions);
         ui.add_space(12.0);
-        let cli_sc = ui.scope(|ui| {
-            render_integrations_cli_card(ui, p, state, actions);
-        });
-        maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
-        ui.add_space(12.0);
-        let dl_sc = ui.scope(|ui| {
-            render_integrations_deeplink_card(ui, p, view, state, actions);
-        });
-        maybe_highlight_search_target(ui, p, state, "integrations.deeplinks", dl_sc.response.rect);
-        ui.add_space(12.0);
-        let cd_sc = ui.scope(|ui| {
-            render_integrations_call_detect_card(ui, p, view, actions);
-        });
-        maybe_highlight_search_target(ui, p, state, "integrations.calls", cd_sc.response.rect);
-        ui.add_space(12.0);
-        let vibe_sc = ui.scope(|ui| {
-            render_integrations_vibe_coding_card(ui, p, view, state, actions);
-        });
-        maybe_highlight_search_target(ui, p, state, "integrations.vibe", vibe_sc.response.rect);
-        ui.add_space(12.0);
-        let tb_sc = ui.scope(|ui| {
-            render_integrations_toolbox_card(ui, p, view, state, actions);
-        });
-        maybe_highlight_search_target(ui, p, state, "integrations.toolbox", tb_sc.response.rect);
+        render_integrations_right_col(ui, p, view, state, actions);
     }
 }
 

@@ -1370,7 +1370,7 @@ impl HistoryEntry {
     }
 }
 
-fn load_history_from(dir: &Path) -> Vec<HistoryEntry> {
+pub(crate) fn load_history_from(dir: &Path) -> Vec<HistoryEntry> {
     let mut rows = read_history_rows(&dir.join("history.1.jsonl"));
     rows.extend(read_history_rows(&dir.join("history.jsonl")));
     rows
