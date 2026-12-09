@@ -226,25 +226,29 @@ fn render_overview_tab(
     let avail_w = ui.available_width();
     let compact = avail_w < COMPACT_BREAKPOINT;
 
-    // Subtitle + orthogonal filter axes (App pills left, 7d | 30d | All segmented right)
-    let win_note = window_phrase(insights_ui.range_days);
-    let subtitle = if let Some(cat) = rep.active_filter {
-        format!(
-            "Filtered to {} ({win_note}) - {} words across {} dictations.",
-            cat.label(),
-            format_u64_commas(rep.total_words),
-            format_u64_commas(rep.total_dictations)
-        )
+    // Subtitle (desktop/wide) + orthogonal filter axes (App pills left, 7d | 30d | All segmented right)
+    if !compact {
+        let win_note = window_phrase(insights_ui.range_days);
+        let subtitle = if let Some(cat) = rep.active_filter {
+            format!(
+                "Filtered to {} ({win_note}) - {} words across {} dictations.",
+                cat.label(),
+                format_u64_commas(rep.total_words),
+                format_u64_commas(rep.total_dictations)
+            )
+        } else {
+            format!(
+                "View local writing and dictation analytics {win_note} across {} words transcribed.",
+                format_u64_commas(rep.total_words)
+            )
+        };
+        ui.add(Label::new(RichText::new(subtitle).size(12.2).color(p.muted)).wrap());
+        ui.add_space(8.0);
     } else {
-        format!(
-            "View local writing and dictation analytics {win_note} across {} words transcribed.",
-            format_u64_commas(rep.total_words)
-        )
-    };
-    ui.add(Label::new(RichText::new(subtitle).size(12.2).color(p.muted)).wrap());
-    ui.add_space(8.0);
+        ui.add_space(4.0);
+    }
     render_filter_bar(ui, p, rep, insights_ui, actions, compact);
-    ui.add_space(10.0);
+    ui.add_space(if compact { 6.0 } else { 10.0 });
 
     // 1. 2-Tier KPI Cockpit: 4 primary KPIs + slim System & Activity strip + optional 4 secondary KPIs
     let kpi_start_top = ui.cursor().min;
@@ -483,7 +487,13 @@ fn render_kpi_group(
     } else {
         ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(145.0)
     };
-    let row_mode = cols > 1;
+    let card_min_h = if cols == 1 {
+        0.0
+    } else if avail_w < COMPACT_BREAKPOINT {
+        114.0
+    } else {
+        128.0
+    };
     let filtered = rep.active_filter.is_some();
     let series = if rep.window_series.is_empty() {
         &rep.daily_30d
@@ -505,7 +515,7 @@ fn render_kpi_group(
                 series,
                 &dates,
                 chunk[0],
-                false,
+                0.0,
                 filtered,
                 actions,
             );
@@ -527,7 +537,7 @@ fn render_kpi_group(
                                 series,
                                 &dates,
                                 card_idx,
-                                row_mode,
+                                card_min_h,
                                 filtered,
                                 actions,
                             );
@@ -760,19 +770,19 @@ fn render_kpi_card_by_index(
     series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
     idx: usize,
-    row_mode: bool,
+    card_min_h: f32,
     filtered: bool,
     actions: &mut Vec<UiAction>,
 ) {
     match idx {
-        0 => render_total_words_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
-        1 => render_speed_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
-        2 => render_snippets_kpi(ui, p, rep, insights_ui, series, dates, row_mode, filtered, actions),
-        3 => render_storage_kpi(ui, p, rep, row_mode, filtered, actions),
-        4 => render_time_saved_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
-        5 => render_processing_speed_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
-        6 => render_clean_rate_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
-        _ => render_active_days_kpi(ui, p, rep, insights_ui, series, dates, row_mode, actions),
+        0 => render_total_words_kpi(ui, p, rep, insights_ui, series, dates, card_min_h, actions),
+        1 => render_speed_kpi(ui, p, rep, insights_ui, series, dates, card_min_h, actions),
+        2 => render_snippets_kpi(ui, p, rep, insights_ui, series, dates, card_min_h, filtered, actions),
+        3 => render_storage_kpi(ui, p, rep, card_min_h, filtered, actions),
+        4 => render_time_saved_kpi(ui, p, rep, insights_ui, series, dates, card_min_h, actions),
+        5 => render_processing_speed_kpi(ui, p, rep, insights_ui, series, dates, card_min_h, actions),
+        6 => render_clean_rate_kpi(ui, p, rep, insights_ui, series, dates, card_min_h, actions),
+        _ => render_active_days_kpi(ui, p, rep, insights_ui, series, dates, card_min_h, actions),
     }
 }
 
@@ -817,12 +827,8 @@ fn render_kpi_delta_line(
     });
 }
 
-fn window_cmp_label(rep: &InsightsSnapshot) -> &'static str {
-    if rep.deltas.window_days == 7 {
-        "vs prior 7d"
-    } else {
-        "vs prior 30d"
-    }
+fn window_cmp_label(rep: &InsightsSnapshot) -> String {
+    format!("vs prior {}d", rep.deltas.window_days.max(1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -833,13 +839,13 @@ fn render_total_words_kpi(
     insights_ui: &InsightsUiState,
     series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
-    row_mode: bool,
+    card_min_h: f32,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
-        if row_mode {
-            ui.set_min_height(128.0);
+        if card_min_h > 0.0 {
+            ui.set_min_height(card_min_h);
         }
         render_kpi_header(
             ui,
@@ -854,12 +860,16 @@ fn render_total_words_kpi(
             Some(pct) if pct.is_finite() => {
                 let sign = if pct >= 0.0 { "+" } else { "" };
                 let col = if pct >= 0.0 { p.green } else { p.rec };
-                (format!("{sign}{:.0}%", pct), Some(col), window_cmp_label(rep).to_owned())
+                (format!("{sign}{:.0}%", pct), Some(col), window_cmp_label(rep))
             }
             _ => (
-                format!("{} dict", format_u64_commas(rep.total_dictations)),
+                if rep.total_dictations == 1 {
+                    "1 session".to_owned()
+                } else {
+                    format!("{} sessions", format_u64_commas(rep.total_dictations))
+                },
                 None,
-                "sessions".to_owned(),
+                "recorded".to_owned(),
             ),
         };
         render_kpi_delta_line(ui, p, &badge_txt, tint, &ctx_txt);
@@ -891,13 +901,13 @@ fn render_speed_kpi(
     insights_ui: &InsightsUiState,
     series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
-    row_mode: bool,
+    card_min_h: f32,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
-        if row_mode {
-            ui.set_min_height(128.0);
+        if card_min_h > 0.0 {
+            ui.set_min_height(card_min_h);
         }
         render_kpi_header(ui, p, "DICTATION SPEED", rep.wpm_tier.description());
         ui.add_space(2.0);
@@ -917,7 +927,7 @@ fn render_speed_kpi(
                 p,
                 &format!("{} of 5 sessions", rep.total_dictations),
                 None,
-                "need 5",
+                "for trend",
             );
         } else if let (Some(delta), Some(base)) = (rep.deltas.wpm_delta, rep.deltas.wpm_baseline) {
             let rounded = delta.round() as i32;
@@ -961,14 +971,14 @@ fn render_snippets_kpi(
     insights_ui: &InsightsUiState,
     series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
-    row_mode: bool,
+    card_min_h: f32,
     filtered: bool,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
-        if row_mode {
-            ui.set_min_height(128.0);
+        if card_min_h > 0.0 {
+            ui.set_min_height(card_min_h);
         }
         let tip = if rep.deltas.snippets_added_7d > 0 {
             format!(
@@ -1056,15 +1066,15 @@ fn render_storage_kpi(
     ui: &mut Ui,
     p: &Palette,
     rep: &InsightsSnapshot,
-    row_mode: bool,
+    card_min_h: f32,
     filtered: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let st = &rep.model_storage;
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
-        if row_mode {
-            ui.set_min_height(128.0);
+        if card_min_h > 0.0 {
+            ui.set_min_height(card_min_h);
         }
         render_kpi_header(
             ui,
@@ -1100,13 +1110,13 @@ fn render_time_saved_kpi(
     insights_ui: &InsightsUiState,
     series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
-    row_mode: bool,
+    card_min_h: f32,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
-        if row_mode {
-            ui.set_min_height(128.0);
+        if card_min_h > 0.0 {
+            ui.set_min_height(card_min_h);
         }
         render_kpi_header(
             ui,
@@ -1132,11 +1142,11 @@ fn render_time_saved_kpi(
                 (
                     format!("{hrs:.1} hrs"),
                     if hrs > 0.05 { Some(p.green) } else { None },
-                    lbl,
+                    lbl.to_owned(),
                 )
             }
         };
-        render_kpi_delta_line(ui, p, &badge_txt, tint, ctx_lbl);
+        render_kpi_delta_line(ui, p, &badge_txt, tint, &ctx_lbl);
         ui.add_space(6.0);
         let vals: Vec<Option<f32>> = series
             .iter()
@@ -1165,13 +1175,13 @@ fn render_processing_speed_kpi(
     insights_ui: &InsightsUiState,
     series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
-    row_mode: bool,
+    card_min_h: f32,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
-        if row_mode {
-            ui.set_min_height(128.0);
+        if card_min_h > 0.0 {
+            ui.set_min_height(card_min_h);
         }
         render_kpi_header(
             ui,
@@ -1225,13 +1235,13 @@ fn render_clean_rate_kpi(
     insights_ui: &InsightsUiState,
     series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
-    row_mode: bool,
+    card_min_h: f32,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
-        if row_mode {
-            ui.set_min_height(128.0);
+        if card_min_h > 0.0 {
+            ui.set_min_height(card_min_h);
         }
         render_kpi_header(
             ui,
@@ -1315,13 +1325,13 @@ fn render_active_days_kpi(
     insights_ui: &InsightsUiState,
     series: &[crate::insights::DailyMetricPoint],
     dates: &[&str],
-    row_mode: bool,
+    card_min_h: f32,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::elevated_card(ui, p, false, Margin::symmetric(10, 9), |ui| {
         ui.set_width(ui.available_width());
-        if row_mode {
-            ui.set_min_height(128.0);
+        if card_min_h > 0.0 {
+            ui.set_min_height(card_min_h);
         }
         let win_desc = match rep.active_window_days {
             Some(7) => "last 7 days",
@@ -1640,28 +1650,83 @@ fn render_vocabulary_triage_card(
                                 .x
                         })
                         + 10.0;
-                    let (hero_txt, hero_size) = match cand.wrong.as_deref() {
-                        Some(wrong) => (format!("{wrong} -> {}", cand.term), 16.5_f32),
-                        None => (cand.term.clone(), 17.0_f32),
-                    };
+                    let hero_size = if cand.wrong.is_some() { 16.5_f32 } else { 17.0_f32 };
                     let hero_font = FontId::new(hero_size, FontFamily::Name("semibold".into()));
-                    let natural_hero_w = ui
-                        .fonts(|f| f.layout_no_wrap(hero_txt.clone(), hero_font.clone(), p.fg).size().x)
-                        .ceil();
                     let avail = ui.available_width();
                     let max_hero_w = (avail - tag_w - counter_w - 16.0).max(60.0);
-                    let hero_w = natural_hero_w.min(max_hero_w);
-                    ui.allocate_ui_with_layout(
-                        vec2(hero_w, 22.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_max_width(hero_w);
-                            ui.add(
-                                Label::new(RichText::new(hero_txt).font(hero_font).color(p.fg))
+                    if let Some(wrong) = cand.wrong.as_deref() {
+                        let wrong_w = ui
+                            .fonts(|f| f.layout_no_wrap(wrong.to_owned(), hero_font.clone(), p.muted).size().x)
+                            .ceil();
+                        let term_w = ui
+                            .fonts(|f| f.layout_no_wrap(cand.term.clone(), hero_font.clone(), p.fg).size().x)
+                            .ceil();
+                        let arrow_w = 18.0_f32;
+                        let natural_w = wrong_w + arrow_w + term_w + 8.0;
+                        let hero_w = natural_w.min(max_hero_w);
+                        let part_max = ((hero_w - arrow_w - 8.0) * 0.5).max(24.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(hero_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.set_max_width(hero_w);
+                                ui.allocate_ui_with_layout(
+                                    vec2(wrong_w.min(part_max), 22.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(wrong)
+                                                    .font(hero_font.clone())
+                                                    .color(p.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                let (ar, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                let cy = ar.center().y;
+                                let stroke = Stroke::new(1.5_f32, p.muted);
+                                ui.painter().line_segment(
+                                    [pos2(ar.left() + 1.5, cy), pos2(ar.right() - 2.0, cy)],
+                                    stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [pos2(ar.right() - 5.5, cy - 3.5), pos2(ar.right() - 2.0, cy)],
+                                    stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [pos2(ar.right() - 5.5, cy + 3.5), pos2(ar.right() - 2.0, cy)],
+                                    stroke,
+                                );
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&cand.term)
+                                            .font(hero_font.clone())
+                                            .color(p.fg),
+                                    )
                                     .truncate(),
-                            );
-                        },
-                    );
+                                );
+                            },
+                        );
+                    } else {
+                        let natural_hero_w = ui
+                            .fonts(|f| f.layout_no_wrap(cand.term.clone(), hero_font.clone(), p.fg).size().x)
+                            .ceil();
+                        let hero_w = natural_hero_w.min(max_hero_w);
+                        ui.allocate_ui_with_layout(
+                            vec2(hero_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(hero_w);
+                                ui.add(
+                                    Label::new(RichText::new(&cand.term).font(hero_font).color(p.fg))
+                                        .truncate(),
+                                );
+                            },
+                        );
+                    }
                     widgets::badge(ui, p, tag, if cand.is_correction { Some(p.accent) } else { None });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(

@@ -1343,7 +1343,8 @@ pub fn ghost_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Respons
 
 pub fn danger_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
     let (fg, fill, stroke) = if enabled {
-        (p.rec, blend(p.surface, p.rec, 0.16), Stroke::new(1.0_f32, p.rec.gamma_multiply(0.6)))
+        let (fg, fill) = p.danger_btn_colors();
+        (fg, fill, Stroke::new(1.0_f32, p.rec.gamma_multiply(0.6)))
     } else {
         (p.disabled_btn_fg(), p.disabled_btn_fill(), Stroke::new(1.0_f32, p.line_soft()))
     };

@@ -619,6 +619,25 @@ impl Palette {
         fg
     }
 
+    /// WCAG-AA (`>= 4.5:1`) `(fg, fill)` pair for `widgets::danger_btn`.
+    pub fn danger_btn_colors(&self) -> (Color32, Color32) {
+        let fill = blend(self.surface, self.rec, 0.16);
+        let fg = Self::ensure_text_aa(self.rec, fill, self.fg);
+        (fg, fill)
+    }
+
+    /// WCAG-AA (`>= 4.5:1`) `(count_fg, row_fill)` pair for History jump-rail counts.
+    pub fn jump_rail_count_colors(&self, active: bool) -> (Color32, Color32) {
+        let fill = if active {
+            blend(self.surface, self.accent, 0.16)
+        } else {
+            self.surface
+        };
+        let cand = if active { self.muted } else { self.faint };
+        let fg = Self::ensure_text_aa(cand, fill, self.fg);
+        (fg, fill)
+    }
+
     /// Subtle stroke for upcoming days in the final Sunday–Saturday week of the heatmap.
     #[allow(dead_code)]
     pub fn heatmap_future_stroke(&self) -> Color32 {
@@ -1073,6 +1092,19 @@ mod tests {
             assert!(hm_vs_card >= 3.0, "{name}: heatmap level 4 vs card = {hm_vs_card:.2} (< 3.0)");
             assert!(hm_vs_empty >= 3.0, "{name}: heatmap level 4 vs level 0 = {hm_vs_empty:.2} (< 3.0)");
             let today_ring = p.heatmap_today_ring();
+
+            // Danger button & History jump-rail active/inactive counts must meet WCAG AA (4.5:1) across all 18 themes.
+            let (danger_fg, danger_fill) = p.danger_btn_colors();
+            let danger_cr = contrast_ratio(danger_fg, danger_fill);
+            assert!(danger_cr >= 4.5, "{name}: danger_btn fg vs fill = {danger_cr:.2} (< 4.5)");
+            for active in [true, false] {
+                let (jump_fg, jump_fill) = p.jump_rail_count_colors(active);
+                let jump_count_cr = contrast_ratio(jump_fg, jump_fill);
+                assert!(
+                    jump_count_cr >= 4.5,
+                    "{name}: jump rail count (active={active}) vs fill = {jump_count_cr:.2} (< 4.5)"
+                );
+            }
             let ring_vs_card = contrast_ratio(today_ring, p.card_composite_bg());
             let ring_vs_empty = contrast_ratio(today_ring, hm0);
             assert!(ring_vs_card >= 4.5, "{name}: heatmap today ring vs card = {ring_vs_card:.2} (< 4.5)");

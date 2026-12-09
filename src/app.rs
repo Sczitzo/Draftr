@@ -943,8 +943,9 @@ impl DraftrApp {
                 let _ = store.toggle_star(id);
             }
             let _ = store.add_entry("draftr", "Draftr", true, DictSource::AutoLearned);
-            store.record_suggestion("parakeet", "Parakeet", "Slack", 1_732_700_000);
-            store.record_suggestion("parakeet", "Parakeet", "Slack", 1_732_700_100);
+            let sample_now = storage::now_unix();
+            store.record_suggestion("parakeet", "Parakeet", "Slack", sample_now.saturating_sub(3_600));
+            store.record_suggestion("parakeet", "Parakeet", "Slack", sample_now.saturating_sub(3_500));
             (store, None)
         } else {
             crate::dictionary::load()
@@ -5100,6 +5101,8 @@ impl DraftrApp {
                         self.history_ui.selected_group = None;
                         self.history_ui.jump_target = None;
                         self.history_ui.jump_frames = 0;
+                        self.history_ui.cached_icon_map = Default::default();
+                        self.history_ui.cached_icon_sig = (0, 0, 0);
                         self.invalidate_history_cache();
                         self.invalidate_vocab_cache();
                         self.toast("History cleared");
@@ -8323,7 +8326,11 @@ impl DraftrApp {
                 || (self.settings_ui.section == SettingsSection::General
                     && self.settings_ui.screen_assistant_open
                     && !self.settings.dictation_only));
-        let confirm_clear_open = full_ws && self.page == Page::Insights && self.history_ui.confirm_clear;
+        let confirm_clear_open = full_ws
+            && self.page == Page::Insights
+            && self.insights_ui.tab == InsightsTab::History
+            && !popup_open
+            && self.history_ui.confirm_clear;
         let dict_overlay_open = self.page == Page::Dictionary
             && !popup_open
             && match self.dictionary_ui.tab {
@@ -8385,6 +8392,12 @@ impl DraftrApp {
             && !self.mic_quiz.open
             && !self.palette_open
             && !voice_modal_open
+            && !has_lab_overlay
+            && !dict_overlay_open
+            && !confirm_clear_open
+            && !compact_settings_nav_open
+            && !self.desk_more_open
+            && !self.compact_more_open
             && (self.page == Page::Dictionary
                 || (full_ws && matches!(self.page, Page::Insights | Page::Meetings)));
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -10772,8 +10785,12 @@ impl DraftrApp {
                                 {
                                     match spotlight.target {
                                         crate::release_notes::HighlightTarget::InsightsOverview => {
-                                            actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
-                                            actions.push(UiAction::GoPage(Page::Insights));
+                                            if self.settings.dictation_only {
+                                                self.toast("Switch to Full Workspace to open Insights.");
+                                            } else {
+                                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
+                                                actions.push(UiAction::GoPage(Page::Insights));
+                                            }
                                         }
                                         crate::release_notes::HighlightTarget::InsightsVocabulary => {
                                             if self.settings.dictation_only {
@@ -23219,7 +23236,7 @@ mod close_policy_tests {
         app.insights_ui.selected_day = Some("2026-04-12".into());
         app.insights_ui.export_status = Some("Saved card".into());
         app.insights_ui.vocab_session_reviewed = 3;
-        app.history_ui.open_ids.insert(1_776_000_000);
+        app.history_ui.open_ids.insert(0);
         app.history_ui.collapsed_groups.insert("Today".into());
         app.history_ui.selected_group = Some("Today".into());
         app.history_ui.jump_target = Some("Today".into());

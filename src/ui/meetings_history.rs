@@ -2826,13 +2826,14 @@ pub fn render_history(
         }
     }
 
-    // Filter history entries newest-first across ALL stored entries
+    // Filter history entries newest-first across ALL stored entries, preserving original index
     let query = state.filter.trim().to_ascii_lowercase();
-    let matched: Vec<&HistoryEntry> = view
+    let matched: Vec<(usize, &HistoryEntry)> = view
         .history
         .iter()
+        .enumerate()
         .rev()
-        .filter(|entry| {
+        .filter(|(_, entry)| {
             let exclude_non_dict =
                 state.day_filter.is_some() || state.category_filter.is_some() || state.fixes_only;
             (!exclude_non_dict || !entry.is_non_dictation())
@@ -2901,9 +2902,22 @@ pub fn render_history(
             });
         });
     } else {
-        // Group ALL matched entries first so the Jump-to timeline covers every single day/app
+        // Group ALL matched entries first so the Jump-to timeline covers every single day/app.
+        // Cache the app-icon lookup map across frames until history or stored icons change.
         let stored_icons = crate::storage::cached_app_icons();
-        let icon_map = widgets::build_app_icon_map(view.history, &stored_icons);
+        let icon_sig = (
+            view.history.len(),
+            view.history.last().map_or(0, |e| e.unix),
+            stored_icons.len(),
+        );
+        if state.cached_icon_sig != icon_sig {
+            let built = widgets::build_app_icon_map(view.history, &stored_icons);
+            let owned: std::collections::HashMap<String, String> =
+                built.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
+            state.cached_icon_map = std::sync::Arc::new(owned);
+            state.cached_icon_sig = icon_sig;
+        }
+        let icon_map = std::sync::Arc::clone(&state.cached_icon_map);
         let groups = group_entries(&matched, state.grouping);
         let mut group_starts: Vec<usize> = Vec::with_capacity(groups.len());
         let mut running = 0usize;
@@ -2911,8 +2925,12 @@ pub fn render_history(
             group_starts.push(running);
             running += entries.len();
         }
-        if state.selected_group.as_deref().is_none_or(|sel| !groups.iter().any(|(k, _)| *k == sel)) {
-            state.selected_group = groups.first().map(|(k, _)| (*k).to_owned());
+        if state
+            .selected_group
+            .as_deref()
+            .is_none_or(|sel| !groups.iter().any(|(k, _)| k.as_str() == sel))
+        {
+            state.selected_group = groups.first().map(|(k, _)| k.clone());
         }
 
         let avail_w = ui.available_width();
@@ -3012,9 +3030,9 @@ fn jump_rail_scroll_height(group_count: usize, screen_height: f32) -> f32 {
 fn render_jump_rail(
     ui: &mut Ui,
     p: &Palette,
-    groups: &[(&str, Vec<&HistoryEntry>)],
+    groups: &[(String, Vec<(usize, &HistoryEntry)>)],
     group_starts: &[usize],
-    icon_map: &std::collections::HashMap<String, &str>,
+    icon_map: &std::collections::HashMap<String, String>,
     state: &mut HistoryUiState,
     rail_w: f32,
     scroll_h: f32,
@@ -3044,17 +3062,19 @@ fn render_jump_rail(
                     let sb_gutter = if scrollable { 12.0 } else { 2.0 };
                     let row_w = (ui.available_width() - sb_gutter).max(80.0);
                     for (idx, (key, entries)) in groups.iter().enumerate() {
-                        let active = state.selected_group.as_deref() == Some(*key);
+                        let key_str = key.as_str();
+                        let active = state.selected_group.as_deref() == Some(key_str);
                         let short_lbl = match state.grouping {
-                            HistoryGrouping::Day => format_day_short(key),
-                            HistoryGrouping::App => (*key).to_owned(),
+                            HistoryGrouping::Day => format_day_short(key_str),
+                            HistoryGrouping::App => key.clone(),
                         };
                         let count_str = format_count(entries.len());
                         let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 26.0), Sense::click());
+                        let (count_col, active_fill) = p.jump_rail_count_colors(active);
                         {
                             let painter = ui.painter();
                             let fill = if active {
-                                blend(p.surface, p.accent, 0.16)
+                                active_fill
                             } else if resp.hovered() {
                                 p.surface2
                             } else {
@@ -3072,20 +3092,20 @@ fn render_jump_rail(
                             }
                         }
                         let mut text_left = rect.left() + 9.0;
-                        if state.grouping == HistoryGrouping::App && *key != "Unknown app" {
-                            let icon_b64 = icon_map.get(&key.to_ascii_lowercase()).copied();
+                        if state.grouping == HistoryGrouping::App && key_str != "Unknown app" {
+                            let icon_b64 = icon_map.get(&key_str.to_ascii_lowercase()).map(String::as_str);
                             let icon_rect = Rect::from_min_size(
                                 pos2(rect.left() + 8.0, rect.center().y - 7.5),
                                 vec2(15.0, 15.0),
                             );
                             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(icon_rect), |ui| {
-                                widgets::app_icon(ui, p, key, icon_b64, 15.0);
+                                widgets::app_icon(ui, p, key_str, icon_b64, 15.0);
                             });
                             text_left = rect.left() + 28.0;
                         }
                         let painter = ui.painter();
                         let lbl_col = if active || resp.hovered() { p.fg } else { p.muted };
-                        let count_gal = painter.layout_no_wrap(count_str, FontId::proportional(11.0), p.faint);
+                        let count_gal = painter.layout_no_wrap(count_str, FontId::proportional(11.0), count_col);
                         let max_chars = if state.grouping == HistoryGrouping::App { 11 } else { 15 };
                         let truncated = truncate_label(&short_lbl, max_chars);
                         let lbl_gal = painter.layout_no_wrap(truncated, FontId::proportional(12.0), lbl_col);
@@ -3097,23 +3117,23 @@ fn render_jump_rail(
                         painter.galley(
                             pos2(rect.right() - count_gal.size().x - 6.0, rect.center().y - count_gal.size().y * 0.5),
                             count_gal,
-                            p.faint,
+                            count_col,
                         );
                         if resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(match state.grouping {
-                                HistoryGrouping::Day => format!("{} ({} dictations)", format_day_heading(key), entries.len()),
-                                HistoryGrouping::App => format!("{key} ({} dictations)", entries.len()),
+                                HistoryGrouping::Day => format!("{} ({} dictations)", format_day_heading(key_str), entries.len()),
+                                HistoryGrouping::App => format!("{key_str} ({} dictations)", entries.len()),
                             })
                             .clicked()
                         {
-                            let end = group_starts[idx] + entries.len();
-                            if end > state.display_limit {
-                                state.display_limit = end;
+                            let needed = group_starts[idx] + entries.len().min(HISTORY_PAGE_SIZE);
+                            if needed > state.display_limit {
+                                state.display_limit = needed;
                             }
-                            state.collapsed_groups.remove(*key);
-                            state.selected_group = Some((*key).to_owned());
-                            state.jump_target = Some((*key).to_owned());
+                            state.collapsed_groups.remove(key_str);
+                            state.selected_group = Some(key.clone());
+                            state.jump_target = Some(key.clone());
                             state.jump_frames = 2;
                             ui.ctx().request_repaint();
                         }
@@ -3127,7 +3147,7 @@ fn render_jump_rail(
 fn render_compact_jump_bar(
     ui: &mut Ui,
     p: &Palette,
-    groups: &[(&str, Vec<&HistoryEntry>)],
+    groups: &[(String, Vec<(usize, &HistoryEntry)>)],
     group_starts: &[usize],
     state: &mut HistoryUiState,
 ) {
@@ -3150,19 +3170,20 @@ fn render_compact_jump_bar(
             jump_combo_w,
             |ui| {
                 for (idx, (key, entries)) in groups.iter().enumerate() {
+                    let key_str = key.as_str();
                     let lbl = match state.grouping {
-                        HistoryGrouping::Day => format!("{} ({})", format_day_heading(key), entries.len()),
-                        HistoryGrouping::App => format!("{key} ({})", entries.len()),
+                        HistoryGrouping::Day => format!("{} ({})", format_day_heading(key_str), entries.len()),
+                        HistoryGrouping::App => format!("{key_str} ({})", entries.len()),
                     };
-                    let selected = state.selected_group.as_deref() == Some(*key);
+                    let selected = state.selected_group.as_deref() == Some(key_str);
                     if ui.selectable_label(selected, lbl).clicked() {
-                        let end = group_starts[idx] + entries.len();
-                        if end > state.display_limit {
-                            state.display_limit = end;
+                        let needed = group_starts[idx] + entries.len().min(HISTORY_PAGE_SIZE);
+                        if needed > state.display_limit {
+                            state.display_limit = needed;
                         }
-                        state.collapsed_groups.remove(*key);
-                        state.selected_group = Some((*key).to_owned());
-                        state.jump_target = Some((*key).to_owned());
+                        state.collapsed_groups.remove(key_str);
+                        state.selected_group = Some(key.clone());
+                        state.jump_target = Some(key.clone());
                         state.jump_frames = 2;
                         ui.ctx().request_repaint();
                     }
@@ -3177,19 +3198,20 @@ fn render_history_groups_column(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
-    groups: &[(&str, Vec<&HistoryEntry>)],
+    groups: &[(String, Vec<(usize, &HistoryEntry)>)],
     group_starts: &[usize],
-    icon_map: &std::collections::HashMap<String, &str>,
+    icon_map: &std::collections::HashMap<String, String>,
     total_matches: usize,
     state: &mut HistoryUiState,
     actions: &mut Vec<UiAction>,
 ) {
     let mut rendered_count = 0usize;
     for (group_idx, (_, entries)) in groups.iter().enumerate() {
-        if group_starts[group_idx] >= state.display_limit {
+        let start = group_starts[group_idx];
+        if start >= state.display_limit {
             break;
         }
-        rendered_count += entries.len();
+        rendered_count += entries.len().min(state.display_limit - start);
     }
     let total_stored = view.history.len();
     let is_filtered = state.has_drill() || !state.filter.trim().is_empty() || total_matches != total_stored;
@@ -3219,8 +3241,8 @@ fn render_history_groups_column(
         if start >= state.display_limit {
             break;
         }
-        // Always render every entry in a started group so no day/app is ever sliced in half
-        let slice = entries.as_slice();
+        let take = entries.len().min(state.display_limit - start);
+        let slice = &entries[..take];
         if slice.is_empty() {
             continue;
         }
@@ -3228,17 +3250,18 @@ fn render_history_groups_column(
             ui.add_space(10.0);
         }
 
+        let key_str = key.as_str();
         let heading = if by_app {
-            (*key).to_owned()
+            key.clone()
         } else {
-            format_day_heading(key)
+            format_day_heading(key_str)
         };
-        let is_open = !state.collapsed_groups.contains(*key);
+        let is_open = !state.collapsed_groups.contains(key_str);
         let header_resp = ui.horizontal(|ui| {
-            let toggle = if by_app && *key != "Unknown app" {
-                let icon_b64 = icon_map.get(&key.to_ascii_lowercase()).copied();
+            let toggle = if by_app && key_str != "Unknown app" {
+                let icon_b64 = icon_map.get(&key_str.to_ascii_lowercase()).map(String::as_str);
                 let tri = widgets::disclosure_btn(ui, p, "", is_open, 13.5, true, p.fg);
-                widgets::app_icon(ui, p, key, icon_b64, 20.0);
+                widgets::app_icon(ui, p, key_str, icon_b64, 20.0);
                 let lbl = ui
                     .add(
                         egui::Label::new(
@@ -3255,11 +3278,11 @@ fn render_history_groups_column(
             };
             if toggle.clicked() {
                 if is_open {
-                    state.collapsed_groups.insert((*key).to_owned());
+                    state.collapsed_groups.insert(key.clone());
                 } else {
-                    state.collapsed_groups.remove(*key);
+                    state.collapsed_groups.remove(key_str);
                 }
-                state.selected_group = Some((*key).to_owned());
+                state.selected_group = Some(key.clone());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let n = entries.len();
@@ -3272,7 +3295,7 @@ fn render_history_groups_column(
             });
             toggle
         });
-        if state.jump_target.as_deref() == Some(*key) {
+        if state.jump_target.as_deref() == Some(key_str) {
             header_resp.response.scroll_to_me(Some(Align::TOP));
             if state.jump_frames > 1 {
                 state.jump_frames -= 1;
@@ -3289,7 +3312,7 @@ fn render_history_groups_column(
             let track_top = ui.cursor().top() + 18.0;
             let mut dot_positions: Vec<(f32, Color32)> = Vec::with_capacity(slice.len());
 
-            for (entry_idx, entry) in slice.iter().enumerate() {
+            for &(orig_idx, entry) in slice {
                 let card_top = ui.cursor().top();
                 let dot_color = outcome_tint(p, &entry.outcome).unwrap_or(p.accent);
                 dot_positions.push((card_top + 22.0, dot_color));
@@ -3299,13 +3322,13 @@ fn render_history_groups_column(
                     ui.allocate_ui_with_layout(vec2(card_w, 0.0), Layout::top_down(Align::Min), |ui| {
                         ui.set_width(card_w);
                         ui.set_max_width(card_w);
-                        ui.push_id((group_idx, entry.unix, entry_idx), |ui| {
+                        ui.push_id(orig_idx, |ui| {
                             render_history_entry_card(
                                 ui,
                                 p,
                                 view,
                                 entry,
-                                (group_idx, entry_idx),
+                                orig_idx,
                                 icon_map,
                                 !by_app,
                                 by_app,
@@ -3517,11 +3540,11 @@ fn render_history_entry_card(
     p: &Palette,
     view: &UiView<'_>,
     entry: &HistoryEntry,
-    id_key: (usize, usize),
-    icon_map: &std::collections::HashMap<String, &str>,
+    orig_idx: usize,
+    icon_map: &std::collections::HashMap<String, String>,
     show_app: bool,
     show_short_date: bool,
-    open_ids: &mut std::collections::HashSet<u64>,
+    open_ids: &mut std::collections::HashSet<usize>,
     actions: &mut Vec<UiAction>,
 ) {
     let app = entry.app_name.trim();
@@ -3556,7 +3579,7 @@ fn render_history_entry_card(
                 let k = app.to_ascii_lowercase();
                 let app_icon = icon_map
                     .get(&k)
-                    .copied()
+                    .map(String::as_str)
                     .or_else(|| entry.app_icon.as_deref().filter(|s| !s.is_empty()));
                 widgets::app_icon(ui, p, app, app_icon, 20.0);
                 ui.label(RichText::new(app).size(13.5).strong().color(p.fg));
@@ -3623,12 +3646,12 @@ fn render_history_entry_card(
             let has_distinct_raw = !entry.raw.trim().is_empty() && entry.raw != main_text;
             if has_distinct_raw {
                 ui.add_space(6.0);
-                let is_open = open_ids.contains(&entry.unix);
+                let is_open = open_ids.contains(&orig_idx);
                 if widgets::disclosure_btn(ui, p, "Original transcript", is_open, 12.0, false, p.muted).clicked() {
                     if is_open {
-                        open_ids.remove(&entry.unix);
+                        open_ids.remove(&orig_idx);
                     } else {
-                        open_ids.insert(entry.unix);
+                        open_ids.insert(orig_idx);
                     }
                 }
                 if is_open {
@@ -3677,7 +3700,7 @@ fn render_history_entry_card(
                             ui.spacing_mut().button_padding = vec2(5.0, 1.5);
                             ui.spacing_mut().icon_width = 10.0;
                             ui.spacing_mut().icon_spacing = 3.0;
-                            ComboBox::from_id_salt(("hist_tone", entry.unix, id_key))
+                            ComboBox::from_id_salt(("hist_tone", orig_idx))
                                 .width(72.0_f32.min(ui.available_width().max(64.0)))
                                 .height(260.0)
                                 .truncate()
@@ -3952,41 +3975,72 @@ fn meeting_matches_query(note: &MeetingNote, query: &str) -> bool {
     matches_all_tokens(&hay, query)
 }
 
-fn entry_matches_query(entry: &HistoryEntry, query: &str) -> bool {
-    if query.trim().is_empty() {
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
         return true;
     }
-    let hay = format!(
-        "{}\n{}\n{}\n{}",
+    if needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h
+            .windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn entry_matches_query(entry: &HistoryEntry, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let fields = [
         entry.text(),
-        entry.raw,
-        entry.app_name,
-        entry.when
-    );
-    matches_all_tokens(&hay, query)
+        entry.raw.as_str(),
+        entry.app_name.as_str(),
+        entry.when.as_str(),
+        entry.outcome.as_str(),
+        entry.engine.as_str(),
+        entry.kind.as_str(),
+    ];
+    trimmed.split_whitespace().all(|tok| {
+        fields
+            .iter()
+            .any(|field| contains_ascii_case_insensitive(field, tok))
+    })
 }
 
 fn group_entries<'a>(
-    entries: &[&'a HistoryEntry],
+    entries: &[(usize, &'a HistoryEntry)],
     grouping: HistoryGrouping,
-) -> Vec<(&'a str, Vec<&'a HistoryEntry>)> {
-    let mut groups: Vec<(&'a str, Vec<&'a HistoryEntry>)> = Vec::new();
-    for &entry in entries {
-        let key = match grouping {
-            HistoryGrouping::Day => entry.when.get(..10).unwrap_or("Unknown"),
+) -> Vec<(String, Vec<(usize, &'a HistoryEntry)>)> {
+    let mut groups: Vec<(String, Vec<(usize, &'a HistoryEntry)>)> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for &(orig_idx, entry) in entries {
+        let (norm_key, display_label) = match grouping {
+            HistoryGrouping::Day => {
+                let d = crate::insights::entry_local_date(entry)
+                    .unwrap_or_else(|| entry.when.get(..10).unwrap_or("Unknown").to_owned());
+                (d.clone(), d)
+            }
             HistoryGrouping::App => {
                 let app = entry.app_name.trim();
                 if app.is_empty() {
-                    "Unknown app"
+                    ("unknown app".to_owned(), "Unknown app".to_owned())
                 } else {
-                    app
+                    (app.to_ascii_lowercase(), app.to_owned())
                 }
             }
         };
-        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == key) {
-            list.push(entry);
+        if let Some(&pos) = index.get(&norm_key) {
+            groups[pos].1.push((orig_idx, entry));
         } else {
-            groups.push((key, vec![entry]));
+            let pos = groups.len();
+            index.insert(norm_key, pos);
+            groups.push((display_label, vec![(orig_idx, entry)]));
         }
     }
     groups
@@ -4130,7 +4184,7 @@ mod tests {
             app_name: "Slack".into(),
             ..Default::default()
         };
-        let slice = [&e1, &e2, &e3];
+        let slice = [(0, &e1), (1, &e2), (2, &e3)];
         let by_day = group_entries(&slice, HistoryGrouping::Day);
         assert_eq!(by_day.len(), 2);
         assert_eq!(by_day[0].0, "2026-11-25");
@@ -5286,5 +5340,183 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Muted in meeting while dictating"));
         assert!(texts.iter().any(|t| t.contains("Live Notepad")));
         assert!(texts.iter().any(|t| t.contains("Let's ship Friday.")));
+    }
+
+    #[test]
+    fn group_by_app_paginates_merges_case_insensitively_and_isolates_zero_unix_disclosures() {
+        let mut history: Vec<crate::storage::HistoryEntry> = (0..250)
+            .map(|i| crate::storage::HistoryEntry {
+                when: "2026-12-07 10:00".into(),
+                unix: 0,
+                raw: format!("raw dictation #{i}"),
+                cleaned: format!("Cleaned dictation #{i}."),
+                seconds: 3.0,
+                app_name: if i % 2 == 0 { "Slack".into() } else { "slack".into() },
+                outcome: "paste confirmed".into(),
+                ..Default::default()
+            })
+            .collect();
+        // Verify case-insensitive grouping merges "Slack" and "slack" into 1 group.
+        let refs: Vec<(usize, &crate::storage::HistoryEntry)> =
+            history.iter().enumerate().rev().collect();
+        let groups = group_entries(&refs, HistoryGrouping::App);
+        assert_eq!(
+            groups.len(),
+            1,
+            "case variants ('Slack' vs 'slack') must merge into one app group"
+        );
+        assert_eq!(groups[0].1.len(), 250);
+
+        // Render History in Group-by-App mode and verify pagination caps rendered cards to 100 of 250.
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = crate::theme::ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+        let stores = crate::ui::test_stores();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: crate::engine::Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: crate::engine::EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let view = UiView {
+            page: crate::app::Page::Insights,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &history,
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: &[],
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Right Ctrl",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 1.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+        };
+        let mut state = HistoryUiState {
+            grouping: HistoryGrouping::App,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(860.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_history(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("Showing 100 of 250 dictations")),
+            "Group-by-App must paginate to display_limit (100 of 250); got summary candidates: {:?}",
+            texts.iter().filter(|t| t.contains("250")).collect::<Vec<_>>()
+        );
+
+        // Opening entry 249 (newest, unix == 0) must not expand entry 248 (also unix == 0).
+        state.open_ids.insert(249);
+        let out2 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(860.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_history(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut texts2 = Vec::new();
+        for clipped in &out2.shapes {
+            collect(&clipped.shape, &mut texts2);
+        }
+        assert!(
+            texts2.iter().any(|t| t.contains("raw dictation #249")),
+            "entry 249 original transcript must expand when open_ids contains 249"
+        );
+        assert!(
+            !texts2.iter().any(|t| t.contains("raw dictation #248")),
+            "entry 248 must stay collapsed even though it shares unix == 0"
+        );
+        let _ = &mut history;
     }
 }

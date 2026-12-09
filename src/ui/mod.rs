@@ -615,7 +615,7 @@ pub struct HistoryStatsView {
 pub struct HistoryUiState {
     pub filter: String,
     pub grouping: HistoryGrouping,
-    pub open_ids: HashSet<u64>,
+    pub open_ids: HashSet<usize>,
     pub collapsed_groups: HashSet<String>,
     pub selected_group: Option<String>,
     pub jump_target: Option<String>,
@@ -627,6 +627,8 @@ pub struct HistoryUiState {
     pub category_filter: Option<crate::insights::AppCategory>,
     pub fixes_only: bool,
     pub drill_query: bool,
+    pub cached_icon_map: std::sync::Arc<std::collections::HashMap<String, String>>,
+    pub cached_icon_sig: (usize, u64, usize),
 }
 
 impl HistoryUiState {
