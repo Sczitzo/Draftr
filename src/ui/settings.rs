@@ -1993,7 +1993,7 @@ fn render_integrations_toolbox_card(
                 p,
                 "Use Toolbox in Prompt Lab & Cleanup",
                 Some(
-                    "Adds matching plugin/skill instructions to Prompt Lab and expands spoken commands like \"grill me\" or \"slash plan\".",
+                    "Adds matching plugin/skill instructions to Prompt Lab and expands spoken commands like \"slash grill me\" or \"slash plan\".",
                 ),
                 &mut enabled,
             ) {

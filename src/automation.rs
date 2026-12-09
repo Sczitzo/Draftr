@@ -155,32 +155,19 @@ pub fn data_changed_window_message() -> u32 {
 pub fn notify_draftr_data_changed() {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowTextW, PostMessageW,
-        };
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
         let msg = data_changed_window_message();
         if msg == 0 {
             return;
         }
-
-        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let msg_id = lparam as u32;
-            let mut title = [0u16; 64];
-            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-            if len > 0 {
-                let text = String::from_utf16_lossy(&title[..len as usize]);
-                if text == "Draftr" || text == "Draftr Trial" {
-                    let _ = PostMessageW(hwnd, msg_id, 0, 0);
-                }
+        crate::storage::for_each_verified_draftr_gui_window(|hwnd| {
+            unsafe {
+                let _ = PostMessageW(hwnd as HWND, msg, 0, 0);
             }
-            1
-        }
-
-        unsafe {
-            EnumWindows(Some(enum_proc), msg as LPARAM);
-        }
+            true
+        });
     }
 }
 

@@ -1024,8 +1024,137 @@ pub const DATA_WRITE_LOCK_NAME: &str = "Local\\DraftrDataWriteLock";
 const LOCK_TIMEOUT_MS: u32 = 3_000;
 
 #[cfg(windows)]
-fn to_wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Strips Windows `\\?\` / `\\?\UNC\` extended-length path prefixes for uniform comparison.
+pub(crate) fn strip_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Window property marker set by the live (non-preview) Draftr GUI window in `win_ipc::install`.
+#[cfg(windows)]
+pub(crate) const GUI_IPC_WINDOW_PROP: &str = "DraftrGuiIpc";
+
+/// Verifies whether `candidate_exe` is a live Draftr executable sitting in the same installation
+/// directory as `own_exe` (matching `Draftr.exe` or an in-flight `Draftr.exe.old*` update image).
+#[cfg(any(windows, test))]
+pub(crate) fn is_verified_sibling_draftr_exe(own_exe: &Path, candidate_exe: &Path) -> bool {
+    let norm = |p: &Path| -> PathBuf {
+        let s = strip_verbatim_prefix(&p.to_string_lossy()).replace('/', "\\");
+        PathBuf::from(s)
+    };
+    let own_norm = norm(own_exe);
+    let cand_norm = norm(candidate_exe);
+    let (Some(own_dir), Some(cand_dir)) = (own_norm.parent(), cand_norm.parent()) else {
+        return false;
+    };
+    if !own_dir
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&cand_dir.to_string_lossy())
+    {
+        return false;
+    }
+    let Some(fname) = cand_norm.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = fname.to_ascii_lowercase();
+    lower == "draftr.exe" || lower.starts_with("draftr.exe.old")
+}
+
+/// Enumerates live (non-preview) Draftr GUI top-level windows verified by:
+/// 1. Window title (`"Draftr"` or `"Draftr Trial"`),
+/// 2. Live GUI IPC marker property (`DraftrGuiIpc == 1`, absent on `--ui-check`/`--screenshot`),
+/// 3. Owning process image path (`QueryFullProcessImageNameW`) matching `Draftr.exe` in the same
+///    install directory as `current_exe()` and `pid != current_process_id`.
+///
+/// Calls `on_hwnd(hwnd as isize)`. Return `false` from `on_hwnd` to stop enumeration early.
+#[cfg(windows)]
+pub(crate) fn for_each_verified_draftr_gui_window<F: FnMut(isize) -> bool>(on_hwnd: F) {
+    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetPropW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    let Ok(own_exe) = std::env::current_exe() else {
+        return;
+    };
+    let prop_w = to_wide_null(GUI_IPC_WINDOW_PROP);
+
+    struct State<'a, F: FnMut(isize) -> bool> {
+        own_pid: u32,
+        own_exe: &'a Path,
+        prop_ptr: *const u16,
+        on_hwnd: F,
+    }
+
+    unsafe extern "system" fn enum_proc<F: FnMut(isize) -> bool>(
+        hwnd: HWND,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let state = unsafe { &mut *(lparam as *mut State<'_, F>) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == 0 || pid == state.own_pid {
+            return 1;
+        }
+        let marker = unsafe { GetPropW(hwnd, state.prop_ptr) };
+        if (marker as usize) != 1 {
+            return 1;
+        }
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if !(6..=64).contains(&len) {
+            return 1;
+        }
+        let mut title_buf = [0u16; 64];
+        let copied = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        if copied <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..(copied as usize).min(title_buf.len())]);
+        if title != "Draftr" && title != "Draftr Trial" {
+            return 1;
+        }
+        let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc.is_null() {
+            return 1;
+        }
+        let mut path_buf = [0u16; 1024];
+        let mut path_len = path_buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(proc, 0, path_buf.as_mut_ptr(), &mut path_len) };
+        unsafe { CloseHandle(proc) };
+        if ok == 0 || path_len == 0 {
+            return 1;
+        }
+        let full = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+        if !is_verified_sibling_draftr_exe(state.own_exe, Path::new(&full)) {
+            return 1;
+        }
+        if (state.on_hwnd)(hwnd as isize) { 1 } else { 0 }
+    }
+
+    let mut state = State {
+        own_pid: std::process::id(),
+        own_exe: &own_exe,
+        prop_ptr: prop_w.as_ptr(),
+        on_hwnd,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc::<F>),
+            (&mut state as *mut State<'_, F>) as LPARAM,
+        );
+    }
 }
 
 /// RAII guard holding the cross-process `Local\DraftrDataWriteLock` mutex.
@@ -2693,5 +2822,15 @@ mod tests {
         handle.join().expect("lock worker thread should finish cleanly");
         let reacquired = DataWriteLock::acquire().expect("re-acquire after worker thread");
         drop(reacquired);
+    }
+
+    #[test]
+    fn f13_slice1_verified_sibling_exe_matching() {
+        let own = Path::new(r"G:\Apps\Draftr\draftr-cli.exe");
+        assert!(is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe")));
+        assert!(is_verified_sibling_draftr_exe(own, Path::new(r"\\?\G:\Apps\Draftr\draftr.exe.old.12345")));
+        assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"C:\Temp\Draftr.exe")));
+        assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\explorer.exe")));
+        assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe.evil.exe")));
     }
 }

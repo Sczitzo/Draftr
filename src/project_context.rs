@@ -42,14 +42,14 @@ const QUERY_STOPWORDS: &[&str] = &[
 
 static PRIVATE_KEY_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)",
+        r"(?s)-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:.*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|.*)",
     )
     .unwrap()
 });
 
 static INLINE_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-svcacct-[A-Za-z0-9_-]{12,}|sk-admin-[A-Za-z0-9_-]{12,}|sk-or-v1-[A-Za-z0-9_-]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b|(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]+@",
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*|\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-svcacct-[A-Za-z0-9_-]{12,}|sk-admin-[A-Za-z0-9_-]{12,}|sk-or-v1-[A-Za-z0-9_-]{16,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|MC4CAQAwBQYDK2VwBCIEI[A-Za-z0-9+/=]{20,}|MIIEv[A-Za-z0-9+/=]{40,})\b|(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]+@",
     )
     .unwrap()
 });
@@ -139,6 +139,43 @@ pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     false
 }
 
+/// Returns `true` for reserved Windows DOS device names (`CON`, `NUL`, `AUX`, `PRN`, `COM1..9`, `LPT1..9`).
+pub(crate) fn is_reserved_windows_device_name(name: &str) -> bool {
+    let trimmed = name.trim().trim_end_matches('.');
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn path_has_reserved_device_segment(raw: &str) -> bool {
+    raw.split(['\\', '/'])
+        .filter(|seg| !seg.is_empty())
+        .any(is_reserved_windows_device_name)
+}
+
 /// Returns `true` when `rel_path` or `file_name` matches a sensitive credential, env, key, or DB file
 /// that must NEVER be indexed or read into Prompt Lab context.
 pub fn is_sensitive_path(rel_path: &str, file_name: &str) -> bool {
@@ -147,7 +184,12 @@ pub fn is_sensitive_path(rel_path: &str, file_name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    if name == ".env" || name.starts_with(".env.") || name == ".envrc" || name.ends_with(".env") {
+    if name == ".env"
+        || name.starts_with(".env.")
+        || name.contains(".env.")
+        || name == ".envrc"
+        || name.ends_with(".env")
+    {
         return true;
     }
     if matches!(
@@ -158,10 +200,19 @@ pub fn is_sensitive_path(rel_path: &str, file_name: &str) -> bool {
             | ".htpasswd"
             | ".dev.vars"
             | ".pgpass"
+            | ".git-credentials"
             | "kubeconfig"
             | "credentials.json"
             | "secrets.json"
+            | "auth.json"
+            | "cookies.txt"
+            | "cookies.sqlite"
+            | "token.json"
+            | "tokens.json"
     ) {
+        return true;
+    }
+    if name.contains("release-key") || name.contains("signing-key") {
         return true;
     }
     if rel == ".kube/config"
@@ -185,6 +236,12 @@ pub fn is_sensitive_path(rel_path: &str, file_name: &str) -> bool {
                 | "key"
                 | "p12"
                 | "pfx"
+                | "p8"
+                | "ovpn"
+                | "asc"
+                | "gpg"
+                | "keystore"
+                | "b64"
                 | "jks"
                 | "kdbx"
                 | "ppk"
@@ -244,7 +301,7 @@ fn read_text_bounded(path: &Path, canonical_root: &Path, max_bytes: u64) -> Opti
     vibe_code::read_source_bounded(&canon_file, max_bytes)
 }
 
-fn load_gitignore_rules_confined(dir: &Path, canonical_root: &Path) -> Vec<vibe_code::IgnoreRule> {
+pub(crate) fn load_gitignore_rules_confined(dir: &Path, canonical_root: &Path) -> Vec<vibe_code::IgnoreRule> {
     let gitignore_path = dir.join(".gitignore");
     let Ok(meta) = fs::symlink_metadata(&gitignore_path) else {
         return Vec::new();
@@ -261,12 +318,13 @@ fn load_gitignore_rules_confined(dir: &Path, canonical_root: &Path) -> Vec<vibe_
     raw.lines().filter_map(vibe_code::IgnoreRule::parse).collect()
 }
 
-fn matches_scoped_gitignore(
+pub(crate) fn matches_scoped_gitignore(
     groups: &[Rc<(String, Vec<vibe_code::IgnoreRule>)>],
     rel_path: &str,
     name: &str,
     is_dir: bool,
 ) -> bool {
+    let mut ignored = false;
     for group in groups {
         let (prefix, rules) = group.as_ref();
         let sub_rel = if prefix.is_empty() {
@@ -277,12 +335,14 @@ fn matches_scoped_gitignore(
                 .and_then(|rest| rest.strip_prefix('/'))
         };
         if let Some(sub) = sub_rel {
-            if rules.iter().any(|r| r.matches(sub, name, is_dir)) {
-                return true;
+            for r in rules {
+                if r.matches(sub, name, is_dir) {
+                    ignored = !r.negated;
+                }
             }
         }
     }
-    false
+    ignored
 }
 
 pub(crate) fn truncate_chars_clean(text: &str, max_chars: usize) -> String {
@@ -691,18 +751,26 @@ fn build_structure_summary(files: &[IndexedFile]) -> String {
 impl ProjectFolderIndex {
     /// Scans `root` within strict bounds (`5,000` files, depth `12`, skipping secrets/binaries/symlinks).
     pub fn scan_folder(root: &Path) -> Result<Self, String> {
-        if is_disallowed_network_or_device_path(&root.to_string_lossy()) {
+        let raw_str = root.to_string_lossy();
+        if is_disallowed_network_or_device_path(&raw_str)
+            || path_has_reserved_device_segment(&raw_str)
+        {
             return Err("Network and device paths are not supported for project folders.".to_owned());
         }
-        if !root.exists() {
-            return Err("That folder could not be found.".to_owned());
+        let root_meta = fs::symlink_metadata(root)
+            .map_err(|_| "That folder could not be found.".to_owned())?;
+        if is_reparse_or_symlink(&root_meta) {
+            return Err("Symlinked or junctioned folders cannot be attached as project folders.".to_owned());
         }
-        if !root.is_dir() {
+        if !root_meta.is_dir() {
             return Err("Select a folder, not a single file.".to_owned());
         }
         let canonical_root = fs::canonicalize(root)
             .map_err(|e| format!("Could not open that folder ({e})."))?;
-        if is_disallowed_network_or_device_path(&canonical_root.to_string_lossy()) {
+        let canon_str = canonical_root.to_string_lossy();
+        if is_disallowed_network_or_device_path(&canon_str)
+            || path_has_reserved_device_segment(&canon_str)
+        {
             return Err("Network and device paths are not supported for project folders.".to_owned());
         }
         let root_path = normalize_display_path(&canonical_root);
@@ -759,6 +827,9 @@ impl ProjectFolderIndex {
                 }
                 let name_os = entry.file_name();
                 let name = name_os.to_string_lossy();
+                if is_reserved_windows_device_name(&name) {
+                    continue;
+                }
                 let rel_path = if rel_prefix.is_empty() {
                     name.to_string()
                 } else {
@@ -1022,8 +1093,19 @@ impl ProjectFolderIndex {
         max_chars: usize,
     ) -> Option<String> {
         let full_path = join_rel_path(&self.canonical_root, rel_path)?;
-        let raw = read_text_bounded(&full_path, &self.canonical_root, MAX_EXCERPT_FILE_BYTES)?;
-        let scrubbed_raw = scrub_inline_secrets(&raw);
+        // Read a 512-byte lookahead beyond MAX_EXCERPT_FILE_BYTES and redact secrets BEFORE slicing
+        // so tokens straddling the 4 KiB boundary are scrubbed instead of split in half.
+        let raw = read_text_bounded(&full_path, &self.canonical_root, MAX_EXCERPT_FILE_BYTES + 512)?;
+        let scrubbed_full = scrub_inline_secrets(&raw);
+        let scrubbed_raw = if scrubbed_full.len() > MAX_EXCERPT_FILE_BYTES as usize {
+            let mut end = MAX_EXCERPT_FILE_BYTES as usize;
+            while end > 0 && !scrubbed_full.is_char_boundary(end) {
+                end -= 1;
+            }
+            &scrubbed_full[..end]
+        } else {
+            scrubbed_full.as_str()
+        };
         let lines: Vec<&str> = scrubbed_raw.lines().collect();
         if lines.is_empty() {
             return None;
@@ -1449,5 +1531,77 @@ mod tests {
                 "expected inline secret fixture case #{idx} ({case_label}) to be redacted"
             );
         }
+    }
+
+    #[test]
+    fn f13_slice1_blocks_dos_devices_expanded_secrets_and_boundary_tokens() {
+        for bad in ["CON", r"C:\repo\NUL", r"C:\repo\COM1.txt", r"C:\repo\LPT9"] {
+            assert!(
+                ProjectFolderIndex::scan_folder(Path::new(bad)).is_err(),
+                "expected scan_folder to reject DOS device path {bad:?}"
+            );
+        }
+        for sens in [
+            ".draftr-release-key.b64",
+            "keys/signing.b64",
+            "app.env.local",
+            "cert.p8",
+            "vpn/office.ovpn",
+            "keys/pub.asc",
+            "keys/sec.gpg",
+            "android/app.keystore",
+            "auth.json",
+            "cookies.txt",
+        ] {
+            let fname = sens.rsplit('/').next().unwrap();
+            assert!(
+                is_sensitive_path(sens, fname),
+                "expected sensitive path {sens:?} to be blocked"
+            );
+        }
+
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            "a".repeat(16),
+            "b".repeat(16),
+            "c".repeat(16)
+        );
+        let hf = format!("{}{}", "hf_", "9".repeat(24));
+        let bearer = format!("Bearer {}", "Z".repeat(28));
+        let pgp = format!(
+            "-----BEGIN {}-----\n{}\n-----END {}-----",
+            "PGP PRIVATE KEY BLOCK",
+            "mQENBFtestkeybody",
+            "PGP PRIVATE KEY BLOCK"
+        );
+        let pkcs8 = format!("{}{}", "MC4CAQAwBQYDK2VwBCIEI", "A".repeat(24));
+        let combined = format!("{jwt}\n{hf}\n{bearer}\n{pgp}\n{pkcs8}\n");
+        let scrubbed = scrub_inline_secrets(&combined);
+        assert!(!scrubbed.contains(&jwt), "JWT must be redacted");
+        assert!(!scrubbed.contains(&hf), "HF token must be redacted");
+        assert!(!scrubbed.contains(&"Z".repeat(28)), "Bearer token must be redacted");
+        assert!(!scrubbed.contains("mQENBFtestkeybody"), "PGP key must be redacted");
+        assert!(!scrubbed.contains(&pkcs8), "PKCS#8 base64 blob must be redacted");
+
+        // Secret straddling MAX_EXCERPT_FILE_BYTES (4096) boundary must be scrubbed BEFORE truncation.
+        let dir = std::env::temp_dir().join(format!("draftr-f13-pc-bound-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let mut src = String::from("pub fn boundary_check() {}\n");
+        while src.len() < 4088 {
+            src.push_str("// filler comment line for boundary check\n");
+        }
+        src.truncate(4088);
+        let boundary_tok = format!("{}{}", "sk-proj-", "Q".repeat(24));
+        src.push_str(&boundary_tok);
+        src.push('\n');
+        fs::write(dir.join("src/boundary.rs"), &src).unwrap();
+        let idx = ProjectFolderIndex::scan_folder(&dir).unwrap();
+        let render = idx.build_for_draft("Check boundary_check in src/boundary.rs", &[], "", 4_000, true);
+        assert!(
+            !render.body.contains("sk-proj-"),
+            "boundary-straddling token must not leak into project_context excerpt"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

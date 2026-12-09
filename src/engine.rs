@@ -6974,10 +6974,9 @@ fn run_dictation_pipeline_full(
     let mut fixes = prepared.fixes_after_cleanup(&current_text);
     fixes.dictionary = fixes.dictionary.saturating_add(dict_count);
 
-    // 7. Vibe Coding postpass when enabled and target is a coding app.
+    // 7. Vibe Coding postpass when enabled and target is Workspace (Prompt Lab) or a coding app.
     if settings.effective_vibe_coding()
-        && !to_workspace
-        && app_name.is_some_and(crate::cleanup::is_coding_app_context)
+        && (to_workspace || app_name.is_some_and(crate::cleanup::is_coding_app_context))
     {
         if let Some(index) = vibe_index.filter(|idx| !idx.is_empty()) {
             let (vibe_text, vibe_count) = crate::vibe_code::apply_vibe_coding(&current_text, index);
@@ -6996,7 +6995,7 @@ fn run_dictation_pipeline_full(
             let (tb_text, tb_count) = tb.apply_commands(&current_text);
             if tb_count > 0 {
                 current_text = tb_text;
-                fixes.dictionary = fixes.dictionary.saturating_add(tb_count);
+                fixes.snippets = fixes.snippets.saturating_add(tb_count);
             }
         }
     }
@@ -12064,7 +12063,7 @@ mod tests {
 
         let coding = run_dictation_pipeline_full(
             &settings,
-            "Run grill me and slash plan.",
+            "Run slash grill me and slash plan.",
             crate::app_tone::TonePreset::Default,
             crate::app_tone::ToneMatchSource::None,
             Some("Paseo.exe"),
@@ -12084,14 +12083,14 @@ mod tests {
         match coding {
             PipelineOutcome::Deliver { cleaned, fixes, .. } => {
                 assert_eq!(cleaned, "Run /grill-me and /plan.");
-                assert_eq!(fixes.dictionary, 2);
+                assert_eq!(fixes.snippets, 2);
             }
             PipelineOutcome::Discarded => panic!("unexpected discard"),
         }
 
         let slack = run_dictation_pipeline_full(
             &settings,
-            "Run grill me and slash plan.",
+            "Run slash grill me and slash plan.",
             crate::app_tone::TonePreset::Default,
             crate::app_tone::ToneMatchSource::None,
             Some("Slack.exe"),
@@ -12110,8 +12109,8 @@ mod tests {
         );
         match slack {
             PipelineOutcome::Deliver { cleaned, fixes, .. } => {
-                assert!(cleaned.is_empty() || cleaned == "Run grill me and slash plan.");
-                assert_eq!(fixes.dictionary, 0);
+                assert!(cleaned.is_empty() || cleaned == "Run slash grill me and slash plan.");
+                assert_eq!(fixes.snippets, 0);
             }
             PipelineOutcome::Discarded => panic!("unexpected discard"),
         }
@@ -14987,5 +14986,54 @@ mod tests {
         assert!(!core.assistant_active());
         assert_eq!(core.phase(), Phase::Idle);
         assert!(core.can_reload_engine());
+    }
+
+    #[test]
+    fn f13_slice1_vibe_runs_in_workspace_and_toolbox_counts_as_snippets() {
+        let dir = std::env::temp_dir().join(format!("draftr-f13-s1-eng-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tb_path = dir.join("toolbox.md");
+        std::fs::write(&tb_path, "- `/plan` - Plan\n").unwrap();
+        let tb = crate::toolbox::ToolboxIndex::load_from_path(&tb_path);
+        let vibe = crate::vibe_code::WorkspaceCodeIndex::from_entries(
+            vec!["src/main.rs".into()],
+            vec!["DraftrApp".into()],
+        );
+        let settings = Settings {
+            cleanup: false,
+            vibe_coding_enabled: true,
+            toolbox_enabled: true,
+            toolbox_file_path: tb_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let res = run_dictation_pipeline_full(
+            &settings,
+            "Run slash plan on at main dot rs in draftr app.",
+            crate::app_tone::TonePreset::Default,
+            crate::app_tone::ToneMatchSource::None,
+            None,
+            None,
+            true, // to_workspace == true (Prompt Lab)
+            &[],
+            None,
+            None,
+            Some(&vibe),
+            Some(&tb),
+            None,
+            || None,
+            None,
+            |input, _, _| Ok(input.to_owned()),
+            crate::transforms::run_tier0_fallback,
+        );
+        match res {
+            PipelineOutcome::Deliver { cleaned, fixes, .. } => {
+                assert_eq!(cleaned, "Run /plan on @src/main.rs in DraftrApp.");
+                assert_eq!(fixes.snippets, 1, "Toolbox command expansion must count as snippets");
+                assert_eq!(fixes.dictionary, 2, "Vibe fixes count as dictionary/code replacements");
+            }
+            PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

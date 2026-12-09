@@ -29,7 +29,7 @@ const STARTER_TOOLBOX_MD: &str = r#"# My Tools, Plugins & Commands
 - `/swarm` - Spawn a shared-board swarm of parallel workers
 - `/schedule` - Set up a recurring cron job or one-shot timer
 - `/browser` - Browse, test, or interact with live web apps in the browser pane
-- `/storm` (say: "deep research") - Multi-perspective evidence-based deep research
+- `/storm` (say: "run storm") - Multi-perspective evidence-based deep research
 - `/plugin` - Install, enable, or manage plugins
 - `/ux-upgrade` - Audit app UX with 3 personas and build an interactive preview
 - `/ponytail-review` - Hunt over-engineering and bloat in the current diff
@@ -163,21 +163,56 @@ fn slash_command_triggers(cmd: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase())
         .collect();
-    if words.is_empty() || words.len() >= MAX_TRIGGER_WORDS {
+    // Prepending "slash " adds 1 word; allow up to MAX_TRIGGER_WORDS total.
+    if words.is_empty() || words.len() + 1 > MAX_TRIGGER_WORDS {
         return Vec::new();
     }
-    let mut triggers = Vec::new();
-    let slash_phrase = format!("slash {}", words.join(" "));
-    triggers.push(slash_phrase);
-    // Only auto-register bare multi-word names (e.g. "grill me", "ux upgrade")
-    // so single common words like "plan" or "goal" never mutate ordinary prose.
-    if words.len() >= 2 && !vibe_code::is_all_function_stopwords(&words) {
-        let bare_phrase = words.join(" ");
-        if bare_phrase.chars().count() >= 4 {
-            triggers.push(bare_phrase);
-        }
+    vec![format!("slash {}", words.join(" "))]
+}
+
+/// Fast path-only validation for UI saves so the GUI thread never synchronously parses `toolbox.md`.
+pub fn validate_toolbox_file_path(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err("Enter a Toolbox file path (e.g. toolbox.md).".into());
     }
-    triggers
+    if project_context::is_disallowed_network_or_device_path(clean)
+        || project_context::path_has_reserved_device_segment(clean)
+    {
+        return Err("Network or device paths are not supported for Toolbox files.".into());
+    }
+    let path = Path::new(clean);
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| "Toolbox file could not be found.".to_owned())?;
+    if project_context::is_reparse_or_symlink(&meta) {
+        return Err("Refusing symlink toolbox file.".into());
+    }
+    if !meta.is_file() {
+        return Err("Select a file, not a folder.".into());
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if project_context::is_sensitive_path(clean, &file_name) {
+        return Err("Refusing sensitive credential or database file.".into());
+    }
+    let canon = fs::canonicalize(path)
+        .map_err(|_| "Could not open toolbox file.".to_owned())?;
+    let canon_display = project_context::normalize_display_path(&canon);
+    if project_context::is_disallowed_network_or_device_path(&canon_display)
+        || project_context::path_has_reserved_device_segment(&canon_display)
+    {
+        return Err("Network or device paths are not supported for Toolbox files.".into());
+    }
+    let canon_name = canon
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if project_context::is_sensitive_path(&canon_display, &canon_name) {
+        return Err("Refusing sensitive credential or database file.".into());
+    }
+    Ok(canon_display)
 }
 
 fn insert_trigger(
@@ -197,7 +232,9 @@ fn insert_trigger(
 impl ToolboxIndex {
     pub fn load_from_path(path: &Path) -> Self {
         let raw_str = path.to_string_lossy();
-        if project_context::is_disallowed_network_or_device_path(&raw_str) {
+        if project_context::is_disallowed_network_or_device_path(&raw_str)
+            || project_context::path_has_reserved_device_segment(&raw_str)
+        {
             return error_index("Network or device paths are not supported for Toolbox files.");
         }
         let Ok(meta) = fs::symlink_metadata(path) else {
@@ -220,7 +257,9 @@ impl ToolboxIndex {
             return error_index("Could not open toolbox file.");
         };
         let canon_display = project_context::normalize_display_path(&canon);
-        if project_context::is_disallowed_network_or_device_path(&canon_display) {
+        if project_context::is_disallowed_network_or_device_path(&canon_display)
+            || project_context::path_has_reserved_device_segment(&canon_display)
+        {
             return error_index("Network or device paths are not supported for Toolbox files.");
         }
         let canon_name = canon
@@ -234,10 +273,13 @@ impl ToolboxIndex {
         let Ok(mut file) = File::open(&canon) else {
             return error_index("Could not open toolbox file.");
         };
+        // Read a 4 KiB lookahead beyond MAX_TOOLBOX_FILE_BYTES and scrub secrets BEFORE truncating
+        // so API keys / PEM blocks straddling the 32 KiB cap are never sliced in half.
+        const SCRUB_LOOKAHEAD_BYTES: u64 = 4 * 1024;
         let mut buf = Vec::with_capacity((MAX_TOOLBOX_FILE_BYTES as usize).min(8192));
         if file
             .by_ref()
-            .take(MAX_TOOLBOX_FILE_BYTES + 1)
+            .take(MAX_TOOLBOX_FILE_BYTES + SCRUB_LOOKAHEAD_BYTES + 1)
             .read_to_end(&mut buf)
             .is_err()
         {
@@ -248,25 +290,22 @@ impl ToolboxIndex {
             return error_index("Toolbox file appears to be binary.");
         }
 
-        let mut truncated = false;
-        if buf.len() as u64 > MAX_TOOLBOX_FILE_BYTES {
-            let mut cap = MAX_TOOLBOX_FILE_BYTES as usize;
-            if cap > 0 && (buf[cap - 1] & 0x80) != 0 {
-                let mut start = cap - 1;
-                while start > cap.saturating_sub(4) && (buf[start] & 0xC0) == 0x80 {
-                    start -= 1;
-                }
-                if std::str::from_utf8(&buf[start..cap]).is_err() {
-                    cap = start;
-                }
-            }
-            buf.truncate(cap);
-            truncated = true;
-        }
+        let truncated = buf.len() as u64 > MAX_TOOLBOX_FILE_BYTES;
         let raw = String::from_utf8_lossy(&buf).into_owned();
-        let raw_scrubbed = project_context::scrub_root_paths(&raw, "", "")
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
+        let mut raw_scrubbed = project_context::scrub_root_paths(
+            &project_context::scrub_inline_secrets(&raw),
+            "",
+            "",
+        )
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+        if raw_scrubbed.len() > MAX_TOOLBOX_FILE_BYTES as usize {
+            let mut cap = MAX_TOOLBOX_FILE_BYTES as usize;
+            while cap > 0 && !raw_scrubbed.is_char_boundary(cap) {
+                cap -= 1;
+            }
+            raw_scrubbed.truncate(cap);
+        }
 
         let mut commands_count = 0usize;
         let mut trigger_map: HashMap<String, Option<String>> = HashMap::new();
@@ -693,7 +732,7 @@ mod tests {
         assert_eq!(c_slash, 1);
 
         let (multi, c_multi) =
-            idx.apply_commands("Use grill me, deep research, and run locked tests.");
+            idx.apply_commands("Use slash grill me, deep research, and run locked tests.");
         assert_eq!(
             multi,
             "Use /grill-me, /storm, and cargo test --locked."
@@ -701,10 +740,10 @@ mod tests {
         assert_eq!(c_multi, 3);
 
         let (prot, c_prot) =
-            idx.apply_commands("Keep `grill me` and \"do not grill me\" and /grill-me and ux-upgrade-v2 and @grill me and https://example.com/grill-me.");
+            idx.apply_commands("Keep `slash grill me` and \"do not slash grill me\" and /grill-me and ux-upgrade-v2 and @slash grill me and https://example.com/grill-me.");
         assert_eq!(
             prot,
-            "Keep `grill me` and \"do not grill me\" and /grill-me and ux-upgrade-v2 and @grill me and https://example.com/grill-me."
+            "Keep `slash grill me` and \"do not slash grill me\" and /grill-me and ux-upgrade-v2 and @slash grill me and https://example.com/grill-me."
         );
         assert_eq!(c_prot, 0);
 
@@ -812,6 +851,55 @@ mod tests {
             !ctx.contains("TRUNCATED_TOOLBOX_SECRET_"),
             "toolbox context leaked truncated PEM key:\n{ctx}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_slice1_toolbox_dos_boundary_scrub_and_explicit_slash_triggers() {
+        let dos_idx = ToolboxIndex::load_from_path(Path::new(r"C:\dev\CON.md"));
+        assert!(dos_idx.stats().error.is_some());
+
+        let dir = make_temp_dir("f13_slice1");
+        let path = dir.join("toolbox.md");
+        let mut body = String::from(
+            "# Commands\n\
+             - `/grill-me` - Interview\n\
+             - `/a-b-c-d-e` - Five word slash command\n",
+        );
+        while body.len() < (MAX_TOOLBOX_FILE_BYTES as usize - 10) {
+            body.push_str("Notes padding line for toolbox boundary test.\n");
+        }
+        body.truncate(MAX_TOOLBOX_FILE_BYTES as usize - 10);
+        body.push(' ');
+        let tok = format!("{}{}", "sk-proj-", "K".repeat(24));
+        body.push_str(&tok);
+        body.push('\n');
+        fs::write(&path, &body).unwrap();
+
+        let idx = ToolboxIndex::load_from_path(&path);
+        assert!(idx.stats().truncated);
+        assert!(
+            !idx.raw_scrubbed.contains("sk-proj-"),
+            "token straddling 32 KiB cap must be redacted before truncation"
+        );
+
+        // Bare prose must NOT trigger `/grill-me`; explicit `slash grill me` and 5-word `slash a b c d e` must.
+        let (prose, c_prose) = idx.apply_commands("Please do not grill me today.");
+        assert_eq!(prose, "Please do not grill me today.");
+        assert_eq!(c_prose, 0);
+
+        let (explicit, c_exp) = idx.apply_commands("Run slash grill me and slash a b c d e.");
+        assert_eq!(explicit, "Run /grill-me and /a-b-c-d-e.");
+        assert_eq!(c_exp, 2);
+
+        // Starter toolbox must not map ordinary prose "deep research" -> "/storm".
+        let starter_path = dir.join("starter.md");
+        write_starter_toolbox_if_missing(&starter_path).unwrap();
+        let starter_idx = ToolboxIndex::load_from_path(&starter_path);
+        let (s_out, s_cnt) = starter_idx.apply_commands("We need deep research on pricing.");
+        assert_eq!(s_out, "We need deep research on pricing.");
+        assert_eq!(s_cnt, 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

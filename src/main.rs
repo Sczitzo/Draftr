@@ -210,17 +210,15 @@ fn main() -> eframe::Result<()> {
         };
         if !acquired {
             if let Some(ref uri) = deeplink_uri {
-                let _ = deeplink::send_deeplink_to_running_instance(uri);
+                if storage::load_settings().deeplink_registered {
+                    let _ = deeplink::send_deeplink_to_running_instance(uri);
+                }
             }
             return Ok(());
         }
         // Only remove leftover .old / stale .new files AFTER confirming sole instance ownership.
         updater::cleanup_update_files();
     }
-    if let Some(ref uri) = deeplink_uri {
-        apply_cold_start_deeplink(uri, &mut opts);
-    }
-    opts.opened_by_deeplink = deeplink_uri.is_some();
     opts.after_update = after_update_pid.is_some();
     let report_profile = opts.ui_check.clone()
         .or_else(|| opts.screenshot.as_ref().map(|file| file.with_extension("profile")))
@@ -234,6 +232,12 @@ fn main() -> eframe::Result<()> {
     } else {
         storage::load_settings_with_freshness()
     };
+    let effective_deeplink = deeplink_uri
+        .filter(|_| preview || settings.deeplink_registered);
+    if let Some(ref uri) = effective_deeplink {
+        apply_cold_start_deeplink(uri, &mut opts);
+    }
+    opts.opened_by_deeplink = effective_deeplink.is_some();
     opts.is_fresh_install = is_fresh_install;
     if let Some(v) = opts.dictation_only {
         settings.dictation_only = v;
@@ -280,7 +284,7 @@ fn main() -> eframe::Result<()> {
         && !is_fresh_install
         && after_update_pid.is_none()
         && settings.start_minimized_to_tray
-        && deeplink_uri.is_none();
+        && effective_deeplink.is_none();
     if opts.hardware_trial.is_some() || start_minimized {
         viewport = viewport.with_active(false);
     }

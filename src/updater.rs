@@ -456,10 +456,14 @@ fn parse_https_host_and_path(url: &str) -> Option<(String, &str)> {
         return None;
     }
     let clean_path = path.split(['?', '#']).next().unwrap_or("");
-    if clean_path
-        .split('/')
-        .any(|seg| seg == ".." || seg == "." || seg.eq_ignore_ascii_case("%2e%2e") || seg.eq_ignore_ascii_case("%2e"))
-    {
+    let clean_lower = clean_path.to_ascii_lowercase();
+    if clean_lower.contains("%2f") || clean_lower.contains("%5c") || clean_lower.contains("%00") {
+        return None;
+    }
+    if clean_lower.split('/').any(|seg| {
+        let decoded = seg.replace("%2e", ".");
+        decoded == "." || decoded == ".."
+    }) {
         return None;
     }
     // Reject explicit non-443 ports.
@@ -1065,10 +1069,10 @@ pub fn swap_and_relaunch(
     let backup = backup_exe_path(current_exe);
     clear_or_retire_backup_with(&backup, remove_file_if_regular)?;
 
-    fs::rename(current_exe, &backup)
+    retry_rename(current_exe, &backup)
         .map_err(|e| format!("Could not move current Draftr executable aside for update: {e}"))?;
 
-    if let Err(err) = fs::rename(staged_path, current_exe) {
+    if let Err(err) = retry_rename(staged_path, current_exe) {
         return match retry_rename(&backup, current_exe) {
             Ok(()) => Err(format!("Could not install new Draftr update (rolled back): {err}")),
             Err(rb) => Err(format!(
@@ -1565,5 +1569,23 @@ mod tests {
         assert!(cli_exe.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_slice1_rejects_mixed_encoded_traversal_urls() {
+        for bad in [
+            "https://github.com/Sczitzo/draftr/releases/download/v1.4.0/.%2e/Draftr.exe",
+            "https://github.com/Sczitzo/draftr/releases/download/v1.4.0/%2e./Draftr.exe",
+            "https://github.com/Sczitzo/draftr/releases/download/v1.4.0/%2E%2e/Draftr.exe",
+            "https://github.com/Sczitzo/draftr/releases/download/v1.4.0/..%2fDraftr.exe",
+            "https://github.com/Sczitzo/draftr/releases/download/v1.4.0/a%2Fb/Draftr.exe",
+            "https://github.com/Sczitzo/draftr/releases/download/v1.4.0/a%5cb/Draftr.exe",
+            "https://github.com/Sczitzo/draftr/releases/download/v1.4.0/Draftr%00.exe",
+        ] {
+            assert!(
+                !is_allowed_download_url(bad),
+                "expected traversal/encoded URL to be rejected: {bad}"
+            );
+        }
     }
 }

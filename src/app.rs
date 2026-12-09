@@ -1149,7 +1149,10 @@ impl DraftrApp {
                 cc.egui_ctx.clone(),
             );
             #[cfg(windows)]
-            win_ipc::install(hwnd, cc.egui_ctx.clone());
+            {
+                win_ipc::set_deeplinks_enabled(settings.deeplink_registered);
+                win_ipc::install(hwnd, cc.egui_ctx.clone());
+            }
         }
 
         let mut lantern_state = lantern::State::default();
@@ -1846,7 +1849,9 @@ impl DraftrApp {
         if trimmed.is_empty() {
             return;
         }
-        if project_context::is_disallowed_network_or_device_path(trimmed) {
+        if project_context::is_disallowed_network_or_device_path(trimmed)
+            || project_context::path_has_reserved_device_segment(trimmed)
+        {
             self.lab_project_index = None;
             self.lab_ui.project_preview = None;
             self.lab_ui.project_scanning = false;
@@ -1857,12 +1862,24 @@ impl DraftrApp {
         self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
         let gen = self.lab_project_scan_gen;
         let p_buf = PathBuf::from(trimmed);
-        if !p_buf.is_dir() {
-            self.lab_project_index = None;
-            self.lab_ui.project_preview = None;
-            self.lab_ui.project_scanning = false;
-            self.lab_ui.project_error = Some("That folder could not be found.".into());
-            return;
+        match std::fs::symlink_metadata(&p_buf) {
+            Ok(meta) if project_context::is_reparse_or_symlink(&meta) => {
+                self.lab_project_index = None;
+                self.lab_ui.project_preview = None;
+                self.lab_ui.project_scanning = false;
+                self.lab_ui.project_error = Some(
+                    "Symlinked or junctioned folders cannot be attached as project folders.".into(),
+                );
+                return;
+            }
+            Ok(meta) if meta.is_dir() => {}
+            _ => {
+                self.lab_project_index = None;
+                self.lab_ui.project_preview = None;
+                self.lab_ui.project_scanning = false;
+                self.lab_ui.project_error = Some("That folder could not be found.".into());
+                return;
+            }
         }
         self.lab_ui.project_scanning = true;
         self.lab_ui.project_error = None;
@@ -3740,6 +3757,11 @@ impl DraftrApp {
                 }
                 self.meeting_ui.filter.clear();
                 if let Ok(id) = id_str.parse::<u64>() {
+                    if !self.meeting_ui.notes.iter().any(|n| n.id == id) {
+                        self.switch_page(Page::Meetings);
+                        self.toast(format!("Meeting #{id} was not found."));
+                        return;
+                    }
                     if let Some(active_folder) = self.meeting_ui.selected_folder_id.as_deref() {
                         let in_folder = self
                             .meeting_ui
@@ -3759,10 +3781,11 @@ impl DraftrApp {
                         self.meeting_ui.browsed_other_during_live = true;
                     }
                     self.meeting_ui.expanded_transcripts.insert(id.to_string());
+                    self.switch_page(Page::Meetings);
                 } else {
-                    self.meeting_ui.filter = id_str;
+                    self.switch_page(Page::Meetings);
+                    self.toast(format!("Invalid meeting ID '{id_str}' in deep link."));
                 }
-                self.switch_page(Page::Meetings);
             }
             DeepLinkTarget::Note(id_str) => {
                 if self.settings.dictation_only {
@@ -3770,9 +3793,15 @@ impl DraftrApp {
                     return;
                 }
                 if let Ok(id) = id_str.parse::<u64>() {
-                    self.jump_to_scratchpad_note(id);
+                    if self.scratchpad.get(id).is_none() {
+                        self.switch_page(Page::Scratchpad);
+                        self.toast(format!("Scratchpad note #{id} was not found."));
+                    } else {
+                        self.jump_to_scratchpad_note(id);
+                    }
                 } else {
                     self.switch_page(Page::Scratchpad);
+                    self.toast(format!("Invalid note ID '{id_str}' in deep link."));
                 }
             }
             DeepLinkTarget::TourStart => {
@@ -3794,13 +3823,6 @@ impl DraftrApp {
                 }
                 let nav = self.tour_state.spotlight_target(&target_id);
                 self.apply_tour_nav(nav);
-            }
-            DeepLinkTarget::DictateStart => {
-                self.core
-                    .send(Cmd::Start { target: winput::capture_target(), hands_free: true });
-            }
-            DeepLinkTarget::DictateStop => {
-                self.core.send(Cmd::Finish);
             }
         }
     }
@@ -5290,7 +5312,9 @@ impl DraftrApp {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
                     if let Some(ref raw_path) = clean {
-                        if project_context::is_disallowed_network_or_device_path(raw_path) {
+                        if project_context::is_disallowed_network_or_device_path(raw_path)
+                            || project_context::path_has_reserved_device_segment(raw_path)
+                        {
                             self.lab_ui.project_error = Some(
                                 "Network and device paths are not supported for project folders."
                                     .into(),
@@ -5298,15 +5322,27 @@ impl DraftrApp {
                             continue;
                         }
                         let p = Path::new(raw_path);
-                        if !p.is_dir() {
-                            self.lab_ui.project_error =
-                                Some("Folder not found on this computer.".into());
-                            continue;
+                        match std::fs::symlink_metadata(p) {
+                            Ok(meta) if project_context::is_reparse_or_symlink(&meta) => {
+                                self.lab_ui.project_error = Some(
+                                    "Symlinked or junctioned folders cannot be attached as project folders."
+                                        .into(),
+                                );
+                                continue;
+                            }
+                            Ok(meta) if meta.is_dir() => {}
+                            _ => {
+                                self.lab_ui.project_error =
+                                    Some("Folder not found on this computer.".into());
+                                continue;
+                            }
                         }
                         let display_path = std::fs::canonicalize(p)
                             .map(|c| project_context::normalize_display_path(&c))
                             .unwrap_or_else(|_| raw_path.clone());
-                        if project_context::is_disallowed_network_or_device_path(&display_path) {
+                        if project_context::is_disallowed_network_or_device_path(&display_path)
+                            || project_context::path_has_reserved_device_segment(&display_path)
+                        {
                             self.lab_ui.project_error = Some(
                                 "Network and device paths are not supported for project folders."
                                     .into(),
@@ -8737,6 +8773,27 @@ impl DraftrApp {
                     }
                 }
                 UiAction::RefreshVibeIndex => {
+                    let typed = self.settings_ui.vibe_root_input.trim().to_owned();
+                    if !typed.is_empty() {
+                        match crate::vibe_code::validate_vibe_root(&typed) {
+                            Err(err) => {
+                                self.settings_ui.vibe_root_error = Some(err);
+                                continue;
+                            }
+                            Ok(clean) => {
+                                if !self
+                                    .settings
+                                    .vibe_coding_roots
+                                    .iter()
+                                    .any(|r| r.eq_ignore_ascii_case(&clean))
+                                {
+                                    self.settings.vibe_coding_roots.push(clean);
+                                }
+                                self.settings_ui.vibe_root_input.clear();
+                                self.settings_ui.vibe_root_error = None;
+                            }
+                        }
+                    }
                     self.persist();
                     self.core.refresh_vibe_index();
                     self.toast("Refreshing workspace file & symbol index…");
@@ -8747,21 +8804,17 @@ impl DraftrApp {
                     self.core.refresh_toolbox_index();
                 }
                 UiAction::SetToolboxFilePath(raw_path) => {
-                    let clean = raw_path.trim().to_owned();
-                    if clean.is_empty() {
-                        self.settings_ui.toolbox_path_error =
-                            Some("Enter a Toolbox file path (e.g. toolbox.md).".into());
-                    } else {
-                        let probe = crate::toolbox::ToolboxIndex::load_from_str_path(&clean);
-                        if let Some(err) = probe.stats().error {
+                    match crate::toolbox::validate_toolbox_file_path(&raw_path) {
+                        Err(err) => {
                             self.settings_ui.toolbox_path_error = Some(err);
-                        } else {
+                        }
+                        Ok(clean) => {
                             self.settings.toolbox_file_path = clean.clone();
                             self.settings_ui.toolbox_path_input = clean;
                             self.settings_ui.toolbox_path_error = None;
                             self.persist();
                             self.core.refresh_toolbox_index();
-                            self.toast("Toolbox file saved and loaded");
+                            self.toast("Toolbox file saved and loading…");
                         }
                     }
                 }
@@ -8885,6 +8938,8 @@ impl DraftrApp {
                             Ok(()) => {
                                 self.settings.deeplink_registered = true;
                                 self.deeplink_os_registered = true;
+                                #[cfg(windows)]
+                                win_ipc::set_deeplinks_enabled(true);
                                 self.toast("Registered draftr:// links for this user");
                             }
                             Err(e) => self.toast(e),
@@ -8894,6 +8949,8 @@ impl DraftrApp {
                             Ok(()) => {
                                 self.settings.deeplink_registered = false;
                                 self.deeplink_os_registered = false;
+                                #[cfg(windows)]
+                                win_ipc::set_deeplinks_enabled(false);
                                 self.toast("Unregistered draftr:// links");
                             }
                             Err(e) => self.toast(e),
@@ -15223,8 +15280,10 @@ impl eframe::App for DraftrApp {
         #[cfg(windows)]
         if !self.preview() {
             for target in win_ipc::drain_deeplinks() {
-                winput::show_window(self.hwnd);
-                self.handle_deeplink_target(target);
+                if self.settings.deeplink_registered {
+                    winput::show_window(self.hwnd);
+                    self.handle_deeplink_target(target);
+                }
             }
             let due_retry = self
                 .data_changed_retry
@@ -15644,17 +15703,23 @@ mod win_ipc {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_COPYDATA, WNDPROC,
+        CallWindowProcW, RemovePropW, SetPropW, SetWindowLongPtrW, GWLP_WNDPROC, WM_COPYDATA,
+        WNDPROC,
     };
 
     static INSTALLED_HWND: AtomicIsize = AtomicIsize::new(0);
     static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static DATA_CHANGED_MSG: AtomicU32 = AtomicU32::new(0);
     static DATA_CHANGED_PENDING: AtomicBool = AtomicBool::new(false);
+    static DEEPLINK_ENABLED: AtomicBool = AtomicBool::new(false);
     static DEEPLINK_QUEUE: OnceLock<Mutex<VecDeque<DeepLinkTarget>>> = OnceLock::new();
     static REPAINT_CTX: OnceLock<Mutex<Option<eframe::egui::Context>>> = OnceLock::new();
+
+    pub fn set_deeplinks_enabled(enabled: bool) {
+        DEEPLINK_ENABLED.store(enabled, Ordering::Release);
+    }
 
     fn queue() -> &'static Mutex<VecDeque<DeepLinkTarget>> {
         DEEPLINK_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
@@ -15672,6 +15737,18 @@ mod win_ipc {
         }
     }
 
+    fn accept_deeplink_queue(
+        enabled: bool,
+        queue: &mut VecDeque<DeepLinkTarget>,
+        target: DeepLinkTarget,
+    ) -> bool {
+        if !enabled || queue.len() >= 16 {
+            return false;
+        }
+        queue.push_back(target);
+        true
+    }
+
     unsafe extern "system" fn subclass_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -15680,15 +15757,19 @@ mod win_ipc {
     ) -> LRESULT {
         if msg == WM_COPYDATA {
             if let Some(decoded) = unsafe { deeplink::decode_copydata_lparam(lparam) } {
+                let enabled = DEEPLINK_ENABLED.load(Ordering::Acquire);
                 return match decoded {
                     Ok(target) => {
-                        if let Ok(mut q) = queue().lock() {
-                            if q.len() < 16 {
-                                q.push_back(target);
-                            }
+                        let accepted = queue()
+                            .lock()
+                            .map(|mut q| accept_deeplink_queue(enabled, &mut q, target))
+                            .unwrap_or(false);
+                        if accepted {
+                            request_ui_repaint();
+                            1
+                        } else {
+                            0
                         }
-                        request_ui_repaint();
-                        1
                     }
                     Err(_) => 0,
                 };
@@ -15725,6 +15806,7 @@ mod win_ipc {
         }
         let changed_msg = crate::automation::data_changed_window_message();
         DATA_CHANGED_MSG.store(changed_msg, Ordering::Release);
+        let prop_w = crate::storage::to_wide_null(crate::storage::GUI_IPC_WINDOW_PROP);
         let prev = unsafe {
             SetWindowLongPtrW(
                 hwnd as HWND,
@@ -15734,6 +15816,9 @@ mod win_ipc {
         };
         if prev != 0 {
             PREV_WNDPROC.store(prev, Ordering::Release);
+            unsafe {
+                let _ = SetPropW(hwnd as HWND, prop_w.as_ptr(), 1usize as HANDLE);
+            }
         } else {
             INSTALLED_HWND.store(0, Ordering::Release);
         }
@@ -15743,7 +15828,9 @@ mod win_ipc {
         let hwnd = INSTALLED_HWND.swap(0, Ordering::AcqRel);
         let prev = PREV_WNDPROC.swap(0, Ordering::AcqRel);
         if hwnd != 0 && prev != 0 {
+            let prop_w = crate::storage::to_wide_null(crate::storage::GUI_IPC_WINDOW_PROP);
             unsafe {
+                let _ = RemovePropW(hwnd as HWND, prop_w.as_ptr());
                 SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, prev);
             }
         }
@@ -15761,6 +15848,37 @@ mod win_ipc {
 
     pub fn take_data_changed() -> bool {
         DATA_CHANGED_PENDING.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn f13_slice1_win_ipc_deeplink_gating_and_queue_cap() {
+            let mut q = VecDeque::new();
+            assert!(!accept_deeplink_queue(
+                false,
+                &mut q,
+                DeepLinkTarget::Page("tasks".into()),
+            ));
+            assert!(q.is_empty());
+
+            for i in 0..16 {
+                assert!(accept_deeplink_queue(
+                    true,
+                    &mut q,
+                    DeepLinkTarget::Page(format!("p{i}")),
+                ));
+            }
+            assert_eq!(q.len(), 16);
+            assert!(!accept_deeplink_queue(
+                true,
+                &mut q,
+                DeepLinkTarget::Page("overflow".into()),
+            ));
+            assert_eq!(q.len(), 16);
+        }
     }
 }
 
@@ -20480,6 +20598,11 @@ mod close_policy_tests {
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.settings_ui.section, SettingsSection::Integrations);
 
+        app.meeting_ui.notes.push(crate::meeting::MeetingNote {
+            id: 42,
+            title: "Wave 3 Meeting".into(),
+            ..Default::default()
+        });
         app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Meeting("42".into()));
         assert_eq!(app.page, super::Page::Meetings);
         assert_eq!(app.meeting_ui.selected_meeting_id, Some(42));
@@ -26325,6 +26448,46 @@ mod close_policy_tests {
             lab_text.contains("Use active Built-in local AI"),
             "Prompt Lab dropdown must reflect active Built-in local AI: {lab_text}"
         );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn f13_slice1_deeplink_meeting_invalid_and_vibe_typed_input() {
+        let path = test_profile("f13_s1_dl");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Meeting("not_a_number".into()));
+        assert_eq!(app.page, super::Page::Meetings);
+        assert!(
+            app.meeting_ui.filter.is_empty(),
+            "non-numeric meeting deep link must not populate meeting_ui.filter"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("Invalid meeting ID")),
+            "expected toast for invalid meeting ID, got: {:?}",
+            app.toast
+        );
+
+        app.handle_deeplink_target(crate::deeplink::DeepLinkTarget::Meeting("999999".into()));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("was not found")),
+            "expected toast for missing meeting ID, got: {:?}",
+            app.toast
+        );
+
+        // Typing a valid folder in vibe_root_input and clicking Re-index workspaces adds it instead of ignoring it.
+        let ws_dir = path.join("ws_proj");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        app.settings_ui.vibe_root_input = ws_dir.to_string_lossy().into_owned();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::RefreshVibeIndex]);
+        assert_eq!(app.settings.vibe_coding_roots.len(), 1);
+        assert!(app.settings_ui.vibe_root_input.is_empty());
 
         remove_test_profile(&path);
     }

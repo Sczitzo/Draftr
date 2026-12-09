@@ -5020,7 +5020,7 @@ fn is_close_quote_boundary(prev: Option<char>, next: Option<char>) -> bool {
         })
 }
 
-fn is_inside_quotes_or_backticks(text: &str, cmd_start: usize, cmd_end: usize) -> bool {
+pub(crate) fn is_inside_quotes_or_backticks(text: &str, cmd_start: usize, cmd_end: usize) -> bool {
     let prefix = &text[..cmd_start];
     if prefix.chars().filter(|&c| c == '`').count() % 2 == 1
         || prefix.chars().filter(|&c| c == '"').count() % 2 == 1
@@ -5701,7 +5701,9 @@ pub(crate) fn collect_vocab_ranges(text: &str, vocabulary: &str) -> Vec<(usize, 
     collect_vocab_ranges_from_entries(text, &vocab_entries)
 }
 
-pub(crate) fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
+/// Collects byte spans for inline/fenced code, URLs, and emails (without `TECHNICAL` identifiers
+/// like `main.rs` or `snake_case`, which Vibe Coding intentionally resolves).
+pub(crate) fn collect_code_url_email_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges = inline_code_full_ranges(text);
     for m in FENCED_CODE.find_iter(text) {
         ranges.push((m.start(), m.end()));
@@ -5712,6 +5714,11 @@ pub(crate) fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
     for m in EMAIL_SPAN.find_iter(text) {
         ranges.push((m.start(), m.end()));
     }
+    ranges
+}
+
+pub(crate) fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = collect_code_url_email_ranges(text);
     for (s, e, val) in technical_literal_matches(text) {
         if !is_standard_dot_abbrev_with_dot(text, e, val) {
             ranges.push((s, e));
