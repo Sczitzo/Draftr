@@ -1,6 +1,6 @@
 /* Hallmark · shape: Workbench · genre: modern-minimal · theme: brand
- * paper: oklch(20% 0.04 252) · accent: oklch(71% 0.16 250) · display: Sora · body: Segoe UI · hero: Stage · nav: edge-aligned · footer: mast · signature: real Classic Blueprint live dictation capture + Lantern overlay
- * axes: dark/geometric-sans/chromatic-blue · posture: utility · contrast: pass · fold: pass · v2.0.0 */
+ * paper: oklch(19% 0.01 260) · accent: oklch(73% 0.14 55) · display: Sora · body: Segoe UI · hero: Stage · nav: edge-aligned · footer: mast · signature: Atelier Obsidian v1.16.0 live dictation + theme-synced Lantern
+ * axes: dark/geometric-sans/warm · posture: utility · contrast: pass · fold: pass · v2.0.0 */
 /* Hallmark · pre-emit critique: P9 H9 E9 S8 R9 V9 · weakest: S8, tightened section spacing so hero fits cleanly at 1280x800 */
 @import url("./tokens.css");
 @import url("./base.css");
@@ -166,6 +166,7 @@ body {
   border-radius: var(--radius-card);
   border: var(--rule-hair) solid var(--color-rule);
   background: var(--color-paper-2);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
 }
 
@@ -214,10 +215,11 @@ body {
 
 .lantern-figure {
   margin: 0;
-  padding: var(--space-lg);
+  padding: var(--space-md);
   border-radius: var(--radius-card);
   border: var(--rule-hair) solid var(--color-rule);
   background: var(--color-paper-2);
+  box-shadow: var(--shadow-card);
   display: flex;
   justify-content: center;
 }
@@ -246,6 +248,7 @@ body {
   border-radius: var(--radius-card);
   border: var(--rule-hair) solid var(--color-rule);
   background: var(--color-paper-2);
+  box-shadow: var(--shadow-card);
 }
 
 .compare-table {
@@ -321,6 +324,7 @@ body {
   border-radius: var(--radius-card);
   border: var(--rule-hair) solid var(--color-rule);
   background: var(--color-nav);
+  box-shadow: var(--shadow-card);
   color: var(--color-ink);
   font-family: var(--font-outlier);
   font-size: var(--text-sm);
