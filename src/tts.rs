@@ -1663,6 +1663,9 @@ pub struct TtsStreamHandle {
     buf: String,
     remaining_chars: usize,
     enabled: bool,
+    speaking: Option<Arc<AtomicBool>>,
+    active_gen: Option<Arc<AtomicU64>>,
+    my_gen: u64,
 }
 
 impl TtsStreamHandle {
@@ -1698,6 +1701,11 @@ impl TtsStreamHandle {
         self.remaining_chars = self.remaining_chars.saturating_sub(clipped.chars().count());
         if !clipped.is_empty() {
             if let Some(tx) = &self.tx {
+                if let (Some(speaking), Some(active_gen)) = (&self.speaking, &self.active_gen) {
+                    if active_gen.load(Ordering::Acquire) == self.my_gen {
+                        speaking.store(true, Ordering::Release);
+                    }
+                }
                 let _ = tx.send(clipped);
             }
         }
@@ -1872,6 +1880,9 @@ impl TtsSpeaker {
                 buf: String::new(),
                 remaining_chars: 0,
                 enabled: false,
+                speaking: None,
+                active_gen: None,
+                my_gen: 0,
             };
         }
 
@@ -1919,6 +1930,9 @@ impl TtsSpeaker {
                 buf: String::new(),
                 remaining_chars: 0,
                 enabled: false,
+                speaking: None,
+                active_gen: None,
+                my_gen: 0,
             };
         }
 
@@ -1927,6 +1941,9 @@ impl TtsSpeaker {
             buf: String::new(),
             remaining_chars: MAX_SPEECH_CHARS,
             enabled: true,
+            speaking: Some(self.speaking.clone()),
+            active_gen: Some(self.active_gen.clone()),
+            my_gen,
         }
     }
 
@@ -2655,11 +2672,9 @@ fn stream_elevenlabs_into_player_with_capture(
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(6))
-        .timeout_write(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(3))
+        .timeout(ELEVENLABS_TIMEOUT)
         .try_proxy_from_env(true)
         .build();
-    let deadline = std::time::Instant::now() + ELEVENLABS_TIMEOUT;
     let url = format!(
         "https://api.elevenlabs.io/v1/text-to-speech/{safe_voice_id}?output_format=pcm_24000"
     );
@@ -2691,12 +2706,6 @@ fn stream_elevenlabs_into_player_with_capture(
         if stop_flag.load(Ordering::Acquire) {
             return Ok(());
         }
-        if std::time::Instant::now() >= deadline {
-            return Err((
-                "ElevenLabs audio timed out before finishing".into(),
-                total_bytes > 0,
-            ));
-        }
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -2720,23 +2729,6 @@ fn stream_elevenlabs_into_player_with_capture(
                 if let Err(err) = player.push_pcm_24k(&chunk[..n]) {
                     return Err((err, total_bytes > n as u64));
                 }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if stop_flag.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err((
-                        "ElevenLabs audio timed out before finishing".into(),
-                        total_bytes > 0,
-                    ));
-                }
-                continue;
             }
             Err(_) => {
                 if stop_flag.load(Ordering::Acquire) {
@@ -3692,16 +3684,28 @@ mod tests {
     #[test]
     fn begin_stream_stays_not_speaking_until_first_sentence_arrives() {
         let tts = TtsSpeaker::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_cb = Arc::clone(&done);
         let opts = TtsVoiceOptions {
             use_elevenlabs: false,
-            use_zonos: false,
+            use_zonos: true,
+            zonos_url: "http://127.0.0.1:1".into(),
             cloud_enabled: false,
             ..Default::default()
         };
-        let handle = tts.begin_stream(opts, || {});
+        let mut handle = tts.begin_stream(opts, move || done_cb.store(true, Ordering::Release));
         assert!(
             !tts.is_speaking(),
             "begin_stream must stay not speaking while waiting for Vision AI tokens"
+        );
+        handle.send_sentence("Hello world.".into());
+        assert!(
+            tts.is_speaking(),
+            "sending the first sentence must synchronously flip is_speaking() on the caller thread"
+        );
+        assert!(
+            !done.load(Ordering::Acquire),
+            "on_done must not fire early when the first sentence is queued"
         );
         tts.stop();
         drop(handle);

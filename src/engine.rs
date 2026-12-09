@@ -4628,26 +4628,6 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     let spawn_res = std::thread::Builder::new()
                         .name("screen-assistant".into())
                         .spawn(move || {
-                            struct AssistantWorkerGuard {
-                                core: Arc<Core>,
-                                cancel: Arc<AtomicBool>,
-                            }
-                            impl Drop for AssistantWorkerGuard {
-                                fn drop(&mut self) {
-                                    {
-                                        let mut g = self
-                                            .core
-                                            .assistant_cancel
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.cancel)) {
-                                            *g = None;
-                                        }
-                                    }
-                                    std::sync::atomic::fence(Ordering::SeqCst);
-                                    try_clear_working_phase(&self.core);
-                                }
-                            }
                             let _guard = AssistantWorkerGuard {
                                 core: worker_core.clone(),
                                 cancel: Arc::clone(&worker_cancel),
@@ -7673,6 +7653,28 @@ fn process_command(
             "Command Mode — {outcome}. {secs:.1} s recognised in {speech_secs:.1} s, total {:.1} s.{restore_note}{warn_suffix}",
             t0.elapsed().as_secs_f32()
         ));
+    }
+}
+
+struct AssistantWorkerGuard {
+    core: Arc<Core>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for AssistantWorkerGuard {
+    fn drop(&mut self) {
+        {
+            let mut g = self
+                .core
+                .assistant_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.cancel)) {
+                *g = None;
+            }
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        try_clear_working_phase(&self.core);
     }
 }
 
@@ -14810,8 +14812,12 @@ mod tests {
         assert!(!core.assistant_active());
         assert!(core.can_reload_engine());
 
-        let cancel = Arc::new(AtomicBool::new(false));
-        *core.assistant_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        *core.assistant_cancel.lock().unwrap() = Some(Arc::clone(&cancel1));
+        let stale_guard = AssistantWorkerGuard {
+            core: core.clone(),
+            cancel: Arc::clone(&cancel1),
+        };
         core.set_phase(Phase::Working);
 
         assert!(core.assistant_active());
@@ -14824,12 +14830,25 @@ mod tests {
 
         // cancel_assistant_stream flips the atomic flag without prematurely clearing assistant_active().
         core.cancel_assistant_stream();
-        assert!(cancel.load(Ordering::Acquire));
+        assert!(cancel1.load(Ordering::Acquire));
         assert!(core.assistant_active(), "worker guard owns clearing assistant_cancel on drop");
 
-        // Dropping worker guard clears assistant_cancel and lets try_clear_working_phase restore Idle.
-        *core.assistant_cancel.lock().unwrap() = None;
-        try_clear_working_phase(&core);
+        // Installing a newer cancel token and dropping the stale guard must preserve the newer token.
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        *core.assistant_cancel.lock().unwrap() = Some(Arc::clone(&cancel2));
+        let active_guard = AssistantWorkerGuard {
+            core: core.clone(),
+            cancel: Arc::clone(&cancel2),
+        };
+        drop(stale_guard);
+        assert!(
+            core.assistant_active(),
+            "stale worker guard drop must not clear a newer worker's cancel token"
+        );
+        assert_eq!(core.phase(), Phase::Working);
+
+        // Dropping the current worker guard clears assistant_cancel and restores Phase::Idle.
+        drop(active_guard);
         assert!(!core.assistant_active());
         assert_eq!(core.phase(), Phase::Idle);
         assert!(core.can_reload_engine());

@@ -829,6 +829,7 @@ impl LiveManager {
     }
 
     pub fn stop_playback(&self) {
+        self.active_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(st) = self.state.lock() {
             if let Some(flag) = &st.current_stop {
                 flag.store(true, Ordering::Release);
@@ -1244,7 +1245,10 @@ fn run_single_turn(
 
     set_ws_read_timeout(ws, Some(Duration::from_millis(25)));
 
+    let mut question = String::new();
+    let mut answer = String::new();
     let mut cursor = 0usize;
+    let mut gate_checked = 0usize;
     let final_samples: Vec<f32> = loop {
         if cancel_flag.load(Ordering::Acquire) {
             return finish_and_send(LiveTurnResult::Canceled, !media_started);
@@ -1258,12 +1262,14 @@ fn run_single_turn(
         }
 
         let avail = tap.len_16k();
-        if !media_started
-            && avail >= SPEECH_GATE_MIN_SAMPLES
-            && crate::speech::peak_window_rms(&tap.range_16k(0, avail)) >= silence_rms
-        {
-            if let Err(e) = start_media(ws, &mut media_started) {
-                return finish_and_send(LiveTurnResult::FallbackError(e), false);
+        if !media_started && avail >= SPEECH_GATE_MIN_SAMPLES && avail > gate_checked {
+            let win_start = gate_checked.saturating_sub(1600);
+            let win = tap.range_16k(win_start, avail);
+            gate_checked = avail;
+            if crate::speech::peak_window_rms(&win) >= silence_rms {
+                if let Err(e) = start_media(ws, &mut media_started) {
+                    return finish_and_send(LiveTurnResult::FallbackError(e), false);
+                }
             }
         }
         if media_started && avail.saturating_sub(cursor) >= MIN_STREAM_SAMPLES {
@@ -1282,6 +1288,14 @@ fn run_single_turn(
             Ok(Some((false, evs))) => {
                 for ev in evs {
                     match ev {
+                        LiveServerEvent::InputTranscript(delta) => {
+                            push_capped_str(&mut question, &delta, MAX_LIVE_TRANSCRIPT_BYTES);
+                            on_progress(question.trim().to_owned(), answer.trim().to_owned());
+                        }
+                        LiveServerEvent::OutputTranscript(delta) => {
+                            push_capped_str(&mut answer, &delta, MAX_LIVE_TRANSCRIPT_BYTES);
+                            on_progress(question.trim().to_owned(), answer.trim().to_owned());
+                        }
                         LiveServerEvent::Error(err) => {
                             return finish_and_send(LiveTurnResult::FallbackError(err), false);
                         }
@@ -1312,8 +1326,6 @@ fn run_single_turn(
         return finish_and_send(LiveTurnResult::FallbackError(e), false);
     }
 
-    let mut question = String::new();
-    let mut answer = String::new();
     let mut received_pcm_bytes: usize = 0;
     let mut player = StreamingPcmPlayer::new(stop_flag.clone(), audio_enabled);
     let mut audio_started = false;
@@ -2565,6 +2577,97 @@ mod tests {
         }
         mgr2.shutdown();
 
+        let _ = server.join();
+    }
+
+    #[test]
+    fn hold_loop_preserves_early_input_transcript_and_stale_gen_cannot_clear_speaking() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _ = ws.read().unwrap();
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into())).unwrap();
+            // Emit real-time inputTranscription while client is still holding (before activityEnd).
+            ws.send(Message::Text(
+                json!({
+                    "serverContent": {
+                        "inputTranscription": {"text": "Early question part "}
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            loop {
+                let msg = ws.read().unwrap();
+                if let Message::Text(t) = msg {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["realtimeInput"]["activityEnd"].is_object() {
+                        break;
+                    }
+                }
+            }
+            ws.send(Message::Text(
+                json!({
+                    "serverContent": {
+                        "inputTranscription": {"text": "rest?"},
+                        "outputTranscription": {"text": "Full answer."},
+                        "turnComplete": true
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            let _ = ws.close(None);
+        });
+
+        let mgr = LiveManager::with_url(format!("ws://{addr}"), true);
+        let screen = CapturedScreen {
+            image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
+            mime_type: "image/jpeg",
+            scope_label: "Active window".into(),
+        };
+        let tail = vec![0.25_f32; 400];
+
+        mgr.start_turn(LiveTurnStart {
+            api_key: "test-key".into(),
+            model: String::new(),
+            voice: String::new(),
+            voice_hint: String::new(),
+            screenshot: screen,
+            tap: LiveTap::default(),
+            silence_rms: 0.008,
+            on_progress: Arc::new(|_, _| {}),
+            on_repaint: Arc::new(|| {}),
+        })
+        .unwrap();
+        // Hold long enough for the hold-loop `ws_read_events` to drain the early inputTranscription frame.
+        std::thread::sleep(Duration::from_millis(120));
+        let res = mgr.finish_turn(&tail, false);
+        assert_eq!(
+            res,
+            LiveTurnResult::Ok {
+                question: "Early question part rest?".into(),
+                answer: "Full answer.".into(),
+                model_label: format!("Gemini Live ({DEFAULT_GEMINI_LIVE_MODEL})"),
+                tts_note: None,
+            }
+        );
+
+        // Verify `stop_playback` bumps `active_gen` so stale turns cannot flip `speaking` back on.
+        let gen_before = mgr.active_gen.load(Ordering::Acquire);
+        mgr.stop_playback();
+        assert!(
+            mgr.active_gen.load(Ordering::Acquire) > gen_before,
+            "stop_playback must advance active_gen to guard against in-flight audio frames"
+        );
+
+        mgr.shutdown();
         let _ = server.join();
     }
 }

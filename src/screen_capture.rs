@@ -505,6 +505,7 @@ mod imp {
             let (pw_w, pw_h) = pw_rect
                 .dimensions()
                 .ok_or_else(|| "Active window capture area was empty.".to_owned())?;
+            super::checked_bgra_buffer_len(pw_w, pw_h)?;
             let pw_bmp = BitmapGuard::compatible(screen.hdc, pw_w as i32, pw_h as i32)?;
             let printed = {
                 let _selected = SelectedBitmapGuard::select(mem.hdc, pw_bmp.hbmp)?;
@@ -531,6 +532,7 @@ mod imp {
         let rgb = match captured_rgb {
             Some(rgb) => rgb,
             None => {
+                super::checked_bgra_buffer_len(width, height)?;
                 let bmp = BitmapGuard::compatible(screen.hdc, width as i32, height as i32)?;
                 let rop = bitblt_rop_for_scope(try_print_window);
                 let blt_ok = {

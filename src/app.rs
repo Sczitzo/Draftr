@@ -1329,6 +1329,7 @@ impl DraftrApp {
             self.settings_ui.section = SettingsSection::General;
             self.settings_ui.voice_modal = 0;
             self.settings_ui.screen_assistant_open = !self.settings.dictation_only;
+            self.settings_ui.zonos_paths_open = false;
             self.settings_ui.compact_nav_open = false;
             self.settings_ui.filter.clear();
         }
@@ -1340,6 +1341,7 @@ impl DraftrApp {
                 self.settings_ui.section = SettingsSection::General;
             }
             self.settings_ui.screen_assistant_open = false;
+            self.settings_ui.zonos_paths_open = false;
             self.settings_ui.compact_nav_open = false;
         }
         if self.page == Page::Style {
@@ -3529,6 +3531,7 @@ impl DraftrApp {
             self.scratchpad_transform = None;
             self.settings_ui.voice_modal = 0;
             self.settings_ui.screen_assistant_open = false;
+            self.settings_ui.zonos_paths_open = false;
             self.settings_ui.compact_nav_open = false;
             self.settings_ui.style_ui.exception_error = None;
             self.settings_ui.style_ui.exception_app_input.clear();
@@ -3612,6 +3615,7 @@ impl DraftrApp {
                 self.settings_ui.section = SettingsSection::General;
             }
             self.settings_ui.screen_assistant_open = false;
+            self.settings_ui.zonos_paths_open = false;
             self.settings_ui.compact_nav_open = false;
             self.settings_ui.style_ui.exception_error = None;
             self.settings_ui.style_ui.exception_app_input.clear();
@@ -3924,6 +3928,7 @@ impl DraftrApp {
                     self.settings_ui.section = section;
                     self.settings_ui.voice_modal = 0;
                     self.settings_ui.screen_assistant_open = false;
+                    self.settings_ui.zonos_paths_open = false;
                     self.settings_ui.compact_nav_open = false;
                     self.settings_ui.filter.clear();
                     self.switch_page(Page::Settings);
@@ -3933,6 +3938,7 @@ impl DraftrApp {
                     self.settings_ui.section = SettingsSection::General;
                     self.settings_ui.voice_modal = 0;
                     self.settings_ui.screen_assistant_open = !self.settings.dictation_only;
+                    self.settings_ui.zonos_paths_open = false;
                     self.settings_ui.compact_nav_open = false;
                     self.settings_ui.filter.clear();
                 }
@@ -7710,6 +7716,26 @@ impl DraftrApp {
         }
     }
 
+    fn reconcile_assistant_reply_streaming(&mut self) {
+        if self
+            .assistant_reply
+            .as_ref()
+            .is_some_and(|r| r.streaming)
+            && !self.core.assistant_active()
+            && self.snap.phase == Phase::Idle
+        {
+            if self
+                .assistant_reply
+                .as_ref()
+                .is_some_and(|r| r.answer.trim().is_empty() && r.error.is_none())
+            {
+                self.assistant_reply = None;
+            } else if let Some(reply) = self.assistant_reply.as_mut() {
+                reply.streaming = false;
+            }
+        }
+    }
+
     fn drain_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -8479,6 +8505,7 @@ impl DraftrApp {
             } else if voice_modal_open && !popup_open {
                 self.settings_ui.voice_modal = 0;
                 self.settings_ui.screen_assistant_open = false;
+                self.settings_ui.zonos_paths_open = false;
             } else if compact_settings_nav_open && !popup_open {
                 self.settings_ui.compact_nav_open = false;
             } else if self.file_import.active && !popup_open {
@@ -13455,6 +13482,7 @@ impl eframe::App for DraftrApp {
         self.poll_tone_comparison();
         let prev_history_len = self.history.len();
         self.drain_events();
+        self.reconcile_assistant_reply_streaming();
         self.poll_local_models_refresh(ctx);
         if self.history.len() > prev_history_len && self.checklist.mark_done("first_dictation") {
             self.checklist.sync_to_settings(&mut self.settings);
@@ -16096,6 +16124,42 @@ mod close_policy_tests {
         assert_eq!(app.settings_ui.section, SettingsSection::General);
         assert!(app.settings_ui.screen_assistant_open);
         assert!(app.settings_ui.filter.is_empty());
+
+        // Canceled/orphaned streaming Screen Assistant cards reconcile cleanly once Idle:
+        // empty-answer cards clear, and partial-answer cards unlock (`streaming = false`).
+        app.snap.phase = crate::engine::Phase::Idle;
+        app.assistant_reply = Some(crate::engine::AssistantReply {
+            question: "What is this?".into(),
+            answer: String::new(),
+            app_name: Some("Terminal".into()),
+            scope_label: "Active window".into(),
+            provider_label: "Gemini Live".into(),
+            tts_note: None,
+            error: None,
+            streaming: true,
+        });
+        app.reconcile_assistant_reply_streaming();
+        assert!(
+            app.assistant_reply.is_none(),
+            "empty streaming card must clear once assistant is no longer active"
+        );
+
+        app.assistant_reply = Some(crate::engine::AssistantReply {
+            question: "What is this?".into(),
+            answer: "Partial streamed answer.".into(),
+            app_name: Some("Terminal".into()),
+            scope_label: "Active window".into(),
+            provider_label: "Gemini Live".into(),
+            tts_note: None,
+            error: None,
+            streaming: true,
+        });
+        app.reconcile_assistant_reply_streaming();
+        assert_eq!(
+            app.assistant_reply.as_ref().map(|r| r.streaming),
+            Some(false),
+            "partial streaming card must unlock Speak/Copy/To Lab once assistant stops"
+        );
 
         remove_test_profile(&path);
     }
@@ -19402,7 +19466,7 @@ mod close_policy_tests {
         assert_eq!(app.shell_status_badge(&p).0, "Working");
         app.snap.phase = Phase::Recording;
         assert_eq!(app.shell_status_badge(&p).0, "Listening");
-        app.snap.phase = Phase::Idle;
+        app.snap.phase = crate::engine::Phase::Idle;
         app.file_import.active = false;
 
         // Command Palette includes "Transcribe audio file…" in both Full Workspace and Dictation Only.
@@ -19497,7 +19561,7 @@ mod close_policy_tests {
             home_rec_texts.iter().any(|t| t == "Listening"),
             "Compact Home top bar must still show Listening when recording"
         );
-        app.snap.phase = Phase::Idle;
+        app.snap.phase = crate::engine::Phase::Idle;
         app.page = Page::Lab;
         let lab_ready_texts = collect_compact_texts(&mut app);
         assert!(
