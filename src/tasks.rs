@@ -12,6 +12,129 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const TASKS_FILENAME: &str = "tasks.json";
+/// Maximum standalone manual tasks allowed on creation (existing over-cap files load intact).
+pub const MAX_MANUAL_TASKS: usize = 2_000;
+/// Maximum task text length in Unicode scalar characters.
+pub const MAX_TASK_TEXT_CHARS: usize = 1_000;
+/// Maximum due-date label length in Unicode scalar characters.
+pub const MAX_TASK_DUE_CHARS: usize = 40;
+
+/// Due-date urgency classification for an open task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DueStatus {
+    None,
+    Overdue,
+    DueToday,
+    UpcomingIso,
+    Freeform,
+}
+
+/// Parse an exact strict `YYYY-MM-DD` calendar date, validating month and leap-year day bounds.
+pub fn parse_iso_date(raw: &str) -> Option<(i32, u32, u32)> {
+    let s = raw.trim();
+    if s.len() != 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let y: i32 = s[0..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) {
+        return None;
+    }
+    let max_day = crate::insights::days_in_month(y, m);
+    if d < 1 || d > max_day {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+fn looks_like_iso_attempt(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+/// Parse and normalize an optional due-date string against `today_ymd`:
+/// - empty -> `Ok(None)`
+/// - `"today"` -> `Ok(Some("YYYY-MM-DD"))`
+/// - `"tomorrow"` -> `Ok(Some("YYYY-MM-DD"))` (civil next day)
+/// - `"YYYY-MM-DD"` -> validated calendar date (rejects invalid dates like `2026-02-29` / `2026-13-01`)
+/// - short freeform label (`<= MAX_TASK_DUE_CHARS`, no control chars) -> `Ok(Some(trimmed))`
+pub fn parse_and_normalize_due_date(
+    raw: &str,
+    today_ymd: (i32, u32, u32),
+) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Due date cannot contain control characters.".into());
+    }
+    if trimmed.chars().count() > MAX_TASK_DUE_CHARS {
+        return Err(format!(
+            "Due date must be at most {MAX_TASK_DUE_CHARS} characters."
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "today" {
+        return Ok(Some(format!(
+            "{:04}-{:02}-{:02}",
+            today_ymd.0, today_ymd.1, today_ymd.2
+        )));
+    }
+    if lower == "tomorrow" {
+        let next_days = crate::insights::days_from_civil(today_ymd.0, today_ymd.1, today_ymd.2) + 1;
+        let (y, m, d) = crate::insights::civil_from_days(next_days);
+        return Ok(Some(format!("{y:04}-{m:02}-{d:02}")));
+    }
+    if looks_like_iso_attempt(trimmed) {
+        if let Some((y, m, d)) = parse_iso_date(trimmed) {
+            return Ok(Some(format!("{y:04}-{m:02}-{d:02}")));
+        }
+        return Err(format!(
+            "\"{trimmed}\" is not a valid calendar date. Use YYYY-MM-DD, \"today\", or \"tomorrow\"."
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Classify a task's due date against local `today_ymd`. Completed tasks always return `DueStatus::None`.
+pub fn classify_due_date(
+    due: Option<&str>,
+    done: bool,
+    today_ymd: (i32, u32, u32),
+) -> DueStatus {
+    if done {
+        return DueStatus::None;
+    }
+    let Some(raw) = due.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DueStatus::None;
+    };
+    if let Some((y, m, d)) = parse_iso_date(raw) {
+        match (y, m, d).cmp(&today_ymd) {
+            std::cmp::Ordering::Less => DueStatus::Overdue,
+            std::cmp::Ordering::Equal => DueStatus::DueToday,
+            std::cmp::Ordering::Greater => DueStatus::UpcomingIso,
+        }
+    } else {
+        DueStatus::Freeform
+    }
+}
 
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
@@ -116,7 +239,7 @@ fn meeting_completion_key(meeting_id: u64, item_index: usize) -> String {
 }
 
 impl TaskStore {
-    /// Add a new standalone manual task.
+    /// Add a new standalone manual task using current local calendar date for `"today"`/`"tomorrow"`.
     pub fn add_task(
         &mut self,
         text: &str,
@@ -124,17 +247,39 @@ impl TaskStore {
         due_date: Option<String>,
         now_unix: u64,
     ) -> Result<&StandaloneTask, String> {
+        self.add_task_at(text, priority, due_date, now_unix, storage::local_today_ymd())
+    }
+
+    /// Add a new standalone manual task with explicit `today_ymd` for deterministic date parsing.
+    pub fn add_task_at(
+        &mut self,
+        text: &str,
+        priority: TaskPriority,
+        due_date: Option<String>,
+        now_unix: u64,
+        today_ymd: (i32, u32, u32),
+    ) -> Result<&StandaloneTask, String> {
+        if self.tasks.len() >= MAX_MANUAL_TASKS {
+            return Err(format!(
+                "You can keep up to {MAX_MANUAL_TASKS} manual tasks. Clear completed tasks to add more."
+            ));
+        }
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err("Task text cannot be empty.".into());
         }
+        if trimmed.chars().count() > MAX_TASK_TEXT_CHARS {
+            return Err(format!(
+                "Task text must be at most {MAX_TASK_TEXT_CHARS} characters."
+            ));
+        }
+        let clean_due = match due_date {
+            Some(d) => parse_and_normalize_due_date(&d, today_ymd)?,
+            None => None,
+        };
         let max_id = self.tasks.iter().map(|t| t.id).max().unwrap_or(0);
         let id = self.next_id.max(max_id.saturating_add(1));
         self.next_id = id.saturating_add(1);
-
-        let clean_due = due_date
-            .map(|d| d.trim().to_owned())
-            .filter(|d| !d.is_empty());
 
         self.tasks.push(StandaloneTask {
             id,
@@ -151,6 +296,76 @@ impl TaskStore {
     #[cfg(test)]
     pub fn get(&self, id: u64) -> Option<&StandaloneTask> {
         self.tasks.iter().find(|t| t.id == id)
+    }
+
+    pub fn update_task(
+        &mut self,
+        id: u64,
+        text: &str,
+        due_date: Option<String>,
+        today_ymd: (i32, u32, u32),
+    ) -> Result<(), String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("Task text cannot be empty.".into());
+        }
+        let existing_len = self
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.text.chars().count())
+            .ok_or_else(|| "Task not found.".to_owned())?;
+        let next_len = trimmed.chars().count();
+        if next_len > MAX_TASK_TEXT_CHARS && next_len > existing_len {
+            return Err(format!(
+                "Task text must be at most {MAX_TASK_TEXT_CHARS} characters."
+            ));
+        }
+        let clean_due = match due_date {
+            Some(d) => parse_and_normalize_due_date(&d, today_ymd)?,
+            None => None,
+        };
+        let task = self.tasks.iter_mut().find(|t| t.id == id).expect("checked above");
+        task.text = trimmed.to_owned();
+        task.due_date = clean_due;
+        Ok(())
+    }
+
+    /// Remove all completed manual tasks and return them for 1-step Undo.
+    pub fn take_completed_manual(&mut self) -> Vec<StandaloneTask> {
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.tasks.len());
+        for task in self.tasks.drain(..) {
+            if task.done {
+                removed.push(task);
+            } else {
+                kept.push(task);
+            }
+        }
+        self.tasks = kept;
+        removed
+    }
+
+    /// Restore a previously deleted standalone task (bumping ID only if claimed externally).
+    pub fn restore_task(&mut self, mut task: StandaloneTask) -> u64 {
+        if task.id == 0 || self.tasks.iter().any(|t| t.id == task.id) {
+            let max_id = self.tasks.iter().map(|t| t.id).max().unwrap_or(0);
+            let id = self.next_id.max(max_id.saturating_add(1));
+            self.next_id = id.saturating_add(1);
+            task.id = id;
+        } else {
+            self.next_id = self.next_id.max(task.id.saturating_add(1));
+        }
+        let id = task.id;
+        self.tasks.push(task);
+        id
+    }
+
+    /// Restore multiple previously cleared manual tasks (for 1-step Undo).
+    pub fn restore_tasks(&mut self, tasks: Vec<StandaloneTask>) {
+        for task in tasks {
+            let _ = self.restore_task(task);
+        }
     }
 
     pub fn toggle_standalone(&mut self, id: u64, now_unix: u64) -> Option<bool> {
@@ -209,22 +424,73 @@ pub struct UnifiedTask {
 }
 
 /// Aggregate standalone tasks, scratchpad Markdown checklists, and meeting action items
-/// into a single sorted list (open first, high priority first, newest first).
+/// into a single sorted list (open first, high priority first, due urgency, newest first).
 pub fn aggregate_tasks(
     store: &TaskStore,
     notes: &[ScratchNote],
     meetings: &[MeetingNote],
 ) -> Vec<UnifiedTask> {
-    aggregate_tasks_with_meeting_states(store, notes, meetings, None)
+    aggregate_tasks_at(store, notes, meetings, storage::local_today_ymd())
+}
+
+/// Like [`aggregate_tasks`], using an explicit local `today_ymd` for due-date sorting.
+pub fn aggregate_tasks_at(
+    store: &TaskStore,
+    notes: &[ScratchNote],
+    meetings: &[MeetingNote],
+    today_ymd: (i32, u32, u32),
+) -> Vec<UnifiedTask> {
+    aggregate_tasks_with_meeting_states_at(store, notes, meetings, None, today_ymd)
 }
 
 /// Like [`aggregate_tasks`], accepting optional external meeting completion vectors
 /// (`meeting_id -> Vec<bool>`) when stored alongside `MeetingNote`.
+#[allow(dead_code)]
 pub fn aggregate_tasks_with_meeting_states(
     store: &TaskStore,
     notes: &[ScratchNote],
     meetings: &[MeetingNote],
     meeting_done_map: Option<&HashMap<u64, Vec<bool>>>,
+) -> Vec<UnifiedTask> {
+    aggregate_tasks_with_meeting_states_at(
+        store,
+        notes,
+        meetings,
+        meeting_done_map,
+        storage::local_today_ymd(),
+    )
+}
+
+fn due_sort_key(task: &UnifiedTask, today_ymd: (i32, u32, u32)) -> (u8, (i32, u32, u32)) {
+    if task.done {
+        return (3, (9999, 12, 31));
+    }
+    match classify_due_date(task.due_date.as_deref(), false, today_ymd) {
+        DueStatus::Overdue => (
+            0,
+            task.due_date
+                .as_deref()
+                .and_then(parse_iso_date)
+                .unwrap_or((9999, 12, 31)),
+        ),
+        DueStatus::DueToday => (1, today_ymd),
+        DueStatus::UpcomingIso => (
+            2,
+            task.due_date
+                .as_deref()
+                .and_then(parse_iso_date)
+                .unwrap_or((9999, 12, 31)),
+        ),
+        DueStatus::Freeform | DueStatus::None => (3, (9999, 12, 31)),
+    }
+}
+
+pub fn aggregate_tasks_with_meeting_states_at(
+    store: &TaskStore,
+    notes: &[ScratchNote],
+    meetings: &[MeetingNote],
+    meeting_done_map: Option<&HashMap<u64, Vec<bool>>>,
+    today_ymd: (i32, u32, u32),
 ) -> Vec<UnifiedTask> {
     let mut out = Vec::new();
 
@@ -307,6 +573,7 @@ pub fn aggregate_tasks_with_meeting_states(
         a.done
             .cmp(&b.done)
             .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| due_sort_key(a, today_ymd).cmp(&due_sort_key(b, today_ymd)))
             .then_with(|| b.created_unix.cmp(&a.created_unix))
             .then_with(|| a.key.cmp(&b.key))
     });
@@ -416,16 +683,25 @@ pub fn load_tasks() -> TaskStore {
 }
 
 pub fn save_tasks(store: &TaskStore) -> std::io::Result<()> {
+    let _lock = storage::DataWriteLock::acquire()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
     save_tasks_to(&storage::data_dir().join(TASKS_FILENAME), store)
 }
 
-pub fn load_tasks_from(path: &Path) -> TaskStore {
+/// Strictly load tasks from `path`: missing/empty -> `Ok(Default)`, corrupt/I/O error -> `Err`.
+/// Never truncates over-cap stores on load.
+pub fn load_tasks_from_strict(path: &Path) -> Result<TaskStore, String> {
     let raw = match std::fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => s,
-        _ => return TaskStore::default(),
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TaskStore::default()),
+        Err(e) => return Err(format!("Could not read tasks.json: {e}")),
     };
+    if raw.trim().is_empty() {
+        return Ok(TaskStore::default());
+    }
     let mut store = if raw.trim_start().starts_with('[') {
-        let tasks: Vec<StandaloneTask> = serde_json::from_str(&raw).unwrap_or_default();
+        let tasks: Vec<StandaloneTask> = serde_json::from_str(&raw)
+            .map_err(|e| format!("tasks.json is invalid JSON: {e}"))?;
         let next_id = tasks.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1);
         TaskStore {
             schema_version: CURRENT_SCHEMA_VERSION,
@@ -434,11 +710,27 @@ pub fn load_tasks_from(path: &Path) -> TaskStore {
             meeting_completions: HashMap::new(),
         }
     } else {
-        serde_json::from_str::<TaskStore>(&raw).unwrap_or_default()
+        serde_json::from_str::<TaskStore>(&raw)
+            .map_err(|e| format!("tasks.json is invalid JSON: {e}"))?
     };
     let max_id = store.tasks.iter().map(|t| t.id).max().unwrap_or(0);
     store.next_id = store.next_id.max(max_id.saturating_add(1));
-    store
+    Ok(store)
+}
+
+pub fn load_tasks_from(path: &Path) -> TaskStore {
+    load_tasks_from_strict(path).unwrap_or_default()
+}
+
+pub fn mutate_tasks_locked<T>(
+    mutate: impl FnOnce(&mut TaskStore) -> Result<T, String>,
+) -> Result<(TaskStore, T), String> {
+    let _lock = storage::DataWriteLock::acquire()?;
+    let path = storage::data_dir().join(TASKS_FILENAME);
+    let mut store = load_tasks_from_strict(&path)?;
+    let out = mutate(&mut store)?;
+    save_tasks_to(&path, &store).map_err(|e| format!("Could not save tasks.json: {e}"))?;
+    Ok((store, out))
 }
 
 pub fn save_tasks_to(path: &Path, store: &TaskStore) -> std::io::Result<()> {
@@ -557,6 +849,122 @@ mod tests {
         save_tasks_to(&path, &task_store).unwrap();
         let loaded = load_tasks_from(&path);
         assert_eq!(loaded.tasks.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasks_caps_edit_clear_completed_and_local_due_date_classification() {
+        let dir = std::env::temp_dir().join(format!("draftr-tasks-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(TASKS_FILENAME);
+
+        // Strict loader: missing -> Ok(default), corrupt -> Err
+        assert!(load_tasks_from_strict(&path).unwrap().tasks.is_empty());
+        std::fs::write(&path, "{broken tasks").unwrap();
+        assert!(load_tasks_from_strict(&path).is_err());
+
+        // Due date parsing & normalization (including leap year & year rollover)
+        assert_eq!(
+            parse_and_normalize_due_date("today", (2026, 2, 28)).unwrap(),
+            Some("2026-02-28".into())
+        );
+        assert_eq!(
+            parse_and_normalize_due_date("Tomorrow", (2026, 2, 28)).unwrap(),
+            Some("2026-03-01".into())
+        );
+        assert_eq!(
+            parse_and_normalize_due_date("tomorrow", (2028, 2, 28)).unwrap(),
+            Some("2028-02-29".into())
+        );
+        assert_eq!(
+            parse_and_normalize_due_date("tomorrow", (2026, 12, 31)).unwrap(),
+            Some("2027-01-01".into())
+        );
+        assert!(parse_and_normalize_due_date("2026-02-29", (2026, 2, 1)).is_err());
+        assert!(parse_and_normalize_due_date("2026-02-31", (2026, 2, 1)).is_err());
+        assert!(parse_and_normalize_due_date("2026-13-01", (2026, 2, 1)).is_err());
+        assert_eq!(
+            parse_and_normalize_due_date("Friday", (2026, 2, 1)).unwrap(),
+            Some("Friday".into())
+        );
+        assert!(parse_and_normalize_due_date(&"d".repeat(MAX_TASK_DUE_CHARS + 1), (2026, 2, 1)).is_err());
+
+        let today = (2026, 12, 8);
+        assert_eq!(classify_due_date(Some("2026-12-07"), false, today), DueStatus::Overdue);
+        assert_eq!(classify_due_date(Some("2026-12-08"), false, today), DueStatus::DueToday);
+        assert_eq!(classify_due_date(Some("2026-12-10"), false, today), DueStatus::UpcomingIso);
+        assert_eq!(classify_due_date(Some("Friday"), false, today), DueStatus::Freeform);
+        // Completed tasks must NEVER show Overdue/DueToday alarms
+        assert_eq!(classify_due_date(Some("2026-12-07"), true, today), DueStatus::None);
+        assert_eq!(classify_due_date(Some("2026-12-08"), true, today), DueStatus::None);
+
+        // Sorting within same priority: Overdue -> DueToday -> UpcomingIso (asc) -> undated
+        let mut store = TaskStore::default();
+        let id_undated = store.add_task_at("Undated", TaskPriority::Normal, None, 900, today).unwrap().id;
+        let id_upcoming = store
+            .add_task_at("Upcoming", TaskPriority::Normal, Some("2026-12-12".into()), 800, today)
+            .unwrap()
+            .id;
+        let id_today = store
+            .add_task_at("Today", TaskPriority::Normal, Some("today".into()), 700, today)
+            .unwrap()
+            .id;
+        let id_overdue = store
+            .add_task_at("Overdue", TaskPriority::Normal, Some("2026-12-01".into()), 600, today)
+            .unwrap()
+            .id;
+
+        let sorted = aggregate_tasks_at(&store, &[], &[], today);
+        let keys: Vec<&str> = sorted.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                format!("manual:{id_overdue}"),
+                format!("manual:{id_today}"),
+                format!("manual:{id_upcoming}"),
+                format!("manual:{id_undated}"),
+            ]
+        );
+
+        // Edit task & reject > MAX_TASK_TEXT_CHARS
+        store
+            .update_task(id_undated, "Edited text", Some("tomorrow".into()), today)
+            .unwrap();
+        assert_eq!(store.get(id_undated).unwrap().text, "Edited text");
+        assert_eq!(store.get(id_undated).unwrap().due_date.as_deref(), Some("2026-12-09"));
+        assert!(store
+            .update_task(id_undated, &"z".repeat(MAX_TASK_TEXT_CHARS + 1), None, today)
+            .is_err());
+
+        // Clear completed manual tasks & Undo restore
+        store.toggle_standalone(id_overdue, 1000);
+        let cleared = store.take_completed_manual();
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].id, id_overdue);
+        assert!(store.get(id_overdue).is_none());
+        store.restore_tasks(cleared);
+        assert!(store.get(id_overdue).is_some());
+
+        // Non-truncating load for > MAX_MANUAL_TASKS on disk
+        let mut huge = TaskStore::default();
+        for i in 1..=(MAX_MANUAL_TASKS as u64 + 3) {
+            huge.tasks.push(StandaloneTask {
+                id: i,
+                text: format!("Task {i}"),
+                ..Default::default()
+            });
+        }
+        huge.next_id = MAX_MANUAL_TASKS as u64 + 4;
+        save_tasks_to(&path, &huge).unwrap();
+        let reloaded = load_tasks_from_strict(&path).unwrap();
+        assert_eq!(reloaded.tasks.len(), MAX_MANUAL_TASKS + 3);
+        assert_eq!(reloaded.tasks.last().unwrap().id, MAX_MANUAL_TASKS as u64 + 3);
+        assert!(reloaded
+            .clone()
+            .add_task_at("One more", TaskPriority::Normal, None, 2000, today)
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

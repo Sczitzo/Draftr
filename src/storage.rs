@@ -913,7 +913,12 @@ pub struct DataWriteLock {
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(not(windows))]
-    _guard: std::sync::MutexGuard<'static, ()>,
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(not(windows))]
+thread_local! {
+    static NON_WIN_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 impl DataWriteLock {
@@ -953,12 +958,26 @@ impl DataWriteLock {
         #[cfg(not(windows))]
         {
             static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-            let guard = LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let depth = NON_WIN_LOCK_DEPTH.with(|d| d.get());
+            let guard = if depth == 0 {
+                Some(
+                    LOCK.get_or_init(|| Mutex::new(()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                )
+            } else {
+                None
+            };
+            NON_WIN_LOCK_DEPTH.with(|d| d.set(depth.saturating_add(1)));
             Ok(Self { _guard: guard })
         }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for DataWriteLock {
+    fn drop(&mut self) {
+        NON_WIN_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
@@ -1791,6 +1810,46 @@ pub fn now_stamp() -> (String, u64) {
     {
         (format!("t+{unix}"), unix)
     }
+}
+
+/// Current local calendar date as `(year, month, day)`.
+pub fn local_today_ymd() -> (i32, u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut t = unsafe { std::mem::zeroed() };
+        unsafe { GetLocalTime(&mut t) };
+        (i32::from(t.wYear), u32::from(t.wMonth), u32::from(t.wDay))
+    }
+    #[cfg(not(windows))]
+    {
+        crate::insights::civil_from_days((now_unix() / 86_400) as i64)
+    }
+}
+
+/// Format a Unix timestamp in local time (`"YYYY-MM-DD HH:MM"`).
+pub fn format_local_unix_stamp(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "Saved snapshot".to_owned();
+    }
+    let (now_when, now_u) = now_stamp();
+    let offset = crate::insights::local_offset_secs_from(&now_when, now_u);
+    let adjusted = (unix_secs as i64).saturating_add(offset);
+    let days = adjusted.div_euclid(86_400);
+    let rem = adjusted.rem_euclid(86_400) as u64;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let (y, m, d) = crate::insights::civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
+/// Split a search query into non-empty lowercase tokens.
+pub(crate) fn query_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 #[cfg(test)]

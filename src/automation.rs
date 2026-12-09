@@ -427,7 +427,7 @@ pub fn mcp_tools_list() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "status": {"type": "string", "enum": ["open", "done", "all"]},
-                    "source": {"type": "string", "enum": ["all", "manual", "meeting", "scratch"]},
+                    "source": {"type": "string", "enum": ["all", "manual", "meeting", "meetings", "scratch", "scratchpad"]},
                     "query": {"type": "string"}
                 }
             }
@@ -601,15 +601,52 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 fn resolve_folder_id(folders: &FolderStore, folder_query: &str) -> String {
     let q = folder_query.trim();
+    let q_lower = q.to_lowercase();
     if let Some(f) = folders
         .folders
         .iter()
-        .find(|f| f.id.eq_ignore_ascii_case(q) || f.name.eq_ignore_ascii_case(q))
+        .find(|f| f.id.eq_ignore_ascii_case(q) || f.name.trim().to_lowercase() == q_lower)
     {
         f.id.clone()
     } else {
         q.to_owned()
     }
+}
+
+fn resolve_folder_id_for_scope(
+    folders: &FolderStore,
+    folder_query: &str,
+    scope: scratchpad::FolderScope,
+) -> Result<String, ToolError> {
+    let q = folder_query.trim();
+    if q.is_empty() || q == scratchpad::PINNED_FOLDER_SENTINEL {
+        return Err(ToolError::InvalidParams(format!(
+            "Invalid folder_id '{q}'."
+        )));
+    }
+    let q_lower = q.to_lowercase();
+    if let Some(f) = folders
+        .folders
+        .iter()
+        .find(|f| {
+            f.scope.matches(scope)
+                && (f.id.eq_ignore_ascii_case(q) || f.name.trim().to_lowercase() == q_lower)
+        })
+    {
+        return Ok(f.id.clone());
+    }
+    if folders
+        .folders
+        .iter()
+        .any(|f| f.id.eq_ignore_ascii_case(q) || f.name.trim().to_lowercase() == q_lower)
+    {
+        return Err(ToolError::InvalidParams(format!(
+            "Folder '{q}' is not available in Scratchpad."
+        )));
+    }
+    Err(ToolError::InvalidParams(format!(
+        "Folder '{q}' not found."
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,7 +1145,8 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
             let priority = parse_priority(opt_str(args, "priority")?)?;
             let due_date = opt_str(args, "due_date")?.map(ToOwned::to_owned);
 
-            let mut store = load_tasks_in(&ctx.data_dir);
+            let mut store = tasks::load_tasks_from_strict(&ctx.data_dir.join("tasks.json"))
+                .map_err(ToolError::Execution)?;
             let added = store
                 .add_task(text, priority, due_date, now_unix)
                 .map_err(ToolError::InvalidParams)?
@@ -1130,8 +1168,18 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
                 task_key.to_owned()
             };
 
-            let mut store = load_tasks_in(&ctx.data_dir);
-            let mut scratch = load_scratchpad_in(&ctx.data_dir);
+            let mut store = if normalized_key.starts_with("manual:") || normalized_key.starts_with("meeting:") {
+                tasks::load_tasks_from_strict(&ctx.data_dir.join("tasks.json"))
+                    .map_err(ToolError::Execution)?
+            } else {
+                load_tasks_in(&ctx.data_dir)
+            };
+            let mut scratch = if normalized_key.starts_with("scratch:") {
+                scratchpad::load_scratchpad_from_strict(&ctx.data_dir.join("scratchpad.json"))
+                    .map_err(ToolError::Execution)?
+            } else {
+                load_scratchpad_in(&ctx.data_dir)
+            };
             let mut meetings = if normalized_key.starts_with("meeting:") {
                 meeting::load_meetings_from_strict(&ctx.data_dir.join("meetings.json"))
                     .map_err(ToolError::Execution)?
@@ -1261,13 +1309,24 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
                 .filter(|s| !s.is_empty());
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
-            let folders = load_folders_in(&ctx.data_dir);
-            let folder_id = folder_param.map(|f| resolve_folder_id(&folders, f));
+            let folders = scratchpad::load_folders_from_strict(&ctx.data_dir.join("folders.json"))
+                .map_err(ToolError::Execution)?;
+            let folder_id = match folder_param {
+                Some(f) => Some(resolve_folder_id_for_scope(
+                    &folders,
+                    f,
+                    scratchpad::FolderScope::Scratchpad,
+                )?),
+                None => None,
+            };
             let now_unix = storage::now_unix();
 
-            let mut store = load_scratchpad_in(&ctx.data_dir);
+            let mut store =
+                scratchpad::load_scratchpad_from_strict(&ctx.data_dir.join("scratchpad.json"))
+                    .map_err(ToolError::Execution)?;
             let note = store
-                .create_note(title, body, folder_id, &ctx.caller_source, now_unix)
+                .try_create_note(title, body, folder_id, &ctx.caller_source, now_unix)
+                .map_err(ToolError::InvalidParams)?
                 .clone();
             save_scratchpad_in(&ctx.data_dir, &store)?;
             maybe_notify_gui(ctx);
@@ -2416,6 +2475,79 @@ mod tests {
         assert!(reloaded_dict.migrated_vocab);
         let reloaded_settings = storage::load_settings_from_strict(&dir.join("settings.json")).unwrap();
         assert_eq!(reloaded_settings.vocab, "FreshTerm");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn automation_strict_writes_and_folder_scope_validation_for_scratchpad_and_tasks() {
+        let dir = temp_data_dir("strict-scratch-tasks");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        // 1. Corrupt tasks.json fails closed without overwriting file
+        let tasks_path = dir.join("tasks.json");
+        std::fs::write(&tasks_path, "{corrupt tasks").unwrap();
+        let err = execute_tool(
+            &ctx,
+            "manage_task",
+            &json!({"action": "add", "text": "Should fail"}),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolError::Execution(_)));
+        assert_eq!(std::fs::read_to_string(&tasks_path).unwrap(), "{corrupt tasks");
+        let _ = std::fs::remove_file(&tasks_path);
+
+        // 2. Corrupt scratchpad.json fails closed without overwriting file
+        let scratch_path = dir.join("scratchpad.json");
+        std::fs::write(&scratch_path, "{corrupt scratchpad").unwrap();
+        let err_s = execute_tool(
+            &ctx,
+            "scratchpad",
+            &json!({"action": "add", "title": "Hi", "body": "Body"}),
+        )
+        .unwrap_err();
+        assert!(matches!(err_s, ToolError::Execution(_)));
+        assert_eq!(
+            std::fs::read_to_string(&scratch_path).unwrap(),
+            "{corrupt scratchpad"
+        );
+        let _ = std::fs::remove_file(&scratch_path);
+
+        // 3. Scratchpad add rejects "__pinned__", nonexistent folder, and Meetings-only folder
+        let mut folders = FolderStore::default();
+        let m_only = folders
+            .create_folder("Standups", scratchpad::FolderScope::Meetings, 0)
+            .unwrap()
+            .id
+            .clone();
+        let s_only = folders
+            .create_folder("Ideas", scratchpad::FolderScope::Scratchpad, 1)
+            .unwrap()
+            .id
+            .clone();
+        scratchpad::save_folders_to(&dir.join("folders.json"), &folders).unwrap();
+
+        for bad_folder in ["__pinned__", "nonexistent-folder", m_only.as_str()] {
+            let err_f = execute_tool(
+                &ctx,
+                "scratchpad",
+                &json!({"action": "add", "title": "Note", "body": "Text", "folder_id": bad_folder}),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err_f, ToolError::InvalidParams(_)),
+                "expected InvalidParams for folder '{bad_folder}', got {err_f:?}"
+            );
+        }
+
+        // Valid Scratchpad-scoped folder succeeds by name or ID
+        let ok = execute_tool(
+            &ctx,
+            "scratchpad",
+            &json!({"action": "add", "title": "Note", "body": "Text", "folder_id": "Ideas"}),
+        )
+        .unwrap();
+        assert_eq!(ok["note"]["folder_id"], s_only);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

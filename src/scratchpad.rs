@@ -10,10 +10,22 @@ use std::path::Path;
 
 const FOLDERS_FILENAME: &str = "folders.json";
 const SCRATCHPAD_FILENAME: &str = "scratchpad.json";
+/// Sentinel UI filter value for "Pinned" that must never be persisted as a real `folder_id`.
+pub const PINNED_FOLDER_SENTINEL: &str = "__pinned__";
 /// Maximum version history snapshots kept per note.
 pub const MAX_NOTE_VERSIONS: usize = 20;
-/// Number of WCAG-AA theme palette slots available for folder color dots (`0..4`).
-pub const FOLDER_COLOR_SLOTS: u8 = 4;
+/// Maximum cumulative bytes across all saved version snapshots on a single note.
+pub const MAX_NOTE_VERSIONS_TOTAL_BYTES: usize = 256 * 1024;
+/// Maximum Scratchpad notes allowed on creation (existing over-cap files load intact).
+pub const MAX_SCRATCHPAD_NOTES: usize = 500;
+/// Maximum Scratchpad note title length in Unicode scalar characters.
+pub const MAX_NOTE_TITLE_CHARS: usize = 200;
+/// Maximum Scratchpad note body length in UTF-8 bytes (`256 KiB`).
+pub const MAX_NOTE_BODY_BYTES: usize = 256 * 1024;
+/// Maximum folders allowed on creation (existing over-cap files load intact).
+pub const MAX_FOLDERS: usize = 100;
+/// Number of WCAG-AA theme palette slots available for folder color dots (`0..5`).
+pub const FOLDER_COLOR_SLOTS: u8 = 5;
 
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
@@ -74,6 +86,9 @@ impl FolderStore {
         scope: FolderScope,
         color_slot: u8,
     ) -> Result<&Folder, String> {
+        if self.folders.len() >= MAX_FOLDERS {
+            return Err(format!("You can create up to {MAX_FOLDERS} folders."));
+        }
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("Folder name cannot be empty.".into());
@@ -81,10 +96,11 @@ impl FolderStore {
         if trimmed.chars().count() > 64 {
             return Err("Folder name must be at most 64 characters.".into());
         }
+        let lower = trimmed.to_lowercase();
         if self
             .folders
             .iter()
-            .any(|f| f.name.eq_ignore_ascii_case(trimmed) && f.scope.matches(scope))
+            .any(|f| f.name.trim().to_lowercase() == lower && f.scope.matches(scope))
         {
             return Err(format!("A folder named \"{trimmed}\" already exists."));
         }
@@ -120,11 +136,69 @@ impl FolderStore {
         if trimmed.chars().count() > 64 {
             return Err("Folder name must be at most 64 characters.".into());
         }
-        let Some(folder) = self.folders.iter_mut().find(|f| f.id == id) else {
+        let Some(scope) = self.folders.iter().find(|f| f.id == id).map(|f| f.scope) else {
             return Err("Folder not found.".into());
         };
+        let lower = trimmed.to_lowercase();
+        if self
+            .folders
+            .iter()
+            .any(|f| f.id != id && f.name.trim().to_lowercase() == lower && f.scope.matches(scope))
+        {
+            return Err(format!("A folder named \"{trimmed}\" already exists."));
+        }
+        let folder = self.folders.iter_mut().find(|f| f.id == id).expect("checked above");
         folder.name = trimmed.to_owned();
         Ok(())
+    }
+
+    pub fn set_folder_scope(&mut self, id: &str, new_scope: FolderScope) -> Result<(), String> {
+        let Some((name_lower, name_display)) = self
+            .folders
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| (f.name.trim().to_lowercase(), f.name.trim().to_owned()))
+        else {
+            return Err("Folder not found.".into());
+        };
+        if self.folders.iter().any(|f| {
+            f.id != id
+                && f.name.trim().to_lowercase() == name_lower
+                && f.scope.matches(new_scope)
+        }) {
+            return Err(format!(
+                "Another folder named \"{name_display}\" already exists in that scope."
+            ));
+        }
+        let folder = self.folders.iter_mut().find(|f| f.id == id).expect("checked above");
+        folder.scope = new_scope;
+        Ok(())
+    }
+
+    /// Restore a previously deleted folder (for 1-step Undo), validating name collisions.
+    pub fn restore_folder(&mut self, mut folder: Folder) -> Result<String, String> {
+        let trimmed = folder.name.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("Folder name cannot be empty.".into());
+        }
+        let lower = trimmed.to_lowercase();
+        if self
+            .folders
+            .iter()
+            .any(|f| f.name.trim().to_lowercase() == lower && f.scope.matches(folder.scope))
+        {
+            return Err(format!("A folder named \"{trimmed}\" already exists."));
+        }
+        folder.name = trimmed;
+        folder.color_slot %= FOLDER_COLOR_SLOTS;
+        if folder.id.trim().is_empty() || self.folders.iter().any(|f| f.id == folder.id) {
+            let seq = self.next_seq.max(self.folders.len() as u64 + 1);
+            self.next_seq = seq.saturating_add(1);
+            folder.id = format!("folder-{seq}");
+        }
+        let id = folder.id.clone();
+        self.folders.push(folder);
+        Ok(id)
     }
 
     pub fn delete_folder(&mut self, id: &str) -> bool {
@@ -165,29 +239,53 @@ pub fn load_folders() -> FolderStore {
 }
 
 pub fn save_folders(store: &FolderStore) -> std::io::Result<()> {
+    let _lock = storage::DataWriteLock::acquire()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
     save_folders_to(&storage::data_dir().join(FOLDERS_FILENAME), store)
 }
 
-pub fn load_folders_from(path: &Path) -> FolderStore {
+/// Strictly load folders from `path`: missing/empty -> `Ok(Default)`, corrupt/I/O error -> `Err`.
+pub fn load_folders_from_strict(path: &Path) -> Result<FolderStore, String> {
     let raw = match std::fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => s,
-        _ => return FolderStore::default(),
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FolderStore::default()),
+        Err(e) => return Err(format!("Could not read folders.json: {e}")),
     };
+    if raw.trim().is_empty() {
+        return Ok(FolderStore::default());
+    }
     let mut store = if raw.trim_start().starts_with('[') {
-        let folders: Vec<Folder> = serde_json::from_str(&raw).unwrap_or_default();
+        let folders: Vec<Folder> = serde_json::from_str(&raw)
+            .map_err(|e| format!("folders.json is invalid JSON: {e}"))?;
         FolderStore {
             schema_version: CURRENT_SCHEMA_VERSION,
             next_seq: folders.len() as u64 + 1,
             folders,
         }
     } else {
-        serde_json::from_str::<FolderStore>(&raw).unwrap_or_default()
+        serde_json::from_str::<FolderStore>(&raw)
+            .map_err(|e| format!("folders.json is invalid JSON: {e}"))?
     };
     for f in &mut store.folders {
         f.color_slot %= FOLDER_COLOR_SLOTS;
     }
     store.next_seq = store.next_seq.max(store.folders.len() as u64 + 1);
-    store
+    Ok(store)
+}
+
+pub fn load_folders_from(path: &Path) -> FolderStore {
+    load_folders_from_strict(path).unwrap_or_default()
+}
+
+pub fn mutate_folders_locked<T>(
+    mutate: impl FnOnce(&mut FolderStore) -> Result<T, String>,
+) -> Result<(FolderStore, T), String> {
+    let _lock = storage::DataWriteLock::acquire()?;
+    let path = storage::data_dir().join(FOLDERS_FILENAME);
+    let mut store = load_folders_from_strict(&path)?;
+    let out = mutate(&mut store)?;
+    save_folders_to(&path, &store).map_err(|e| format!("Could not save folders.json: {e}"))?;
+    Ok((store, out))
 }
 
 pub fn save_folders_to(path: &Path, store: &FolderStore) -> std::io::Result<()> {
@@ -252,10 +350,35 @@ impl Default for ScratchpadStore {
     }
 }
 
+impl ScratchNote {
+    /// Human-readable display title (`"Untitled note"` when raw `title` is empty).
+    pub fn display_title(&self) -> &str {
+        let t = self.title.trim();
+        if t.is_empty() {
+            "Untitled note"
+        } else {
+            t
+        }
+    }
+}
+
+/// Sanitize a folder ID so the virtual `"__pinned__"` sentinel is never stored as a real folder.
+pub fn sanitize_folder_id(folder_id: Option<String>) -> Option<String> {
+    folder_id.and_then(|id| {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || trimmed == PINNED_FOLDER_SENTINEL {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
 /// Derive a clean fallback title from the first non-empty line of `body` (UTF-8 safe).
+/// Returns `""` when both `title` and `body` are empty so empty notes auto-title once body text is typed.
 pub fn derive_note_title(title: &str, body: &str) -> String {
     let t = title.trim();
-    if !t.is_empty() {
+    if !t.is_empty() && !(t.eq_ignore_ascii_case("Untitled note") && !body.trim().is_empty()) {
         return t.to_owned();
     }
     if let Some(first_line) = body.lines().map(str::trim).find(|l| !l.is_empty()) {
@@ -267,7 +390,28 @@ pub fn derive_note_title(title: &str, body: &str) -> String {
         }
         return truncated;
     }
-    "Untitled note".to_owned()
+    String::new()
+}
+
+/// Returns `true` iff `title` is a user-authored custom title distinct from the auto-derived first line.
+pub fn is_distinct_custom_title(title: &str, body: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Untitled note") {
+        return false;
+    }
+    trimmed != derive_note_title("", body)
+}
+
+fn trim_note_versions(versions: &mut Vec<NoteVersion>) {
+    if versions.len() > MAX_NOTE_VERSIONS {
+        let excess = versions.len() - MAX_NOTE_VERSIONS;
+        versions.drain(0..excess);
+    }
+    let mut total_bytes: usize = versions.iter().map(|v| v.title.len() + v.body.len()).sum();
+    while total_bytes > MAX_NOTE_VERSIONS_TOTAL_BYTES && !versions.is_empty() {
+        let removed = versions.remove(0);
+        total_bytes = total_bytes.saturating_sub(removed.title.len() + removed.body.len());
+    }
 }
 
 fn is_major_edit(old_body: &str, new_body: &str) -> bool {
@@ -281,6 +425,34 @@ fn is_major_edit(old_body: &str, new_body: &str) -> bool {
 }
 
 impl ScratchpadStore {
+    /// Create a new note with monotonic ID and validated caps (enforced on creation).
+    pub fn try_create_note(
+        &mut self,
+        title: &str,
+        body: &str,
+        folder_id: Option<String>,
+        source: &str,
+        now_unix: u64,
+    ) -> Result<&ScratchNote, String> {
+        if self.notes.len() >= MAX_SCRATCHPAD_NOTES {
+            return Err(format!(
+                "You can keep up to {MAX_SCRATCHPAD_NOTES} Scratchpad notes. Delete an older note to add more."
+            ));
+        }
+        if title.trim().chars().count() > MAX_NOTE_TITLE_CHARS {
+            return Err(format!(
+                "Note title must be at most {MAX_NOTE_TITLE_CHARS} characters."
+            ));
+        }
+        if body.len() > MAX_NOTE_BODY_BYTES {
+            return Err(format!(
+                "Note body exceeds the {} KB limit.",
+                MAX_NOTE_BODY_BYTES / 1024
+            ));
+        }
+        Ok(self.create_note(title, body, folder_id, source, now_unix))
+    }
+
     /// Create a new note with monotonic ID and return a reference to it.
     pub fn create_note(
         &mut self,
@@ -298,7 +470,7 @@ impl ScratchpadStore {
             id,
             title: derive_note_title(title, body),
             body: body.to_owned(),
-            folder_id,
+            folder_id: sanitize_folder_id(folder_id),
             pinned: false,
             created_unix: now_unix,
             updated_unix: now_unix,
@@ -313,12 +485,78 @@ impl ScratchpadStore {
         self.notes.last().expect("just pushed")
     }
 
+    /// Restore a previously deleted note (for 1-step Undo), bumping ID only on collision.
+    pub fn restore_note(&mut self, mut note: ScratchNote) -> u64 {
+        note.folder_id = sanitize_folder_id(note.folder_id);
+        if note.id == 0 || self.notes.iter().any(|n| n.id == note.id) {
+            let max_existing = self.notes.iter().map(|n| n.id).max().unwrap_or(0);
+            let id = self.next_id.max(max_existing.saturating_add(1));
+            self.next_id = id.saturating_add(1);
+            note.id = id;
+        } else {
+            self.next_id = self.next_id.max(note.id.saturating_add(1));
+        }
+        trim_note_versions(&mut note.versions);
+        let id = note.id;
+        self.notes.push(note);
+        id
+    }
+
     pub fn get(&self, id: u64) -> Option<&ScratchNote> {
         self.notes.iter().find(|n| n.id == id)
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut ScratchNote> {
         self.notes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// Validated note update supporting session-baseline snapshotting and non-truncating cap guards
+    /// (rejects net growth beyond `MAX_NOTE_BODY_BYTES`, while always allowing shrinking over-cap notes).
+    pub fn try_update_note(
+        &mut self,
+        id: u64,
+        new_title: &str,
+        new_body: &str,
+        snapshot_reason: Option<&str>,
+        baseline_body: Option<&str>,
+        now_unix: u64,
+    ) -> Result<bool, String> {
+        let Some(note) = self.notes.iter_mut().find(|n| n.id == id) else {
+            return Ok(false);
+        };
+        let title_chars = new_title.trim().chars().count();
+        if title_chars > MAX_NOTE_TITLE_CHARS && title_chars > note.title.chars().count() {
+            return Err(format!(
+                "Note title must be at most {MAX_NOTE_TITLE_CHARS} characters."
+            ));
+        }
+        if new_body.len() > MAX_NOTE_BODY_BYTES && new_body.len() > note.body.len() {
+            return Err(format!(
+                "Note body exceeds the {} KB limit.",
+                MAX_NOTE_BODY_BYTES / 1024
+            ));
+        }
+        let resolved_title = derive_note_title(new_title, new_body);
+        if note.title == resolved_title && note.body == new_body {
+            return Ok(true);
+        }
+        let compare_body = baseline_body.unwrap_or(note.body.as_str());
+        let should_snapshot = snapshot_reason.is_some() || is_major_edit(compare_body, new_body);
+        if should_snapshot && (!compare_body.trim().is_empty() || !note.title.trim().is_empty()) {
+            let reason = snapshot_reason.unwrap_or("major edit").to_owned();
+            let prev_saved = note.updated_unix.max(note.created_unix);
+            note.versions.push(NoteVersion {
+                saved_unix: prev_saved,
+                reason,
+                title: note.title.clone(),
+                body: compare_body.to_owned(),
+            });
+            trim_note_versions(&mut note.versions);
+        }
+        note.title = resolved_title;
+        note.body = new_body.to_owned();
+        note.updated_unix = now_unix;
+        Ok(true)
     }
 
     /// Update a note's title/body, automatically capturing a [`NoteVersion`] snapshot
@@ -332,32 +570,8 @@ impl ScratchpadStore {
         snapshot_reason: Option<&str>,
         now_unix: u64,
     ) -> bool {
-        let Some(note) = self.notes.iter_mut().find(|n| n.id == id) else {
-            return false;
-        };
-        let resolved_title = derive_note_title(new_title, new_body);
-        if note.title == resolved_title && note.body == new_body {
-            return true;
-        }
-        let should_snapshot = snapshot_reason.is_some() || is_major_edit(&note.body, new_body);
-        if should_snapshot && (!note.body.trim().is_empty() || !note.title.trim().is_empty()) {
-            let reason = snapshot_reason.unwrap_or("major edit").to_owned();
-            let prev_saved = note.updated_unix.max(note.created_unix);
-            note.versions.push(NoteVersion {
-                saved_unix: prev_saved,
-                reason,
-                title: note.title.clone(),
-                body: note.body.clone(),
-            });
-            if note.versions.len() > MAX_NOTE_VERSIONS {
-                let excess = note.versions.len() - MAX_NOTE_VERSIONS;
-                note.versions.drain(0..excess);
-            }
-        }
-        note.title = resolved_title;
-        note.body = new_body.to_owned();
-        note.updated_unix = now_unix;
-        true
+        self.try_update_note(id, new_title, new_body, snapshot_reason, None, now_unix)
+            .unwrap_or(false)
     }
 
     /// Restore a saved version snapshot (saving the current content first so nothing is lost).
@@ -374,10 +588,7 @@ impl ScratchpadStore {
             title: note.title.clone(),
             body: note.body.clone(),
         });
-        if note.versions.len() > MAX_NOTE_VERSIONS {
-            let excess = note.versions.len() - MAX_NOTE_VERSIONS;
-            note.versions.drain(0..excess);
-        }
+        trim_note_versions(&mut note.versions);
         note.title = target.title;
         note.body = target.body;
         note.updated_unix = now_unix;
@@ -400,7 +611,7 @@ impl ScratchpadStore {
         let Some(note) = self.notes.iter_mut().find(|n| n.id == id) else {
             return false;
         };
-        note.folder_id = folder_id;
+        note.folder_id = sanitize_folder_id(folder_id);
         true
     }
 
@@ -456,7 +667,7 @@ impl ScratchpadStore {
 pub fn export_markdown(note: &ScratchNote, folder_name: Option<&str>) -> String {
     let mut out = String::new();
     out.push_str("# ");
-    out.push_str(note.title.trim());
+    out.push_str(note.display_title());
     out.push('\n');
     if let Some(folder) = folder_name.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str(&format!("\n_Folder: {folder}_\n"));
@@ -556,16 +767,26 @@ pub fn load_scratchpad() -> ScratchpadStore {
 }
 
 pub fn save_scratchpad(store: &ScratchpadStore) -> std::io::Result<()> {
+    let _lock = storage::DataWriteLock::acquire()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
     save_scratchpad_to(&storage::data_dir().join(SCRATCHPAD_FILENAME), store)
 }
 
-pub fn load_scratchpad_from(path: &Path) -> ScratchpadStore {
+/// Strictly load scratchpad from `path`: missing/empty -> `Ok(Default)`, corrupt/I/O error -> `Err`.
+/// Heals legacy poisoned `"__pinned__"` folder IDs into `folder_id = None, pinned = true`.
+/// Never truncates over-cap stores on load.
+pub fn load_scratchpad_from_strict(path: &Path) -> Result<ScratchpadStore, String> {
     let raw = match std::fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => s,
-        _ => return ScratchpadStore::default(),
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScratchpadStore::default()),
+        Err(e) => return Err(format!("Could not read scratchpad.json: {e}")),
     };
+    if raw.trim().is_empty() {
+        return Ok(ScratchpadStore::default());
+    }
     let mut store = if raw.trim_start().starts_with('[') {
-        let notes: Vec<ScratchNote> = serde_json::from_str(&raw).unwrap_or_default();
+        let notes: Vec<ScratchNote> = serde_json::from_str(&raw)
+            .map_err(|e| format!("scratchpad.json is invalid JSON: {e}"))?;
         let next_id = notes.iter().map(|n| n.id).max().unwrap_or(0).saturating_add(1);
         ScratchpadStore {
             schema_version: CURRENT_SCHEMA_VERSION,
@@ -573,11 +794,35 @@ pub fn load_scratchpad_from(path: &Path) -> ScratchpadStore {
             notes,
         }
     } else {
-        serde_json::from_str::<ScratchpadStore>(&raw).unwrap_or_default()
+        serde_json::from_str::<ScratchpadStore>(&raw)
+            .map_err(|e| format!("scratchpad.json is invalid JSON: {e}"))?
     };
+    for note in &mut store.notes {
+        if note.folder_id.as_deref() == Some(PINNED_FOLDER_SENTINEL) {
+            note.folder_id = None;
+            note.pinned = true;
+        } else {
+            note.folder_id = sanitize_folder_id(note.folder_id.take());
+        }
+    }
     let max_id = store.notes.iter().map(|n| n.id).max().unwrap_or(0);
     store.next_id = store.next_id.max(max_id.saturating_add(1));
-    store
+    Ok(store)
+}
+
+pub fn load_scratchpad_from(path: &Path) -> ScratchpadStore {
+    load_scratchpad_from_strict(path).unwrap_or_default()
+}
+
+pub fn mutate_scratchpad_locked<T>(
+    mutate: impl FnOnce(&mut ScratchpadStore) -> Result<T, String>,
+) -> Result<(ScratchpadStore, T), String> {
+    let _lock = storage::DataWriteLock::acquire()?;
+    let path = storage::data_dir().join(SCRATCHPAD_FILENAME);
+    let mut store = load_scratchpad_from_strict(&path)?;
+    let out = mutate(&mut store)?;
+    save_scratchpad_to(&path, &store).map_err(|e| format!("Could not save scratchpad.json: {e}"))?;
+    Ok((store, out))
 }
 
 pub fn save_scratchpad_to(path: &Path, store: &ScratchpadStore) -> std::io::Result<()> {
@@ -605,8 +850,8 @@ mod tests {
         assert!(store.create_folder("engineering", FolderScope::Meetings, 0).is_err());
         assert!(store.create_folder("   ", FolderScope::Shared, 0).is_err());
 
-        // Color slot wraps into 0..4
-        assert_eq!(store.find(&f3).unwrap().color_slot, 3);
+        // Color slot wraps into 0..5 (7 % 5 == 2)
+        assert_eq!(store.find(&f3).unwrap().color_slot, 2);
 
         // Scope filtering includes Shared + matching scope
         assert_eq!(store.folders_for_scope(FolderScope::Meetings).len(), 2);
@@ -712,6 +957,143 @@ mod tests {
         assert!(done);
         assert_eq!(crlf_toggled, "Header\r\n- [x] first\r\n- [x] second\r\n");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_loaders_fail_closed_on_corrupt_json_and_heal_pinned_sentinel() {
+        let dir = std::env::temp_dir().join(format!("draftr-scratch-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let folders_path = dir.join(FOLDERS_FILENAME);
+        let scratch_path = dir.join(SCRATCHPAD_FILENAME);
+
+        // Missing files return Ok(Default)
+        assert!(load_folders_from_strict(&folders_path).unwrap().folders.is_empty());
+        assert!(load_scratchpad_from_strict(&scratch_path).unwrap().notes.is_empty());
+
+        // Corrupt files return Err without wiping
+        std::fs::write(&folders_path, "{broken folders").unwrap();
+        std::fs::write(&scratch_path, "{broken scratchpad").unwrap();
+        assert!(load_folders_from_strict(&folders_path).is_err());
+        assert!(load_scratchpad_from_strict(&scratch_path).is_err());
+
+        // Poisoned "__pinned__" folder_id on disk heals into folder_id: None, pinned: true
+        std::fs::write(
+            &scratch_path,
+            r#"{"schema_version":1,"next_id":2,"notes":[{"id":1,"title":"Poisoned","body":"hi","folder_id":"__pinned__","pinned":false}]}"#,
+        )
+        .unwrap();
+        let healed = load_scratchpad_from_strict(&scratch_path).unwrap();
+        assert_eq!(healed.notes.len(), 1);
+        assert_eq!(healed.notes[0].folder_id, None);
+        assert!(healed.notes[0].pinned);
+
+        // create_note and move_to_folder strip "__pinned__" sentinel
+        let mut store = ScratchpadStore::default();
+        let id = store
+            .create_note("Test", "Body", Some(PINNED_FOLDER_SENTINEL.into()), "manual", 10)
+            .id;
+        assert_eq!(store.get(id).unwrap().folder_id, None);
+        assert!(store.move_to_folder(id, Some(PINNED_FOLDER_SENTINEL.into())));
+        assert_eq!(store.get(id).unwrap().folder_id, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_color_slots_5_unicode_duplicates_and_scope_checks() {
+        assert_eq!(FOLDER_COLOR_SLOTS, 5);
+        let mut store = FolderStore::default();
+        let f_red = store.create_folder("Urgent", FolderScope::Scratchpad, 4).unwrap().id.clone();
+        assert_eq!(store.find(&f_red).unwrap().color_slot, 4);
+
+        let f_cafe = store.create_folder("Café", FolderScope::Scratchpad, 0).unwrap().id.clone();
+        // Unicode case-insensitive duplicate rejected on create
+        assert!(store.create_folder("CAFÉ", FolderScope::Scratchpad, 1).is_err());
+        // Distinct non-overlapping scope allowed
+        let f_meet = store.create_folder("CAFÉ", FolderScope::Meetings, 2).unwrap().id.clone();
+        // Promoting Scratchpad "Café" to Shared conflicts with Meetings "CAFÉ"
+        assert!(store.set_folder_scope(&f_cafe, FolderScope::Shared).is_err());
+        // Renaming own casing succeeds
+        assert!(store.rename_folder(&f_cafe, "café").is_ok());
+        // Renaming to another overlapping folder's name rejected
+        assert!(store.rename_folder(&f_cafe, "URGENT").is_err());
+        let _ = f_meet;
+
+        // Cap creation at MAX_FOLDERS (100) while preserving >100 loaded from disk
+        for i in 0..MAX_FOLDERS {
+            let _ = store.create_folder(&format!("Folder {i}"), FolderScope::Shared, 0);
+        }
+        assert_eq!(store.folders.len(), MAX_FOLDERS);
+        assert!(store.create_folder("Overflow Folder", FolderScope::Shared, 0).is_err());
+    }
+
+    #[test]
+    fn scratchpad_bounds_version_byte_cap_and_untitled_auto_derivation() {
+        let mut store = ScratchpadStore::default();
+        // Creating an empty note keeps raw title empty so editor shows placeholder and auto-derives from body
+        let id = store.try_create_note("", "", None, "manual", 100).unwrap().id;
+        assert_eq!(store.get(id).unwrap().title, "");
+        assert_eq!(store.get(id).unwrap().display_title(), "Untitled note");
+        assert!(!is_distinct_custom_title("", "First line"));
+        assert!(!is_distinct_custom_title("First line", "First line\nSecond"));
+        assert!(!is_distinct_custom_title("Untitled note", "First line"));
+        assert!(is_distinct_custom_title("My Custom Title", "First line"));
+
+        // Typing into an untitled note auto-derives title from line 1
+        assert!(store.try_update_note(id, "", "# Release Checklist\n- [ ] Test", None, None, 110).is_ok());
+        assert_eq!(store.get(id).unwrap().title, "Release Checklist");
+
+        // Session-baseline snapshotting avoids spamming snapshots on small edits vs baseline
+        let id2 = store.try_create_note("Session", "Initial twenty chars!!", None, "manual", 100).unwrap().id;
+        store.try_update_note(id2, "Session", "Initial twenty chars!! +5", None, Some("Initial twenty chars!!"), 101).unwrap();
+        assert_eq!(store.get(id2).unwrap().versions.len(), 0, "small 3-char delta vs baseline should not snapshot");
+
+        // Body byte cap enforced on net growth; cumulative version bytes bounded
+        let huge = "a".repeat(MAX_NOTE_BODY_BYTES + 1);
+        assert!(store.try_create_note("Huge", &huge, None, "manual", 200).is_err());
+
+        let big_chunk = "x".repeat(100_000);
+        let id3 = store.try_create_note("Big", &big_chunk, None, "manual", 200).unwrap().id;
+        for step in 0..6u64 {
+            let next = format!("{}{}", "y".repeat(90_000), step);
+            store
+                .try_update_note(id3, "Big", &next, Some("edit"), None, 201 + step)
+                .unwrap();
+        }
+        let ver_bytes: usize = store
+            .get(id3)
+            .unwrap()
+            .versions
+            .iter()
+            .map(|v| v.title.len() + v.body.len())
+            .sum();
+        assert!(
+            ver_bytes <= MAX_NOTE_VERSIONS_TOTAL_BYTES,
+            "cumulative version bytes {ver_bytes} exceeded {MAX_NOTE_VERSIONS_TOTAL_BYTES}"
+        );
+
+        // Existing over-cap file loads in full without truncating newest notes
+        let dir = std::env::temp_dir().join(format!("draftr-scratch-overcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SCRATCHPAD_FILENAME);
+        let mut big_store = ScratchpadStore::default();
+        for i in 1..=(MAX_SCRATCHPAD_NOTES as u64 + 5) {
+            big_store.notes.push(ScratchNote {
+                id: i,
+                title: format!("Note {i}"),
+                body: "b".into(),
+                ..Default::default()
+            });
+        }
+        big_store.next_id = MAX_SCRATCHPAD_NOTES as u64 + 6;
+        save_scratchpad_to(&path, &big_store).unwrap();
+        let loaded = load_scratchpad_from_strict(&path).unwrap();
+        assert_eq!(loaded.notes.len(), MAX_SCRATCHPAD_NOTES + 5);
+        assert_eq!(loaded.notes.last().unwrap().id, MAX_SCRATCHPAD_NOTES as u64 + 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

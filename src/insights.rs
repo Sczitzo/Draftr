@@ -1096,7 +1096,7 @@ fn vocab_row_from_acc(acc: VocabAcc) -> VocabTermRow {
     }
 }
 
-fn local_offset_secs_from(now_when: &str, now_unix: u64) -> i64 {
+pub(crate) fn local_offset_secs_from(now_when: &str, now_unix: u64) -> i64 {
     if now_unix == 0 {
         return 0;
     }

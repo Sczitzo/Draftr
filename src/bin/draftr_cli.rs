@@ -974,7 +974,18 @@ fn format_human(tool_name: &str, val: &Value) -> String {
                 let key = t["key"].as_str().unwrap_or("");
                 let text = t["text"].as_str().unwrap_or("");
                 let src = t["source_label"].as_str().unwrap_or("");
-                out.push_str(&format!("- [{mark}] {key}  {text}  ({src})\n"));
+                let prio_tag = match t["priority"].as_str() {
+                    Some("high") => " [HIGH]",
+                    Some("low") => " [LOW]",
+                    _ => "",
+                };
+                let due_tag = t["due_date"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|d| format!(" [due: {d}]"))
+                    .unwrap_or_default();
+                out.push_str(&format!("- [{mark}] {key}{prio_tag}  {text}{due_tag}  ({src})\n"));
             }
             out.trim_end().to_owned()
         }
@@ -1402,6 +1413,30 @@ mod cli_tests {
         let (code, _, _) = execute_cli(&sv(&["mcp-config", "unknown-client"]));
         assert_eq!(code, 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasks_list_plain_text_shows_priority_and_due_date() {
+        let dir = temp_dir("tasks-plain");
+        let dir_s = dir.to_string_lossy().into_owned();
+        let (code, _, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "tasks",
+            "add",
+            "Ship v1.17",
+            "--priority",
+            "high",
+            "--due",
+            "2026-12-20",
+        ]));
+        assert_eq!(code, 0, "err: {err}");
+        let (code, out, err) = execute_cli(&sv(&["--data-dir", &dir_s, "tasks", "list"]));
+        assert_eq!(code, 0, "err: {err}");
+        assert!(out.contains("[HIGH]"), "expected [HIGH] in: {out}");
+        assert!(out.contains("[due: 2026-12-20]"), "expected [due: 2026-12-20] in: {out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
