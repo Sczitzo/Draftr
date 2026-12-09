@@ -1030,6 +1030,7 @@ pub fn mutate_settings_locked(
 }
 
 pub const DATA_WRITE_LOCK_NAME: &str = "Local\\DraftrDataWriteLock";
+pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\DraftrSingleInstance";
 const LOCK_TIMEOUT_MS: u32 = 3_000;
 
 #[cfg(windows)]
@@ -1088,7 +1089,11 @@ pub(crate) fn is_verified_sibling_draftr_exe(own_exe: &Path, candidate_exe: &Pat
         return false;
     };
     let lower = fname.to_ascii_lowercase();
-    lower == "draftr.exe" || lower.starts_with("draftr.exe.old")
+    lower == "draftr.exe"
+        || lower == "draftr.exe.old"
+        || lower
+            .strip_prefix("draftr.exe.old.")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
 }
 
 /// Enumerates live (non-preview) Draftr GUI top-level windows verified by:
@@ -1179,21 +1184,27 @@ pub(crate) fn for_each_verified_draftr_gui_window<F: FnMut(isize) -> bool>(on_hw
     }
 }
 
-/// Returns `true` when the primary Draftr GUI single-instance mutex (`Local\ListenRsSingleInstance`)
-/// is currently held by a running Draftr window.
+/// Returns `true` when the named Win32 mutex currently exists in this session.
 #[cfg(windows)]
-pub(crate) fn is_gui_single_instance_running() -> bool {
+pub(crate) fn is_named_mutex_held(name: &str) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::OpenMutexW;
     const SYNCHRONIZE: u32 = 0x0010_0000;
-    let name = to_wide_null("Local\\ListenRsSingleInstance");
-    let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    let wide = to_wide_null(name);
+    let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr()) };
     if h.is_null() {
         false
     } else {
         unsafe { CloseHandle(h) };
         true
     }
+}
+
+/// Returns `true` when the primary Draftr GUI single-instance mutex (`Local\DraftrSingleInstance`)
+/// is currently held by a running Draftr window.
+#[cfg(windows)]
+pub(crate) fn is_gui_single_instance_running() -> bool {
+    is_named_mutex_held(SINGLE_INSTANCE_MUTEX_NAME)
 }
 
 #[cfg(not(windows))]
@@ -2872,10 +2883,29 @@ mod tests {
     fn f13_slice1_verified_sibling_exe_matching() {
         let own = Path::new(r"G:\Apps\Draftr\draftr-cli.exe");
         assert!(is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe")));
-        assert!(is_verified_sibling_draftr_exe(own, Path::new(r"\\?\G:\Apps\Draftr\draftr.exe.old.12345")));
+        assert!(is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe.old")));
+        assert!(is_verified_sibling_draftr_exe(own, Path::new(r"\\?\G:\Apps\Draftr\draftr.exe.old.12345.1")));
         assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"C:\Temp\Draftr.exe")));
         assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\explorer.exe")));
         assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe.evil.exe")));
+        assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe.old.evil.exe")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f13_review_single_instance_mutex_name_and_detection() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        assert_eq!(SINGLE_INSTANCE_MUTEX_NAME, "Local\\DraftrSingleInstance");
+        let unique = format!("Local\\DraftrTestMutexProbe_{}", std::process::id());
+        assert!(!is_named_mutex_held(&unique));
+        let wide = to_wide_null(&unique);
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        assert!(!h.is_null(), "CreateMutexW should succeed");
+        assert!(is_named_mutex_held(&unique));
+        unsafe { CloseHandle(h) };
+        assert!(!is_named_mutex_held(&unique));
     }
 
     #[test]

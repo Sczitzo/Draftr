@@ -237,6 +237,9 @@ fn flag_takes_subcommand_value(flag: &str) -> bool {
             | "--source"
             | "--priority"
             | "--due"
+            | "--due-date"
+            | "--key"
+            | "--task-key"
             | "--title"
             | "--body"
             | "--wrong"
@@ -1565,6 +1568,37 @@ mod cli_tests {
 
         // 5. USAGE must not advertise removed rich_html format.
         assert!(!USAGE.contains("rich_html"));
+
+        // 6. Alias value flags (--due-date, --key, --task-key) must not hijack their values as global flags.
+        let (code, out, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "tasks",
+            "toggle",
+            "--task-key",
+            "--help",
+        ]));
+        assert_eq!(code, 1, "unknown task-key '--help' should reach tasks toggle NotFound (exit 1), not print USAGE: out={out} err={err}");
+        assert!(err.contains("Task '--help' not found"), "expected task-not-found error, got: {err}");
+        assert!(!out.contains("USAGE:"), "--task-key --help was hijacked as global --help");
+
+        let (code, out, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "tasks",
+            "add",
+            "Review",
+            "--due-date",
+            "--json",
+        ]));
+        assert_eq!(code, 0, "tasks add with --due-date --json must succeed as human output: out={out} err={err}");
+        assert!(out.contains("Added task manual:"), "expected human add confirmation, got: {out}");
+        assert!(!out.trim_start().starts_with('{'), "--due-date --json was hijacked as global --json");
+        let (list_code, list_out, _) = execute_cli(&sv(&["--data-dir", &dir_s, "--json", "tasks", "list"]));
+        assert_eq!(list_code, 0);
+        assert!(list_out.contains(r#""due_date": "--json""#) || list_out.contains(r#""due_date":"--json""#), "due_date value '--json' should be stored literally: {list_out}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -455,9 +455,13 @@ pub(crate) struct LocalLlmStatus {
     pub(crate) last_error: Option<String>,
 }
 
+const VRAM_LEASE_ACTIVE_PREFIX: &str =
+    "Built-in local AI is already active in another Draftr process";
+
 #[cfg(windows)]
 fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -466,8 +470,12 @@ fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
         .create(true)
         .share_mode(0)
         .open(path)
-        .map_err(|_| {
-            "Built-in local AI is already active in another Draftr process (skipping duplicate GPU load).".to_owned()
+        .map_err(|e| {
+            if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                format!("{VRAM_LEASE_ACTIVE_PREFIX} (skipping duplicate GPU load).")
+            } else {
+                format!("could not open VRAM lease file ({}): {e}", path.display())
+            }
         })
 }
 
@@ -806,6 +814,10 @@ impl LocalLlmSupervisor {
             Err(vulkan_err) => {
                 if is_canceled() {
                     Err(STARTUP_CANCELED_ERR.to_owned())
+                } else if vulkan_err.starts_with(VRAM_LEASE_ACTIVE_PREFIX) {
+                    // Another Draftr process already holds the cross-process VRAM lease;
+                    // do not retry on CPU or emit a duplicated Vulkan+CPU failure message.
+                    Err(vulkan_err)
                 } else {
                     // Attempt 2: Automatic `--n-gpu-layers 0` CPU fallback if Vulkan startup fails.
                     spawn_attempt(true, &cancel_token).map_err(|cpu_err| {
@@ -1986,9 +1998,19 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&lock_path);
         let first = try_acquire_vram_lease_at(&lock_path).expect("first lease must succeed");
+        let conflict = try_acquire_vram_lease_at(&lock_path)
+            .expect_err("second concurrent owner must fail fast without spawning duplicate llama-server");
         assert!(
-            try_acquire_vram_lease_at(&lock_path).is_err(),
-            "second concurrent owner must fail fast without spawning duplicate llama-server"
+            conflict.starts_with(VRAM_LEASE_ACTIVE_PREFIX),
+            "sharing violation should report active-process lease error, got: {conflict}"
+        );
+        // Non-sharing-violation error (e.g., passing an existing directory path) must not be
+        // mislabeled as an active-process VRAM lease conflict.
+        let dir_err = try_acquire_vram_lease_at(&std::env::temp_dir())
+            .expect_err("opening a directory as lease file must fail");
+        assert!(
+            !dir_err.starts_with(VRAM_LEASE_ACTIVE_PREFIX),
+            "non-sharing error must not masquerade as VRAM lease conflict: {dir_err}"
         );
         drop(first);
         let second = try_acquire_vram_lease_at(&lock_path)

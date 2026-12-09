@@ -1,5 +1,12 @@
 //! Shared signed release manifest schema, canonical SemVer, PE/SHA-256 verification, and
 //! Ed25519 signature verification used by both `src/updater.rs` and `src/bin/draftr_sign.rs`.
+//!
+//! Dual-signature compatibility design:
+//! - `signature` signs `canonical_payload` (`listen-rs-update-v1\n...`), keeping `update-manifest.json`
+//!   100% backward-compatible with v1.16.0/v1.17.1 updaters that only parse the main `Draftr.exe` fields.
+//! - Optional `cli_*` fields are signed independently by `cli_signature` (`draftr-companion-v1\n...`),
+//!   and `src/updater.rs` enforces that `>= 1.18.0` releases include a signed companion `draftr-cli.exe`
+//!   whenever `draftr-cli.exe` is installed locally (preventing silent companion-CLI stripping).
 
 use base64::Engine;
 use ring::digest::{Context, SHA256};

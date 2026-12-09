@@ -2658,7 +2658,7 @@ mod imp {
     pub fn single_instance() -> bool {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
         use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE};
-        let name: Vec<u16> = "Local\\DraftrSingleInstance\0".encode_utf16().collect();
+        let name = crate::storage::to_wide_null(crate::storage::SINGLE_INSTANCE_MUTEX_NAME);
         let show_name: Vec<u16> = "Local\\DraftrShowWindow\0".encode_utf16().collect();
         unsafe {
             let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());

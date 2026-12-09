@@ -1081,6 +1081,9 @@ impl DraftrApp {
                 &storage::data_dir().join("settings.json"),
                 settings_read_only,
             );
+            if let Some(v) = opts.dictation_only {
+                settings.dictation_only = v;
+            }
             *core.settings.lock().unwrap() = settings.clone();
             cl
         };
@@ -1191,12 +1194,8 @@ impl DraftrApp {
                 &settings.last_seen_version,
                 updater::CURRENT_VERSION,
             );
-        if opts.is_fresh_install && !preview && settings.last_seen_version.is_empty() {
-            settings.last_seen_version = updater::CURRENT_VERSION.to_owned();
-        }
-        if !preview && settings.pending_first_gui_launch {
-            settings.pending_first_gui_launch = false;
-        }
+        let saved_baseline =
+            prepare_startup_settings_baseline(&mut settings, opts.is_fresh_install, preview);
         let pending_start_hidden = !preview
             && opts.hardware_trial.is_none()
             && !show_mode_picker
@@ -1212,7 +1211,7 @@ impl DraftrApp {
             installer: Arc::new(models::InstallManager::new()),
             benchmarker: Arc::new(models::BenchmarkManager::new()),
             updater,
-            saved: settings.clone(),
+            saved: saved_baseline,
             applied: Some((settings.theme, settings.zoom.to_bits())),
             last_layout: layout,
             last_min_size_key: None,
@@ -1413,6 +1412,10 @@ impl DraftrApp {
             if let Ok(target) = deeplink::parse_deeplink(&pending_uri) {
                 app.handle_deeplink_target(target);
             }
+        }
+        if !preview && !show_mode_picker && opts.hardware_trial.is_none() && app.settings != app.saved
+        {
+            app.persist();
         }
         app
     }
@@ -4048,13 +4051,15 @@ impl DraftrApp {
                 self.meeting_templates = meeting_qa::all_templates();
                 self.meeting_skills = meeting_qa::all_skills();
             }
+            let mut meeting_err: Option<String> = None;
             if is_live_dir || dir.join("meetings.json").exists() {
                 if let Err(e) = self.core.reload_meetings_from_disk(dir) {
                     let msg = format!("Could not reload meetings: {e}");
                     self.push_storage_warning(msg.clone());
-                    return Err(msg);
+                    meeting_err = Some(msg);
+                } else {
+                    self.sync_meetings_ui();
                 }
-                self.sync_meetings_ui();
             }
             if is_live_dir {
                 self.history = storage::load_history();
@@ -4064,6 +4069,9 @@ impl DraftrApp {
             self.refresh_unified_tasks();
             if is_live_dir {
                 self.refresh_insights_cache();
+            }
+            if let Some(msg) = meeting_err {
+                return Err(msg);
             }
         }
         Ok(())
@@ -15494,11 +15502,17 @@ impl eframe::App for DraftrApp {
                     self.handle_deeplink_target(target);
                 }
             }
+            let fresh_signal = win_ipc::take_data_changed();
             let due_retry = self
                 .data_changed_retry
                 .is_some_and(|(_, next_at)| Instant::now() >= next_at);
-            if win_ipc::take_data_changed() || due_retry {
-                let prev_attempt = self.data_changed_retry.map_or(0, |(a, _)| a);
+            if fresh_signal || due_retry {
+                const MAX_DATA_CHANGED_RETRIES: u8 = 8;
+                let prev_attempt = if fresh_signal {
+                    0
+                } else {
+                    self.data_changed_retry.map_or(0, |(a, _)| a)
+                };
                 match self.reload_external_stores() {
                     Ok(()) => {
                         self.data_changed_retry = None;
@@ -15510,22 +15524,29 @@ impl eframe::App for DraftrApp {
                             || msg.contains("is invalid JSON");
                         if !is_parse {
                             let next_attempt = prev_attempt.saturating_add(1);
-                            let delay_ms = match next_attempt {
-                                1 => 200,
-                                2 => 500,
-                                3 => 1500,
-                                _ => 5000,
-                            };
-                            if next_attempt == 3 {
+                            if next_attempt > MAX_DATA_CHANGED_RETRIES {
+                                self.data_changed_retry = None;
                                 self.push_storage_warning(format!(
-                                    "External sync paused while another process holds the data lock; retrying automatically ({msg})."
+                                    "External sync paused after repeated lock/read failures ({msg})."
                                 ));
+                            } else {
+                                let delay_ms = match next_attempt {
+                                    1 => 200,
+                                    2 => 500,
+                                    3 => 1500,
+                                    _ => 5000,
+                                };
+                                if next_attempt == 3 {
+                                    self.push_storage_warning(format!(
+                                        "External sync paused while another process holds the data lock; retrying automatically ({msg})."
+                                    ));
+                                }
+                                self.data_changed_retry = Some((
+                                    next_attempt,
+                                    Instant::now() + Duration::from_millis(delay_ms),
+                                ));
+                                ctx.request_repaint_after(Duration::from_millis(delay_ms));
                             }
-                            self.data_changed_retry = Some((
-                                next_attempt,
-                                Instant::now() + Duration::from_millis(delay_ms),
-                            ));
-                            ctx.request_repaint_after(Duration::from_millis(delay_ms));
                         } else {
                             self.data_changed_retry = None;
                         }
@@ -16800,10 +16821,29 @@ fn run_live_mcp_stdio_probe(exe: &std::path::Path) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    struct ChildKillGuard {
+        child: Arc<Mutex<std::process::Child>>,
+        done: Arc<AtomicBool>,
+    }
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Release);
+            if let Ok(mut guard) = self.child.lock() {
+                let _ = guard.kill();
+                let _ = guard.wait();
+            }
+        }
+    }
+
     let child = Arc::new(Mutex::new(
         cmd.spawn()
             .map_err(|e| format!("Could not launch {} mcp: {e}", exe.display()))?,
     ));
+    let done = Arc::new(AtomicBool::new(false));
+    let _child_guard = ChildKillGuard {
+        child: Arc::clone(&child),
+        done: Arc::clone(&done),
+    };
     let (mut stdin, stdout) = {
         let mut guard = child.lock().unwrap();
         let stdin = guard
@@ -16817,7 +16857,6 @@ fn run_live_mcp_stdio_probe(exe: &std::path::Path) -> Result<String, String> {
         (stdin, stdout)
     };
 
-    let done = Arc::new(AtomicBool::new(false));
     let done_bg = Arc::clone(&done);
     let child_bg = Arc::clone(&child);
     let _watchdog = std::thread::Builder::new()
@@ -16875,11 +16914,7 @@ fn run_live_mcp_stdio_probe(exe: &std::path::Path) -> Result<String, String> {
         }
     }
 
-    done.store(true, Ordering::Release);
-    if let Ok(mut guard) = child.lock() {
-        let _ = guard.kill();
-        let _ = guard.wait();
-    }
+    drop(_child_guard);
 
     if let Err(e) = write_res {
         return Err(format!("MCP stdio write failed: {e}"));
@@ -16889,6 +16924,24 @@ fn run_live_mcp_stdio_probe(exe: &std::path::Path) -> Result<String, String> {
     } else {
         Err("MCP stdio handshake timed out or returned unexpected tools.".into())
     }
+}
+
+/// Captures the pre-mutation `Settings` baseline BEFORE applying first-launch transitions
+/// (`last_seen_version` and clearing `pending_first_gui_launch`) so `persist_settings_rmw_at`'s
+/// 3-way JSON merge recognizes and persists both transitions to disk.
+pub(crate) fn prepare_startup_settings_baseline(
+    settings: &mut Settings,
+    is_fresh_install: bool,
+    preview: bool,
+) -> Settings {
+    let saved_baseline = settings.clone();
+    if is_fresh_install && !preview && settings.last_seen_version.is_empty() {
+        settings.last_seen_version = updater::CURRENT_VERSION.to_owned();
+    }
+    if !preview && settings.pending_first_gui_launch {
+        settings.pending_first_gui_launch = false;
+    }
+    saved_baseline
 }
 
 pub(crate) fn persist_settings_rmw_at(
@@ -17001,12 +17054,15 @@ pub(crate) fn reconcile_startup_stores_at_with_mode(
             || settings.checklist_completed != before_completed
             || settings.checklist_skipped != before_skipped)
     {
+        let caller_dictation_only = settings.dictation_only;
         let next_vocab = settings.vocab.clone();
         let mark_dict_or_snippet = settings
             .checklist_completed
             .iter()
             .any(|id| id == "dict_or_snippet")
             && !before_completed.iter().any(|id| id == "dict_or_snippet");
+        let clear_skipped_dict = before_skipped.iter().any(|id| id == "dict_or_snippet")
+            && !settings.checklist_skipped.iter().any(|id| id == "dict_or_snippet");
         let vocab_changed = settings.vocab != before_vocab;
         if let Ok(updated) = storage::mutate_settings_locked_at(settings_path, |disk| {
             if vocab_changed {
@@ -17017,8 +17073,12 @@ pub(crate) fn reconcile_startup_stores_at_with_mode(
             {
                 disk.checklist_completed.push("dict_or_snippet".into());
             }
+            if mark_dict_or_snippet || clear_skipped_dict {
+                disk.checklist_skipped.retain(|id| id != "dict_or_snippet");
+            }
         }) {
             *settings = updated;
+            settings.dictation_only = caller_dictation_only;
             checklist = SetupChecklist::from_settings(settings);
         }
     }
@@ -27020,6 +27080,93 @@ mod close_policy_tests {
             0,
             "SetVibeCodingEnabled(false) must clear vibe_index from RAM"
         );
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn f13_review_startup_baseline_reconcile_and_partial_reload_sync() {
+        let path = test_profile("f13_rev_startup_sync");
+        let settings_path = path.join("settings.json");
+
+        // 1. Pre-GUI CLI add_dict writes settings.json with pending_first_gui_launch=true & empty last_seen_version.
+        let mut cli_settings = Settings::default();
+        cli_settings.vocab = "Kubernetes".into();
+        cli_settings.pending_first_gui_launch = true;
+        cli_settings.last_seen_version.clear();
+        crate::storage::atomic_write(
+            &settings_path,
+            &serde_json::to_vec_pretty(&cli_settings).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = crate::storage::load_settings_with_outcome_from(&settings_path);
+        assert!(loaded.is_fresh_install, "pre-GUI CLI file must still count as fresh install");
+        let mut gui_settings = loaded.settings;
+        let mut gui_saved =
+            super::prepare_startup_settings_baseline(&mut gui_settings, loaded.is_fresh_install, false);
+        assert!(!gui_settings.pending_first_gui_launch);
+        assert_eq!(gui_settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert!(gui_saved.pending_first_gui_launch);
+
+        // Completing Mode Picker persists mode_chosen AND clears pending_first_gui_launch + writes last_seen_version.
+        gui_settings.mode_chosen = true;
+        super::persist_settings_rmw_at(&settings_path, &mut gui_settings, &mut gui_saved).unwrap();
+        let reloaded = crate::storage::load_settings_with_outcome_from(&settings_path);
+        assert!(!reloaded.is_fresh_install, "is_fresh_install must clear after first GUI save");
+        assert!(!reloaded.settings.pending_first_gui_launch);
+        assert_eq!(reloaded.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(reloaded.settings.vocab, "Kubernetes");
+
+        // 2. reconcile_startup_stores_at_with_mode clears checklist_skipped("dict_or_snippet") on disk
+        // and preserves caller's --dictation-only override.
+        let mut disk_skip = reloaded.settings.clone();
+        disk_skip.checklist_skipped.push("dict_or_snippet".into());
+        disk_skip.dictation_only = false;
+        crate::storage::atomic_write(
+            &settings_path,
+            &serde_json::to_vec_pretty(&disk_skip).unwrap(),
+        )
+        .unwrap();
+        let mut dict = crate::dictionary::DictionaryStore::default();
+        dict.migrated_vocab = true;
+        dict.entries.push(crate::dictionary::DictionaryEntry {
+            id: 1,
+            wrong: "k8s".into(),
+            right: "Kubernetes".into(),
+            ..Default::default()
+        });
+        let mut startup_s = disk_skip.clone();
+        startup_s.dictation_only = true;
+        let io_lock = std::sync::Mutex::new(());
+        let _ = super::reconcile_startup_stores_at_with_mode(
+            &mut dict,
+            &mut startup_s,
+            &io_lock,
+            &path.join("dictionary.json"),
+            &settings_path,
+            false,
+        );
+        assert!(startup_s.dictation_only, "caller --dictation-only override must not be clobbered");
+        let after_rec = crate::storage::load_settings_from_strict(&settings_path).unwrap();
+        assert!(
+            !after_rec.checklist_skipped.iter().any(|id| id == "dict_or_snippet"),
+            "dict_or_snippet must be removed from checklist_skipped on disk"
+        );
+
+        // 3. reload_external_stores_in still refreshes unified_tasks when meetings.json is corrupt.
+        let mut app = make_test_app(&path);
+        let mut ts = crate::tasks::TaskStore::default();
+        ts.add_task("Synced task despite corrupt meetings", crate::tasks::TaskPriority::Normal, None, 1_700_000_000)
+            .unwrap();
+        crate::storage::atomic_write(&path.join("tasks.json"), &serde_json::to_vec_pretty(&ts).unwrap()).unwrap();
+        std::fs::write(path.join("meetings.json"), "{ not valid json").unwrap();
+        let err = app.reload_external_stores_in(&path, true);
+        assert!(err.is_err(), "corrupt meetings.json must still report an error");
+        assert!(
+            app.unified_tasks.iter().any(|t| t.text.contains("Synced task despite corrupt meetings")),
+            "unified_tasks must still refresh even when meetings.json fails to parse"
+        );
+
         remove_test_profile(&path);
     }
 }

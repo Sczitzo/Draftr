@@ -15,9 +15,8 @@
 //!   `<exe>.new` -> `<exe>`), rolling back with retries on any failure.
 
 pub use crate::update_manifest::{
-    canonical_payload, companion_payload, is_symlink_or_reparse,
-    parse_manifest_bytes, sanitize_notes, verify_manifest_signature, SemVer, SignedManifest,
-    CLI_ASSET_NAME, EXE_ASSET_NAME, MAX_EXE_BYTES, MAX_MANIFEST_BYTES, UPDATE_PUBLIC_KEY_B64,
+    is_symlink_or_reparse, parse_manifest_bytes, sanitize_notes, verify_manifest_signature, SemVer,
+    SignedManifest, CLI_ASSET_NAME, MAX_EXE_BYTES, MAX_MANIFEST_BYTES, UPDATE_PUBLIC_KEY_B64,
 };
 use ring::digest::{Context, SHA256};
 use std::fs::{self, File, OpenOptions};
@@ -103,7 +102,7 @@ pub struct UpdateManager {
     state: Mutex<UpdateSnapshot>,
     check_gen: AtomicU64,
     download_gen: AtomicU64,
-    cancel: AtomicBool,
+    active_cancel: Mutex<Arc<AtomicBool>>,
     repaint: Mutex<Option<eframe::egui::Context>>,
 }
 
@@ -113,7 +112,7 @@ impl UpdateManager {
             state: Mutex::new(UpdateSnapshot::default()),
             check_gen: AtomicU64::new(0),
             download_gen: AtomicU64::new(0),
-            cancel: AtomicBool::new(false),
+            active_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             repaint: Mutex::new(None),
         }
     }
@@ -157,10 +156,14 @@ impl UpdateManager {
 
     /// Cancels an active download OR postpones a `ReadyToApply` staged update back to `Available`.
     pub fn cancel_or_postpone(&self) {
-        self.cancel.store(true, Ordering::Release);
-        self.download_gen.fetch_add(1, Ordering::AcqRel);
         let staged_to_remove = {
             let mut st = self.state.lock().unwrap();
+            {
+                let mut tok = self.active_cancel.lock().unwrap();
+                tok.store(true, Ordering::Release);
+                *tok = Arc::new(AtomicBool::new(false));
+            }
+            self.download_gen.fetch_add(1, Ordering::AcqRel);
             match &st.phase {
                 UpdatePhase::Downloading { update, .. } => {
                     let u = update.clone();
@@ -265,7 +268,7 @@ impl UpdateManager {
             .map_err(|e| format!("Could not locate the running Draftr executable: {e}"))?;
         let staged_path = staged_exe_path(&current_exe);
 
-        let (update, my_dl_gen) = {
+        let (update, my_dl_gen, cancel_tok) = {
             let mut st = self.state.lock().unwrap();
             match &st.phase {
                 UpdatePhase::Available(u) => {
@@ -277,7 +280,9 @@ impl UpdateManager {
                         total,
                     };
                     let dl_gen = self.download_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                    (u, dl_gen)
+                    let tok = Arc::new(AtomicBool::new(false));
+                    *self.active_cancel.lock().unwrap() = Arc::clone(&tok);
+                    (u, dl_gen, tok)
                 }
                 UpdatePhase::Downloading { .. } => {
                     return Err("An update is already downloading.".into());
@@ -289,7 +294,12 @@ impl UpdateManager {
             }
         };
 
-        self.cancel.store(false, Ordering::Release);
+        let gen_exe_path = gen_staged_path(&staged_path, my_dl_gen);
+        let gen_cli_path = update.companion_cli.as_ref().and_then(|_| {
+            companion_cli_staged_path_for_staged_exe(&staged_path)
+                .map(|p| gen_staged_path(&p, my_dl_gen))
+        });
+
         self.wake();
 
         let mgr = Arc::clone(self);
@@ -297,14 +307,17 @@ impl UpdateManager {
         let spawn = std::thread::Builder::new()
             .name("draftr-update-download".into())
             .spawn(move || {
-                let res = download_and_verify_update(
+                let res = download_and_verify_update_to(
                     &update,
-                    &staged_path,
+                    &gen_exe_path,
+                    gen_cli_path.as_deref(),
                     CURRENT_VERSION,
                     UPDATE_PUBLIC_KEY_B64,
-                    &mgr.cancel,
+                    &cancel_tok,
                     |downloaded, total| {
-                        if mgr.download_gen.load(Ordering::Acquire) != my_dl_gen {
+                        if mgr.download_gen.load(Ordering::Acquire) != my_dl_gen
+                            || cancel_tok.load(Ordering::Acquire)
+                        {
                             return;
                         }
                         let mut st = mgr.state.lock().unwrap();
@@ -321,7 +334,15 @@ impl UpdateManager {
                         mgr.wake();
                     },
                 );
-                mgr.finish_download(my_dl_gen, update, staged_path, res);
+                mgr.finish_download(
+                    my_dl_gen,
+                    &cancel_tok,
+                    update,
+                    staged_path,
+                    gen_exe_path,
+                    gen_cli_path,
+                    res,
+                );
             });
         if let Err(err) = spawn {
             let mut st = self.state.lock().unwrap();
@@ -335,28 +356,69 @@ impl UpdateManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_download(
         &self,
         my_dl_gen: u64,
+        cancel_tok: &AtomicBool,
         update: AvailableUpdate,
         staged_path: PathBuf,
+        gen_exe_path: PathBuf,
+        gen_cli_path: Option<PathBuf>,
         res: Result<(), String>,
     ) {
-        let should_delete_staged = {
+        let should_delete_gen_temps = {
             let mut st = self.state.lock().unwrap();
             if self.download_gen.load(Ordering::Acquire) != my_dl_gen {
+                // Obsolete download generation: never touch `st.phase` or shared `staged_path`.
                 true
-            } else if self.cancel.load(Ordering::Acquire) {
+            } else if cancel_tok.load(Ordering::Acquire) {
                 st.phase = UpdatePhase::Available(update);
                 true
             } else {
                 match res {
                     Ok(()) => {
-                        st.phase = UpdatePhase::ReadyToApply {
-                            update,
-                            staged_path: staged_path.clone(),
-                        };
-                        false
+                        let promote_res = (|| -> Result<(), String> {
+                            if gen_exe_path != staged_path {
+                                remove_file_if_regular(&staged_path)?;
+                                fs::rename(&gen_exe_path, &staged_path).map_err(|e| {
+                                    format!("Could not finalize staged update file: {e}")
+                                })?;
+                            }
+                            if update.companion_cli.is_some() {
+                                let final_cli = companion_cli_staged_path_for_staged_exe(&staged_path)
+                                    .ok_or_else(|| {
+                                        "Could not determine companion CLI staging path.".to_owned()
+                                    })?;
+                                let src_cli = gen_cli_path.as_ref().ok_or_else(|| {
+                                    "Missing generation-scoped companion CLI staging path."
+                                        .to_owned()
+                                })?;
+                                if src_cli != &final_cli {
+                                    remove_file_if_regular(&final_cli)?;
+                                    if let Err(e) = fs::rename(src_cli, &final_cli) {
+                                        let _ = remove_file_if_regular(&staged_path);
+                                        return Err(format!(
+                                            "Could not finalize staged companion CLI file: {e}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })();
+                        match promote_res {
+                            Ok(()) => {
+                                st.phase = UpdatePhase::ReadyToApply {
+                                    update,
+                                    staged_path: staged_path.clone(),
+                                };
+                                false
+                            }
+                            Err(err) => {
+                                st.phase = UpdatePhase::Error(err);
+                                true
+                            }
+                        }
                     }
                     Err(err) if err == "CANCELLED" => {
                         st.phase = UpdatePhase::Available(update);
@@ -369,10 +431,10 @@ impl UpdateManager {
                 }
             }
         };
-        if should_delete_staged {
-            let _ = remove_file_if_regular(&staged_path);
-            if let Some(cli_staged) = companion_cli_staged_path_for_staged_exe(&staged_path) {
-                let _ = remove_file_if_regular(&cli_staged);
+        if should_delete_gen_temps {
+            let _ = remove_file_if_regular(&gen_exe_path);
+            if let Some(cli_tmp) = gen_cli_path {
+                let _ = remove_file_if_regular(&cli_tmp);
             }
         }
         self.wake();
@@ -667,6 +729,15 @@ fn check_latest_github_release(
             return Err(format!("Release {tag} does not include signed companion {}.", comp.asset));
         }
     } else {
+        let local_cli_installed = std::env::current_exe()
+            .ok()
+            .and_then(|p| companion_cli_path_for_exe(&p))
+            .is_some_and(|p| p.is_file());
+        if release_requires_companion_cli(manifest_ver, local_cli_installed) {
+            return Err(format!(
+                "Release {tag} manifest is missing required signed companion {CLI_ASSET_NAME}."
+            ));
+        }
         None
     };
 
@@ -800,9 +871,22 @@ fn stream_verified_pe_to_path(
     Ok(())
 }
 
-fn download_and_verify_update(
+/// Enforces that `>= 1.18.0` releases cannot strip `cli_*` metadata when `draftr-cli.exe`
+/// is installed locally, while preserving backward compatibility for `< 1.18.0` and single-exe setups.
+fn release_requires_companion_cli(manifest_ver: SemVer, local_cli_installed: bool) -> bool {
+    local_cli_installed && manifest_ver >= SemVer { major: 1, minor: 18, patch: 0 }
+}
+
+fn gen_staged_path(final_staged: &Path, dl_gen: u64) -> PathBuf {
+    let mut os = final_staged.as_os_str().to_os_string();
+    os.push(format!(".{dl_gen}"));
+    PathBuf::from(os)
+}
+
+fn download_and_verify_update_to(
     update: &AvailableUpdate,
-    staged_path: &Path,
+    exe_dest: &Path,
+    cli_dest: Option<&Path>,
     current_version: &str,
     public_key_b64: &str,
     cancel: &AtomicBool,
@@ -832,14 +916,20 @@ fn download_and_verify_update(
         &update.download_url,
         update.size,
         &update.sha256,
-        staged_path,
+        exe_dest,
         cancel,
         |dl| on_progress(dl, total_bytes),
     )?;
 
     if let Some(comp) = &update.companion_cli {
-        let Some(cli_staged) = companion_cli_staged_path_for_staged_exe(staged_path) else {
-            return Err("Could not determine companion CLI staging path.".into());
+        let cli_staged_buf;
+        let cli_staged: &Path = match cli_dest {
+            Some(p) => p,
+            None => {
+                cli_staged_buf = companion_cli_staged_path_for_staged_exe(exe_dest)
+                    .ok_or_else(|| "Could not determine companion CLI staging path.".to_owned())?;
+                &cli_staged_buf
+            }
         };
         if let Err(err) = stream_verified_pe_to_path(
             &agent,
@@ -848,11 +938,11 @@ fn download_and_verify_update(
             &comp.download_url,
             comp.size,
             &comp.sha256,
-            &cli_staged,
+            cli_staged,
             cancel,
             |dl| on_progress(update.size.saturating_add(dl), total_bytes),
         ) {
-            let _ = remove_file_if_regular(&cli_staged);
+            let _ = remove_file_if_regular(cli_staged);
             return Err(err);
         }
     }
@@ -1043,10 +1133,10 @@ pub fn swap_and_relaunch(
     let mut cli_had_original = false;
     let mut cli_installed = false;
     if let Some((ref cli_target, ref cli_staged, ref cli_backup)) = cli_swap {
+        if is_symlink_or_reparse(cli_target)? {
+            return Err(format!("Refusing symlink companion CLI {}.", cli_target.display()));
+        }
         if cli_target.exists() {
-            if is_symlink_or_reparse(cli_target)? {
-                return Err(format!("Refusing symlink companion CLI {}.", cli_target.display()));
-            }
             retry_rename(cli_target, cli_backup).map_err(|e| {
                 format!("Could not move current draftr-cli.exe aside for update: {e}")
             })?;
@@ -1166,6 +1256,24 @@ fn cleanup_single_binary_update_files(target: &Path) {
     if stale_new.exists() {
         let _ = remove_file_if_regular(&stale_new);
     }
+    if let (Some(parent), Some(new_name)) = (
+        stale_new.parent(),
+        stale_new.file_name().and_then(|n| n.to_str()),
+    ) {
+        let prefix = format!("{new_name}.").to_ascii_lowercase();
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let matches_prefix = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with(&prefix));
+                let is_file = entry.file_type().map(|ft| ft.is_file()).unwrap_or(false);
+                if matches_prefix && is_file {
+                    let _ = remove_file_if_regular(&entry.path());
+                }
+            }
+        }
+    }
 }
 
 fn cleanup_update_files_for(current: &Path) {
@@ -1216,6 +1324,7 @@ fn wait_for_pid_exit(pid: u32, expected_image: &Path, timeout_ms: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update_manifest::{canonical_payload, companion_payload, EXE_ASSET_NAME};
     use crate::update_manifest::MAX_NOTES_CHARS;
     use base64::Engine;
     use ring::rand::SystemRandom;
@@ -1504,19 +1613,39 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("draftr_cancel_race_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let staged = dir.join("Draftr.exe.new");
-        fs::write(&staged, &fake_exe).unwrap();
-        mgr.cancel.store(true, Ordering::Release);
         let gen = mgr.download_gen.load(Ordering::Acquire);
-        mgr.finish_download(gen, update.clone(), staged.clone(), Ok(()));
+        let gen_tmp = gen_staged_path(&staged, gen);
+        fs::write(&gen_tmp, &fake_exe).unwrap();
+        let tok_canceled = AtomicBool::new(true);
+        mgr.finish_download(
+            gen,
+            &tok_canceled,
+            update.clone(),
+            staged.clone(),
+            gen_tmp.clone(),
+            None,
+            Ok(()),
+        );
         assert!(matches!(mgr.snapshot().phase, UpdatePhase::Available(_)));
+        assert!(!gen_tmp.exists());
         assert!(!staged.exists());
 
         // ReadyToApply can be canceled/postponed back to Available cleanly.
-        fs::write(&staged, &fake_exe).unwrap();
-        mgr.cancel.store(false, Ordering::Release);
         let gen2 = mgr.download_gen.load(Ordering::Acquire);
-        mgr.finish_download(gen2, update, staged.clone(), Ok(()));
+        let gen2_tmp = gen_staged_path(&staged, gen2);
+        fs::write(&gen2_tmp, &fake_exe).unwrap();
+        let tok_active = AtomicBool::new(false);
+        mgr.finish_download(
+            gen2,
+            &tok_active,
+            update,
+            staged.clone(),
+            gen2_tmp.clone(),
+            None,
+            Ok(()),
+        );
         assert!(matches!(mgr.snapshot().phase, UpdatePhase::ReadyToApply { .. }));
+        assert!(staged.exists());
         mgr.cancel_or_postpone();
         assert!(matches!(mgr.snapshot().phase, UpdatePhase::Available(_)));
         assert!(!staged.exists());
@@ -1721,6 +1850,71 @@ mod tests {
         cleanup_update_files_for(&cur_exe);
         assert!(!backup_exe_path(&cur_exe).exists());
         assert!(!backup_exe_path(&cur_cli).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_review_cancel_then_retry_isolates_gen_staged_files_and_companion_floor() {
+        let (pair, _pub_b64) = test_keypair();
+        let mut fake_exe = vec![0x66_u8; 2048];
+        fake_exe[0] = b'M';
+        fake_exe[1] = b'Z';
+        let (_, update) = sign_bytes(&pair, "1.18.0", &fake_exe, "Retry test");
+
+        let dir = std::env::temp_dir().join(format!("draftr_retry_iso_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("Draftr.exe.new");
+        let gen1_tmp = gen_staged_path(&staged, 1);
+        let gen2_tmp = gen_staged_path(&staged, 2);
+        fs::write(&gen1_tmp, b"MZ_gen1").unwrap();
+        fs::write(&gen2_tmp, b"MZ_gen2").unwrap();
+        fs::write(&staged, b"MZ_shared").unwrap();
+
+        let mgr = UpdateManager::new();
+        let tok1 = Arc::new(AtomicBool::new(false));
+        {
+            *mgr.active_cancel.lock().unwrap() = Arc::clone(&tok1);
+            mgr.download_gen.store(1, Ordering::Release);
+            mgr.state.lock().unwrap().phase = UpdatePhase::Downloading {
+                update: update.clone(),
+                downloaded: 10,
+                total: 100,
+            };
+        }
+        // User cancels gen 1 -> tok1 becomes true, phase returns to Available immediately.
+        mgr.cancel_or_postpone();
+        assert!(tok1.load(Ordering::Acquire), "old download token must stay canceled");
+
+        // User immediately retries as gen 2 with a fresh cancel token.
+        let tok2 = Arc::new(AtomicBool::new(false));
+        {
+            *mgr.active_cancel.lock().unwrap() = Arc::clone(&tok2);
+            mgr.download_gen.store(2, Ordering::Release);
+            mgr.state.lock().unwrap().phase = UpdatePhase::Downloading {
+                update: update.clone(),
+                downloaded: 20,
+                total: 100,
+            };
+        }
+        assert!(!tok2.load(Ordering::Acquire));
+
+        // Obsolete gen 1 finishes late: must delete ONLY gen1_tmp and leave gen 2 + staged untouched.
+        mgr.finish_download(1, &tok1, update.clone(), staged.clone(), gen1_tmp.clone(), None, Ok(()));
+        assert!(!gen1_tmp.exists(), "obsolete gen 1 temp file must be cleaned up");
+        assert!(gen2_tmp.exists(), "active gen 2 temp file must remain untouched");
+        assert!(staged.exists(), "shared staged file must not be deleted by obsolete gen 1");
+        assert!(
+            matches!(mgr.snapshot().phase, UpdatePhase::Downloading { downloaded: 20, .. }),
+            "obsolete gen 1 must not clobber gen 2 Downloading state"
+        );
+
+        // Verify v1.18+ companion-CLI stripping guard.
+        assert!(release_requires_companion_cli(SemVer { major: 1, minor: 18, patch: 0 }, true));
+        assert!(release_requires_companion_cli(SemVer { major: 2, minor: 0, patch: 0 }, true));
+        assert!(!release_requires_companion_cli(SemVer { major: 1, minor: 17, patch: 9 }, true));
+        assert!(!release_requires_companion_cli(SemVer { major: 1, minor: 18, patch: 0 }, false));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

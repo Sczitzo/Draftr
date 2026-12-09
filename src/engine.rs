@@ -3407,7 +3407,8 @@ where
     }
     let _lock = crate::storage::DataWriteLock::acquire()?;
     let path = crate::storage::data_dir().join("meetings.json");
-    let mut disk_notes = crate::meeting::load_meetings_from_strict(&path)?;
+    let orig_disk_notes = crate::meeting::load_meetings_from_strict(&path)?;
+    let mut disk_notes = orig_disk_notes.clone();
     if !mutate(&mut disk_notes) {
         return Ok(false);
     }
@@ -3422,6 +3423,10 @@ where
         m.notes_ver = m.notes_ver.wrapping_add(1);
         return Ok(true);
     }
+    drop(m);
+    // Generation changed while disk write was in flight: restore pre-mutation disk snapshot
+    // before releasing `_lock` and `_io` so disk and memory never diverge.
+    let _ = crate::meeting::save_meetings_to(&path, &orig_disk_notes);
     Ok(false)
 }
 

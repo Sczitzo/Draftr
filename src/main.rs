@@ -224,6 +224,16 @@ fn main() -> eframe::Result<()> {
     }
     let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
     if !preview {
+        // When deep links are disabled and Draftr is already running, exit silently
+        // before calling `single_instance()` so a disabled deep link cannot even pop
+        // a tray-minimized window to the foreground.
+        if deeplink_uri.is_some()
+            && after_update_pid.is_none()
+            && storage::is_gui_single_instance_running()
+            && !storage::load_settings().deeplink_registered
+        {
+            return Ok(());
+        }
         updater::wait_for_previous_instance(after_update_pid);
         let acquired = if after_update_pid.is_some() {
             let mut ok = false;

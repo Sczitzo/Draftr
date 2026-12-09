@@ -78,29 +78,46 @@ fn restrict_file_to_current_user(path: &Path) -> Result<(), String> {
             CloseHandle(token);
             return Err("GetTokenInformation(TokenUser) returned 0 length".into());
         }
-        let mut token_buf = vec![0u8; needed as usize];
+        let mut token_words = vec![0u64; (needed as usize).div_ceil(8)];
+        let token_buf_len = (token_words.len() * std::mem::size_of::<u64>()) as u32;
+        debug_assert_eq!(
+            token_words
+                .as_ptr()
+                .align_offset(std::mem::align_of::<TOKEN_USER>()),
+            0
+        );
         let ok = GetTokenInformation(
             token,
             TokenUser,
-            token_buf.as_mut_ptr().cast(),
-            needed,
+            token_words.as_mut_ptr().cast(),
+            token_buf_len,
             &mut needed,
         );
         CloseHandle(token);
         if ok == 0 {
             return Err("GetTokenInformation(TokenUser) failed".into());
         }
-        let user = &*(token_buf.as_ptr() as *const TOKEN_USER);
+        // SAFETY: `token_words` is `u64`-aligned (>= `align_of::<TOKEN_USER>()`) and at least
+        // `needed` bytes long, populated by `GetTokenInformation(TokenUser)`.
+        let user = &*(token_words.as_ptr() as *const TOKEN_USER);
         let sid = user.User.Sid;
         let sid_len = GetLengthSid(sid) as usize;
         if sid_len == 0 {
             return Err("GetLengthSid returned 0".into());
         }
 
-        // Align ACL byte length up to 4-byte boundary.
+        // Align ACL byte length up to a 4-byte DWORD boundary (required by `InitializeAcl`).
         let acl_len = (std::mem::size_of::<ACL>() + ACE_HEADER_OVERHEAD + sid_len + 3) & !3;
-        let mut acl_buf = vec![0u8; acl_len];
-        let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+        let mut acl_words = vec![0u32; acl_len / 4];
+        debug_assert_eq!(
+            acl_words
+                .as_mut_ptr()
+                .align_offset(std::mem::align_of::<ACL>()),
+            0
+        );
+        // SAFETY: `acl_words` is `u32`-aligned (DWORD aligned per Win32 `InitializeAcl` contract)
+        // and `acl_len` bytes long.
+        let acl_ptr = acl_words.as_mut_ptr().cast::<ACL>();
         if InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) == 0 {
             return Err("InitializeAcl failed".into());
         }
@@ -175,6 +192,16 @@ fn atomic_write_file(
         .open(&tmp)
         .map_err(|e| format!("create temp file {}: {e}", tmp.display()))?;
 
+    // Lock down DACL on the empty 0-byte temp file BEFORE writing any secret key bytes
+    // so the private key never exists on disk under inherited directory permissions.
+    if restrict_acl {
+        if let Err(err) = restrict_file_to_current_user(&tmp) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+
     let write_res = (|| -> Result<(), String> {
         file.write_all(bytes)
             .map_err(|e| format!("write {}: {e}", out.display()))?;
@@ -186,13 +213,6 @@ fn atomic_write_file(
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
-    }
-
-    if restrict_acl {
-        if let Err(err) = restrict_file_to_current_user(&tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
     }
 
     let finish_res = if allow_overwrite {

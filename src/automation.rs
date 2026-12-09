@@ -1574,7 +1574,7 @@ fn parse_snippet_format(raw: Option<&str>) -> Result<SnippetFormat, ToolError> {
         Some("markdown") | Some("md") => Ok(SnippetFormat::Markdown),
         Some("rich_html") | Some("rich-html") | Some("html") => Ok(SnippetFormat::RichHtml),
         Some(other) => Err(ToolError::InvalidParams(format!(
-            "Invalid snippet format '{other}' (expected plain, markdown, or rich_html)."
+            "Invalid snippet format '{other}' (expected plain or markdown)."
         ))),
     }
 }

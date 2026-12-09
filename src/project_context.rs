@@ -139,16 +139,24 @@ pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     false
 }
 
-/// Returns `true` for reserved Windows DOS device names (`CON`, `NUL`, `AUX`, `PRN`, `COM1..9`, `LPT1..9`).
+/// Returns `true` for reserved Windows DOS device names (`CON`, `NUL`, `AUX`, `PRN`, `COM1..9`,
+/// `LPT1..9`, `CONIN$`, `CONOUT$`, `CLOCK$`), including colon/stream and space-before-dot forms.
 pub(crate) fn is_reserved_windows_device_name(name: &str) -> bool {
-    let trimmed = name.trim().trim_end_matches('.');
-    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let stem = name
+        .trim()
+        .split(['.', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.']);
     matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -1603,5 +1611,26 @@ mod tests {
             "boundary-straddling token must not leak into project_context excerpt"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_review_dos_device_edge_cases_rejected() {
+        for bad in [
+            "CON:",
+            "NUL:stream",
+            "CON .txt",
+            "CONIN$",
+            "CONOUT$",
+            "CLOCK$",
+            r"C:\repo\CON:",
+            r"C:\repo\CON .txt",
+            r"C:\repo\NUL:ads",
+        ] {
+            assert!(
+                path_has_reserved_device_segment(bad),
+                "expected reserved device rejection for {bad}"
+            );
+        }
+        assert!(!path_has_reserved_device_segment(r"C:\repo\src\console.rs"));
     }
 }
