@@ -1085,12 +1085,40 @@ fn vocab_row_from_acc(acc: VocabAcc) -> VocabTermRow {
     }
 }
 
+fn local_offset_secs_from(now_when: &str, now_unix: u64) -> i64 {
+    if now_unix == 0 {
+        return 0;
+    }
+    let Some(st) = parse_local_stamp(now_when, 0) else {
+        return 0;
+    };
+    let local_wall_secs = st.days_since_epoch * 86_400
+        + i64::from(st.hour) * 3_600
+        + i64::from(st.minute) * 60;
+    let utc_min_secs = ((now_unix / 60) * 60) as i64;
+    let raw = local_wall_secs - utc_min_secs;
+    if raw.abs() > 14 * 3_600 + 900 {
+        return 0;
+    }
+    let rounded = if raw >= 0 {
+        ((raw + 450) / 900) * 900
+    } else {
+        ((raw - 450) / 900) * 900
+    };
+    rounded.clamp(-12 * 3_600, 14 * 3_600)
+}
+
+fn unix_to_local_day(unix: u64, local_offset_secs: i64) -> Option<i64> {
+    (unix > 0).then(|| (unix as i64 + local_offset_secs).div_euclid(86_400))
+}
+
 fn build_unified_vocabulary(
     word_acc: HashMap<String, VocabAcc>,
     bigram_acc: HashMap<String, VocabAcc>,
     trigram_acc: HashMap<String, VocabAcc>,
     dictionary: &[DictionaryEntry],
     category_filter: Option<AppCategory>,
+    local_offset_secs: i64,
 ) -> Vec<VocabTermRow> {
     let mut combined: HashMap<String, VocabTermRow> = HashMap::new();
 
@@ -1152,11 +1180,7 @@ fn build_unified_vocabulary(
             DictSource::AutoLearned => VocabOrigin::AutoLearned,
             DictSource::VibeCode => VocabOrigin::VibeCode,
         };
-        let created_day = if entry.created_unix > 0 {
-            parse_local_stamp("", entry.created_unix).map(|s| s.days_since_epoch)
-        } else {
-            None
-        };
+        let created_day = unix_to_local_day(entry.created_unix, local_offset_secs);
 
         if let Some(existing) = combined.get_mut(&key) {
             existing.term = trimmed.to_owned();
@@ -1394,6 +1418,7 @@ fn build_triage_candidates(
     known_vocab: &str,
     suggestions: &[AutoLearnSuggestion],
     category_filter: Option<AppCategory>,
+    local_offset_secs: i64,
 ) -> (Vec<VocabTriageCandidate>, usize) {
     let mut known: HashSet<String> = HashSet::new();
     let mut known_wrong: HashSet<String> = HashSet::new();
@@ -1455,13 +1480,9 @@ fn build_triage_candidates(
             continue;
         }
         seen_terms.insert(r_lower);
-        let first_used = if s.last_unix > 0 {
-            parse_local_stamp("", s.last_unix)
-                .map(|st| format_short_date(st.days_since_epoch))
-                .unwrap_or_else(|| "--".into())
-        } else {
-            "--".into()
-        };
+        let first_used = unix_to_local_day(s.last_unix, local_offset_secs)
+            .map(format_short_date)
+            .unwrap_or_else(|| "--".into());
         out.push(VocabTriageCandidate {
             term: right.to_owned(),
             wrong: Some(wrong.to_owned()),
@@ -1528,11 +1549,12 @@ pub fn compute_insights_with_options(
     now_unix: u64,
     opts: InsightsComputeOptions<'_>,
 ) -> InsightsSnapshot {
+    let local_offset_secs = local_offset_secs_from(now_when, now_unix);
     let today_days = parse_local_stamp(now_when, now_unix)
         .map(|s| s.days_since_epoch)
         .unwrap_or_else(|| (now_unix / 86_400) as i64);
     let win_days_opt = opts.window_days.filter(|&d| d > 0);
-    let cur_span: usize = if win_days_opt == Some(7) { 7 } else { SERIES_DAYS_30 };
+    let cur_span: usize = win_days_opt.map_or(SERIES_DAYS_30, |d| d.clamp(1, 3650) as usize);
     let cur_win_start = today_days - (cur_span as i64 - 1);
     let prev_win_end = cur_win_start - 1;
     let prev_win_start = prev_win_end - (cur_span as i64 - 1);
@@ -1571,7 +1593,7 @@ pub fn compute_insights_with_options(
     let mut triage_spoken_acc: TriageSpokenAcc = HashMap::new();
 
     for (idx, entry) in entries.iter().enumerate() {
-        let is_non_dictation = entry.kind == "command" || entry.kind == "file_import";
+        let is_non_dictation = entry.is_non_dictation();
         let text = entry.text();
         let word_count = text.split_whitespace().count() as u64;
 
@@ -1724,7 +1746,7 @@ pub fn compute_insights_with_options(
             day_row.0 = day_row.0.saturating_add(word_count);
             day_row.1 = day_row.1.saturating_add(1);
 
-            if st.days_since_epoch >= today_days - 6 {
+            if st.days_since_epoch >= today_days - 6 && word_count >= 3 && secs >= 1.5 {
                 recent_7d_words = recent_7d_words.saturating_add(word_count);
                 recent_7d_secs += secs;
             }
@@ -1799,7 +1821,7 @@ pub fn compute_insights_with_options(
 
     let personal_wpm_percentile = if session_wpms.len() >= 2 {
         let target_wpm = if recent_7d_secs >= 3.0 && recent_7d_words > 0 {
-            recent_7d_words as f64 * 60.0 / recent_7d_secs
+            (recent_7d_words as f64 * 60.0 / recent_7d_secs).min(450.0)
         } else {
             avg_wpm_f64
         };
@@ -1928,6 +1950,7 @@ pub fn compute_insights_with_options(
             trigram_vocab,
             opts.dictionary,
             opts.category_filter,
+            local_offset_secs,
         )
     } else {
         Vec::new()
@@ -1939,6 +1962,7 @@ pub fn compute_insights_with_options(
         opts.known_vocab,
         opts.suggestions,
         opts.category_filter,
+        local_offset_secs,
     );
 
     InsightsSnapshot {
@@ -3289,6 +3313,98 @@ mod tests {
                 Some("Outlook thread - #general - Discord - Microsoft Edge")
             ),
             AppCategory::PersonalMessages
+        );
+    }
+
+    #[test]
+    fn voice_test_entries_are_excluded_and_word_counts_match_voice_profile() {
+        let real = make_entry(
+            "2026-12-06 10:00",
+            "Cursor",
+            "real-time v1.16.0 — check-in",
+            "real-time v1.16.0 — check-in",
+            4.0,
+        );
+        let mut vt_new = make_entry(
+            "2026-12-07 10:00",
+            "Draftr",
+            "voice test sandbox words one two three four five",
+            "voice test sandbox words one two three four five",
+            5.0,
+        );
+        vt_new.kind = "voice_test".into();
+        vt_new.outcome = "voice test".into();
+
+        let mut vt_legacy = make_entry(
+            "2026-12-07 10:05",
+            "Draftr",
+            "legacy voice test sandbox words six seven eight",
+            "legacy voice test sandbox words six seven eight",
+            5.0,
+        );
+        vt_legacy.outcome = "voice test".into();
+
+        let entries = vec![real, vt_new, vt_legacy];
+        let snap = compute_insights_with_options(
+            &entries,
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            InsightsComputeOptions::default(),
+        );
+        let vp = compute_voice_profile(&entries, &[]);
+
+        assert_eq!(snap.total_dictations, 1, "voice_test entries must be excluded from Insights");
+        assert_eq!(vp.total_dictations, 1, "voice_test entries must be excluded from Voice Profile");
+        assert_eq!(snap.total_words, 4);
+        assert_eq!(
+            vp.total_words, snap.total_words,
+            "Overview and Voice Profile must report matching total_words"
+        );
+    }
+
+    #[test]
+    fn arbitrary_window_days_aligns_deltas_and_active_days() {
+        // Two entries in current 90-day window (day -50 and day -10), one in prior 90-day window (day -120).
+        let cur_early = make_entry(
+            "2026-10-18 10:00",
+            "Slack",
+            "alpha beta gamma delta epsilon",
+            "alpha beta gamma delta epsilon",
+            5.0,
+        );
+        let cur_recent = make_entry(
+            "2026-11-27 10:00",
+            "Slack",
+            "zeta eta theta iota kappa",
+            "zeta eta theta iota kappa",
+            5.0,
+        );
+        let prev_win = make_entry(
+            "2026-08-09 10:00",
+            "Slack",
+            "one two three four five",
+            "one two three four five",
+            5.0,
+        );
+        let snap = compute_insights_with_options(
+            &[prev_win, cur_early, cur_recent],
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            InsightsComputeOptions {
+                window_days: Some(90),
+                ..Default::default()
+            },
+        );
+        assert_eq!(snap.deltas.window_days, 90);
+        assert_eq!(snap.active_days_in_window, 2);
+        assert!(
+            snap.deltas.words_pct.is_some_and(|p| (p - 100.0).abs() < 1.0),
+            "expected +100% words_pct (10 vs 5) for 90d vs prior 90d, got {:?}",
+            snap.deltas.words_pct
         );
     }
 }

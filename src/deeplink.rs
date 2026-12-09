@@ -32,6 +32,7 @@ const ALLOWED_PAGES: &[&str] = &[
     "scratchpad",
     "tasks",
     "insights",
+    "profile",
     "history",
     "transforms",
     "dictionary",
@@ -732,5 +733,13 @@ mod tests {
         assert!(format_protocol_command(Path::new("")).is_err());
         assert!(format_protocol_command(Path::new("C:\\Bad\"Path\\draftr.exe")).is_err());
         assert!(format_protocol_command(Path::new("C:\\Bad\nPath\\draftr.exe")).is_err());
+    }
+
+    #[test]
+    fn parse_deeplink_allows_profile_page() {
+        assert_eq!(
+            parse_deeplink("draftr://page/profile"),
+            Ok(DeepLinkTarget::Page("profile".into()))
+        );
     }
 }

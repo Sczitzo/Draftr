@@ -1049,6 +1049,13 @@ impl HistoryEntry {
             &self.cleaned
         }
     }
+
+    /// Returns true for rows that are not live dictation sessions (voice commands,
+    /// imported audio files, and Home Voice test sandbox trials).
+    pub fn is_non_dictation(&self) -> bool {
+        matches!(self.kind.as_str(), "command" | "file_import" | "voice_test")
+            || self.outcome.eq_ignore_ascii_case("voice test")
+    }
 }
 
 fn load_history_from(dir: &Path) -> Vec<HistoryEntry> {

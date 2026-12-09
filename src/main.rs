@@ -77,8 +77,9 @@ fn apply_cold_start_deeplink(uri: &str, opts: &mut LaunchOptions) {
     automation::set_pending_deeplink(Some(uri.to_owned()));
     match target {
         deeplink::DeepLinkTarget::Page(name) => {
-            if let Some((page, _, dict_tab)) = Page::from_key_with_tabs(&name) {
+            if let Some((page, insights_tab, dict_tab)) = Page::from_key_with_tabs(&name) {
                 opts.page = Some(page);
+                opts.insights_tab = insights_tab;
                 opts.dictionary_tab = dict_tab;
             }
         }
@@ -171,8 +172,9 @@ fn main() -> eframe::Result<()> {
             "--layout" => opts.layout = args.next().and_then(|v| LayoutId::from_key(&v)),
             "--page" => {
                 if let Some(v) = args.next() {
-                    if let Some((page, _, dict_tab)) = Page::from_key_with_tabs(&v) {
+                    if let Some((page, insights_tab, dict_tab)) = Page::from_key_with_tabs(&v) {
                         opts.page = Some(page);
+                        opts.insights_tab = insights_tab;
                         opts.dictionary_tab = dict_tab;
                     }
                 }

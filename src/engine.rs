@@ -8669,7 +8669,13 @@ fn save_and_deliver_with_store_and_fixes(
         .to_string(),
         app_name,
         app_icon,
-        kind: if is_command { "command".to_owned() } else { String::new() },
+        kind: if is_command {
+            "command".to_owned()
+        } else if is_home_sandbox {
+            "voice_test".to_owned()
+        } else {
+            String::new()
+        },
         fixes,
     };
     let text = entry.text().to_owned();

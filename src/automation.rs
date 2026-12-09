@@ -1427,7 +1427,9 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             .iter()
             .map(|e| (e.wrong.clone(), e.right.clone(), e.hits))
             .collect();
-        let profile = voice_profile::compute_voice_profile(&all_history, &dict_pairs);
+        let (now_when, now_unix) = storage::now_stamp();
+        let profile =
+            voice_profile::compute_voice_profile_at(&all_history, &dict_pairs, &now_when, now_unix);
         let cache =
             voice_profile::load_cache_from(&ctx.data_dir.join("voice-profile-cache.json"));
         let cached_narrative = if cache.narrative.trim().is_empty() {

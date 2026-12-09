@@ -2367,6 +2367,9 @@ fn render_voice_profile_tab(
                 ui.label(RichText::new(&progress_txt).size(12.8).color(p.fg));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if insights_ui.generating_narrative {
+                        if widgets::secondary_btn(ui, p, "Cancel", true).clicked() {
+                            actions.push(UiAction::VoiceProfileCancelNarrative);
+                        }
                         ui.add(egui::Spinner::new().size(14.0).color(p.accent));
                     }
                     if widgets::secondary_btn(ui, p, btn_lbl, !insights_ui.generating_narrative)
@@ -2389,6 +2392,11 @@ fn render_voice_profile_tab(
                 if widgets::secondary_btn(ui, p, btn_lbl, !insights_ui.generating_narrative).clicked()
                 {
                     actions.push(UiAction::VoiceProfileGenerateNarrative);
+                }
+                if insights_ui.generating_narrative
+                    && widgets::secondary_btn(ui, p, "Cancel", true).clicked()
+                {
+                    actions.push(UiAction::VoiceProfileCancelNarrative);
                 }
             });
         }
@@ -2507,7 +2515,12 @@ fn render_archetype_narrative_and_evidence(
     profile: &VoiceProfile,
     cache: &crate::voice_profile::VoiceProfileCache,
 ) {
-    let has_ai = !cache.narrative.trim().is_empty();
+    let has_ai_raw = !cache.narrative.trim().is_empty();
+    let archetype_matches =
+        cache.archetype_id.is_empty() || cache.archetype_id == profile.archetype.id();
+    let has_ai = has_ai_raw && archetype_matches;
+    let is_outdated =
+        has_ai && cache.generated_unix > 0 && !cache.is_fresh_for(profile, crate::storage::now_unix());
     let narrative_text = if has_ai {
         cache.narrative.trim()
     } else {
@@ -2523,13 +2536,21 @@ fn render_archetype_narrative_and_evidence(
         .wrap()
         .selectable(true),
     );
-    if has_ai && !cache.model_used.trim().is_empty() {
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(format!("Generated locally with {}", cache.model_used.trim()))
-                .size(11.2)
-                .color(p.faint),
-        );
+    if has_ai {
+        let model_part = (!cache.model_used.trim().is_empty())
+            .then(|| format!("Generated locally with {}", cache.model_used.trim()));
+        let stale_part = is_outdated
+            .then_some("Outdated · click Refresh Narrative to include recent dictations");
+        let meta = match (model_part, stale_part) {
+            (Some(m), Some(s)) => Some(format!("{m}  ·  {s}")),
+            (Some(m), None) => Some(m),
+            (None, Some(s)) => Some(s.to_owned()),
+            (None, None) => None,
+        };
+        if let Some(caption) = meta {
+            ui.add_space(4.0);
+            ui.label(RichText::new(caption).size(11.2).color(p.faint));
+        }
     }
     if !profile.evidence.is_empty() {
         ui.add_space(10.0);

@@ -1257,6 +1257,7 @@ pub enum UiAction {
     // Insights, Voice Profile & History
     ClearHistory,
     VoiceProfileGenerateNarrative,
+    VoiceProfileCancelNarrative,
     InsightsExportCardPng,
     InsightsSetCategoryFilter(Option<crate::insights::AppCategory>),
     InsightsSetWindowDays(u32),

@@ -54,22 +54,30 @@ fn stats_at(entries: &[HistoryEntry], when: &str, unix: u64) -> HistoryStatsView
     let mut daily = [0; 7];
     let mut weekly: [WeekStats; 4] = Default::default();
     for entry in entries {
+        if entry.kind == "voice_test" || entry.outcome.eq_ignore_ascii_case("voice test") {
+            continue;
+        }
         let stamp = if local_now.is_some() {
             let Some(stamp) = local_seconds(&entry.when, entry.unix) else { continue };
             stamp
         } else {
             entry.unix as i64
         };
-        if stamp > now { continue; }
+        let is_future = if unix > 0 && entry.unix > 0 {
+            entry.unix > unix
+        } else {
+            stamp > now
+        };
+        if is_future { continue; }
         earliest = earliest.min(stamp);
-        let day_offset = (midnight - stamp / DAY * DAY) / DAY;
+        let day_offset = (midnight - stamp / DAY * DAY).max(0) / DAY;
         if let Some(count) = daily.get_mut(day_offset as usize) {
-            if stamp % DAY <= now % DAY { *count += 1; }
+            if day_offset == 0 || stamp % DAY <= now % DAY { *count += 1; }
         }
-        let week_offset = (now - stamp).saturating_sub(1).max(0) / WEEK;
+        let week_offset = (now - stamp).max(0).saturating_sub(1).max(0) / WEEK;
         if let Some(week) = weekly.get_mut(week_offset as usize) {
             week.count += 1;
-            if entry.kind != "command" && entry.kind != "file_import" {
+            if !entry.is_non_dictation() {
                 week.words += entry.text().split_whitespace().count();
                 if entry.seconds.is_finite() && entry.seconds > 0.0 {
                     week.seconds += f64::from(entry.seconds);
@@ -246,5 +254,44 @@ mod tests {
         assert!(s.latency.is_finite() && (s.latency - 1.5).abs() < 1e-6, "got lat={}", s.latency);
         assert_eq!(s.words_week, 14, "file_import words must not be added to spoken words_week");
         assert_eq!(s.wpm, 14, "file_import words must not distort live speaking WPM");
+    }
+
+    #[test]
+    fn voice_test_excluded_from_words_and_dst_fallback_preserved() {
+        let real = HistoryEntry {
+            when: "2026-11-01 01:45".into(), // DST fall-back repeated hour: wall clock > 01:15, but earlier unix
+            unix: 1_793_515_500,
+            raw: "one two three four five six seven eight nine ten".into(),
+            seconds: 60.0,
+            ..Default::default()
+        };
+        let voice_test_kind = HistoryEntry {
+            when: "2026-11-01 01:10".into(),
+            unix: 1_793_517_000,
+            raw: "testing mic ".repeat(50).trim().to_owned(),
+            seconds: 10.0,
+            kind: "voice_test".into(),
+            outcome: "voice test".into(),
+            ..Default::default()
+        };
+        let voice_test_legacy = HistoryEntry {
+            when: "2026-11-01 01:12".into(),
+            unix: 1_793_517_120,
+            raw: "legacy sandbox ".repeat(40).trim().to_owned(),
+            seconds: 10.0,
+            kind: String::new(),
+            outcome: "voice test".into(),
+            ..Default::default()
+        };
+        let s = stats_at(
+            &[real, voice_test_kind, voice_test_legacy],
+            "2026-11-01 01:15",
+            1_793_517_300,
+        );
+        assert_eq!(
+            s.words_week, 10,
+            "voice_test entries must not inflate words_week and DST fall-back entry must not be dropped"
+        );
+        assert_eq!(s.wpm, 10);
     }
 }

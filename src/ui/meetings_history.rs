@@ -2833,8 +2833,9 @@ pub fn render_history(
         .iter()
         .rev()
         .filter(|entry| {
-            let exclude_cmd = state.day_filter.is_some() || state.category_filter.is_some();
-            (!exclude_cmd || (entry.kind != "command" && entry.kind != "file_import"))
+            let exclude_non_dict =
+                state.day_filter.is_some() || state.category_filter.is_some() || state.fixes_only;
+            (!exclude_non_dict || !entry.is_non_dictation())
                 && entry_matches_query(entry, &query)
                 && state.day_filter.as_deref().is_none_or(|d| {
                     crate::insights::entry_local_date(entry)

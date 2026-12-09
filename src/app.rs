@@ -231,7 +231,10 @@ impl Page {
             "meetings" | "meeting" => Some((Page::Meetings, None)),
             "scratchpad" | "notes" | "note" => Some((Page::Scratchpad, None)),
             "tasks" | "task" => Some((Page::Tasks, None)),
-            "insights" | "profile" => Some((Page::Insights, None)),
+            "insights" => Some((Page::Insights, Some(InsightsTab::Overview))),
+            "profile" | "voice-profile" | "voice_profile" => {
+                Some((Page::Insights, Some(InsightsTab::VoiceProfile)))
+            }
             "history" => Some((Page::Insights, Some(InsightsTab::History))),
             "transforms" | "transform" | "polish" => Some((Page::Transforms, None)),
             "dictionary" | "dict" | "snippets" => Some((Page::Dictionary, None)),
@@ -261,6 +264,7 @@ pub struct LaunchOptions {
     pub theme: Option<ThemeId>,
     pub layout: Option<LayoutId>,
     pub page: Option<Page>,
+    pub insights_tab: Option<ui::InsightsTab>,
     pub dictionary_tab: Option<ui::DictionaryTab>,
     pub settings_section: Option<String>,
     pub demo_recording: bool,
@@ -1290,6 +1294,7 @@ impl DraftrApp {
         };
         app.apply_launch_navigation(
             opts.page,
+            opts.insights_tab,
             opts.dictionary_tab,
             opts.settings_section.as_deref(),
         );
@@ -1313,9 +1318,16 @@ impl DraftrApp {
     fn apply_launch_navigation(
         &mut self,
         page: Option<Page>,
+        insights_tab: Option<ui::InsightsTab>,
         dictionary_tab: Option<ui::DictionaryTab>,
         settings_section: Option<&str>,
     ) {
+        if let Some(p) = page {
+            self.page = p;
+        }
+        if let Some(tab) = insights_tab {
+            self.insights_ui.tab = tab;
+        }
         if let Some(tab) = dictionary_tab {
             self.dictionary_ui.tab = tab;
         }
@@ -1340,6 +1352,7 @@ impl DraftrApp {
         if self.settings.dictation_only {
             if !self.page.is_allowed_in_dictation_only() {
                 self.page = Page::Dictate;
+                self.insights_ui.tab = ui::InsightsTab::Overview;
             }
             if !SettingsSection::DICTATION_ONLY.contains(&self.settings_ui.section) {
                 self.settings_ui.section = SettingsSection::General;
@@ -3219,7 +3232,13 @@ impl DraftrApp {
                 .filter(|e| !e.wrong.trim().is_empty() && e.hits > 0)
                 .map(|e| (e.wrong.clone(), e.right.clone(), e.hits))
                 .collect();
-            self.voice_profile = voice_profile::compute_voice_profile(&self.history, &dict_pairs);
+            let (now_when, now_unix) = storage::now_stamp();
+            self.voice_profile = voice_profile::compute_voice_profile_at(
+                &self.history,
+                &dict_pairs,
+                &now_when,
+                now_unix,
+            );
             self.voice_profile_dirty = false;
         }
         if self.insights_report.triage_total_count == 0 {
@@ -6626,11 +6645,19 @@ impl DraftrApp {
 
                 // Insights & Voice Profile
                 UiAction::VoiceProfileGenerateNarrative => {
+                    if self.insights_ui.generating_narrative {
+                        continue;
+                    }
                     self.refresh_insights_cache();
                     if self.preview() {
                         self.voice_profile_cache.narrative =
                             "Sample Voice Profile narrative: crisp, structured dictation with strong technical cadence."
                                 .into();
+                        self.voice_profile_cache.generated_unix = storage::now_unix();
+                        self.voice_profile_cache.based_on_words = self.voice_profile.total_words;
+                        self.voice_profile_cache.archetype_id =
+                            self.voice_profile.archetype.id().to_owned();
+                        self.voice_profile_cache.model_used = "Preview (local)".into();
                         self.toast("Generated Voice Profile narrative");
                     } else {
                         let (sys, usr) = voice_profile::build_narrative_prompt(&self.voice_profile);
@@ -6640,6 +6667,7 @@ impl DraftrApp {
                         self.narrative_gen = self.narrative_gen.wrapping_add(1);
                         let gen = self.narrative_gen;
                         let cancel = Arc::new(AtomicBool::new(false));
+                        let cancel_worker = Arc::clone(&cancel);
                         self.narrative_cancel = Some(cancel);
                         self.insights_ui.generating_narrative = true;
                         self.insights_ui.narrative_error = None;
@@ -6647,18 +6675,21 @@ impl DraftrApp {
                         let _ = std::thread::Builder::new()
                             .name("voice-profile-narrative".into())
                             .spawn(move || {
-                                let res = run_local_text_prompt(
+                                let res = run_local_text_prompt_with_model(
                                     &settings,
                                     &sys,
                                     &usr,
                                     260,
                                     Duration::from_secs(30),
-                                )
-                                .map(|text| (String::new(), text));
+                                    Some(&cancel_worker),
+                                );
                                 let _ = tx.send((gen, res));
                                 repaint_ctx.request_repaint();
                             });
                     }
+                }
+                UiAction::VoiceProfileCancelNarrative => {
+                    self.cancel_narrative_job();
                 }
                 UiAction::InsightsExportCardPng => {
                     self.refresh_insights_cache();
@@ -8315,6 +8346,11 @@ impl DraftrApp {
                 || self.meeting_ui.ask_drawer_open
                 || self.meeting_ui.compact_detail_open
                 || !self.meeting_ui.filter.is_empty());
+        let narrative_esc_active = full_ws
+            && self.page == Page::Insights
+            && self.insights_ui.tab == InsightsTab::VoiceProfile
+            && !popup_open
+            && self.insights_ui.generating_narrative;
         let handles_esc = self.tour_state.active
             || self.mic_quiz.open
             || (voice_modal_open && !popup_open)
@@ -8328,6 +8364,7 @@ impl DraftrApp {
             || (self.file_import.active && !popup_open)
             || self.core.tts_speaking()
             || confirm_clear_open
+            || narrative_esc_active
             || has_lab_overlay
             || (full_ws
                 && self.page == Page::Lab
@@ -8590,6 +8627,8 @@ impl DraftrApp {
                 self.sync_lab_ui();
             } else if confirm_clear_open {
                 self.history_ui.confirm_clear = false;
+            } else if narrative_esc_active {
+                self.cancel_narrative_job();
             } else if voice_modal_open && !popup_open {
                 self.settings_ui.voice_modal = 0;
                 self.settings_ui.screen_assistant_open = false;
@@ -13724,14 +13763,42 @@ impl eframe::App for DraftrApp {
     }
 }
 
-fn run_local_text_prompt(
+fn run_local_text_prompt_with_model(
     settings: &Settings,
     system: &str,
     user: &str,
     max_tokens: u32,
     timeout: Duration,
-) -> Result<String, String> {
-    run_local_text_prompt_cancellable(settings, system, user, max_tokens, timeout, None)
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(String, String), String> {
+    let resolved = cleanup::resolve_local_endpoint_for_settings(settings, None);
+    let model_label = match &resolved {
+        cleanup::ResolvedLocalEndpoint::BuiltIn(ep) => {
+            crate::local_llm::find_catalog_entry(&ep.model_id)
+                .map_or_else(|| ep.model_id.clone(), |e| e.name.to_owned())
+        }
+        cleanup::ResolvedLocalEndpoint::Ollama { model, .. } => model.clone(),
+        cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => {
+            let msg = if reason.trim().is_empty() {
+                "No local AI model is ready. Open Settings -> Voice & AI to set up Built-in local AI or Ollama.".into()
+            } else {
+                reason.clone()
+            };
+            return Err(msg);
+        }
+    };
+    let text = cleanup::run_resolved_local_chat(
+        &resolved,
+        system,
+        user,
+        timeout,
+        max_tokens,
+        None,
+        true,
+        cancel,
+        None,
+    )?;
+    Ok((model_label, text))
 }
 
 fn run_local_text_prompt_cancellable(
@@ -13742,26 +13809,8 @@ fn run_local_text_prompt_cancellable(
     timeout: Duration,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<String, String> {
-    let resolved = cleanup::resolve_local_endpoint_for_settings(settings, None);
-    if let cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } = resolved {
-        let msg = if reason.trim().is_empty() {
-            "No local AI model is ready. Open Settings -> Voice & AI to set up Built-in local AI or Ollama.".into()
-        } else {
-            reason
-        };
-        return Err(msg);
-    }
-    cleanup::run_resolved_local_chat(
-        &resolved,
-        system,
-        user,
-        timeout,
-        max_tokens,
-        None,
-        true,
-        cancel,
-        None,
-    )
+    run_local_text_prompt_with_model(settings, system, user, max_tokens, timeout, cancel)
+        .map(|(_, text)| text)
 }
 
 fn spawn_call_detect_thread(
@@ -16161,7 +16210,7 @@ mod close_policy_tests {
 
         // CLI / launch navigation `--page settings --settings-section screen-assistant`
         // opens Settings -> General -> Screen Assistant directly in Full Workspace.
-        app.apply_launch_navigation(Some(super::Page::Settings), None, Some("screen-assistant"));
+        app.apply_launch_navigation(Some(super::Page::Settings), None, None, Some("screen-assistant"));
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.settings_ui.section, SettingsSection::General);
         assert!(
@@ -16171,7 +16220,7 @@ mod close_policy_tests {
 
         // In Dictation Only mode, Screen Assistant stays hidden/closed.
         app.settings.dictation_only = true;
-        app.apply_launch_navigation(Some(super::Page::Settings), None, Some("screen-assistant"));
+        app.apply_launch_navigation(Some(super::Page::Settings), None, None, Some("screen-assistant"));
         assert!(!app.settings_ui.screen_assistant_open);
 
         // UiAction::OpenScreenAssistantSettings also jumps directly to Settings -> General -> Screen Assistant.
@@ -18292,7 +18341,7 @@ mod close_policy_tests {
                     "--page style" | "pending link" => {
                         let page = Page::from_key("style").unwrap();
                         app.page = page;
-                        app.apply_launch_navigation(Some(page), None, None);
+                        app.apply_launch_navigation(Some(page), None, None, None);
                         if entry == "pending link" {
                             app.handle_deeplink_target(parse_deeplink(style_link).unwrap());
                         }
@@ -22581,15 +22630,15 @@ mod close_policy_tests {
             assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
 
             // Launch CLI `--page snippets` & `--page dict` routing via Page::from_key_with_tabs + apply_launch_navigation.
-            let (pg_s, _, tab_s) = super::Page::from_key_with_tabs("snippets").unwrap();
+            let (pg_s, itab_s, tab_s) = super::Page::from_key_with_tabs("snippets").unwrap();
             app.page = pg_s;
-            app.apply_launch_navigation(Some(pg_s), tab_s, None);
+            app.apply_launch_navigation(Some(pg_s), itab_s, tab_s, None);
             assert_eq!(app.page, super::Page::Dictionary);
             assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
 
-            let (pg_d, _, tab_d) = super::Page::from_key_with_tabs("dict").unwrap();
+            let (pg_d, itab_d, tab_d) = super::Page::from_key_with_tabs("dict").unwrap();
             app.page = pg_d;
-            app.apply_launch_navigation(Some(pg_d), tab_d, None);
+            app.apply_launch_navigation(Some(pg_d), itab_d, tab_d, None);
             assert_eq!(app.page, super::Page::Dictionary);
             assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Dictionary);
         }
@@ -23219,6 +23268,79 @@ mod close_policy_tests {
         assert!(app.history_ui.collapsed_groups.is_empty());
         assert!(app.history_ui.selected_group.is_none());
         assert!(app.history_ui.jump_target.is_none());
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn cli_and_deeplink_route_insights_tabs_and_clamp_dictation_only() {
+        assert_eq!(
+            super::Page::from_key_with_tabs("profile"),
+            Some((super::Page::Insights, Some(crate::ui::InsightsTab::VoiceProfile), None))
+        );
+        assert_eq!(
+            super::Page::from_key_with_tabs("history"),
+            Some((super::Page::Insights, Some(crate::ui::InsightsTab::History), None))
+        );
+        assert_eq!(
+            super::Page::from_key_with_tabs("insights"),
+            Some((super::Page::Insights, Some(crate::ui::InsightsTab::Overview), None))
+        );
+
+        let path = test_profile("insights_tab_routing");
+        let mut app = make_test_app_on_page(&path, super::Page::Dictate);
+        let ctx = eframe::egui::Context::default();
+        app.settings.dictation_only = false;
+
+        let (pg_h, itab_h, dtab_h) = super::Page::from_key_with_tabs("history").unwrap();
+        app.apply_launch_navigation(Some(pg_h), itab_h, dtab_h, None);
+        assert_eq!(app.page, super::Page::Insights);
+        assert_eq!(app.insights_ui.tab, crate::ui::InsightsTab::History);
+
+        let (pg_p, itab_p, dtab_p) = super::Page::from_key_with_tabs("profile").unwrap();
+        app.apply_launch_navigation(Some(pg_p), itab_p, dtab_p, None);
+        assert_eq!(app.page, super::Page::Insights);
+        assert_eq!(app.insights_ui.tab, crate::ui::InsightsTab::VoiceProfile);
+
+        // Deep-link to `draftr://page/profile` switches to Voice Profile in Full Workspace.
+        app.insights_ui.tab = crate::ui::InsightsTab::Overview;
+        app.handle_deeplink_target(crate::deeplink::parse_deeplink("draftr://page/profile").unwrap());
+        assert_eq!(app.page, super::Page::Insights);
+        assert_eq!(app.insights_ui.tab, crate::ui::InsightsTab::VoiceProfile);
+
+        // Dictation Only clamps Insights tabs back to Dictate/Overview.
+        app.settings.dictation_only = true;
+        app.apply_launch_navigation(Some(pg_p), itab_p, dtab_p, None);
+        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(app.insights_ui.tab, crate::ui::InsightsTab::Overview);
+        app.settings.dictation_only = false;
+
+        // Narrative generation: re-entrancy guard, cancel action, and empty-reply error.
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.narrative_gen = 3;
+        app.narrative_cancel = Some(cancel_flag.clone());
+        app.insights_ui.generating_narrative = true;
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::VoiceProfileGenerateNarrative]);
+        assert_eq!(
+            app.narrative_gen, 3,
+            "duplicate VoiceProfileGenerateNarrative must be ignored while already generating"
+        );
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::VoiceProfileCancelNarrative]);
+        assert!(cancel_flag.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!app.insights_ui.generating_narrative);
+        assert_ne!(app.narrative_gen, 3);
+
+        // Empty model reply must surface an error and not overwrite cached narrative.
+        app.voice_profile_cache.narrative = "Existing summary.".into();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let gen = app.narrative_gen;
+        let _ = tx.send((gen, Ok(("qwen".into(), "   ".into()))));
+        app.narrative_rx = Some(rx);
+        app.insights_ui.generating_narrative = true;
+        app.poll_narrative_rx();
+        assert!(!app.insights_ui.generating_narrative);
+        assert!(app.insights_ui.narrative_error.is_some());
+        assert_eq!(app.voice_profile_cache.narrative, "Existing summary.");
 
         remove_test_profile(&path);
     }
