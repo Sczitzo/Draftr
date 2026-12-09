@@ -5,6 +5,8 @@
 //!   draftr-sign sign [--key <private-key-path>] [--version <X.Y.Z>] \
 //!                    --exe <path/to/Draftr.exe> --out <path/to/update-manifest.json> \
 //!                    [--notes "..."]
+//!   draftr-sign verify --manifest <path/to/update-manifest.json> \
+//!                      --exe <path/to/Draftr.exe> [--version <X.Y.Z>] [--pubkey <b64>]
 
 use base64::Engine;
 use ring::digest::{Context, SHA256};
@@ -20,6 +22,8 @@ mod release_notes;
 const MIN_EXE_BYTES: u64 = 1024;
 const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_NOTES_CHARS: usize = 160;
+/// Base64-encoded 32-byte Ed25519 public key matching `src/updater.rs::UPDATE_PUBLIC_KEY_B64`.
+const DEFAULT_PUBLIC_KEY_B64: &str = "9q484u2HNAx+XNPV0fyXm5rldUH+8Q2QR9fu1N4rFFM=";
 
 fn sanitize_notes(raw: &str) -> String {
     let mut out = String::new();
@@ -218,10 +222,94 @@ fn sign(
     Ok(())
 }
 
+fn verify_manifest(
+    pubkey_b64: &str,
+    manifest_path: &Path,
+    exe_path: &Path,
+    expected_version: Option<&str>,
+) -> Result<(), String> {
+    let raw = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("read manifest {}: {e}", manifest_path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse manifest {}: {e}", manifest_path.display()))?;
+    let version_raw = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "manifest missing string 'version'".to_owned())?;
+    let version = parse_canonical_semver(version_raw)?;
+    if let Some(exp) = expected_version {
+        let exp_ver = parse_canonical_semver(exp)?;
+        if version != exp_ver {
+            return Err(format!(
+                "manifest version '{version}' does not match expected '{exp_ver}'"
+            ));
+        }
+    }
+    let asset = val
+        .get("asset")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "manifest missing string 'asset'".to_owned())?;
+    if asset != "Draftr.exe" {
+        return Err(format!("unsupported manifest asset '{asset}' (expected Draftr.exe)"));
+    }
+    let expected_sha = val
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "manifest missing string 'sha256'".to_owned())?;
+    let expected_size = val
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "manifest missing integer 'size'".to_owned())?;
+    let sig_b64 = val
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "manifest missing string 'signature'".to_owned())?;
+    let notes = val
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if notes != sanitize_notes(notes) {
+        return Err("manifest 'notes' is not properly sanitized or exceeds 160 chars".to_owned());
+    }
+
+    let (actual_sha, actual_size) = sha256_size_and_pe_check(exe_path)?;
+    if actual_size != expected_size {
+        return Err(format!(
+            "executable size mismatch: manifest={expected_size}, actual={actual_size}"
+        ));
+    }
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        return Err(format!(
+            "executable sha256 mismatch: manifest={expected_sha}, actual={actual_sha}"
+        ));
+    }
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let pub_bytes = b64
+        .decode(pubkey_b64.trim())
+        .map_err(|e| format!("invalid base64 public key: {e}"))?;
+    let sig_bytes = b64
+        .decode(sig_b64.trim())
+        .map_err(|e| format!("invalid base64 signature: {e}"))?;
+    let payload = canonical_payload(
+        &version,
+        asset,
+        actual_size,
+        &actual_sha.to_ascii_lowercase(),
+        notes,
+    );
+    UnparsedPublicKey::new(&ED25519, &pub_bytes)
+        .verify(payload.as_bytes(), &sig_bytes)
+        .map_err(|_| "Ed25519 signature verification failed".to_owned())?;
+
+    println!("Verified {asset} v{version} ({actual_size} bytes, sha256={actual_sha}, Ed25519 signature OK)");
+    Ok(())
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
-        eprintln!("Usage: draftr-sign <keygen|sign> ...");
+        eprintln!("Usage: draftr-sign <keygen|sign|verify> ...");
         std::process::exit(2);
     };
     let result = match cmd.as_str() {
@@ -288,7 +376,46 @@ fn main() {
                 ),
             }
         }
-        other => Err(format!("Unknown subcommand '{other}' (expected keygen or sign)")),
+        "verify" => {
+            let mut manifest: Option<PathBuf> = None;
+            let mut exe: Option<PathBuf> = None;
+            let mut expected_version: Option<String> = None;
+            let mut pubkey = DEFAULT_PUBLIC_KEY_B64.to_owned();
+            while let Some(a) = args.next() {
+                match a.as_str() {
+                    "--manifest" => manifest = args.next().map(PathBuf::from),
+                    "--exe" => exe = args.next().map(PathBuf::from),
+                    "--version" => {
+                        let Some(v) = args.next() else {
+                            eprintln!("--version requires a value");
+                            std::process::exit(2);
+                        };
+                        expected_version = Some(v);
+                    }
+                    "--pubkey" => {
+                        let Some(v) = args.next() else {
+                            eprintln!("--pubkey requires a value");
+                            std::process::exit(2);
+                        };
+                        pubkey = v;
+                    }
+                    other => {
+                        eprintln!("Unknown flag: {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            match (manifest, exe) {
+                (Some(m), Some(e)) => {
+                    verify_manifest(&pubkey, &m, &e, expected_version.as_deref())
+                }
+                _ => Err(
+                    "Usage: draftr-sign verify --manifest <update-manifest.json> --exe <Draftr.exe> [--version <X.Y.Z>] [--pubkey <b64>]"
+                        .into(),
+                ),
+            }
+        }
+        other => Err(format!("Unknown subcommand '{other}' (expected keygen, sign, or verify)")),
     };
     if let Err(err) = result {
         eprintln!("draftr-sign error: {err}");
@@ -351,5 +478,72 @@ mod tests {
             resolve_notes(env!("CARGO_PKG_VERSION"), Some("Custom note")),
             "Custom note"
         );
+    }
+
+    #[test]
+    fn verify_accepts_signed_manifest_and_rejects_tampered_exe_notes_or_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr_sign_verify_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_file = dir.join("key.b64");
+        let manifest_file = dir.join("update-manifest.json");
+        let exe_file = dir.join("Draftr.exe");
+
+        keygen(&key_file, true).unwrap();
+        let pair = load_keypair(key_file.to_str()).unwrap();
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref());
+
+        let mut good_exe = vec![0x42_u8; 2048];
+        good_exe[0] = b'M';
+        good_exe[1] = b'Z';
+        std::fs::write(&exe_file, &good_exe).unwrap();
+
+        sign(
+            key_file.to_str(),
+            "1.17.0",
+            "Draftr.exe",
+            &exe_file,
+            &manifest_file,
+            "Release summary",
+        )
+        .unwrap();
+
+        // Valid manifest + matching exe + matching version must pass.
+        verify_manifest(&pub_b64, &manifest_file, &exe_file, Some("1.17.0")).unwrap();
+        // Wrong expected version must fail.
+        assert!(verify_manifest(&pub_b64, &manifest_file, &exe_file, Some("1.16.0")).is_err());
+
+        // Tampered exe bytes must fail.
+        let mut tampered_exe = good_exe.clone();
+        tampered_exe[100] ^= 0xFF;
+        let bad_exe_file = dir.join("Draftr-bad.exe");
+        std::fs::write(&bad_exe_file, &tampered_exe).unwrap();
+        assert!(verify_manifest(&pub_b64, &manifest_file, &bad_exe_file, Some("1.17.0")).is_err());
+
+        // Tampered manifest notes must fail signature check.
+        let mut manifest_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_file).unwrap()).unwrap();
+        manifest_val["notes"] = serde_json::json!("Tampered notes");
+        let bad_manifest = dir.join("bad-manifest.json");
+        std::fs::write(
+            &bad_manifest,
+            serde_json::to_string_pretty(&manifest_val).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_manifest(&pub_b64, &bad_manifest, &exe_file, Some("1.17.0")).is_err());
+
+        // Wrong public key must fail signature check.
+        let other_key = dir.join("other-key.b64");
+        keygen(&other_key, true).unwrap();
+        let other_pair = load_keypair(other_key.to_str()).unwrap();
+        let other_pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(other_pair.public_key().as_ref());
+        assert!(verify_manifest(&other_pub_b64, &manifest_file, &exe_file, Some("1.17.0")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

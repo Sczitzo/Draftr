@@ -228,6 +228,36 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+pub const RELEASE_1_17_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1170-scratchpad",
+        target_id: "scratchpad.editor",
+        page: Page::Scratchpad,
+        settings_section: None,
+        title: "2-pane Scratchpad & Dictate here",
+        body: "Browse colored folders and search notes on the left (or 1-pane drill-down on Compact), click Dictate here to speak straight into your note, insert checklists, or export Markdown.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1170-tasks",
+        target_id: "tasks.list",
+        page: Page::Tasks,
+        settings_section: None,
+        title: "Unified Tasks, due dates & 1-step Undo",
+        body: "See standalone tasks, Scratchpad checklists, and Meeting action items in one place — add local due dates, edit tasks inline, or undo deletes and Clear completed in one click.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1170-insights",
+        target_id: "insights.overview",
+        page: Page::Insights,
+        settings_section: None,
+        title: "Faster Insights, History & private Ask Screen",
+        body: "Drill into paginated Day and App history with full 18-theme contrast, and press Esc anytime to cancel Voice Profile or active-window Ask Screen runs.",
+        sample_action: None,
+    },
+];
+
 pub const RELEASE_1_16_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1160-capture",
@@ -330,6 +360,7 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.17.0" => Some(RELEASE_1_17_0_TOUR_STEPS),
         "1.16.0" => Some(RELEASE_1_16_0_TOUR_STEPS),
         "1.15.0" => Some(RELEASE_1_15_0_TOUR_STEPS),
         "1.14.4" | "1.14.3" => Some(RELEASE_1_14_3_TOUR_STEPS),
@@ -340,6 +371,7 @@ pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
 fn canonical_release_version(version: &str) -> Option<&'static str> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.17.0" => Some("1.17.0"),
         "1.16.0" => Some("1.16.0"),
         "1.15.0" => Some("1.15.0"),
         "1.14.4" => Some("1.14.4"),
@@ -1310,6 +1342,31 @@ mod tests {
         let nav3 = tour.next().expect("step 3");
         assert_eq!(nav3.page, Some(Page::Meetings));
         assert_eq!(nav3.reveal_target, Some("meetings.reader"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn v1170_workspace_walkthrough_navigates_scratchpad_tasks_and_insights_without_marking_onboarding() {
+        let steps = release_tour_steps("1.17.0").expect("v1.17.0 release tour steps");
+        assert_eq!(steps.len(), 3);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.17.0")
+            .expect("v1.17.0 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Scratchpad));
+        assert_eq!(nav1.reveal_target, Some("scratchpad.editor"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Tasks));
+        assert_eq!(nav2.reveal_target, Some("tasks.list"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Insights));
+        assert_eq!(nav3.reveal_target, Some("insights.overview"));
 
         assert!(tour.next().is_none());
         assert!(!tour.active);

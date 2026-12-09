@@ -3536,6 +3536,11 @@ impl DraftrApp {
             self.switch_page(pg);
         }
         if let Some(target) = nav.reveal_target {
+            if target == "insights.overview" {
+                self.insights_ui.tab = InsightsTab::Overview;
+            } else if target == "insights.voice" {
+                self.insights_ui.tab = InsightsTab::VoiceProfile;
+            }
             self.tour_registry.request_reveal(target);
         }
     }
@@ -11513,6 +11518,193 @@ impl DraftrApp {
                     p.muted,
                 );
             }
+            HighlightVisual::ScratchpadSplitAndVoice => {
+                // Left folder & note list pane + right editor pane with animated "Dictate here" pill & checklist
+                let gap = 8.0;
+                let list_w = (inner.width() * 0.34).clamp(96.0, 146.0);
+                let list_r = Rect::from_min_size(inner.left_top(), vec2(list_w, inner.height()));
+                let ed_r = Rect::from_min_size(
+                    pos2(list_r.right() + gap, inner.top()),
+                    vec2((inner.width() - list_w - gap).max(120.0), inner.height()),
+                );
+                painter.rect_filled(list_r, CornerRadius::same(7), p.surface2);
+                painter.rect_stroke(list_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                painter.rect_filled(ed_r, CornerRadius::same(7), p.surface);
+                painter.rect_stroke(ed_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)), StrokeKind::Inside);
+
+                // Colored folder dots in left rail
+                let dot_cols = [p.accent, p.green, p.amber, p.blue];
+                for (di, col) in dot_cols.iter().enumerate() {
+                    painter.circle_filled(pos2(list_r.left() + 12.0 + di as f32 * 12.0, list_r.top() + 11.0), 3.2, *col);
+                }
+                let active_row = ((anim_t * 2.0) as usize) % 2;
+                for i in 0..2 {
+                    let ry = list_r.top() + 22.0 + i as f32 * 36.0;
+                    let row_r = Rect::from_min_size(pos2(list_r.left() + 6.0, ry), vec2(list_r.width() - 12.0, 30.0));
+                    let sel = i == active_row;
+                    painter.rect_filled(
+                        row_r,
+                        CornerRadius::same(5),
+                        if sel { p.accent.gamma_multiply(0.22) } else { p.surface },
+                    );
+                    if sel {
+                        let bar = Rect::from_min_size(pos2(row_r.left() + 1.5, row_r.top() + 4.0), vec2(2.5, row_r.height() - 8.0));
+                        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+                    }
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(row_r.left() + 9.0, row_r.top() + 8.0), vec2((row_r.width() - 22.0).max(20.0), 4.5)),
+                        CornerRadius::same(2),
+                        if sel { p.fg } else { p.muted },
+                    );
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(row_r.left() + 9.0, row_r.top() + 18.0), vec2((row_r.width() - 38.0).max(16.0), 3.5)),
+                        CornerRadius::same(2),
+                        p.faint,
+                    );
+                }
+
+                // Right editor header: pulsing "Dictate here" pill + "+ Checklist" chip
+                let pulse = (anim_t * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                let mic_pill = Rect::from_min_size(pos2(ed_r.left() + 8.0, ed_r.top() + 8.0), vec2(96.0, 20.0));
+                painter.rect_filled(mic_pill, CornerRadius::same(10), p.accent.gamma_multiply(0.18 + pulse * 0.14));
+                painter.rect_stroke(mic_pill, CornerRadius::same(10), Stroke::new(1.0_f32, p.accent.gamma_multiply(0.7)), StrokeKind::Inside);
+                let mic_ic = Rect::from_center_size(pos2(mic_pill.left() + 12.0, mic_pill.center().y), vec2(11.0, 11.0));
+                ui::widgets::draw_icon(&painter, mic_ic, ui::widgets::Icon::Mic, p.accent);
+                painter.text(
+                    pos2(mic_pill.left() + 22.0, mic_pill.center().y),
+                    Align2::LEFT_CENTER,
+                    "Dictate here",
+                    FontId::proportional(9.5),
+                    p.fg,
+                );
+
+                let chk_pill = Rect::from_min_size(pos2(mic_pill.right() + 6.0, ed_r.top() + 8.0), vec2(66.0, 20.0));
+                if chk_pill.right() <= ed_r.right() - 6.0 {
+                    painter.rect_filled(chk_pill, CornerRadius::same(10), p.surface2);
+                    painter.rect_stroke(chk_pill, CornerRadius::same(10), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                    painter.text(chk_pill.center(), Align2::CENTER_CENTER, "+ Checklist", FontId::proportional(9.0), p.muted);
+                }
+
+                // Checklist & body lines inside editor
+                for li in 0..3 {
+                    let ly = ed_r.top() + 38.0 + li as f32 * 18.0;
+                    if ly + 12.0 > ed_r.bottom() - 6.0 {
+                        break;
+                    }
+                    let box_r = Rect::from_min_size(pos2(ed_r.left() + 10.0, ly), vec2(11.0, 11.0));
+                    let checked = li == 0;
+                    painter.rect_filled(box_r, CornerRadius::same(3), if checked { p.green.gamma_multiply(0.22) } else { p.surface2 });
+                    painter.rect_stroke(box_r, CornerRadius::same(3), Stroke::new(1.0_f32, if checked { p.green } else { p.line }), StrokeKind::Inside);
+                    if checked {
+                        ui::widgets::draw_icon(&painter, box_r.shrink(1.5), ui::widgets::Icon::Check, p.green);
+                    }
+                    let lw = (ed_r.width() - 42.0 - li as f32 * 22.0).max(36.0);
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(box_r.right() + 8.0, ly + 3.0), vec2(lw, 4.5)),
+                        CornerRadius::same(2),
+                        if checked { p.faint } else { p.muted.gamma_multiply(0.75) },
+                    );
+                }
+            }
+            HighlightVisual::UnifiedTasksDueAndUndo => {
+                // Two unified task rows with due/source pills + bottom 1-step Undo toast strip
+                let row_h = 30.0;
+                let items = [
+                    ("Due today", p.amber, "Scratchpad", p.blue, true),
+                    ("Overdue", p.rec, "Meeting", p.accent, false),
+                ];
+                for (i, (due_lbl, due_col, src_lbl, src_col, done)) in items.iter().enumerate() {
+                    let ry = inner.top() + i as f32 * (row_h + 6.0);
+                    let rr = Rect::from_min_size(pos2(inner.left(), ry), vec2(inner.width(), row_h));
+                    painter.rect_filled(rr, CornerRadius::same(7), p.surface);
+                    painter.rect_stroke(rr, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+
+                    let cb = Rect::from_center_size(pos2(rr.left() + 14.0, rr.center().y), vec2(12.0, 12.0));
+                    let toggled = *done || anim_t > 0.6;
+                    painter.rect_filled(cb, CornerRadius::same(3), if toggled { p.green.gamma_multiply(0.22) } else { p.surface2 });
+                    painter.rect_stroke(cb, CornerRadius::same(3), Stroke::new(1.0_f32, if toggled { p.green } else { p.line }), StrokeKind::Inside);
+                    if toggled {
+                        ui::widgets::draw_icon(&painter, cb.shrink(1.5), ui::widgets::Icon::Check, p.green);
+                    }
+
+                    let line_w = (rr.width() - 190.0).clamp(40.0, 160.0);
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(cb.right() + 8.0, rr.center().y - 2.5), vec2(line_w, 5.0)),
+                        CornerRadius::same(2),
+                        p.fg.gamma_multiply(0.75),
+                    );
+
+                    // Due badge + Source badge on right
+                    let src_r = Rect::from_min_size(pos2(rr.right() - 74.0, rr.center().y - 9.0), vec2(66.0, 18.0));
+                    painter.rect_filled(src_r, CornerRadius::same(9), src_col.gamma_multiply(0.18));
+                    painter.text(src_r.center(), Align2::CENTER_CENTER, *src_lbl, FontId::proportional(9.0), p.fg);
+
+                    let due_r = Rect::from_min_size(pos2(src_r.left() - 68.0, rr.center().y - 9.0), vec2(62.0, 18.0));
+                    if due_r.left() > cb.right() + 48.0 {
+                        painter.rect_filled(due_r, CornerRadius::same(9), due_col.gamma_multiply(0.20));
+                        painter.rect_stroke(due_r, CornerRadius::same(9), Stroke::new(1.0_f32, due_col.gamma_multiply(0.6)), StrokeKind::Inside);
+                        painter.text(due_r.center(), Align2::CENTER_CENTER, *due_lbl, FontId::proportional(9.0), p.fg);
+                    }
+                }
+
+                // Bottom Undo strip
+                let undo_r = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 26.0), inner.right_bottom());
+                painter.rect_filled(undo_r, CornerRadius::same(7), p.accent.gamma_multiply(0.14));
+                painter.rect_stroke(undo_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)), StrokeKind::Inside);
+                painter.text(
+                    pos2(undo_r.left() + 10.0, undo_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Cleared completed tasks",
+                    FontId::proportional(10.0),
+                    p.fg,
+                );
+                let btn_r = Rect::from_min_size(pos2(undo_r.right() - 56.0, undo_r.center().y - 9.0), vec2(48.0, 18.0));
+                painter.rect_filled(btn_r, CornerRadius::same(5), p.accent);
+                painter.text(btn_r.center(), Align2::CENTER_CENTER, "Undo", FontId::proportional(9.5), p.accent_fg);
+            }
+            HighlightVisual::InsightsAndPrivateAskScreen => {
+                // Left: Paginated History (Day / App) card; Right: Active-window Ask Screen + Esc cancel
+                let gap = 10.0;
+                let half_w = (inner.width() - gap) * 0.5;
+                let left_r = Rect::from_min_size(inner.left_top(), vec2(half_w, inner.height()));
+                let right_r = Rect::from_min_size(pos2(left_r.right() + gap, inner.top()), vec2(half_w, inner.height()));
+
+                painter.rect_filled(left_r, CornerRadius::same(7), p.surface);
+                painter.rect_stroke(left_r, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                painter.text(pos2(left_r.left() + 10.0, left_r.top() + 13.0), Align2::LEFT_CENTER, "History · Day / App", FontId::proportional(10.5), p.fg);
+                for ri in 0..3 {
+                    let ry = left_r.top() + 28.0 + ri as f32 * 18.0;
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(left_r.left() + 10.0, ry), vec2((left_r.width() - 20.0).max(20.0), 11.0)),
+                        CornerRadius::same(4),
+                        if ri == 0 { p.accent.gamma_multiply(0.20) } else { p.surface2 },
+                    );
+                }
+                let page_idx = if anim_t > 0.5 { "Page 2 / 4" } else { "Page 1 / 4" };
+                painter.text(
+                    pos2(left_r.center().x, left_r.bottom() - 12.0),
+                    Align2::CENTER_CENTER,
+                    page_idx,
+                    FontId::proportional(9.5),
+                    p.muted,
+                );
+
+                painter.rect_filled(right_r, CornerRadius::same(7), p.green.gamma_multiply(0.10));
+                painter.rect_stroke(right_r, CornerRadius::same(7), Stroke::new(1.1_f32, p.green.gamma_multiply(0.55)), StrokeKind::Inside);
+                painter.text(pos2(right_r.left() + 10.0, right_r.top() + 13.0), Align2::LEFT_CENTER, "Ask Screen", FontId::proportional(10.5), p.fg);
+                let win_r = Rect::from_min_size(
+                    pos2(right_r.left() + 10.0, right_r.top() + 28.0),
+                    vec2((right_r.width() - 20.0).max(24.0), 34.0),
+                );
+                painter.rect_filled(win_r, CornerRadius::same(5), p.surface);
+                painter.rect_stroke(win_r, CornerRadius::same(5), Stroke::new(1.0_f32, p.green.gamma_multiply(0.7)), StrokeKind::Inside);
+                painter.text(win_r.center(), Align2::CENTER_CENTER, "Active window only", FontId::proportional(9.5), p.fg);
+
+                let esc_r = Rect::from_min_size(pos2(right_r.left() + 10.0, right_r.bottom() - 24.0), vec2(84.0, 17.0));
+                painter.rect_filled(esc_r, CornerRadius::same(8), p.surface2);
+                painter.rect_stroke(esc_r, CornerRadius::same(8), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                painter.text(esc_r.center(), Align2::CENTER_CENTER, "Esc to cancel", FontId::proportional(9.0), p.muted);
+            }
         }
     }
 
@@ -11584,6 +11776,9 @@ impl DraftrApp {
             crate::release_notes::HighlightTarget::InsightsOverview if self.settings.dictation_only => None,
             crate::release_notes::HighlightTarget::PromptLab if self.settings.dictation_only => None,
             crate::release_notes::HighlightTarget::Meetings if self.settings.dictation_only => None,
+            crate::release_notes::HighlightTarget::Scratchpad if self.settings.dictation_only => None,
+            crate::release_notes::HighlightTarget::Tasks if self.settings.dictation_only => None,
+            crate::release_notes::HighlightTarget::InsightsHistory if self.settings.dictation_only => None,
             crate::release_notes::HighlightTarget::InsightsVocabulary if self.settings.dictation_only => {
                 Some("Open Dictionary")
             }
@@ -11770,6 +11965,20 @@ impl DraftrApp {
                                         }
                                         crate::release_notes::HighlightTarget::Meetings => {
                                             actions.push(UiAction::GoPage(Page::Meetings));
+                                        }
+                                        crate::release_notes::HighlightTarget::Scratchpad => {
+                                            actions.push(UiAction::GoPage(Page::Scratchpad));
+                                        }
+                                        crate::release_notes::HighlightTarget::Tasks => {
+                                            actions.push(UiAction::GoPage(Page::Tasks));
+                                        }
+                                        crate::release_notes::HighlightTarget::InsightsHistory => {
+                                            if self.settings.dictation_only {
+                                                self.toast("Switch to Full Workspace to open Insights.");
+                                            } else {
+                                                actions.push(UiAction::GoInsightsTab(InsightsTab::History));
+                                                actions.push(UiAction::GoPage(Page::Insights));
+                                            }
                                         }
                                         crate::release_notes::HighlightTarget::None => {}
                                     }
@@ -22296,7 +22505,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::GoPage(super::Page::Meetings))));
+            .any(|a| matches!(a, UiAction::GoPage(super::Page::Tasks))));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -22344,10 +22553,18 @@ mod close_policy_tests {
             gather_texts(&c.shape, &mut texts_do_s0);
         }
         assert!(
-            !texts_do_s0
-                .iter()
-                .any(|(_, t)| t == "Open Meetings" || t == "Open Prompt Lab" || t == "Walk me through it"),
-            "Dictation Only must hide Meetings/Prompt Lab CTAs and walkthrough button"
+            !texts_do_s0.iter().any(|(_, t)| {
+                matches!(
+                    t.as_str(),
+                    "Open Scratchpad"
+                        | "Open Tasks"
+                        | "Open History"
+                        | "Open Meetings"
+                        | "Open Prompt Lab"
+                        | "Walk me through it"
+                )
+            }),
+            "Dictation Only must hide Full Workspace CTAs and walkthrough button"
         );
 
         // Mode Picker Esc defaults to Full Workspace and ChecklistReset clears all milestones atomically.
@@ -22394,11 +22611,11 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert_eq!(app.page, super::Page::Meetings);
+        assert_eq!(app.page, super::Page::Scratchpad);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "meetings.record"
+            "scratchpad.editor"
         );
 
         // Prompt Lab walkthrough sample prompt also loads cleanly into empty Draft without clobbering.
