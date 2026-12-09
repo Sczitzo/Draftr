@@ -2552,6 +2552,42 @@ struct ActiveCommand {
     restore_warning: Option<String>,
 }
 
+fn preflight_screen_assistant(
+    settings: &Settings,
+    has_provider_key: bool,
+    external_target_missing: bool,
+) -> Result<(), String> {
+    if !settings.assistant_capture_full_screen && external_target_missing {
+        return Err(
+            "Active window capture needs another window in focus. Assign a Screen Assistant hotkey to ask from any app, or switch Capture scope to Full monitor in Settings → General → Screen Assistant."
+                .into(),
+        );
+    }
+    if settings.assistant_provider == crate::storage::PromptProvider::Local {
+        if settings.assistant_local_model.trim().is_empty() && settings.local_model.trim().is_empty() {
+            return Err(
+                "Choose a local vision model (or Gemini, Claude, or OpenAI) under Settings → General → Screen Assistant."
+                    .into(),
+            );
+        }
+    } else {
+        if !settings.cloud_enabled {
+            return Err(
+                "Paid cloud AI is turned off. Turn on Paid cloud AI or pick a local vision model in Settings → General → Screen Assistant."
+                    .into(),
+            );
+        }
+        if !has_provider_key {
+            return Err(format!(
+                "{} needs an API key. Set {} in your Windows user environment, or choose a Local vision model under Settings → General → Screen Assistant.",
+                settings.assistant_provider.label(),
+                settings.assistant_provider.keys().join(" or ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct ActiveAssistant {
     screenshot: crate::screen_capture::CapturedScreen,
     app_name: Option<String>,
@@ -4276,6 +4312,36 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 let s = core.settings();
                 let capture_hwnd = target.filter(|t| !t.is_ours()).map(Target::window);
                 let app_name = target.filter(|t| !t.is_ours()).and_then(Target::app_name);
+                let scope_fallback = if s.assistant_capture_full_screen {
+                    "Full monitor"
+                } else {
+                    "Active window"
+                };
+                let provider_lbl = if s.assistant_provider == crate::storage::PromptProvider::Gemini
+                    && s.assistant_live_mode
+                {
+                    "Gemini Live".to_owned()
+                } else {
+                    s.assistant_provider.label().to_owned()
+                };
+                let has_key = s.assistant_provider == crate::storage::PromptProvider::Local
+                    || cleanup::provider_key(s.assistant_provider).is_some();
+                if let Err(msg) = preflight_screen_assistant(&s, has_key, capture_hwnd.is_none()) {
+                    core.emit(UiEvent::AssistantReply(AssistantReply {
+                        question: String::new(),
+                        answer: String::new(),
+                        app_name,
+                        scope_label: scope_fallback.to_owned(),
+                        provider_label: provider_lbl,
+                        tts_note: None,
+                        error: Some(msg.clone()),
+                        streaming: false,
+                    }));
+                    core.set_status(msg);
+                    core.set_outcome("Capture failed", 2.5);
+                    core.cue(Cue::Error);
+                    continue;
+                }
                 let screenshot = match crate::screen_capture::capture_screen(
                     capture_hwnd,
                     s.assistant_capture_full_screen,
@@ -4283,7 +4349,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     Ok(cap) => cap,
                     Err(e) => {
                         let msg = format!("Screen Assistant could not capture the screen: {e}");
-                        core.shared.lock().unwrap().recording_error = msg.clone();
+                        core.emit(UiEvent::AssistantReply(AssistantReply {
+                            question: String::new(),
+                            answer: String::new(),
+                            app_name,
+                            scope_label: scope_fallback.to_owned(),
+                            provider_label: provider_lbl,
+                            tts_note: None,
+                            error: Some(msg.clone()),
+                            streaming: false,
+                        }));
                         core.set_status(msg);
                         core.set_outcome("Capture failed", 2.5);
                         core.cue(Cue::Error);
@@ -14620,5 +14695,36 @@ mod tests {
             !recorded.iter().any(|p| p.contains("/api/chat") || p.contains("/api/show")),
             "startup probe must be passive with zero warm/load requests: {recorded:?}"
         );
+    }
+
+    #[test]
+    fn preflight_screen_assistant_blocks_active_window_without_external_target_and_missing_cloud_prereqs() {
+        let mut s = Settings::default();
+        // Active window without external window (e.g., clicking Ask screen inside Draftr) must fail closed.
+        let err = preflight_screen_assistant(&s, true, true).unwrap_err();
+        assert!(err.contains("Active window") && err.contains("Full monitor"), "got: {err}");
+
+        // Full monitor allows in-app Ask screen when local model is configured.
+        s.assistant_capture_full_screen = true;
+        assert!(preflight_screen_assistant(&s, true, true).is_ok());
+
+        // Local provider with both assistant_local_model and local_model empty must fail closed.
+        s.assistant_local_model.clear();
+        s.local_model.clear();
+        assert!(preflight_screen_assistant(&s, true, false).is_err());
+
+        // Cloud provider with cloud_enabled == false must fail closed before capture/mic.
+        s.assistant_provider = crate::storage::PromptProvider::Gemini;
+        s.cloud_enabled = false;
+        let err = preflight_screen_assistant(&s, true, false).unwrap_err();
+        assert!(err.contains("Paid cloud AI"), "got: {err}");
+
+        // Cloud provider with missing API key must fail closed before capture/mic.
+        s.cloud_enabled = true;
+        let err = preflight_screen_assistant(&s, false, false).unwrap_err();
+        assert!(err.contains("GEMINI_API_KEY"), "got: {err}");
+
+        // Cloud provider ready with key & external target passes.
+        assert!(preflight_screen_assistant(&s, true, false).is_ok());
     }
 }

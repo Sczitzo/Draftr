@@ -10,6 +10,97 @@ pub(crate) const MAX_CAPTURE_EDGE: u32 = 1024;
 pub(crate) const FALLBACK_CAPTURE_EDGE: u32 = 768;
 pub(crate) const MAX_IMAGE_BYTES: usize = 512 * 1024;
 const JPEG_QUALITY: u8 = 82;
+pub(crate) const MAX_CAPTURE_PIXELS: usize = 64_000_000;
+const SRCCOPY_ROP: u32 = 0x00CC_0020;
+const CAPTUREBLT_ROP: u32 = 0x4000_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CaptureRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
+impl CaptureRect {
+    pub(crate) fn dimensions(self) -> Option<(u32, u32)> {
+        let w = self.right.saturating_sub(self.left);
+        let h = self.bottom.saturating_sub(self.top);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some((w as u32, h as u32))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CapturePlan {
+    pub(crate) rect: CaptureRect,
+    pub(crate) pw_rect: CaptureRect,
+    pub(crate) scope_label: &'static str,
+    pub(crate) try_print_window: bool,
+}
+
+/// Resolve the capture rectangle and strategy while strictly enforcing the `"Active window"`
+/// privacy boundary: never silently escalate to `"Full monitor"` when `full_monitor == false`.
+pub(crate) fn resolve_capture_plan(
+    full_monitor: bool,
+    win_pair: Option<(CaptureRect, CaptureRect)>,
+    monitor: CaptureRect,
+) -> Result<CapturePlan, String> {
+    if full_monitor {
+        monitor
+            .dimensions()
+            .ok_or_else(|| "Windows reported an empty monitor capture area.".to_owned())?;
+        return Ok(CapturePlan {
+            rect: monitor,
+            pw_rect: monitor,
+            scope_label: "Full monitor",
+            try_print_window: false,
+        });
+    }
+    let Some((ext_rect, full_rect)) = win_pair else {
+        return Err(
+            "No active window to capture. Focus another window and press your Screen Assistant hotkey, or switch Capture scope to Full monitor in Settings → General → Screen Assistant."
+                .into(),
+        );
+    };
+    ext_rect
+        .dimensions()
+        .ok_or_else(|| "Active window capture area was empty.".to_owned())?;
+    full_rect
+        .dimensions()
+        .ok_or_else(|| "Active window frame bounds were empty.".to_owned())?;
+    Ok(CapturePlan {
+        rect: ext_rect,
+        pw_rect: full_rect,
+        scope_label: "Active window",
+        try_print_window: true,
+    })
+}
+
+/// Choose the `BitBlt` raster op: omit `CAPTUREBLT` on `"Active window"` fallback so layered
+/// notification toasts, floating overlays, and Lantern are excluded from active-window crops.
+pub(crate) const fn bitblt_rop_for_scope(try_print_window: bool) -> u32 {
+    if try_print_window {
+        SRCCOPY_ROP
+    } else {
+        SRCCOPY_ROP | CAPTUREBLT_ROP
+    }
+}
+
+pub(crate) fn checked_bgra_buffer_len(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err("Captured screenshot had zero dimensions.".into());
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&px| px <= MAX_CAPTURE_PIXELS)
+        .ok_or_else(|| "Captured screenshot dimensions exceeded the safety limit.".to_owned())?;
+    pixels
+        .checked_mul(4)
+        .ok_or_else(|| "Captured screenshot buffer size overflowed.".to_owned())
+}
 
 #[derive(Clone, Debug)]
 pub struct CapturedScreen {
@@ -172,15 +263,18 @@ pub fn capture_screen(target_hwnd: Option<isize>, full_monitor: bool) -> Result<
 
 #[cfg(windows)]
 mod imp {
-    use super::{bgra_to_rgb, encode_rgb_to_jpeg_capped, is_mostly_black_rgb, CapturedScreen};
+    use super::{
+        bgra_to_rgb, bitblt_rop_for_scope, checked_bgra_buffer_len, encode_rgb_to_jpeg_capped,
+        is_mostly_black_rgb, resolve_capture_plan, CaptureRect, CapturedScreen,
+    };
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-        MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGBQUAD, SRCCOPY,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+        MONITOR_DEFAULTTOPRIMARY, RGBQUAD,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -308,7 +402,8 @@ mod imp {
                 rgbReserved: 0,
             }; 1],
         };
-        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        let bgra_len = checked_bgra_buffer_len(width, height)?;
+        let mut bgra = vec![0u8; bgra_len];
         let copied = unsafe {
             GetDIBits(
                 screen_dc,
@@ -326,11 +421,20 @@ mod imp {
         Ok(bgra_to_rgb(&bgra))
     }
 
-    fn window_rects(hwnd: HWND) -> Option<(RECT, RECT)> {
+    fn to_capture_rect(r: RECT) -> CaptureRect {
+        CaptureRect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
+
+    fn window_rects(hwnd: HWND) -> Option<(CaptureRect, CaptureRect)> {
         let mut win_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let win_ok = unsafe { GetWindowRect(hwnd, &mut win_rect) } != 0
-            && (win_rect.right - win_rect.left) >= 32
-            && (win_rect.bottom - win_rect.top) >= 32;
+            && win_rect.right.saturating_sub(win_rect.left) >= 32
+            && win_rect.bottom.saturating_sub(win_rect.top) >= 32;
         let mut ext_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let hr = unsafe {
             DwmGetWindowAttribute(
@@ -341,17 +445,17 @@ mod imp {
             )
         };
         let ext_ok = hr == 0
-            && (ext_rect.right - ext_rect.left) >= 32
-            && (ext_rect.bottom - ext_rect.top) >= 32;
+            && ext_rect.right.saturating_sub(ext_rect.left) >= 32
+            && ext_rect.bottom.saturating_sub(ext_rect.top) >= 32;
         match (ext_ok, win_ok) {
-            (true, true) => Some((ext_rect, win_rect)),
-            (true, false) => Some((ext_rect, ext_rect)),
-            (false, true) => Some((win_rect, win_rect)),
+            (true, true) => Some((to_capture_rect(ext_rect), to_capture_rect(win_rect))),
+            (true, false) => Some((to_capture_rect(ext_rect), to_capture_rect(ext_rect))),
+            (false, true) => Some((to_capture_rect(win_rect), to_capture_rect(win_rect))),
             (false, false) => None,
         }
     }
 
-    fn monitor_rect(hwnd: HWND) -> RECT {
+    fn monitor_rect(hwnd: HWND) -> CaptureRect {
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
         if !hmon.is_null() {
             let mut mi = MONITORINFO {
@@ -361,16 +465,16 @@ mod imp {
                 dwFlags: 0,
             };
             if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
-                let w = mi.rcMonitor.right - mi.rcMonitor.left;
-                let h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                let w = mi.rcMonitor.right.saturating_sub(mi.rcMonitor.left);
+                let h = mi.rcMonitor.bottom.saturating_sub(mi.rcMonitor.top);
                 if w > 0 && h > 0 {
-                    return mi.rcMonitor;
+                    return to_capture_rect(mi.rcMonitor);
                 }
             }
         }
         let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
         let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
-        RECT { left: 0, top: 0, right: w, bottom: h }
+        CaptureRect { left: 0, top: 0, right: w, bottom: h }
     }
 
     pub(super) fn capture_screen(
@@ -386,23 +490,25 @@ mod imp {
             && unsafe { IsWindow(hwnd) != 0 && IsIconic(hwnd) == 0 };
 
         let win_pair = if valid_window { window_rects(hwnd) } else { None };
-        let (rect, pw_rect, scope_label, try_print_window) = if let Some((ext_rect, full_rect)) = win_pair {
-            (ext_rect, full_rect, "Active window".to_owned(), true)
-        } else {
-            let mon = monitor_rect(hwnd);
-            (mon, mon, "Full monitor".to_owned(), false)
-        };
+        let mon = monitor_rect(hwnd);
+        let plan = resolve_capture_plan(full_monitor, win_pair, mon)?;
+        let rect = plan.rect;
+        let pw_rect = plan.pw_rect;
+        let scope_label = plan.scope_label.to_owned();
+        let try_print_window = plan.try_print_window;
 
-        let width = (rect.right - rect.left).max(1) as u32;
-        let height = (rect.bottom - rect.top).max(1) as u32;
+        let (width, height) = rect
+            .dimensions()
+            .ok_or_else(|| "Capture region was empty.".to_owned())?;
 
         let screen = ScreenDcGuard::screen()?;
         let mem = MemDcGuard::compatible(screen.hdc)?;
         let mut captured_rgb: Option<Vec<u8>> = None;
 
         if try_print_window {
-            let pw_w = (pw_rect.right - pw_rect.left).max(1) as u32;
-            let pw_h = (pw_rect.bottom - pw_rect.top).max(1) as u32;
+            let (pw_w, pw_h) = pw_rect
+                .dimensions()
+                .ok_or_else(|| "Active window capture area was empty.".to_owned())?;
             let pw_bmp = BitmapGuard::compatible(screen.hdc, pw_w as i32, pw_h as i32)?;
             let printed = {
                 let _selected = SelectedBitmapGuard::select(mem.hdc, pw_bmp.hbmp)?;
@@ -415,8 +521,8 @@ mod imp {
                         if pw_w == width && pw_h == height {
                             captured_rgb = Some(full_rgb);
                         } else if rect.left >= pw_rect.left && rect.top >= pw_rect.top {
-                            let dx = (rect.left - pw_rect.left) as u32;
-                            let dy = (rect.top - pw_rect.top) as u32;
+                            let dx = rect.left.saturating_sub(pw_rect.left) as u32;
+                            let dy = rect.top.saturating_sub(pw_rect.top) as u32;
                             captured_rgb = super::crop_rgb_subrect(
                                 &full_rgb, pw_w, pw_h, dx, dy, width, height,
                             );
@@ -430,6 +536,7 @@ mod imp {
             Some(rgb) => rgb,
             None => {
                 let bmp = BitmapGuard::compatible(screen.hdc, width as i32, height as i32)?;
+                let rop = bitblt_rop_for_scope(try_print_window);
                 let blt_ok = {
                     let _selected = SelectedBitmapGuard::select(mem.hdc, bmp.hbmp)?;
                     unsafe {
@@ -442,7 +549,7 @@ mod imp {
                             screen.hdc,
                             rect.left,
                             rect.top,
-                            SRCCOPY | CAPTUREBLT,
+                            rop,
                         )
                     }
                 };
@@ -523,5 +630,64 @@ mod tests {
         assert_eq!(cropped, vec![1, 1, 255, 2, 1, 255, 1, 2, 255, 2, 2, 255]);
         assert!(crop_rgb_subrect(&src, 4, 3, 3, 0, 2, 1).is_none());
         assert!(crop_rgb_subrect(&src, 4, 3, 0, 0, 0, 1).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_screen_none_with_active_window_refuses_full_monitor_fallback() {
+        let res = capture_screen(None, false);
+        assert!(
+            res.is_err(),
+            "Active window capture with no target window must fail closed instead of silently capturing the full monitor: {res:?}"
+        );
+        let msg = res.unwrap_err();
+        assert!(
+            msg.contains("Full monitor"),
+            "error should guide user to switch Capture scope to Full monitor, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn resolve_capture_plan_refuses_full_monitor_fallback_when_active_window_requested() {
+        let mon = CaptureRect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let err = resolve_capture_plan(false, None, mon).unwrap_err();
+        assert!(err.contains("No active window"), "got: {err}");
+        assert!(err.contains("Full monitor"), "got: {err}");
+
+        let full = resolve_capture_plan(true, None, mon).expect("full monitor allowed");
+        assert_eq!(full.scope_label, "Full monitor");
+        assert!(!full.try_print_window);
+        assert_eq!(full.rect, mon);
+
+        let ext = CaptureRect { left: 100, top: 100, right: 900, bottom: 700 };
+        let frame = CaptureRect { left: 92, top: 100, right: 908, bottom: 708 };
+        let active = resolve_capture_plan(false, Some((ext, frame)), mon).expect("active window");
+        assert_eq!(active.scope_label, "Active window");
+        assert!(active.try_print_window);
+        assert_eq!(active.rect, ext);
+        assert_eq!(active.pw_rect, frame);
+    }
+
+    #[test]
+    fn bitblt_rop_excludes_captureblt_on_active_window_fallback() {
+        assert_eq!(bitblt_rop_for_scope(true), SRCCOPY_ROP);
+        assert_eq!(bitblt_rop_for_scope(true) & CAPTUREBLT_ROP, 0);
+        assert_eq!(bitblt_rop_for_scope(false), SRCCOPY_ROP | CAPTUREBLT_ROP);
+    }
+
+    #[test]
+    fn checked_bgra_len_and_rect_dimensions_reject_overflow_and_inverted_rects() {
+        assert_eq!(
+            CaptureRect { left: 200, top: 100, right: 100, bottom: 200 }.dimensions(),
+            None
+        );
+        assert_eq!(
+            CaptureRect { left: i32::MIN, top: 0, right: i32::MAX, bottom: 10 }.dimensions(),
+            Some((i32::MAX as u32, 10))
+        );
+        assert_eq!(checked_bgra_buffer_len(1920, 1080).unwrap(), 1920 * 1080 * 4);
+        assert!(checked_bgra_buffer_len(0, 100).is_err());
+        assert!(checked_bgra_buffer_len(u32::MAX, 2).is_err());
+        assert!(checked_bgra_buffer_len(20_000, 20_000).is_err());
     }
 }
