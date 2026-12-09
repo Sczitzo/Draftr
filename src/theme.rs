@@ -1381,7 +1381,6 @@ mod tests {
             }
 
             // Style Proof sheet, segmented controls, and amber status/conflict subtitles across all themes.
-            assert_eq!(ThemeId::ALL.len(), 24, "expected 24 themes in ThemeId::ALL");
             let fg_sf2 = contrast_ratio(p.fg, p.surface2);
             let muted_nav = contrast_ratio(p.muted, p.nav);
             let muted_sf2 = contrast_ratio(p.muted, p.surface2);

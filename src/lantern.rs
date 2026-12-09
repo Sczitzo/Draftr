@@ -380,28 +380,11 @@ impl State {
                     painter.rect_filled(full, 0.0, tp.bg);
                     crate::ui::widgets::paint_canvas_grid(&painter, full, &tp);
                     let card_rect = full.shrink2(vec2(32.0, 32.0));
-                    let shadow_ambient = egui::epaint::Shadow {
-                        offset: [0, 14],
-                        blur: 30,
-                        spread: 0,
-                        color: if tp.dark {
-                            Color32::from_black_alpha(155)
-                        } else {
-                            Color32::from_rgba_unmultiplied(36, 26, 14, 58)
-                        },
-                    };
-                    let shadow_key = egui::epaint::Shadow {
-                        offset: [0, 4],
-                        blur: 10,
-                        spread: 0,
-                        color: if tp.dark {
-                            Color32::from_black_alpha(115)
-                        } else {
-                            Color32::from_rgba_unmultiplied(36, 26, 14, 38)
-                        },
-                    };
-                    painter.add(shadow_ambient.as_shape(card_rect, egui::CornerRadius::same(CARD_RADIUS as u8)));
-                    painter.add(shadow_key.as_shape(card_rect, egui::CornerRadius::same(CARD_RADIUS as u8)));
+                    painter.extend(crate::ui::widgets::dual_card_shadows(
+                        &tp,
+                        card_rect,
+                        egui::CornerRadius::same(CARD_RADIUS as u8),
+                    ));
                     card_rect
                 } else {
                     full.shrink(1.0)

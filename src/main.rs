@@ -251,7 +251,7 @@ fn main() -> eframe::Result<()> {
         opts.layout.unwrap_or(settings.layout)
     };
     let size = if opts.demo_lantern {
-        if opts.screenshot.is_some() && opts.theme.unwrap_or(settings.theme).is_textured() {
+        if opts.theme.unwrap_or(settings.theme).is_textured() {
             [lantern::WIDTH + 64.0, 247.0 + 64.0]
         } else {
             [lantern::WIDTH, 247.0]

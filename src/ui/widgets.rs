@@ -1198,7 +1198,7 @@ fn card_shadow(p: &Palette, blur: u8, offset_y: i8) -> egui::epaint::Shadow {
     }
 }
 
-fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -> [Shape; 2] {
+pub(crate) fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -> [Shape; 2] {
     let key = egui::epaint::Shadow {
         offset: [0, 3],
         blur: 8,
@@ -1274,6 +1274,30 @@ fn drafting_grid_shapes(rect: Rect, p: &Palette) -> Vec<Shape> {
     shapes
 }
 
+fn card_surface_base(
+    ctx: &egui::Context,
+    p: &Palette,
+    rect: Rect,
+    fill: Color32,
+    classic_blur: u8,
+    classic_offset_y: i8,
+) -> Vec<Shape> {
+    if p.textured {
+        let [ambient_sh, key_sh] = dual_card_shadows(p, rect, CornerRadius::same(12));
+        vec![
+            ambient_sh,
+            key_sh,
+            Shape::rect_filled(rect, CornerRadius::same(12), fill),
+            rounded_rect_grain_mesh(ctx, rect.shrink(1.0), 11.0, p.dark),
+        ]
+    } else {
+        vec![
+            Shape::from(card_shadow(p, classic_blur, classic_offset_y).as_shape(rect, CornerRadius::same(12))),
+            Shape::rect_filled(rect, CornerRadius::same(12), fill),
+        ]
+    }
+}
+
 /// Tactile single-card hero frame with soft elevation shadow, subtle inner rim, and optional
 /// architectural blueprint grid when the active theme has no background grid.
 pub fn machined_bezel_frame(
@@ -1296,21 +1320,7 @@ pub fn machined_bezel_frame(
     let card_rect = inner.response.rect;
     let inner_stroke = if focused { p.accent } else { p.line_soft() };
 
-    let mut shapes = if p.textured {
-        let [ambient_sh, key_sh] = dual_card_shadows(p, card_rect, CornerRadius::same(12));
-        vec![
-            ambient_sh,
-            key_sh,
-            Shape::rect_filled(card_rect, CornerRadius::same(12), p.hero_fill()),
-            rounded_rect_grain_mesh(ui.ctx(), card_rect.shrink(1.0), 11.0, p.dark),
-        ]
-    } else {
-        let shadow_shape = card_shadow(p, 14, 5).as_shape(card_rect, CornerRadius::same(12));
-        vec![
-            Shape::from(shadow_shape),
-            Shape::rect_filled(card_rect, CornerRadius::same(12), p.hero_fill()),
-        ]
-    };
+    let mut shapes = card_surface_base(ui.ctx(), p, card_rect, p.hero_fill(), 14, 5);
     if p.grid.is_none() && grid_bg {
         shapes.extend(drafting_grid_shapes(card_rect, p));
     }
@@ -1318,10 +1328,7 @@ pub fn machined_bezel_frame(
         shapes.push(Shape::rect_stroke(
             card_rect.shrink(1.0),
             CornerRadius::same(11),
-            Stroke::new(
-                1.0_f32,
-                Color32::from_white_alpha(if p.dark { 10 } else { 110 }),
-            ),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(if p.dark { 10 } else { 110 })),
             StrokeKind::Inside,
         ));
     }
@@ -1355,29 +1362,12 @@ pub fn elevated_card(
         });
     let rect = inner.response.rect;
     let border = if focused { p.accent } else { p.line_soft() };
-    let mut shapes = if p.textured {
-        let [ambient_sh, key_sh] = dual_card_shadows(p, rect, CornerRadius::same(12));
-        vec![
-            ambient_sh,
-            key_sh,
-            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
-            rounded_rect_grain_mesh(ui.ctx(), rect.shrink(1.0), 11.0, p.dark),
-        ]
-    } else {
-        let shadow_shape = card_shadow(p, 14, 5).as_shape(rect, CornerRadius::same(12));
-        vec![
-            Shape::from(shadow_shape),
-            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
-        ]
-    };
+    let mut shapes = card_surface_base(ui.ctx(), p, rect, p.card_fill(), 14, 5);
     if !p.textured {
         shapes.push(Shape::rect_stroke(
             rect.shrink(1.0),
             CornerRadius::same(11),
-            Stroke::new(
-                1.0_f32,
-                Color32::from_white_alpha(if p.dark { 9 } else { 100 }),
-            ),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(if p.dark { 9 } else { 100 })),
             StrokeKind::Inside,
         ));
     }
@@ -2090,33 +2080,13 @@ fn frame_titled_ext_with_badges(
     let mut rect = inner.response.rect;
     rect.min.y += top_outer as f32;
     let painter = ui.painter();
-    let shapes = if p.textured {
-        let [ambient_sh, key_sh] = dual_card_shadows(p, rect, CornerRadius::same(12));
-        vec![
-            ambient_sh,
-            key_sh,
-            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
-            rounded_rect_grain_mesh(ui.ctx(), rect.shrink(1.0), 11.0, p.dark),
-            Shape::rect_stroke(
-                rect,
-                CornerRadius::same(12),
-                Stroke::new(1.0_f32, border),
-                StrokeKind::Inside,
-            ),
-        ]
-    } else {
-        let shadow_shape = card_shadow(p, 10, 4).as_shape(rect, CornerRadius::same(12));
-        vec![
-            Shape::from(shadow_shape),
-            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
-            Shape::rect_stroke(
-                rect,
-                CornerRadius::same(12),
-                Stroke::new(1.0_f32, border),
-                StrokeKind::Inside,
-            ),
-        ]
-    };
+    let mut shapes = card_surface_base(ui.ctx(), p, rect, p.card_fill(), 10, 4);
+    shapes.push(Shape::rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    ));
     painter.set(bg_idx, Shape::Vec(shapes));
 
     // Keep the seam mask strictly past the 12 px rounded top corners so it never clips the arc.

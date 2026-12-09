@@ -5980,10 +5980,7 @@ impl DraftrApp {
                         }
                     }
                 }
-                UiAction::SetTheme(t) => {
-                    self.settings.theme = t;
-                    self.lantern.set_theme_palette(t.is_textured().then(|| t.palette()));
-                }
+                UiAction::SetTheme(t) => self.settings.theme = t,
                 UiAction::SetLayout(l) => self.settings.layout = l,
                 UiAction::SetZoom(z) => {
                     let snapped = ((z.clamp(0.85, 1.60) * 20.0).round() / 20.0).clamp(0.85, 1.60);
