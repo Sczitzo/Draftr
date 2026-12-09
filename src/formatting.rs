@@ -5660,7 +5660,7 @@ fn parse_spoken_frac_digits(raw: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn format_grouped_u64(n: u64) -> String {
+pub(crate) fn format_grouped_u64(n: u64) -> String {
     let s = n.to_string();
     if s.len() <= 3 {
         return s;

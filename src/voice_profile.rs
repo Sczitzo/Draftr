@@ -370,22 +370,11 @@ fn compute_voice_profile_with_cutoff(
             }
         }
 
-        for win in tokens.windows(2) {
-            if is_content_token(&win[0]) && is_content_token(&win[1]) && win[0] != win[1] {
-                let phrase = format!("{} {}", win[0], win[1]);
-                *bigram_freq.entry(phrase).or_insert(0) += 1;
-            }
-        }
-        for win in tokens.windows(3) {
-            if is_content_token(&win[0])
-                && is_content_token(&win[2])
-                && win[1].chars().any(char::is_alphabetic)
-                && !(win[0] == win[1] && win[1] == win[2])
-            {
-                let phrase = format!("{} {} {}", win[0], win[1], win[2]);
-                *trigram_freq.entry(phrase).or_insert(0) += 1;
-            }
-        }
+        crate::insights::for_each_content_ngram(
+            &tokens,
+            |phrase| *bigram_freq.entry(phrase).or_insert(0) += 1,
+            |phrase| *trigram_freq.entry(phrase).or_insert(0) += 1,
+        );
 
         // Raw-vs-cleaned corrections
         let est = estimate_entry_corrections(&entry.raw, &entry.cleaned);

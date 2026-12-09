@@ -3483,22 +3483,24 @@ fn render_history_tools_row(ui: &mut Ui, p: &Palette, state: &mut HistoryUiState
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new("Group by:").size(12.5).color(p.muted));
-            Frame::default()
-                .fill(p.surface2)
-                .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(2))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if segment_btn(ui, p, "Day", state.grouping == HistoryGrouping::Day).clicked() {
-                            state.grouping = HistoryGrouping::Day;
-                        }
-                        if segment_btn(ui, p, "App", state.grouping == HistoryGrouping::App).clicked() {
-                            state.grouping = HistoryGrouping::App;
-                        }
-                    });
-                });
+            let selected = usize::from(state.grouping == HistoryGrouping::App);
+            let resp = widgets::segmented(
+                ui,
+                p,
+                "history_group_by_seg",
+                &["Day", "App"],
+                Some(&["Group dictations by date", "Group dictations by app"]),
+                selected,
+                false,
+                true,
+            );
+            if let Some(idx) = resp.clicked {
+                state.grouping = if idx == 1 {
+                    HistoryGrouping::App
+                } else {
+                    HistoryGrouping::Day
+                };
+            }
         });
     };
 
@@ -4076,23 +4078,7 @@ fn outcome_tint(p: &Palette, outcome: &str) -> Option<Color32> {
     }
 }
 
-pub(crate) fn month_short(m: u32) -> Option<&'static str> {
-    match m {
-        1 => Some("Jan"),
-        2 => Some("Feb"),
-        3 => Some("Mar"),
-        4 => Some("Apr"),
-        5 => Some("May"),
-        6 => Some("Jun"),
-        7 => Some("Jul"),
-        8 => Some("Aug"),
-        9 => Some("Sep"),
-        10 => Some("Oct"),
-        11 => Some("Nov"),
-        12 => Some("Dec"),
-        _ => None,
-    }
-}
+pub(crate) use crate::insights::month_short;
 
 pub(crate) fn parse_ymd(key: &str) -> Option<(i32, u32, u32)> {
     let mut parts = key.trim().split('-');
@@ -4135,16 +4121,7 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 }
 
 fn format_count(n: usize) -> String {
-    let s = n.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(b as char);
-    }
-    out
+    crate::formatting::format_grouped_u64(n as u64)
 }
 
 #[cfg(test)]

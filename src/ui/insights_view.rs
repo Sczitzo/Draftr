@@ -252,12 +252,12 @@ fn render_overview_tab(
 
     // 1. 2-Tier KPI Cockpit: 4 primary KPIs + slim System & Activity strip + optional 4 secondary KPIs
     let kpi_start_top = ui.cursor().min;
-    render_primary_kpi_grid(ui, p, rep, insights_ui, actions, avail_w);
+    render_kpi_group(ui, p, rep, insights_ui, actions, avail_w, &PRIMARY_KPI_CARDS);
     ui.add_space(8.0);
     render_system_activity_strip(ui, p, rep, insights_ui, actions, compact);
     if insights_ui.show_all_kpis {
         ui.add_space(8.0);
-        render_secondary_kpi_grid(ui, p, rep, insights_ui, actions, avail_w);
+        render_kpi_group(ui, p, rep, insights_ui, actions, avail_w, &SECONDARY_KPI_CARDS);
     }
     let kpi_bottom = ui.cursor().min.y;
     let overview_rect = Rect::from_min_max(
@@ -471,6 +471,9 @@ fn kpi_grid_cols(avail_w: f32) -> usize {
     }
 }
 
+const PRIMARY_KPI_CARDS: [usize; 4] = [0, 1, 6, 4];
+const SECONDARY_KPI_CARDS: [usize; 4] = [2, 3, 5, 7];
+
 fn render_kpi_group(
     ui: &mut Ui,
     p: &Palette,
@@ -547,28 +550,6 @@ fn render_kpi_group(
             });
         }
     }
-}
-
-fn render_primary_kpi_grid(
-    ui: &mut Ui,
-    p: &Palette,
-    rep: &InsightsSnapshot,
-    insights_ui: &InsightsUiState,
-    actions: &mut Vec<UiAction>,
-    avail_w: f32,
-) {
-    render_kpi_group(ui, p, rep, insights_ui, actions, avail_w, &[0, 1, 6, 4]);
-}
-
-fn render_secondary_kpi_grid(
-    ui: &mut Ui,
-    p: &Palette,
-    rep: &InsightsSnapshot,
-    insights_ui: &InsightsUiState,
-    actions: &mut Vec<UiAction>,
-    avail_w: f32,
-) {
-    render_kpi_group(ui, p, rep, insights_ui, actions, avail_w, &[2, 3, 5, 7]);
 }
 
 fn paint_ribbon_metric(
@@ -3120,16 +3101,7 @@ fn format_heatmap_tooltip(cell: &HeatmapCell, is_today: bool) -> String {
 }
 
 fn format_u64_commas(n: u64) -> String {
-    let s = n.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(b as char);
-    }
-    out
+    crate::formatting::format_grouped_u64(n)
 }
 
 fn format_milestone_short(words: u64) -> String {
@@ -3714,9 +3686,9 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         render_filter_bar(ui, &p, &snap_report, &mut ui_state, &mut actions, false);
-                        render_primary_kpi_grid(ui, &p, &snap_report, &ui_state, &mut actions, ui.available_width());
+                        render_kpi_group(ui, &p, &snap_report, &ui_state, &mut actions, ui.available_width(), &PRIMARY_KPI_CARDS);
                         render_system_activity_strip(ui, &p, &snap_report, &mut ui_state, &mut actions, false);
-                        render_secondary_kpi_grid(ui, &p, &snap_report, &ui_state, &mut actions, ui.available_width());
+                        render_kpi_group(ui, &p, &snap_report, &ui_state, &mut actions, ui.available_width(), &SECONDARY_KPI_CARDS);
                         render_vocabulary_triage_card(ui, &p, &view, &snap_report, &ui_state, &mut actions);
                     });
                 },
@@ -3854,7 +3826,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_primary_kpi_grid(ui, &p, &empty_rep, &ui_state, &mut actions, ui.available_width());
+                    render_kpi_group(ui, &p, &empty_rep, &ui_state, &mut actions, ui.available_width(), &PRIMARY_KPI_CARDS);
                 });
             },
         );

@@ -856,22 +856,7 @@ pub fn entry_quality_fix_count(entry: &HistoryEntry) -> u64 {
 
 /// Returns `true` when `entry` received at least one non-filler, non-snippet quality fix.
 pub fn entry_has_quality_fix(entry: &HistoryEntry) -> bool {
-    entry.kind != "command" && entry.kind != "file_import" && entry_quality_fix_count(entry) > 0
-}
-
-/// Compute Insights using the current system wall-clock timestamp.
-#[allow(dead_code)]
-pub fn compute_insights_now(
-    entries: &[HistoryEntry],
-    meetings: &[MeetingNote],
-    fixes_override: Option<&FixesOverride>,
-) -> InsightsSnapshot {
-    compute_insights_now_with_options(
-        entries,
-        meetings,
-        fixes_override,
-        InsightsComputeOptions::default(),
-    )
+    !entry.is_non_dictation() && entry_quality_fix_count(entry) > 0
 }
 
 /// Compute Insights using the current system wall-clock timestamp and extra options.
@@ -975,23 +960,49 @@ fn compute_clean_rate_pct(words: u64, quality_fixes: u64) -> Option<f32> {
     Some(((1.0 - ratio) * 100.0) as f32)
 }
 
+pub(crate) fn month_short(m: u32) -> Option<&'static str> {
+    match m {
+        1 => Some("Jan"),
+        2 => Some("Feb"),
+        3 => Some("Mar"),
+        4 => Some("Apr"),
+        5 => Some("May"),
+        6 => Some("Jun"),
+        7 => Some("Jul"),
+        8 => Some("Aug"),
+        9 => Some("Sep"),
+        10 => Some("Oct"),
+        11 => Some("Nov"),
+        12 => Some("Dec"),
+        _ => None,
+    }
+}
+
+/// Emit stopword-bounded 2-gram and 3-gram content phrases from normalized tokens.
+pub(crate) fn for_each_content_ngram(
+    tokens: &[String],
+    mut on_bigram: impl FnMut(String),
+    mut on_trigram: impl FnMut(String),
+) {
+    for win in tokens.windows(2) {
+        if is_content_token(&win[0]) && is_content_token(&win[1]) && win[0] != win[1] {
+            on_bigram(format!("{} {}", win[0], win[1]));
+        }
+    }
+    for win in tokens.windows(3) {
+        if is_content_token(&win[0])
+            && is_content_token(&win[2])
+            && win[1].chars().any(char::is_alphabetic)
+            && !(win[0] == win[1] && win[1] == win[2])
+        {
+            on_trigram(format!("{} {} {}", win[0], win[1], win[2]));
+        }
+    }
+}
+
 fn format_short_date(days_since_epoch: i64) -> String {
     let (y, m, d) = civil_from_days(days_since_epoch);
-    let mon = match m {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "---",
-    };
+    let mon = month_short(m).unwrap_or("---");
     format!("{mon} {d}, {y:04}")
 }
 
@@ -1665,22 +1676,11 @@ pub fn compute_insights_with_options(
                         record_vocab_term(&mut word_vocab, tok.clone(), tok.clone(), cat, day_opt);
                     }
                 }
-                for win in tokens.windows(2) {
-                    if is_content_token(&win[0]) && is_content_token(&win[1]) && win[0] != win[1] {
-                        let phrase = format!("{} {}", win[0], win[1]);
-                        record_vocab_term(&mut bigram_vocab, phrase.clone(), phrase, cat, day_opt);
-                    }
-                }
-                for win in tokens.windows(3) {
-                    if is_content_token(&win[0])
-                        && is_content_token(&win[2])
-                        && win[1].chars().any(char::is_alphabetic)
-                        && !(win[0] == win[1] && win[1] == win[2])
-                    {
-                        let phrase = format!("{} {} {}", win[0], win[1], win[2]);
-                        record_vocab_term(&mut trigram_vocab, phrase.clone(), phrase, cat, day_opt);
-                    }
-                }
+                for_each_content_ngram(
+                    &tokens,
+                    |phrase| record_vocab_term(&mut bigram_vocab, phrase.clone(), phrase, cat, day_opt),
+                    |phrase| record_vocab_term(&mut trigram_vocab, phrase.clone(), phrase, cat, day_opt),
+                );
             }
 
             if matches_filter {
