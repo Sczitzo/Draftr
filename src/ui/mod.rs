@@ -239,6 +239,17 @@ pub enum TasksUndoRecord {
     ClearedCompleted(Vec<crate::tasks::StandaloneTask>),
 }
 
+#[derive(Clone, Debug)]
+pub struct ScratchpadDirtyEdit {
+    pub note_id: u64,
+    pub title: String,
+    pub body: String,
+    pub pre_session_body: String,
+    pub edited_at: std::time::Instant,
+    pub retry_after: Option<std::time::Instant>,
+    pub validation_failed: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct ScratchpadUiState {
@@ -253,10 +264,11 @@ pub struct ScratchpadUiState {
     pub rename_folder_name: String,
     pub show_versions: bool,
     pub compact_editor_open: bool,
+    pub compact_layout_active: bool,
     pub editor_title: String,
     pub editor_body: String,
     pub dirty: bool,
-    pub dirty_note: Option<(u64, String, String, String, std::time::Instant)>,
+    pub dirty_note: Option<ScratchpadDirtyEdit>,
     pub last_undo: Option<ScratchpadUndoRecord>,
     pub focus_search_requested: bool,
     pub focus_body_requested: bool,
@@ -1289,6 +1301,7 @@ pub enum UiAction {
     ScratchpadCopyMarkdown(u64),
     ScratchpadStartDictation,
     ScratchpadInsertChecklist(u64),
+    ScratchpadCompactBack,
     ScratchpadUndo,
     ScratchpadDismissUndo,
 

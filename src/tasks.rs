@@ -383,14 +383,16 @@ impl TaskStore {
         true
     }
 
-    pub fn set_due_date(&mut self, id: u64, due_date: Option<String>) -> bool {
+    pub fn set_due_date(&mut self, id: u64, due_date: Option<String>) -> Result<bool, String> {
+        let normalized = parse_and_normalize_due_date(
+            due_date.as_deref().unwrap_or(""),
+            storage::local_today_ymd(),
+        )?;
         let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
-            return false;
+            return Ok(false);
         };
-        task.due_date = due_date
-            .map(|d| d.trim().to_owned())
-            .filter(|d| !d.is_empty());
-        true
+        task.due_date = normalized;
+        Ok(true)
     }
 
     pub fn delete_standalone(&mut self, id: u64) -> bool {
@@ -404,6 +406,15 @@ impl TaskStore {
             .get(&meeting_completion_key(meeting_id, item_index))
             .copied()
             .unwrap_or(false)
+    }
+
+    pub fn set_meeting_item_done(&mut self, meeting_id: u64, item_index: usize, done: bool) {
+        let key = meeting_completion_key(meeting_id, item_index);
+        if done {
+            self.meeting_completions.insert(key, true);
+        } else {
+            self.meeting_completions.remove(&key);
+        }
     }
 }
 
@@ -678,12 +689,6 @@ pub fn load_tasks() -> TaskStore {
     load_tasks_from(&storage::data_dir().join(TASKS_FILENAME))
 }
 
-pub fn save_tasks(store: &TaskStore) -> std::io::Result<()> {
-    let _lock = storage::DataWriteLock::acquire()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
-    save_tasks_to(&storage::data_dir().join(TASKS_FILENAME), store)
-}
-
 /// Strictly load tasks from `path`: missing/empty -> `Ok(Default)`, corrupt/I/O error -> `Err`.
 /// Never truncates over-cap stores on load.
 pub fn load_tasks_from_strict(path: &Path) -> Result<TaskStore, String> {
@@ -716,6 +721,17 @@ pub fn load_tasks_from_strict(path: &Path) -> Result<TaskStore, String> {
 
 pub fn load_tasks_from(path: &Path) -> TaskStore {
     load_tasks_from_strict(path).unwrap_or_default()
+}
+
+pub fn mutate_tasks_locked<T>(
+    mutate: impl FnOnce(&mut TaskStore) -> Result<T, String>,
+) -> Result<(TaskStore, T), String> {
+    let _lock = storage::DataWriteLock::acquire()?;
+    let path = storage::data_dir().join(TASKS_FILENAME);
+    let mut store = load_tasks_from_strict(&path)?;
+    let out = mutate(&mut store)?;
+    save_tasks_to(&path, &store).map_err(|e| format!("Could not save tasks.json: {e}"))?;
+    Ok((store, out))
 }
 
 pub fn save_tasks_to(path: &Path, store: &TaskStore) -> std::io::Result<()> {

@@ -1141,6 +1141,7 @@ impl Core {
         Ok(changed)
     }
 
+    #[cfg(test)]
     pub fn clear_deleted_folder_from_meetings(&self, folder_id: &str) -> Result<usize, String> {
         Ok(self
             .clear_deleted_folder_from_meetings_returning_ids(folder_id)?

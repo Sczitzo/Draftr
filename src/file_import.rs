@@ -607,7 +607,13 @@ pub fn sanitize_markdown_filename(title: &str) -> String {
     let mut mapped = String::with_capacity(title.len());
     let mut prev_space = false;
     for ch in title.chars() {
-        if ch <= '\u{1f}' || ch == '\u{7f}' || ch.is_whitespace() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+            )
+            || ch.is_whitespace()
+        {
             if !prev_space {
                 mapped.push(' ');
                 prev_space = true;
@@ -1194,6 +1200,9 @@ mod win_mf {
         let item = unsafe { dialog.GetResult() }.ok()?;
         let raw_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
         let _guard = CoTaskStr(raw_path);
+        if raw_path.is_null() {
+            return None;
+        }
         let len = (0..32768)
             .position(|i| unsafe { *raw_path.0.add(i) } == 0)
             .unwrap_or(0);
@@ -1305,6 +1314,9 @@ mod win_mf {
         let item = unsafe { dialog.GetResult() }.ok()?;
         let raw_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
         let _guard = CoTaskStr(raw_path);
+        if raw_path.is_null() {
+            return None;
+        }
         let len = (0..32768)
             .position(|i| unsafe { *raw_path.0.add(i) } == 0)
             .unwrap_or(0);
@@ -1836,5 +1848,6 @@ mod tests {
         assert_eq!(sanitize_markdown_filename("COM1"), "_COM1.md");
         assert_eq!(sanitize_markdown_filename("lpt9.txt"), "_lpt9.txt.md");
         assert_eq!(sanitize_markdown_filename("Release Notes.MD"), "Release Notes.md");
+        assert_eq!(sanitize_markdown_filename("safe\u{202E}fdp.exe\u{0085}ok"), "safe fdp.exe ok.md");
     }
 }

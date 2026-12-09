@@ -238,12 +238,6 @@ pub fn load_folders() -> FolderStore {
     load_folders_from(&storage::data_dir().join(FOLDERS_FILENAME))
 }
 
-pub fn save_folders(store: &FolderStore) -> std::io::Result<()> {
-    let _lock = storage::DataWriteLock::acquire()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
-    save_folders_to(&storage::data_dir().join(FOLDERS_FILENAME), store)
-}
-
 /// Strictly load folders from `path`: missing/empty -> `Ok(Default)`, corrupt/I/O error -> `Err`.
 pub fn load_folders_from_strict(path: &Path) -> Result<FolderStore, String> {
     let raw = match std::fs::read_to_string(path) {
@@ -275,6 +269,17 @@ pub fn load_folders_from_strict(path: &Path) -> Result<FolderStore, String> {
 
 pub fn load_folders_from(path: &Path) -> FolderStore {
     load_folders_from_strict(path).unwrap_or_default()
+}
+
+pub fn mutate_folders_locked<T>(
+    mutate: impl FnOnce(&mut FolderStore) -> Result<T, String>,
+) -> Result<(FolderStore, T), String> {
+    let _lock = storage::DataWriteLock::acquire()?;
+    let path = storage::data_dir().join(FOLDERS_FILENAME);
+    let mut store = load_folders_from_strict(&path)?;
+    let out = mutate(&mut store)?;
+    save_folders_to(&path, &store).map_err(|e| format!("Could not save folders.json: {e}"))?;
+    Ok((store, out))
 }
 
 pub fn save_folders_to(path: &Path, store: &FolderStore) -> std::io::Result<()> {
@@ -750,12 +755,6 @@ pub fn toggle_checklist_line(body: &str, line_index: usize) -> Option<(String, b
 
 pub fn load_scratchpad() -> ScratchpadStore {
     load_scratchpad_from(&storage::data_dir().join(SCRATCHPAD_FILENAME))
-}
-
-pub fn save_scratchpad(store: &ScratchpadStore) -> std::io::Result<()> {
-    let _lock = storage::DataWriteLock::acquire()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
-    save_scratchpad_to(&storage::data_dir().join(SCRATCHPAD_FILENAME), store)
 }
 
 /// Strictly load scratchpad from `path`: missing/empty -> `Ok(Default)`, corrupt/I/O error -> `Err`.

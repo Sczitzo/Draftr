@@ -119,7 +119,8 @@ pub fn render_scratchpad(
     actions: &mut Vec<UiAction>,
 ) {
     let avail_w = ui.available_width();
-    let wide = avail_w >= 640.0;
+    let wide = avail_w >= 600.0;
+    state.compact_layout_active = !wide;
     let create_folder_target = state.selected_folder_id.clone();
 
     if !wide
@@ -161,12 +162,21 @@ pub fn render_scratchpad(
             &undo_msg,
             false,
             true,
-            |ui, _rtl| {
-                if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
-                    actions.push(UiAction::ScratchpadDismissUndo);
-                }
-                if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
-                    actions.push(UiAction::ScratchpadUndo);
+            |ui, rtl| {
+                if rtl {
+                    if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
+                        actions.push(UiAction::ScratchpadDismissUndo);
+                    }
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::ScratchpadUndo);
+                    }
+                } else {
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::ScratchpadUndo);
+                    }
+                    if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
+                        actions.push(UiAction::ScratchpadDismissUndo);
+                    }
                 }
             },
         );
@@ -191,15 +201,16 @@ pub fn render_scratchpad(
 
     if wide {
         let gap = 12.0_f32;
-        let left_w = (avail_w * 0.33).clamp(205.0, 268.0);
+        let left_w = (avail_w * 0.33).clamp(198.0, 268.0);
         let right_w = (avail_w - left_w - gap).max(320.0);
+        let pane_h = ui.available_height().max(240.0);
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
             // Left pane: folders, search, and notes list
             ui.allocate_ui_with_layout(
-                vec2(left_w, 0.0),
+                vec2(left_w, pane_h),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(left_w);
@@ -218,7 +229,7 @@ pub fn render_scratchpad(
 
             // Right pane: rich note editor
             ui.allocate_ui_with_layout(
-                vec2(right_w, 0.0),
+                vec2(right_w, pane_h),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(right_w);
@@ -237,14 +248,14 @@ pub fn render_scratchpad(
             );
         });
     } else if state.compact_editor_open && state.selected_note_id.is_some() {
-        // Compact (<720px) Editor drill-down view
+        // Compact (<600px) Editor drill-down view
         ui.horizontal(|ui| {
             let back_label = format!("All notes ({})", view.scratchpad.notes.len());
             if widgets::secondary_btn(ui, p, &back_label, true)
                 .on_hover_text("Back to notes list (Esc)")
                 .clicked()
             {
-                state.compact_editor_open = false;
+                actions.push(UiAction::ScratchpadCompactBack);
             }
         });
         ui.add_space(6.0);
@@ -342,7 +353,11 @@ fn render_folder_rename_card(
         });
         if let Some(err) = &state.error {
             ui.add_space(4.0);
-            ui.label(RichText::new(err).size(12.0).color(p.rec));
+            ui.label(
+                RichText::new(err)
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg)),
+            );
         }
     });
 }
@@ -422,7 +437,11 @@ fn render_folder_creator_card(
         });
         if let Some(err) = &state.error {
             ui.add_space(4.0);
-            ui.label(RichText::new(err).size(12.0).color(p.rec));
+            ui.label(
+                RichText::new(err)
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg)),
+            );
         }
     });
 }
@@ -549,9 +568,11 @@ fn render_notes_vertical_list(
         return;
     }
 
+    let list_max_h = (ui.available_height() - 16.0).max(200.0);
     ScrollArea::vertical()
         .id_salt("scratchpad_notes_list")
-        .max_height(430.0)
+        .max_height(list_max_h)
+        .min_scrolled_height(list_max_h.min(260.0))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -773,9 +794,15 @@ fn render_scratchpad_editor_pane(
             if compact_mode { 118.0 } else { 188.0 }
         } else {
             0.0
-        } + if compact_mode { 126.0 } else { 84.0 }
+        } + if compact_mode { 126.0 } else { 88.0 }
             + if state.error.is_some() { 26.0 } else { 0.0 };
-        let body_max_h = (ui.available_height() - reserve_below).clamp(96.0, 360.0);
+        let clip_avail_h = (ui.clip_rect().max.y - ui.cursor().top()).max(0.0);
+        let effective_avail_h = if ui.available_height() > 1.0 {
+            ui.available_height().min(clip_avail_h)
+        } else {
+            clip_avail_h
+        };
+        let body_max_h = (effective_avail_h - reserve_below).clamp(96.0, 380.0);
 
         if std::mem::take(&mut state.focus_body_requested) {
             ui.ctx().memory_mut(|m| m.request_focus(Id::new(SCRATCHPAD_BODY_ID)));
@@ -784,13 +811,14 @@ fn render_scratchpad_editor_pane(
         let body_resp = ScrollArea::vertical()
             .id_salt(("scratchpad_body_scroll", note_id))
             .max_height(body_max_h)
+            .min_scrolled_height(body_max_h.min(if compact_mode { 120.0 } else { 220.0 }))
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.add(
                     TextEdit::multiline(&mut state.editor_body)
                         .id(Id::new(SCRATCHPAD_BODY_ID))
                         .desired_width(f32::INFINITY)
-                        .desired_rows(if compact_mode { 5 } else { 10 })
+                        .desired_rows(if compact_mode { 6 } else { 12 })
                         .hint_text("Type or press Dictate here to capture notes… Use + Checklist to sync items with Tasks."),
                 )
             })
@@ -808,7 +836,11 @@ fn render_scratchpad_editor_pane(
 
         if let Some(err) = &state.error {
             ui.add_space(6.0);
-            ui.label(RichText::new(err).size(12.0).color(p.rec));
+            ui.label(
+                RichText::new(err)
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg)),
+            );
         }
 
         // Collapsible Version History drawer
@@ -1116,12 +1148,21 @@ pub fn render_tasks(
             &undo_msg,
             false,
             true,
-            |ui, _rtl| {
-                if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
-                    actions.push(UiAction::TasksDismissUndo);
-                }
-                if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
-                    actions.push(UiAction::TasksUndo);
+            |ui, rtl| {
+                if rtl {
+                    if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
+                        actions.push(UiAction::TasksDismissUndo);
+                    }
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::TasksUndo);
+                    }
+                } else {
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::TasksUndo);
+                    }
+                    if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
+                        actions.push(UiAction::TasksDismissUndo);
+                    }
                 }
             },
         );
@@ -1147,12 +1188,14 @@ pub fn render_tasks(
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                let due_resp = ui.add(
-                    TextEdit::singleline(&mut state.new_task_due)
-                        .id(Id::new(TASKS_DUE_INPUT_ID))
-                        .desired_width(140.0)
-                        .hint_text("Due (YYYY-MM-DD / today)"),
-                );
+                let due_resp = ui
+                    .add(
+                        TextEdit::singleline(&mut state.new_task_due)
+                            .id(Id::new(TASKS_DUE_INPUT_ID))
+                            .desired_width(140.0)
+                            .hint_text("Due (YYYY-MM-DD)"),
+                    )
+                    .on_hover_text("Optional due date: YYYY-MM-DD, today, tomorrow, or short text");
                 if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
                 }
@@ -1174,12 +1217,14 @@ pub fn render_tasks(
                 if input_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
                 }
-                let due_resp = ui.add(
-                    TextEdit::singleline(&mut state.new_task_due)
-                        .id(Id::new(TASKS_DUE_INPUT_ID))
-                        .desired_width(150.0)
-                        .hint_text("Due (YYYY-MM-DD / today)"),
-                );
+                let due_resp = ui
+                    .add(
+                        TextEdit::singleline(&mut state.new_task_due)
+                            .id(Id::new(TASKS_DUE_INPUT_ID))
+                            .desired_width(150.0)
+                            .hint_text("Due (YYYY-MM-DD)"),
+                    )
+                    .on_hover_text("Optional due date: YYYY-MM-DD, today, tomorrow, or short text");
                 if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
                 }
@@ -1201,7 +1246,11 @@ pub fn render_tasks(
 
         if let Some(err) = &state.error {
             ui.add_space(4.0);
-            ui.label(RichText::new(err).size(12.0).color(p.rec));
+            ui.label(
+                RichText::new(err)
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg)),
+            );
         }
     });
 
@@ -1389,12 +1438,16 @@ fn render_task_row(
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        let due_resp = ui.add(
-                            TextEdit::singleline(&mut state.edit_due)
-                                .id(Id::new(TASKS_EDIT_DUE_ID))
-                                .desired_width(144.0)
-                                .hint_text("Due (YYYY-MM-DD / today)"),
-                        );
+                        let due_resp = ui
+                            .add(
+                                TextEdit::singleline(&mut state.edit_due)
+                                    .id(Id::new(TASKS_EDIT_DUE_ID))
+                                    .desired_width(144.0)
+                                    .hint_text("Due (YYYY-MM-DD)"),
+                            )
+                            .on_hover_text(
+                                "Optional due date: YYYY-MM-DD, today, tomorrow, or short text",
+                            );
                         if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             save = true;
                         }
