@@ -1,0 +1,25 @@
+# Draftr
+
+> Draftr (v1.16.0) is a free, MIT open-source, 100% offline-first voice dictation, audio/video file transcription, bot-free meeting notetaker, Prompt Lab, Command Mode, and Ask Screen desktop app for 64-bit Windows 10 and 11 built in pure Rust with a bundled local CPU speech model.
+
+Zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies. Speech audio, recordings, history, drafts, and notes stay locally on Windows in `%APPDATA%\Draftr`.
+
+## Documentation
+
+- [Official Website](https://sczitzo.github.io/draftr/): Overview, verified Windows 11 benchmarks, screenshots, and one-line PowerShell quickstart
+- [GitHub Repository & README](https://github.com/Sczitzo/draftr): Full feature tour, architecture diagram, prerequisites, and build instructions
+- [Latest Windows Release (v1.16.0)](https://github.com/Sczitzo/draftr/releases/latest): Portable `Draftr-v1.16.0-windows-x64.zip`, standalone `Draftr.exe`, and Ed25519-signed `update-manifest.json`
+- [CLI & MCP Examples](https://github.com/Sczitzo/draftr/blob/main/examples/README.md): Three offline PowerShell workflows for `draftr-cli.exe` and `Draftr.exe mcp`
+
+## Reference & Benchmarks
+
+- [Windows 11 Benchmark Report](https://github.com/Sczitzo/draftr/blob/main/tools/benchmark/REPORT.md): Directly measured timings (36 ms median paste, 3.8% WER, 15/15 clipboard restore, 497.7 MB RAM on v1.4.3), hardware spec, and reproducible harness
+- [Runtime Mechanics](https://github.com/Sczitzo/draftr/blob/main/MECHANICS.md): Process isolation (`--speech-worker`, `whisper-server`, `llama-server`), clipboard safety, and UI invariants
+- [Security & Privacy Policy](https://github.com/Sczitzo/draftr/blob/main/SECURITY.md): Zero-telemetry architecture, env-var-only optional cloud keys, and Ed25519 update verification
+
+## Optional
+
+- [Changelog](https://github.com/Sczitzo/draftr/blob/main/CHANGELOG.md): Semantic Versioning history
+- [Contributing Guide](https://github.com/Sczitzo/draftr/blob/main/CONTRIBUTING.md): Windows MSVC toolchain setup and verification commands
+- [Third-Party Notices](https://github.com/Sczitzo/draftr/blob/main/NOTICE.md): Permissive crate, font, and runtime attributions
+- [MIT License](https://github.com/Sczitzo/draftr/blob/main/LICENSE): Copyright (c) 2026 Sczitzo
