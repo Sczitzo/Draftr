@@ -34,7 +34,7 @@
     "name": "Draftr",
     "description": "Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, Ask Screen, and Prompt Lab for 64-bit Windows 10 and 11.",
     "url": "https://sczitzo.github.io/Draftr/",
-    "downloadUrl": "https://github.com/Sczitzo/Draftr/releases/latest",
+
     "codeRepository": "https://github.com/Sczitzo/Draftr",
     "softwareVersion": "1.18.0",
     "operatingSystem": "Windows 10, Windows 11 (x64)",
@@ -69,7 +69,7 @@
         <a href="#workflows">Workflows</a>
         <a href="#quickstart">Quickstart</a>
         <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
-        <a href="https://github.com/Sczitzo/Draftr/releases/latest">Download</a>
+        <a href="#windows-download-status">Windows download status</a>
       </nav>
     </div>
   </header>
@@ -81,9 +81,10 @@
           <h1 id="hero-title">Free offline voice typing for Windows</h1>
           <p class="lead">Hold a hotkey to type with your voice. Transcribe recordings and take meeting notes on your PC, too.</p>
           <div class="hero-actions">
-            <a class="btn-primary" href="https://github.com/Sczitzo/Draftr/releases/latest">Download for Windows</a>
+            <a class="btn-primary" href="#windows-download-status">Windows download status</a>
             <a class="btn-secondary" href="https://github.com/Sczitzo/Draftr">Source on GitHub</a>
           </div>
+          <p class="guide-notice"><strong>Windows Defender flagged v1.18.0.</strong> Please pause before running this release. <a href="#windows-download-status">Read the detection details.</a></p>
           <p class="hero-note">Windows 10 and 11 (64-bit) · MIT license · <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">v1.18.0</a></p>
         </div>
 
@@ -93,6 +94,19 @@
             <img src="images/dictation.png" alt="Draftr v1.16.0 Home screen in Atelier Obsidian theme showing active local voice dictation, Precision Instrument bottom rail, and provisional transcript." width="1140" height="760">
           </picture>
         </figure>
+      </div>
+    </section>
+
+    <section class="band" id="windows-download-status" aria-labelledby="windows-download-title">
+      <div class="container">
+        <div class="section-head guide-section">
+          <h2 id="windows-download-title">Windows download status</h2>
+          <p>On December 10, 2026, Microsoft Defender Antivirus flagged the v1.18.0 Draftr executable as <code>Trojan:Win32/Bearfoos.A!ml</code> and rated it Severe. Windows blocked access to the files involved. The cause is unconfirmed.</p>
+          <p><strong>Hold off on running v1.18.0 while the detection is unresolved.</strong> Keep Defender enabled. If it quarantines your copy, leave it in quarantine.</p>
+          <p>The Windows ZIP matched the SHA-256 checksum published on GitHub. That tells us it matches the published archive. It does not establish that its contents are safe.</p>
+          <p>Draftr’s source is available under the MIT license. Windows publisher code signing and Draftr’s signed update manifests are separate from that license. A code-signing certificate can help establish publisher identity, while a Defender detection needs its own review.</p>
+          <p><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Release details and published checksums</a> · <a href="https://www.microsoft.com/en-us/wdsi/threats/malware-encyclopedia-description?name=Trojan%3AWin32%2FBearfoos.A%21ml&amp;threatid=2147731250">Microsoft’s detection entry</a> · <a href="https://www.microsoft.com/en-us/wdsi/filesubmission">Microsoft’s file review portal</a></p>
+        </div>
       </div>
     </section>
 
@@ -194,7 +208,7 @@
       <div class="container">
         <div class="section-head">
           <h2 id="workflows-title">Meetings, audio files, and Prompt Lab</h2>
-          <p>Record calls locally without invite bots, import audio recordings, or refine prompts with repository context.</p>
+          <p>Learn to <a href="guides/transcribe-meeting-without-bot.html">transcribe a meeting without a bot</a> or <a href="guides/transcribe-mp3-offline.html">turn an MP3 into text offline</a>. Use Prompt Lab to refine a prompt with your project files.</p>
         </div>
 
         <div class="workflows-grid">
@@ -225,14 +239,10 @@
       <div class="container">
         <div class="section-head">
           <h2 id="quickstart-title">Try Draftr on Windows</h2>
-          <p><a href="https://github.com/Sczitzo/Draftr/releases/latest">Download the Windows ZIP</a>, extract the whole folder, and open <code>Draftr.exe</code>.</p>
-          <p>Open Notepad, hold <kbd>Right Ctrl</kbd> (the default hotkey), and say a sentence. Release the key to paste your words.</p>
+          <p><a href="#windows-download-status">Check the Windows download status</a> before running v1.18.0.</p>
+          <p>Once you have a reviewed Windows release, extract the full ZIP and open <code>Draftr.exe</code>. Open Notepad, hold <kbd>Right Ctrl</kbd> (the default hotkey), and say a sentence. Release the key to paste your words.</p>
         </div>
-
-        <h3>Install with PowerShell</h3>
-        <pre class="code-block"><code>$r = Invoke-RestMethod "https://api.github.com/repos/Sczitzo/Draftr/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "*-windows-x64.zip" } | Select-Object -First 1; if (-not $a) { throw "No Windows release archive found." }; $z = "$env:TEMP\$($a.name)"; Invoke-WebRequest $a.browser_download_url -OutFile $z; Expand-Archive $z "$env:LOCALAPPDATA" -Force; Start-Process "$env:LOCALAPPDATA\Draftr\Draftr.exe"</code></pre>
-
-        <p class="cli-notes">Every release also includes headless <code>draftr-cli.exe</code> and the read-only-default <code>Draftr.exe mcp</code> server. See <a href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">examples/README.md</a> for ready-to-run automation scripts.</p>
+        <p class="cli-notes">For workflow examples, see the <a href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">Draftr command-line and integration guides</a>.</p>
       </div>
     </section>
   </main>

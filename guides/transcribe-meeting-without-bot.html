@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How to transcribe a meeting on Windows without a bot | Draftr</title>
+  <meta name="description" content="Use Draftr to capture your microphone and computer audio on Windows, take notes during a call, and review the transcript afterward without inviting a bot.">
+  <link rel="canonical" href="https://sczitzo.github.io/Draftr/guides/transcribe-meeting-without-bot.html">
+  <link rel="icon" type="image/png" href="../favicon.png">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Draftr">
+  <meta property="og:title" content="How to transcribe a meeting on Windows without a bot">
+  <meta property="og:description" content="Use Draftr to capture your microphone and computer audio on Windows, take notes during a call, and review the transcript afterward without inviting a bot.">
+  <meta property="og:url" content="https://sczitzo.github.io/Draftr/guides/transcribe-meeting-without-bot.html">
+  <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="How to transcribe a meeting on Windows without a bot">
+  <meta name="twitter:description" content="Use Draftr to capture your microphone and computer audio on Windows, take notes during a call, and review the transcript afterward without inviting a bot.">
+  <meta name="twitter:image" content="https://sczitzo.github.io/Draftr/og-card.png">
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="../">
+        <img src="../images/draftr-icon.png" alt="" width="30" height="30">
+        <span>Draft<span class="brand-accent">r</span></span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../#workflows">Workflows</a>
+        <a href="../#quickstart">Quickstart</a>
+        <a href="../#windows-download-status">Windows download status</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="band" id="main">
+    <article class="container guide">
+      <h1>How to transcribe a meeting on Windows without a bot</h1>
+      <p class="lead">Draftr records your microphone and computer audio on your Windows PC. You can follow the transcript and write notes without inviting a bot into the call.</p>
+      <p class="guide-notice"><strong>Windows download alert.</strong> Defender flagged Draftr v1.18.0 as <code>Trojan:Win32/Bearfoos.A!ml</code>. Hold off on running this release while the detection is unresolved. <a href="../#windows-download-status">Read the detection details.</a></p>
+
+      <section class="guide-section" aria-labelledby="record">
+        <h2 id="record">Record and review a meeting</h2>
+        <ol>
+          <li>Let people know you’re recording before you start. In Draftr, open <strong>Meetings</strong>.</li>
+          <li>Check that <strong>System audio: On</strong> appears if you want to capture what you hear through your speakers or headset. Select <strong>Start meeting</strong>.</li>
+          <li>Write the points you want to keep in the <strong>Live Notepad</strong> while the transcript updates.</li>
+          <li>Select <strong>Stop &amp; summarize</strong>. Open the saved meeting, then select <strong>My Notes</strong> for what you wrote or <strong>Transcript</strong> for what was said.</li>
+        </ol>
+        <p>Draftr saves the transcript before it tries to summarize. AI summaries need a configured model. For a local option, set up Draftr’s built-in model or Ollama.</p>
+      </section>
+
+      <figure class="frame-media">
+        <img src="../images/draftr-meetings-saved-notes.png" alt="My Notes in Draftr shows three saved points from a NASA podcast replay, with a Transcript tab beside it." width="1284" height="946" loading="lazy">
+        <figcaption class="frame-caption">Saved example notes from the replay. <a href="../images/draftr-meetings-preview.gif">Watch the 8-second silent preview.</a></figcaption>
+      </figure>
+
+      <section class="guide-section" aria-labelledby="check">
+        <h2 id="check">Check the transcript before sharing</h2>
+        <p>If only your voice appears, check your Windows output device and try a short recording. Draftr can fall back to microphone-only recording when computer audio is unavailable.</p>
+        <p>Check names and speaker labels. The other voices on a call share one computer audio track, so Draftr can group people together. It initially placed both voices in this replay under <strong>Speaker 1</strong>. The turns and names were corrected using NASA’s transcript, and a short pause was added between speakers in the original replay.</p>
+        <p>Replay source: NASA’s <a href="https://www.nasa.gov/podcasts/houston-we-have-a-podcast/lesser-known-stories-of-apollo-11/">“Lesser-Known Stories of Apollo 11” podcast and transcript</a>.</p>
+      </section>
+
+      <section class="guide-section" aria-label="Related guide">
+        <a href="transcribe-mp3-offline.html">Transcribe an existing recording offline</a>
+      </section>
+    </article>
+  </main>
+</body>
+</html>
