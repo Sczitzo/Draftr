@@ -37,7 +37,7 @@
 
 - [GitHub Repository](https://github.com/Sczitzo/draftr): Source code, issue tracker, and releases.
 - [Official website](https://sczitzo.github.io/Draftr/): Windows download, screenshots, and the Meetings overview.
-- [Meeting notes walkthrough](README.md#meeting-notes): Screenshot from the Apollo 11 replay and how the speaker turns were corrected.
+- [Meeting notes walkthrough](README.md#meeting-notes): Screenshot and silent GIF link from the Apollo 11 replay, with an explanation of how the speaker turns were corrected.
 - [README.md](README.md): Overview, animated demo, quickstart, competitor matrix, architecture diagram, feature tour, privacy guarantees, and build instructions.
 - [CHANGELOG.md](CHANGELOG.md): Semantic Versioning release history from `v1.4.0` through `v1.18.0`.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Windows dev environment setup, test/UI verification commands, and project guardrails.

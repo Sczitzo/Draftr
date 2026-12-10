@@ -158,7 +158,9 @@ Open **Meetings** and select **Start meeting** to capture your mic and computer 
 
 ![Draftr’s My Notes tab shows an Apollo 11 replay with saved example notes and a separate Transcript tab.](docs/images/readme/draftr-meetings-saved-notes.png)
 
-**About the demo.** The 48-second replay opens about 25 seconds into a meeting with the Live Notepad and transcript pane on screen. It shows saved example notes around 0:28 and separate transcript entries for Gary Jordan and Jennifer Ross-Nazzal around 0:42. Draftr initially grouped both voices under **Speaker 1**. The turns were corrected and the names were added after checking NASA’s transcript. A short pause was added between the speakers. [NASA’s Houston We Have a Podcast episode “Lesser-Known Stories of Apollo 11”](https://www.nasa.gov/podcasts/houston-we-have-a-podcast/lesser-known-stories-of-apollo-11/).
+[Watch the 8-second silent GIF on the Draftr website](https://sczitzo.github.io/Draftr/#meetings). It shows the Live Notepad and saved notes.
+
+**About the replay.** The original 48-second video opens about 25 seconds into a meeting with the Live Notepad and transcript pane on screen. It shows saved example notes around 0:28 and separate transcript entries for Gary Jordan and Jennifer Ross-Nazzal around 0:42. Draftr initially grouped both voices under **Speaker 1**. The turns were corrected and the names were added after checking NASA’s transcript. A short pause was added between the speakers. [NASA’s Houston We Have a Podcast episode “Lesser-Known Stories of Apollo 11”](https://www.nasa.gov/podcasts/houston-we-have-a-podcast/lesser-known-stories-of-apollo-11/).
 
 ### Prompt Lab
 
