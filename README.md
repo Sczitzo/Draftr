@@ -1,13 +1,15 @@
 # Draftr
 
-Draftr is a free, open-source offline voice dictation and local writing app for 64-bit Windows 10 and 11 — hold a key to type in any window, record bot-free meeting notes, and transcribe audio files without cloud subscriptions or a GPU.
+Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to type with your voice, transcribe audio files, or take meeting notes without inviting a bot. Speech recognition runs on your PC.
 
 [![CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml/badge.svg)](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Sczitzo/draftr)](https://github.com/Sczitzo/draftr/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#prerequisites)
 
-[Download for Windows](https://github.com/Sczitzo/draftr/releases/latest) · [Quickstart](#quickstart) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
+[Download for Windows](https://github.com/Sczitzo/draftr/releases/latest) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
+
+**Current release** [v1.18.0](https://github.com/Sczitzo/draftr/releases/tag/v1.18.0)
 
 ![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
@@ -132,7 +134,7 @@ draftr/
 
 [Voice typing & Lantern](#voice-typing--lantern) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Rewrite text](#rewrite-text) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization & Workspace](#personalization-and-workspace) · [CLI & MCP Integrations](#cli--mcp-integrations) · [Themes & Layouts](#themes-and-layouts)
 
-The screenshots below are captured from Draftr `v1.12.0` in the flagship **Classic blueprint** theme with sample workspace data.
+The feature tour includes screenshots from Draftr `v1.12.0` in the **Classic blueprint** theme with sample data. The Meetings screenshot comes from a separate podcast replay.
 
 ### Voice typing & Lantern
 
@@ -152,9 +154,11 @@ Drop a recording onto **Transcribe audio file** on **Home**, or click **Open aud
 
 ### Meeting notes
 
-Open **Meetings** and click **Start meeting** to record your microphone and computer audio locally without sending a bot into the call. Organize notes in folders, switch between 6 templates, run 12 built-in Meeting Skills, track synced action items, and query transcripts locally with **Ask a meeting**.
+Open **Meetings** and select **Start meeting** to capture your mic and computer audio on your PC without inviting a bot into the call. Jot down what matters in the **Live Notepad** while the transcript comes in. Afterward, open **My Notes** to revisit what you saved or **Transcript** to review what was said. You can also organize meetings in folders, use templates and Meeting Skills, and keep track of action items.
 
-![Meeting archive showing local mic and system audio capture, folders, search, and a sample meeting with Summary, My Notes, Tasks, Transcript, and Skills.](docs/images/readme/meetings.png)
+![Draftr’s My Notes tab shows an Apollo 11 replay with saved example notes and a separate Transcript tab.](docs/images/readme/draftr-meetings-saved-notes.png)
+
+**About the demo.** The 48-second replay opens about 25 seconds into a meeting with the Live Notepad and transcript pane on screen. It shows saved example notes around 0:28 and separate transcript entries for Gary Jordan and Jennifer Ross-Nazzal around 0:42. Draftr initially grouped both voices under **Speaker 1**. The turns were corrected and the names were added after checking NASA’s transcript. A short pause was added between the speakers. [NASA’s Houston We Have a Podcast episode “Lesser-Known Stories of Apollo 11”](https://www.nasa.gov/podcasts/houston-we-have-a-podcast/lesser-known-stories-of-apollo-11/).
 
 ### Prompt Lab
 

@@ -1,12 +1,12 @@
 # Draftr
 
-> **Draftr** (`v1.12.0`) is a free, MIT open-source, offline-first Windows 10 and Windows 11 (`64-bit`) voice dictation, audio/video transcription, bot-free meeting notetaker, Prompt Lab, Command Mode, and Ask Screen desktop app built in 100% pure Rust (zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies). Includes a built-in CPU English speech engine (`parakeet-unified-en-0.6b-Q8_0.gguf` via `transcribe.dll`) — no GPU, account, subscription, or cloud upload required (an optional startup GitHub Releases update check can be disabled in **Settings → System**).
+> **Draftr** (`v1.18.0`) is a free, MIT open-source, offline-first Windows 10 and Windows 11 (`64-bit`) voice dictation, audio/video transcription, bot-free meeting notetaker, Prompt Lab, Command Mode, and Ask Screen desktop app built in 100% pure Rust (zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies). Includes a built-in CPU English speech engine (`parakeet-unified-en-0.6b-Q8_0.gguf` via `transcribe.dll`) — no GPU, account, subscription, or cloud upload required (an optional startup GitHub Releases update check can be disabled in **Settings → System**).
 
 ## Core Capabilities
 
 - **Offline Voice Dictation (`Right Ctrl` / custom key / mouse button / Xbox controller):** Pastes into any Windows app (`15/15` clipboard save & restore + one-click recovery) with built-in Quiet mode, app-aware tone rules, custom vocabulary, rich HTML/Markdown voice snippets, and SMTC media auto-pause.
 - **Audio & Video File Transcription:** Drag-and-drop offline transcription for `.wav`, `.mp3`, `.m4a`, `.mp4`, `.flac`, `.wma`, and `.aac`.
-- **Bot-Free Meeting Notes & Ask a Meeting:** Local WASAPI loopback + mic capture with speaker labels (`System`, `Speaker 1–4`), folders, 6 templates, 12 Meeting Skills, BM25 Q&A with `[MM:SS]` citations, crash-safe backups, summaries, and synced action items — never joins calls as a bot.
+- **Bot-Free Meeting Notes & Ask a Meeting:** Local WASAPI loopback + mic capture with speaker labels (`System`, `Speaker 1–4`), folders, 6 templates, 12 Meeting Skills, BM25 Q&A with `[MM:SS]` citations, crash-safe backups, summaries, and synced action items. Write in the Live Notepad during the call and review My Notes or the transcript afterward. Speaker labels may need review.
 - **Writing Workspace (Prompt Lab & Rewrite Text) + Command Mode:** Command Mode edits highlighted text anywhere in Windows; Prompt Lab turns rough spoken notes into structured prompts, supports local project-folder context (`.gitignore`-scoped with secret/path scrubbing), scores readiness across 6 criteria, and pastes back cleanly; Rewrite text provides inline selection recipes.
 - **Workspace, Insights & Dictionary Studio:** Includes Scratchpad (folders + version history), unified Tasks, Insights & Voice Profile (2-tier KPI cockpit with `7d | 30d | All` window selector, expandable 8-chart view, clickable History drill-downs, 1-at-a-time Vocabulary Triage card, speaking pace gauge, and scoped PNG share card export), Dictionary & Snippets studio, Writing preferences (`Settings → Voice & AI` with live Proof preview & 5-tone AI comparison), 18 WCAG AA themes, and 3 layouts (`Sidebar`, `Writer's desk`, `Compact` `480×760`, plus `Dictation Only` mode).
 - **Ask Screen:** On-demand active-window capture (zero background screen watching) with spoken Q&A via free local [Ollama](https://ollama.com/) vision or optional user-supplied API keys (`Esc` stops playback).
@@ -15,7 +15,7 @@
 ## Key Facts & Verified Windows 11 Benchmarks (Dec 1, 2026)
 
 - **Test Hardware & Protocol:** Windows 11 Home (`10.0.26300`), Intel Core i5-14400F CPU, 32 GB RAM, NVIDIA GeForce RTX 4060 (8 GB); 5 identical synthesized speech clips × 3 rounds = `15` counted trials per setup (`717` words scored for aggregate WER; messy speech clip scored separately for fillers and self-corrections).
-- **Draftr (`v1.4.3` benchmarked / `v1.12.0` current, Free Local CPU, AI off):** `75 ms` avg (`36 ms` med) paste, `96.2%` accuracy (`3.8%` WER), `15/15` clipboard restore, `497.7 MB` active RAM (`v1.4.3` tested); `v1.12.0` portable bundle is `~692 MiB` (`19.7 MiB` `Draftr.exe`).
+- **Draftr (`v1.4.3` benchmarked / `v1.18.0` current, Free Local CPU, AI off):** `75 ms` avg (`36 ms` med) paste, `96.2%` accuracy (`3.8%` WER), `15/15` clipboard restore, `497.7 MB` active RAM (`v1.4.3` tested).
 - **Superwhisper (`v1.7.7`, Free Local Whisper Large v3 Turbo GPU, AI off):** `422 ms` avg (`318 ms` med), `96.4%` accuracy (`3.6%` WER), `0/15` clipboard restore (overwrites by default), `2,911.4 MB` RAM.
 - **Superwhisper (`v1.7.7`, Pro Cloud `S1-Voice`, AI off):** `172 ms` avg (`120 ms` med), `98.7%` accuracy (`1.3%` WER), `0/15` clipboard restore, `1,232.7 MB` RAM.
 - **Wispr Flow (Free Cloud AI):** `1,408 ms` avg (`1,398 ms` med), `94.1%` accuracy (`5.9%` WER, `0` fillers left and `3/3` messy self-corrections resolved), `15/15` clipboard restore, `921.2 MB` RAM.
@@ -36,8 +36,10 @@
 ## Documentation & Sources
 
 - [GitHub Repository](https://github.com/Sczitzo/draftr): Source code, issue tracker, and releases.
+- [Official website](https://sczitzo.github.io/Draftr/): Windows download, screenshots, and the Meetings overview.
+- [Meeting notes walkthrough](README.md#meeting-notes): Screenshot from the Apollo 11 replay and how the speaker turns were corrected.
 - [README.md](README.md): Overview, animated demo, quickstart, competitor matrix, architecture diagram, feature tour, privacy guarantees, and build instructions.
-- [CHANGELOG.md](CHANGELOG.md): Semantic Versioning release history from `v1.4.0` through `v1.12.0`.
+- [CHANGELOG.md](CHANGELOG.md): Semantic Versioning release history from `v1.4.0` through `v1.18.0`.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Windows dev environment setup, test/UI verification commands, and project guardrails.
 - [SECURITY.md](SECURITY.md): Supported versions, private security advisory disclosure, and privacy architecture.
 - [Examples Directory](examples/README.md): Three self-contained PowerShell CLI & MCP examples (`daily-standup-digest`, `mcp-agent-setup`, `vocabulary-and-snippets-sync`).
@@ -45,4 +47,4 @@
 - [Benchmark Harness README](tools/benchmark/README.md): Reproducible Windows 11 automated and manual benchmark methodology (`REPORT.md`, `bench.py`, `prompts.json`).
 - [NOTICE.md](NOTICE.md): Third-party crate, font, and speech runtime licenses and attributions.
 - [MIT License](LICENSE): Copyright (c) 2026 Sczitzo — MIT License terms.
-- [Latest Windows Release (`v1.12.0`)](https://github.com/Sczitzo/draftr/releases/latest): Prebuilt `Draftr-v1.12.0-windows-x64.zip` portable release, standalone `Draftr.exe`, and `update-manifest.json`.
+- [Latest Windows Release (`v1.18.0`)](https://github.com/Sczitzo/draftr/releases/tag/v1.18.0): Prebuilt `Draftr-v1.18.0-windows-x64.zip` portable release, standalone `Draftr.exe`, and `update-manifest.json`.
