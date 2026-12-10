@@ -1,14 +1,15 @@
 # Draftr
 
-> Draftr (v1.16.0) is a free, MIT open-source, 100% offline-first voice dictation, audio/video file transcription, bot-free meeting notetaker, Prompt Lab, Command Mode, and Ask Screen desktop app for 64-bit Windows 10 and 11 built in pure Rust with a bundled local CPU speech model.
+> Draftr (v1.18.0) is a free, MIT open-source, offline-first voice dictation, audio/video file transcription, bot-free meeting notetaker, Prompt Lab, Command Mode, and Ask Screen desktop app for 64-bit Windows 10 and 11 built in pure Rust with a bundled local CPU speech model.
 
 Zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies. Speech audio, recordings, history, drafts, and notes stay locally on Windows in `%APPDATA%\Draftr`.
 
 ## Documentation
 
 - [Official Website](https://sczitzo.github.io/Draftr/): Overview, verified Windows 11 benchmarks, screenshots, and one-line PowerShell quickstart
+- [Meeting notes](https://sczitzo.github.io/Draftr/#meetings): Live Notepad, saved notes, transcript review, and a short silent GIF
 - [GitHub Repository & README](https://github.com/Sczitzo/Draftr): Full feature tour, architecture diagram, prerequisites, and build instructions
-- [Latest Windows Release (v1.16.0)](https://github.com/Sczitzo/Draftr/releases/latest): Portable `Draftr-v1.16.0-windows-x64.zip`, standalone `Draftr.exe`, and Ed25519-signed `update-manifest.json`
+- [Latest Windows Release (v1.18.0)](https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0): Portable `Draftr-v1.18.0-windows-x64.zip`, standalone `Draftr.exe`, and Ed25519-signed `update-manifest.json`
 - [CLI & MCP Examples](https://github.com/Sczitzo/Draftr/blob/main/examples/README.md): Three offline PowerShell workflows for `draftr-cli.exe` and `Draftr.exe mcp`
 
 ## Reference & Benchmarks

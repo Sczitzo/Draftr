@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Draftr: Free Offline Voice Dictation and Meeting Notes for Windows</title>
-  <meta name="description" content="Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, and Prompt Lab for 64-bit Windows 10 and 11. 78 ms median CPU paste, 2.9% WER, zero telemetry.">
+  <meta name="description" content="Free offline voice typing, audio transcription, and meeting notes for Windows 10 and 11. Take notes alongside a live transcript without inviting a bot.">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <meta name="google-site-verification" content="uj77vkNSHhR8TjN-8Lh4IgLlwMMSD7eW3CqRGJSi5cQ">
   <link rel="canonical" href="https://sczitzo.github.io/Draftr/">
@@ -13,7 +13,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Draftr">
   <meta property="og:title" content="Draftr: Free Offline Voice Dictation and Meeting Notes for Windows">
-  <meta property="og:description" content="Hold Right Ctrl to dictate in any Windows app with a bundled local CPU speech model. Free, MIT open source, bot-free meeting notes, and zero telemetry.">
+  <meta property="og:description" content="Type with your voice, transcribe audio files, or take meeting notes alongside a live transcript. Free and open source for Windows.">
   <meta property="og:url" content="https://sczitzo.github.io/Draftr/">
   <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
   <meta property="og:image:width" content="1280">
@@ -22,7 +22,7 @@
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Draftr: Free Offline Voice Dictation and Meeting Notes for Windows">
-  <meta name="twitter:description" content="Free, MIT open-source offline voice dictation and bot-free meeting notes for Windows 10 and 11. 78 ms median local CPU paste, 2.9% WER.">
+  <meta name="twitter:description" content="Free offline voice typing and meeting notes for Windows. Write notes as the call happens and review them alongside the transcript afterward.">
   <meta name="twitter:image" content="https://sczitzo.github.io/Draftr/og-card.png">
 
   <link rel="stylesheet" href="./style.css">
@@ -36,7 +36,7 @@
     "url": "https://sczitzo.github.io/Draftr/",
     "downloadUrl": "https://github.com/Sczitzo/Draftr/releases/latest",
     "codeRepository": "https://github.com/Sczitzo/Draftr",
-    "softwareVersion": "1.16.0",
+    "softwareVersion": "1.18.0",
     "operatingSystem": "Windows 10, Windows 11 (x64)",
     "applicationCategory": "UtilitiesApplication",
     "license": "https://opensource.org/licenses/MIT",
@@ -84,7 +84,7 @@
             <a class="btn-primary" href="https://github.com/Sczitzo/Draftr/releases/latest">Download for Windows</a>
             <a class="btn-secondary" href="https://github.com/Sczitzo/Draftr">Source on GitHub</a>
           </div>
-          <p class="hero-note">Windows 10 and 11 (64-bit), MIT license, v1.16.0 portable bundle.</p>
+          <p class="hero-note">Windows 10 and 11 (64-bit) · MIT license · <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">v1.18.0</a></p>
         </div>
 
         <figure class="frame-media">
@@ -195,12 +195,16 @@
         </div>
 
         <div class="workflows-grid">
-          <article class="workflow-item">
+          <article class="workflow-item" id="meetings">
             <figure class="frame-media">
-              <img src="images/meetings.png" alt="Draftr v1.16.0 Meetings 2-pane split archive and reader in Atelier Obsidian showing local mic and system audio notes, summary, and synced action items." width="1140" height="760" loading="lazy">
+              <img src="images/draftr-meetings-saved-notes.png" alt="Draftr’s My Notes tab shows saved example notes from an Apollo 11 podcast replay." width="1284" height="946" loading="lazy">
+              <figcaption class="frame-caption"><a href="images/draftr-meetings-saved-notes.png">Open full-size screenshot</a></figcaption>
             </figure>
-            <h3>Bot-free meeting notes</h3>
-            <p>Captures microphone and computer audio locally via Windows WASAPI, builds summaries, syncs action items, and answers transcript questions offline.</p>
+            <h3>Take meeting notes without inviting a bot</h3>
+            <p>Start a meeting to capture your mic and computer audio on your PC. Write in the <strong>Live Notepad</strong> as the transcript comes in. Open <strong>My Notes</strong> or <strong>Transcript</strong> after the call to review what you saved.</p>
+            <p><a href="images/draftr-meetings-preview.gif">Watch the 8-second silent GIF</a> to see the Live Notepad and saved notes.</p>
+            <p><strong>About the replay.</strong> The original 48-second replay uses NASA podcast audio. Draftr initially grouped both voices under Speaker 1. The turns were corrected and the names Gary Jordan and Jennifer Ross-Nazzal were added after checking NASA’s transcript. A short pause was added between the speakers.</p>
+            <p><a href="https://www.nasa.gov/podcasts/houston-we-have-a-podcast/lesser-known-stories-of-apollo-11/">NASA’s “Lesser-Known Stories of Apollo 11” podcast and transcript</a></p>
           </article>
 
           <article class="workflow-item">
@@ -235,7 +239,7 @@
         <p>Built by <a href="https://github.com/Sczitzo">Cam (Sczitzo)</a> under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. Pure Rust for 64-bit Windows 10 and 11.</p>
       </div>
       <div class="footer-links">
-        <a href="https://github.com/Sczitzo/Draftr/releases/latest">Latest release (v1.16.0)</a>
+        <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Release notes (v1.18.0)</a>
         <a href="https://github.com/Sczitzo/Draftr">GitHub repository</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security and privacy</a>
         <a href="https://sczitzo.github.io/Draftr/llms.txt">llms.txt</a>
