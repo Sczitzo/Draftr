@@ -1,5 +1,9 @@
 # Draftr
 
+> [!WARNING]
+> **Windows v1.18.0: pause installation.** Please don’t install or run Draftr v1.18.0 while we investigate a Microsoft Defender detection. Keep Defender enabled and leave any quarantined files in quarantine.
+> See the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status).
+
 Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to type with your voice, transcribe audio files, or take meeting notes without inviting a bot. Speech recognition runs on your PC.
 
 [![CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml/badge.svg)](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)
@@ -7,7 +11,7 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#prerequisites)
 
-[Download for Windows](https://github.com/Sczitzo/draftr/releases/latest) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
+[Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
 **Current release** [v1.18.0](https://github.com/Sczitzo/draftr/releases/tag/v1.18.0)
 
@@ -35,17 +39,11 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 > **Platform note:** Draftr is a native Win32/OpenGL desktop application (`eframe` + `cpal` + WASAPI), so it runs directly on Windows rather than inside Linux browser sandboxes such as GitHub Codespaces or Gitpod.
 
-### One-Line PowerShell Quickstart
+### Windows download paused
 
-Run this single line in Windows PowerShell to download the latest portable Windows release, extract it, and launch `Draftr.exe`:
+The Windows installation commands are temporarily unavailable while the v1.18.0 detection is investigated. Check the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) before installing, updating, or running this release.
 
-```powershell
-$r = Invoke-RestMethod "https://api.github.com/repos/Sczitzo/draftr/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "*-windows-x64.zip" } | Select-Object -First 1; if (-not $a) { throw "No Windows release archive found." }; $z = "$env:TEMP\$($a.name)"; Invoke-WebRequest $a.browser_download_url -OutFile $z; Expand-Archive $z "$env:LOCALAPPDATA" -Force; Start-Process "$env:LOCALAPPDATA\Draftr\Draftr.exe"
-```
-
-Prefer a manual download? Grab the **`-windows-x64.zip`** archive from the [latest GitHub Release](https://github.com/Sczitzo/draftr/releases/latest), extract the whole folder, and open **`Draftr.exe`**.
-
-### Try It Immediately (Zero Accounts or API Keys)
+### Try it with an existing, unaffected installation
 
 1. Open **Notepad** (or any text box), hold **Right Ctrl**, and say: *"This is my first dictation."* Release **Right Ctrl** to paste.
 2. **Pre-populated out-of-the-box tools:**
