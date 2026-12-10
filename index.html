@@ -78,8 +78,8 @@
     <section class="hero" aria-labelledby="hero-title">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <h1 id="hero-title">Offline voice typing for Windows</h1>
-          <p class="lead">Hold Right Ctrl to dictate anywhere without cloud accounts or GPUs.</p>
+          <h1 id="hero-title">Free offline voice typing for Windows</h1>
+          <p class="lead">Hold a hotkey to type with your voice. Transcribe recordings and take meeting notes on your PC, too.</p>
           <div class="hero-actions">
             <a class="btn-primary" href="https://github.com/Sczitzo/Draftr/releases/latest">Download for Windows</a>
             <a class="btn-secondary" href="https://github.com/Sczitzo/Draftr">Source on GitHub</a>
@@ -88,7 +88,10 @@
         </div>
 
         <figure class="frame-media">
-          <img src="images/dictation.png" alt="Draftr v1.16.0 Home screen in Atelier Obsidian theme showing active local voice dictation, Precision Instrument bottom rail, and provisional transcript." width="1140" height="760">
+          <picture>
+            <source srcset="images/dictation.webp" type="image/webp">
+            <img src="images/dictation.png" alt="Draftr v1.16.0 Home screen in Atelier Obsidian theme showing active local voice dictation, Precision Instrument bottom rail, and provisional transcript." width="1140" height="760">
+          </picture>
         </figure>
       </div>
     </section>
@@ -99,7 +102,7 @@
           <h2 id="lantern-title">Live preview without losing focus</h2>
           <p>The floating Lantern pill displays your words while you speak and pastes into the original window when you release the hotkey.</p>
           <ul class="fact-list">
-            <li>Bundled Parakeet 0.6B English model runs on CPU with zero API keys.</li>
+            <li>English voice typing works offline with the included speech model. You can start without an account or API key.</li>
             <li>Preserves and restores your prior clipboard contents after every paste.</li>
             <li>Saves pastes blocked by Administrator windows in Recovery so no draft is lost.</li>
           </ul>
@@ -221,10 +224,12 @@
     <section class="band" id="quickstart" aria-labelledby="quickstart-title">
       <div class="container">
         <div class="section-head">
-          <h2 id="quickstart-title">Install in one PowerShell line</h2>
-          <p>Downloads the portable Windows release archive into LocalAppData and launches Draftr.exe.</p>
+          <h2 id="quickstart-title">Try Draftr on Windows</h2>
+          <p><a href="https://github.com/Sczitzo/Draftr/releases/latest">Download the Windows ZIP</a>, extract the whole folder, and open <code>Draftr.exe</code>.</p>
+          <p>Open Notepad, hold <kbd>Right Ctrl</kbd> (the default hotkey), and say a sentence. Release the key to paste your words.</p>
         </div>
 
+        <h3>Install with PowerShell</h3>
         <pre class="code-block"><code>$r = Invoke-RestMethod "https://api.github.com/repos/Sczitzo/Draftr/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "*-windows-x64.zip" } | Select-Object -First 1; if (-not $a) { throw "No Windows release archive found." }; $z = "$env:TEMP\$($a.name)"; Invoke-WebRequest $a.browser_download_url -OutFile $z; Expand-Archive $z "$env:LOCALAPPDATA" -Force; Start-Process "$env:LOCALAPPDATA\Draftr\Draftr.exe"</code></pre>
 
         <p class="cli-notes">Every release also includes headless <code>draftr-cli.exe</code> and the read-only-default <code>Draftr.exe mcp</code> server. See <a href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">examples/README.md</a> for ready-to-run automation scripts.</p>
