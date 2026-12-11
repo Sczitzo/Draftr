@@ -4,6 +4,13 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.19.1] - 2026-12-11
+
+### Fixed
+
+- Regular dictation now shows the red, two-row Lantern with quick access to settings. Move the pointer quickly to catch and drag the card. Approach slowly and it bounces away.
+- The optional live transcript stays in a fixed panel so new words leave the controls in place.
+
 ## [1.19.0] - 2026-12-11
 
 ### Added

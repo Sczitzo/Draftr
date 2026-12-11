@@ -387,6 +387,16 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_19_1_TOUR_STEPS: &[TourStep] = &[TourStep {
+    id: "v1191-lantern",
+    target_id: "settings.theme_deck",
+    page: Page::Settings,
+    settings_section: Some(SettingsSection::Appearance),
+    title: "Try the red Lantern",
+    body: "Scroll down to Lantern voice animation to choose a style. During dictation, move quickly toward the card from any side to catch it and open settings or drag it.",
+    sample_action: None,
+}];
+
 const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[TourStep {
     id: "v1190-live-typing",
     target_id: "settings.system_shortcuts",
@@ -400,6 +410,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[TourStep {
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.19.1" => Some(RELEASE_1_19_1_TOUR_STEPS),
         "1.19.0" => Some(RELEASE_1_19_0_TOUR_STEPS),
         "1.18.0" => Some(RELEASE_1_18_0_TOUR_STEPS),
         "1.17.1" | "1.17.0" => Some(RELEASE_1_17_0_TOUR_STEPS),
@@ -413,6 +424,7 @@ pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
 fn canonical_release_version(version: &str) -> Option<&'static str> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.19.1" => Some("1.19.1"),
         "1.19.0" => Some("1.19.0"),
         "1.18.0" => Some("1.18.0"),
         "1.17.1" => Some("1.17.1"),

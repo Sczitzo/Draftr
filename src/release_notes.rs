@@ -69,6 +69,21 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.19.1",
+        date: "December 2026",
+        summary: "The red Lantern now appears during regular dictation with Edge Bounce and quick settings",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Catch the red Lantern",
+                detail: "Move your pointer quickly to catch the card, drag it, or open settings. Approach slowly and it bounces away.",
+            },
+            ReleaseHighlight {
+                title: "Steady controls as you speak",
+                detail: "Turn on Floating card and Live preview to see words on the Lantern. The text panel keeps the same size so the controls stay in place.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.19.0",
         date: "December 2026",
         summary: "Optional live dictation and in-place cleanup for supported Windows text fields",
@@ -653,14 +668,14 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.19.0", 0) => HighlightSpotlight {
+        ("1.19.1", 1) | ("1.19.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsCompactHeaderAndSearch,
             cta_label: "Open Dictation Settings",
             target: HighlightTarget::SettingsGeneral,
@@ -670,7 +685,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Open System Settings",
             target: HighlightTarget::SettingsSystem,
         },
-        ("1.18.0", 0) => HighlightSpotlight {
+        ("1.19.1" | "1.18.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsShaderJewels,
             cta_label: "Open Appearance",
             target: HighlightTarget::SettingsAppearance,

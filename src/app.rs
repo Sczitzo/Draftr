@@ -23644,7 +23644,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::GoSettingsSection(super::SettingsSection::System))));
+            .any(|a| matches!(a, UiAction::GoSettingsSection(super::SettingsSection::General))));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -23751,11 +23751,11 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::System);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::Appearance);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "settings.system_shortcuts"
+            "settings.theme_deck"
         );
 
         // The release walkthrough instruction card must
