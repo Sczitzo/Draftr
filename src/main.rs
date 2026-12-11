@@ -24,6 +24,9 @@ mod insights;
 mod lantern;
 #[cfg(all(windows, debug_assertions))]
 mod live_input_trial;
+mod live_editor;
+#[cfg(windows)]
+mod live_pipe;
 mod lantern_anim;
 mod lantern_style;
 mod local_llm;

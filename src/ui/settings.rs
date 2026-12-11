@@ -257,7 +257,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::System,
         title: "Updates, shortcuts & diagnostics",
         location: "System",
-        keywords: "system shortcuts keyboard saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
+        keywords: "system shortcuts keyboard codex live dictation windows input saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "system.main",
@@ -8040,6 +8040,8 @@ fn render_system(
                 },
                 |ui, state, actions| {
                     render_system_shortcuts_card(ui, p, view);
+                    #[cfg(windows)]
+                    render_codex_live_setup(ui, p, view, actions);
                     ui.add_space(12.0);
                     render_system_diagnostics_card(ui, p, state, actions);
                 },
@@ -8048,6 +8050,8 @@ fn render_system(
             render_system_updates_card(ui, p, view, actions);
             ui.add_space(12.0);
             render_system_shortcuts_card(ui, p, view);
+            #[cfg(windows)]
+            render_codex_live_setup(ui, p, view, actions);
             ui.add_space(12.0);
             render_system_maintenance_card(ui, p, view, state, actions);
             ui.add_space(12.0);
@@ -8268,6 +8272,51 @@ fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
             widgets::shortcut_row(ui, p, key_lbl, 0.50, |ui| {
                 ui.add(egui::Label::new(RichText::new(*desc).size(13.0).color(p.muted)).wrap());
             });
+        }
+    });
+}
+
+#[cfg(windows)]
+fn render_codex_live_setup(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    use crate::live_editor::SetupStatus;
+
+    let status = crate::live_editor::setup_status();
+    if status == SetupStatus::Unavailable {
+        return;
+    }
+    ui.add_space(12.0);
+    let configured = view.settings.clean_hotkey.as_deref()
+        .and_then(crate::winput::registered_keyboard_shortcut).is_some();
+    let idle = view.snap.phase == crate::engine::Phase::Idle && view.stacked_in_flight == 0;
+    widgets::frame_titled(ui, p, "Live dictation in Codex", None, false, |ui| {
+        match status {
+            SetupStatus::Busy => {
+                ui.label("Waiting for Windows input setup.");
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            }
+            SetupStatus::Ready { installed, failed } => {
+                let (button, instructions) = if installed {
+                    ("Remove setup", "Choose Draftr Live Dictation with Windows + Space, then use your cleanup shortcut in Codex.")
+                } else if !configured {
+                    ("Set up", "Choose a keyboard shortcut for Dictate, Clean & Paste first.")
+                } else {
+                    ("Set up", "Shows words as you speak and cleans up in the Codex text box.")
+                };
+                setting_row(ui, p, instructions, None, |ui| {
+                    if widgets::secondary_btn(ui, p, button, idle && (configured || installed)).clicked() {
+                        actions.push(UiAction::RequestCodexLiveSetup(!installed));
+                    }
+                });
+                if failed {
+                    ui.label("Windows input setup didn’t finish. You can try again.");
+                }
+            }
+            SetupStatus::Unavailable => {}
         }
     });
 }

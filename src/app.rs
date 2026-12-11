@@ -6570,6 +6570,12 @@ impl DraftrApp {
                 UiAction::SetAutoCheckUpdates(v) => {
                     self.settings.auto_check_updates = v;
                 }
+                #[cfg(windows)]
+                UiAction::RequestCodexLiveSetup(install) => {
+                    if !self.preview() && !crate::live_editor::request_setup(install) {
+                        self.toast("Could not start the Windows input setup.");
+                    }
+                }
                 UiAction::OpenWhatsNew => {
                     let opener = ctx.memory(|m| m.focused());
                     ctx.data_mut(|d| {

@@ -40,8 +40,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLASS_ID: GUID = GUID::from_u128(0x366ef8f0_18a3_4ab6_b63b_21846a82cfc7);
+const INSTALLED_CLASS: GUID = GUID::from_u128(0x2966ad96_a02f_4e62_87d6_b87777ae24bf);
 const CONTROLLER_EXE: &str = "Draftr Live Input Trial.exe";
 const CONFIG_FILE: &str = "live-input-pipe.txt";
+const INSTALLED_CONFIG: &str = "live-input-production-pipe.txt";
+const INSTALLED_STATE: &str = "live-input-installed.txt";
+const SHORTCUT_READY: u8 = 3;
 const ACTIVATION_PROBE: &str = "live-input-activation-probe.txt";
 const RETRY_INTERVAL: Duration = Duration::from_millis(150);
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
@@ -73,12 +77,14 @@ pub unsafe extern "system" fn DllGetClassObject(
         return E_POINTER;
     }
     *result = ptr::null_mut();
-    if *class != CLASS_ID {
+    let installed = *class == INSTALLED_CLASS;
+    if *class != CLASS_ID && !installed {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
     mark_activation("class-factory");
     let factory: IClassFactory = Factory {
         _lease: ComLease::new(),
+        installed,
     }
     .into();
     factory.query(interface, result)
@@ -116,6 +122,7 @@ impl Drop for ComLease {
 #[implement(IClassFactory)]
 struct Factory {
     _lease: ComLease,
+    installed: bool,
 }
 
 impl IClassFactory_Impl for Factory_Impl {
@@ -141,6 +148,7 @@ impl IClassFactory_Impl for Factory_Impl {
         let processor: ITfTextInputProcessorEx = Processor {
             timer: Cell::new(0),
             _lease: ComLease::new(),
+            installed: self.installed,
         }
         .into();
         let query = unsafe { processor.query(interface, result).ok() };
@@ -166,6 +174,7 @@ impl IClassFactory_Impl for Factory_Impl {
 struct Processor {
     timer: Cell<usize>,
     _lease: ComLease,
+    installed: bool,
 }
 
 impl ITfTextInputProcessor_Impl for Processor_Impl {
@@ -201,7 +210,9 @@ impl Processor_Impl {
     }
 
     fn activate_desktop(&self, manager: Option<&ITfThreadMgr>, client_id: u32) -> Result<()> {
-        if self.timer.get() != 0 || !supported_process() {
+        if self.timer.get() != 0 || !supported_process()
+            || self.installed && supported_editor() != Some(EditorKind::Codex)
+        {
             return Ok(());
         }
         let manager = manager.ok_or_else(|| Error::from_hresult(E_POINTER))?;
@@ -227,8 +238,9 @@ impl Processor_Impl {
                     cookie,
                     source,
                     client_id,
-                    config: folder.join(CONFIG_FILE),
-                    controller: folder.join(CONTROLLER_EXE),
+                    config: folder.join(if self.installed { INSTALLED_CONFIG } else { CONFIG_FILE }),
+                    controller: folder.join(if self.installed { "Draftr.exe" } else { CONTROLLER_EXE }),
+                    installed: self.installed,
                     next_connection: Instant::now(),
                     session,
                     connection: None,
@@ -362,6 +374,7 @@ struct Endpoint {
     client_id: u32,
     config: PathBuf,
     controller: PathBuf,
+    installed: bool,
     next_connection: Instant,
     session: Rc<Session>,
     connection: Option<Connection>,
@@ -379,8 +392,16 @@ impl Drop for Endpoint {
 impl Endpoint {
     fn begin_at_key(&mut self, context: &ITfContext) -> Option<bool> {
         let connection = self.connection.as_mut()?;
+        if foreground() != Some(connection.window) || !connection.connected() {
+            return Some(false);
+        }
+        if connection.installed && (connection.begun || connection.key_result == Some(APPLIED)) {
+            // The normal Draftr hotkey still observes this press to finish
+            // recording. Keep the caret from moving before cleanup arrives.
+            return Some(true);
+        }
         let armed = connection.key_armed.take()?;
-        if armed.elapsed() >= REQUEST_LIMIT || foreground() != Some(connection.window) {
+        if !connection.installed && armed.elapsed() >= REQUEST_LIMIT {
             return Some(false);
         }
         mark_activation("key-received");
@@ -423,6 +444,9 @@ impl Endpoint {
     }
 
     fn connect(&mut self, window: ForegroundTarget) -> Option<Connection> {
+        if self.installed && !self.config.with_file_name(INSTALLED_STATE).is_file() {
+            return None;
+        }
         let mut config = String::new();
         File::open(&self.config)
             .ok()?
@@ -464,6 +488,7 @@ impl Endpoint {
             key_result: None,
             begun: false,
             terminal: false,
+            installed: self.installed,
         })
     }
 }
@@ -479,6 +504,7 @@ struct Connection {
     key_result: Option<u8>,
     begun: bool,
     terminal: bool,
+    installed: bool,
 }
 
 struct Pending {
@@ -495,6 +521,12 @@ enum FrameKind {
 }
 
 impl Connection {
+    fn connected(&self) -> bool {
+        let handle = HANDLE(self.file.as_raw_handle());
+        // SAFETY: The existing pipe handle remains owned by self.
+        unsafe { PeekNamedPipe(handle, None, 0, None, None, None) }.is_ok()
+    }
+
     fn poll(
         &mut self,
         now: Instant,
@@ -506,7 +538,7 @@ impl Connection {
             return self.acknowledge(status, FrameKind::Begin, session, client_id);
         }
         if let Some(armed) = self.key_armed {
-            if now.duration_since(armed) >= REQUEST_LIMIT {
+            if !self.connected() || !self.installed && now.duration_since(armed) >= REQUEST_LIMIT {
                 return Err(());
             }
             return Ok(());
@@ -561,20 +593,28 @@ impl Connection {
         self.received = 0;
         self.frame_started = None;
         let kind = match command {
-            Command::Begin | Command::BeginAtKey => FrameKind::Begin,
+            Command::Begin | Command::BeginAtKey | Command::ArmShortcut => FrameKind::Begin,
             Command::Update(_) => FrameKind::Update,
             Command::Finish(_) | Command::Cancel => FrameKind::Finish,
         };
         if self.begun == (kind == FrameKind::Begin) {
             return self.acknowledge(REJECTED, kind, session, client_id);
         }
-        if matches!(command, Command::BeginAtKey) {
-            if supported_editor() != Some(EditorKind::Codex) {
+        if matches!(command, Command::BeginAtKey | Command::ArmShortcut) {
+            if supported_editor() != Some(EditorKind::Codex)
+                || self.installed != matches!(command, Command::ArmShortcut)
+            {
                 return self.acknowledge(REJECTED, kind, session, client_id);
             }
             self.key_armed = Some(now);
             mark_activation("key-armed");
+            if self.installed {
+                self.file.write_all(&[SHORTCUT_READY]).map_err(|_| ())?;
+            }
             return Ok(());
+        }
+        if self.installed && matches!(command, Command::Begin) {
+            return self.acknowledge(REJECTED, kind, session, client_id);
         }
         let Some(ticket) = session.request(manager, client_id, self.window, command) else {
             let status = if self.begun { ENDED } else { REJECTED };
@@ -743,6 +783,7 @@ mod tests {
             let processor = windows::core::ComObject::new(Processor {
                 timer: Cell::new(timer),
                 _lease: ComLease::new(),
+                installed: false,
             });
             let extended = processor.as_interface::<ITfTextInputProcessorEx>();
             unsafe { extended.ActivateEx(None::<&ITfThreadMgr>, 0, flags) }.unwrap();

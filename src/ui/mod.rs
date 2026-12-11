@@ -1129,6 +1129,8 @@ pub enum UiAction {
     },
     JumpToScratchNote(u64),
     RequestQuit,
+    #[cfg(windows)]
+    RequestCodexLiveSetup(bool),
     CopyText(String, &'static str), // (text, toast label)
     RestoreClipboard,
     DiscardClipboard,

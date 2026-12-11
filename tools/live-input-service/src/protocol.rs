@@ -40,6 +40,7 @@ pub fn discovery(input: &str) -> Option<(&str, Shortcut)> {
 pub enum Command {
     Begin,
     BeginAtKey,
+    ArmShortcut,
     Update(String),
     Finish(String),
     Cancel,
@@ -78,6 +79,7 @@ pub fn decode(buffer: &[u8]) -> Result<Option<Command>, ()> {
     match (buffer[0], text.is_empty()) {
         (b'B', true) => Ok(Some(Command::Begin)),
         (b'K', true) => Ok(Some(Command::BeginAtKey)),
+        (b'R', true) => Ok(Some(Command::ArmShortcut)),
         (b'U', _) => Ok(Some(Command::Update(text.to_owned()))),
         (b'F', _) => Ok(Some(Command::Finish(text.to_owned()))),
         (b'C', true) => Ok(Some(Command::Cancel)),
@@ -88,6 +90,12 @@ pub fn decode(buffer: &[u8]) -> Result<Option<Command>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuous_shortcut_arm_accepts_no_payload() {
+        assert_eq!(decode(b"R\0\0\0\0"), Ok(Some(Command::ArmShortcut)));
+        assert_eq!(decode(b"R\x01\0\0\0x"), Err(()));
+    }
 
     #[test]
     fn discovery_accepts_the_saved_ctrl_down_chord_and_rejects_invalid_keys() {

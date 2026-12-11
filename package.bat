@@ -31,16 +31,21 @@ if not exist "%MODEL%" (
 )
 
 cargo build --release --locked || exit /b 1
+cargo build --release --locked --manifest-path tools\live-input-service\Cargo.toml --target-dir target || exit /b 1
+cargo build --release --locked --manifest-path tools\live-input-setup\Cargo.toml --target-dir target || exit /b 1
 
 set "STAGE=dist\_stage_Draftr"
 if exist "%STAGE%" rmdir /s /q "%STAGE%"
 mkdir "%STAGE%\runtime\transcribe-0.4.2-cpu-vulkan" "%STAGE%\models" || exit /b 1
 copy /y "target\release\draftr.exe" "%STAGE%\Draftr.exe" >nul || exit /b 1
 copy /y "target\release\draftr-cli.exe" "%STAGE%\draftr-cli.exe" >nul || exit /b 1
+copy /y "target\release\draftr-live-input-setup.exe" "%STAGE%\draftr-live-input-setup.exe" >nul || exit /b 1
+copy /y "target\release\draftr_live_input_service.dll" "%STAGE%\draftr_live_input_service.dll" >nul || exit /b 1
 xcopy /e /i /q /y "%RUNTIME%" "%STAGE%\runtime\transcribe-0.4.2-cpu-vulkan" >nul || exit /b 1
 copy /y "%MODEL%" "%STAGE%\models\" >nul || exit /b 1
 copy /y NOTICE.md "%STAGE%\" >nul || exit /b 1
 copy /y LICENSE "%STAGE%\" >nul || exit /b 1
+powershell -NoProfile -Command "foreach ($name in @('draftr-live-input-setup.exe','draftr_live_input_service.dll')) { if ((Get-FileHash ('target\release\' + $name)).Hash -ne (Get-FileHash ('%STAGE%\' + $name)).Hash) { throw ('Windows input package hash mismatch: ' + $name) } }" || exit /b 1
 
 set "OLD_OUT=dist\_old_Draftr"
 if exist "%OLD_OUT%" rmdir /s /q "%OLD_OUT%" >nul 2>nul

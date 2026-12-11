@@ -477,6 +477,32 @@ struct CapturedDictation {
     cleanup_enabled: bool,
 }
 
+/// Owns one recording's composition through capture and queued delivery.
+/// Dropping the guard discards tentative words on a safe, still-owned range
+/// when the recording, formatting, or delivery path exits early.
+#[derive(Default)]
+struct EditorDelivery(Option<crate::live_editor::EditorSession>);
+
+impl Drop for EditorDelivery {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            session.cancel();
+        }
+    }
+}
+
+fn eligible_for_editor(
+    mode: DictationCleanupMode,
+    destination: Destination,
+    external: bool,
+    preview: bool,
+) -> bool {
+    mode == DictationCleanupMode::LocalClean
+        && destination == Destination::LastApp
+        && external
+        && !preview
+}
+
 struct QueuedDelivery {
     raw: String,
     outcome: PipelineOutcome,
@@ -489,6 +515,7 @@ struct QueuedDelivery {
     allow_ctrl_v: bool,
     destination: Destination,
     capture: CapturedDictation,
+    editor: EditorDelivery,
 }
 
 pub struct Core {
@@ -2403,7 +2430,13 @@ fn preclean_worker(
 /// Live preview: incrementally recognise speech while recording, committing finalized pieces at
 /// quiet pauses so `Finish` only has to transcribe the short remaining tail (or 0 ms if trailing
 /// audio is silent) and can reuse background pre-cleaned chunks.
-fn live_preview(core: Arc<Core>, tap: audio::LiveTap, gen: u64, quiet_mode: bool) {
+fn live_preview(
+    core: Arc<Core>,
+    tap: audio::LiveTap,
+    gen: u64,
+    quiet_mode: bool,
+    editor: Option<crate::live_editor::EditorSession>,
+) {
     const SR: usize = speech::SAMPLE_RATE as usize;
     const MIN_AUDIO: usize = SR;
     const MIN_NEW: usize = SR / 2;
@@ -2420,6 +2453,7 @@ fn live_preview(core: Arc<Core>, tap: audio::LiveTap, gen: u64, quiet_mode: bool
     let mut committed_raws: Vec<String> = Vec::new();
     let mut committed_upto = 0usize;
     let mut last_len = 0usize;
+    let mut last_editor_text = String::new();
     let mut next_at = Instant::now() + Duration::from_secs_f32(BASE_S);
     let alive = |core: &Core| {
         let sh = core.shared.lock().unwrap();
@@ -2430,7 +2464,7 @@ fn live_preview(core: Arc<Core>, tap: audio::LiveTap, gen: u64, quiet_mode: bool
         if !alive(&core) {
             return;
         }
-        if !core.settings.lock().unwrap().live_preview {
+        if editor.is_none() && !core.settings.lock().unwrap().live_preview {
             continue;
         }
         if Instant::now() < next_at {
@@ -2528,17 +2562,30 @@ fn live_preview(core: Arc<Core>, tap: audio::LiveTap, gen: u64, quiet_mode: bool
         last_len = actual_end;
         next_at = Instant::now() + Duration::from_secs_f32(BASE_S.max(1.5 * took));
         let text = join_non_empty(&committed_raws, &tail_text);
-        if !core.settings.lock().unwrap().live_preview {
+        let show_indicator = core.settings.lock().unwrap().live_preview;
+        if !show_indicator && editor.is_none() {
             continue;
         }
         let mut sh = core.shared.lock().unwrap();
         if sh.rec_gen != gen || sh.phase != Phase::Recording {
             return;
         }
-        sh.live_text = text;
-        sh.live_note = if failed { "Preview paused".into() } else { String::new() };
+        let editor_update = editor
+            .as_ref()
+            .filter(|_| !failed && !text.is_empty() && text != last_editor_text)
+            .map(|editor| (editor, text.clone()));
+        if show_indicator {
+            sh.live_text = text;
+            sh.live_note = if failed { "Preview paused".into() } else { String::new() };
+        }
         drop(sh);
-        core.repaint();
+        if show_indicator {
+            core.repaint();
+        }
+        if let Some((editor, text)) = editor_update {
+            editor.preview(&text);
+            last_editor_text = text;
+        }
     }
 }
 
@@ -3985,6 +4032,7 @@ fn handle_dictation_start(
     active_command: &mut Option<ActiveCommand>,
     active_assistant: &mut Option<ActiveAssistant>,
     recording_clipboard: &mut Option<u32>,
+    recording_editor: &mut EditorDelivery,
 ) {
     let captured_in_app_kind = if target.is_some_and(Target::is_ours) {
         core.in_app_dictation_kind()
@@ -4041,6 +4089,16 @@ fn handle_dictation_start(
     let mut s = core.settings();
     let cleanup_enabled = resolve_cleanup_enabled(cleanup_mode, &s);
     s.cleanup = cleanup_enabled;
+    let editor = if eligible_for_editor(
+        cleanup_mode,
+        s.effective_destination(),
+        target.is_some_and(|target| !target.is_ours()),
+        core.preview,
+    ) {
+        EditorDelivery(crate::live_editor::take_session(target))
+    } else {
+        EditorDelivery::default()
+    };
     let clipboard = crate::winput::clipboard_sequence();
     match recorder.start_with_options(&s.microphone, s.quiet_mode) {
         Ok(label) => {
@@ -4145,6 +4203,7 @@ fn handle_dictation_start(
                 preclean_tone,
                 run_preclean_chunks,
             );
+            *recording_editor = editor;
             core.set_phase(Phase::Recording);
             core.set_status(format!("Listening on {label}."));
             core.cue(Cue::Start);
@@ -4154,9 +4213,10 @@ fn handle_dictation_start(
             if !core.preview {
                 let (c, tap) = (core.clone(), recorder.tap());
                 let quiet = s.quiet_mode;
+                let editor_session = recording_editor.0.clone();
                 let _ = std::thread::Builder::new()
                     .name("live-preview".into())
-                    .spawn(move || live_preview(c, tap, gen, quiet));
+                    .spawn(move || live_preview(c, tap, gen, quiet, editor_session));
                 if cleanup_enabled {
                     let c = core.clone();
                     if std::thread::Builder::new()
@@ -4235,6 +4295,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     )));
     let mut meeting_drain_handle: Option<std::thread::JoinHandle<MeetingDrainOutput>> = None;
     let mut recording_clipboard = None;
+    let mut recording_editor = EditorDelivery::default();
     let mut active_command: Option<ActiveCommand> = None;
     let mut active_assistant: Option<ActiveAssistant> = None;
 
@@ -4250,6 +4311,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     &mut active_command,
                     &mut active_assistant,
                     &mut recording_clipboard,
+                    &mut recording_editor,
                 );
             }
             Cmd::StartPlain { target, hands_free } => {
@@ -4262,6 +4324,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     &mut active_command,
                     &mut active_assistant,
                     &mut recording_clipboard,
+                    &mut recording_editor,
                 );
             }
             Cmd::StartClean { target, hands_free } => {
@@ -4274,6 +4337,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     &mut active_command,
                     &mut active_assistant,
                     &mut recording_clipboard,
+                    &mut recording_editor,
                 );
             }
             Cmd::StartCommand { target, selected_text, hands_free } => {
@@ -4394,7 +4458,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let quiet = s.quiet_mode;
                             let _ = std::thread::Builder::new()
                                 .name("live-preview".into())
-                                .spawn(move || live_preview(c, tap, gen, quiet));
+                                .spawn(move || live_preview(c, tap, gen, quiet, None));
                             let _ = std::thread::Builder::new()
                                 .name("command-warm".into())
                                 .spawn(move || prewarm_local_ai(&s));
@@ -4638,7 +4702,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let quiet = s.quiet_mode;
                             let _ = std::thread::Builder::new()
                                 .name("live-preview".into())
-                                .spawn(move || live_preview(c, tap, gen, quiet));
+                                .spawn(move || live_preview(c, tap, gen, quiet, None));
                             if s.assistant_provider == crate::storage::PromptProvider::Local {
                                 let model = if s.assistant_local_model.trim().is_empty() {
                                     s.local_model.clone()
@@ -4697,6 +4761,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     state.phase = Phase::Working;
                     (held, target, gen, capture)
                 };
+                let editor = std::mem::take(&mut recording_editor);
                 core.repaint();
                 let samples = recorder.stop();
                 core.set_meeting_mic_muted(false);
@@ -4839,6 +4904,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 target,
                                 clip_seq,
                                 capture,
+                                editor,
                             );
                             guard.finish(delivery);
                         });
@@ -4855,7 +4921,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         }
                     }
                 } else {
-                    process(&core, samples, held, target, recording_clipboard.take());
+                    process(&core, samples, held, target, recording_clipboard.take(), editor);
                     {
                         let mut state = core.shared.lock().unwrap();
                         state.live_text.clear();
@@ -4913,6 +4979,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.set_status("Recording discarded.");
                     core.set_outcome("Recording discarded", 1.5);
                     core.cue(Cue::Cancel);
+                    recording_editor = EditorDelivery::default();
                 } else if working_command {
                     if let Some(flag) = core
                         .command_cancel
@@ -7431,7 +7498,7 @@ fn recording_failed(core: &Core, message: String) {
 
 pub(crate) fn sample_recording_outcome(samples: Vec<f32>, held: Duration) -> String {
     let (core, _) = Core::new(Settings::default(), true);
-    process(&core, samples, held, None, None);
+    process(&core, samples, held, None, None, EditorDelivery::default());
     let mut state = core.shared.lock().unwrap();
     state.outcome.take().map_or_else(String::new, |(message, _)| message)
 }
@@ -8252,7 +8319,7 @@ fn record_pipeline_side_effects_in(
     }
 }
 
-fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
+fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
     let restore_clipboard = job.restore_clipboard;
     let clipboard = job.clipboard;
     let copy = |text: &str, html: Option<&str>| {
@@ -8295,6 +8362,19 @@ fn deliver_queued_dictation(core: &Core, job: QueuedDelivery) {
             } else {
                 text.to_owned()
             };
+            if let Some(editor) = job.editor.0.take() {
+                // The exact editor owned the preview. If that ownership is
+                // gone, preserve the final words in Draftr instead of pasting
+                // a second copy elsewhere or prompting a duplicate paste.
+                use crate::winput::{Delivery, DeliveryError};
+                return match editor.finish(&spoken) {
+                    Ok(Delivery::Confirmed) => Ok(Delivery::Sent),
+                    Err(DeliveryError::NotSent(reason)) => {
+                        Err(DeliveryError::NotSentKeepClipboard(reason))
+                    }
+                    other => other,
+                };
+            }
             let result = if let Some(html) =
                 rich_html.filter(|h| allow_ctrl_v && !h.trim().is_empty())
             {
@@ -8365,6 +8445,7 @@ fn process_dictation_into_delivery(
     target: Option<Target>,
     clipboard: Option<u32>,
     capture: CapturedDictation,
+    editor: EditorDelivery,
 ) -> Option<QueuedDelivery> {
     struct ProcessCacheGuard<'a> {
         core: &'a Core,
@@ -8651,10 +8732,18 @@ fn process_dictation_into_delivery(
         allow_ctrl_v,
         destination: s.effective_destination(),
         capture,
+        editor,
     })
 }
 
-fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<Target>, clipboard: Option<u32>) {
+fn process(
+    core: &Arc<Core>,
+    samples: Vec<f32>,
+    held: Duration,
+    target: Option<Target>,
+    clipboard: Option<u32>,
+    editor: EditorDelivery,
+) {
     let gen = core.shared.lock().unwrap().rec_gen;
     let capture = core.captured_dictation_snapshot();
     if let Some(job) = process_dictation_into_delivery(
@@ -8665,6 +8754,7 @@ fn process(core: &Arc<Core>, samples: Vec<f32>, held: Duration, target: Option<T
         target,
         clipboard,
         capture,
+        editor,
     ) {
         deliver_queued_dictation(core, job);
     }
@@ -8858,7 +8948,7 @@ fn save_and_deliver_with_store_and_fixes(
     if let Err(error) = append_history(&entry) {
         core.emit(UiEvent::Retained { text, reason: "History could not be saved. Copy your text before closing Draftr.".into() });
         core.set_outcome("Open Draftr to recover text", 15.0);
-        core.set_status(format!("Couldn't save dictation. No text was sent ({:?}).", error.kind()));
+        core.set_status(format!("Couldn't save dictation. Final text was not sent ({:?}).", error.kind()));
         core.cue(Cue::Error);
         return None;
     }
@@ -8955,6 +9045,19 @@ mod offline_flow {
     use super::*;
 
     #[test]
+    fn live_editor_only_claims_the_external_cleanup_shortcut() {
+        use Destination::{LastApp, Workspace};
+        use DictationCleanupMode::{FromSettings, LocalClean, Plain};
+
+        assert!(eligible_for_editor(LocalClean, LastApp, true, false));
+        assert!(!eligible_for_editor(Plain, LastApp, true, false));
+        assert!(!eligible_for_editor(FromSettings, LastApp, true, false));
+        assert!(!eligible_for_editor(LocalClean, Workspace, true, false));
+        assert!(!eligible_for_editor(LocalClean, LastApp, false, false));
+        assert!(!eligible_for_editor(LocalClean, LastApp, true, true));
+    }
+
+    #[test]
     fn empty_recording_reports_microphone_error_only_after_half_a_second() {
         for (held_ms, samples, expected_error) in [
             (100, vec![], ""),
@@ -8964,7 +9067,7 @@ mod offline_flow {
             (2000, vec![0.0; 2 * speech::SAMPLE_RATE], ""),
         ] {
             let (core, _) = Core::new(Settings::default(), true);
-            process(&core, samples, Duration::from_millis(held_ms), None, None);
+            process(&core, samples, Duration::from_millis(held_ms), None, None, EditorDelivery::default());
             let state = core.shared.lock().unwrap();
             let expected = if expected_error.is_empty() { "No speech heard" } else { "Processing failed" };
             assert_eq!(state.outcome.as_ref().map(|(message, _)| message.as_str()), Some(expected), "{held_ms} ms");
@@ -9225,7 +9328,7 @@ mod offline_flow {
             std::path::Path::new(&installed_runtime), std::path::Path::new(&installed_model), 4,
         ).unwrap();
         *core.engine.lock().unwrap() = Some(Speech::Dll(model));
-        process(&core, samples, Duration::from_secs(3), None, None);
+        process(&core, samples, Duration::from_secs(3), None, None, EditorDelivery::default());
         let entries = storage::load_history();
         assert_eq!(entries.len(), 1, "one completed dictation must be saved exactly once");
         let raw = entries[0].raw.to_ascii_lowercase();
@@ -9233,7 +9336,7 @@ mod offline_flow {
             assert!(raw.contains(expected), "fixture speech did not contain {expected}");
         }
         assert!(events.try_iter().any(|event| matches!(event, UiEvent::Retained { .. })));
-        process(&core, vec![0.0; speech::SAMPLE_RATE], Duration::from_secs(1), None, None);
+        process(&core, vec![0.0; speech::SAMPLE_RATE], Duration::from_secs(1), None, None, EditorDelivery::default());
         assert_eq!(storage::load_history().len(), 1, "silence must not create a History row");
     }
 

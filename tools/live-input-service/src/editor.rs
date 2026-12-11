@@ -99,7 +99,7 @@ impl Session {
     ) -> Option<Ticket> {
         let context = match command {
             Command::Begin => unsafe { focused_context(manager)? },
-            Command::BeginAtKey => return None,
+            Command::BeginAtKey | Command::ArmShortcut => return None,
             _ => {
                 let owned = self.owned.try_borrow().ok().or_else(|| {
                     mark_activation("edit-request-state-busy");
@@ -215,6 +215,7 @@ impl ITfEditSession_Impl for Edit_Impl {
                 let phase = match &command {
                     Command::Begin => "begin",
                     Command::BeginAtKey => "key-begin",
+                    Command::ArmShortcut => return Ok(()),
                     Command::Update(_) => "update",
                     Command::Finish(_) => "finish",
                     Command::Cancel => "cancel",
@@ -321,7 +322,7 @@ impl Edit {
             Command::Update(text) => (text, false),
             Command::Finish(text) => (text, true),
             Command::Cancel => (String::new(), true),
-            Command::Begin | Command::BeginAtKey => unreachable!(),
+            Command::Begin | Command::BeginAtKey | Command::ArmShortcut => unreachable!(),
         };
         let outcome = active.replace(cookie, &caret, text.encode_utf16().collect(), finish);
         if outcome == APPLIED && finish {
