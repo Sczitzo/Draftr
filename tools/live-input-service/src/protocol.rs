@@ -1,0 +1,85 @@
+pub const HEADER: usize = 5;
+pub const MAX_TEXT: usize = 32_768;
+pub const MAX_FRAME: usize = HEADER + MAX_TEXT;
+const PIPE_PREFIX: &str = r"\\.\pipe\Draftr.LiveInput.Trial.";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Begin,
+    Update(String),
+    Finish(String),
+    Cancel,
+}
+
+pub fn pipe_name(input: &str) -> Option<&str> {
+    let name = input.trim();
+    let token = name.strip_prefix(PIPE_PREFIX)?;
+    if token.is_empty()
+        || token.len() > 96
+        || !token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return None;
+    }
+    Some(name)
+}
+
+pub fn decode(buffer: &[u8]) -> Result<Option<Command>, ()> {
+    if buffer.len() < HEADER {
+        return Ok(None);
+    }
+    let length = u32::from_le_bytes(buffer[1..HEADER].try_into().map_err(|_| ())?) as usize;
+    if length > MAX_TEXT || buffer.len() > HEADER + length {
+        return Err(());
+    }
+    if buffer.len() < HEADER + length {
+        return Ok(None);
+    }
+    let payload = &buffer[HEADER..];
+    let text = std::str::from_utf8(payload).map_err(|_| ())?;
+    if text.contains('\0') {
+        return Err(());
+    }
+    match (buffer[0], text.is_empty()) {
+        (b'B', true) => Ok(Some(Command::Begin)),
+        (b'U', _) => Ok(Some(Command::Update(text.to_owned()))),
+        (b'F', _) => Ok(Some(Command::Finish(text.to_owned()))),
+        (b'C', true) => Ok(Some(Command::Cancel)),
+        _ => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_private_local_trial_pipe_is_accepted() {
+        assert_eq!(
+            pipe_name(" \\\\.\\pipe\\Draftr.LiveInput.Trial.a-2_F\r\n"),
+            Some(r"\\.\pipe\Draftr.LiveInput.Trial.a-2_F")
+        );
+        for candidate in [
+            r"\\server\pipe\Draftr.LiveInput.Trial.x",
+            r"\\.\pipe\another-pipe",
+            r"\\.\pipe\Draftr.LiveInput.Trial.",
+            r"\\.\pipe\Draftr.LiveInput.Trial.a\b",
+        ] {
+            assert_eq!(pipe_name(candidate), None, "{candidate}");
+        }
+    }
+
+    #[test]
+    fn dead_or_partial_messages_have_distinct_outcomes() {
+        assert!(matches!(decode(b"U\x02\x00\x00\x00x"), Ok(None)));
+        assert!(matches!(
+            decode(b"U\x02\x00\x00\x00\xc3\xa9"),
+            Ok(Some(Command::Update(text))) if text == "é"
+        ));
+        assert!(matches!(decode(b"U\xff\xff\xff\xff"), Err(())));
+        assert!(matches!(decode(b"U\x01\x00\x00\x00\xff"), Err(())));
+        assert!(matches!(decode(b"B\x01\x00\x00\x00x"), Err(())));
+        assert!(matches!(decode(b"B\x00\x00\x00\x00x"), Err(())));
+    }
+}

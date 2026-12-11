@@ -22,6 +22,8 @@ mod gemini_live;
 mod history_icon;
 mod insights;
 mod lantern;
+#[cfg(all(windows, debug_assertions))]
+mod live_input_trial;
 mod lantern_anim;
 mod lantern_style;
 mod local_llm;
@@ -127,6 +129,16 @@ fn main() -> eframe::Result<()> {
     if first_arg.as_deref() == Some("--speech-worker") {
         diagnostics::install_worker_crash_report(&storage::data_dir());
         std::process::exit(speech::run_worker_main());
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if first_arg.as_deref() == Some("--live-input-trial") {
+        match live_input_trial::run() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                eprintln!("Live input trial: {error}");
+                std::process::exit(1);
+            }
+        }
     }
     if first_arg.as_deref() == Some("mcp") {
         std::process::exit(mcp::run_stdio_server());
