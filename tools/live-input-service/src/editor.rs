@@ -99,6 +99,7 @@ impl Session {
     ) -> Option<Ticket> {
         let context = match command {
             Command::Begin => unsafe { focused_context(manager)? },
+            Command::BeginAtKey => return None,
             _ => {
                 let owned = self.owned.try_borrow().ok().or_else(|| {
                     mark_activation("edit-request-state-busy");
@@ -111,6 +112,37 @@ impl Session {
                 active.context.clone()
             }
         };
+        self.request_on(manager, client_id, context, window, command, TF_ES_ASYNC)
+    }
+
+    pub fn begin_at_key(
+        self: &Rc<Self>,
+        manager: &ITfThreadMgr,
+        client_id: u32,
+        context: &ITfContext,
+        window: ForegroundTarget,
+    ) -> u8 {
+        self.request_on(
+            manager,
+            client_id,
+            context.clone(),
+            window,
+            Command::BeginAtKey,
+            TF_ES_SYNC,
+        )
+        .and_then(|ticket| ticket.result())
+        .unwrap_or(REJECTED)
+    }
+
+    fn request_on(
+        self: &Rc<Self>,
+        manager: &ITfThreadMgr,
+        client_id: u32,
+        context: ITfContext,
+        window: ForegroundTarget,
+        command: Command,
+        timing: TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+    ) -> Option<Ticket> {
         let ticket = Ticket {
             result: Rc::new(Cell::new(None)),
             valid: Rc::new(Cell::new(true)),
@@ -127,7 +159,7 @@ impl Session {
         }
         .into();
         let status = diagnostic_result(
-            unsafe { context.RequestEditSession(client_id, &edit, TF_ES_ASYNC | TF_ES_READWRITE) },
+            unsafe { context.RequestEditSession(client_id, &edit, timing | TF_ES_READWRITE) },
             "edit-session-api",
         )?;
         diagnostic_result(status.ok(), "edit-session-result")?;
@@ -182,6 +214,7 @@ impl ITfEditSession_Impl for Edit_Impl {
             if let Some(command) = self.command.borrow_mut().take() {
                 let phase = match &command {
                     Command::Begin => "begin",
+                    Command::BeginAtKey => "key-begin",
                     Command::Update(_) => "update",
                     Command::Finish(_) => "finish",
                     Command::Cancel => "cancel",
@@ -202,7 +235,8 @@ impl ITfEditSession_Impl for Edit_Impl {
 
 impl Edit {
     unsafe fn apply(&self, cookie: u32, command: Command) -> u8 {
-        let begin = matches!(command, Command::Begin);
+        let key_begin = matches!(command, Command::BeginAtKey);
+        let begin = key_begin || matches!(command, Command::Begin);
         let failure = if begin { REJECTED } else { ENDED };
         if foreground() != Some(self.window) {
             mark_activation("edit-foreground-changed");
@@ -242,7 +276,7 @@ impl Edit {
                 mark_activation("edit-begin-existing-state");
                 return ENDED;
             }
-            if !test_field_is_armed(&self.context, cookie, &caret) {
+            if !key_begin && !test_field_is_armed(&self.context, cookie, &caret) {
                 return REJECTED;
             }
             *owned = Some(Owned {
@@ -254,6 +288,15 @@ impl Edit {
                 terminated: Rc::new(Cell::new(false)),
                 text: Vec::new(),
             });
+            if key_begin {
+                // Only the authenticated, one-shot Codex sample can request this
+                // path. The Windows key callback identifies the actual editor.
+                let active = owned.as_mut().expect("the caret was just reserved");
+                let caret = active.anchor.clone();
+                if active.start_composition(cookie, &caret).is_none() {
+                    return REJECTED;
+                }
+            }
             return APPLIED;
         }
         let Some(active) = owned.as_mut() else {
@@ -278,7 +321,7 @@ impl Edit {
             Command::Update(text) => (text, false),
             Command::Finish(text) => (text, true),
             Command::Cancel => (String::new(), true),
-            Command::Begin => unreachable!(),
+            Command::Begin | Command::BeginAtKey => unreachable!(),
         };
         let outcome = active.replace(cookie, &caret, text.encode_utf16().collect(), finish);
         if outcome == APPLIED && finish {
@@ -289,6 +332,32 @@ impl Edit {
 }
 
 impl Owned {
+    unsafe fn start_composition(&mut self, cookie: u32, caret: &ITfRange) -> Option<ITfRange> {
+        let context = diagnostic_result(
+            self.context.cast::<ITfContextComposition>(),
+            "edit-composition-interface",
+        )?;
+        let sink: ITfCompositionSink = CompositionSink(self.terminated.clone()).into();
+        let composition = diagnostic_result(
+            context.StartComposition(cookie, caret, &sink),
+            "edit-start-composition",
+        )?;
+        // Windows can return success with a null composition when the editor
+        // refuses it. windows-rs treats a null interface as an error.
+        let range = composition.GetRange();
+        self.composition = Some(composition);
+        let range = diagnostic_result(range, "edit-first-composition-range")?;
+        if self.terminated.get()
+            || !matches!(range.IsEmpty(cookie), Ok(empty) if empty.as_bool())
+            || !caret_matches(cookie, caret, &range)
+        {
+            mark_activation("edit-first-composition-invalid");
+            return None;
+        }
+        mark_activation("edit-composition-started");
+        Some(range)
+    }
+
     unsafe fn replace(
         &mut self,
         cookie: u32,
@@ -320,31 +389,9 @@ impl Owned {
             if text.is_empty() {
                 return APPLIED;
             }
-            let Some(context) = diagnostic_result(
-                self.context.cast::<ITfContextComposition>(),
-                "edit-composition-interface",
-            ) else {
+            let Some(range) = self.start_composition(cookie, caret) else {
                 return REJECTED;
             };
-            let sink: ITfCompositionSink = CompositionSink(self.terminated.clone()).into();
-            let Some(composition) = diagnostic_result(
-                context.StartComposition(cookie, caret, &sink),
-                "edit-start-composition",
-            ) else {
-                return REJECTED;
-            };
-            let range = diagnostic_result(composition.GetRange(), "edit-first-composition-range");
-            self.composition = Some(composition);
-            let Some(range) = range else {
-                return ENDED;
-            };
-            if self.terminated.get()
-                || !matches!(range.IsEmpty(cookie), Ok(empty) if empty.as_bool())
-            {
-                mark_activation("edit-first-composition-not-empty-or-terminated");
-                return ENDED;
-            }
-            mark_activation("edit-composition-started");
             range
         };
         if self.text != text {

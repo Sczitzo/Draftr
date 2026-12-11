@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use windows::core::{implement, Error, IUnknown, Interface, Result, GUID, HRESULT, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_POINTER, HANDLE,
-    HINSTANCE, HMODULE, HWND, S_FALSE, S_OK,
+    HINSTANCE, HMODULE, HWND, LPARAM, WPARAM, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
@@ -39,12 +39,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO,
 };
 
-const CLASS_ID: GUID = GUID::from_u128(0x80c922df_4a86_4913_9b83_ad0816e1b87d);
+const CLASS_ID: GUID = GUID::from_u128(0x70d5f234_2adf_4cbe_8cfd_8ca859afac20);
 const CONTROLLER_EXE: &str = "Draftr Live Input Trial.exe";
 const CONFIG_FILE: &str = "live-input-pipe.txt";
 const ACTIVATION_PROBE: &str = "live-input-activation-probe.txt";
 const RETRY_INTERVAL: Duration = Duration::from_millis(150);
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
+const PROBE_KEY_ID: GUID = GUID::from_u128(0xb2cd05d3_a552_4e66_b50d_02d96faa9012);
+const PROBE_KEY: TF_PRESERVEDKEY = TF_PRESERVEDKEY { uVKey: 0x77, uModifiers: 0 }; // F8
 static MODULE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static SERVER_LOCKS: AtomicUsize = AtomicUsize::new(0);
@@ -217,6 +219,18 @@ impl Processor_Impl {
             let _ = unsafe { source.UnadviseSink(cookie) };
             return Err(Error::from_win32());
         }
+        let key_hook = if supported_editor() == Some(EditorKind::Codex) {
+            match KeyHook::register(manager, client_id, timer) {
+                Ok(hook) => Some(hook),
+                Err(error) => {
+                    let _ = unsafe { KillTimer(HWND::default(), timer) };
+                    let _ = unsafe { source.UnadviseSink(cookie) };
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         ENDPOINTS.with(|slots| {
             slots.borrow_mut().insert(
                 timer,
@@ -230,6 +244,7 @@ impl Processor_Impl {
                     next_connection: Instant::now(),
                     session,
                     connection: None,
+                    _key_hook: key_hook,
                 })),
             );
         });
@@ -265,6 +280,81 @@ unsafe extern "system" fn timer_tick(_: HWND, _: u32, id: usize, _: u32) {
     }));
 }
 
+struct KeyHook {
+    keys: ITfKeystrokeMgr,
+    client_id: u32,
+}
+
+impl KeyHook {
+    fn register(manager: &ITfThreadMgr, client_id: u32, timer: usize) -> Result<Self> {
+        let keys: ITfKeystrokeMgr = manager.cast()?;
+        let sink: ITfKeyEventSink = KeySink(timer).into();
+        // SAFETY: TSF owns a reference to the sink until it is unadvised.
+        unsafe {
+            keys.AdviseKeyEventSink(client_id, &sink, true)?;
+            if let Err(error) = keys.PreserveKey(client_id, &PROBE_KEY_ID, &PROBE_KEY, &[]) {
+                let _ = keys.UnadviseKeyEventSink(client_id);
+                return Err(error);
+            }
+        }
+        mark_activation("key-hook-ready");
+        Ok(Self { keys, client_id })
+    }
+}
+
+impl Drop for KeyHook {
+    fn drop(&mut self) {
+        // SAFETY: This hook owns this registration and uses it on the same TSF thread.
+        unsafe {
+            let _ = self.keys.UnpreserveKey(&PROBE_KEY_ID, &PROBE_KEY);
+            let _ = self.keys.UnadviseKeyEventSink(self.client_id);
+        }
+    }
+}
+
+#[implement(ITfKeyEventSink)]
+struct KeySink(usize);
+
+impl ITfKeyEventSink_Impl for KeySink_Impl {
+    fn OnSetFocus(&self, _: BOOL) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnTestKeyDown(&self, _: Option<&ITfContext>, _: WPARAM, _: LPARAM) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn OnTestKeyUp(&self, _: Option<&ITfContext>, _: WPARAM, _: LPARAM) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn OnKeyDown(&self, _: Option<&ITfContext>, _: WPARAM, _: LPARAM) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn OnKeyUp(&self, _: Option<&ITfContext>, _: WPARAM, _: LPARAM) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn OnPreservedKey(&self, context: Option<&ITfContext>, key: *const GUID) -> Result<BOOL> {
+        // SAFETY: TSF supplies the preserved-key GUID for the lifetime of this call.
+        if key.is_null() || unsafe { *key } != PROBE_KEY_ID {
+            return Ok(false.into());
+        }
+        let Some(context) = context else {
+            return Ok(false.into());
+        };
+        let handled = catch_unwind(AssertUnwindSafe(|| {
+            let endpoint = ENDPOINTS.with(|slots| slots.borrow().get(&self.0).cloned());
+            endpoint
+                .and_then(|slot| slot.try_borrow_mut().ok()?.begin_at_key(context))
+                .unwrap_or(false)
+        }))
+        .unwrap_or(false);
+        Ok(handled.into())
+    }
+}
+
 struct Endpoint {
     manager: ITfThreadMgr,
     source: ITfSource,
@@ -275,6 +365,7 @@ struct Endpoint {
     next_connection: Instant,
     session: Rc<Session>,
     connection: Option<Connection>,
+    _key_hook: Option<KeyHook>,
 }
 
 impl Drop for Endpoint {
@@ -286,6 +377,20 @@ impl Drop for Endpoint {
 }
 
 impl Endpoint {
+    fn begin_at_key(&mut self, context: &ITfContext) -> Option<bool> {
+        let connection = self.connection.as_mut()?;
+        let armed = connection.key_armed.take()?;
+        if armed.elapsed() >= REQUEST_LIMIT || foreground() != Some(connection.window) {
+            return Some(false);
+        }
+        mark_activation("key-received");
+        let status =
+            self.session
+                .begin_at_key(&self.manager, self.client_id, context, connection.window);
+        connection.key_result = Some(status);
+        Some(true)
+    }
+
     fn poll(&mut self) {
         let now = Instant::now();
         let window = match foreground() {
@@ -346,6 +451,8 @@ impl Endpoint {
             received: 0,
             frame_started: None,
             pending: None,
+            key_armed: None,
+            key_result: None,
             begun: false,
             terminal: false,
         })
@@ -359,6 +466,8 @@ struct Connection {
     received: usize,
     frame_started: Option<Instant>,
     pending: Option<Pending>,
+    key_armed: Option<Instant>,
+    key_result: Option<u8>,
     begun: bool,
     terminal: bool,
 }
@@ -384,6 +493,15 @@ impl Connection {
         manager: &ITfThreadMgr,
         client_id: u32,
     ) -> std::result::Result<(), ()> {
+        if let Some(status) = self.key_result.take() {
+            return self.acknowledge(status, FrameKind::Begin, session, client_id);
+        }
+        if let Some(armed) = self.key_armed {
+            if now.duration_since(armed) >= REQUEST_LIMIT {
+                return Err(());
+            }
+            return Ok(());
+        }
         if let Some(pending) = &self.pending {
             let expired = now.duration_since(pending.started) >= REQUEST_LIMIT;
             let Some(status) = pending.ticket.result().or(expired.then_some(ENDED)) else {
@@ -434,12 +552,20 @@ impl Connection {
         self.received = 0;
         self.frame_started = None;
         let kind = match command {
-            Command::Begin => FrameKind::Begin,
+            Command::Begin | Command::BeginAtKey => FrameKind::Begin,
             Command::Update(_) => FrameKind::Update,
             Command::Finish(_) | Command::Cancel => FrameKind::Finish,
         };
         if self.begun == (kind == FrameKind::Begin) {
             return self.acknowledge(REJECTED, kind, session, client_id);
+        }
+        if matches!(command, Command::BeginAtKey) {
+            if supported_editor() != Some(EditorKind::Codex) {
+                return self.acknowledge(REJECTED, kind, session, client_id);
+            }
+            self.key_armed = Some(now);
+            mark_activation("key-armed");
+            return Ok(());
         }
         let Some(ticket) = session.request(manager, client_id, self.window, command) else {
             let status = if self.begun { ENDED } else { REJECTED };

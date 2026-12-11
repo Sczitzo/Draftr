@@ -6,6 +6,7 @@ const PIPE_PREFIX: &str = r"\\.\pipe\Draftr.LiveInput.Trial.";
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Begin,
+    BeginAtKey,
     Update(String),
     Finish(String),
     Cancel,
@@ -43,6 +44,7 @@ pub fn decode(buffer: &[u8]) -> Result<Option<Command>, ()> {
     }
     match (buffer[0], text.is_empty()) {
         (b'B', true) => Ok(Some(Command::Begin)),
+        (b'K', true) => Ok(Some(Command::BeginAtKey)),
         (b'U', _) => Ok(Some(Command::Update(text.to_owned()))),
         (b'F', _) => Ok(Some(Command::Finish(text.to_owned()))),
         (b'C', true) => Ok(Some(Command::Cancel)),
@@ -53,6 +55,15 @@ pub fn decode(buffer: &[u8]) -> Result<Option<Command>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_begin_requires_a_preserved_key_and_an_empty_frame() {
+        assert_eq!(
+            decode(b"K\0\0\0\0"),
+            Ok(Some(Command::BeginAtKey))
+        );
+        assert_eq!(decode(b"K\x01\0\0\0a"), Err(()));
+    }
 
     #[test]
     fn only_the_private_local_trial_pipe_is_accepted() {

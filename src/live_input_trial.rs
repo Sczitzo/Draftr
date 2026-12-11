@@ -76,13 +76,16 @@ const PIPE_TIMEOUT: Duration = Duration::from_millis(1200);
 #[derive(Clone, Copy)]
 enum Op {
     Begin = b'B',
+    BeginAtKey = b'K',
     Update = b'U',
     Finalize = b'F',
     Cancel = b'C',
 }
 
 fn frame(op: Op, text: &str) -> Option<Vec<u8>> {
-    if text.len() > MAX_TEXT_BYTES || matches!(op, Op::Begin | Op::Cancel) && !text.is_empty() {
+    if text.len() > MAX_TEXT_BYTES
+        || matches!(op, Op::Begin | Op::BeginAtKey | Op::Cancel) && !text.is_empty()
+    {
         return None;
     }
     let mut bytes = Vec::with_capacity(5 + text.len());
@@ -598,6 +601,7 @@ fn open_editor(
     system: &Path,
     pipe_name: &[u16],
     log: &mut TrialLog,
+    replay: bool,
 ) -> Option<(Target, Pipe)> {
     let Some(target) = focus.and_then(|focus| Target::admitted(focus, program_files, system))
     else {
@@ -610,7 +614,17 @@ fn open_editor(
         log.status("no_input_service", app);
         return None;
     };
-    match pipe.send(&target, Op::Begin, "") {
+    let begin = if matches!(target.app, App::Codex) {
+        if !replay {
+            log.status("codex_mic_waiting_for_silent_proof", app);
+            return None;
+        }
+        log.status("waiting_for_editor_key", app);
+        Op::BeginAtKey
+    } else {
+        Op::Begin
+    };
+    match pipe.send(&target, begin, "") {
         Reply::Applied => {}
         Reply::Rejected => {
             log.status("begin_rejected", app);
@@ -636,10 +650,14 @@ fn replay_in_editor(
     pipe_name: &[u16],
     log: &mut TrialLog,
 ) {
-    let Some((target, pipe)) = open_editor(focus, program_files, system, pipe_name, log) else {
+    let Some((target, pipe)) = open_editor(focus, program_files, system, pipe_name, log, true) else {
         return;
     };
     let app = Some(target.app);
+    if matches!(target.app, App::Codex) {
+        // Hold the empty range as long as the first real words took in Notepad.
+        thread::sleep(Duration::from_millis(2500));
+    }
     let result = replay_fixture(|op, text| {
         let reply = pipe.send(&target, op, text);
         if matches!(op, Op::Update) && reply == Reply::Applied {
@@ -680,7 +698,7 @@ impl Session {
         recorder: &Recorder,
         log: &mut TrialLog,
     ) -> Option<Self> {
-        let (target, pipe) = open_editor(focus, program_files, system, pipe_name, log)?;
+        let (target, pipe) = open_editor(focus, program_files, system, pipe_name, log, false)?;
         let app = Some(target.app);
         if recorder.start_with_options("", false).is_err() {
             let _ = pipe.send(&target, Op::Cancel, "");

@@ -55,14 +55,15 @@ use windows::{
     },
 };
 
-const CLASS: GUID = GUID::from_u128(0x80c922df_4a86_4913_9b83_ad0816e1b87d);
-const PROFILE: GUID = GUID::from_u128(0x5b570a5a_f271_4ad4_a34a_6568d10fb3f5);
-const CLASS_KEY: &str = r"Software\Classes\CLSID\{80C922DF-4A86-4913-9B83-AD0816E1B87D}";
+// A fresh identity lets Codex load this trial while its old trial DLL is still cached.
+const CLASS: GUID = GUID::from_u128(0x70d5f234_2adf_4cbe_8cfd_8ca859afac20);
+const PROFILE: GUID = GUID::from_u128(0xe73e2ba2_d4f3_4d5b_b995_366e4ab054b5);
+const CLASS_KEY: &str = r"Software\Classes\CLSID\{70D5F234-2ADF-4CBE-8CFD-8CA859AFAC20}";
 const TIP_ROOT: &str = r"Software\Microsoft\CTF\TIP";
-const TIP_KEY: &str = r"Software\Microsoft\CTF\TIP\{80C922DF-4A86-4913-9B83-AD0816E1B87D}";
+const TIP_KEY: &str = r"Software\Microsoft\CTF\TIP\{70D5F234-2ADF-4CBE-8CFD-8CA859AFAC20}";
 const TRIAL_TIP: &str = concat!(
-    "{80C922DF-4A86-4913-9B83-AD0816E1B87D}",
-    "{5B570A5A-F271-4AD4-A34A-6568D10FB3F5}"
+    "{70D5F234-2ADF-4CBE-8CFD-8CA859AFAC20}",
+    "{E73E2BA2-D4F3-4D5B-B995-366E4AB054B5}"
 );
 const NAME: &str = "Draftr Live Dictation Trial";
 const LEASE_DURATION: Duration = Duration::from_secs(360);
