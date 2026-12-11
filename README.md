@@ -1,8 +1,8 @@
 # Draftr
 
-> [!WARNING]
-> **Windows v1.18.0: pause installation.** Please don’t install or run Draftr v1.18.0 while we investigate a Microsoft Defender detection. Keep Defender enabled and leave any quarantined files in quarantine.
-> See the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status).
+> [!NOTE]
+> **Windows v1.18.0 verification (December 10, 2026).** Microsoft removed the Defender detection for the submitted v1.18.0 executable. A separate offline scan of the published ZIP and all 23 extracted files found no threats. Draftr was not run for this check.
+> See the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status). The [v1.15.0 warning](https://github.com/Sczitzo/Draftr/releases/tag/v1.15.0) is unchanged.
 
 Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to type with your voice, transcribe audio files, or take meeting notes without inviting a bot. Speech recognition runs on your PC.
 
@@ -39,11 +39,11 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 > **Platform note:** Draftr is a native Win32/OpenGL desktop application (`eframe` + `cpal` + WASAPI), so it runs directly on Windows rather than inside Linux browser sandboxes such as GitHub Codespaces or Gitpod.
 
-### Windows download paused
+### Windows download
 
-The Windows installation commands are temporarily unavailable while the v1.18.0 detection is investigated. Check the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) before installing, updating, or running this release.
+Download the Windows ZIP from [v1.18.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
 
-### Try it with an existing, unaffected installation
+### Try it
 
 1. Open **Notepad** (or any text box), hold **Right Ctrl**, and say: *"This is my first dictation."* Release **Right Ctrl** to paste.
 2. **Pre-populated out-of-the-box tools:**
