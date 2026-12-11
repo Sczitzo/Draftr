@@ -46,7 +46,7 @@ impl DraftrApp {
                     }
                 });
                 ui.add_space(8.0);
-                ui.label("Approach slowly to squish. Move quickly to catch it.");
+                ui.label("Move toward it slowly and it slips away. Move fast to catch it.");
                 ui.label("Grab the grip to move it, or open the gear for settings.");
                 if self.lantern.edge_settings_open() {
                     ui.horizontal(|ui| {

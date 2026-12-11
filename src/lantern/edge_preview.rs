@@ -1,12 +1,11 @@
 use super::{
-    edge_bounce::EdgeBounce, egui, pos2, vec2, Align2, EdgeDent, FontId, LanternPalette, Pos2,
-    Rect, State, Stroke, Vec2,
+    edge_bounce::EdgeBounce, egui, pos2, vec2, Align2, FontId, LanternPalette, Pos2, Rect, State,
+    Stroke, Vec2,
 };
 
 const WIDTH: f32 = 252.0;
 const HEADER: f32 = 64.0;
 const CARD_HEIGHT: f32 = 112.0;
-const RADIUS: f32 = super::CARD_RADIUS;
 
 pub(super) struct EdgePreview {
     position: Option<Pos2>,
@@ -91,10 +90,6 @@ impl EdgePreview {
         self.position = Some(position);
         position
     }
-
-    fn dent(&self, rect: Rect) -> Option<EdgeDent> {
-        self.motion.dent(rect)
-    }
 }
 
 impl State {
@@ -139,24 +134,10 @@ impl State {
             .show(ctx, |ui| {
                 let rect = ui.max_rect().shrink(1.0);
                 let painter = ui.painter().clone();
-                let dent = preview.dent(rect);
-                super::draw_card_surface_with_limit(
-                    &painter,
-                    rect,
-                    dent,
-                    &pal,
-                    RADIUS,
-                    rect.height() / 3.0,
-                );
+                super::draw_card_surface(&painter, rect, None, &pal);
                 let header_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER / 2.0);
                 let footer_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER + 24.0);
-                let header_nudge = dent.map_or(Vec2::ZERO, |d| {
-                    vec2(0.0, -d.normal.y.min(0.0) * d.depth * 0.72)
-                });
-                let footer_nudge = dent.map_or(Vec2::ZERO, |d| {
-                    vec2(0.0, -d.normal.y.max(0.0) * d.depth * 0.72)
-                });
-                let icon = header_center + vec2(-54.0, 0.0) + header_nudge;
+                let icon = header_center + vec2(-54.0, 0.0);
                 if preview.settings_open {
                     painter.text(
                         pos2(rect.left() + 17.0, rect.top() + 16.0),
@@ -189,29 +170,21 @@ impl State {
                         &pal.voice_palette(self.theme_palette, self.high_contrast),
                     );
                     painter.text(
-                        header_center + vec2(-21.0, 0.0) + header_nudge,
+                        header_center + vec2(-21.0, 0.0),
                         Align2::LEFT_CENTER,
                         "Listening",
                         FontId::proportional(16.0),
                         pal.text,
                     );
                 }
-                if dent.is_none() {
-                    painter.hline(
-                        rect.left() + 14.0..=rect.right() - 14.0,
-                        rect.top() + HEADER,
-                        Stroke::new(1.0_f32, pal.border),
-                    );
-                }
-
-                let indent = dent.map_or(Vec2::ZERO, |d| -d.normal * d.depth * 0.55);
-                let grip_center = footer_center
-                    + vec2(-rect.width() * 0.31 + indent.x.max(0.0), 0.0)
-                    + footer_nudge;
-                let gear_center = footer_center + footer_nudge;
-                let stop_center = footer_center
-                    + vec2(rect.width() * 0.31 + indent.x.min(0.0), 0.0)
-                    + footer_nudge;
+                painter.hline(
+                    rect.left() + 14.0..=rect.right() - 14.0,
+                    rect.top() + HEADER,
+                    Stroke::new(1.0_f32, pal.border),
+                );
+                let grip_center = footer_center - vec2(rect.width() * 0.31, 0.0);
+                let gear_center = footer_center;
+                let stop_center = footer_center + vec2(rect.width() * 0.31, 0.0);
                 let grip = icon_button(ui, grip_center, "Drag Lantern", egui::Sense::drag());
                 if grip.drag_started_by(egui::PointerButton::Primary) {
                     preview.start_drag = ui.input(|i| {

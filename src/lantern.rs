@@ -1444,27 +1444,16 @@ fn draw_card_surface(
     dent: Option<EdgeDent>,
     pal: &LanternPalette,
 ) -> Option<Vec<Pos2>> {
-    draw_card_surface_with_limit(painter, rect, dent, pal, CARD_RADIUS, max_dent_for_rect(rect))
-}
-
-fn draw_card_surface_with_limit(
-    painter: &egui::Painter,
-    rect: Rect,
-    dent: Option<EdgeDent>,
-    pal: &LanternPalette,
-    radius: f32,
-    max_depth: f32,
-) -> Option<Vec<Pos2>> {
     let Some(dent) = dent else {
-        painter.rect_filled(rect, radius, pal.bg);
-        painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+        painter.rect_filled(rect, CARD_RADIUS, pal.bg);
+        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
         return None;
     };
-    let points = deformed_rounded_rect_points_with_limit(rect, radius, dent, max_depth);
+    let points = deformed_rounded_rect_points(rect, CARD_RADIUS, dent);
     let triangles = triangulate_simple_polygon(&points);
     if points.len() < 3 || triangles.is_empty() {
-        painter.rect_filled(rect, radius, pal.bg);
-        painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+        painter.rect_filled(rect, CARD_RADIUS, pal.bg);
+        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
         return None;
     }
     let mut mesh = egui::Mesh::default();
@@ -1547,16 +1536,10 @@ fn triangulate_simple_polygon(points: &[Pos2]) -> Vec<[u32; 3]> {
     tris
 }
 
-#[cfg(test)]
 fn deformed_rounded_rect_points(rect: Rect, radius: f32, dent: EdgeDent) -> Vec<Pos2> {
-    deformed_rounded_rect_points_with_limit(rect, radius, dent, max_dent_for_rect(rect))
-}
-
-fn deformed_rounded_rect_points_with_limit(
-    rect: Rect, radius: f32, dent: EdgeDent, max_depth: f32,
-) -> Vec<Pos2> {
     let half = rect.size() * 0.5;
     let r = radius.min(half.x).min(half.y).max(0.0);
+    let max_depth = max_dent_for_rect(rect);
     let depth = dent.depth.clamp(0.0, max_depth);
     let mut raw: Vec<(Pos2, Vec2)> = Vec::with_capacity(96);
 
