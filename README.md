@@ -13,7 +13,7 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
-**Current release** [v1.18.0](https://github.com/Sczitzo/draftr/releases/tag/v1.18.0)
+**Current release** [v1.19.0](https://github.com/Sczitzo/draftr/releases/tag/v1.19.0)
 
 ![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
@@ -41,7 +41,7 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 ### Windows download
 
-Download the Windows ZIP from [v1.18.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
+Download the Windows ZIP from [v1.19.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.19.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
 
 ### Try it
 
