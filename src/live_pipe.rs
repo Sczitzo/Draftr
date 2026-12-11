@@ -88,6 +88,7 @@ fn same_path(left: &Path, right: &Path) -> bool {
 pub(crate) enum App {
     Codex,
     Notepad,
+    Other,
 }
 
 impl App {
@@ -95,6 +96,7 @@ impl App {
         match self {
             Self::Codex => "codex",
             Self::Notepad => "notepad",
+            Self::Other => "editor",
         }
     }
 
@@ -184,7 +186,32 @@ impl Target {
     }
 
     pub(crate) fn admitted(focus: Focus, program_files: &Path, system: &Path) -> Option<Self> {
-        // SAFETY: The PID comes from GetWindowThreadProcessId and the output buffer is writable.
+        Self::admit(focus, |process| {
+            let mut buffer = vec![0_u16; 32768];
+            let mut len = buffer.len() as u32;
+            // SAFETY: The process handle and output storage are valid for this call.
+            if unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len) }
+                == 0
+            {
+                return None;
+            }
+            use std::os::windows::ffi::OsStringExt;
+            let image = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
+            App::from_image(&image, program_files, system)
+        })
+    }
+
+    pub(crate) fn admitted_editor(focus: Focus) -> Option<Self> {
+        if focus.pid == std::process::id() {
+            return None;
+        }
+        // Windows must connect and arm the exact same foreground field before
+        // the app will yield a key. An executable name alone is not eligibility.
+        Self::admit(focus, |_| Some(App::Other))
+    }
+
+    fn admit(focus: Focus, classify: impl FnOnce(HANDLE) -> Option<App>) -> Option<Self> {
+        // SAFETY: The PID comes from GetWindowThreadProcessId and the token output is writable.
         unsafe {
             let process = owned_handle(OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
@@ -206,16 +233,7 @@ impl Target {
             {
                 return None;
             }
-            let mut buffer = vec![0_u16; 32768];
-            let mut len = buffer.len() as u32;
-            if QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut len)
-                == 0
-            {
-                return None;
-            }
-            use std::os::windows::ffi::OsStringExt;
-            let image = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
-            let app = App::from_image(&image, program_files, system)?;
+            let app = classify(process.as_raw_handle())?;
             let target = Self {
                 app,
                 focus,
@@ -450,8 +468,13 @@ impl Discovery {
         Ok(state)
     }
 
-    pub(crate) fn for_app(path: PathBuf, shortcut: (u32, u32)) -> Result<Self, String> {
-        let state = Self::new(path, Some(shortcut))?;
+    pub(crate) fn for_app(path: PathBuf, bindings: crate::live_editor::Bindings) -> Result<Self, String> {
+        let mut state = Self::new(path, None)?;
+        for (role, shortcut) in ["plain", "clean"].into_iter().zip(bindings) {
+            if let Some((key, modifiers)) = shortcut {
+                state.contents.push_str(&format!("{role}:{key}:{modifiers}\n"));
+            }
+        }
         crate::storage::atomic_write(&state.path, state.contents.as_bytes())
             .map_err(|_| "Could not publish the installed input connection.".to_owned())?;
         Ok(state)

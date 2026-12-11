@@ -5,7 +5,7 @@ mod editor;
 mod protocol;
 
 use editor::{FocusSink, Session, Ticket, APPLIED, ENDED, REJECTED};
-use protocol::{decode, discovery, Command, Shortcut, MAX_FRAME};
+use protocol::{decode, discovery, Command, Shortcuts, MAX_FRAME};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -25,18 +25,20 @@ use windows::Win32::Foundation::{
     HINSTANCE, HMODULE, HWND, LPARAM, WPARAM, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Pipes::{
     GetNamedPipeServerProcessId, PeekNamedPipe, SetNamedPipeHandleState, PIPE_NOWAIT,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::TextServices::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, KillTimer, SetTimer,
-    GUITHREADINFO,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    KillTimer, SetTimer, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE,
+    GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
 };
 
 const CLASS_ID: GUID = GUID::from_u128(0x366ef8f0_18a3_4ab6_b63b_21846a82cfc7);
@@ -46,10 +48,12 @@ const CONFIG_FILE: &str = "live-input-pipe.txt";
 const INSTALLED_CONFIG: &str = "live-input-production-pipe.txt";
 const INSTALLED_STATE: &str = "live-input-installed.txt";
 const SHORTCUT_READY: u8 = 3;
+const PLAIN_APPLIED: u8 = 4;
 const ACTIVATION_PROBE: &str = "live-input-activation-probe.txt";
 const RETRY_INTERVAL: Duration = Duration::from_millis(150);
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
-const PROBE_KEY_ID: GUID = GUID::from_u128(0xb2cd05d3_a552_4e66_b50d_02d96faa9012);
+const CLEAN_KEY_ID: GUID = GUID::from_u128(0xb2cd05d3_a552_4e66_b50d_02d96faa9012);
+const PLAIN_KEY_ID: GUID = GUID::from_u128(0xab95c30a_1403_477c_9938_b39ed026d10a);
 static MODULE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static SERVER_LOCKS: AtomicUsize = AtomicUsize::new(0);
@@ -210,8 +214,8 @@ impl Processor_Impl {
     }
 
     fn activate_desktop(&self, manager: Option<&ITfThreadMgr>, client_id: u32) -> Result<()> {
-        if self.timer.get() != 0 || !supported_process()
-            || self.installed && supported_editor() != Some(EditorKind::Codex)
+        if self.timer.get() != 0
+            || if self.installed { !installed_process_allowed() } else { !supported_process() }
         {
             return Ok(());
         }
@@ -219,8 +223,11 @@ impl Processor_Impl {
         let folder = module_path()
             .and_then(|path| path.parent().map(PathBuf::from))
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        if self.installed && !folder.join(INSTALLED_STATE).is_file() {
+            return Ok(());
+        }
         let source: ITfSource = manager.cast()?;
-        let session = Rc::new(Session::default());
+        let session = Rc::new(Session::new(self.installed));
         let focus_sink: ITfThreadMgrEventSink = FocusSink(session.focus_epoch.clone()).into();
         CALLBACKS_REGISTERED.store(true, Ordering::SeqCst);
         let cookie = unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &focus_sink)? };
@@ -283,8 +290,8 @@ unsafe extern "system" fn timer_tick(_: HWND, _: u32, id: usize, _: u32) {
 struct KeyHook {
     keys: ITfKeystrokeMgr,
     client_id: u32,
-    key: TF_PRESERVEDKEY,
-    shortcut: Shortcut,
+    registered: Vec<(&'static GUID, TF_PRESERVEDKEY)>,
+    shortcuts: Shortcuts,
 }
 
 impl KeyHook {
@@ -292,24 +299,22 @@ impl KeyHook {
         manager: &ITfThreadMgr,
         client_id: u32,
         timer: usize,
-        shortcut: Shortcut,
+        shortcuts: Shortcuts,
     ) -> Result<Self> {
         let keys: ITfKeystrokeMgr = manager.cast()?;
         let sink: ITfKeyEventSink = KeySink(timer).into();
-        let key = TF_PRESERVEDKEY {
-            uVKey: shortcut.key,
-            uModifiers: shortcut.modifiers,
-        };
         // SAFETY: TSF owns a reference to the sink until it is unadvised.
-        unsafe {
-            keys.AdviseKeyEventSink(client_id, &sink, true)?;
-            if let Err(error) = keys.PreserveKey(client_id, &PROBE_KEY_ID, &key, &[]) {
-                let _ = keys.UnadviseKeyEventSink(client_id);
-                return Err(error);
-            }
+        unsafe { keys.AdviseKeyEventSink(client_id, &sink, true)? };
+        let mut hook = Self { keys, client_id, registered: Vec::new(), shortcuts };
+        for (guid, shortcut) in [(&PLAIN_KEY_ID, shortcuts.plain), (&CLEAN_KEY_ID, shortcuts.clean)] {
+            let Some(shortcut) = shortcut else { continue };
+            let key = TF_PRESERVEDKEY { uVKey: shortcut.key, uModifiers: shortcut.modifiers };
+            // On failure Drop releases any key acquired earlier in this attempt.
+            unsafe { hook.keys.PreserveKey(client_id, guid, &key, &[])? };
+            hook.registered.push((guid, key));
         }
         mark_activation("key-hook-ready");
-        Ok(Self { keys, client_id, key, shortcut })
+        Ok(hook)
     }
 }
 
@@ -317,7 +322,9 @@ impl Drop for KeyHook {
     fn drop(&mut self) {
         // SAFETY: This hook owns this registration and uses it on the same TSF thread.
         unsafe {
-            let _ = self.keys.UnpreserveKey(&PROBE_KEY_ID, &self.key);
+            for (guid, key) in &self.registered {
+                let _ = self.keys.UnpreserveKey(*guid, key);
+            }
             let _ = self.keys.UnadviseKeyEventSink(self.client_id);
         }
     }
@@ -349,16 +356,18 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
 
     fn OnPreservedKey(&self, context: Option<&ITfContext>, key: *const GUID) -> Result<BOOL> {
         // SAFETY: TSF supplies the preserved-key GUID for the lifetime of this call.
-        if key.is_null() || unsafe { *key } != PROBE_KEY_ID {
-            return Ok(false.into());
-        }
+        let plain = match unsafe { key.as_ref() } {
+            Some(key) if *key == PLAIN_KEY_ID => true,
+            Some(key) if *key == CLEAN_KEY_ID => false,
+            _ => return Ok(false.into()),
+        };
         let Some(context) = context else {
             return Ok(false.into());
         };
         let handled = catch_unwind(AssertUnwindSafe(|| {
             let endpoint = ENDPOINTS.with(|slots| slots.borrow().get(&self.0).cloned());
             endpoint
-                .and_then(|slot| slot.try_borrow_mut().ok()?.begin_at_key(context))
+                .and_then(|slot| slot.try_borrow_mut().ok()?.begin_at_key(context, plain))
                 .unwrap_or(false)
         }))
         .unwrap_or(false);
@@ -390,25 +399,33 @@ impl Drop for Endpoint {
 }
 
 impl Endpoint {
-    fn begin_at_key(&mut self, context: &ITfContext) -> Option<bool> {
+    fn begin_at_key(&mut self, context: &ITfContext, plain: bool) -> Option<bool> {
         let connection = self.connection.as_mut()?;
         if foreground() != Some(connection.window) || !connection.connected() {
             return Some(false);
         }
-        if connection.installed && (connection.begun || connection.key_result == Some(APPLIED)) {
+        if connection.installed
+            && (connection.begun || matches!(connection.key_result, Some(APPLIED | PLAIN_APPLIED)))
+        {
             // The normal Draftr hotkey still observes this press to finish
             // recording. Keep the caret from moving before cleanup arrives.
             return Some(true);
         }
-        let armed = connection.key_armed.take()?;
-        if !connection.installed && armed.elapsed() >= REQUEST_LIMIT {
+        let (armed, epoch) = connection.key_armed.take()?;
+        if epoch != self.session.focus_epoch.get()
+            || !connection.installed && armed.elapsed() >= REQUEST_LIMIT
+        {
             return Some(false);
         }
         mark_activation("key-received");
         let status =
             self.session
                 .begin_at_key(&self.manager, self.client_id, context, connection.window);
-        connection.key_result = Some(status);
+        connection.key_result = Some(if connection.installed && plain && status == APPLIED {
+            PLAIN_APPLIED
+        } else {
+            status
+        });
         Some(true)
     }
 
@@ -441,6 +458,7 @@ impl Endpoint {
         if self.connection.take().is_some() {
             self.session.detach(self.client_id);
         }
+        self.key_hook = None;
     }
 
     fn connect(&mut self, window: ForegroundTarget) -> Option<Connection> {
@@ -456,7 +474,10 @@ impl Endpoint {
         if config.len() == 160 {
             return None;
         }
-        let (name, shortcut) = discovery(&config)?;
+        let (name, shortcuts) = discovery(&config)?;
+        if !self.installed && shortcuts.plain.is_some() {
+            return None;
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -468,11 +489,11 @@ impl Endpoint {
             return None;
         }
         unsafe { SetNamedPipeHandleState(handle, Some(&PIPE_NOWAIT), None, None) }.ok()?;
-        if supported_editor() == Some(EditorKind::Codex)
-            && self.key_hook.as_ref().map(|hook| hook.shortcut) != Some(shortcut)
+        if (self.installed || supported_editor() == Some(EditorKind::Codex))
+            && self.key_hook.as_ref().map(|hook| hook.shortcuts) != Some(shortcuts)
         {
             self.key_hook = None;
-            self.key_hook = KeyHook::register(&self.manager, self.client_id, self.timer, shortcut)
+            self.key_hook = KeyHook::register(&self.manager, self.client_id, self.timer, shortcuts)
                 .inspect_err(|_| mark_activation("key-hook-failed"))
                 .ok();
             self.key_hook.as_ref()?;
@@ -500,7 +521,7 @@ struct Connection {
     received: usize,
     frame_started: Option<Instant>,
     pending: Option<Pending>,
-    key_armed: Option<Instant>,
+    key_armed: Option<(Instant, u64)>,
     key_result: Option<u8>,
     begun: bool,
     terminal: bool,
@@ -537,8 +558,10 @@ impl Connection {
         if let Some(status) = self.key_result.take() {
             return self.acknowledge(status, FrameKind::Begin, session, client_id);
         }
-        if let Some(armed) = self.key_armed {
-            if !self.connected() || !self.installed && now.duration_since(armed) >= REQUEST_LIMIT {
+        if let Some((armed, epoch)) = self.key_armed {
+            if !self.connected() || epoch != session.focus_epoch.get()
+                || !self.installed && now.duration_since(armed) >= REQUEST_LIMIT
+            {
                 return Err(());
             }
             return Ok(());
@@ -601,12 +624,13 @@ impl Connection {
             return self.acknowledge(REJECTED, kind, session, client_id);
         }
         if matches!(command, Command::BeginAtKey | Command::ArmShortcut) {
-            if supported_editor() != Some(EditorKind::Codex)
+            if !self.installed && supported_editor() != Some(EditorKind::Codex)
                 || self.installed != matches!(command, Command::ArmShortcut)
+                || self.installed && !session.can_arm_shortcut(manager, client_id, self.window)
             {
                 return self.acknowledge(REJECTED, kind, session, client_id);
             }
-            self.key_armed = Some(now);
+            self.key_armed = Some((now, session.focus_epoch.get()));
             mark_activation("key-armed");
             if self.installed {
                 self.file.write_all(&[SHORTCUT_READY]).map_err(|_| ())?;
@@ -635,8 +659,9 @@ impl Connection {
         session: &Session,
         client_id: u32,
     ) -> std::result::Result<(), ()> {
-        self.begun |= status == APPLIED && kind == FrameKind::Begin;
-        if status != APPLIED || kind == FrameKind::Finish {
+        let applied = status == APPLIED || status == PLAIN_APPLIED && kind == FrameKind::Begin;
+        self.begun |= applied && kind == FrameKind::Begin;
+        if !applied || kind == FrameKind::Finish {
             self.terminal = true;
             session.detach(client_id);
         }
@@ -698,6 +723,63 @@ fn supported_editor() -> Option<EditorKind> {
         None
     }
 }
+
+fn installed_process_allowed() -> bool {
+    let Ok(path) = std::env::current_exe() else { return false };
+    let Some(exe) = path.file_name().and_then(|name| name.to_str()) else { return false };
+    if [
+        "draftr.exe", "explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+        "shellexperiencehost.exe", "textinputhost.exe", "logonui.exe", "credentialuibroker.exe",
+        "consent.exe", "lockapp.exe",
+    ].iter().any(|blocked| exe.eq_ignore_ascii_case(blocked)) {
+        return false;
+    }
+    // SAFETY: OpenProcessToken writes an owned handle for the current process;
+    // GetTokenInformation receives a correctly sized TOKEN_ELEVATION buffer.
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0;
+        let result = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        let _ = CloseHandle(token);
+        result.is_ok() && elevation.TokenIsElevated == 0
+    }
+}
+
+fn previously_verified_editor() -> bool {
+    // The established Codex composer can omit INPUTSCOPE. Keep its validated
+    // behavior only for the packaged Codex app, not for arbitrary EXE names.
+    let Ok(path) = std::env::current_exe() else { return false };
+    let Some(app) = path.parent() else { return false };
+    let Some(package) = app.parent() else { return false };
+    app.file_name().is_some_and(|part| part.eq_ignore_ascii_case("app"))
+        && package.file_name().and_then(|part| part.to_str()).is_some_and(|part| {
+            let part = part.to_ascii_lowercase();
+            part.starts_with("openai.codex_") && part.ends_with("__2p2nqsd0c76g0")
+        })
+        && package.parent().and_then(|part| part.file_name())
+            .is_some_and(|part| part.eq_ignore_ascii_case("WindowsApps"))
+        && supported_editor() == Some(EditorKind::Codex)
+}
+
+fn window_class(window: HWND) -> Option<String> {
+    let mut class = [0; 256];
+    let count = unsafe { GetClassNameW(window, &mut class) };
+    if count <= 0 {
+        return None;
+    }
+    String::from_utf16(class.get(..count as usize)?).ok()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ForegroundTarget {
     window: HWND,
@@ -714,12 +796,19 @@ fn foreground() -> Option<ForegroundTarget> {
     if process != std::process::id() {
         return None;
     }
+    let class = window_class(window)?;
+    if matches!(class.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" | "#32768") {
+        return None;
+    }
     let mut gui = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     unsafe { GetGUIThreadInfo(window_thread, &mut gui) }.ok()?;
-    if gui.hwndFocus.0.is_null() {
+    if gui.hwndFocus.0.is_null()
+        || (gui.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE)).0 != 0
+        || unsafe { GetAncestor(gui.hwndFocus, GA_ROOT) } != window
+    {
         return None;
     }
     let focus_thread = unsafe { GetWindowThreadProcessId(gui.hwndFocus, None) };

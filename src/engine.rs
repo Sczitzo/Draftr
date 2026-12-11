@@ -497,7 +497,7 @@ fn eligible_for_editor(
     external: bool,
     preview: bool,
 ) -> bool {
-    mode == DictationCleanupMode::LocalClean
+    matches!(mode, DictationCleanupMode::Plain | DictationCleanupMode::LocalClean)
         && destination == Destination::LastApp
         && external
         && !preview
@@ -4095,7 +4095,12 @@ fn handle_dictation_start(
         target.is_some_and(|target| !target.is_ours()),
         core.preview,
     ) {
-        EditorDelivery(crate::live_editor::take_session(target))
+        let role = if cleanup_enabled {
+            crate::live_editor::ShortcutRole::Clean
+        } else {
+            crate::live_editor::ShortcutRole::Plain
+        };
+        EditorDelivery(crate::live_editor::take_session(target, role))
     } else {
         EditorDelivery::default()
     };
@@ -9045,12 +9050,12 @@ mod offline_flow {
     use super::*;
 
     #[test]
-    fn live_editor_only_claims_the_external_cleanup_shortcut() {
+    fn live_editor_can_claim_both_external_dictation_shortcuts() {
         use Destination::{LastApp, Workspace};
         use DictationCleanupMode::{FromSettings, LocalClean, Plain};
 
         assert!(eligible_for_editor(LocalClean, LastApp, true, false));
-        assert!(!eligible_for_editor(Plain, LastApp, true, false));
+        assert!(eligible_for_editor(Plain, LastApp, true, false));
         assert!(!eligible_for_editor(FromSettings, LastApp, true, false));
         assert!(!eligible_for_editor(LocalClean, Workspace, true, false));
         assert!(!eligible_for_editor(LocalClean, LastApp, false, false));

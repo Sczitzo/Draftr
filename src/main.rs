@@ -26,6 +26,8 @@ mod lantern;
 mod live_input_trial;
 mod live_editor;
 #[cfg(windows)]
+mod live_input_assets;
+#[cfg(windows)]
 mod live_pipe;
 mod lantern_anim;
 mod lantern_style;

@@ -33,6 +33,7 @@ pub enum HighlightTarget {
     InsightsVocabulary,
     SettingsAppearance,
     SettingsGeneral,
+    SettingsSystem,
     SettingsVoiceAi,
     PromptLab,
     Meetings,
@@ -67,6 +68,21 @@ pub struct ReleaseEntry {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.19.0",
+        date: "December 2026",
+        summary: "Optional live dictation and in-place cleanup for supported Windows text fields",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Live words from both dictation shortcuts",
+                detail: "Both shortcuts can show words as you speak in supported Windows text fields. Plain dictation keeps its existing behavior, and the cleanup shortcut applies its final edits in the same field.",
+            },
+            ReleaseHighlight {
+                title: "Set up Windows live dictation from Draftr",
+                detail: "Open Settings → System to set up the optional Windows input profile. The signed Draftr update includes the setup files.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.18.0",
         date: "December 2026",
@@ -637,13 +653,23 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.19.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsCompactHeaderAndSearch,
+            cta_label: "Open Dictation Settings",
+            target: HighlightTarget::SettingsGeneral,
+        },
+        ("1.19.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsInPageDrillDowns,
+            cta_label: "Open System Settings",
+            target: HighlightTarget::SettingsSystem,
+        },
         ("1.18.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsShaderJewels,
             cta_label: "Open Appearance",

@@ -8214,7 +8214,7 @@ fn render_system_updates_card(
 }
 
 fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
-    widgets::frame_titled(ui, p, "Keyboard shortcuts", None, false, |ui| {
+    let card = ui.scope(|ui| widgets::frame_titled(ui, p, "Keyboard shortcuts", None, false, |ui| {
         let dictation_key = if view.hotkey_display.is_empty() {
             "Right Ctrl"
         } else {
@@ -8273,7 +8273,8 @@ fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
                 ui.add(egui::Label::new(RichText::new(*desc).size(13.0).color(p.muted)).wrap());
             });
         }
-    });
+    }));
+    view.tour_registry.track("settings.system_shortcuts", &card.response);
 }
 
 #[cfg(windows)]
@@ -8290,10 +8291,14 @@ fn render_codex_live_setup(
         return;
     }
     ui.add_space(12.0);
-    let configured = view.settings.clean_hotkey.as_deref()
-        .and_then(crate::winput::registered_keyboard_shortcut).is_some();
+    let configured = [
+        view.settings.registered_hotkey.as_deref(),
+        view.settings.clean_hotkey.as_deref(),
+    ].into_iter().flatten().any(|key| {
+        crate::winput::registered_keyboard_shortcut(key).is_some()
+    });
     let idle = view.snap.phase == crate::engine::Phase::Idle && view.stacked_in_flight == 0;
-    widgets::frame_titled(ui, p, "Live dictation in Codex", None, false, |ui| {
+    widgets::frame_titled(ui, p, "Live dictation in text fields", None, false, |ui| {
         match status {
             SetupStatus::Busy => {
                 ui.label("Waiting for Windows input setup.");
@@ -8301,11 +8306,11 @@ fn render_codex_live_setup(
             }
             SetupStatus::Ready { installed, failed } => {
                 let (button, instructions) = if installed {
-                    ("Remove setup", "Choose Draftr Live Dictation with Windows + Space, then use your cleanup shortcut in Codex.")
+                    ("Remove setup", "Choose Draftr Live Dictation with Windows + Space, then use either dictation shortcut in a supported text field.")
                 } else if !configured {
-                    ("Set up", "Choose a keyboard shortcut for Dictate, Clean & Paste first.")
+                    ("Set up", "Choose a keyboard combination for either dictation shortcut first.")
                 } else {
-                    ("Set up", "Shows words as you speak and cleans up in the Codex text box.")
+                    ("Set up", "Shows words as you speak in supported text fields. Your cleanup shortcut also revises the text there.")
                 };
                 setting_row(ui, p, instructions, None, |ui| {
                     if widgets::secondary_btn(ui, p, button, idle && (configured || installed)).clicked() {

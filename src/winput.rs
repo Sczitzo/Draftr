@@ -712,6 +712,13 @@ mod imp {
             }
             self.system_owned
         }
+
+        fn keyboard_shortcut(&self) -> Option<crate::live_editor::Shortcut> {
+            match self.binding {
+                Binding::Registered { key, modifiers } => Some((key, modifiers)),
+                _ => None,
+            }
+        }
     }
 
     fn alloc_hotkey_id(
@@ -845,7 +852,7 @@ mod imp {
     }
 
     #[derive(Clone, Copy)]
-    struct LocalCleanPress {
+    struct LocalPress {
         press: Press,
         editor: bool,
     }
@@ -855,9 +862,9 @@ mod imp {
         static OBSERVED_PRESS: Cell<Option<Press>> = const { Cell::new(None) };
         static OBSERVED_DOWN: Cell<[bool; 2]> = const { Cell::new([false, false]) };
         static HOOK_MODIFIERS: Cell<u8> = const { Cell::new(0) };
-        static CLEAN_EDITOR_GATE: Cell<Option<Target>> = const { Cell::new(None) };
-        static LOCAL_CLEAN_PRESS: Cell<Option<LocalCleanPress>> = const { Cell::new(None) };
-        static SUPPRESS_CLEAN_REPEAT: Cell<bool> = const { Cell::new(false) };
+        static EDITOR_GATES: Cell<[Option<Target>; 2]> = const { Cell::new([None; 2]) };
+        static LOCAL_PRESSES: Cell<[Option<LocalPress>; 2]> = const { Cell::new([None; 2]) };
+        static SUPPRESS_REPEATS: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
     }
 
     const OBSERVED_PRESS_MAX_SKEW_MS: u32 = 100;
@@ -928,14 +935,15 @@ mod imp {
                 }
                 let mut down_state = OBSERVED_DOWN.get();
                 let mut down_changed = false;
+                let gates = EDITOR_GATES.get();
+                let mut local_presses = LOCAL_PRESSES.get();
+                let mut repeat_mask = SUPPRESS_REPEATS.get();
                 for (slot_idx, slot) in bindings.into_iter().enumerate() {
                     if let Some((registration, Binding::Registered { modifiers, key })) = slot {
                         if event.vkCode == key {
                             match msg {
                                 WM_KEYUP | WM_SYSKEYUP => {
-                                    if slot_idx == 1 {
-                                        SUPPRESS_CLEAN_REPEAT.set(false);
-                                    }
+                                    repeat_mask[slot_idx] = false;
                                     if down_state[slot_idx] {
                                         down_state[slot_idx] = false;
                                         down_changed = true;
@@ -943,9 +951,9 @@ mod imp {
                                 }
                                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                                     let was = down_state[slot_idx];
-                                    if slot_idx == 1 && was {
-                                        suppress |= SUPPRESS_CLEAN_REPEAT.get()
-                                            || CLEAN_EDITOR_GATE.get().is_some_and(|target| {
+                                    if was {
+                                        suppress |= repeat_mask[slot_idx]
+                                            || gates[slot_idx].is_some_and(|target| {
                                                 capture_target() != Some(target)
                                             });
                                     }
@@ -961,16 +969,14 @@ mod imp {
                                                 tick: event.time,
                                                 target: capture_target(),
                                             };
-                                            if let Some(expected) =
-                                                (slot_idx == 1).then(|| CLEAN_EDITOR_GATE.get()).flatten()
-                                            {
+                                            if let Some(expected) = gates[slot_idx] {
                                                 let editor = press.target == Some(expected);
-                                                LOCAL_CLEAN_PRESS.set(Some(LocalCleanPress { press, editor }));
+                                                local_presses[slot_idx] = Some(LocalPress { press, editor });
                                                 // Focus can switch between polling the TSF bridge
                                                 // and the physical key. Keep the ordinary
                                                 // recording shortcut for that brief handoff.
                                                 suppress |= !editor;
-                                                SUPPRESS_CLEAN_REPEAT.set(!editor);
+                                                repeat_mask[slot_idx] = !editor;
                                             } else {
                                                 OBSERVED_PRESS.set(Some(press));
                                             }
@@ -985,6 +991,8 @@ mod imp {
                 if down_changed {
                     OBSERVED_DOWN.set(down_state);
                 }
+                LOCAL_PRESSES.set(local_presses);
+                SUPPRESS_REPEATS.set(repeat_mask);
             }
         }
         if suppress { 1 } else { unsafe { CallNextHookEx(null_mut(), code, message, data) } }
@@ -1617,9 +1625,9 @@ mod imp {
                 let mut asst_was_down = false;
                 let mut esc_was_down = false;
                 let mut bridge_checked = None;
-                let mut native_target = None;
-                let mut next_reclaim = Instant::now();
-                let mut reclaim_failed = false;
+                let mut native_targets = [None; 2];
+                let mut next_reclaim = [Instant::now(); 2];
+                let mut reclaim_failed = [false; 2];
                 loop {
                     unsafe { MsgWaitForMultipleObjects(0, null(), 0, 8, QS_ALLINPUT) };
                     if let Ok(request) = requests.try_recv() {
@@ -1681,48 +1689,55 @@ mod imp {
                         );
                         (plain_cfg, clean_cfg, cmd_hot, asst_hot, settings.stacked_messages)
                     };
-                    let clean_shortcut = clean_reg.as_ref().and_then(|registration| {
-                        match registration.binding {
-                            Binding::Registered { key, modifiers } => Some((key, modifiers)),
-                            _ => None,
-                        }
-                    });
-                    let shortcut = clean_shortcut.filter(|_| !core.preview && !_observer.0.is_null());
+                    use crate::live_editor::ShortcutRole;
+                    let shortcuts = if core.preview || _observer.0.is_null() {
+                        [None; 2]
+                    } else {
+                        [&plain_reg, &clean_reg].map(|reg| {
+                            reg.as_ref().and_then(Registration::keyboard_shortcut)
+                        })
+                    };
                     let now = Instant::now();
                     if bridge_checked.is_none_or(|last: Instant| now.duration_since(last) >= Duration::from_millis(300)) {
-                        crate::live_editor::set_shortcut(shortcut);
+                        crate::live_editor::set_shortcuts(shortcuts);
                         bridge_checked = Some(now);
                     }
-                    let target = if core.capture_paused.load(Ordering::Acquire) {
-                        None
-                    } else {
-                        shortcut.and_then(crate::live_editor::ready_target)
-                            .filter(|target| capture_target() == Some(*target))
-                    };
-                    if let Some(registration) = clean_reg.as_mut() {
+                    let paused = core.capture_paused.load(Ordering::Acquire);
+                    let old_registration_error = reclaim_failed.iter().any(|failed| *failed);
+                    for ((role, registration), trigger) in ShortcutRole::ALL.into_iter()
+                        .zip([&mut plain_reg, &mut clean_reg]).zip([plain_cfg.hot, clean_cfg.hot])
+                    {
+                        let slot = role as usize;
+                        let Some(registration) = registration.as_mut() else {
+                            native_targets[slot] = None;
+                            reclaim_failed[slot] = false;
+                            continue;
+                        };
+                        let target = shortcuts[slot].filter(|_| !paused)
+                            .and_then(|shortcut| crate::live_editor::ready_target(role, shortcut))
+                            .filter(|target| capture_target() == Some(*target));
                         if let Some(target) = target {
-                            if !registration.system_owned || !down(clean_cfg.hot) && registration.yield_to_editor() {
-                                native_target = Some(target);
+                            if !registration.system_owned || !down(trigger) && registration.yield_to_editor() {
+                                native_targets[slot] = Some(target);
+                                reclaim_failed[slot] = false;
                             }
                         } else if registration.system_owned {
-                            native_target = None;
-                        } else if !down(clean_cfg.hot) && now >= next_reclaim {
-                            next_reclaim = now + Duration::from_millis(500);
-                            native_target = None;
-                            if registration.reclaim() {
-                                if reclaim_failed {
-                                    core.set_shortcut_error("");
-                                }
-                                reclaim_failed = false;
-                            } else if !reclaim_failed {
-                                reclaim_failed = true;
-                                core.set_shortcut_error("Windows could not reclaim the cleanup shortcut. Check Settings.");
-                            }
+                            native_targets[slot] = None;
+                        } else if !down(trigger) && now >= next_reclaim[slot] {
+                            next_reclaim[slot] = now + Duration::from_millis(500);
+                            native_targets[slot] = None;
+                            reclaim_failed[slot] = !registration.reclaim();
                         }
-                    } else {
-                        native_target = None;
                     }
-                    CLEAN_EDITOR_GATE.set(native_target);
+                    let registration_error = reclaim_failed.iter().any(|failed| *failed);
+                    if registration_error != old_registration_error {
+                        core.set_shortcut_error(if registration_error {
+                            "Windows could not reclaim a dictation shortcut. Check Settings."
+                        } else {
+                            ""
+                        });
+                    }
+                    EDITOR_GATES.set(native_targets);
                     let observation = [
                         plain_reg.as_ref().map(|r| (r.id as usize, r.binding)),
                         clean_reg.as_ref().map(|r| (r.id as usize, r.binding)),
@@ -1730,7 +1745,7 @@ mod imp {
                     let prev_obs = OBSERVED_BINDINGS.replace(observation);
                     if prev_obs != observation {
                         OBSERVED_PRESS.set(None);
-                        LOCAL_CLEAN_PRESS.set(None);
+                        LOCAL_PRESSES.set([None; 2]);
                         let mut down_state = OBSERVED_DOWN.get();
                         if prev_obs[0] != observation[0] {
                             down_state[0] = false;
@@ -1740,19 +1755,24 @@ mod imp {
                         }
                         OBSERVED_DOWN.set(down_state);
                     }
-                    let [plain_msg_edge, mut clean_msg_edge] =
-                        received_press(plain_reg.as_ref(), clean_reg.as_ref());
-                    if let Some(local) = LOCAL_CLEAN_PRESS.take().filter(|local| {
-                        clean_reg.as_ref().is_some_and(|reg| reg.id as usize == local.press.registration)
-                            && unsafe { GetTickCount() }.wrapping_sub(local.press.tick) <= OBSERVED_PRESS_MAX_SKEW_MS
-                    }) {
-                        if local.editor {
-                            if let Some(target) = local.press.target {
-                                crate::live_editor::note_physical_press(target);
+                    let regs = [plain_reg.as_ref(), clean_reg.as_ref()];
+                    let mut message_edges = received_press(regs[0], regs[1]);
+                    let local_presses = LOCAL_PRESSES.replace([None; 2]);
+                    for role in ShortcutRole::ALL {
+                        let slot = role as usize;
+                        if let Some(local) = local_presses[slot].filter(|local| {
+                            regs[slot].is_some_and(|reg| reg.id as usize == local.press.registration)
+                                && unsafe { GetTickCount() }.wrapping_sub(local.press.tick) <= OBSERVED_PRESS_MAX_SKEW_MS
+                        }) {
+                            if local.editor {
+                                if let Some(target) = local.press.target {
+                                    crate::live_editor::note_physical_press(role, target);
+                                }
                             }
+                            message_edges[slot] = Some(local.press.target);
                         }
-                        clean_msg_edge = Some(local.press.target);
                     }
+                    let [plain_msg_edge, clean_msg_edge] = message_edges;
                     {
                         let mut down_state = OBSERVED_DOWN.get();
                         let mut cleared = false;

@@ -26,14 +26,36 @@ impl Shortcut {
     }
 }
 
-pub fn discovery(input: &str) -> Option<(&str, Shortcut)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shortcuts {
+    pub plain: Option<Shortcut>,
+    pub clean: Option<Shortcut>,
+}
+
+pub fn discovery(input: &str) -> Option<(&str, Shortcuts)> {
     let mut lines = input.trim_end().lines();
     let pipe = pipe_name(lines.next()?)?;
-    let key = match lines.next() {
-        Some(shortcut) => Shortcut::parse(shortcut)?,
-        None => Shortcut::F8,
+    let Some(first) = lines.next() else {
+        return Some((pipe, Shortcuts { plain: None, clean: Some(Shortcut::F8) }));
     };
-    lines.next().is_none().then_some((pipe, key))
+    // Keep the test driver and older cleanup-only Draftr hosts working.
+    if let Some(key) = Shortcut::parse(first) {
+        return lines.next().is_none().then_some((pipe, Shortcuts { plain: None, clean: Some(key) }));
+    }
+    let mut shortcuts = Shortcuts { plain: None, clean: None };
+    for line in std::iter::once(first).chain(lines) {
+        let (slot, key) = line.split_once(':')?;
+        let field = match slot {
+            "plain" => &mut shortcuts.plain,
+            "clean" => &mut shortcuts.clean,
+            _ => return None,
+        };
+        if field.is_some() {
+            return None;
+        }
+        *field = Some(Shortcut::parse(key)?);
+    }
+    (shortcuts.plain != shortcuts.clean).then_some((pipe, shortcuts))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -92,6 +114,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovery_distinguishes_both_saved_shortcuts() {
+        let pipe = r"\\.\pipe\Draftr.LiveInput.Trial.sample";
+        let plain = Shortcut { key: 0x25, modifiers: 2 };
+        let clean = Shortcut { key: 0x28, modifiers: 2 };
+        assert_eq!(
+            discovery(&format!("{pipe}\nplain:37:2\nclean:40:2\n")),
+            Some((pipe, Shortcuts { plain: Some(plain), clean: Some(clean) }))
+        );
+        assert_eq!(
+            discovery(&format!("{pipe}\nplain:37:2\n")),
+            Some((pipe, Shortcuts { plain: Some(plain), clean: None }))
+        );
+        for fields in ["plain:37:2\nclean:37:2", "plain:37:2\nplain:40:2", "other:40:2", "40:2\nplain:37:2"] {
+            assert_eq!(discovery(&format!("{pipe}\n{fields}")), None, "{fields}");
+        }
+    }
+
+    #[test]
     fn continuous_shortcut_arm_accepts_no_payload() {
         assert_eq!(decode(b"R\0\0\0\0"), Ok(Some(Command::ArmShortcut)));
         assert_eq!(decode(b"R\x01\0\0\0x"), Err(()));
@@ -102,9 +142,9 @@ mod tests {
         let pipe = r"\\.\pipe\Draftr.LiveInput.Trial.sample";
         assert_eq!(
             discovery(&format!("{pipe}\n40:2\n")),
-            Some((pipe, Shortcut { key: 0x28, modifiers: 2 }))
+            Some((pipe, Shortcuts { plain: None, clean: Some(Shortcut { key: 0x28, modifiers: 2 }) }))
         );
-        assert_eq!(discovery(pipe), Some((pipe, Shortcut::F8)));
+        assert_eq!(discovery(pipe), Some((pipe, Shortcuts { plain: None, clean: Some(Shortcut::F8) })));
         for key in ["40:8", "17:0", "123:0", "46:3", "115:1", "40:2\n17:0"] {
             assert_eq!(discovery(&format!("{pipe}\n{key}\n")), None, "{key}");
         }

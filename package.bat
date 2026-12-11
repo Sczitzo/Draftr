@@ -30,9 +30,11 @@ if not exist "%MODEL%" (
   exit /b 1
 )
 
-cargo build --release --locked || exit /b 1
 cargo build --release --locked --manifest-path tools\live-input-service\Cargo.toml --target-dir target || exit /b 1
 cargo build --release --locked --manifest-path tools\live-input-setup\Cargo.toml --target-dir target || exit /b 1
+rem Embed these exact sidecars so the signed standalone update carries the optional setup.
+set "DRAFTR_LIVE_INPUT_PAYLOAD_DIR=%CD%\target\release"
+cargo build --release --locked --target-dir target || exit /b 1
 
 set "STAGE=dist\_stage_Draftr"
 if exist "%STAGE%" rmdir /s /q "%STAGE%"

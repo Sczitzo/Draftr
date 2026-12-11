@@ -2,6 +2,22 @@
 
 use crate::winput::{Delivery, DeliveryError, Target};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutRole {
+    Plain = 0,
+    Clean = 1,
+}
+
+#[cfg(windows)]
+impl ShortcutRole {
+    pub(crate) const ALL: [Self; 2] = [Self::Plain, Self::Clean];
+}
+
+#[cfg(windows)]
+pub(crate) type Shortcut = (u32, u32);
+#[cfg(windows)]
+pub(crate) type Bindings = [Option<Shortcut>; 2];
+
 #[cfg(not(windows))]
 #[derive(Clone)]
 pub(crate) struct EditorSession;
@@ -16,20 +32,20 @@ impl EditorSession {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn take_session(_: Option<Target>) -> Option<EditorSession> {
+pub(crate) fn take_session(_: Option<Target>, _: ShortcutRole) -> Option<EditorSession> {
     None
 }
 
 #[cfg(windows)]
 pub(crate) use installed::{
-    note_physical_press, ready_target, request_setup, set_shortcut, setup_status, take_session,
+    note_physical_press, ready_target, request_setup, set_shortcuts, setup_status, take_session,
     EditorSession, SetupStatus,
 };
 
 #[cfg(windows)]
 mod installed {
     use super::*;
-    use crate::live_pipe::{self, App, Discovery, Focus, Op, Pipe, Reply, PIPE_TIMEOUT};
+    use crate::live_pipe::{self, Discovery, Focus, Op, Pipe, Reply, PIPE_TIMEOUT};
     use std::{
         os::windows::process::CommandExt,
         path::{Path, PathBuf},
@@ -45,8 +61,6 @@ mod installed {
     const SHORTCUT_READY: u8 = 3;
     const CLAIM_WAIT: Duration = Duration::from_millis(250);
     const UNCLAIMED_LIMIT: Duration = Duration::from_millis(900);
-
-    type Shortcut = (u32, u32);
 
     struct Channel {
         target: live_pipe::Target,
@@ -76,10 +90,10 @@ mod installed {
             match self.send(Op::Finalize, text, true) {
                 Reply::Applied => Ok(Delivery::Confirmed),
                 Reply::Rejected => Err(DeliveryError::NotSentKeepClipboard(
-                    "Codex declined the final change. Your dictation is in History.".into(),
+                    "The editor declined the final change. Your dictation is in History.".into(),
                 )),
                 Reply::Ended => Err(DeliveryError::Uncertain(
-                    "Could not confirm the final Codex edit. Your dictation is in History.".into(),
+                    "Could not confirm the final edit. Your dictation is in History.".into(),
                 )),
             }
         }
@@ -91,15 +105,16 @@ mod installed {
 
     struct Pending {
         target: Target,
+        role: ShortcutRole,
         at: Instant,
         entry: EditorSession,
     }
 
     #[derive(Default)]
     struct State {
-        shortcut: Option<Shortcut>,
-        ready: Option<(Target, Shortcut)>,
-        physical_press: Option<(Target, Instant)>,
+        bindings: Bindings,
+        ready: Option<(Target, Bindings)>,
+        physical_press: [Option<(Target, Instant)>; 2],
         pending: Option<Pending>,
     }
 
@@ -129,13 +144,8 @@ mod installed {
         std::env::current_exe().ok()?.parent().map(PathBuf::from)
     }
 
-    fn helper(folder: &Path) -> Option<PathBuf> {
-        let setup = folder.join("draftr-live-input-setup.exe");
-        (setup.is_file() && folder.join("draftr_live_input_service.dll").is_file()).then_some(setup)
-    }
-
     pub(crate) fn setup_status() -> SetupStatus {
-        let Some(folder) = install_folder().filter(|folder| helper(folder).is_some()) else {
+        let Some(folder) = install_folder().filter(|folder| crate::live_input_assets::setup_available(folder)) else {
             return SetupStatus::Unavailable;
         };
         match SETUP_TASK.load(Ordering::Acquire) {
@@ -148,7 +158,7 @@ mod installed {
     }
 
     pub(crate) fn request_setup(install: bool) -> bool {
-        let Some(helper) = install_folder().as_deref().and_then(helper) else {
+        let Some(folder) = install_folder().filter(|folder| crate::live_input_assets::setup_available(folder)) else {
             return false;
         };
         if SETUP_TASK.swap(1, Ordering::AcqRel) == 1 {
@@ -156,6 +166,10 @@ mod installed {
         }
         let request = if install { "request-install" } else { "request-uninstall" };
         if thread::Builder::new().name("codex-input-setup".into()).spawn(move || {
+            let Ok(helper) = crate::live_input_assets::prepare_setup(&folder, install) else {
+                SETUP_TASK.store(2, Ordering::Release);
+                return;
+            };
             let ok = Command::new(&helper).arg(request).creation_flags(CREATE_NO_WINDOW)
                 .status().is_ok_and(|status| status.success());
             // Check from a fresh process so the result includes any registry
@@ -174,11 +188,11 @@ mod installed {
         true
     }
 
-    pub(crate) fn set_shortcut(shortcut: Option<Shortcut>) {
+    pub(crate) fn set_shortcuts(bindings: Bindings) {
         let Some(folder) = install_folder() else {
             return;
         };
-        let installed = shortcut.is_some() && folder.join(INSTALLED_MARKER).is_file();
+        let installed = bindings.iter().any(Option::is_some) && folder.join(INSTALLED_MARKER).is_file();
         let bridge = if installed {
             BRIDGE.get_or_init(|| start(folder)).as_ref()
         } else {
@@ -186,43 +200,48 @@ mod installed {
         };
         if let Some(bridge) = bridge {
             let mut state = bridge.state();
-            let shortcut = shortcut.filter(|_| installed);
-            if state.shortcut != shortcut {
-                state.shortcut = shortcut;
+            let bindings = if installed { bindings } else { [None; 2] };
+            if state.bindings != bindings {
+                state.bindings = bindings;
                 state.ready = None;
+                state.physical_press = [None; 2];
                 bridge.wake.notify_all();
             }
         }
     }
 
-    pub(crate) fn ready_target(shortcut: Shortcut) -> Option<Target> {
+    pub(crate) fn ready_target(role: ShortcutRole, shortcut: Shortcut) -> Option<Target> {
         let bridge = BRIDGE.get()?.as_ref()?;
         let (target, registered) = bridge.state().ready?;
-        (registered == shortcut).then_some(target)
+        (registered[role as usize] == Some(shortcut)).then_some(target)
     }
 
-    pub(crate) fn note_physical_press(target: Target) {
+    pub(crate) fn note_physical_press(role: ShortcutRole, target: Target) {
         if let Some(bridge) = BRIDGE.get().and_then(Option::as_ref) {
             let mut state = bridge.state();
-            if state.ready.is_some_and(|(ready, _)| ready == target) {
-                state.physical_press = Some((target, Instant::now()));
+            if state.ready.is_some_and(|(ready, bindings)| {
+                ready == target && bindings[role as usize].is_some()
+            }) {
+                state.physical_press[role as usize] = Some((target, Instant::now()));
             }
         }
     }
 
-    pub(crate) fn take_session(target: Option<Target>) -> Option<EditorSession> {
+    pub(crate) fn take_session(target: Option<Target>, role: ShortcutRole) -> Option<EditorSession> {
         let target = target?;
         let bridge = BRIDGE.get()?.as_ref()?;
         let mut state = bridge.state();
-        let (pressed, at) = state.physical_press.take()?;
+        let (pressed, at) = state.physical_press[role as usize].take()?;
         if pressed != target || at.elapsed() >= UNCLAIMED_LIMIT {
             return None;
         }
         let (mut state, _) = bridge.wake.wait_timeout_while(state, CLAIM_WAIT, |state| {
-            state.ready.is_some_and(|(ready, _)| ready == target) && state.pending.is_none()
+            state.ready.is_some_and(|(ready, bindings)| {
+                ready == target && bindings[role as usize].is_some()
+            }) && state.pending.is_none()
         }).unwrap_or_else(|e| e.into_inner());
         let pending = state.pending.as_ref()?;
-        if pending.target != target
+        if pending.target != target || pending.role != role
             || pending.at.elapsed() >= UNCLAIMED_LIMIT
             || pending.at.checked_duration_since(at)
                 .or_else(|| at.checked_duration_since(pending.at))
@@ -235,37 +254,35 @@ mod installed {
     }
 
     fn start(folder: PathBuf) -> Option<Arc<Bridge>> {
-        let program_files = PathBuf::from(std::env::var_os("ProgramFiles")?);
-        let system = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
         let bridge = Arc::new(Bridge { state: Mutex::new(State::default()), wake: Condvar::new() });
         let process_bridge = bridge.clone();
-        thread::Builder::new().name("codex-live-input".into())
-            .spawn(move || run(&process_bridge, &folder, &program_files, &system)).ok()?;
+        thread::Builder::new().name("native-live-input".into())
+            .spawn(move || run(&process_bridge, &folder)).ok()?;
         Some(bridge)
     }
 
-    fn run(bridge: &Bridge, folder: &Path, program_files: &Path, system: &Path) {
-        let mut discovery: Option<(Shortcut, Discovery)> = None;
+    fn run(bridge: &Bridge, folder: &Path) {
+        let mut discovery: Option<(Bindings, Discovery)> = None;
         loop {
-            let shortcut = bridge.state().shortcut;
-            if discovery.as_ref().map(|(key, _)| *key) != shortcut {
+            let bindings = bridge.state().bindings;
+            if discovery.as_ref().map(|(keys, _)| *keys) != Some(bindings) {
                 discovery = None;
-                if let Some(shortcut) = shortcut {
-                    discovery = Discovery::for_app(folder.join(PIPE_CONFIG), shortcut).ok()
-                        .map(|file| (shortcut, file));
+                if bindings.iter().any(Option::is_some) {
+                    discovery = Discovery::for_app(folder.join(PIPE_CONFIG), bindings).ok()
+                        .map(|file| (bindings, file));
                 }
             }
             let current = crate::winput::capture_target();
-            if let (Some((shortcut, discovery)), Some(current)) = (&discovery, current) {
+            if let (Some((bindings, discovery)), Some(current)) = (&discovery, current) {
                 if let Some(target) = Focus::current()
-                    .and_then(|focus| live_pipe::Target::admitted(focus, program_files, system))
-                    .filter(|candidate| candidate.app == App::Codex && candidate.matches_editor(current))
+                    .and_then(live_pipe::Target::admitted_editor)
+                    .filter(|candidate| candidate.matches_editor(current))
                 {
-                    arm(bridge, *shortcut, discovery, current, target);
+                    arm(bridge, *bindings, discovery, current, target);
                     let mut state = bridge.state();
                     state.ready = None;
                     state.pending = None;
-                    state.physical_press = None;
+                    state.physical_press = [None; 2];
                     bridge.wake.notify_all();
                 }
             }
@@ -275,7 +292,7 @@ mod installed {
 
     fn arm(
         bridge: &Bridge,
-        shortcut: Shortcut,
+        bindings: Bindings,
         discovery: &Discovery,
         current: Target,
         target: live_pipe::Target,
@@ -289,35 +306,39 @@ mod installed {
         }
         {
             let mut state = bridge.state();
-            if state.shortcut != Some(shortcut) {
+            if state.bindings != bindings {
                 return;
             }
-            state.ready = Some((current, shortcut));
+            state.ready = Some((current, bindings));
         }
-        loop {
-            if !target.still_focused() || bridge.state().shortcut != Some(shortcut) {
+        let role = loop {
+            if !target.still_focused() || bridge.state().bindings != bindings {
                 return;
             }
             match pipe.reply_available() {
                 Some(false) => thread::sleep(Duration::from_millis(10)),
-                Some(true) if pipe.read_byte(PIPE_TIMEOUT) == Some(0) => break,
+                Some(true) => match pipe.read_byte(PIPE_TIMEOUT) {
+                    Some(0) if bindings[ShortcutRole::Clean as usize].is_some() => break ShortcutRole::Clean,
+                    Some(4) if bindings[ShortcutRole::Plain as usize].is_some() => break ShortcutRole::Plain,
+                    _ => return,
+                },
                 _ => return,
             }
-        }
+        };
 
         let session = EditorSession(Arc::new(Mutex::new(Some(Channel { target, pipe }))));
         let active = Arc::downgrade(&session.0);
         {
             let mut state = bridge.state();
-            if state.shortcut != Some(shortcut) {
+            if state.bindings != bindings {
                 return;
             }
-            state.pending = Some(Pending { target: current, at: Instant::now(), entry: session });
+            state.pending = Some(Pending { target: current, role, at: Instant::now(), entry: session });
             bridge.wake.notify_all();
         }
         loop {
             let state = bridge.state();
-            if crate::winput::capture_target() != Some(current) || state.shortcut != Some(shortcut) {
+            if crate::winput::capture_target() != Some(current) || state.bindings != bindings {
                 return;
             }
             if state.pending.as_ref().is_some_and(|pending| pending.at.elapsed() >= UNCLAIMED_LIMIT) {

@@ -12654,6 +12654,9 @@ impl DraftrApp {
                                         crate::release_notes::HighlightTarget::SettingsGeneral => {
                                             actions.push(UiAction::GoSettingsSection(SettingsSection::General));
                                         }
+                                        crate::release_notes::HighlightTarget::SettingsSystem => {
+                                            actions.push(UiAction::GoSettingsSection(SettingsSection::System));
+                                        }
                                         crate::release_notes::HighlightTarget::SettingsVoiceAi => {
                                             actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi));
                                         }
@@ -23640,7 +23643,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::GoSettingsSection(super::SettingsSection::VoiceAi))));
+            .any(|a| matches!(a, UiAction::GoSettingsSection(super::SettingsSection::System))));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -23747,14 +23750,14 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::Appearance);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::System);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "settings.theme_deck"
+            "settings.system_shortcuts"
         );
 
-        // Full-shell paint order check: the v1.17.0 release walkthrough instruction card must
+        // The release walkthrough instruction card must
         // render strictly AFTER every spotlight scrim strip so it stays bright and in focus.
         super::install_fonts(&ctx);
         let p = app.settings.theme.palette();

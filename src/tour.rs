@@ -387,9 +387,20 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[TourStep {
+    id: "v1190-live-typing",
+    target_id: "settings.system_shortcuts",
+    page: Page::Settings,
+    settings_section: Some(SettingsSection::System),
+    title: "Set up live dictation in Windows",
+    body: "Set up live dictation beneath Keyboard shortcuts, then choose Draftr Live Dictation with Windows + Space. Use either dictation shortcut in a supported text field.",
+    sample_action: None,
+}];
+
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.19.0" => Some(RELEASE_1_19_0_TOUR_STEPS),
         "1.18.0" => Some(RELEASE_1_18_0_TOUR_STEPS),
         "1.17.1" | "1.17.0" => Some(RELEASE_1_17_0_TOUR_STEPS),
         "1.16.0" => Some(RELEASE_1_16_0_TOUR_STEPS),
@@ -402,6 +413,7 @@ pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
 fn canonical_release_version(version: &str) -> Option<&'static str> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.19.0" => Some("1.19.0"),
         "1.18.0" => Some("1.18.0"),
         "1.17.1" => Some("1.17.1"),
         "1.17.0" => Some("1.17.0"),

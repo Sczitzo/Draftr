@@ -1,5 +1,8 @@
 use crate::protocol::Command;
-use crate::{foreground, mark_activation, supported_editor, EditorKind, ForegroundTarget};
+use crate::{
+    foreground, mark_activation, previously_verified_editor, supported_editor, window_class,
+    EditorKind, ForegroundTarget,
+};
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -7,6 +10,7 @@ use windows::core::{implement, IUnknown, Interface, Result};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::TextServices::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, ES_PASSWORD, ES_READONLY, GWL_STYLE};
 
 pub const APPLIED: u8 = 0;
 pub const REJECTED: u8 = 1;
@@ -16,6 +20,7 @@ pub const ENDED: u8 = 2;
 pub struct Session {
     owned: RefCell<Option<Owned>>,
     pub focus_epoch: Rc<Cell<u64>>,
+    installed: bool,
 }
 
 struct Owned {
@@ -90,6 +95,27 @@ impl Drop for Ticket {
 }
 
 impl Session {
+    pub fn new(installed: bool) -> Self {
+        Self { installed, ..Self::default() }
+    }
+
+    pub fn can_arm_shortcut(
+        self: &Rc<Self>,
+        manager: &ITfThreadMgr,
+        client_id: u32,
+        window: ForegroundTarget,
+    ) -> bool {
+        unsafe { focused_context(manager) }
+            .and_then(|context| {
+                self.request_on(
+                    manager, client_id, context, window, Command::ArmShortcut,
+                    TF_ES_SYNC | TF_ES_READ,
+                )
+            })
+            .and_then(|ticket| ticket.result())
+            == Some(APPLIED)
+    }
+
     pub fn request(
         self: &Rc<Self>,
         manager: &ITfThreadMgr,
@@ -112,7 +138,7 @@ impl Session {
                 active.context.clone()
             }
         };
-        self.request_on(manager, client_id, context, window, command, TF_ES_ASYNC)
+        self.request_on(manager, client_id, context, window, command, TF_ES_ASYNC | TF_ES_READWRITE)
     }
 
     pub fn begin_at_key(
@@ -128,7 +154,7 @@ impl Session {
             context.clone(),
             window,
             Command::BeginAtKey,
-            TF_ES_SYNC,
+            TF_ES_SYNC | TF_ES_READWRITE,
         )
         .and_then(|ticket| ticket.result())
         .unwrap_or(REJECTED)
@@ -141,7 +167,7 @@ impl Session {
         context: ITfContext,
         window: ForegroundTarget,
         command: Command,
-        timing: TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+        flags: TF_CONTEXT_EDIT_CONTEXT_FLAGS,
     ) -> Option<Ticket> {
         let ticket = Ticket {
             result: Rc::new(Cell::new(None)),
@@ -159,7 +185,7 @@ impl Session {
         }
         .into();
         let status = diagnostic_result(
-            unsafe { context.RequestEditSession(client_id, &edit, timing | TF_ES_READWRITE) },
+            unsafe { context.RequestEditSession(client_id, &edit, flags) },
             "edit-session-api",
         )?;
         diagnostic_result(status.ok(), "edit-session-result")?;
@@ -215,7 +241,7 @@ impl ITfEditSession_Impl for Edit_Impl {
                 let phase = match &command {
                     Command::Begin => "begin",
                     Command::BeginAtKey => "key-begin",
-                    Command::ArmShortcut => return Ok(()),
+                    Command::ArmShortcut => "shortcut-probe",
                     Command::Update(_) => "update",
                     Command::Finish(_) => "finish",
                     Command::Cancel => "cancel",
@@ -238,7 +264,8 @@ impl Edit {
     unsafe fn apply(&self, cookie: u32, command: Command) -> u8 {
         let key_begin = matches!(command, Command::BeginAtKey);
         let begin = key_begin || matches!(command, Command::Begin);
-        let failure = if begin { REJECTED } else { ENDED };
+        let probing = matches!(command, Command::ArmShortcut);
+        let failure = if begin || probing { REJECTED } else { ENDED };
         if foreground() != Some(self.window) {
             mark_activation("edit-foreground-changed");
             return failure;
@@ -254,24 +281,28 @@ impl Edit {
             mark_activation("edit-context-changed");
             return failure;
         }
-        let Ok(mut owned) = self.owner.owned.try_borrow_mut() else {
-            mark_activation("edit-state-busy");
-            return failure;
-        };
         let Some(caret) = collapsed_selection(&self.context, cookie) else {
             return failure;
         };
         let Some(status) = diagnostic_result(self.context.GetStatus(), "edit-field-status") else {
             return failure;
         };
-        if status.dwDynamicFlags & TF_SD_READONLY != 0 {
+        if status.dwDynamicFlags & (TF_SD_READONLY | TF_SD_LOADING) != 0 {
             mark_activation("edit-read-only");
             return failure;
         }
-        if protected_input(&self.context, cookie, &caret) {
-            mark_activation("edit-protected-field");
+        if !can_edit_field(&self.context, cookie, &caret, self.window, self.owner.installed) {
+            mark_activation("edit-unsupported-field");
             return failure;
         }
+        if probing {
+            // This read-only probe never opens or modifies a composition.
+            return APPLIED;
+        }
+        let Ok(mut owned) = self.owner.owned.try_borrow_mut() else {
+            mark_activation("edit-state-busy");
+            return failure;
+        };
         if begin {
             if owned.is_some() {
                 mark_activation("edit-begin-existing-state");
@@ -290,8 +321,7 @@ impl Edit {
                 text: Vec::new(),
             });
             if key_begin {
-                // Only the authenticated, one-shot Codex sample can request this
-                // path. The Windows key callback identifies the actual editor.
+                // The Windows key callback identifies the actual editor.
                 let active = owned.as_mut().expect("the caret was just reserved");
                 let caret = active.anchor.clone();
                 if active.start_composition(cookie, &caret).is_none() {
@@ -692,43 +722,95 @@ unsafe fn set_caret(context: &ITfContext, cookie: u32, range: ITfRange) -> Resul
     result
 }
 
-unsafe fn protected_input(context: &ITfContext, cookie: u32, range: &ITfRange) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldScope {
+    Text,
+    Protected,
+    Unknown,
+}
+
+fn classify_scope(scopes: &[InputScope]) -> FieldScope {
+    if scopes.iter().any(|scope| matches!(
+        *scope,
+        IS_PASSWORD | IS_PRIVATE | IS_LOGINNAME | IS_NUMERIC_PASSWORD | IS_NUMERIC_PIN
+            | IS_ALPHANUMERIC_PIN | IS_ALPHANUMERIC_PIN_SET
+    )) {
+        FieldScope::Protected
+    } else if scopes.iter().any(|scope| (IS_DEFAULT.0..=IS_CHAT_WITHOUT_EMOJI.0).contains(&scope.0)) {
+        FieldScope::Text
+    } else {
+        FieldScope::Unknown
+    }
+}
+
+fn native_edit_class(class: &str) -> bool {
+    ["Edit", "RichEdit", "RichEdit20A", "RichEdit20W", "RichEdit50W", "RichEdit60W", "RichEditD2D", "RichEditD2DPT"]
+        .iter().any(|name| class.eq_ignore_ascii_case(name))
+}
+
+unsafe fn can_edit_field(
+    context: &ITfContext,
+    cookie: u32,
+    range: &ITfRange,
+    window: ForegroundTarget,
+    installed: bool,
+) -> bool {
+    let scope = field_scope(context, cookie, range);
+    let native = window_class(window.control).is_some_and(|class| native_edit_class(&class));
+    if native {
+        let style = GetWindowLongW(window.control, GWL_STYLE);
+        if style == 0 || style & (ES_PASSWORD | ES_READONLY) != 0 {
+            return false;
+        }
+    }
+    match scope {
+        FieldScope::Protected => false,
+        FieldScope::Text => true,
+        FieldScope::Unknown => !installed || native || previously_verified_editor(),
+    }
+}
+
+unsafe fn field_scope(context: &ITfContext, cookie: u32, range: &ITfRange) -> FieldScope {
     let Ok(value) = context
         .GetAppProperty(&GUID_PROP_INPUTSCOPE)
         .and_then(|property| property.GetValue(cookie, range))
     else {
-        return false;
+        return FieldScope::Unknown;
     };
     let Ok(scope) = IUnknown::try_from(&value).and_then(|unknown| unknown.cast::<ITfInputScope>())
     else {
-        return false;
+        return FieldScope::Unknown;
     };
     let mut scopes = std::ptr::null_mut();
     let mut count = 0;
     let query = scope.GetInputScopes(&mut scopes, &mut count);
     if scopes.is_null() {
-        return false;
+        return FieldScope::Unknown;
     }
-    let sensitive = query.is_ok()
-        && std::slice::from_raw_parts(scopes, count as usize)
-            .iter()
-            .any(|scope| {
-                matches!(
-                    *scope,
-                    IS_PASSWORD
-                        | IS_NUMERIC_PASSWORD
-                        | IS_NUMERIC_PIN
-                        | IS_ALPHANUMERIC_PIN
-                        | IS_ALPHANUMERIC_PIN_SET
-                )
-            });
+    let result = if query.is_ok() && count <= 64 {
+        classify_scope(std::slice::from_raw_parts(scopes, count as usize))
+    } else {
+        FieldScope::Unknown
+    };
     CoTaskMemFree(Some(scopes.cast()));
-    sensitive
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_and_private_scope_veto_other_editable_scopes() {
+        assert_eq!(classify_scope(&[IS_DEFAULT, IS_PASSWORD]), FieldScope::Protected);
+        assert_eq!(classify_scope(&[IS_PRIVATE]), FieldScope::Protected);
+        assert_eq!(classify_scope(&[IS_LOGINNAME]), FieldScope::Protected);
+        assert_eq!(classify_scope(&[IS_DEFAULT]), FieldScope::Text);
+        assert_eq!(classify_scope(&[]), FieldScope::Unknown);
+        assert_eq!(classify_scope(&[InputScope(777)]), FieldScope::Unknown);
+        assert!(native_edit_class("RichEditD2DPT"));
+        assert!(!native_edit_class("Chrome_WidgetWin_1"));
+    }
 
     #[test]
     fn bounded_fallback_requires_the_exact_document_and_caret() {
