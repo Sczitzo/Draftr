@@ -51,7 +51,7 @@ use windows_sys::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{
-            RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_F9,
+            RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_F8, VK_F9,
         },
         WindowsAndMessaging::{
             GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
@@ -335,6 +335,16 @@ enum Reply {
     Ended,
 }
 
+fn replay_fixture(mut send: impl FnMut(Op, &str) -> Reply) -> Reply {
+    let raw = "Let's meet Thursday. Scratch that, let's meet Friday at two.";
+    let update = send(Op::Update, raw);
+    if update != Reply::Applied {
+        let _ = send(Op::Cancel, "");
+        return update;
+    }
+    send(Op::Finalize, &cleaned(raw))
+}
+
 impl Pipe {
     fn listen(name: &[u16]) -> io::Result<Self> {
         let pipe = Self {
@@ -527,6 +537,7 @@ impl TrialLog {
 
 enum Control {
     Toggle(Option<Focus>, Instant),
+    Replay(Option<Focus>, Instant),
 }
 
 #[derive(Clone, Copy)]
@@ -581,6 +592,72 @@ impl Decoder {
     }
 }
 
+fn open_editor(
+    focus: Option<Focus>,
+    program_files: &Path,
+    system: &Path,
+    pipe_name: &[u16],
+    log: &mut TrialLog,
+) -> Option<(Target, Pipe)> {
+    let Some(target) = focus.and_then(|focus| Target::admitted(focus, program_files, system))
+    else {
+        log.status("target_rejected", None);
+        return None;
+    };
+    let app = Some(target.app);
+    log.status("target_admitted", app);
+    let Ok(pipe) = Pipe::listen(pipe_name) else {
+        log.status("no_input_service", app);
+        return None;
+    };
+    match pipe.send(&target, Op::Begin, "") {
+        Reply::Applied => {}
+        Reply::Rejected => {
+            log.status("begin_rejected", app);
+            return None;
+        }
+        Reply::Ended => {
+            log.status("begin_ended", app);
+            return None;
+        }
+    }
+    log.status("composition_started", app);
+    if !pipe.check_peer(&target) {
+        log.status("focus_ended", app);
+        return None;
+    }
+    Some((target, pipe))
+}
+
+fn replay_in_editor(
+    focus: Option<Focus>,
+    program_files: &Path,
+    system: &Path,
+    pipe_name: &[u16],
+    log: &mut TrialLog,
+) {
+    let Some((target, pipe)) = open_editor(focus, program_files, system, pipe_name, log) else {
+        return;
+    };
+    let app = Some(target.app);
+    let result = replay_fixture(|op, text| {
+        let reply = pipe.send(&target, op, text);
+        if matches!(op, Op::Update) && reply == Reply::Applied {
+            log.status("replay_preview_applied", app);
+            thread::sleep(Duration::from_millis(250));
+        }
+        reply
+    });
+    log.status(
+        if result == Reply::Applied {
+            "replay_cleanup_applied"
+        } else {
+            "replay_ended"
+        },
+        app,
+    );
+}
+
 struct Session {
     target: Target,
     pipe: Option<Pipe>,
@@ -603,33 +680,8 @@ impl Session {
         recorder: &Recorder,
         log: &mut TrialLog,
     ) -> Option<Self> {
-        let Some(target) = focus.and_then(|focus| Target::admitted(focus, program_files, system))
-        else {
-            log.status("target_rejected", None);
-            return None;
-        };
+        let (target, pipe) = open_editor(focus, program_files, system, pipe_name, log)?;
         let app = Some(target.app);
-        log.status("target_admitted", app);
-        let Ok(pipe) = Pipe::listen(pipe_name) else {
-            log.status("no_input_service", app);
-            return None;
-        };
-        match pipe.send(&target, Op::Begin, "") {
-            Reply::Applied => {}
-            Reply::Rejected => {
-                log.status("begin_rejected", app);
-                return None;
-            }
-            Reply::Ended => {
-                log.status("begin_ended", app);
-                return None;
-            }
-        }
-        log.status("composition_started", app);
-        if !pipe.check_peer(&target) {
-            log.status("focus_ended", app);
-            return None;
-        }
         if recorder.start_with_options("", false).is_err() {
             let _ = pipe.send(&target, Op::Cancel, "");
             log.status("mic_start_failed", app);
@@ -805,12 +857,11 @@ impl Session {
 struct Hotkey(i32);
 
 impl Hotkey {
-    fn register(id: i32, modifiers: u32) -> Result<Self, String> {
+    fn register(id: i32, modifiers: u32, key: u16) -> Result<Self, String> {
         // SAFETY: This registers thread-local hotkeys, with no callback or window ownership.
-        if unsafe { RegisterHotKey(null_mut(), id, modifiers | MOD_NOREPEAT, u32::from(VK_F9)) }
-            == 0
+        if unsafe { RegisterHotKey(null_mut(), id, modifiers | MOD_NOREPEAT, u32::from(key)) } == 0
         {
-            return Err("Could not register the trial's F9 shortcuts.".to_owned());
+            return Err("Could not register a live input trial shortcut.".to_owned());
         }
         Ok(Self(id))
     }
@@ -858,7 +909,14 @@ fn run_controller(
     log.status("ready", None);
     while !quit.load(Ordering::Acquire) {
         match events.recv_timeout(Duration::from_millis(25)) {
-            Ok(Control::Toggle(_, pressed)) if pressed < ready_at => continue,
+            Ok(Control::Toggle(_, pressed) | Control::Replay(_, pressed)) if pressed < ready_at => {
+                continue
+            }
+            Ok(Control::Replay(focus, _)) => {
+                if session.is_none() {
+                    replay_in_editor(focus, &program_files, &system, &pipe_name, &mut log);
+                }
+            }
             Ok(Control::Toggle(focus, _)) => match session.as_mut() {
                 Some(session) => session.stop_capture(&recorder, &mut log),
                 None => {
@@ -935,8 +993,9 @@ pub(crate) fn run() -> Result<(), String> {
         PathBuf::from(OsString::from_wide(&buffer[..len]))
     };
 
-    let _toggle_key = Hotkey::register(1, 0)?;
-    let _quit_key = Hotkey::register(2, MOD_CONTROL | MOD_SHIFT)?;
+    let _toggle_key = Hotkey::register(1, 0, VK_F9)?;
+    let _quit_key = Hotkey::register(2, MOD_CONTROL | MOD_SHIFT, VK_F9)?;
+    let _replay_key = Hotkey::register(3, MOD_CONTROL | MOD_SHIFT, VK_F8)?;
     log.status("loading_speech", None);
     let decoder = Decoder::spawn(runtime.clone(), model.clone())?;
     let quit = Arc::new(AtomicBool::new(false));
@@ -969,6 +1028,9 @@ pub(crate) fn run() -> Result<(), String> {
                         let _ = send.try_send(Control::Toggle(Focus::current(), Instant::now()));
                     }
                     (WM_HOTKEY, 2) | (WM_QUIT, _) => quit.store(true, Ordering::Release),
+                    (WM_HOTKEY, 3) => {
+                        let _ = send.try_send(Control::Replay(Focus::current(), Instant::now()));
+                    }
                     _ => {}
                 }
             }
@@ -987,6 +1049,33 @@ pub(crate) fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_tests_live_replacement_and_cleanup_without_audio() {
+        let mut writes = Vec::new();
+        let reply = replay_fixture(|op, text| {
+            writes.push((op as u8, text.to_owned()));
+            Reply::Applied
+        });
+        assert_eq!(reply, Reply::Applied);
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].0, b'U');
+        assert!(writes[0].1.contains("Thursday"));
+        assert_eq!(writes[1], (b'F', "Let's meet Friday at two.".into()));
+    }
+
+    #[test]
+    fn replay_cancels_without_attempting_cleanup_after_a_lost_update() {
+        let mut writes = Vec::new();
+        let reply = replay_fixture(|op, text| {
+            writes.push((op as u8, text.to_owned()));
+            Reply::Ended
+        });
+        assert_eq!(reply, Reply::Ended);
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].0, b'U');
+        assert_eq!(writes[1], (b'C', String::new()));
+    }
 
     #[test]
     fn frames_use_utf8_bytes_and_match_the_wire_contract() {

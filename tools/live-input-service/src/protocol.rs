@@ -71,6 +71,13 @@ mod tests {
     }
 
     #[test]
+    fn only_native_begin_is_accepted() {
+        assert_eq!(decode(b"B\x00\x00\x00\x00"), Ok(Some(Command::Begin)));
+        assert_eq!(decode(b"A\x00\x00\x00\x00"), Err(()));
+        assert_eq!(decode(b"A\x01\x00\x00\x00x"), Err(()));
+    }
+
+    #[test]
     fn dead_or_partial_messages_have_distinct_outcomes() {
         assert!(matches!(decode(b"U\x02\x00\x00\x00x"), Ok(None)));
         assert!(matches!(

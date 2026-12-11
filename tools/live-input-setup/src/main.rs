@@ -3,11 +3,13 @@ use std::{
     ffi::{c_void, OsStr},
     fs,
     io::Write,
+    os::windows::process::CommandExt,
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -53,14 +55,14 @@ use windows::{
     },
 };
 
-const CLASS: GUID = GUID::from_u128(0x5ff2bff0_538c_49d0_b162_8c853f4378f8);
-const PROFILE: GUID = GUID::from_u128(0x9fbc1b29_9af4_46a7_881f_2c77e227e9d0);
-const CLASS_KEY: &str = r"Software\Classes\CLSID\{5FF2BFF0-538C-49D0-B162-8C853F4378F8}";
+const CLASS: GUID = GUID::from_u128(0x80c922df_4a86_4913_9b83_ad0816e1b87d);
+const PROFILE: GUID = GUID::from_u128(0x5b570a5a_f271_4ad4_a34a_6568d10fb3f5);
+const CLASS_KEY: &str = r"Software\Classes\CLSID\{80C922DF-4A86-4913-9B83-AD0816E1B87D}";
 const TIP_ROOT: &str = r"Software\Microsoft\CTF\TIP";
-const TIP_KEY: &str = r"Software\Microsoft\CTF\TIP\{5FF2BFF0-538C-49D0-B162-8C853F4378F8}";
+const TIP_KEY: &str = r"Software\Microsoft\CTF\TIP\{80C922DF-4A86-4913-9B83-AD0816E1B87D}";
 const TRIAL_TIP: &str = concat!(
-    "{5FF2BFF0-538C-49D0-B162-8C853F4378F8}",
-    "{9FBC1B29-9AF4-46A7-881F-2C77E227E9D0}"
+    "{80C922DF-4A86-4913-9B83-AD0816E1B87D}",
+    "{5B570A5A-F271-4AD4-A34A-6568D10FB3F5}"
 );
 const NAME: &str = "Draftr Live Dictation Trial";
 const LEASE_DURATION: Duration = Duration::from_secs(360);
@@ -587,8 +589,8 @@ impl Services {
                 }
             }
         }
-        if tip_registered()? || Self::connect()?.has_keyboard_category()? {
-            return Err("Windows still reports the trial text service or keyboard category".into());
+        if tip_registered()? || self.has_keyboard_category()? {
+            confirm_profile_removed()?;
         }
         if owns_class {
             remove_class()?;
@@ -608,6 +610,27 @@ impl Services {
             }
         );
         Ok(())
+    }
+}
+
+fn confirm_profile_removed() -> Result<()> {
+    // Windows can cache this catalog for the lifetime of the caller that removed it.
+    // A fresh process reads the catalog before we discard the rollback file.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let executable = std::env::current_exe()?;
+    let expires = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = Command::new(&executable)
+            .arg("check-profile-removed")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        if status.success() {
+            return Ok(());
+        }
+        if Instant::now() >= expires {
+            return Err("Windows still reports the trial text service or keyboard category".into());
+        }
+        std::thread::sleep(Duration::from_millis(220));
     }
 }
 
@@ -665,6 +688,12 @@ fn run() -> Result<()> {
         [command, sid] if command == "leave" => {
             check_identity(sid)?;
             services.leave(&dll, &journal)
+        }
+        [command] if command == "check-profile-removed" => {
+            if tip_registered()? || services.has_keyboard_category()? {
+                return Err("The trial input profile is still registered".into());
+            }
+            Ok(())
         }
         [command] if command == "status" => {
             let active = Profile::active(&services.profiles)?;

@@ -39,9 +39,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO,
 };
 
-const CLASS_ID: GUID = GUID::from_u128(0x5ff2bff0_538c_49d0_b162_8c853f4378f8);
+const CLASS_ID: GUID = GUID::from_u128(0x80c922df_4a86_4913_9b83_ad0816e1b87d);
 const CONTROLLER_EXE: &str = "Draftr Live Input Trial.exe";
 const CONFIG_FILE: &str = "live-input-pipe.txt";
+const ACTIVATION_PROBE: &str = "live-input-activation-probe.txt";
 const RETRY_INTERVAL: Duration = Duration::from_millis(150);
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
 static MODULE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -74,6 +75,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     if *class != CLASS_ID {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
+    mark_activation("class-factory");
     let factory: IClassFactory = Factory {
         _lease: ComLease::new(),
     }
@@ -129,12 +131,22 @@ impl IClassFactory_Impl for Factory_Impl {
         if outer.is_some() {
             return Err(Error::from_hresult(CLASS_E_NOAGGREGATION));
         }
-        let processor: ITfTextInputProcessor = Processor {
+        mark_activation(match unsafe { *interface } {
+            ITfTextInputProcessor::IID => "create-base",
+            ITfTextInputProcessorEx::IID => "create-ex",
+            IUnknown::IID => "create-unknown",
+            _ => "create-other",
+        });
+        let processor: ITfTextInputProcessorEx = Processor {
             timer: Cell::new(0),
             _lease: ComLease::new(),
         }
         .into();
-        unsafe { processor.query(interface, result).ok() }
+        let query = unsafe { processor.query(interface, result).ok() };
+        if query.is_err() {
+            mark_activation("create-failed");
+        }
+        query
     }
 
     fn LockServer(&self, lock: BOOL) -> Result<()> {
@@ -149,7 +161,7 @@ impl IClassFactory_Impl for Factory_Impl {
     }
 }
 
-#[implement(ITfTextInputProcessor)]
+#[implement(ITfTextInputProcessorEx)]
 struct Processor {
     timer: Cell<usize>,
     _lease: ComLease,
@@ -157,6 +169,37 @@ struct Processor {
 
 impl ITfTextInputProcessor_Impl for Processor_Impl {
     fn Activate(&self, manager: Option<&ITfThreadMgr>, client_id: u32) -> Result<()> {
+        self.activate_from(manager, client_id, "activate-base")
+    }
+
+    fn Deactivate(&self) -> Result<()> {
+        stop_timer(self.timer.replace(0));
+        Ok(())
+    }
+}
+
+impl ITfTextInputProcessorEx_Impl for Processor_Impl {
+    fn ActivateEx(&self, manager: Option<&ITfThreadMgr>, client_id: u32, flags: u32) -> Result<()> {
+        if flags & (TF_TMAE_SECUREMODE | TF_TMAE_COMLESS) != 0 {
+            return self.Deactivate();
+        }
+        self.activate_from(manager, client_id, "activate-ex")
+    }
+}
+
+impl Processor_Impl {
+    fn activate_from(
+        &self,
+        manager: Option<&ITfThreadMgr>,
+        client_id: u32,
+        stage: &str,
+    ) -> Result<()> {
+        mark_activation(stage);
+        self.activate_desktop(manager, client_id)
+            .inspect_err(|_| mark_activation("activate-failed"))
+    }
+
+    fn activate_desktop(&self, manager: Option<&ITfThreadMgr>, client_id: u32) -> Result<()> {
         if self.timer.get() != 0 || !supported_process() {
             return Ok(());
         }
@@ -191,11 +234,7 @@ impl ITfTextInputProcessor_Impl for Processor_Impl {
             );
         });
         self.timer.set(timer);
-        Ok(())
-    }
-
-    fn Deactivate(&self) -> Result<()> {
-        stop_timer(self.timer.replace(0));
+        mark_activation("activate-ready");
         Ok(())
     }
 }
@@ -430,6 +469,29 @@ impl Connection {
     }
 }
 
+fn mark_activation(stage: &str) {
+    if MODULE.load(Ordering::Relaxed).is_null() || !supported_process() {
+        return;
+    }
+    let Some(module) = module_path() else {
+        return;
+    };
+    let Some(folder) = module.parent() else {
+        return;
+    };
+    if !folder.join(ACTIVATION_PROBE).is_file() {
+        return;
+    }
+    // Fixed stages and the process ID are the only diagnostics written.
+    let _ = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(folder.join(format!(
+            "live-input-activation-{}-{stage}.probe",
+            std::process::id()
+        )));
+}
+
 fn module_path() -> Option<PathBuf> {
     let mut path = vec![0u16; 32_768];
     let length =
@@ -440,19 +502,27 @@ fn module_path() -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16(&path[..length]).ok()?))
 }
 
-fn supported_process() -> bool {
-    let Ok(path) = std::env::current_exe() else {
-        return false;
-    };
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            ["notepad.exe", "codex.exe", "chatgpt.exe"]
-                .iter()
-                .any(|exe| name.eq_ignore_ascii_case(exe))
-        })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorKind {
+    Notepad,
+    Codex,
 }
 
+fn supported_process() -> bool {
+    supported_editor().is_some()
+}
+
+fn supported_editor() -> Option<EditorKind> {
+    let process_path = std::env::current_exe().ok()?;
+    let exe = process_path.file_name()?.to_str()?;
+    if exe.eq_ignore_ascii_case("notepad.exe") {
+        Some(EditorKind::Notepad)
+    } else if exe.eq_ignore_ascii_case("chatgpt.exe") || exe.eq_ignore_ascii_case("codex.exe") {
+        Some(EditorKind::Codex)
+    } else {
+        None
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ForegroundTarget {
     window: HWND,
@@ -521,4 +591,56 @@ fn server_is_controller(pipe: HANDLE, controller: &std::path::Path) -> bool {
 
 fn normalized_path(path: &str) -> &str {
     path.strip_prefix(r"\\?\").unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restricted_extended_activation_stops_an_existing_timer() {
+        for flags in [
+            TF_TMAE_SECUREMODE,
+            TF_TMAE_COMLESS | TF_TMAE_UIELEMENTENABLEDONLY,
+        ] {
+            let timer = unsafe { SetTimer(HWND::default(), 0, 1000, None) };
+            assert_ne!(timer, 0);
+            let processor = windows::core::ComObject::new(Processor {
+                timer: Cell::new(timer),
+                _lease: ComLease::new(),
+            });
+            let extended = processor.as_interface::<ITfTextInputProcessorEx>();
+            unsafe { extended.ActivateEx(None::<&ITfThreadMgr>, 0, flags) }.unwrap();
+            assert_eq!(processor.timer.get(), 0);
+        }
+    }
+
+    #[test]
+    fn production_class_factory_exposes_both_text_service_interfaces() {
+        unsafe {
+            let mut raw = ptr::null_mut();
+            DllGetClassObject(&CLASS_ID, &IClassFactory::IID, &mut raw)
+                .ok()
+                .expect("registered class exposes its COM factory");
+            assert!(!raw.is_null());
+            let factory = IClassFactory::from_raw(raw);
+            let base: ITfTextInputProcessor = factory
+                .CreateInstance(None::<&IUnknown>)
+                .expect("the original TSF text service interface");
+            let extended: ITfTextInputProcessorEx = factory
+                .CreateInstance(None::<&IUnknown>)
+                .expect("the extended TSF text service interface");
+
+            let extended_from_base = base.cast::<ITfTextInputProcessorEx>().unwrap();
+            assert_eq!(
+                base.cast::<IUnknown>().unwrap(),
+                extended_from_base.cast::<IUnknown>().unwrap()
+            );
+            let base_from_extended = extended.cast::<ITfTextInputProcessor>().unwrap();
+            assert_eq!(
+                extended.cast::<IUnknown>().unwrap(),
+                base_from_extended.cast::<IUnknown>().unwrap()
+            );
+        }
+    }
 }
