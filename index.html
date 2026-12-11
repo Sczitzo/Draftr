@@ -81,10 +81,10 @@
           <h1 id="hero-title">Free offline voice typing for Windows</h1>
           <p class="lead">Hold a hotkey to type with your voice. Transcribe recordings and take meeting notes on your PC, too.</p>
           <div class="hero-actions">
-            <a class="btn-primary" href="#windows-download-status">Windows download status</a>
+            <a class="btn-primary" href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Download for Windows</a>
             <a class="btn-secondary" href="https://github.com/Sczitzo/Draftr">Source on GitHub</a>
           </div>
-          <p class="guide-notice"><strong>Windows Defender flagged v1.18.0.</strong> Please pause before running this release. <a href="#windows-download-status">Read the detection details.</a></p>
+          <p class="guide-notice"><a href="#windows-download-status">Read the v1.18.0 Defender review and package verification.</a></p>
           <p class="hero-note">Windows 10 and 11 (64-bit) · MIT license · <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">v1.18.0</a></p>
         </div>
 
@@ -101,11 +101,10 @@
       <div class="container">
         <div class="section-head guide-section">
           <h2 id="windows-download-title">Windows download status</h2>
-          <p>On December 10, 2026, Microsoft Defender Antivirus flagged the v1.18.0 Draftr executable as <code>Trojan:Win32/Bearfoos.A!ml</code> and rated it Severe. Windows blocked access to the files involved. The cause is unconfirmed.</p>
-          <p><strong>Hold off on running v1.18.0 while the detection is unresolved.</strong> Keep Defender enabled. If it quarantines your copy, leave it in quarantine.</p>
-          <p>The Windows ZIP matched the SHA-256 checksum published on GitHub. That tells us it matches the published archive. It does not establish that its contents are safe.</p>
-          <p>Draftr’s source is available under the MIT license. Windows publisher code signing and Draftr’s signed update manifests are separate from that license. A code-signing certificate can help establish publisher identity, while a Defender detection needs its own review.</p>
-          <p><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Release details and published checksums</a> · <a href="https://www.microsoft.com/en-us/wdsi/threats/malware-encyclopedia-description?name=Trojan%3AWin32%2FBearfoos.A%21ml&amp;threatid=2147731250">Microsoft’s detection entry</a> · <a href="https://www.microsoft.com/en-us/wdsi/filesubmission">Microsoft’s file review portal</a></p>
+          <p><strong>December 10, 2026: v1.18.0 file verification complete.</strong> Microsoft reviewed the submitted v1.18.0 Draftr.exe after the <code>Trojan:Win32/Bearfoos.A!ml</code> alert, classified that file as not malware, and removed its detection.</p>
+          <p>In a separate offline Windows 11 VM check using Defender security intelligence <code>1.465.37.0</code>, the published ZIP and the folder containing all 23 extracted files returned no threats. The ZIP and both executables matched their published SHA-256 checksums. Draftr was not run during this check.</p>
+          <p>Keep Defender enabled and leave any previously quarantined copies in quarantine. This update applies to v1.18.0 only; the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.15.0">v1.15.0 warning</a> is unchanged.</p>
+          <p><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Download v1.18.0 or view its checksums</a></p>
         </div>
       </div>
     </section>
@@ -239,8 +238,8 @@
       <div class="container">
         <div class="section-head">
           <h2 id="quickstart-title">Try Draftr on Windows</h2>
-          <p><a href="#windows-download-status">Check the Windows download status</a> before running v1.18.0.</p>
-          <p>Once you have a reviewed Windows release, extract the full ZIP and open <code>Draftr.exe</code>. Open Notepad, hold <kbd>Right Ctrl</kbd> (the default hotkey), and say a sentence. Release the key to paste your words.</p>
+          <p><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Download the v1.18.0 Windows ZIP</a> and compare its SHA-256 with the release page. <a href="#windows-download-status">See the verification details</a>.</p>
+          <p>Extract the full ZIP and open <code>Draftr.exe</code>. Open Notepad, hold <kbd>Right Ctrl</kbd> (the default hotkey), and say a sentence. Release the key to paste your words.</p>
         </div>
         <p class="cli-notes">For workflow examples, see the <a href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">Draftr command-line and integration guides</a>.</p>
       </div>

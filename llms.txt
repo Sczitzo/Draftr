@@ -7,7 +7,7 @@ Zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies. Speech 
 ## Documentation
 
 - [Official Website](https://sczitzo.github.io/Draftr/): Overview, verified Windows 11 benchmarks, screenshots, Windows setup, and download status
-- [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status): Defender flagged v1.18.0 as Trojan:Win32/Bearfoos.A!ml. Hold off on running this release while the detection is unresolved.
+- [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status): Microsoft removed the submitted v1.18.0 EXE detection. On December 10, 2026, a separate offline Defender scan of the exact ZIP and the 23 extracted files found no threats. No runtime test; the v1.15.0 warning is unchanged.
 - [Transcribe a meeting on Windows without a bot](https://sczitzo.github.io/Draftr/guides/transcribe-meeting-without-bot.html): Live Notepad, saved notes, and transcript review
 - [Transcribe an MP3 to text offline on Windows](https://sczitzo.github.io/Draftr/guides/transcribe-mp3-offline.html): Open a recording with the English speech model and copy the transcript
 - [GitHub Repository & README](https://github.com/Sczitzo/Draftr): Full feature tour, architecture diagram, prerequisites, and build instructions
