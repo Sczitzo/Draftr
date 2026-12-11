@@ -71,6 +71,8 @@ const MAX_STARTUP_WAIT: Duration = Duration::from_secs(40);
 const MAX_FINAL_WAIT: Duration = Duration::from_secs(12);
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(550);
 const PIPE_TIMEOUT: Duration = Duration::from_millis(1200);
+const KEY_WAIT: Duration = Duration::from_millis(2300);
+const CODEX_SAMPLE_DURATION: Duration = Duration::from_secs(9);
 
 #[repr(u8)]
 #[derive(Clone, Copy)]
@@ -133,6 +135,23 @@ fn same_path(left: &Path, right: &Path) -> bool {
 enum App {
     Codex,
     Notepad,
+}
+
+#[derive(Clone, Copy)]
+enum Entry {
+    StandardMic,
+    Replay,
+    CodexMic,
+}
+
+impl Entry {
+    fn begin(self, app: App) -> Option<Op> {
+        match (self, app) {
+            (Self::Replay | Self::CodexMic, App::Codex) => Some(Op::BeginAtKey),
+            (Self::Replay | Self::StandardMic, App::Notepad) => Some(Op::Begin),
+            _ => None,
+        }
+    }
 }
 
 impl App {
@@ -382,10 +401,15 @@ impl Pipe {
         if !self.check_peer(target) {
             return Reply::Ended;
         }
-        self.exchange(&bytes)
+        let timeout = if matches!(op, Op::BeginAtKey) {
+            KEY_WAIT
+        } else {
+            PIPE_TIMEOUT
+        };
+        self.exchange_with_timeout(&bytes, timeout)
     }
 
-    fn exchange(&self, bytes: &[u8]) -> Reply {
+    fn exchange_with_timeout(&self, bytes: &[u8], reply_timeout: Duration) -> Reply {
         let written = self.io(|handle, overlapped| {
             // SAFETY: The input buffer and OVERLAPPED survive until io returns.
             match unsafe {
@@ -405,7 +429,7 @@ impl Pipe {
             return Reply::Ended;
         }
         let mut status = 2;
-        let read = self.io(|handle, overlapped| {
+        let read = self.io_with_timeout(reply_timeout, |handle, overlapped| {
             // SAFETY: The output byte and OVERLAPPED survive until io returns.
             match unsafe { ReadFile(handle, &mut status, 1, null_mut(), overlapped) } {
                 0 => Err(io::Error::last_os_error()),
@@ -428,6 +452,14 @@ impl Pipe {
         &self,
         start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> io::Result<bool>,
     ) -> io::Result<u32> {
+        self.io_with_timeout(PIPE_TIMEOUT, start)
+    }
+
+    fn io_with_timeout(
+        &self,
+        timeout: Duration,
+        start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> io::Result<bool>,
+    ) -> io::Result<u32> {
         // SAFETY: Pending I/O is completed or canceled and drained before any pointers expire.
         unsafe {
             let handle = self.handle.as_raw_handle();
@@ -438,7 +470,7 @@ impl Pipe {
                 Ok(true) => return Ok(0),
                 Ok(false) => {}
                 Err(error) if error.raw_os_error() == Some(ERROR_IO_PENDING as i32) => {
-                    if WaitForSingleObject(overlapped.hEvent, PIPE_TIMEOUT.as_millis() as u32)
+                    if WaitForSingleObject(overlapped.hEvent, timeout.as_millis() as u32)
                         != WAIT_OBJECT_0
                     {
                         CancelIoEx(handle, &overlapped);
@@ -601,29 +633,31 @@ fn open_editor(
     system: &Path,
     pipe_name: &[u16],
     log: &mut TrialLog,
-    replay: bool,
+    entry: Entry,
 ) -> Option<(Target, Pipe)> {
-    let Some(target) = focus.and_then(|focus| Target::admitted(focus, program_files, system))
-    else {
-        log.status("target_rejected", None);
-        return None;
-    };
+    let waiting = matches!(entry, Entry::CodexMic);
+    let target = focus
+        .and_then(|focus| Target::admitted(focus, program_files, system))
+        .or_else(|| {
+            if !waiting {
+                log.status("target_rejected", None);
+            }
+            None
+        })?;
     let app = Some(target.app);
-    log.status("target_admitted", app);
+    let begin = entry.begin(target.app)?;
+    if !waiting {
+        log.status("target_admitted", app);
+    }
     let Ok(pipe) = Pipe::listen(pipe_name) else {
-        log.status("no_input_service", app);
+        if !waiting {
+            log.status("no_input_service", app);
+        }
         return None;
     };
-    let begin = if matches!(target.app, App::Codex) {
-        if !replay {
-            log.status("codex_mic_waiting_for_silent_proof", app);
-            return None;
-        }
+    if matches!(entry, Entry::Replay) && matches!(begin, Op::BeginAtKey) {
         log.status("waiting_for_editor_key", app);
-        Op::BeginAtKey
-    } else {
-        Op::Begin
-    };
+    }
     match pipe.send(&target, begin, "") {
         Reply::Applied => {}
         Reply::Rejected => {
@@ -631,7 +665,9 @@ fn open_editor(
             return None;
         }
         Reply::Ended => {
-            log.status("begin_ended", app);
+            if !waiting {
+                log.status("begin_ended", app);
+            }
             return None;
         }
     }
@@ -650,7 +686,9 @@ fn replay_in_editor(
     pipe_name: &[u16],
     log: &mut TrialLog,
 ) {
-    let Some((target, pipe)) = open_editor(focus, program_files, system, pipe_name, log, true) else {
+    let Some((target, pipe)) =
+        open_editor(focus, program_files, system, pipe_name, log, Entry::Replay)
+    else {
         return;
     };
     let app = Some(target.app);
@@ -697,9 +735,15 @@ impl Session {
         pipe_name: &[u16],
         recorder: &Recorder,
         log: &mut TrialLog,
+        entry: Entry,
+        quit: &AtomicBool,
     ) -> Option<Self> {
-        let (target, pipe) = open_editor(focus, program_files, system, pipe_name, log, false)?;
+        let (target, pipe) = open_editor(focus, program_files, system, pipe_name, log, entry)?;
         let app = Some(target.app);
+        if quit.load(Ordering::Acquire) {
+            let _ = pipe.send(&target, Op::Cancel, "");
+            return None;
+        }
         if recorder.start_with_options("", false).is_err() {
             let _ = pipe.send(&target, Op::Cancel, "");
             log.status("mic_start_failed", app);
@@ -900,6 +944,7 @@ fn run_controller(
     mut log: TrialLog,
     program_files: PathBuf,
     system: PathBuf,
+    codex_mic: bool,
 ) -> Result<(), &'static str> {
     let loader_started = Instant::now();
     let ready_at = loop {
@@ -925,19 +970,36 @@ fn run_controller(
     let recorder = Recorder::spawn(Arc::new(AtomicU32::new(0)));
     let mut session: Option<Session> = None;
     log.status("ready", None);
+    if codex_mic {
+        log.status("waiting_for_codex_shortcut", Some(App::Codex));
+    }
     while !quit.load(Ordering::Acquire) {
+        if codex_mic && session.is_none() {
+            session = Session::start(
+                Focus::current(),
+                &program_files,
+                &system,
+                &pipe_name,
+                &recorder,
+                &mut log,
+                Entry::CodexMic,
+                &quit,
+            );
+        }
         match events.recv_timeout(Duration::from_millis(25)) {
             Ok(Control::Toggle(_, pressed) | Control::Replay(_, pressed)) if pressed < ready_at => {
                 continue
             }
             Ok(Control::Replay(focus, _)) => {
-                if session.is_none() {
+                if !codex_mic && session.is_none() {
                     replay_in_editor(focus, &program_files, &system, &pipe_name, &mut log);
                 }
             }
-            Ok(Control::Toggle(focus, _)) => match session.as_mut() {
-                Some(session) => session.stop_capture(&recorder, &mut log),
-                None => {
+            Ok(Control::Toggle(focus, pressed)) => match session.as_mut() {
+                Some(session) if pressed >= session.started => {
+                    session.stop_capture(&recorder, &mut log);
+                }
+                None if !codex_mic => {
                     session = Session::start(
                         focus,
                         &program_files,
@@ -945,15 +1007,21 @@ fn run_controller(
                         &pipe_name,
                         &recorder,
                         &mut log,
+                        Entry::StandardMic,
+                        &quit,
                     );
                 }
+                _ => {}
             },
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if let Some(active) = session.as_mut() {
+            if codex_mic && active.started.elapsed() >= CODEX_SAMPLE_DURATION {
+                active.stop_capture(&recorder, &mut log);
+            }
             if !active.tick(&recorder, &decoder, &mut log) {
-                if active.decoder_busy {
+                if codex_mic || active.decoder_busy {
                     quit.store(true, Ordering::Release);
                 }
                 session.take();
@@ -969,12 +1037,19 @@ fn run_controller(
 
 pub(crate) fn run() -> Result<(), String> {
     let args: Vec<PathBuf> = std::env::args_os().skip(2).map(PathBuf::from).collect();
-    let [profile, runtime, model] = args.as_slice() else {
-        return Err(
-            "Expected a fresh profile, local speech runtime, and local speech model.".into(),
-        );
+    let (paths, codex_mic) = match args.as_slice() {
+        [profile, runtime, model] => ([profile, runtime, model], false),
+        [profile, runtime, model, mode] if mode == Path::new("--codex-mic") => {
+            ([profile, runtime, model], true)
+        }
+        _ => {
+            return Err(
+                "Expected a fresh profile, local speech runtime, and local speech model.".into(),
+            );
+        }
     };
-    if !args.iter().all(|path| local_absolute(path)) {
+    let [profile, runtime, model] = paths;
+    if !paths.iter().all(|path| local_absolute(path)) {
         return Err("Trial paths must be absolute paths on a local drive.".into());
     }
     // Isolate this process and its existing speech worker before either starts accessing Draftr.
@@ -1013,7 +1088,11 @@ pub(crate) fn run() -> Result<(), String> {
 
     let _toggle_key = Hotkey::register(1, 0, VK_F9)?;
     let _quit_key = Hotkey::register(2, MOD_CONTROL | MOD_SHIFT, VK_F9)?;
-    let _replay_key = Hotkey::register(3, MOD_CONTROL | MOD_SHIFT, VK_F8)?;
+    let _replay_key = if codex_mic {
+        None
+    } else {
+        Some(Hotkey::register(3, MOD_CONTROL | MOD_SHIFT, VK_F8)?)
+    };
     log.status("loading_speech", None);
     let decoder = Decoder::spawn(runtime.clone(), model.clone())?;
     let quit = Arc::new(AtomicBool::new(false));
@@ -1031,6 +1110,7 @@ pub(crate) fn run() -> Result<(), String> {
                 log,
                 program_files,
                 system,
+                codex_mic,
             )
         })
         .map_err(|_| "Could not start the live input trial.")?;
@@ -1067,6 +1147,14 @@ pub(crate) fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_mic_can_only_open_from_the_editors_own_shortcut() {
+        assert!(matches!(Entry::CodexMic.begin(App::Codex), Some(Op::BeginAtKey)));
+        assert!(Entry::CodexMic.begin(App::Notepad).is_none());
+        assert!(Entry::StandardMic.begin(App::Codex).is_none());
+        assert!(matches!(Entry::StandardMic.begin(App::Notepad), Some(Op::Begin)));
+    }
 
     #[test]
     fn replay_tests_live_replacement_and_cleanup_without_audio() {
@@ -1132,7 +1220,7 @@ mod tests {
             pipe.write_all(&[0]).unwrap();
         });
         let pipe = Pipe::listen(&wide(OsStr::new(&name))).unwrap();
-        assert_eq!(pipe.exchange(&bytes), Reply::Applied);
+        assert_eq!(pipe.exchange_with_timeout(&bytes, PIPE_TIMEOUT), Reply::Applied);
         drop(pipe);
         client.join().unwrap();
     }
