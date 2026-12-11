@@ -1,5 +1,9 @@
 # Draftr
 
+> [!NOTE]
+> **Windows v1.18.0 verification (December 10, 2026).** Microsoft removed the Defender detection for the submitted v1.18.0 executable. A separate offline scan of the published ZIP and all 23 extracted files found no threats. Draftr was not run for this check.
+> See the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status). The [v1.15.0 warning](https://github.com/Sczitzo/Draftr/releases/tag/v1.15.0) is unchanged.
+
 Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to type with your voice, transcribe audio files, or take meeting notes without inviting a bot. Speech recognition runs on your PC.
 
 [![CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml/badge.svg)](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)
@@ -7,7 +11,7 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#prerequisites)
 
-[Download for Windows](https://github.com/Sczitzo/draftr/releases/latest) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
+[Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
 **Current release** [v1.18.0](https://github.com/Sczitzo/draftr/releases/tag/v1.18.0)
 
@@ -35,17 +39,11 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 > **Platform note:** Draftr is a native Win32/OpenGL desktop application (`eframe` + `cpal` + WASAPI), so it runs directly on Windows rather than inside Linux browser sandboxes such as GitHub Codespaces or Gitpod.
 
-### One-Line PowerShell Quickstart
+### Windows download
 
-Run this single line in Windows PowerShell to download the latest portable Windows release, extract it, and launch `Draftr.exe`:
+Download the Windows ZIP from [v1.18.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
 
-```powershell
-$r = Invoke-RestMethod "https://api.github.com/repos/Sczitzo/draftr/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "*-windows-x64.zip" } | Select-Object -First 1; if (-not $a) { throw "No Windows release archive found." }; $z = "$env:TEMP\$($a.name)"; Invoke-WebRequest $a.browser_download_url -OutFile $z; Expand-Archive $z "$env:LOCALAPPDATA" -Force; Start-Process "$env:LOCALAPPDATA\Draftr\Draftr.exe"
-```
-
-Prefer a manual download? Grab the **`-windows-x64.zip`** archive from the [latest GitHub Release](https://github.com/Sczitzo/draftr/releases/latest), extract the whole folder, and open **`Draftr.exe`**.
-
-### Try It Immediately (Zero Accounts or API Keys)
+### Try it
 
 1. Open **Notepad** (or any text box), hold **Right Ctrl**, and say: *"This is my first dictation."* Release **Right Ctrl** to paste.
 2. **Pre-populated out-of-the-box tools:**
@@ -148,9 +146,23 @@ Hold **Right Ctrl** to speak and release to paste into any Windows app. Switch h
 
 ### File transcription
 
-Drop a recording onto **Transcribe audio file** on **Home**, or click **Open audio file…**. Transcripts stay local and can be copied, sent to **Prompt Lab**, or saved directly to **Meetings**. Supports WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks decoded by Windows Media Foundation.
+On **Home**, select **Audio file**, then **Open audio file…** or drop a recording onto the panel. Draftr supports WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks decoded by Windows Media Foundation. Transcripts stay local. You can copy the transcript, send it to **Prompt Lab**, or save it to **Meetings** or **Scratchpad**.
 
-![Transcribe audio file card on Home with an Open audio file button and drag-and-drop zone.](docs/images/readme/file-transcription.png)
+#### Offline MP3 to Scratchpad in v1.18.0
+
+Draftr transcribed this 13-second sample project update with internet access blocked.
+
+**1. Open the MP3 and wait for Done.**
+
+> We approved the new onboarding checklist. Maya will send a draft by Thursday at noon. Jordan will review it on Friday. The budget stays at $1,200.
+
+![Draftr shows Done and the finished project-check-in.mp3 transcript, with Save to Scratchpad below.](docs/images/readme/draftr-project-check-in-transcript-v1.18.0.webp)
+
+**2. Select Save to Scratchpad.** Draftr opens an editable note with the full transcript and the MP3 file name as its title.
+
+![Scratchpad shows project-check-in.mp3 as a saved note with the full transcript in its editor.](docs/images/readme/draftr-project-check-in-scratchpad-v1.18.0.webp)
+
+[Read the full offline MP3 transcription guide](https://sczitzo.github.io/Draftr/guides/transcribe-mp3-offline.html).
 
 ### Meeting notes
 
