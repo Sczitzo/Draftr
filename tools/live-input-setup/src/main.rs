@@ -12,11 +12,11 @@ use std::{
 };
 
 use windows::{
-    core::{GUID, PCWSTR},
+    core::{s, w, GUID, PCWSTR},
     Win32::{
         Foundation::{
-            LocalFree, BOOL, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-            HLOCAL,
+            FreeLibrary, LocalFree, BOOL, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+            ERROR_SUCCESS, HANDLE, HLOCAL, HWND,
         },
         Security::{
             Authorization::ConvertStringSidToSidW, EqualSid, GetTokenInformation, TokenUser, PSID,
@@ -27,6 +27,7 @@ use windows::{
                 CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
                 COINIT_APARTMENTTHREADED,
             },
+            LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
             Registry::{
                 RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW,
                 RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE,
@@ -38,14 +39,15 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::HKL,
             TextServices::{
-                CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, ITfCategoryMgr,
-                ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD,
-                TF_INPUTPROCESSORPROFILE, TF_IPPMF_ENABLEPROFILE, TF_IPPMF_FORSESSION,
-                TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
+                CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr,
+                ITfCategoryMgr, ITfInputProcessorProfileMgr, ITfInputProcessorProfiles,
+                ITfThreadMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE,
+                TF_IPPMF_FORPROCESS, TF_IPPMF_FORSESSION, TF_PROFILETYPE_INPUTPROCESSOR,
+                TF_PROFILETYPE_KEYBOARDLAYOUT,
             },
             WindowsAndMessaging::{
-                SystemParametersInfoW, SPI_GETTHREADLOCALINPUTSETTINGS,
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                DispatchMessageW, PeekMessageW, SystemParametersInfoW, TranslateMessage, MSG,
+                PM_REMOVE, SPI_GETTHREADLOCALINPUTSETTINGS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
             },
         },
     },
@@ -56,6 +58,10 @@ const PROFILE: GUID = GUID::from_u128(0x9fbc1b29_9af4_46a7_881f_2c77e227e9d0);
 const CLASS_KEY: &str = r"Software\Classes\CLSID\{5FF2BFF0-538C-49D0-B162-8C853F4378F8}";
 const TIP_ROOT: &str = r"Software\Microsoft\CTF\TIP";
 const TIP_KEY: &str = r"Software\Microsoft\CTF\TIP\{5FF2BFF0-538C-49D0-B162-8C853F4378F8}";
+const TRIAL_TIP: &str = concat!(
+    "{5FF2BFF0-538C-49D0-B162-8C853F4378F8}",
+    "{9FBC1B29-9AF4-46A7-881F-2C77E227E9D0}"
+);
 const NAME: &str = "Draftr Live Dictation Trial";
 const LEASE_DURATION: Duration = Duration::from_secs(360);
 
@@ -156,8 +162,9 @@ impl Profile {
         Ok(())
     }
 
-    fn activate(self, manager: &ITfInputProcessorProfileMgr, enable: bool) -> Result<()> {
-        let flags = TF_IPPMF_FORSESSION | if enable { TF_IPPMF_ENABLEPROFILE } else { 0 };
+    fn activate(self, manager: &ITfInputProcessorProfileMgr) -> Result<()> {
+        let _services = ActiveTextServices::start()?;
+        let flags = TF_IPPMF_FORSESSION | TF_IPPMF_FORPROCESS;
         unsafe {
             manager.ActivateProfile(
                 self.kind,
@@ -168,7 +175,14 @@ impl Profile {
                 flags,
             )?;
         }
-        for _ in 0..20 {
+        for _ in 0..40 {
+            unsafe {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
             if Self::active(manager)? == self {
                 return Ok(());
             }
@@ -339,6 +353,55 @@ fn check_identity(expected_sid: &OsStr) -> Result<()> {
     Ok(())
 }
 
+struct ActiveTextServices(ITfThreadMgr);
+
+impl ActiveTextServices {
+    fn start() -> Result<Self> {
+        unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.Activate()?;
+            Ok(Self(manager))
+        }
+    }
+}
+
+impl Drop for ActiveTextServices {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.Deactivate();
+        }
+    }
+}
+
+fn set_trial_enabled(language: u16, enabled: bool) -> Result<()> {
+    // This API changes only the named keyboard profile. It does not set a default.
+    const ILOT_DISABLED: u32 = 0x80;
+    let spec = wide(format!("0x{language:04X}:{TRIAL_TIP}"));
+    unsafe {
+        let input = LoadLibraryExW(
+            w!("input.dll"),
+            HANDLE::default(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )?;
+        let entry = GetProcAddress(input, s!("InstallLayoutOrTip"));
+        let applied = entry.is_some_and(|function| {
+            let install: unsafe extern "system" fn(PCWSTR, u32) -> BOOL =
+                std::mem::transmute(function);
+            install(
+                PCWSTR(spec.as_ptr()),
+                if enabled { 0 } else { ILOT_DISABLED },
+            )
+            .as_bool()
+        });
+        let _ = FreeLibrary(input);
+        if !applied {
+            return Err("Windows did not confirm the change to the trial keyboard choice".into());
+        }
+    }
+    Ok(())
+}
+
 fn require_registration_access() -> Result<()> {
     let mut key = HKEY::default();
     let status = unsafe {
@@ -401,7 +464,7 @@ impl Services {
         }
     }
 
-    fn enter(&self, dll: &Path, journal: &Path) -> Result<()> {
+    fn register(&self, dll: &Path, journal: &Path) -> Result<()> {
         if per_app_input()? {
             return Err(
                 "The trial cannot safely restore separate keyboard profiles for each app".into(),
@@ -451,17 +514,36 @@ impl Services {
                     .RegisterCategory(&CLASS, &GUID_TFCAT_TIP_KEYBOARD, &CLASS)
                     .map_err(|e| format!("RegisterCategory: {e}"))?;
             }
-            if !Self::connect()?.has_keyboard_category()? {
-                return Err("Windows did not confirm the keyboard category".into());
-            }
-            trial.activate(&self.profiles, true)
+            Ok(())
         })();
         if let Err(error) = install {
             self.leave(dll, journal)
                 .map_err(|rollback| format!("{error}; rollback: {rollback}"))?;
             return Err(error);
         }
-        println!("status=trial_profile_active");
+        println!("status=trial_registered");
+        Ok(())
+    }
+
+    fn enable(&self, dll: &Path, journal: &Path) -> Result<()> {
+        if per_app_input()?
+            || !owns_class(dll)?
+            || !tip_registered()?
+            || !self.has_keyboard_category()?
+        {
+            return Err("Windows has not confirmed the temporary input registration".into());
+        }
+        let previous = Profile::from_journal(journal)?;
+        if Profile::active(&self.profiles)? != previous {
+            return Err("The active keyboard profile changed before the trial started".into());
+        }
+        let enable_record = journal.with_extension("enabled");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(enable_record)?;
+        set_trial_enabled(previous.language, true)?;
+        println!("trial_keyboard_choice_available=true");
         Ok(())
     }
 
@@ -475,13 +557,19 @@ impl Services {
             return Err("Trial text service exists without its verified COM registration".into());
         }
         let active = Profile::active(&self.profiles)?;
-        if active == trial {
+        let expected = if active == trial { previous } else { active };
+        let enable_record = journal.with_extension("enabled");
+        if enable_record.try_exists()? {
+            // The enable operation may have partially succeeded even if it returned an error.
+            set_trial_enabled(trial.language, false)?;
+            fs::remove_file(enable_record)?;
+        }
+        if Profile::active(&self.profiles)? != expected {
             if per_app_input()? {
                 return Err("Per-app keyboard settings changed during the trial. The rollback file is still available.".into());
             }
-            previous.activate(&self.profiles, false)?;
+            expected.activate(&self.profiles)?;
         }
-        let expected = if active == trial { previous } else { active };
         if owns_category {
             unsafe {
                 self.categories
@@ -558,7 +646,7 @@ fn run() -> Result<()> {
             if stop.try_exists()? {
                 return Err("There is an existing trial stop marker".into());
             }
-            services.enter(&dll, &journal)?;
+            services.register(&dll, &journal)?;
             let expires = Instant::now() + LEASE_DURATION;
             // Roll back even if an I/O error interrupted the stop-file check.
             let stop_result = (|| -> Result<()> {
@@ -569,6 +657,10 @@ fn run() -> Result<()> {
             })();
             Services::connect()?.leave(&dll, &journal)?;
             stop_result
+        }
+        [command, sid] if command == "enable" => {
+            check_identity(sid)?;
+            services.enable(&dll, &journal)
         }
         [command, sid] if command == "leave" => {
             check_identity(sid)?;
@@ -591,15 +683,39 @@ fn run() -> Result<()> {
             );
             println!("per_app_keyboard_settings={}", per_app_input()?);
             println!("rollback_file_present={}", journal.try_exists()?);
+            println!(
+                "enable_record_present={}",
+                journal.with_extension("enabled").try_exists()?
+            );
             Ok(())
         }
-        _ => Err("Usage: draftr-live-input-setup status | lease SID | leave SID".into()),
+        _ => {
+            Err("Usage: draftr-live-input-setup status | lease SID | enable SID | leave SID".into())
+        }
     }
 }
 
 fn main() {
     if let Err(error) = run() {
         eprintln!("{error}");
+        if matches!(
+            std::env::args_os()
+                .nth(1)
+                .as_deref()
+                .and_then(OsStr::to_str),
+            Some("lease" | "leave")
+        ) {
+            if let Ok(executable) = std::env::current_exe() {
+                let diagnostic = executable.with_file_name("trial-setup-error.txt");
+                if let Ok(mut file) = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(diagnostic)
+                {
+                    let _ = writeln!(file, "{error}");
+                }
+            }
+        }
         std::process::exit(1);
     }
 }
