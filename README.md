@@ -146,9 +146,23 @@ Hold **Right Ctrl** to speak and release to paste into any Windows app. Switch h
 
 ### File transcription
 
-Drop a recording onto **Transcribe audio file** on **Home**, or click **Open audio file…**. Transcripts stay local and can be copied, sent to **Prompt Lab**, or saved directly to **Meetings**. Supports WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks decoded by Windows Media Foundation.
+On **Home**, select **Audio file**, then **Open audio file…** or drop a recording onto the panel. Draftr supports WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks decoded by Windows Media Foundation. Transcripts stay local. You can copy the transcript, send it to **Prompt Lab**, or save it to **Meetings** or **Scratchpad**.
 
-![Transcribe audio file card on Home with an Open audio file button and drag-and-drop zone.](docs/images/readme/file-transcription.png)
+#### Offline MP3 to Scratchpad in v1.18.0
+
+Draftr transcribed this 13-second sample project update with internet access blocked.
+
+**1. Open the MP3 and wait for Done.**
+
+> We approved the new onboarding checklist. Maya will send a draft by Thursday at noon. Jordan will review it on Friday. The budget stays at $1,200.
+
+![Draftr shows Done and the finished project-check-in.mp3 transcript, with Save to Scratchpad below.](docs/images/readme/draftr-project-check-in-transcript-v1.18.0.webp)
+
+**2. Select Save to Scratchpad.** Draftr opens an editable note with the full transcript and the MP3 file name as its title.
+
+![Scratchpad shows project-check-in.mp3 as a saved note with the full transcript in its editor.](docs/images/readme/draftr-project-check-in-scratchpad-v1.18.0.webp)
+
+[Read the full offline MP3 transcription guide](https://sczitzo.github.io/Draftr/guides/transcribe-mp3-offline.html).
 
 ### Meeting notes
 
