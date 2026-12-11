@@ -6945,10 +6945,11 @@ fn run_dictation_pipeline_full(
     }
 
     // 3. Prepare dictation (self-corrections, spoken commands, spoken lists).
-    let mut prepared = crate::formatting::prepare_dictation_with_exclusions(
+    let mut prepared = crate::formatting::prepare_dictation_for_delivery(
         &after_dict,
         &effective_vocab,
         &exclusions,
+        settings.cleanup,
     );
     if prepared.discarded {
         return PipelineOutcome::Discarded;
@@ -7005,7 +7006,9 @@ fn run_dictation_pipeline_full(
 
         let mut used_llm = false;
         if let Some((pc_cleaned, pc_note)) =
-            precleaned.filter(|_| !needs_context && dict_count == 0 && style_prompt_block.is_none())
+            precleaned.filter(|_| {
+                !needs_context && !prepared.self_corrected && dict_count == 0 && style_prompt_block.is_none()
+            })
         {
             current_text = if pc_cleaned.is_empty() {
                 prepared.corrected.clone()
@@ -7238,7 +7241,8 @@ fn clean_transcript_outcome_with_exclusions(
     exclusions: &[String],
     clean: impl FnOnce(&str) -> Result<String, String>,
 ) -> TranscriptResult {
-    let prepared = crate::formatting::prepare_dictation_with_exclusions(raw, vocab, exclusions);
+    let prepared =
+        crate::formatting::prepare_dictation_for_delivery(raw, vocab, exclusions, settings.cleanup);
     if prepared.discarded {
         return TranscriptResult::Discarded;
     }
@@ -10143,6 +10147,41 @@ mod offline_flow {
             |_| panic!("cleanup is off"),
         );
         assert_eq!(scratch_out, "set the port to 3000");
+    }
+
+    #[test]
+    fn cleanup_keeps_the_restarted_schedule_from_a_live_dictation() {
+        let heard = "Let's meet Thursday. Actually, let's meet Friday after two.";
+        let cleanup = Settings { cleanup: true, ..Settings::default() };
+        let plain = Settings { cleanup: false, ..cleanup.clone() };
+
+        let text_delivered = |settings: &Settings, raw| {
+            let (cleaned, _) =
+                clean_transcript(settings, raw, |_| Err("local cleanup model unavailable".into()));
+            if cleaned.is_empty() { raw.to_owned() } else { cleaned }
+        };
+        assert_eq!(text_delivered(&cleanup, heard), "Let's meet Friday after two.");
+        assert_eq!(text_delivered(&plain, heard), heard);
+
+        let live = run_dictation_pipeline(
+            &cleanup, heard, crate::app_tone::TonePreset::Default, Some("Notepad.exe"), None,
+            false, &[], None, None, None, None, Some((heard.into(), String::new())),
+            |_, _, _| Err("local cleanup model unavailable".into()),
+            |_, _, _| panic!("no transform"),
+        );
+        let PipelineOutcome::Deliver { cleaned, .. } = live else { panic!("expected delivery") };
+        assert_eq!(cleaned, "Let's meet Friday after two.");
+
+        for distinct in [
+            "Let's meet Thursday. Actually, let's call Friday after two.",
+            "We can't meet Thursday. Actually, we can't meet Friday.",
+            "Let's meet Thursday. Actually, let's meet Friday too.",
+            "Let's meet Thursday. Actually, let's meet Friday at two as well.",
+            "Let's meet Thursday. Actually, let's meet Thursday after two.",
+            "Quote: \"Let's meet Thursday. Actually, let's meet Friday after two.\"",
+        ] {
+            assert_eq!(text_delivered(&cleanup, distinct), distinct);
+        }
     }
 
     #[test]

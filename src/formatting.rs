@@ -3783,7 +3783,16 @@ pub(crate) fn prepare_dictation_with_exclusions(
     vocabulary: &str,
     excluded_lowercase_targets: &[String],
 ) -> PreparedDictation {
-    let (after_self, self_count) = apply_self_corrections_counted(raw);
+    prepare_dictation_for_delivery(raw, vocabulary, excluded_lowercase_targets, false)
+}
+
+pub(crate) fn prepare_dictation_for_delivery(
+    raw: &str,
+    vocabulary: &str,
+    excluded_lowercase_targets: &[String],
+    resolve_restarted_schedules: bool,
+) -> PreparedDictation {
+    let (after_self, self_count) = apply_self_corrections_counted(raw, resolve_restarted_schedules);
     let self_corrected = self_count > 0;
     let (after_cmds, cmds_changed, discarded, cmd_count) = apply_spoken_commands(&after_self);
     if discarded {
@@ -4854,7 +4863,46 @@ fn is_continuation_starter(w: &str) -> bool {
     )
 }
 
-fn try_apply_one_self_correction(text: &str) -> Option<String> {
+fn restarted_schedule<'a>(
+    text: &'a str,
+    sentence_start: usize,
+    pivot: PivotMatch,
+    after_end: usize,
+    before: &[SpanToken<'_>],
+    after: &[SpanToken<'_>],
+) -> Option<(&'a str, &'a str)> {
+    let (old_day, old_opening) = before.split_last()?;
+    let new_day = after.get(old_opening.len())?;
+    let opening_start = old_opening.first()?.start;
+    let new_opening = &text[pivot.repl_start..new_day.start];
+    let old_opening_text = &text[opening_start..old_day.start];
+    if pivot.kind != PivotKind::Actually
+        || !pivot.has_period_sep
+        || !is_day_word(old_day.text)
+        || !is_day_word(new_day.text)
+        || old_day.text.eq_ignore_ascii_case(new_day.text)
+        || !old_opening_text.trim_end().eq_ignore_ascii_case(new_opening.trim_end())
+        || !old_opening_text.chars().all(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, '\'' | '’'))
+        || !text[sentence_start..opening_start].trim().is_empty()
+        || text[after_end..].starts_with([',', ';', '—'])
+        || after.get(old_opening.len() + 1).is_some_and(|token| {
+            !["at", "after", "before", "around"].iter().any(|word| token.text.eq_ignore_ascii_case(word))
+        })
+    {
+        return None;
+    }
+    let ambiguous = ["not", "never", "both", "either", "neither", "without", "also", "too", "well", "and", "or"];
+    if before.iter().chain(after).any(|token| {
+        let word = token.text.to_ascii_lowercase().replace('’', "'");
+        ambiguous.contains(&word.as_str()) || word.ends_with("n't")
+    }) {
+        return None;
+    }
+    // Reuse the opening from the original sentence so its capitalization survives.
+    Some((&text[..old_day.start], &text[new_day.start..]))
+}
+
+fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) -> Option<String> {
     for caps in SELF_CORRECTION_PIVOT.captures_iter(text) {
         let Some(pivot) = pivot_from_capture(text, &caps) else {
             continue;
@@ -4878,6 +4926,14 @@ fn try_apply_one_self_correction(text: &str) -> Option<String> {
         let after_tokens = tokenize_slice(after_slice, pivot.repl_start);
         if after_tokens.is_empty() {
             continue;
+        }
+
+        if resolve_restarted_schedules {
+            if let Some((prefix, suffix)) =
+                restarted_schedule(text, sent_start, pivot, after_end, &before_tokens, &after_tokens)
+            {
+                return Some([prefix, suffix].concat());
+            }
         }
 
         // For contextual pivots (`actually`, `I mean`, `sorry,`) preceded by a period,
@@ -4954,14 +5010,14 @@ fn try_apply_one_self_correction(text: &str) -> Option<String> {
     None
 }
 
-fn apply_self_corrections_counted(raw: &str) -> (String, u32) {
+fn apply_self_corrections_counted(raw: &str, resolve_restarted_schedules: bool) -> (String, u32) {
     if raw.is_empty() || raw.len() > 2_000_000 || !FAST_PIVOT_HINT.is_match(raw) {
         return (raw.to_owned(), 0);
     }
     let mut current = raw.to_owned();
     let mut count = 0u32;
     for _ in 0..16 {
-        let Some(next) = try_apply_one_self_correction(&current) else {
+        let Some(next) = try_apply_one_self_correction(&current, resolve_restarted_schedules) else {
             break;
         };
         if next == current {
@@ -4981,7 +5037,7 @@ fn apply_self_corrections_counted(raw: &str) -> (String, u32) {
 /// uses, apologies, and incomplete pivots untouched.
 #[allow(dead_code)]
 pub(crate) fn apply_self_corrections(raw: &str) -> String {
-    apply_self_corrections_counted(raw).0
+    apply_self_corrections_counted(raw, false).0
 }
 
 fn is_open_quote_boundary(prev: Option<char>, next: Option<char>) -> bool {
