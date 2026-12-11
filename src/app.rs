@@ -6,6 +6,8 @@
 //! themes, Command Palette (`Ctrl+K`), Spotlight guided tour, `draftr://` deep links, native
 //! floating Lantern pill, system tray close-to-tray lifecycle, and local screenshot/UI checks.
 
+mod lantern_preview;
+
 use crate::call_detect::DetectedCall;
 use crate::cleanup;
 use crate::deeplink::DeepLinkTarget;
@@ -260,6 +262,7 @@ impl Page {
 pub struct LaunchOptions {
     pub ui_check: Option<PathBuf>,
     pub hardware_trial: Option<PathBuf>,
+    pub lantern_preview: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub theme: Option<ThemeId>,
     pub layout: Option<LayoutId>,
@@ -276,6 +279,18 @@ pub struct LaunchOptions {
     pub opened_by_deeplink: bool,
     pub after_update: bool,
     pub check_updates_on_start: bool,
+}
+
+impl LaunchOptions {
+    pub fn is_preview(&self) -> bool {
+        self.screenshot.is_some() || self.ui_check.is_some() || self.lantern_preview.is_some()
+    }
+
+    pub fn preview_profile(&self) -> Option<PathBuf> {
+        self.lantern_preview.clone()
+            .or_else(|| self.ui_check.clone())
+            .or_else(|| self.screenshot.as_ref().map(|file| file.with_extension("profile")))
+    }
 }
 
 #[derive(Clone)]
@@ -731,6 +746,7 @@ pub struct DraftrApp {
     snap_hands_free: bool,
     demo_recording: bool,
     demo_lantern: bool,
+    lantern_preview: Option<lantern_preview::LanternPreview>,
     demo_score_tooltip: bool,
     lantern: lantern::State,
     lantern_animation: bool,
@@ -753,7 +769,7 @@ pub struct DraftrApp {
 impl DraftrApp {
     pub fn new(cc: &eframe::CreationContext<'_>, mut settings: Settings, opts: LaunchOptions) -> Self {
         install_fonts(&cc.egui_ctx);
-        let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
+        let preview = opts.is_preview();
         if opts.screenshot.is_some() {
             settings.theme = ThemeId::AtelierObsidian;
             settings.layout = LayoutId::Sidebar;
@@ -794,11 +810,7 @@ impl DraftrApp {
             }
         }
 
-        let profile = opts
-            .ui_check
-            .clone()
-            .or_else(|| opts.screenshot.as_ref().map(|f| f.with_extension("profile")))
-            .unwrap_or_else(storage::data_dir);
+        let profile = opts.preview_profile().unwrap_or_else(storage::data_dir);
 
         let (core, rx) = Core::new(settings.clone(), preview);
         core.set_ctx(cc.egui_ctx.clone());
@@ -877,7 +889,7 @@ impl DraftrApp {
         };
 
         #[cfg(windows)]
-        let windows_icon = (hwnd != 0 && !opts.demo_lantern).then(|| {
+        let windows_icon = (hwnd != 0 && !opts.demo_lantern && opts.lantern_preview.is_none()).then(|| {
             let mut icon = crate::windows_icon::WindowIcon::new(
                 hwnd,
                 profile.join("theme-icons"),
@@ -1087,9 +1099,21 @@ impl DraftrApp {
             *core.settings.lock().unwrap() = settings.clone();
             cl
         };
-        let local_llm_status = local_llm::supervisor().status();
-        zonos::supervisor().set_idle_unload_secs(settings.local_ai_idle_unload_secs);
-        settings_ui.zonos_supervisor_status = zonos::supervisor().status();
+        let local_llm_status = if opts.lantern_preview.is_some() {
+            local_llm::LocalLlmStatus {
+                runtime_installed: false,
+                running: false,
+                model_id: None,
+                cpu_fallback: false,
+                in_flight: 0,
+                idle_unload_secs: settings.local_ai_idle_unload_secs,
+                last_error: None,
+            }
+        } else {
+            zonos::supervisor().set_idle_unload_secs(settings.local_ai_idle_unload_secs);
+            settings_ui.zonos_supervisor_status = zonos::supervisor().status();
+            local_llm::supervisor().status()
+        };
         settings_ui.zonos_local_voices = if preview {
             Vec::new()
         } else {
@@ -1375,6 +1399,7 @@ impl DraftrApp {
             snap_hands_free: false,
             demo_recording: preview && opts.demo_recording,
             demo_lantern: preview && opts.demo_lantern,
+            lantern_preview: opts.lantern_preview.map(|_| lantern_preview::LanternPreview::default()),
             demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern_state,
             lantern_animation: lantern::animations_enabled(),
@@ -15169,41 +15194,7 @@ impl DraftrApp {
             let anchor = snap.anchor;
             let animated = self.lantern_animation;
             self.lantern.update(&card, t, self.core.level(), animated);
-            let size = self.lantern.size(ctx, work, &card);
-            let action = ctx.show_viewport_immediate(
-                egui::ViewportId::from_hash_of("draftr-lantern"),
-                egui::ViewportBuilder::default()
-                    .with_title(&title)
-                    .with_inner_size(size)
-                    .with_decorations(false)
-                    .with_transparent(true)
-                    .with_always_on_top()
-                    .with_resizable(false)
-                    .with_taskbar(false)
-                    .with_active(false)
-                    .with_visible(false),
-                |ctx, class| {
-                    let pointer_down = ctx.input(|i| i.pointer.primary_down());
-                    if class == egui::ViewportClass::Embedded
-                        || !self.lantern.show_without_focus(
-                            &title,
-                            anchor,
-                            ctx.pixels_per_point(),
-                            recording,
-                            show_reply_card,
-                            t,
-                            animated,
-                            pointer_down,
-                        )
-                    {
-                        return lantern::Action::None;
-                    }
-                    let delay = self.lantern.repaint_delay(recording);
-                    ctx.request_repaint_after(delay);
-                    self.lantern.draw(ctx, &card, t, false)
-                },
-            );
-            ctx.request_repaint_after(self.lantern.repaint_delay(recording));
+            let action = self.lantern.show_recording_viewport(ctx, &card, anchor, t, animated);
             self.handle_lantern_action(action, generation, None, assistant_answer);
         }
     }
@@ -15454,6 +15445,10 @@ impl DraftrApp {
 
 impl eframe::App for DraftrApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.lantern_preview.is_some() {
+            self.render_lantern_preview(ctx);
+            return;
+        }
         if self.demo_lantern {
             let card = lantern::Card {
                 generation: 1,
@@ -15815,6 +15810,9 @@ impl eframe::App for DraftrApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.lantern_preview.is_some() {
+            return;
+        }
         self.flush_all_debounced();
         self.persist();
         self.installer.cancel();
@@ -17727,6 +17725,7 @@ mod close_policy_tests {
             snap_hands_free: false,
             demo_recording: false,
             demo_lantern: false,
+            lantern_preview: None,
             demo_score_tooltip: false,
             lantern: crate::lantern::State::default(),
             lantern_animation: false,

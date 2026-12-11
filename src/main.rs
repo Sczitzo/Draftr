@@ -114,6 +114,14 @@ OPTIONS:
   --settings-section <name>  Open a specific Settings section
   --dictation-only           Start in Dictation Only mode";
 
+fn new_lantern_preview_profile() -> std::io::Result<PathBuf> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = std::env::temp_dir().join(format!("draftr-lantern-preview-{}-{now}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
 fn main() -> eframe::Result<()> {
     let first_arg = std::env::args().nth(1);
     if first_arg.as_deref() == Some("--speech-worker") {
@@ -176,6 +184,10 @@ fn main() -> eframe::Result<()> {
                 }
                 opts.hardware_trial = Some(directory);
             }
+            "--ux-preview" => opts.lantern_preview = Some(new_lantern_preview_profile().unwrap_or_else(|error| {
+                eprintln!("Could not create the isolated Lantern preview profile: {error}");
+                std::process::exit(1);
+            })),
             "--dashboard-check" | "--ui-check" => {
                 let Some(directory) = args.next() else { return Ok(()) };
                 opts.ui_check = Some(PathBuf::from(directory));
@@ -222,7 +234,7 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
-    let preview = opts.screenshot.is_some() || opts.ui_check.is_some();
+    let preview = opts.is_preview();
     if !preview {
         // When deep links are disabled and Draftr is already running, exit silently
         // before calling `single_instance()` so a disabled deep link cannot even pop
@@ -260,9 +272,7 @@ fn main() -> eframe::Result<()> {
         updater::cleanup_update_files();
     }
     opts.after_update = after_update_pid.is_some();
-    let report_profile = opts.ui_check.clone()
-        .or_else(|| opts.screenshot.as_ref().map(|file| file.with_extension("profile")))
-        .unwrap_or_else(storage::data_dir);
+    let report_profile = opts.preview_profile().unwrap_or_else(storage::data_dir);
     diagnostics::install_crash_report(&report_profile);
     if !preview {
         opts.launch_target = winput::capture_target();
@@ -294,7 +304,9 @@ fn main() -> eframe::Result<()> {
     } else {
         opts.layout.unwrap_or(settings.layout)
     };
-    let size = if opts.demo_lantern {
+    let size = if opts.lantern_preview.is_some() {
+        [510.0, 350.0]
+    } else if opts.demo_lantern {
         if opts.theme.unwrap_or(settings.theme).is_textured() {
             [lantern::WIDTH + 64.0, 247.0 + 64.0]
         } else {
@@ -307,15 +319,23 @@ fn main() -> eframe::Result<()> {
     } else {
         layout.default_inner_size()
     };
-    let min_size = if settings.dictation_only {
+    let min_size = if opts.lantern_preview.is_some() {
+        [400.0, 330.0]
+    } else if settings.dictation_only {
         [480.0, 560.0]
     } else {
         layout.min_inner_size()
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(if opts.hardware_trial.is_some() { "Draftr Trial" } else { "Draftr" })
-        .with_app_id("draftr")
+        .with_title(if opts.lantern_preview.is_some() {
+            "Draftr - Lantern Comparison"
+        } else if opts.hardware_trial.is_some() {
+            "Draftr Trial"
+        } else {
+            "Draftr"
+        })
+        .with_app_id(if opts.lantern_preview.is_some() { "draftr-lantern-preview" } else { "draftr" })
         .with_inner_size(size)
         .with_min_inner_size(min_size)
         .with_icon(mark::window_icon(opts.theme.unwrap_or(settings.theme)));
@@ -328,7 +348,7 @@ fn main() -> eframe::Result<()> {
     if opts.hardware_trial.is_some() || start_minimized {
         viewport = viewport.with_active(false);
     }
-    if preview {
+    if preview && opts.lantern_preview.is_none() {
         viewport = viewport.with_active(false);
         if opts.demo_lantern {
             viewport = viewport.with_decorations(false).with_resizable(false)
@@ -340,6 +360,7 @@ fn main() -> eframe::Result<()> {
         }
     }
     let native = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    let lantern_preview = opts.lantern_preview.is_some();
     let result = eframe::run_native(
         "Draftr",
         native,
@@ -355,6 +376,10 @@ fn main() -> eframe::Result<()> {
             &report_profile,
             &format!("Draftr could not start or run the desktop window: {err}"),
         );
+    }
+    if lantern_preview && result.is_ok() {
+        // A crash report, if any, stays in the isolated directory.
+        let _ = std::fs::remove_dir(&report_profile);
     }
     result
 }

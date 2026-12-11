@@ -7,6 +7,9 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
+mod edge_bounce;
+mod edge_preview;
+
 pub const WIDTH: f32 = 380.0;
 pub const MAX_RECOVERY_STACK: usize = 3;
 pub const SAMPLE_TEXT: &str = "Let's ship the release notes right after lunch, and remind Alex to verify the Windows installer before we tag v1.12.";
@@ -200,6 +203,7 @@ pub struct State {
     last_frame: Option<f64>,
     height: f32,
     avoid: Avoidance,
+    edge_preview: Option<edge_preview::EdgePreview>,
     style: LanternStyle,
     anim: VoiceAnimState,
     animated: bool,
@@ -342,6 +346,60 @@ impl State {
             .map_or(0.016, |last| (t - last).clamp(0.0, 0.05)) as f32;
         self.energy = smooth_voice(self.energy, &self.levels, elapsed);
         self.anim.step(self.style, self.energy, elapsed, animated);
+    }
+
+    pub fn set_edge_preview(&mut self, enabled: bool) {
+        if enabled {
+            self.edge_preview.get_or_insert_with(edge_preview::EdgePreview::default);
+        } else {
+            self.edge_preview = None;
+        }
+    }
+
+    pub fn show_recording_viewport(
+        &mut self,
+        ctx: &egui::Context,
+        card: &Card<'_>,
+        anchor: isize,
+        t: f64,
+        animated: bool,
+    ) -> Action {
+        let title = self.window_title();
+        let work = work_area_size(ctx, anchor);
+        let size = self.edge_preview.as_ref().map(|preview| preview.size(work))
+            .unwrap_or_else(|| self.size(ctx, work, card));
+        let action = ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("draftr-lantern"),
+            egui::ViewportBuilder::default()
+                .with_title(&title)
+                .with_inner_size(size)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_always_on_top()
+                .with_resizable(false)
+                .with_taskbar(false)
+                .with_active(false)
+                .with_visible(false),
+            |ctx, class| {
+                let pointer_down = ctx.input(|i| i.pointer.primary_down());
+                if class == egui::ViewportClass::Embedded
+                    || !self.show_without_focus(
+                        &title, anchor, ctx.pixels_per_point(), card.recording,
+                        card.recovery, t, animated, pointer_down,
+                    )
+                {
+                    return Action::None;
+                }
+                ctx.request_repaint_after(self.repaint_delay(card.recording));
+                if self.edge_preview.is_some() {
+                    self.draw_edge_preview(ctx, t)
+                } else {
+                    self.draw(ctx, card, t, false)
+                }
+            },
+        );
+        ctx.request_repaint_after(self.repaint_delay(card.recording));
+        action
     }
 
     pub fn size(&mut self, ctx: &egui::Context, work: egui::Vec2, card: &Card<'_>) -> egui::Vec2 {
@@ -831,6 +889,7 @@ impl State {
                 _anchor,
                 _scale,
                 &mut self.avoid,
+                self.edge_preview.as_mut(),
                 _recording,
                 _recovery,
                 _t,
@@ -1385,16 +1444,27 @@ fn draw_card_surface(
     dent: Option<EdgeDent>,
     pal: &LanternPalette,
 ) -> Option<Vec<Pos2>> {
+    draw_card_surface_with_limit(painter, rect, dent, pal, CARD_RADIUS, max_dent_for_rect(rect))
+}
+
+fn draw_card_surface_with_limit(
+    painter: &egui::Painter,
+    rect: Rect,
+    dent: Option<EdgeDent>,
+    pal: &LanternPalette,
+    radius: f32,
+    max_depth: f32,
+) -> Option<Vec<Pos2>> {
     let Some(dent) = dent else {
-        painter.rect_filled(rect, CARD_RADIUS, pal.bg);
-        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+        painter.rect_filled(rect, radius, pal.bg);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
         return None;
     };
-    let points = deformed_rounded_rect_points(rect, CARD_RADIUS, dent);
+    let points = deformed_rounded_rect_points_with_limit(rect, radius, dent, max_depth);
     let triangles = triangulate_simple_polygon(&points);
     if points.len() < 3 || triangles.is_empty() {
-        painter.rect_filled(rect, CARD_RADIUS, pal.bg);
-        painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+        painter.rect_filled(rect, radius, pal.bg);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
         return None;
     }
     let mut mesh = egui::Mesh::default();
@@ -1477,10 +1547,16 @@ fn triangulate_simple_polygon(points: &[Pos2]) -> Vec<[u32; 3]> {
     tris
 }
 
+#[cfg(test)]
 fn deformed_rounded_rect_points(rect: Rect, radius: f32, dent: EdgeDent) -> Vec<Pos2> {
+    deformed_rounded_rect_points_with_limit(rect, radius, dent, max_dent_for_rect(rect))
+}
+
+fn deformed_rounded_rect_points_with_limit(
+    rect: Rect, radius: f32, dent: EdgeDent, max_depth: f32,
+) -> Vec<Pos2> {
     let half = rect.size() * 0.5;
     let r = radius.min(half.x).min(half.y).max(0.0);
-    let max_depth = max_dent_for_rect(rect);
     let depth = dent.depth.clamp(0.0, max_depth);
     let mut raw: Vec<(Pos2, Vec2)> = Vec::with_capacity(96);
 
@@ -1709,7 +1785,7 @@ fn protected_window(
     scale: f32,
 ) -> Option<windows_sys::Win32::Foundation::HWND> {
     let mut avoid = Avoidance::default();
-    protected_window_with_avoidance(title, anchor, scale, &mut avoid, false, false, 0.0, false, false)
+    protected_window_with_avoidance(title, anchor, scale, &mut avoid, None, false, false, 0.0, false, false)
         .map(|(hwnd, _)| hwnd)
 }
 
@@ -1720,6 +1796,7 @@ fn protected_window_with_avoidance(
     anchor: isize,
     scale: f32,
     avoid: &mut Avoidance,
+    edge_preview: Option<&mut edge_preview::EdgePreview>,
     recording: bool,
     recovery: bool,
     t: f64,
@@ -1805,17 +1882,17 @@ fn protected_window_with_avoidance(
         } else {
             None
         };
-        let target_logical = avoid.step_interactive(
-            work_logical,
-            card_logical,
-            scale,
-            cursor_logical,
-            recording,
-            recovery,
-            t,
-            animated,
-            pointer_down,
-        );
+        let target_logical = if let Some(preview) = edge_preview {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+            let primary = if GetSystemMetrics(SM_SWAPBUTTON) == 0 { VK_LBUTTON } else { VK_RBUTTON };
+            let primary_down = GetAsyncKeyState(primary as i32) < 0;
+            preview.place(work_logical, card_logical, scale, cursor_logical, t, animated, primary_down)
+        } else {
+            avoid.step_interactive(
+                work_logical, card_logical, scale, cursor_logical, recording, recovery,
+                t, animated, pointer_down,
+            )
+        };
         let max_x = (work.right - width).max(work.left);
         let max_y = (work.bottom - height).max(work.top);
         let x = (target_logical.x * scale).round().clamp(work.left as f32, max_x as f32) as i32;
