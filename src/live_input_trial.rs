@@ -495,17 +495,22 @@ impl Pipe {
 
 struct Discovery {
     path: PathBuf,
+    name: String,
     contents: String,
 }
 
 impl Discovery {
-    fn create(path: PathBuf) -> Result<Self, String> {
+    fn create(path: PathBuf, shortcut: Option<(u32, u32)>) -> Result<Self, String> {
         let mut random = [0_u8; 16];
         SystemRandom::new()
             .fill(&mut random)
             .map_err(|_| "Could not create a private pipe name.".to_owned())?;
         let token: String = random.iter().map(|value| format!("{value:02x}")).collect();
-        let contents = format!("{PIPE_PREFIX}{token}\n");
+        let name = format!("{PIPE_PREFIX}{token}");
+        let mut contents = format!("{name}\n");
+        if let Some((key, modifiers)) = shortcut {
+            contents.push_str(&format!("{key}:{modifiers}\n"));
+        }
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -513,11 +518,11 @@ impl Discovery {
             .map_err(|_| "Could not create the trial's pipe discovery file.".to_owned())?;
         file.write_all(contents.as_bytes())
             .map_err(|_| "Could not write the trial's pipe discovery file.".to_owned())?;
-        Ok(Self { path, contents })
+        Ok(Self { path, name, contents })
     }
 
     fn pipe_name(&self) -> Vec<u16> {
-        wide(OsStr::new(self.contents.trim_end()))
+        wide(OsStr::new(&self.name))
     }
 }
 
@@ -1035,12 +1040,29 @@ fn run_controller(
     Ok(())
 }
 
+fn saved_cleanup_shortcut(profile: &Path) -> Result<(u32, u32), String> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        clean_hotkey: Option<String>,
+    }
+    let data = fs::read(profile.join("Draftr").join("settings.json"))
+        .map_err(|_| "The installed Draftr settings could not be read.".to_owned())?;
+    let config: Config = serde_json::from_slice(&data)
+        .map_err(|_| "The installed Draftr settings could not be parsed.".to_owned())?;
+    config.clean_hotkey.as_deref()
+        .and_then(crate::winput::registered_keyboard_shortcut)
+        .ok_or_else(|| "The saved cleanup shortcut is not a Windows keyboard combination.".to_owned())
+}
+
 pub(crate) fn run() -> Result<(), String> {
     let args: Vec<PathBuf> = std::env::args_os().skip(2).map(PathBuf::from).collect();
-    let (paths, codex_mic) = match args.as_slice() {
-        [profile, runtime, model] => ([profile, runtime, model], false),
+    let (paths, codex_mic, use_saved) = match args.as_slice() {
+        [profile, runtime, model] => ([profile, runtime, model], false, false),
         [profile, runtime, model, mode] if mode == Path::new("--codex-mic") => {
-            ([profile, runtime, model], true)
+            ([profile, runtime, model], true, false)
+        }
+        [profile, runtime, model, mode] if mode == Path::new("--codex-saved-shortcut") => {
+            ([profile, runtime, model], false, true)
         }
         _ => {
             return Err(
@@ -1052,6 +1074,20 @@ pub(crate) fn run() -> Result<(), String> {
     if !paths.iter().all(|path| local_absolute(path)) {
         return Err("Trial paths must be absolute paths on a local drive.".into());
     }
+    let shortcut = if use_saved {
+        let app_data = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .ok_or("Could not find the installed Draftr settings.")?;
+        let (key, modifiers) = saved_cleanup_shortcut(&app_data)?;
+        // Check that the installed app or a different application does not
+        // already own the key. Release it immediately for the Codex editor.
+        let claim = Hotkey::register(4, modifiers, key as u16)
+            .map_err(|_| "The saved cleanup shortcut is still in use.".to_owned())?;
+        drop(claim);
+        Some((key, modifiers))
+    } else {
+        None
+    };
     // Isolate this process and its existing speech worker before either starts accessing Draftr.
     std::env::set_var("APPDATA", profile);
     std::env::set_var("LOCALAPPDATA", profile);
@@ -1064,7 +1100,7 @@ pub(crate) fn run() -> Result<(), String> {
     let parent = executable
         .parent()
         .ok_or("Could not locate the trial executable directory.")?;
-    let discovery = Discovery::create(parent.join("live-input-pipe.txt"))?;
+    let discovery = Discovery::create(parent.join("live-input-pipe.txt"), shortcut)?;
     let mut log = TrialLog {
         file: File::create(profile.join("trial.log"))
             .map_err(|_| "Could not open the trial log.")?,
@@ -1154,6 +1190,26 @@ mod tests {
         assert!(Entry::CodexMic.begin(App::Notepad).is_none());
         assert!(Entry::StandardMic.begin(App::Codex).is_none());
         assert!(matches!(Entry::StandardMic.begin(App::Notepad), Some(Op::Begin)));
+    }
+
+    #[test]
+    fn configured_editor_chord_uses_the_apps_existing_shortcut_parser() {
+        let directory = std::env::temp_dir().join(format!(
+            "draftr-configured-editor-test-{}",
+            std::process::id()
+        ));
+        let profile = directory.join("Draftr");
+        fs::create_dir_all(&profile).unwrap();
+        let settings = profile.join("settings.json");
+        fs::write(&settings, br#"{"clean_hotkey":"ctrl+arrow_down"}"#).unwrap();
+        let clean = saved_cleanup_shortcut(&directory);
+        fs::write(&settings, br#"{"clean_hotkey":"RightCtrl"}"#).unwrap();
+        let legacy = saved_cleanup_shortcut(&directory);
+        fs::remove_file(settings).unwrap();
+        fs::remove_dir(profile).unwrap();
+        fs::remove_dir(directory).unwrap();
+        assert_eq!(clean, Ok((0x28, 2)));
+        assert!(legacy.is_err());
     }
 
     #[test]

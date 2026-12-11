@@ -5,7 +5,7 @@ mod editor;
 mod protocol;
 
 use editor::{FocusSink, Session, Ticket, APPLIED, ENDED, REJECTED};
-use protocol::{decode, pipe_name, Command, MAX_FRAME};
+use protocol::{decode, discovery, Command, Shortcut, MAX_FRAME};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -39,14 +39,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO,
 };
 
-const CLASS_ID: GUID = GUID::from_u128(0x70d5f234_2adf_4cbe_8cfd_8ca859afac20);
+const CLASS_ID: GUID = GUID::from_u128(0x366ef8f0_18a3_4ab6_b63b_21846a82cfc7);
 const CONTROLLER_EXE: &str = "Draftr Live Input Trial.exe";
 const CONFIG_FILE: &str = "live-input-pipe.txt";
 const ACTIVATION_PROBE: &str = "live-input-activation-probe.txt";
 const RETRY_INTERVAL: Duration = Duration::from_millis(150);
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
 const PROBE_KEY_ID: GUID = GUID::from_u128(0xb2cd05d3_a552_4e66_b50d_02d96faa9012);
-const PROBE_KEY: TF_PRESERVEDKEY = TF_PRESERVEDKEY { uVKey: 0x77, uModifiers: 0 }; // F8
 static MODULE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static SERVER_LOCKS: AtomicUsize = AtomicUsize::new(0);
@@ -219,23 +218,12 @@ impl Processor_Impl {
             let _ = unsafe { source.UnadviseSink(cookie) };
             return Err(Error::from_win32());
         }
-        let key_hook = if supported_editor() == Some(EditorKind::Codex) {
-            match KeyHook::register(manager, client_id, timer) {
-                Ok(hook) => Some(hook),
-                Err(error) => {
-                    let _ = unsafe { KillTimer(HWND::default(), timer) };
-                    let _ = unsafe { source.UnadviseSink(cookie) };
-                    return Err(error);
-                }
-            }
-        } else {
-            None
-        };
         ENDPOINTS.with(|slots| {
             slots.borrow_mut().insert(
                 timer,
                 Rc::new(RefCell::new(Endpoint {
                     manager: manager.clone(),
+                    timer,
                     cookie,
                     source,
                     client_id,
@@ -244,7 +232,7 @@ impl Processor_Impl {
                     next_connection: Instant::now(),
                     session,
                     connection: None,
-                    _key_hook: key_hook,
+                    key_hook: None,
                 })),
             );
         });
@@ -283,22 +271,33 @@ unsafe extern "system" fn timer_tick(_: HWND, _: u32, id: usize, _: u32) {
 struct KeyHook {
     keys: ITfKeystrokeMgr,
     client_id: u32,
+    key: TF_PRESERVEDKEY,
+    shortcut: Shortcut,
 }
 
 impl KeyHook {
-    fn register(manager: &ITfThreadMgr, client_id: u32, timer: usize) -> Result<Self> {
+    fn register(
+        manager: &ITfThreadMgr,
+        client_id: u32,
+        timer: usize,
+        shortcut: Shortcut,
+    ) -> Result<Self> {
         let keys: ITfKeystrokeMgr = manager.cast()?;
         let sink: ITfKeyEventSink = KeySink(timer).into();
+        let key = TF_PRESERVEDKEY {
+            uVKey: shortcut.key,
+            uModifiers: shortcut.modifiers,
+        };
         // SAFETY: TSF owns a reference to the sink until it is unadvised.
         unsafe {
             keys.AdviseKeyEventSink(client_id, &sink, true)?;
-            if let Err(error) = keys.PreserveKey(client_id, &PROBE_KEY_ID, &PROBE_KEY, &[]) {
+            if let Err(error) = keys.PreserveKey(client_id, &PROBE_KEY_ID, &key, &[]) {
                 let _ = keys.UnadviseKeyEventSink(client_id);
                 return Err(error);
             }
         }
         mark_activation("key-hook-ready");
-        Ok(Self { keys, client_id })
+        Ok(Self { keys, client_id, key, shortcut })
     }
 }
 
@@ -306,7 +305,7 @@ impl Drop for KeyHook {
     fn drop(&mut self) {
         // SAFETY: This hook owns this registration and uses it on the same TSF thread.
         unsafe {
-            let _ = self.keys.UnpreserveKey(&PROBE_KEY_ID, &PROBE_KEY);
+            let _ = self.keys.UnpreserveKey(&PROBE_KEY_ID, &self.key);
             let _ = self.keys.UnadviseKeyEventSink(self.client_id);
         }
     }
@@ -357,6 +356,7 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
 
 struct Endpoint {
     manager: ITfThreadMgr,
+    timer: usize,
     source: ITfSource,
     cookie: u32,
     client_id: u32,
@@ -365,7 +365,7 @@ struct Endpoint {
     next_connection: Instant,
     session: Rc<Session>,
     connection: Option<Connection>,
-    _key_hook: Option<KeyHook>,
+    key_hook: Option<KeyHook>,
 }
 
 impl Drop for Endpoint {
@@ -422,7 +422,7 @@ impl Endpoint {
         }
     }
 
-    fn connect(&self, window: ForegroundTarget) -> Option<Connection> {
+    fn connect(&mut self, window: ForegroundTarget) -> Option<Connection> {
         let mut config = String::new();
         File::open(&self.config)
             .ok()?
@@ -432,7 +432,7 @@ impl Endpoint {
         if config.len() == 160 {
             return None;
         }
-        let name = pipe_name(&config)?;
+        let (name, shortcut) = discovery(&config)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -444,6 +444,15 @@ impl Endpoint {
             return None;
         }
         unsafe { SetNamedPipeHandleState(handle, Some(&PIPE_NOWAIT), None, None) }.ok()?;
+        if supported_editor() == Some(EditorKind::Codex)
+            && self.key_hook.as_ref().map(|hook| hook.shortcut) != Some(shortcut)
+        {
+            self.key_hook = None;
+            self.key_hook = KeyHook::register(&self.manager, self.client_id, self.timer, shortcut)
+                .inspect_err(|_| mark_activation("key-hook-failed"))
+                .ok();
+            self.key_hook.as_ref()?;
+        }
         Some(Connection {
             file,
             window,

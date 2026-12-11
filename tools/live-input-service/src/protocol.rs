@@ -3,6 +3,39 @@ pub const MAX_TEXT: usize = 32_768;
 pub const MAX_FRAME: usize = HEADER + MAX_TEXT;
 const PIPE_PREFIX: &str = r"\\.\pipe\Draftr.LiveInput.Trial.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    pub key: u32,
+    pub modifiers: u32,
+}
+
+impl Shortcut {
+    pub const F8: Self = Self { key: 0x77, modifiers: 0 };
+
+    fn parse(input: &str) -> Option<Self> {
+        let (key, modifiers) = input.split_once(':')?;
+        let key: u32 = key.parse().ok()?;
+        let modifiers: u32 = modifiers.parse().ok()?;
+        let function = (0x70..=0x87).contains(&key) && key != 0x7b;
+        let modified = modifiers != 0
+            && matches!(key, 0x08 | 0x0d | 0x20..=0x28 | 0x2d..=0x2e | 0x30..=0x39 | 0x41..=0x5a);
+        if modifiers > 7 || !(function || modified) || matches!((key, modifiers), (0x73, 1) | (0x2e, 3)) {
+            return None;
+        }
+        Some(Self { key, modifiers })
+    }
+}
+
+pub fn discovery(input: &str) -> Option<(&str, Shortcut)> {
+    let mut lines = input.trim_end().lines();
+    let pipe = pipe_name(lines.next()?)?;
+    let key = match lines.next() {
+        Some(shortcut) => Shortcut::parse(shortcut)?,
+        None => Shortcut::F8,
+    };
+    lines.next().is_none().then_some((pipe, key))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Begin,
@@ -55,6 +88,19 @@ pub fn decode(buffer: &[u8]) -> Result<Option<Command>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_accepts_the_saved_ctrl_down_chord_and_rejects_invalid_keys() {
+        let pipe = r"\\.\pipe\Draftr.LiveInput.Trial.sample";
+        assert_eq!(
+            discovery(&format!("{pipe}\n40:2\n")),
+            Some((pipe, Shortcut { key: 0x28, modifiers: 2 }))
+        );
+        assert_eq!(discovery(pipe), Some((pipe, Shortcut::F8)));
+        for key in ["40:8", "17:0", "123:0", "46:3", "115:1", "40:2\n17:0"] {
+            assert_eq!(discovery(&format!("{pipe}\n{key}\n")), None, "{key}");
+        }
+    }
 
     #[test]
     fn preview_begin_requires_a_preserved_key_and_an_empty_frame() {

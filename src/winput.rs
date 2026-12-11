@@ -206,6 +206,14 @@ fn binding(value: &str) -> Option<Binding> {
     Some(Binding::Registered { modifiers, key })
 }
 
+#[cfg(windows)]
+pub(crate) fn registered_keyboard_shortcut(value: &str) -> Option<(u32, u32)> {
+    match binding(value)? {
+        Binding::Registered { modifiers, key } => Some((key, modifiers)),
+        _ => None,
+    }
+}
+
 type Assessment = (&'static str, &'static str);
 
 fn usage_check(value: &str, parsed: Binding) -> Assessment {
