@@ -15203,6 +15203,7 @@ impl DraftrApp {
             let anchor = snap.anchor;
             let animated = self.lantern_animation;
             self.lantern.update(&card, t, self.core.level(), animated);
+            self.lantern.use_regular_recording_design(&card, is_assistant_live, self.settings.live_preview);
             let action = self.lantern.show_recording_viewport(ctx, &card, anchor, t, animated);
             self.handle_lantern_action(action, generation, None, assistant_answer);
         }

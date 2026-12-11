@@ -93,7 +93,7 @@ impl DraftrApp {
             let t = ctx.input(|i| i.time);
             let animated = lantern::animations_enabled();
             self.lantern.update(&card, t, 0.09, animated);
-            self.lantern.set_edge_preview(preview.edge_bounce);
+            self.lantern.set_edge_bounce(preview.edge_bounce);
             if settings_toggle {
                 self.lantern.toggle_edge_settings();
             }

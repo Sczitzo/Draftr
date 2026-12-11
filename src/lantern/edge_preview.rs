@@ -1,11 +1,12 @@
 use super::{
     edge_bounce::EdgeBounce, egui, pos2, vec2, Align2, FontId, LanternPalette, Pos2, Rect, State,
-    Stroke, Vec2,
+    Stroke, Vec2, Card, Color32,
 };
 
 const WIDTH: f32 = 252.0;
 const HEADER: f32 = 64.0;
 const CARD_HEIGHT: f32 = 112.0;
+const TRANSCRIPT_HEIGHT: f32 = 72.0;
 
 pub(super) struct EdgePreview {
     position: Option<Pos2>,
@@ -13,6 +14,7 @@ pub(super) struct EdgePreview {
     motion: EdgeBounce,
     settings_open: bool,
     motion_enabled: bool,
+    pub(super) show_transcript: bool,
     start_drag: Option<Vec2>,
     drag_offset: Option<Vec2>,
 }
@@ -25,6 +27,7 @@ impl Default for EdgePreview {
             motion: EdgeBounce::default(),
             settings_open: false,
             motion_enabled: true,
+            show_transcript: false,
             start_drag: None,
             drag_offset: None,
         }
@@ -33,7 +36,9 @@ impl Default for EdgePreview {
 
 impl EdgePreview {
     pub(super) fn size(&self, work: Vec2) -> Vec2 {
-        vec2(WIDTH.min(work.x.max(1.0)), CARD_HEIGHT.min(work.y.max(1.0)))
+        // Keep the hit area steady when new words arrive so motion and drag stay continuous.
+        let transcript_height = if self.show_transcript { TRANSCRIPT_HEIGHT } else { 0.0 };
+        vec2(WIDTH.min(work.x.max(1.0)), (CARD_HEIGHT + transcript_height).min(work.y.max(1.0)))
     }
 
     pub(super) fn place(
@@ -122,12 +127,16 @@ impl State {
             .map(|preview| &mut preview.motion_enabled)
     }
 
-    pub(super) fn draw_edge_preview(&mut self, ctx: &egui::Context, t: f64) -> super::Action {
+    pub(super) fn draw_edge_card(&mut self, ctx: &egui::Context, card: &Card<'_>, t: f64) -> super::Action {
         let preview = self
             .edge_preview
             .as_mut()
             .expect("Edge Bounce preview state");
         let pal = LanternPalette::resolve(self.theme_palette, self.high_contrast);
+        let mut voice = pal.voice_palette(self.theme_palette, self.high_contrast);
+        if !self.high_contrast {
+            voice.accent = self.theme_palette.map_or(Color32::from_rgb(252, 127, 126), |theme| theme.rec);
+        }
         let mut action = super::Action::None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -167,15 +176,26 @@ impl State {
                         self.energy,
                         t as f32,
                         self.animated,
-                        &pal.voice_palette(self.theme_palette, self.high_contrast),
+                        &voice,
                     );
+                    let show_caption = !self.demo_mode
+                        && matches!(card.caption, "Preview paused" | "Tap hotkey to finish");
                     painter.text(
-                        header_center + vec2(-21.0, 0.0),
+                        header_center + vec2(-21.0, if show_caption { -8.0 } else { 0.0 }),
                         Align2::LEFT_CENTER,
-                        "Listening",
+                        card.status,
                         FontId::proportional(16.0),
                         pal.text,
                     );
+                    if show_caption {
+                        painter.text(
+                            header_center + vec2(-21.0, 11.0),
+                            Align2::LEFT_CENTER,
+                            card.caption,
+                            FontId::proportional(12.0),
+                            pal.muted,
+                        );
+                    }
                 }
                 painter.hline(
                     rect.left() + 14.0..=rect.right() - 14.0,
@@ -227,18 +247,41 @@ impl State {
                 ));
                 painter.circle_stroke(gear_center, 3.0, Stroke::new(1.5_f32, pal.text));
 
-                let stop = icon_button(ui, stop_center, "Stop sample", egui::Sense::click());
+                let stop_label = if self.demo_mode { "Stop sample" } else { "Cancel recording" };
+                let stop = icon_button(ui, stop_center, stop_label, egui::Sense::click());
                 if stop.hovered() || stop.has_focus() {
                     painter.circle_filled(stop_center, 15.0, pal.chip_bg);
                 }
                 painter.rect_stroke(
                     Rect::from_center_size(stop_center, Vec2::splat(11.0)),
                     2,
-                    Stroke::new(1.6_f32, pal.text),
+                    Stroke::new(1.6_f32, voice.accent),
                     egui::StrokeKind::Inside,
                 );
-                if stop.clicked() {
+                if (self.demo_mode && stop.clicked())
+                    || super::clicked_cancel_for_recording(ctx, ui, &stop, card.generation)
+                {
                     action = super::Action::Cancel;
+                }
+                if preview.show_transcript && !card.text.is_empty() && !preview.settings_open
+                    && rect.bottom() > rect.top() + CARD_HEIGHT + 9.0
+                {
+                    let top = rect.top() + CARD_HEIGHT - 2.0;
+                    painter.hline(rect.left() + 14.0..=rect.right() - 14.0, top, Stroke::new(1.0, pal.border));
+                    let body = Rect::from_min_max(
+                        pos2(rect.left() + 14.0, top + 6.0),
+                        pos2(rect.right() - 14.0, rect.bottom() - 6.0),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                        ui.set_clip_rect(body);
+                        ui.set_height(body.height());
+                        egui::ScrollArea::vertical().id_salt(("edge-lantern-text", card.generation))
+                            .max_height(body.height()).stick_to_bottom(true).auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let text = egui::RichText::new(card.text).font(super::transcript_font()).color(pal.text);
+                                ui.add(egui::Label::new(text).wrap().selectable(false));
+                            });
+                    });
                 }
             });
         action

@@ -36,6 +36,32 @@ pub enum Action {
     Dismiss,
 }
 
+fn clicked_cancel_for_recording(
+    ctx: &egui::Context,
+    ui: &egui::Ui,
+    response: &egui::Response,
+    generation: u64,
+) -> bool {
+    let (pressed, released) = ui.input(|input| {
+        let pressed = input.events.iter().any(|event| matches!(event,
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+                if response.rect.contains(*pos)));
+        (pressed, input.pointer.button_released(egui::PointerButton::Primary))
+    });
+    let key = response.id.with("recording-at-press");
+    let clicked = response.clicked_by(egui::PointerButton::Primary);
+    ctx.data_mut(|data| {
+        if pressed {
+            data.insert_temp(key, generation);
+        }
+        let clicked_this_recording = clicked && data.get_temp::<u64>(key) == Some(generation);
+        if released {
+            data.remove::<u64>(key);
+        }
+        clicked_this_recording
+    })
+}
+
 /// A single missed-delivery or retained recovery entry displayed in the stacked Lantern card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryItem {
@@ -348,7 +374,19 @@ impl State {
         self.anim.step(self.style, self.energy, elapsed, animated);
     }
 
-    pub fn set_edge_preview(&mut self, enabled: bool) {
+    pub fn use_regular_recording_design(
+        &mut self,
+        card: &Card<'_>,
+        screen_assistant: bool,
+        show_transcript: bool,
+    ) {
+        self.set_edge_bounce(card.recording && !card.recovery && !screen_assistant);
+        if let Some(edge) = &mut self.edge_preview {
+            edge.show_transcript = show_transcript;
+        }
+    }
+
+    pub fn set_edge_bounce(&mut self, enabled: bool) {
         if enabled {
             self.edge_preview.get_or_insert_with(edge_preview::EdgePreview::default);
         } else {
@@ -366,8 +404,11 @@ impl State {
     ) -> Action {
         let title = self.window_title();
         let work = work_area_size(ctx, anchor);
-        let size = self.edge_preview.as_ref().map(|preview| preview.size(work))
-            .unwrap_or_else(|| self.size(ctx, work, card));
+        let size = if let Some(edge) = &self.edge_preview {
+            edge.size(work)
+        } else {
+            self.size(ctx, work, card)
+        };
         let action = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("draftr-lantern"),
             egui::ViewportBuilder::default()
@@ -392,7 +433,7 @@ impl State {
                 }
                 ctx.request_repaint_after(self.repaint_delay(card.recording));
                 if self.edge_preview.is_some() {
-                    self.draw_edge_preview(ctx, t)
+                    self.draw_edge_card(ctx, card, t)
                 } else {
                     self.draw(ctx, card, t, false)
                 }
@@ -511,24 +552,8 @@ impl State {
                     .put(button_rect, egui::Button::new(egui::RichText::new("Cancel").size(13.0).color(pal.text)).frame(false))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Cancel recording (Esc)");
-                if !demo {
-                    let (pressed_here, released) = ui.input(|i| {
-                        let pressed = i.events.iter().any(|event| matches!(event,
-                            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
-                                if button_rect.contains(*pos)));
-                        (pressed, i.pointer.button_released(egui::PointerButton::Primary))
-                    });
-                    let key = button.id.with("recording-at-press");
-                    let clicked = button.clicked_by(egui::PointerButton::Primary);
-                    let cancelled = ctx.data_mut(|data| {
-                        if pressed_here { data.insert_temp(key, card.generation); }
-                        let matched = clicked && data.get_temp::<u64>(key) == Some(card.generation);
-                        if released { data.remove::<u64>(key); }
-                        matched
-                    });
-                    if cancelled {
-                        action = Action::Cancel;
-                    }
+                if !demo && clicked_cancel_for_recording(ctx, ui, &button, card.generation) {
+                    action = Action::Cancel;
                 }
             } else if card.recovery {
                 let footer_label = if card.status == "Screen Assistant" {
@@ -884,12 +909,17 @@ impl State {
     ) -> bool {
         #[cfg(windows)]
         {
+            let edge = if _recording && !_recovery {
+                self.edge_preview.as_mut()
+            } else {
+                None
+            };
             if let Some((hwnd, hovered)) = protected_window_with_avoidance(
                 _title,
                 _anchor,
                 _scale,
                 &mut self.avoid,
-                self.edge_preview.as_mut(),
+                edge,
                 _recording,
                 _recovery,
                 _t,
@@ -2114,20 +2144,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_regular_dictation_card_uses_edge_bounce() {
+        let mut state = State::default();
+        let mut card = Card {
+            generation: 1,
+            recording: true,
+            recovery: false,
+            show_lab_action: false,
+            speaking: false,
+            caption: "Recording",
+            text: "",
+            status: "Listening",
+        };
+        state.use_regular_recording_design(&card, false, true);
+        assert!(state.edge_preview.is_some());
+        assert!(state.edge_preview.as_ref().unwrap().show_transcript);
+        state.use_regular_recording_design(&card, true, true);
+        assert!(state.edge_preview.is_none());
+        card.recording = false;
+        state.use_regular_recording_design(&card, false, false);
+        assert!(state.edge_preview.is_none());
+    }
+
+    #[test]
     fn cancel_click_is_bound_to_the_recording_at_press() {
+        for edge in [false, true] {
+            assert_cancel_click_matches_generation(edge);
+        }
+    }
+
+    fn assert_cancel_click_matches_generation(edge: bool) {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&FontFamily::Proportional].clone();
         fonts.families.insert(FontFamily::Name("humanist".into()), proportional.clone());
         fonts.families.insert(FontFamily::Name("lantern-transcript".into()), proportional);
         ctx.set_fonts(fonts);
-        let state = State::default();
-        let (width, height) = (380.0, 144.0);
-        let draw = |generation, pressed| {
+        let mut state = State::default();
+        state.set_edge_bounce(edge);
+        let (width, height, cancel) = if edge {
+            (252.0, 112.0, pos2(204.0, 89.0))
+        } else {
+            (380.0, 144.0, pos2(337.0, 119.0))
+        };
+        let mut draw = |generation, pressed| {
             let mut cancelled = false;
             let events = match pressed {
                 Some(pressed) => vec![egui::Event::PointerButton {
-                    pos: pos2(width - 43.0, height - 25.0),
+                    pos: cancel,
                     button: egui::PointerButton::Primary,
                     pressed,
                     modifiers: egui::Modifiers::NONE,
@@ -2141,7 +2205,11 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 let card = Card { generation, recording: true, recovery: false, show_lab_action: true, speaking: false, caption: "", text: "", status: "" };
-                cancelled = state.draw(ctx, &card, 0.0, false) == Action::Cancel;
+                cancelled = if edge {
+                    state.draw_edge_card(ctx, &card, 0.0)
+                } else {
+                    state.draw(ctx, &card, 0.0, false)
+                } == Action::Cancel;
             });
             cancelled
         };

@@ -101,8 +101,8 @@ when opening the speech session. The app defaults to four threads.
   captures use approximately 120 frames and leave focus with the user.
 - Current Dictate has the shortcut picker and one status indicator. Speech
   is labelled slow after 15 seconds, desktop connection after five seconds.
-  The compact Lantern is 380 pixels wide and draws in the work area of the
-  destination app. The original can also polish provisional text during
+  The recording Lantern is 252 points wide and draws in the work area of the
+  destination app. The recovery Lantern remains 380 points wide. The original can also polish provisional text during
   recording (ev_3212d1a4). Rust shows provisional speech without that extra
   model pass.
 - History uses the release's Day and App grouping and 1.5-second digit roll.
