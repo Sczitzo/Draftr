@@ -36,7 +36,9 @@
     "url": "https://sczitzo.github.io/Draftr/",
 
     "codeRepository": "https://github.com/Sczitzo/Draftr",
-    "softwareVersion": "1.18.0",
+    "softwareVersion": "1.20.1",
+    "fileSize": "814 MB",
+    "downloadUrl": "https://github.com/Sczitzo/Draftr/releases/download/v1.20.1/Draftr-v1.20.1-windows-x64.zip",
     "operatingSystem": "Windows 10, Windows 11 (x64)",
     "applicationCategory": "UtilitiesApplication",
     "license": "https://opensource.org/licenses/MIT",
@@ -81,11 +83,11 @@
           <h1 id="hero-title">Free offline voice typing for Windows</h1>
           <p class="lead">Hold a hotkey to type with your voice. Transcribe recordings and take meeting notes on your PC, too.</p>
           <div class="hero-actions">
-            <a class="btn-primary" href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Download for Windows</a>
+            <a class="btn-primary" href="https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1">Download for Windows</a>
             <a class="btn-secondary" href="https://github.com/Sczitzo/Draftr">Source on GitHub</a>
           </div>
-          <p class="guide-notice"><a href="#windows-download-status">Read the v1.18.0 Defender review and package verification.</a></p>
-          <p class="hero-note">Windows 10 and 11 (64-bit) · MIT license · <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">v1.18.0</a></p>
+          <p class="guide-notice"><a href="#windows-download-status">814 MB download · 817 MB extracted · View checksums</a></p>
+          <p class="hero-note">Windows 10 and 11 (64-bit) · MIT license · <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1">v1.20.1</a></p>
         </div>
 
         <figure class="frame-media">
@@ -101,10 +103,13 @@
       <div class="container">
         <div class="section-head guide-section">
           <h2 id="windows-download-title">Windows download status</h2>
-          <p><strong>December 10, 2026: v1.18.0 file verification complete.</strong> Microsoft reviewed the submitted v1.18.0 Draftr.exe after the <code>Trojan:Win32/Bearfoos.A!ml</code> alert, classified that file as not malware, and removed its detection.</p>
+          <p><strong>Current release</strong> · <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1">Draftr v1.20.1 for Windows x64</a>. The ZIP is 814 MB. Allow 2 GB free to download it and extract all 22 files on the same drive.</p>
+          <p>The 817 MB folder includes the English speech model (731.4 MB), desktop app (25.1 MB), command-line tool (3.6 MB) and supporting files (56.8 MB). Keep them together. Optional AI cleanup models add about 2.0–6.6 GB each.</p>
+          <p>We checked the ZIP and both executables against GitHub’s published SHA-256 checksums. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md#download-size">See exact file sizes and checksums</a>.</p>
+          <p><strong>Earlier Defender review · v1.18.0 only · December 10, 2026.</strong> Microsoft reviewed the submitted v1.18.0 Draftr.exe after the <code>Trojan:Win32/Bearfoos.A!ml</code> alert, classified that file as not malware, and removed its detection.</p>
           <p>In a separate offline Windows 11 VM check using Defender security intelligence <code>1.465.37.0</code>, the published ZIP and the folder containing all 23 extracted files returned no threats. The ZIP and both executables matched their published SHA-256 checksums. Draftr was not run during this check.</p>
-          <p>Keep Defender enabled and leave any previously quarantined copies in quarantine. This update applies to v1.18.0 only; the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.15.0">v1.15.0 warning</a> is unchanged.</p>
-          <p><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Download v1.18.0 or view its checksums</a></p>
+          <p>Keep Defender enabled and leave any previously quarantined copies in quarantine. The review did not cover v1.20.1. The <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.15.0">v1.15.0 warning</a> is unchanged.</p>
+          <p><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Archived v1.18.0 checksums</a></p>
         </div>
       </div>
     </section>
@@ -112,17 +117,17 @@
     <section class="band" id="lantern" aria-labelledby="lantern-title">
       <div class="container split-grid">
         <div class="lantern-stage">
-          <h2 id="lantern-title">Live preview without losing focus</h2>
-          <p>The floating Lantern pill displays your words while you speak and pastes into the original window when you release the hotkey.</p>
+          <h2 id="lantern-title">Dictate in your text box</h2>
+          <p>Hold <kbd>Right Ctrl</kbd> to speak. In supported editors, words can appear as you talk. In other compatible text boxes, release the key to paste.</p>
           <ul class="fact-list">
             <li>English voice typing works offline with the included speech model. You can start without an account or API key.</li>
-            <li>Preserves and restores your prior clipboard contents after every paste.</li>
-            <li>Saves pastes blocked by Administrator windows in Recovery so no draft is lost.</li>
+            <li>Drag the six dots to move the red Lantern. Turn on <strong>Classic dodge</strong> from the gear if you want it to move aside for your pointer.</li>
+            <li>If Windows blocks a paste, look for your text in <strong>Recovery</strong>.</li>
           </ul>
         </div>
 
         <figure class="lantern-figure">
-          <img src="images/lantern.png" alt="Theme-synced Draftr Lantern floating card in Atelier Obsidian showing live dictated text and a Cancel control." width="444" height="311" loading="lazy">
+          <img src="images/lantern-v1.20.1.png" alt="The recording Lantern shows Listening, a six-dot drag handle, a settings gear and a stop button." width="567" height="252" loading="lazy">
         </figure>
       </div>
     </section>
@@ -130,76 +135,28 @@
     <section class="band" id="benchmarks" aria-labelledby="benchmarks-title">
       <div class="container">
         <div class="section-head">
-          <h2 id="benchmarks-title">Measured on Windows 11</h2>
-          <p>Directly timed across 15 counted trials (717 spoken words) on the same desktop.</p>
+          <h2 id="benchmarks-title">Draftr v1.20.1 benchmarks</h2>
+          <p>On December 11, 2026, we played five synthetic English clips three times through a virtual microphone. The test PC ran Windows 11 on an Intel Core i5-14400F with 32 GB of RAM. Live preview was on and AI cleanup was off.</p>
         </div>
-
         <div class="table-wrap">
-          <table class="compare-table">
+          <table class="compare-table" aria-labelledby="benchmarks-title">
             <thead>
-              <tr>
-                <th scope="col">Metric</th>
-                <th scope="col">Draftr (v1.16.0 tested)</th>
-                <th scope="col">Wispr Flow (Free Cloud)</th>
-                <th scope="col">Superwhisper (v1.7.7 Local GPU)</th>
-                <th scope="col">Superwhisper (v1.7.7 Cloud)</th>
-              </tr>
+              <tr><th scope="col">Desktop dictation</th><th scope="col">Result</th></tr>
             </thead>
             <tbody>
-              <tr>
-                <th scope="row">Offline speech engine</th>
-                <td class="col-draftr">Yes (bundled CPU)</td>
-                <td>No (cloud required)</td>
-                <td>Yes (local download)</td>
-                <td>No (cloud required)</td>
-              </tr>
-              <tr>
-                <th scope="row">License</th>
-                <td class="col-draftr">MIT open source</td>
-                <td>Proprietary</td>
-                <td>Proprietary</td>
-                <td>Proprietary</td>
-              </tr>
-              <tr>
-                <th scope="row">Median paste latency</th>
-                <td class="col-draftr num">78 ms</td>
-                <td class="num">1,398 ms</td>
-                <td class="num">318 ms</td>
-                <td class="num">120 ms</td>
-              </tr>
-              <tr>
-                <th scope="row">Word error rate</th>
-                <td class="col-draftr num">2.9%</td>
-                <td class="num">5.9%</td>
-                <td class="num">3.6%</td>
-                <td class="num">1.3%</td>
-              </tr>
-              <tr>
-                <th scope="row">Clipboard restore</th>
-                <td class="col-draftr num">15/15</td>
-                <td class="num">15/15</td>
-                <td class="num">0/15</td>
-                <td class="num">0/15</td>
-              </tr>
-              <tr>
-                <th scope="row">Active RAM</th>
-                <td class="col-draftr num">526.0 MB</td>
-                <td class="num">921.2 MB</td>
-                <td class="num">2,911.4 MB</td>
-                <td class="num">1,232.7 MB</td>
-              </tr>
-              <tr>
-                <th scope="row">Bot-free meeting notes</th>
-                <td class="col-draftr">Yes (local WASAPI)</td>
-                <td>No</td>
-                <td>File import only</td>
-                <td>File import only</td>
-              </tr>
+              <tr><th scope="row">Key release to final text</th><td class="col-draftr">34 ms median (15–356 ms)</td></tr>
+              <tr><th scope="row">Text delivered</th><td class="col-draftr">15/15 trials</td></tr>
+              <tr><th scope="row">Clipboard text restored</th><td class="col-draftr">15/15 trials</td></tr>
+              <tr><th scope="row">Word error rate</th><td class="col-draftr">2.9% (21 edits in 717 scored words)</td></tr>
+              <tr><th scope="row">Private memory at idle</th><td class="col-draftr">458.1 MiB</td></tr>
+              <tr><th scope="row">After the long clip</th><td class="col-draftr">483.4 MiB median</td></tr>
             </tbody>
           </table>
         </div>
-
-        <p class="method-note">Draftr v1.16.0 measured Dec 8, 2026 (0 spoken fillers left; competitor baselines measured Dec 1, 2026) on the same Windows 11 (10.0.26300) desktop, Intel Core i5-14400F, 32 GB RAM, RTX 4060. Full v1.16.0 breakdown in <a href="benchmark-v1.16.0.md">benchmark-v1.16.0.md</a>; harness and raw protocol in <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/README.md">tools/benchmark/README.md</a>.</p>
+        <p class="method-note">Draftr processes speech while you talk. Timing began when the test released Right Ctrl, 350 ms after playback ended. An earlier warm-up missed the test box. We checked window focus before each shortcut in the timed session.</p>
+        <p class="method-note">All 21 errors came from the technical prompt. The self-correction clip counted toward delivery and timing only. Results with one synthetic voice will vary from everyday speech.</p>
+        <p class="method-note">In a separate offline test, the speech engine processed 101.81 seconds of prepared audio in a median of 6.30 seconds across five runs (16.2× real time).</p>
+        <p class="method-note"><a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md">Full report and method</a> · <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv">Trial data</a> · <a href="https://github.com/Sczitzo/Draftr#compare-alternatives">Earlier Wispr Flow and Superwhisper comparison</a> · <a href="benchmark-v1.16.0.md">Archived v1.16.0 report</a></p>
       </div>
     </section>
 
@@ -238,7 +195,7 @@
       <div class="container">
         <div class="section-head">
           <h2 id="quickstart-title">Try Draftr on Windows</h2>
-          <p><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Download the v1.18.0 Windows ZIP</a> and compare its SHA-256 with the release page. <a href="#windows-download-status">See the verification details</a>.</p>
+          <p><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1">Download the v1.20.1 Windows ZIP (814 MB)</a> and compare its SHA-256 with the release page. <a href="#windows-download-status">See the verification details</a>.</p>
           <p>Extract the full ZIP and open <code>Draftr.exe</code>. Open Notepad, hold <kbd>Right Ctrl</kbd> (the default hotkey), and say a sentence. Release the key to paste your words.</p>
         </div>
         <p class="cli-notes">For workflow examples, see the <a href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">Draftr command-line and integration guides</a>.</p>
@@ -253,7 +210,7 @@
         <p>Built by <a href="https://github.com/Sczitzo">Cam (Sczitzo)</a> under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. Pure Rust for 64-bit Windows 10 and 11.</p>
       </div>
       <div class="footer-links">
-        <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0">Release notes (v1.18.0)</a>
+        <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1">Release notes (v1.20.1)</a>
         <a href="https://github.com/Sczitzo/Draftr">GitHub repository</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security and privacy</a>
         <a href="https://sczitzo.github.io/Draftr/llms.txt">llms.txt</a>

@@ -1,29 +1,41 @@
 # Draftr
 
-> Draftr (v1.18.0) is a free, MIT open-source, offline-first voice dictation, audio/video file transcription, bot-free meeting notetaker, Prompt Lab, Command Mode, and Ask Screen desktop app for 64-bit Windows 10 and 11 built in pure Rust with a bundled local CPU speech model.
+> Draftr v1.20.1 is a free, MIT-licensed Windows 10 and 11 (x64) app for offline voice typing, file transcription and meeting notes without a bot. It uses a native Rust interface and a bundled English Parakeet 0.6B speech model on the CPU. English dictation needs no account, dedicated GPU or cloud service.
 
-Zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies. Speech audio, recordings, history, drafts, and notes stay locally on Windows in `%APPDATA%\Draftr`.
+## Windows download
 
-## Documentation
+- [Draftr v1.20.1 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1) — Download Draftr-v1.20.1-windows-x64.zip (814 MB). Extract all 22 files (817 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together.
+- The extracted folder includes the 731.4 MB speech model, 25.1 MB desktop app, 3.6 MB command-line tool and 56.8 MB of supporting files. Optional AI cleanup models add about 2.0–6.6 GB each.
+- [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) — The Microsoft Defender review and separate offline scan from December 10 apply only to v1.18.0. The v1.15.0 warning remains in place.
 
-- [Official Website](https://sczitzo.github.io/Draftr/): Overview, verified Windows 11 benchmarks, screenshots, Windows setup, and download status
-- [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status): Microsoft removed the submitted v1.18.0 EXE detection. On December 10, 2026, a separate offline Defender scan of the exact ZIP and the 23 extracted files found no threats. No runtime test; the v1.15.0 warning is unchanged.
-- [Transcribe a meeting on Windows without a bot](https://sczitzo.github.io/Draftr/guides/transcribe-meeting-without-bot.html): Live Notepad, saved notes, and transcript review
-- [Transcribe an MP3 to text offline on Windows](https://sczitzo.github.io/Draftr/guides/transcribe-mp3-offline.html): Open a recording with the English speech model and copy the transcript
-- [GitHub Repository & README](https://github.com/Sczitzo/Draftr): Full feature tour, architecture diagram, prerequisites, and build instructions
-- [Latest Windows Release (v1.18.0)](https://github.com/Sczitzo/Draftr/releases/tag/v1.18.0): Portable `Draftr-v1.18.0-windows-x64.zip`, standalone `Draftr.exe`, and Ed25519-signed `update-manifest.json`
-- [CLI & MCP Examples](https://github.com/Sczitzo/Draftr/blob/main/examples/README.md): Three offline PowerShell workflows for `draftr-cli.exe` and `Draftr.exe mcp`
+## Windows 11 benchmarks
 
-## Reference & Benchmarks
+- [Draftr v1.20.1 measurements, December 11, 2026](https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md) — Intel Core i5-14400F, 32 GB RAM, bundled CPU model, live preview on and AI cleanup off. Five synthetic English clips played through a virtual microphone in three rounds.
+- Median time from Right Ctrl release to final text was 34 ms (15–356 ms). The stopwatch released the key 350 ms after playback ended. Text reached the test box and the plain-text clipboard marker was restored in all 15 timed trials. One earlier warm-up timed out with another window in front.
+- Word error rate was 2.9% (21 edits in 717 scored words). All errors came from the technical prompt. Four clips contributed 239 reference words per round. The self-correction clip counted toward timing and delivery only.
+- Private committed memory was 458.1 MiB at idle and 483.4 MiB after the long clip (median of three readings). These readings do not measure peak physical RAM.
+- In a separate test the offline speech process transcribed 101.81 seconds of prepared audio in a median 6.30 seconds across five runs (16.2× real time). These single-voice results cannot predict performance for every microphone, speaker or PC.
+- [Trial data](https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv) and [reproduction guide](https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/README.md). The [earlier comparison](https://github.com/Sczitzo/Draftr#compare-alternatives) used Draftr v1.4.3. Wispr Flow and Superwhisper were not retested against v1.20.1.
 
-- [Draftr v1.16.0 Benchmark Report](https://sczitzo.github.io/Draftr/benchmark-v1.16.0.md): Per-prompt Dec 8, 2026 Windows 11 results across 15 counted trials (78 ms median paste, 2.9% WER, 15/15 clipboard restore, 0 vocal fillers left, 526.0 MB active RAM on v1.16.0)
-- [Windows 11 Benchmark Protocol](https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/README.md): Reproducible Windows 11 dictation harness, hardware spec, and competitor methodology
-- [Runtime Mechanics](https://github.com/Sczitzo/Draftr/blob/main/MECHANICS.md): Process isolation (`--speech-worker`, `whisper-server`, `llama-server`), clipboard safety, and UI invariants
-- [Security & Privacy Policy](https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md): Zero-telemetry architecture, env-var-only optional cloud keys, and Ed25519 update verification
+## Workflows
 
-## Optional
+- [Voice typing and Lantern](https://github.com/Sczitzo/Draftr#voice-typing--lantern) — Hold Right Ctrl to speak. Supported text fields can show words live. Other compatible fields receive text on release. Drag the six dots to move the red recording control or turn on Classic dodge. Check Recovery if delivery is blocked.
+- [Transcribe a file offline](https://sczitzo.github.io/Draftr/guides/transcribe-mp3-offline.html) — Open WAV, MP3, M4A, MP4, FLAC, WMA or AAC files and save text to Scratchpad. Optional multilingual Whisper models require a separate download.
+- [Transcribe a meeting without a bot](https://sczitzo.github.io/Draftr/guides/transcribe-meeting-without-bot.html) — Record microphone and computer audio locally. Write in Live Notepad and review My Notes, speaker labels and the transcript afterward. The [meeting demo](https://github.com/Sczitzo/Draftr#meeting-notes) uses manually corrected speaker turns.
+- [Feature tour](https://github.com/Sczitzo/Draftr#feature-tour) — Prompt Lab, Rewrite text, Command Mode, Ask Screen, Dictionary, snippets, writing preferences, Insights, History, Scratchpad and Tasks.
+- [Automation examples](https://github.com/Sczitzo/Draftr/blob/main/examples/README.md) — PowerShell examples for draftr-cli.exe and the local Draftr.exe mcp server, which defaults to read-only access.
 
-- [Changelog](https://github.com/Sczitzo/Draftr/blob/main/CHANGELOG.md): Semantic Versioning history
-- [Contributing Guide](https://github.com/Sczitzo/Draftr/blob/main/CONTRIBUTING.md): Windows MSVC toolchain setup and verification commands
-- [Third-Party Notices](https://github.com/Sczitzo/Draftr/blob/main/NOTICE.md): Permissive crate, font, and runtime attributions
-- [MIT License](https://github.com/Sczitzo/Draftr/blob/main/LICENSE): Copyright (c) 2026 Sczitzo
+## Privacy and updates
+
+Draftr stores local data in `%APPDATA%\Draftr`. Optional AI features can use local models or configured cloud providers. Cloud features can send the selected content to the provider. Automatic update checks contact GitHub Releases and can be disabled in Settings → System. The updater verifies SHA-256 checksums and Ed25519 signatures.
+
+## Project references
+
+- [Official website](https://sczitzo.github.io/Draftr/)
+- [GitHub repository and README](https://github.com/Sczitzo/Draftr)
+- [Release history](https://github.com/Sczitzo/Draftr/blob/main/CHANGELOG.md)
+- [Security and privacy](https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md)
+- [Contributing](https://github.com/Sczitzo/Draftr/blob/main/CONTRIBUTING.md)
+- [Runtime mechanics](https://github.com/Sczitzo/Draftr/blob/main/MECHANICS.md)
+- [Third-party notices](https://github.com/Sczitzo/Draftr/blob/main/NOTICE.md)
+- [MIT license](https://github.com/Sczitzo/Draftr/blob/main/LICENSE)

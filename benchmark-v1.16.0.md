@@ -1,4 +1,6 @@
-# Dictation Benchmark Report
+# Archived Draftr v1.16.0 benchmark report
+
+> These results are from December 2026. See the [v1.20.1 report](https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md) for the newer tests. Memory values below use MiB despite the original MB labels.
 
 > **Mode & Acoustic Caveat:** Draftr Raw Local (no LLM) vs Wispr Flow Free (cloud LLM) vs Superwhisper (S1-Voice Raw Cloud) vs Superwhisper (Turbo Raw Local); synthesized TTS audio (Windows SAPI Microsoft Zira) routed via `SteelSeries Sonar - Microphone`. Differences reflect both speech/LLM pipeline choices (raw local transcription vs cloud LLM rewrite) and synthesized speech timing.
 
