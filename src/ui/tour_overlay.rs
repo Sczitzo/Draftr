@@ -184,7 +184,16 @@ pub fn render_tour_overlay(
         .data(|d| d.get_temp::<f32>(height_key))
         .unwrap_or(fallback_h)
         .max(120.0);
-    let callout_pos = compute_callout_pos(screen, target_rect, vec2(card_w, est_h));
+    let mut callout_pos = compute_callout_pos(screen, target_rect, vec2(card_w, est_h));
+    // Leave room below the reply delay selector for the open list of seconds.
+    if card.target_id == "settings.reply_delay" {
+        if let Some(target) = target_rect {
+            let above = target.top() - CUTOUT_GAP - est_h;
+            if above >= screen.top() + VIEWPORT_PAD {
+                callout_pos.y = above;
+            }
+        }
+    }
 
     let area_resp = egui::Area::new(Id::new("draftr-tour-callout"))
         .order(Order::Foreground)

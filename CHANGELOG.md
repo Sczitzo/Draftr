@@ -4,6 +4,18 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.20.0] - 2026-12-11
+
+### Added
+
+- Replay earlier What's New highlights and available guided tours from Settings → System → Update library. The new walkthrough shows the real Lantern and its controls.
+- Open Screen Assistant settings from the gear on a reply. The Lantern stays visible during speech, then hides after two seconds by default. Choose one to five seconds under Hide reply after.
+
+### Changed
+
+- Approach the red recording Lantern slowly and it moves away. Come in at a normal pace to catch it, drag it or open its gear. This replaces Edge Bounce.
+- Screen Assistant can give more detail when needed. Capture errors now distinguish setup problems from a missing target window or a Windows capture failure.
+
 ## [1.19.1] - 2026-12-11
 
 ### Fixed

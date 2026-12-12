@@ -387,13 +387,34 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_20_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1200-floating-card",
+        target_id: "settings.floating_card",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Show the Lantern while recording",
+        body: "Turn on Floating card. Next time you dictate, approach slowly to move it away or at a normal pace to grab the six dots. The gear lets you turn dodging off.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1200-reply-delay",
+        target_id: "settings.reply_delay",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Choose how long the reply stays",
+        body: "Pick 1–5 seconds. The countdown starts after speech ends, or as soon as a text-only reply arrives. The gear on a reply brings you back here.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_19_1_TOUR_STEPS: &[TourStep] = &[TourStep {
     id: "v1191-lantern",
-    target_id: "settings.theme_deck",
+    target_id: "settings.floating_card",
     page: Page::Settings,
-    settings_section: Some(SettingsSection::Appearance),
+    settings_section: Some(SettingsSection::General),
     title: "Try the red Lantern",
-    body: "Scroll down to Lantern voice animation to choose a style. During dictation, move quickly toward the card from any side to catch it and open settings or drag it.",
+    body: "Turn on Floating card to see the red Lantern during dictation. In the current version, a normal approach lets you drag it or open the gear.",
     sample_action: None,
 }];
 
@@ -410,6 +431,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[TourStep {
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.20.0" => Some(RELEASE_1_20_0_TOUR_STEPS),
         "1.19.1" => Some(RELEASE_1_19_1_TOUR_STEPS),
         "1.19.0" => Some(RELEASE_1_19_0_TOUR_STEPS),
         "1.18.0" => Some(RELEASE_1_18_0_TOUR_STEPS),
@@ -422,19 +444,8 @@ pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
 }
 
 fn canonical_release_version(version: &str) -> Option<&'static str> {
-    let clean = version.trim().trim_start_matches('v');
-    match clean {
-        "1.19.1" => Some("1.19.1"),
-        "1.19.0" => Some("1.19.0"),
-        "1.18.0" => Some("1.18.0"),
-        "1.17.1" => Some("1.17.1"),
-        "1.17.0" => Some("1.17.0"),
-        "1.16.0" => Some("1.16.0"),
-        "1.15.0" => Some("1.15.0"),
-        "1.14.4" => Some("1.14.4"),
-        "1.14.3" => Some("1.14.3"),
-        _ => None,
-    }
+    release_tour_steps(version)?;
+    Some(crate::release_notes::for_version(version)?.version)
 }
 
 /// Navigation instruction returned whenever a tour step starts or changes.

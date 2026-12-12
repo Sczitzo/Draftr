@@ -257,7 +257,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::System,
         title: "Updates, shortcuts & diagnostics",
         location: "System",
-        keywords: "system shortcuts keyboard codex live dictation windows input saved files clear drafts logs diagnostics version update updates release github auto report bug feedback crash",
+        keywords: "system shortcuts keyboard codex live dictation windows input saved files clear drafts logs diagnostics version update updates update library what's new highlights replay walkthrough release github auto report bug feedback crash",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "system.main",
@@ -2894,15 +2894,18 @@ fn render_general_behavior_card(
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
 
-        if setting_toggle_row(
-            ui,
-            p,
-            "Floating card",
-            Some("Display the Lantern status card near the bottom center (dodges the cursor while recording)."),
-            &mut floating_card,
-        ) {
-            actions.push(UiAction::SetFloatingCard(floating_card));
-        }
+        let floating_row = ui.scope(|ui| {
+            if setting_toggle_row(
+                ui,
+                p,
+                "Floating card",
+                Some("Show the Lantern while recording. Move slowly to nudge it away or at a normal pace to catch it."),
+                &mut floating_card,
+            ) {
+                actions.push(UiAction::SetFloatingCard(floating_card));
+            }
+        });
+        view.tour_registry.track("settings.floating_card", &floating_row.response);
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
@@ -3159,21 +3162,24 @@ fn render_general_screen_assistant_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        setting_row(
-            ui,
-            p,
-            "Hide reply after",
-            Some("The Lantern closes after speech ends. Text-only replies start the timer immediately."),
-            |ui| {
-                let mut seconds = view.settings.assistant_lantern_seconds.clamp(1, 5);
-                let options = [(1, "1 second"), (2, "2 seconds"), (3, "3 seconds"),
-                    (4, "4 seconds"), (5, "5 seconds")];
-                let label = options[usize::from(seconds - 1)].1;
-                if widgets::styled_combo(ui, "assistant_lantern_seconds", &mut seconds, label, 140.0, &options) {
-                    actions.push(UiAction::SetAssistantLanternSeconds(seconds));
-                }
-            },
-        );
+        let delay_row = ui.scope(|ui| {
+            setting_row(
+                ui,
+                p,
+                "Hide reply after",
+                Some("The Lantern closes after speech ends. Text-only replies start the timer immediately."),
+                |ui| {
+                    let mut seconds = view.settings.assistant_lantern_seconds.clamp(1, 5);
+                    let options = [(1, "1 second"), (2, "2 seconds"), (3, "3 seconds"),
+                        (4, "4 seconds"), (5, "5 seconds")];
+                    let label = options[usize::from(seconds - 1)].1;
+                    if widgets::styled_combo(ui, "assistant_lantern_seconds", &mut seconds, label, 140.0, &options) {
+                        actions.push(UiAction::SetAssistantLanternSeconds(seconds));
+                    }
+                },
+            );
+        });
+        view.tour_registry.track("settings.reply_delay", &delay_row.response);
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
@@ -8219,6 +8225,13 @@ fn render_system_updates_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
+        if widgets::secondary_btn(ui, p, "Update library", true)
+            .on_hover_text("Replay highlights and guided tours from earlier versions.")
+            .clicked()
+        {
+            actions.push(UiAction::OpenUpdateLibrary);
+        }
+        ui.add_space(8.0);
         let mut auto_check = view.settings.auto_check_updates;
         if setting_toggle_row(
             ui,

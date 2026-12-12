@@ -7,6 +7,9 @@
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HighlightVisual {
+    LanternChase,
+    AssistantDelay,
+    LanternControls,
     Generic,
     InsightsDrillDown,
     VocabTriage,
@@ -28,6 +31,8 @@ pub enum HighlightVisual {
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HighlightTarget {
+    FloatingCard,
+    AssistantDelay,
     None,
     InsightsOverview,
     InsightsVocabulary,
@@ -68,6 +73,21 @@ pub struct ReleaseEntry {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.20.0",
+        date: "December 2026",
+        summary: "Catch the red Lantern at a normal pace, set the delay after spoken replies and replay past updates",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Catch the Lantern at a normal pace",
+                detail: "While recording, move slowly toward the Lantern from any side and it slips away. Move a little faster to catch it. Drag the six dots or click the gear to turn off dodging.",
+            },
+            ReleaseHighlight {
+                title: "Two seconds after the last word",
+                detail: "The Lantern stays up while Screen Assistant speaks. Use the gear on her reply to choose a delay of 1–5 seconds. The answer stays in Draftr after the Lantern closes.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.19.1",
         date: "December 2026",
@@ -668,24 +688,34 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.19.1", 1) | ("1.19.0", 0) => HighlightSpotlight {
-            visual: HighlightVisual::SettingsCompactHeaderAndSearch,
+        ("1.20.0", 0) | ("1.19.1", 0 | 1) => HighlightSpotlight {
+            visual: if clean == "1.20.0" { HighlightVisual::LanternChase } else { HighlightVisual::LanternControls },
+            cta_label: "Show floating card",
+            target: HighlightTarget::FloatingCard,
+        },
+        ("1.20.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::AssistantDelay,
+            cta_label: "Set reply delay",
+            target: HighlightTarget::AssistantDelay,
+        },
+        ("1.19.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::Generic,
             cta_label: "Open Dictation Settings",
             target: HighlightTarget::SettingsGeneral,
         },
         ("1.19.0", 1) => HighlightSpotlight {
-            visual: HighlightVisual::SettingsInPageDrillDowns,
+            visual: HighlightVisual::Generic,
             cta_label: "Open System Settings",
             target: HighlightTarget::SettingsSystem,
         },
-        ("1.19.1" | "1.18.0", 0) => HighlightSpotlight {
+        ("1.18.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsShaderJewels,
             cta_label: "Open Appearance",
             target: HighlightTarget::SettingsAppearance,
@@ -765,21 +795,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Open Prompt Lab",
             target: HighlightTarget::PromptLab,
         },
-        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 0) => HighlightSpotlight {
-            visual: HighlightVisual::Generic,
-            cta_label: "Open Settings",
-            target: HighlightTarget::SettingsGeneral,
-        },
-        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 1) => HighlightSpotlight {
-            visual: HighlightVisual::VocabTriage,
-            cta_label: "Review words now",
-            target: HighlightTarget::InsightsVocabulary,
-        },
-        ("1.14.2" | "1.14.1" | "1.14.0" | "1.13.2" | "1.13.1" | "1.13.0", 2) => HighlightSpotlight {
-            visual: HighlightVisual::StorageAndContrast,
-            cta_label: "Open Voice & AI",
-            target: HighlightTarget::SettingsVoiceAi,
-        },
+        // Older text-only releases have no matching demonstration or shortcut.
         ("1.12.1" | "1.12.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::InsightsDrillDown,
             cta_label: "Try it in Insights",
@@ -854,6 +870,18 @@ mod tests {
                 "unexpected release URL: {url}"
             );
         }
+    }
+
+    #[test]
+    fn archived_shortcuts_never_display_unrelated_vocabulary_or_theme_demos() {
+        for version in ["1.14.2", "1.13.1"] {
+            let old = spotlight_for(version, 1);
+            assert_eq!(old.visual, HighlightVisual::Generic);
+            assert_eq!(old.target, HighlightTarget::None);
+        }
+        assert_eq!(spotlight_for("1.19.1", 0).visual, HighlightVisual::LanternControls);
+        assert_eq!(spotlight_for("1.20.0", 0).visual, HighlightVisual::LanternChase);
+        assert_eq!(spotlight_for("1.20.0", 1).visual, HighlightVisual::AssistantDelay);
     }
 
     #[test]

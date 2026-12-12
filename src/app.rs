@@ -7,6 +7,7 @@
 //! floating Lantern pill, system tray close-to-tray lifecycle, and local screenshot/UI checks.
 
 mod lantern_preview;
+mod updates;
 
 use crate::call_detect::DetectedCall;
 use crate::cleanup;
@@ -782,6 +783,7 @@ pub struct DraftrApp {
     show_mode_picker: bool,
     show_whats_new: bool,
     whats_new_slide: usize,
+    updates: updates::Library,
     pending_start_hidden: bool,
     live_voice_lookup_gen: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -1229,7 +1231,7 @@ impl DraftrApp {
         if show_mode_picker {
             core.capture_paused.store(true, Ordering::Relaxed);
         }
-        let show_whats_new = !preview
+        let show_whats_new = (!preview || (opts.screenshot.is_some() && opts.after_update))
             && opts.hardware_trial.is_none()
             && !show_mode_picker
             && crate::release_notes::should_show_whats_new(
@@ -1435,6 +1437,7 @@ impl DraftrApp {
             show_mode_picker,
             show_whats_new,
             whats_new_slide: 0,
+            updates: Default::default(),
             pending_start_hidden,
             live_voice_lookup_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
@@ -3806,6 +3809,7 @@ impl DraftrApp {
         }
         if let Some(target) = nav.reveal_target {
             match target {
+                "settings.reply_delay" => self.settings_ui.screen_assistant_open = !self.settings.dictation_only,
                 "insights.overview" => self.insights_ui.tab = InsightsTab::Overview,
                 "insights.voice" => self.insights_ui.tab = InsightsTab::VoiceProfile,
                 "dictate.sandbox" => self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest,
@@ -6593,7 +6597,16 @@ impl DraftrApp {
                         self.toast("Could not start the Windows input setup.");
                     }
                 }
-                UiAction::OpenWhatsNew => {
+                UiAction::ShowFloatingCardSetting => {
+                    self.apply_tour_nav(TourNavigation {
+                        page: Some(Page::Settings),
+                        settings_section: Some(SettingsSection::General),
+                        reveal_target: Some("settings.floating_card"),
+                    });
+                }
+                UiAction::OpenWhatsNew | UiAction::OpenUpdateLibrary => {
+                    self.updates = Default::default();
+                    self.updates.browsing = matches!(action, UiAction::OpenUpdateLibrary);
                     let opener = ctx.memory(|m| m.focused());
                     ctx.data_mut(|d| {
                         if let Some(id) = opener {
@@ -6606,9 +6619,10 @@ impl DraftrApp {
                     self.show_whats_new = true;
                 }
                 UiAction::WhatsNewStartWalkthrough => {
+                    ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::new("whats_new_opener_id")));
+                    let ver = self.updates.selected().version;
                     self.dismiss_whats_new();
                     if !self.settings.dictation_only {
-                        let ver = crate::release_notes::current().version;
                         if let Some(nav) = self.tour_state.start_release_tour(ver) {
                             self.apply_tour_nav(nav);
                         }
@@ -11390,6 +11404,7 @@ impl DraftrApp {
 
     fn dismiss_whats_new(&mut self) {
         self.show_whats_new = false;
+        self.updates = Default::default();
         self.settings.last_seen_version = updater::CURRENT_VERSION.to_owned();
         if !self.preview() {
             self.persist();
@@ -11656,6 +11671,7 @@ impl DraftrApp {
                     lx += 11.0 + gw + 14.0;
                 }
             }
+            HighlightVisual::LanternChase | HighlightVisual::AssistantDelay | HighlightVisual::LanternControls => {}
             HighlightVisual::Generic => {
                 let icon_r = Rect::from_center_size(pos2(inner.center().x, inner.center().y - 12.0), vec2(26.0, 26.0));
                 ui::widgets::draw_icon(&painter, icon_r, ui::widgets::Icon::Sparkle, p.accent);
@@ -12406,356 +12422,221 @@ impl DraftrApp {
         p: &Palette,
         actions: &mut Vec<UiAction>,
     ) {
+        use crate::release_notes::{
+            HighlightTarget as Target, HighlightVisual as Visual, RELEASES,
+        };
+        use ui::widgets::{ghost_btn, primary_btn, secondary_btn};
         if !self.show_whats_new {
             return;
         }
-        let entry = crate::release_notes::current();
-        let slide_count = entry.highlights.len().max(1);
-        if self.whats_new_slide >= slide_count {
-            self.whats_new_slide = 0;
-        }
-
-        let (esc_pressed, left_pressed, right_pressed) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, egui::Key::Escape),
-                i.consume_key(Modifiers::NONE, egui::Key::ArrowLeft),
-                i.consume_key(Modifiers::NONE, egui::Key::ArrowRight),
-            )
-        });
-        if slide_count > 1 {
-            if left_pressed {
-                self.whats_new_slide = (self.whats_new_slide + slide_count - 1) % slide_count;
-            } else if right_pressed {
-                self.whats_new_slide = (self.whats_new_slide + 1) % slide_count;
+        let entry = self.updates.selected();
+        let count = entry.highlights.len();
+        self.whats_new_slide = self.whats_new_slide.min(count.saturating_sub(1));
+        let mut dismiss = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape));
+        if !self.updates.browsing {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::ArrowLeft)) {
+                self.whats_new_slide = self.whats_new_slide.saturating_sub(1);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::ArrowRight))
+                && self.whats_new_slide + 1 < count
+            {
+                self.whats_new_slide += 1;
             }
         }
-        let mut dismiss = esc_pressed;
-
-        let anim_t = if self.lantern_animation && crate::ui::main_window_visible(ctx) {
-            ctx.request_repaint_after(Duration::from_millis(33));
-            ((ctx.input(|i| i.time) as f32) % 3.2) / 3.2
-        } else {
-            0.55
-        };
-
+        let slide = self.whats_new_slide;
+        let item = &entry.highlights[slide];
+        let spotlight = crate::release_notes::spotlight_for(entry.version, slide);
+        let show_walkthrough = !self.settings.dictation_only
+            && crate::tour::release_tour_steps(entry.version).is_some();
         let screen = ctx.screen_rect();
+        let width = (screen.width() - 64.0).clamp(250.0, 500.0);
+        let compact = width < 395.0;
+        let body_height = (screen.height() - 221.0).clamp(95.0, 375.0);
         egui::Area::new(egui::Id::new("draftr_whats_new_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
             .interactable(true)
             .show(ctx, |ui| {
-                let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
-                    .rect_filled(bg_rect, CornerRadius::ZERO, p.spotlight_scrim());
-                if bg_resp.clicked() {
-                    dismiss = true;
-                }
+                    .rect_filled(r, CornerRadius::ZERO, p.spotlight_scrim());
             });
-
-        let show_walkthrough = !self.settings.dictation_only
-            && crate::tour::release_tour_steps(entry.version).is_some();
-        let win_w = (screen.width() - 48.0).clamp(240.0, 520.0);
-        let footer_reserve = if show_walkthrough && win_w < 460.0 {
-            212.0
-        } else {
-            165.0
-        };
-        let scroll_max_h = (screen.height() - footer_reserve).clamp(82.0, 390.0);
-        let spotlight = crate::release_notes::spotlight_for(entry.version, self.whats_new_slide);
-        let item = &entry.highlights[self.whats_new_slide];
-        let cta_label_opt: Option<&str> = match spotlight.target {
-            crate::release_notes::HighlightTarget::None => None,
-            crate::release_notes::HighlightTarget::InsightsOverview if self.settings.dictation_only => None,
-            crate::release_notes::HighlightTarget::PromptLab if self.settings.dictation_only => None,
-            crate::release_notes::HighlightTarget::Meetings if self.settings.dictation_only => None,
-            crate::release_notes::HighlightTarget::Scratchpad if self.settings.dictation_only => None,
-            crate::release_notes::HighlightTarget::Tasks if self.settings.dictation_only => None,
-            crate::release_notes::HighlightTarget::InsightsHistory if self.settings.dictation_only => None,
-            crate::release_notes::HighlightTarget::InsightsVocabulary if self.settings.dictation_only => {
-                Some("Open Dictionary")
-            }
-            _ => Some(spotlight.cta_label),
-        };
-
-        egui::Window::new("What's new in Draftr")
+        let mut start_tour = false;
+        let modal = egui::Window::new("What's new in Draftr")
             .id(egui::Id::new("draftr_whats_new_modal"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
+            .title_bar(false).collapsible(false).resizable(false)
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(500.0)
-            .max_width(540.0)
-            .default_height(430.0)
-            .max_height((screen.height() - 24.0).clamp(280.0, 560.0))
-            .frame(
-                Frame::default()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.5_f32, p.accent))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(16)),
-            )
+            .default_width(width).max_width(width)
+            .default_height(430.0).max_height((screen.height() - 36.0).max(260.0))
+            .frame(Frame::default().fill(p.surface).stroke(Stroke::new(1.0_f32, p.line))
+                .corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(18)))
             .show(ctx, |ui| {
                 ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
-                let inner_w = (win_w - 32.0).max(208.0);
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-
-                // Header row (pinned above ScrollArea, title bounded before Close X)
+                ui.set_width(width);
                 ui.horizontal(|ui| {
-                    let close_slot_w = 28.0_f32;
-                    let left_w = (inner_w - close_slot_w - 6.0).max(140.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(left_w, 26.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_max_width(left_w);
-                            let (ic_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                            ui::widgets::draw_icon(
-                                ui.painter(),
-                                ic_r,
-                                ui::widgets::Icon::Sparkle,
-                                p.accent,
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("What's new in Draftr")
-                                        .size(if inner_w < 290.0 { 15.0 } else { 18.0 })
-                                        .strong()
-                                        .color(p.fg),
-                                )
-                                .truncate(),
-                            );
-                            if inner_w >= 290.0 {
-                                ui::widgets::badge(
-                                    ui,
-                                    p,
-                                    &format!("v{}", entry.version),
-                                    Some(p.accent),
-                                );
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let browsing = self.updates.browsing;
+                    ui.label(RichText::new(if browsing { "Update library" } else { "What's new in Draftr" })
+                        .size(if compact {15.0} else {18.0}).strong().color(p.fg));
+                    ui::widgets::badge(ui, p, &if browsing {format!("{} releases", RELEASES.len())} else {format!("v{}", entry.version)}, Some(p.accent));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (rect, close) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                        close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button,true,"Close What's New"));
+                        if close.has_focus() || close.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), p.surface2);
+                        }
+                        ui::widgets::draw_close_x(ui.painter(), rect, if close.has_focus() {p.accent} else {p.fg});
+                        if close.on_hover_text("Close (Esc)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                if self.updates.browsing {
+                    ui.label(RichText::new("Choose a version to replay its highlights.").color(p.muted));
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().id_salt("release_library").max_height(body_height + 30.0).show(ui, |ui| {
+                        for release in RELEASES {
+                            let label = format!("v{}   ·   {}", release.version, release.highlights[0].title);
+                            let button = egui::Button::new(RichText::new(&label).size(14.0).color(p.fg))
+                                .wrap().fill(if release.version == entry.version { p.surface2 } else { p.card_fill() })
+                                .stroke(Stroke::new(1.0_f32,p.line_soft())).corner_radius(8)
+                                .min_size(vec2(ui.available_width()-10.0,44.0));
+                            if ui.add(button).on_hover_text(release.summary).clicked() {
+                                self.updates.entry = Some(release);
+                                self.updates.browsing = false;
+                                self.whats_new_slide = 0;
                             }
-                        },
-                    );
-                    let (xr, xresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                    ui::widgets::draw_close_x(
-                        ui.painter(),
-                        xr,
-                        if xresp.hovered() { p.fg } else { p.muted },
-                    );
-                    if xresp
-                        .on_hover_text("Close")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                            ui.add_space(3.0);
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if secondary_btn(ui,p,"Back",true).clicked() { self.updates.browsing = false; }
+                        if ghost_btn(ui,p,"Latest update",true).clicked() {
+                            self.updates = Default::default();
+                            self.whats_new_slide = 0;
+                        }
+                    });
+                    return;
+                }
+                let visual = spotlight.visual;
+                let old = entry.version != crate::release_notes::current().version;
+                egui::ScrollArea::vertical().id_salt(("release_page",entry.version,slide))
+                    .max_height(body_height).auto_shrink([false,true]).show(ui, |ui| {
+                        let w = width - 12.0;
+                        ui.set_width(w);
+                        if old {
+                            ui.label(RichText::new(format!("Archive  ·  {}",entry.date)).size(12.0).color(p.muted));
+                            ui.add_space(5.0);
+                        }
+                        if matches!(visual,Visual::LanternChase|Visual::LanternControls|Visual::AssistantDelay) {
+                            let ratio = if visual==Visual::AssistantDelay {230.0/834.0} else {364.0/960.0};
+                            let (canvas,_) = ui.allocate_exact_size(vec2(w,w*ratio),Sense::hover());
+                            self.updates.player.draw(ui,canvas,visual,self.lantern_animation);
+                            if visual == Visual::LanternChase {
+                                ui.horizontal(|ui| {
+                                    if ghost_btn(ui,p,if self.updates.player.playing {"Pause demo"} else {"Play demo"},true).clicked() {
+                                        self.updates.player.playing = !self.updates.player.playing;
+                                    }
+                                    ui.label(RichText::new("6 sec  ·  Pointer demo").size(12.0).color(p.muted));
+                                });
+                            }
+                        } else if visual != Visual::Generic {
+                            let (canvas,_) = ui.allocate_exact_size(vec2(w,138.0),Sense::hover());
+                            let t = if self.lantern_animation && crate::ui::main_window_visible(ctx) {
+                                ctx.request_repaint_after(Duration::from_millis(33));
+                                ((ctx.input(|i| i.time) as f32) % 3.2) / 3.2
+                            } else {0.55};
+                            Self::paint_whats_new_visual(ui,canvas,p,visual,t,entry.version);
+                        }
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(RichText::new(item.title).strong().size(19.0).color(p.fg)).wrap());
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new(item.detail).size(14.0).color(p.fg)).wrap());
+                        if entry.version == "1.19.1" && slide == 0 {
+                            ui.label(RichText::new("In v1.20, a normal approach catches the card. Edge Bounce has been retired.").color(p.muted));
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if count > 1 {
+                        if secondary_btn(ui,p,"Back",slide > 0).clicked() { self.whats_new_slide = slide.saturating_sub(1); }
+                        ui.label(RichText::new(format!("{} of {}",slide+1,count)).color(p.muted));
+                        if slide+1<count && primary_btn(ui,p,"Next",true).clicked() { self.whats_new_slide += 1; }
+                    }
+                    let blocked = self.settings.dictation_only && matches!(spotlight.target, Target::InsightsOverview|Target::PromptLab|Target::Meetings|Target::Scratchpad|Target::Tasks|Target::InsightsHistory|Target::AssistantDelay);
+                    let cta = if self.settings.dictation_only && spotlight.target == Target::InsightsVocabulary { "Open Dictionary" } else { spotlight.cta_label };
+                    if !blocked && spotlight.target != Target::None && secondary_btn(ui,p,cta,true).clicked() {
+                        match spotlight.target {
+                            Target::FloatingCard => actions.push(UiAction::ShowFloatingCardSetting),
+                            Target::AssistantDelay => actions.push(UiAction::OpenScreenAssistantSettings),
+                            Target::InsightsOverview | Target::InsightsHistory => {
+                                let tab = if spotlight.target == Target::InsightsOverview { InsightsTab::Overview } else { InsightsTab::History };
+                                actions.push(UiAction::GoInsightsTab(tab));
+                                actions.push(UiAction::GoPage(Page::Insights));
+                            }
+                            Target::InsightsVocabulary if self.settings.dictation_only => {
+                                actions.push(UiAction::GoDictionaryTab(ui::DictionaryTab::Dictionary));
+                            }
+                            Target::InsightsVocabulary => {
+                                self.insights_ui.show_all_kpis = false;
+                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
+                                actions.push(UiAction::GoPage(Page::Insights));
+                            }
+                            Target::SettingsAppearance => actions.push(UiAction::GoSettingsSection(SettingsSection::Appearance)),
+                            Target::SettingsGeneral => actions.push(UiAction::GoSettingsSection(SettingsSection::General)),
+                            Target::SettingsSystem => actions.push(UiAction::GoSettingsSection(SettingsSection::System)),
+                            Target::SettingsVoiceAi => actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi)),
+                            Target::PromptLab => actions.push(UiAction::GoPage(Page::Lab)),
+                            Target::Meetings => actions.push(UiAction::GoPage(Page::Meetings)),
+                            Target::Scratchpad => actions.push(UiAction::GoPage(Page::Scratchpad)),
+                            Target::Tasks => actions.push(UiAction::GoPage(Page::Tasks)),
+                            Target::None => {}
+                        }
                         dismiss = true;
                     }
                 });
-
-                ui.add_space(10.0);
-
-                // Scrollable middle: visual stage + plain-English copy + carousel controls
-                egui::ScrollArea::vertical()
-                    .max_height(scroll_max_h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        Frame::default()
-                            .fill(p.bg)
-                            .stroke(Stroke::new(1.0_f32, p.line))
-                            .corner_radius(CornerRadius::same(11))
-                            .inner_margin(Margin::same(12))
-                            .show(ui, |ui| {
-                                let stage_w = (inner_w - 26.0).max(180.0);
-                                ui.set_width(stage_w);
-                                let (canvas, _) = ui.allocate_exact_size(vec2(stage_w, 138.0), Sense::hover());
-                                Self::paint_whats_new_visual(
-                                    ui,
-                                    canvas,
-                                    p,
-                                    spotlight.visual,
-                                    anim_t,
-                                    entry.version,
-                                );
-                                ui.add_space(10.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(item.title)
-                                            .size(14.5)
-                                            .strong()
-                                            .color(p.fg),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(item.detail)
-                                            .size(12.2)
-                                            .color(p.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-
-                        ui.add_space(10.0);
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            if slide_count > 1 {
-                                if ui::widgets::secondary_btn(ui, p, "Prev", true)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    self.whats_new_slide = (self.whats_new_slide + slide_count - 1) % slide_count;
-                                }
-                                for idx in 0..slide_count {
-                                    let active = idx == self.whats_new_slide;
-                                    let dot_w = if active { 20.0 } else { 8.0 };
-                                    let (dr, dresp) = ui.allocate_exact_size(vec2(dot_w, 18.0), Sense::click());
-                                    dresp.widget_info(|| {
-                                        egui::WidgetInfo::selected(
-                                            egui::WidgetType::RadioButton,
-                                            true,
-                                            active,
-                                            format!("Highlight {} of {}", idx + 1, slide_count),
-                                        )
-                                    });
-                                    let pill_r = egui::Rect::from_center_size(dr.center(), vec2(dot_w, 7.0));
-                                    ui.painter().rect_filled(
-                                        pill_r,
-                                        CornerRadius::same(4),
-                                        if active { p.accent } else { p.segmented_track_stroke() },
-                                    );
-                                    if dresp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        self.whats_new_slide = idx;
-                                    }
-                                }
-                                if ui::widgets::secondary_btn(ui, p, "Next", true)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    self.whats_new_slide = (self.whats_new_slide + 1) % slide_count;
-                                }
-                            }
-                            if let Some(cta_lbl) = cta_label_opt {
-                                if ui::widgets::secondary_btn(ui, p, cta_lbl, true)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    match spotlight.target {
-                                        crate::release_notes::HighlightTarget::InsightsOverview => {
-                                            if self.settings.dictation_only {
-                                                self.toast("Switch to Full Workspace to open Insights.");
-                                            } else {
-                                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
-                                                actions.push(UiAction::GoPage(Page::Insights));
-                                            }
-                                        }
-                                        crate::release_notes::HighlightTarget::InsightsVocabulary => {
-                                            if self.settings.dictation_only {
-                                                actions.push(UiAction::GoDictionaryTab(ui::DictionaryTab::Dictionary));
-                                            } else {
-                                                self.insights_ui.show_all_kpis = false;
-                                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
-                                                actions.push(UiAction::GoPage(Page::Insights));
-                                            }
-                                        }
-                                        crate::release_notes::HighlightTarget::SettingsAppearance => {
-                                            actions.push(UiAction::GoSettingsSection(SettingsSection::Appearance));
-                                        }
-                                        crate::release_notes::HighlightTarget::SettingsGeneral => {
-                                            actions.push(UiAction::GoSettingsSection(SettingsSection::General));
-                                        }
-                                        crate::release_notes::HighlightTarget::SettingsSystem => {
-                                            actions.push(UiAction::GoSettingsSection(SettingsSection::System));
-                                        }
-                                        crate::release_notes::HighlightTarget::SettingsVoiceAi => {
-                                            actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi));
-                                        }
-                                        crate::release_notes::HighlightTarget::PromptLab => {
-                                            actions.push(UiAction::GoPage(Page::Lab));
-                                        }
-                                        crate::release_notes::HighlightTarget::Meetings => {
-                                            actions.push(UiAction::GoPage(Page::Meetings));
-                                        }
-                                        crate::release_notes::HighlightTarget::Scratchpad => {
-                                            actions.push(UiAction::GoPage(Page::Scratchpad));
-                                        }
-                                        crate::release_notes::HighlightTarget::Tasks => {
-                                            actions.push(UiAction::GoPage(Page::Tasks));
-                                        }
-                                        crate::release_notes::HighlightTarget::InsightsHistory => {
-                                            if self.settings.dictation_only {
-                                                self.toast("Switch to Full Workspace to open Insights.");
-                                            } else {
-                                                actions.push(UiAction::GoInsightsTab(InsightsTab::History));
-                                                actions.push(UiAction::GoPage(Page::Insights));
-                                            }
-                                        }
-                                        crate::release_notes::HighlightTarget::None => {}
-                                    }
-                                    dismiss = true;
-                                }
-                            }
-                        });
-                    });
-
-                ui.add_space(10.0);
-                ui::widgets::hline_soft(ui, p);
-                ui.add_space(8.0);
-
-                // Pinned bottom footer row
+                ui.add_space(6.0);
+                ui::widgets::hline_soft(ui,p);
+                ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    if ui::widgets::ghost_btn(ui, p, "Full notes on GitHub", true).clicked() {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ghost_btn(ui,p,"Update library",true).clicked() {
+                        self.updates.browsing = true;
+                        self.updates.player = Default::default();
+                    }
+                    if ghost_btn(ui,p,"Full notes on GitHub",true).clicked() {
                         actions.push(UiAction::OpenReleaseNotesUrl(entry.version.to_owned()));
                     }
-                    if inner_w >= 430.0 {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if show_walkthrough {
-                                if ui::widgets::primary_btn(ui, p, "Walk me through it", true).clicked() {
-                                    actions.push(UiAction::WhatsNewStartWalkthrough);
-                                    dismiss = true;
-                                }
-                                if ui::widgets::secondary_btn(ui, p, "Got it", true).clicked() {
-                                    dismiss = true;
-                                }
-                            } else if ui::widgets::primary_btn(ui, p, "Got it", true).clicked() {
-                                dismiss = true;
-                            }
-                        });
-                    } else {
-                        if show_walkthrough
-                            && ui::widgets::primary_btn(ui, p, "Walk me through it", true).clicked()
-                        {
-                            actions.push(UiAction::WhatsNewStartWalkthrough);
-                            dismiss = true;
-                        }
-                        if if show_walkthrough {
-                            ui::widgets::secondary_btn(ui, p, "Got it", true)
-                        } else {
-                            ui::widgets::primary_btn(ui, p, "Got it", true)
-                        }
-                        .clicked()
-                        {
-                            dismiss = true;
-                        }
+                });
+                ui.horizontal(|ui| {
+                    if show_walkthrough && secondary_btn(ui, p, "Walk me through it", true).clicked() {
+                        start_tour = true;
                     }
+                    let done = if slide + 1 == count { primary_btn(ui,p,"Got it",true) } else { ghost_btn(ui,p,"Got it",true) }; if done.clicked() {dismiss = true;}
                 });
             });
-
-        if dismiss {
-            self.dismiss_whats_new();
-            let opener = ctx.data_mut(|d| {
-                let id = d.get_temp::<egui::Id>(egui::Id::new("whats_new_opener_id"));
-                d.remove::<egui::Id>(egui::Id::new("whats_new_opener_id"));
-                id
+        if let Some(window) = modal {
+            dismiss |= ctx.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !window.response.rect.contains(p))
             });
-            if let Some(id) = opener {
+        }
+        if start_tour {
+            actions.push(UiAction::WhatsNewStartWalkthrough);
+        } else if dismiss {
+            self.dismiss_whats_new();
+            if let Some(id) = ctx.data_mut(|d| {
+                let key = egui::Id::new("whats_new_opener_id");
+                let id = d.get_temp::<egui::Id>(key);
+                d.remove::<egui::Id>(key);
+                id
+            }) {
                 ctx.memory_mut(|m| m.request_focus(id));
             }
         }
@@ -14760,6 +14641,7 @@ impl DraftrApp {
                     }
                 }
                 PCmd::OpenWhatsNew => {
+                    self.updates = Default::default();
                     self.whats_new_slide = 0;
                     self.show_whats_new = true;
                 }
@@ -17784,6 +17666,7 @@ mod close_policy_tests {
             show_mode_picker: false,
             show_whats_new: false,
             whats_new_slide: 0,
+            updates: Default::default(),
             pending_start_hidden: false,
             live_voice_lookup_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
@@ -23546,6 +23429,19 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn whats_new_has_correct_controls_and_consistent_archive_metadata() {
+        let latest = crate::release_notes::current();
+        let steps = crate::tour::release_tour_steps(latest.version).unwrap();
+        assert_eq!(steps.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.floating_card", "settings.reply_delay"]);
+        for release in crate::release_notes::RELEASES {
+            assert_eq!(crate::release_notes::for_version(release.version), Some(release));
+            assert_eq!(crate::tour::release_tour_steps(release.version).is_some(),
+                crate::release_notes::has_release_walkthrough(release.version));
+        }
+    }
+
+    #[test]
     fn whats_new_modal_renders_cleanly_at_desk_and_compact_and_dismisses_persisting_version() {
         use crate::ui::UiAction;
         use eframe::egui::{self, vec2, Pos2, Rect};
@@ -23625,8 +23521,7 @@ mod close_policy_tests {
             }
         }
 
-        // 2. Clicking "Next" advances to Slide 1 and updates the CTA button; clicking "Try it in Insights"
-        // jumps to Insights and dismisses; clicking "Got it" dismisses and persists version.
+        // Next reveals the delay slide. Its shortcut opens Screen Assistant settings.
         let click_pos = |texts: &[(Pos2, String)], label: &str| -> Pos2 {
             texts
                 .iter()
@@ -23705,7 +23600,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::GoSettingsSection(super::SettingsSection::General))));
+            .any(|a| matches!(a, UiAction::OpenScreenAssistantSettings)));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -23730,7 +23625,71 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
 
-        // 3. Reopening via UiAction::OpenWhatsNew works anytime; Dictation Only hides Prompt Lab CTAs and
+        // Verify offline replay in each supported theme with animation disabled.
+        app.lantern_animation = false;
+        for theme in crate::theme::ThemeId::ALL {
+            app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
+            for (key, expected) in [(egui::Key::ArrowRight, 1), (egui::Key::ArrowLeft, 0)] {
+                let frame = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+                    events: vec![egui::Event::Key {
+                        key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                }, |ctx| app.render_whats_new_modal(ctx, &theme.palette(), &mut Vec::new()));
+                assert_eq!(app.whats_new_slide, expected);
+                assert!(!app.updates.player.playing);
+                let mut texts = Vec::new();
+                for c in &frame.shapes { gather_texts(&c.shape, &mut texts); }
+                assert!(texts.iter().any(|(_,t)| t == entry.highlights[expected].title), "{theme:?}");
+            }
+        }
+        // Exercise the actual library buttons and the selected release's own guide.
+        let render = |app: &mut super::DraftrApp| {
+            let mut labels = Vec::new();
+            for _ in 0..3 {
+                let frame = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                    ..Default::default()
+                }, |ctx| { let _ = app.render_shell(ctx, &p); });
+                labels.clear();
+                for c in &frame.shapes { gather_texts(&c.shape, &mut labels); }
+            }
+            labels
+        };
+        app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
+        app.lantern_animation = false;
+        let page = render(&mut app);
+        assert!(page.iter().any(|(_, t)| t == "Play demo"));
+        let _ = click_at(&mut app, click_pos(&page, "Update library"));
+        assert!(app.updates.browsing);
+        let rows = render(&mut app);
+        let old = rows.iter().find(|(_,t)| t.starts_with("v1.19.0 ")).unwrap();
+        let _ = click_at(&mut app, old.0 + vec2(15.0, 6.0));
+        assert!(!app.updates.browsing);
+        assert_eq!(app.updates.selected().version, "1.19.0");
+        assert_eq!(app.whats_new_slide, 0);
+        let historical = render(&mut app);
+        let start = click_at(&mut app, click_pos(&historical, "Walk me through it"));
+        app.handle_actions(&ctx, start);
+        assert_eq!(app.tour_state.release_version, Some("1.19.0"));
+        assert_eq!(app.settings_ui.section, super::SettingsSection::System);
+        assert_eq!(app.settings.last_seen_version, entry.version);
+        app.tour_state.skip();
+        app.handle_actions(&ctx, vec![UiAction::OpenUpdateLibrary]);
+        assert!(app.updates.browsing);
+        let _ = render(&mut app);
+        let _ = click_at(&mut app, egui::pos2(20.0, 80.0));
+        assert!(!app.show_whats_new, "clicking the backdrop should close the library");
+        app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
+        assert_eq!(app.updates.selected().version, entry.version);
+        let _ = render(&mut app);
+        let _ = click_at(&mut app, egui::pos2(20.0, 80.0));
+        assert!(!app.show_whats_new);
+
+
+        app.switch_page(super::Page::Dictate); // The archived tour left us in System settings.
+        // Reopening via UiAction::OpenWhatsNew works anytime; Dictation Only hides Prompt Lab CTAs and
         // walkthrough button while blocking Page::Insights/Page::Lab in switch_page.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
         assert!(app.show_whats_new);
@@ -23800,6 +23759,7 @@ mod close_policy_tests {
 
     #[test]
     fn whats_new_walkthrough_and_tour_sample_prompt_never_clobber_existing_draft() {
+        use eframe::egui;
         use crate::ui::UiAction;
 
         let path = test_profile("whats-new-walkthrough");
@@ -23812,11 +23772,11 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::Appearance);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::General);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "settings.theme_deck"
+            "settings.floating_card"
         );
 
         // The release walkthrough instruction card must
@@ -23891,6 +23851,21 @@ mod close_policy_tests {
             scrim_i < title_i,
             "spotlight scrim (idx {scrim_i}) must paint BEFORE walkthrough instruction card (idx {title_i})"
         );
+
+        assert!(app.tour_registry.rect_of("settings.floating_card").is_some());
+        let delay = app.tour_state.next().expect("second step");
+        app.apply_tour_nav(delay);
+        assert!(app.settings_ui.screen_assistant_open);
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 760.0))),
+                ..Default::default()
+            }, |ctx| { let _ = app.render_shell(ctx, &p); });
+        }
+        assert!(app.tour_registry.rect_of("settings.reply_delay").is_some());
+        let back = app.tour_state.prev().unwrap();
+        app.apply_tour_nav(back);
+        assert!(!app.settings_ui.screen_assistant_open);
 
         // Prompt Lab walkthrough sample prompt also loads cleanly into empty Draft without clobbering.
         let nav_144 = app.tour_state.start_release_tour("1.14.4").unwrap();

@@ -1573,6 +1573,8 @@ pub enum UiAction {
     DismissAppUpdate(String),
     SetAutoCheckUpdates(bool),
     OpenWhatsNew,
+    OpenUpdateLibrary,
+    ShowFloatingCardSetting,
     WhatsNewStartWalkthrough,
     OpenReleaseNotesUrl(String),
 
