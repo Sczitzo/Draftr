@@ -372,6 +372,26 @@ enum RetainedSource {
     Workspace(u64),
 }
 
+fn update_lantern_deadline(
+    outcome: &str,
+    until: &mut Instant,
+    now: Instant,
+    speaking: bool,
+    hovered: bool,
+    frame_dt: Duration,
+    assistant_seconds: u8,
+) {
+    if outcome == "Screen Assistant" {
+        if speaking {
+            *until = now + Duration::from_secs(assistant_seconds.clamp(1, 5).into());
+        }
+    } else if hovered && now < *until
+        && (is_missed_delivery_outcome(outcome) || outcome == "Copied · Press Ctrl+V")
+    {
+        *until += frame_dt;
+    }
+}
+
 pub(crate) fn is_missed_delivery_outcome(outcome: &str) -> bool {
     matches!(
         outcome.trim(),
@@ -4647,13 +4667,7 @@ impl DraftrApp {
                     self.switch_page(Page::Settings);
                 }
                 UiAction::OpenScreenAssistantSettings => {
-                    self.switch_page(Page::Settings);
-                    self.settings_ui.section = SettingsSection::General;
-                    self.settings_ui.voice_modal = 0;
-                    self.settings_ui.screen_assistant_open = !self.settings.dictation_only;
-                    self.settings_ui.zonos_paths_open = false;
-                    self.settings_ui.compact_nav_open = false;
-                    self.settings_ui.filter.clear();
+                    self.open_screen_assistant_settings();
                 }
                 UiAction::RequestQuit => self.request_quit(ctx),
                 UiAction::CopyText(text, label) => self.copy_text_to_clipboard(text, label),
@@ -5991,6 +6005,9 @@ impl DraftrApp {
                 }
                 UiAction::SetAssistantLocalModel(m) => {
                     self.settings.assistant_local_model = m;
+                }
+                UiAction::SetAssistantLanternSeconds(v) => {
+                    self.settings.assistant_lantern_seconds = v.clamp(1, 5);
                 }
                 UiAction::SetAssistantCaptureFullScreen(v) => {
                     self.settings.assistant_capture_full_screen = v;
@@ -9181,16 +9198,14 @@ impl DraftrApp {
             self.lantern_animation = lantern::animations_enabled();
             self.last_anim_check = now;
         }
-        let hover_pause_outcome = self.lantern.is_hovered();
+        let speaking = self.core.tts_speaking();
         let mut sh = self.core.shared.lock().unwrap();
-        if hover_pause_outcome && sh.phase == Phase::Idle {
+        if sh.phase == Phase::Idle {
             if let Some((t, until)) = sh.outcome.as_mut() {
-                if now < *until
-                    && (is_missed_delivery_outcome(t)
-                        || t == "Screen Assistant"
-                        || t == "Copied · Press Ctrl+V")
-                {
-                    *until += frame_dt;
+                update_lantern_deadline(t, until, now, speaking, self.lantern.is_hovered(),
+                    frame_dt, self.settings.assistant_lantern_seconds);
+                if t == "Screen Assistant" && now >= *until {
+                    sh.outcome = None;
                 }
             }
         }
@@ -15203,7 +15218,7 @@ impl DraftrApp {
             let anchor = snap.anchor;
             let animated = self.lantern_animation;
             self.lantern.update(&card, t, self.core.level(), animated);
-            self.lantern.use_regular_recording_design(&card, is_assistant_live, self.settings.live_preview);
+            self.lantern.use_regular_recording_design(&card, self.settings.live_preview);
             let action = self.lantern.show_recording_viewport(ctx, &card, anchor, t, animated);
             self.handle_lantern_action(action, generation, None, assistant_answer);
         }
@@ -15260,6 +15275,16 @@ impl DraftrApp {
                 self.core.shared.lock().unwrap().outcome = None;
             }
         }
+    }
+
+    fn open_screen_assistant_settings(&mut self) {
+        self.switch_page(Page::Settings);
+        self.settings_ui.section = SettingsSection::General;
+        self.settings_ui.voice_modal = 0;
+        self.settings_ui.screen_assistant_open = !self.settings.dictation_only;
+        self.settings_ui.zonos_paths_open = false;
+        self.settings_ui.compact_nav_open = false;
+        self.settings_ui.filter.clear();
     }
 
     fn handle_lantern_action(
@@ -15320,6 +15345,14 @@ impl DraftrApp {
                     );
                     winput::show_window(self.hwnd);
                     self.core.shared.lock().unwrap().outcome = None;
+                }
+            }
+            lantern::Action::AssistantSettings => {
+                if assistant_answer.is_some() && !self.settings.dictation_only {
+                    self.open_screen_assistant_settings();
+                    if !self.preview() {
+                        winput::show_window(self.hwnd);
+                    }
                 }
             }
             lantern::Action::StopSpeech => {
@@ -18655,6 +18688,28 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn assistant_lantern_waits_for_speech_then_hides_even_when_hovered() {
+        let now = std::time::Instant::now();
+        let mut deadline = now + std::time::Duration::from_secs(2);
+        let end = now + std::time::Duration::from_secs(120);
+        super::update_lantern_deadline("Screen Assistant", &mut deadline, end, true, false, std::time::Duration::ZERO, 2);
+        assert_eq!(deadline, end + std::time::Duration::from_secs(2));
+        super::update_lantern_deadline("Screen Assistant", &mut deadline, end, false, true, std::time::Duration::from_secs(1), 2);
+        assert_eq!(deadline, end + std::time::Duration::from_secs(2));
+        let path = test_profile("assistant-lantern-duration");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        for (requested, expected) in [(0, 1), (4, 4), (99, 5)] {
+            app.handle_actions(&ctx, vec![crate::ui::UiAction::SetAssistantLanternSeconds(requested)]);
+            assert_eq!(app.settings.assistant_lantern_seconds, expected);
+        }
+        app.handle_lantern_action(crate::lantern::Action::AssistantSettings, 1, None, Some("Answer".into()));
+        assert_eq!(app.page, super::Page::Settings);
+        assert!(app.settings_ui.screen_assistant_open);
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn open_screen_assistant_settings_opens_general_drilldown_directly() {
         let path = test_profile("open-screen-assistant-settings");
         let mut app = make_test_app_on_page(&path, super::Page::Dictate);
@@ -20712,6 +20767,12 @@ mod close_policy_tests {
             streaming: false,
         }));
         app.drain_events();
+
+        // Expiry hides only the Lantern. It must leave the answer usable in the app.
+        app.core.shared.lock().unwrap().outcome = Some(("Screen Assistant".into(), std::time::Instant::now()));
+        app.refresh_snap();
+        assert!(app.snap.outcome.is_none());
+        assert!(app.core.shared.lock().unwrap().outcome.is_none());
 
         // Delivering an assistant reply must NEVER alter Prompt Lab or retained recovery.
         assert_eq!(app.lab_ui.draft, "Original Prompt Lab draft");

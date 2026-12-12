@@ -7,8 +7,8 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
-mod edge_bounce;
-mod edge_preview;
+mod chase;
+mod recording_card;
 
 pub const WIDTH: f32 = 380.0;
 pub const MAX_RECOVERY_STACK: usize = 3;
@@ -33,6 +33,7 @@ pub enum Action {
     Copy,
     SendToLab,
     StopSpeech,
+    AssistantSettings,
     Dismiss,
 }
 
@@ -229,7 +230,7 @@ pub struct State {
     last_frame: Option<f64>,
     height: f32,
     avoid: Avoidance,
-    edge_preview: Option<edge_preview::EdgePreview>,
+    recording_card: Option<recording_card::RecordingCard>,
     style: LanternStyle,
     anim: VoiceAnimState,
     animated: bool,
@@ -377,20 +378,19 @@ impl State {
     pub fn use_regular_recording_design(
         &mut self,
         card: &Card<'_>,
-        screen_assistant: bool,
         show_transcript: bool,
     ) {
-        self.set_edge_bounce(card.recording && !card.recovery && !screen_assistant);
-        if let Some(edge) = &mut self.edge_preview {
+        self.set_recording_card(card.recording && !card.recovery);
+        if let Some(edge) = &mut self.recording_card {
             edge.show_transcript = show_transcript;
         }
     }
 
-    pub fn set_edge_bounce(&mut self, enabled: bool) {
+    fn set_recording_card(&mut self, enabled: bool) {
         if enabled {
-            self.edge_preview.get_or_insert_with(edge_preview::EdgePreview::default);
+            self.recording_card.get_or_insert_with(recording_card::RecordingCard::default);
         } else {
-            self.edge_preview = None;
+            self.recording_card = None;
         }
     }
 
@@ -404,7 +404,7 @@ impl State {
     ) -> Action {
         let title = self.window_title();
         let work = work_area_size(ctx, anchor);
-        let size = if let Some(edge) = &self.edge_preview {
+        let size = if let Some(edge) = &self.recording_card {
             edge.size(work)
         } else {
             self.size(ctx, work, card)
@@ -432,8 +432,8 @@ impl State {
                     return Action::None;
                 }
                 ctx.request_repaint_after(self.repaint_delay(card.recording));
-                if self.edge_preview.is_some() {
-                    self.draw_edge_card(ctx, card, t)
+                if self.recording_card.is_some() {
+                    self.draw_recording_card(ctx, card, t)
                 } else {
                     self.draw(ctx, card, t, false)
                 }
@@ -491,7 +491,7 @@ impl State {
             } else {
                 full.shrink(1.0)
             };
-            let dent = if demo || card.recovery { None } else { self.avoid.active_dent(rect) };
+            let dent = if demo || card.recovery || !card.recording { None } else { self.avoid.active_dent(rect) };
             let contour = draw_card_surface(&painter, rect, dent, &pal);
 
             let header = if card.recording { HEADER } else { 0.0 };
@@ -571,12 +571,31 @@ impl State {
                     Rect::from_min_size(pos2(copy_rect.left() - 56.0, footer_y - 13.0), vec2(52.0, 26.0))
                 });
                 let label_right = stop_rect.map_or(copy_rect.left(), |r| r.left());
+                let mut label_left = rect.left() + 14.0;
+                if card.status == "Screen Assistant" && card.show_lab_action {
+                    let center = pos2(rect.left() + 24.0, footer_y);
+                    let gear = ui.interact(
+                        Rect::from_center_size(center, Vec2::splat(30.0)),
+                        ui.id().with("assistant_settings"),
+                        egui::Sense::click(),
+                    ).on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Screen Assistant settings");
+                    gear.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Screen Assistant settings"));
+                    if gear.hovered() || gear.has_focus() {
+                        painter.circle_filled(center, 15.0, pal.chip_bg);
+                    }
+                    recording_card::draw_gear(&painter, center, &pal);
+                    if gear.clicked() {
+                        action = Action::AssistantSettings;
+                    }
+                    label_left += 32.0;
+                }
                 let label_clip = Rect::from_min_max(
-                    pos2(rect.left() + 14.0, footer_top),
-                    pos2((label_right - 6.0).max(rect.left() + 14.0), rect.bottom()),
+                    pos2(label_left, footer_top),
+                    pos2((label_right - 6.0).max(label_left), rect.bottom()),
                 );
                 painter.with_clip_rect(label_clip).text(
-                    pos2(rect.left() + 14.0, footer_y),
+                    pos2(label_left, footer_y),
                     Align2::LEFT_CENTER,
                     footer_label,
                     FontId::proportional(12.5),
@@ -910,7 +929,7 @@ impl State {
         #[cfg(windows)]
         {
             let edge = if _recording && !_recovery {
-                self.edge_preview.as_mut()
+                self.recording_card.as_mut()
             } else {
                 None
             };
@@ -1809,7 +1828,7 @@ fn protected_window_with_avoidance(
     anchor: isize,
     scale: f32,
     avoid: &mut Avoidance,
-    edge_preview: Option<&mut edge_preview::EdgePreview>,
+    recording_card: Option<&mut recording_card::RecordingCard>,
     recording: bool,
     recovery: bool,
     t: f64,
@@ -1895,7 +1914,7 @@ fn protected_window_with_avoidance(
         } else {
             None
         };
-        let target_logical = if let Some(preview) = edge_preview {
+        let target_logical = if let Some(preview) = recording_card {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
             let primary = if GetSystemMetrics(SM_SWAPBUTTON) == 0 { VK_LBUTTON } else { VK_RBUTTON };
             let primary_down = GetAsyncKeyState(primary as i32) < 0;
@@ -2144,7 +2163,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_regular_dictation_card_uses_edge_bounce() {
+    fn the_regular_dictation_card_uses_chase() {
         let mut state = State::default();
         let mut card = Card {
             generation: 1,
@@ -2156,14 +2175,15 @@ mod tests {
             text: "",
             status: "Listening",
         };
-        state.use_regular_recording_design(&card, false, true);
-        assert!(state.edge_preview.is_some());
-        assert!(state.edge_preview.as_ref().unwrap().show_transcript);
-        state.use_regular_recording_design(&card, true, true);
-        assert!(state.edge_preview.is_none());
+        state.use_regular_recording_design(&card, true);
+        assert!(state.recording_card.is_some());
+        assert!(state.recording_card.as_ref().unwrap().show_transcript);
+        card.status = "Screen Assistant";
+        state.use_regular_recording_design(&card, true);
+        assert!(state.recording_card.is_some());
         card.recording = false;
-        state.use_regular_recording_design(&card, false, false);
-        assert!(state.edge_preview.is_none());
+        state.use_regular_recording_design(&card, false);
+        assert!(state.recording_card.is_none());
     }
 
     #[test]
@@ -2181,7 +2201,7 @@ mod tests {
         fonts.families.insert(FontFamily::Name("lantern-transcript".into()), proportional);
         ctx.set_fonts(fonts);
         let mut state = State::default();
-        state.set_edge_bounce(edge);
+        state.set_recording_card(edge);
         let (width, height, cancel) = if edge {
             (252.0, 112.0, pos2(204.0, 89.0))
         } else {
@@ -2206,7 +2226,7 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 let card = Card { generation, recording: true, recovery: false, show_lab_action: true, speaking: false, caption: "", text: "", status: "" };
                 cancelled = if edge {
-                    state.draw_edge_card(ctx, &card, 0.0)
+                    state.draw_recording_card(ctx, &card, 0.0)
                 } else {
                     state.draw(ctx, &card, 0.0, false)
                 } == Action::Cancel;
@@ -3268,7 +3288,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_assistant_speaking_card_renders_stop_and_emits_stop_speech() {
+    fn screen_assistant_reply_has_separate_stop_and_settings_buttons() {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&FontFamily::Proportional].clone();
@@ -3292,37 +3312,39 @@ mod tests {
         let r = w - 1.0;
         let stop_center_x = r - 36.0 - 62.0 - 58.0 - 56.0 + 26.0;
 
-        let mut out = Action::None;
-        for events in [
-            vec![egui::Event::PointerMoved(pos2(stop_center_x, footer_y))],
-            vec![
-                egui::Event::PointerMoved(pos2(stop_center_x, footer_y)),
-                egui::Event::PointerButton {
-                    pos: pos2(stop_center_x, footer_y),
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            vec![
-                egui::Event::PointerMoved(pos2(stop_center_x, footer_y)),
-                egui::Event::PointerButton {
-                    pos: pos2(stop_center_x, footer_y),
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        ] {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| {
-                out = state.draw(ctx, &card, 0.0, false);
-            });
+        for (x, expected) in [(stop_center_x, Action::StopSpeech), (25.0, Action::AssistantSettings)] {
+            let mut out = Action::None;
+            for events in [
+                vec![egui::Event::PointerMoved(pos2(x, footer_y))],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, footer_y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, footer_y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![
+                    egui::Event::PointerMoved(pos2(x, footer_y)),
+                    egui::Event::PointerButton {
+                        pos: pos2(x, footer_y),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    out = state.draw(ctx, &card, 0.0, false);
+                });
+            }
+            assert_eq!(out, expected);
         }
-        assert_eq!(out, Action::StopSpeech);
     }
 }

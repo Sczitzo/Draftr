@@ -2710,6 +2710,22 @@ struct ActiveCommand {
     restore_warning: Option<String>,
 }
 
+fn assistant_failure_outcome(detail: &str) -> &'static str {
+    if detail.starts_with("Active window capture needs") || detail.starts_with("No active window") {
+        "Focus another app first"
+    } else if detail.starts_with("Choose a local vision model") {
+        "Choose a vision model"
+    } else if detail.starts_with("Paid cloud AI") {
+        "Cloud AI is off"
+    } else if detail.contains("needs an API key") {
+        "Assistant API key missing"
+    } else if detail.contains("exceeded") {
+        "Screen image too large"
+    } else {
+        "Windows capture failed"
+    }
+}
+
 fn preflight_screen_assistant(
     settings: &Settings,
     has_provider_key: bool,
@@ -4540,8 +4556,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         error: Some(msg.clone()),
                         streaming: false,
                     }));
+                    core.set_outcome(assistant_failure_outcome(&msg), 2.5);
                     core.set_status(msg);
-                    core.set_outcome("Capture failed", 2.5);
                     core.cue(Cue::Error);
                     continue;
                 }
@@ -4583,8 +4599,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             error: Some(msg.clone()),
                             streaming: false,
                         }));
+                        core.set_outcome(assistant_failure_outcome(&e), 2.5);
                         core.set_status(msg);
-                        core.set_outcome("Capture failed", 2.5);
                         core.cue(Cue::Error);
                         continue;
                     }
@@ -7999,7 +8015,7 @@ fn process_assistant(
                     "Screen Assistant Live answered in {:.1} s.",
                     t0.elapsed().as_secs_f32()
                 ));
-                core.set_outcome("Screen Assistant", 12.0);
+                core.set_outcome("Screen Assistant", f32::from(s.assistant_lantern_seconds.clamp(1, 5)));
                 return;
             }
             crate::gemini_live::LiveTurnResult::Canceled => {
@@ -8177,7 +8193,7 @@ fn process_assistant_streaming(
                 "Screen Assistant answered in {:.1} s.",
                 t0.elapsed().as_secs_f32()
             ));
-            core.set_outcome("Screen Assistant", 12.0);
+            core.set_outcome("Screen Assistant", f32::from(s.assistant_lantern_seconds.clamp(1, 5)));
         }
         Err(err) => {
             drop(tts_stream);
@@ -15133,6 +15149,27 @@ mod tests {
             !recorded.iter().any(|p| p.contains("/api/chat") || p.contains("/api/show")),
             "startup probe must be passive with zero warm/load requests: {recorded:?}"
         );
+    }
+
+    #[test]
+    fn screen_assistant_lantern_distinguishes_setup_from_capture_failure() {
+        let mut s = Settings::default();
+        let failure = |s: &Settings, key, missing| {
+            let detail = preflight_screen_assistant(s, key, missing).unwrap_err();
+            assistant_failure_outcome(&detail)
+        };
+        assert_eq!(failure(&s, true, true), "Focus another app first");
+        s.assistant_local_model.clear();
+        s.local_model.clear();
+        assert_eq!(failure(&s, true, false), "Choose a vision model");
+        s.assistant_provider = crate::storage::PromptProvider::Gemini;
+        s.cloud_enabled = false;
+        assert_eq!(failure(&s, true, false), "Cloud AI is off");
+        s.cloud_enabled = true;
+        assert_eq!(failure(&s, false, false), "Assistant API key missing");
+        let missing = crate::screen_capture::capture_screen(None, false).unwrap_err();
+        assert_eq!(assistant_failure_outcome(&missing), "Focus another app first");
+        assert_eq!(assistant_failure_outcome("Windows could not copy pixels from the screen."), "Windows capture failed");
     }
 
     #[test]

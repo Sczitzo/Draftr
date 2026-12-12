@@ -122,7 +122,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::General,
         title: "Screen Assistant · Capture, AI & Voice",
         location: "General > Screen Assistant",
-        keywords: "screen assistant capture scope vision gemini live zonos elevenlabs windows voice tts speak voice speed tone audio active window monitor",
+        keywords: "screen assistant lantern hide reply after seconds timer capture scope vision gemini live zonos elevenlabs windows voice tts speak voice speed tone audio active window monitor",
         dictation_only_ok: false,
         target: SettingsSearchTarget::ScreenAssistant,
         target_key: "screen_assistant.tts",
@@ -3155,6 +3155,25 @@ fn render_general_screen_assistant_card(
             },
         );
 
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        setting_row(
+            ui,
+            p,
+            "Hide reply after",
+            Some("The Lantern closes after speech ends. Text-only replies start the timer immediately."),
+            |ui| {
+                let mut seconds = view.settings.assistant_lantern_seconds.clamp(1, 5);
+                let options = [(1, "1 second"), (2, "2 seconds"), (3, "3 seconds"),
+                    (4, "4 seconds"), (5, "5 seconds")];
+                let label = options[usize::from(seconds - 1)].1;
+                if widgets::styled_combo(ui, "assistant_lantern_seconds", &mut seconds, label, 140.0, &options) {
+                    actions.push(UiAction::SetAssistantLanternSeconds(seconds));
+                }
+            },
+        );
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
@@ -9204,6 +9223,26 @@ mod tests {
             }
         }
         let mut ui_state = SettingsUiState::default();
+        for theme in ThemeId::ALL {
+            let mut state = SettingsUiState { screen_assistant_open: true, ..Default::default() };
+            let rendered = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_general(ui, &theme.palette(), &view, &mut state, &mut Vec::new());
+                    });
+                },
+            );
+            let mut labels = Vec::new();
+            for item in &rendered.shapes {
+                collect(&item.shape, &mut labels);
+            }
+            assert!(labels.iter().any(|s| s == "Hide reply after"), "{theme:?}");
+            assert!(labels.iter().any(|s| s == "2 seconds"), "{theme:?}");
+        }
         // Summary card shows Screen Assistant & Configure when collapsed; drill-down shows full controls.
         for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
             ui_state.screen_assistant_open = false;
@@ -9250,6 +9289,7 @@ mod tests {
             }
             let joined = texts.join("\n");
             assert!(joined.contains("Screen Assistant"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Hide reply after"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Capture scope"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Assistant engine"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("ELEVENLABS_API_KEY ready"), "w={w} h={h} got:\n{joined}");

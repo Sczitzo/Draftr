@@ -18,6 +18,10 @@ fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
 }
 
+fn default_assistant_lantern_seconds() -> u8 {
+    2
+}
+
 fn default_true() -> bool {
     true
 }
@@ -409,6 +413,8 @@ pub struct Settings {
     pub assistant_local_model: String,
     #[serde(default)]
     pub assistant_capture_full_screen: bool,
+    #[serde(default = "default_assistant_lantern_seconds")]
+    pub assistant_lantern_seconds: u8,
     #[serde(default = "default_true")]
     pub assistant_speak_reply: bool,
     #[serde(default)]
@@ -715,6 +721,7 @@ impl Default for Settings {
             assistant_live_voice_hint: String::new(),
             assistant_local_model: String::new(),
             assistant_capture_full_screen: false,
+            assistant_lantern_seconds: default_assistant_lantern_seconds(),
             assistant_speak_reply: true,
             assistant_use_elevenlabs: false,
             assistant_use_zonos: false,
@@ -2340,6 +2347,12 @@ mod tests {
         assert!(legacy.assistant_live_voice.is_empty());
         assert!(legacy.assistant_local_model.is_empty());
         assert!(!legacy.assistant_capture_full_screen);
+        assert_eq!(legacy.assistant_lantern_seconds, 2);
+        let mut edited = legacy.clone();
+        edited.assistant_lantern_seconds = 4;
+        let saved = serde_json::to_string(&edited).unwrap();
+        let restored: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.assistant_lantern_seconds, 4);
         assert!(legacy.assistant_speak_reply);
         assert!(!legacy.assistant_use_elevenlabs);
         assert!(!legacy.assistant_use_zonos);

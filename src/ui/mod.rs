@@ -1499,6 +1499,7 @@ pub enum UiAction {
     StopVoicePreview,
     SetAssistantLocalModel(String),
     SetAssistantCaptureFullScreen(bool),
+    SetAssistantLanternSeconds(u8),
     SetAssistantSpeakReply(bool),
     SetAssistantTtsBackend(AssistantTtsBackend),
     SetAssistantZonosUrl(String),

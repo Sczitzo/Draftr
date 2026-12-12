@@ -1,6 +1,6 @@
 use super::{
-    edge_bounce::EdgeBounce, egui, pos2, vec2, Align2, FontId, LanternPalette, Pos2, Rect, State,
-    Stroke, Vec2, Card, Color32,
+    chase::Chase, egui, pos2, vec2, Align2, Card, Color32, FontId, LanternPalette, Pos2, Rect,
+    State, Stroke, Vec2,
 };
 
 const WIDTH: f32 = 252.0;
@@ -8,10 +8,10 @@ const HEADER: f32 = 64.0;
 const CARD_HEIGHT: f32 = 112.0;
 const TRANSCRIPT_HEIGHT: f32 = 72.0;
 
-pub(super) struct EdgePreview {
+pub(super) struct RecordingCard {
     position: Option<Pos2>,
     monitor: Option<(Rect, f32)>,
-    motion: EdgeBounce,
+    motion: Chase,
     settings_open: bool,
     motion_enabled: bool,
     pub(super) show_transcript: bool,
@@ -19,12 +19,12 @@ pub(super) struct EdgePreview {
     drag_offset: Option<Vec2>,
 }
 
-impl Default for EdgePreview {
+impl Default for RecordingCard {
     fn default() -> Self {
         Self {
             position: None,
             monitor: None,
-            motion: EdgeBounce::default(),
+            motion: Chase::default(),
             settings_open: false,
             motion_enabled: true,
             show_transcript: false,
@@ -34,11 +34,18 @@ impl Default for EdgePreview {
     }
 }
 
-impl EdgePreview {
+impl RecordingCard {
     pub(super) fn size(&self, work: Vec2) -> Vec2 {
         // Keep the hit area steady when new words arrive so motion and drag stay continuous.
-        let transcript_height = if self.show_transcript { TRANSCRIPT_HEIGHT } else { 0.0 };
-        vec2(WIDTH.min(work.x.max(1.0)), (CARD_HEIGHT + transcript_height).min(work.y.max(1.0)))
+        let transcript_height = if self.show_transcript {
+            TRANSCRIPT_HEIGHT
+        } else {
+            0.0
+        };
+        vec2(
+            WIDTH.min(work.x.max(1.0)),
+            (CARD_HEIGHT + transcript_height).min(work.y.max(1.0)),
+        )
     }
 
     pub(super) fn place(
@@ -54,7 +61,7 @@ impl EdgePreview {
         if self.monitor != Some((work, scale)) {
             self.monitor = Some((work, scale));
             self.position = None;
-            self.motion = EdgeBounce::default();
+            self.motion = Chase::default();
             self.drag_offset = None;
             self.start_drag = None;
         }
@@ -63,11 +70,10 @@ impl EdgePreview {
             (work.bottom() - size.y).max(work.top()),
         );
         let clamp = |p: Pos2| p.clamp(work.min, max);
-        // Leave enough room at the right for an approach from that side, and
-        // put the card around mid-screen so the bottom edge can be reached too.
+        // Leave room for a deliberate approach from any side.
         let origin = clamp(
             self.position
-                .unwrap_or_else(|| pos2(max.x - 88.0, max.y - 88.0)),
+                .unwrap_or_else(|| pos2(max.x - 112.0, max.y - 112.0)),
         );
         if let Some(offset) = self.start_drag.take().filter(|_| pointer_down) {
             self.drag_offset = Some(offset);
@@ -78,7 +84,7 @@ impl EdgePreview {
             clamp(cursor - offset)
         } else {
             if self.drag_offset.take().is_some() {
-                self.motion = EdgeBounce::default();
+                self.motion = Chase::default();
             }
             let pressed_on_lantern = pointer_down
                 && cursor.is_some_and(|p| Rect::from_min_size(origin, size).contains(p));
@@ -99,9 +105,9 @@ impl EdgePreview {
 
 impl State {
     pub fn reset_preview_position(&mut self) {
-        if let Some(preview) = &mut self.edge_preview {
+        if let Some(preview) = &mut self.recording_card {
             preview.position = None;
-            preview.motion = EdgeBounce::default();
+            preview.motion = Chase::default();
             preview.start_drag = None;
             preview.drag_offset = None;
         } else {
@@ -109,33 +115,37 @@ impl State {
         }
     }
 
-    pub fn edge_settings_open(&self) -> bool {
-        self.edge_preview
+    pub fn card_settings_open(&self) -> bool {
+        self.recording_card
             .as_ref()
             .is_some_and(|preview| preview.settings_open)
     }
 
-    pub fn toggle_edge_settings(&mut self) {
-        if let Some(preview) = &mut self.edge_preview {
+    pub fn toggle_card_settings(&mut self) {
+        if let Some(preview) = &mut self.recording_card {
             preview.settings_open = !preview.settings_open;
         }
     }
 
-    pub fn edge_motion_enabled(&mut self) -> Option<&mut bool> {
-        self.edge_preview
+    pub fn card_motion_enabled(&mut self) -> Option<&mut bool> {
+        self.recording_card
             .as_mut()
             .map(|preview| &mut preview.motion_enabled)
     }
 
-    pub(super) fn draw_edge_card(&mut self, ctx: &egui::Context, card: &Card<'_>, t: f64) -> super::Action {
-        let preview = self
-            .edge_preview
-            .as_mut()
-            .expect("Edge Bounce preview state");
+    pub(super) fn draw_recording_card(
+        &mut self,
+        ctx: &egui::Context,
+        card: &Card<'_>,
+        t: f64,
+    ) -> super::Action {
+        let preview = self.recording_card.as_mut().expect("recording card state");
         let pal = LanternPalette::resolve(self.theme_palette, self.high_contrast);
         let mut voice = pal.voice_palette(self.theme_palette, self.high_contrast);
         if !self.high_contrast {
-            voice.accent = self.theme_palette.map_or(Color32::from_rgb(252, 127, 126), |theme| theme.rec);
+            voice.accent = self
+                .theme_palette
+                .map_or(Color32::from_rgb(252, 127, 126), |theme| theme.rec);
         }
         let mut action = super::Action::None;
         egui::CentralPanel::default()
@@ -163,7 +173,7 @@ impl State {
                         settings_rect,
                         egui::Checkbox::new(
                             &mut preview.motion_enabled,
-                            egui::RichText::new("Edge Bounce motion").color(pal.text),
+                            egui::RichText::new("Dodge slow pointers").color(pal.text),
                         ),
                     )
                     .on_hover_text("Follows the Windows animation preference.");
@@ -234,20 +244,13 @@ impl State {
                 if gear.hovered() || gear.has_focus() || preview.settings_open {
                     painter.circle_filled(gear_center, 15.0, pal.chip_bg);
                 }
-                let gear_outline = (0..32)
-                    .map(|i| {
-                        let angle = i as f32 * std::f32::consts::TAU / 32.0;
-                        let radius = if matches!(i % 4, 1 | 2) { 9.0 } else { 7.0 };
-                        gear_center + vec2(angle.cos(), angle.sin()) * radius
-                    })
-                    .collect();
-                painter.add(egui::Shape::closed_line(
-                    gear_outline,
-                    Stroke::new(1.5_f32, pal.text),
-                ));
-                painter.circle_stroke(gear_center, 3.0, Stroke::new(1.5_f32, pal.text));
+                draw_gear(&painter, gear_center, &pal);
 
-                let stop_label = if self.demo_mode { "Stop sample" } else { "Cancel recording" };
+                let stop_label = if self.demo_mode {
+                    "Stop sample"
+                } else {
+                    "Cancel recording"
+                };
                 let stop = icon_button(ui, stop_center, stop_label, egui::Sense::click());
                 if stop.hovered() || stop.has_focus() {
                     painter.circle_filled(stop_center, 15.0, pal.chip_bg);
@@ -263,11 +266,17 @@ impl State {
                 {
                     action = super::Action::Cancel;
                 }
-                if preview.show_transcript && !card.text.is_empty() && !preview.settings_open
+                if preview.show_transcript
+                    && !card.text.is_empty()
+                    && !preview.settings_open
                     && rect.bottom() > rect.top() + CARD_HEIGHT + 9.0
                 {
                     let top = rect.top() + CARD_HEIGHT - 2.0;
-                    painter.hline(rect.left() + 14.0..=rect.right() - 14.0, top, Stroke::new(1.0, pal.border));
+                    painter.hline(
+                        rect.left() + 14.0..=rect.right() - 14.0,
+                        top,
+                        Stroke::new(1.0_f32, pal.border),
+                    );
                     let body = Rect::from_min_max(
                         pos2(rect.left() + 14.0, top + 6.0),
                         pos2(rect.right() - 14.0, rect.bottom() - 6.0),
@@ -275,10 +284,15 @@ impl State {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                         ui.set_clip_rect(body);
                         ui.set_height(body.height());
-                        egui::ScrollArea::vertical().id_salt(("edge-lantern-text", card.generation))
-                            .max_height(body.height()).stick_to_bottom(true).auto_shrink([false, false])
+                        egui::ScrollArea::vertical()
+                            .id_salt(("recording-lantern-text", card.generation))
+                            .max_height(body.height())
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let text = egui::RichText::new(card.text).font(super::transcript_font()).color(pal.text);
+                                let text = egui::RichText::new(card.text)
+                                    .font(super::transcript_font())
+                                    .color(pal.text);
                                 ui.add(egui::Label::new(text).wrap().selectable(false));
                             });
                     });
@@ -307,4 +321,62 @@ fn icon_button(
             egui::CursorIcon::PointingHand
         })
         .on_hover_text(label)
+}
+
+pub(super) fn draw_gear(painter: &egui::Painter, gear_center: Pos2, pal: &LanternPalette) {
+    let gear_outline = (0..32)
+        .map(|i| {
+            let angle = i as f32 * std::f32::consts::TAU / 32.0;
+            let radius = if matches!(i % 4, 1 | 2) { 9.0 } else { 7.0 };
+            gear_center + vec2(angle.cos(), angle.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::closed_line(
+        gear_outline,
+        Stroke::new(1.5_f32, pal.text),
+    ));
+    painter.circle_stroke(gear_center, 3.0, Stroke::new(1.5_f32, pal.text));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_recording_card_dodges_slow_and_is_catchable_at_medium_speed() {
+        let work = Rect::from_min_max(Pos2::ZERO, pos2(1706.67, 912.0));
+        let scale = 2.25;
+        for x in [-1.0, 0.0, 1.0] {
+            for y in [-1.0, 0.0, 1.0] {
+                if x == 0.0 && y == 0.0 {
+                    continue;
+                }
+                let outward = vec2(x, y).normalized();
+                for speed in [120.0, 440.0] {
+                    let mut card = RecordingCard {
+                        show_transcript: true,
+                        ..Default::default()
+                    };
+                    let size = card.size(work.size());
+                    let origin = card.place(work, size, scale, None, 0.0, true, false);
+                    let edge = origin + size * 0.5 + vec2(x * size.x, y * size.y) * 0.5;
+                    let mut pos = origin;
+                    for frame in 0..=48 {
+                        let gap = 108.0 - speed * frame as f32 / 60.0;
+                        if gap < 10.0 {
+                            break;
+                        }
+                        let p = edge + outward * gap;
+                        let pixel = pos2((p.x * scale).round(), (p.y * scale).round()) / scale;
+                        pos = card.place(work, size, scale, Some(pixel), frame as f64 / 60.0, true, false);
+                    }
+                    if speed == 120.0 {
+                        assert!((origin - pos).dot(outward) > 30.0, "no escape from {outward:?}");
+                    } else {
+                        assert_eq!(pos, origin, "missed catch from {outward:?}");
+                    }
+                }
+            }
+        }
+    }
 }
