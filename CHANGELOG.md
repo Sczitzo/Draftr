@@ -6,12 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.20.2] - 2026-12-11
 
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.2) · 815 MB ZIP · 818 MB extracted
+
 ### Fixed
 
 - What’s New buttons and walkthroughs now highlight the same controls. Earlier guides explain retired Lantern behavior and adapt to empty workspaces.
 - Added screenshots of the shortcuts, Windows setup, update controls and local connection test. Replay guides in **Settings → System → Update library**.
 
 ## [1.20.1] - 2026-12-11
+
+[Windows download](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1) · 814 MB ZIP · 817 MB extracted · [Dictation benchmarks and file checksums](tools/benchmark/v1.20.1.md)
 
 ### Changed
 

@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Draftr! Draftr is a 100% pure-Rus
 
 1. **Rust MSVC toolchain** (`stable-x86_64-pc-windows-msvc` via [rustup](https://rustup.rs/)).
 2. **Visual Studio Build Tools** with the **Desktop development with C++** workload and **Windows 10/11 SDK**.
-3. **Python 3** (optional, required only to run [`tools/check_mechanics.py`](tools/check_mechanics.py) or [`tools/benchmark/bench.py`](tools/benchmark/bench.py)).
+3. **Python 3** is optional for development. It runs the [mechanics checks](tools/check_mechanics.py) and [benchmark tools](tools/benchmark/README.md). Draftr itself does not require Python.
 
 ## Development Setup & Verification
 
@@ -23,7 +23,9 @@ cargo build --release --locked
 
 ### Additional Checks by Change Area
 
-- **UI, theme, or layout changes:** Run the automated 32-step native UI check (covering every screen, `Sidebar` / `Writer's desk` / `Compact 480×760` layouts, and `Dictation Only` mode) and remove the temporary folder afterward:
+- **Benchmarks and download sizes.** Follow the [benchmark guide](tools/benchmark/README.md) and record the exact release and test settings. Report key-release timing separately from speech processing speed. Check the public ZIP and extracted files against the [versioned report](tools/benchmark/v1.20.1.md). Keep clipboard contents, local paths and raw session files private.
+
+- **UI, theme, or layout changes:** Run the automated native UI check (covering `Sidebar` / `Writer's desk` / `Compact 480×760` layouts and `Dictation Only` mode) and remove the temporary folder afterward:
 
   ```powershell
   Start-Process -Wait -PassThru -FilePath .\target\release\draftr.exe -ArgumentList "--ui-check", "$env:TEMP\draftr-ui-check"
