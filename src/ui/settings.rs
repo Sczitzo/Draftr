@@ -2910,16 +2910,19 @@ fn render_general_behavior_card(
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
 
-        let mut dodge = view.settings.lantern_dodge;
-        if setting_toggle_row(
-            ui,
-            p,
-            "Classic dodge",
-            Some("Let the Lantern move aside and return. Turn off for drag only."),
-            &mut dodge,
-        ) {
-            actions.push(UiAction::SetLanternDodge(dodge));
-        }
+        let dodge_row = ui.scope(|ui| {
+            let mut dodge = view.settings.lantern_dodge;
+            if setting_toggle_row(
+                ui,
+                p,
+                "Classic dodge",
+                Some("Let the Lantern move aside and return. Turn off for drag only."),
+                &mut dodge,
+            ) {
+                actions.push(UiAction::SetLanternDodge(dodge));
+            }
+        });
+        view.tour_registry.track("settings.lantern_dodge", &dodge_row.response);
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);

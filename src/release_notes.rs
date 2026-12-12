@@ -7,6 +7,8 @@
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HighlightVisual {
+    CompactLantern,
+    ClassicDodge,
     LanternChase,
     AssistantDelay,
     LanternControls,
@@ -32,6 +34,7 @@ pub enum HighlightVisual {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HighlightTarget {
     FloatingCard,
+    LanternDodge,
     AssistantDelay,
     None,
     InsightsOverview,
@@ -73,6 +76,21 @@ pub struct ReleaseEntry {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.20.1",
+        date: "December 2026",
+        summary: "The compact Lantern stays put by default. Drag the six dots to move it or turn on Classic dodge.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Drag the six dots to move the Lantern",
+                detail: "The red Lantern stays put while you record. Live words and cleanup still appear in supported text boxes, without a second copy on the Lantern.",
+            },
+            ReleaseHighlight {
+                title: "Bring back the original dodge",
+                detail: "Open the gear and turn on Classic dodge to make the Lantern move aside and return like it did in 1.18. Turn it off for drag only. Draftr remembers your choice.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.20.0",
         date: "December 2026",
@@ -688,13 +706,23 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.20.1", 0) => HighlightSpotlight {
+            visual: HighlightVisual::CompactLantern,
+            cta_label: "Show floating card",
+            target: HighlightTarget::FloatingCard,
+        },
+        ("1.20.1", 1) => HighlightSpotlight {
+            visual: HighlightVisual::ClassicDodge,
+            cta_label: "Show classic dodge",
+            target: HighlightTarget::LanternDodge,
+        },
         ("1.20.0", 0) | ("1.19.1", 0 | 1) => HighlightSpotlight {
             visual: if clean == "1.20.0" { HighlightVisual::LanternChase } else { HighlightVisual::LanternControls },
             cta_label: "Show floating card",

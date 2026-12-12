@@ -387,6 +387,27 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_20_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1201-floating-card",
+        target_id: "settings.floating_card",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Move the compact Lantern",
+        body: "Turn on Floating card. While recording, drag the six dots to move the Lantern. Your words stay in the text box.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1201-classic-dodge",
+        target_id: "settings.lantern_dodge",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Choose how the Lantern moves",
+        body: "Leave Classic dodge off for drag only. Turn it on to let the Lantern move aside and return. The gear on the Lantern has the same switch.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_20_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1200-floating-card",
@@ -431,6 +452,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[TourStep {
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.20.1" => Some(RELEASE_1_20_1_TOUR_STEPS),
         "1.20.0" => Some(RELEASE_1_20_0_TOUR_STEPS),
         "1.19.1" => Some(RELEASE_1_19_1_TOUR_STEPS),
         "1.19.0" => Some(RELEASE_1_19_0_TOUR_STEPS),

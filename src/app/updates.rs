@@ -4,6 +4,8 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::{codecs::png::PngDecoder, AnimationDecoder};
 use std::io::Cursor;
 
+const COMPACT: &[u8] = include_bytes!("../../assets/whats-new/drag-only.png");
+const DODGE: &[u8] = include_bytes!("../../assets/whats-new/classic-dodge.png");
 const CHASE: &[u8] = include_bytes!("../../assets/whats-new/chase.png");
 const TIMER: &[u8] = include_bytes!("../../assets/whats-new/delay.png");
 const CONTROLS: &[u8] = include_bytes!("../../assets/whats-new/controls.png");
@@ -64,10 +66,11 @@ impl Player {
                     f.into_buffer()
                 })
             } else {
-                image::load_from_memory(if scene == HighlightVisual::AssistantDelay {
-                    TIMER
-                } else {
-                    CONTROLS
+                image::load_from_memory(match scene {
+                    HighlightVisual::CompactLantern => COMPACT,
+                    HighlightVisual::ClassicDodge => DODGE,
+                    HighlightVisual::AssistantDelay => TIMER,
+                    _ => CONTROLS,
                 })
                 .ok()
                 .map(|img| img.into_rgba8())
@@ -111,6 +114,15 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_card_and_dodge_show_distinct_native_views() {
+        let card = image::load_from_memory(COMPACT).unwrap().into_rgba8();
+        let gear = image::load_from_memory(DODGE).unwrap().into_rgba8();
+        assert_eq!(card.dimensions(), (567, 252));
+        assert_eq!(card.dimensions(), gear.dimensions());
+        assert_ne!(card, gear);
+    }
 
     #[test]
     fn clip_shows_motion_and_options_and_has_a_static_poster() {

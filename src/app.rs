@@ -6598,6 +6598,13 @@ impl DraftrApp {
                         self.toast("Could not start the Windows input setup.");
                     }
                 }
+                UiAction::ShowLanternDodgeSetting => {
+                    self.apply_tour_nav(TourNavigation {
+                        page: Some(Page::Settings),
+                        settings_section: Some(SettingsSection::General),
+                        reveal_target: Some("settings.lantern_dodge"),
+                    });
+                }
                 UiAction::ShowFloatingCardSetting => {
                     self.apply_tour_nav(TourNavigation {
                         page: Some(Page::Settings),
@@ -11672,6 +11679,7 @@ impl DraftrApp {
                     lx += 11.0 + gw + 14.0;
                 }
             }
+            HighlightVisual::CompactLantern | HighlightVisual::ClassicDodge |
             HighlightVisual::LanternChase | HighlightVisual::AssistantDelay | HighlightVisual::LanternControls => {}
             HighlightVisual::Generic => {
                 let icon_r = Rect::from_center_size(pos2(inner.center().x, inner.center().y - 12.0), vec2(26.0, 26.0));
@@ -12532,7 +12540,12 @@ impl DraftrApp {
                             ui.label(RichText::new(format!("Archive  ·  {}",entry.date)).size(12.0).color(p.muted));
                             ui.add_space(5.0);
                         }
-                        if matches!(visual,Visual::LanternChase|Visual::LanternControls|Visual::AssistantDelay) {
+                        if matches!(visual, Visual::CompactLantern | Visual::ClassicDodge) {
+                            let width = w.min(345.0);
+                            let (row, _) = ui.allocate_exact_size(vec2(w, width * 112.0 / 252.0), Sense::hover());
+                            let canvas = egui::Rect::from_center_size(row.center(), vec2(width, row.height()));
+                            self.updates.player.draw(ui, canvas, visual, false);
+                        } else if matches!(visual,Visual::LanternChase|Visual::LanternControls|Visual::AssistantDelay) {
                             let ratio = if visual==Visual::AssistantDelay {230.0/834.0} else {364.0/960.0};
                             let (canvas,_) = ui.allocate_exact_size(vec2(w,w*ratio),Sense::hover());
                             self.updates.player.draw(ui,canvas,visual,self.lantern_animation);
@@ -12556,8 +12569,8 @@ impl DraftrApp {
                         ui.add(egui::Label::new(RichText::new(item.title).strong().size(19.0).color(p.fg)).wrap());
                         ui.add_space(4.0);
                         ui.add(egui::Label::new(RichText::new(item.detail).size(14.0).color(p.fg)).wrap());
-                        if entry.version == "1.19.1" && slide == 0 {
-                            ui.label(RichText::new("In v1.20, a normal approach catches the card. Edge Bounce has been retired.").color(p.muted));
+                        if (entry.version == "1.19.1" || entry.version == "1.20.0") && slide == 0 {
+                            ui.label(RichText::new("Since 1.20.1, the Lantern stays put unless you turn on Classic dodge.").color(p.muted));
                         }
                     });
                 ui.add_space(10.0);
@@ -12572,6 +12585,7 @@ impl DraftrApp {
                     let cta = if self.settings.dictation_only && spotlight.target == Target::InsightsVocabulary { "Open Dictionary" } else { spotlight.cta_label };
                     if !blocked && spotlight.target != Target::None && secondary_btn(ui,p,cta,true).clicked() {
                         match spotlight.target {
+                            Target::LanternDodge => actions.push(UiAction::ShowLanternDodgeSetting),
                             Target::FloatingCard => actions.push(UiAction::ShowFloatingCardSetting),
                             Target::AssistantDelay => actions.push(UiAction::OpenScreenAssistantSettings),
                             Target::InsightsOverview | Target::InsightsHistory => {
@@ -23443,7 +23457,9 @@ mod close_policy_tests {
         let latest = crate::release_notes::current();
         let steps = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(steps.iter().map(|s| s.target_id).collect::<Vec<_>>(),
-            ["settings.floating_card", "settings.reply_delay"]);
+            ["settings.floating_card", "settings.lantern_dodge"]);
+        let previous = crate::tour::release_tour_steps("1.20.0").unwrap();
+        assert_eq!(previous[1].target_id, "settings.reply_delay");
         for release in crate::release_notes::RELEASES {
             assert_eq!(crate::release_notes::for_version(release.version), Some(release));
             assert_eq!(crate::tour::release_tour_steps(release.version).is_some(),
@@ -23531,7 +23547,7 @@ mod close_policy_tests {
             }
         }
 
-        // Next reveals the delay slide. Its shortcut opens Screen Assistant settings.
+        // Next reveals the Classic dodge switch and its settings shortcut.
         let click_pos = |texts: &[(Pos2, String)], label: &str| -> Pos2 {
             texts
                 .iter()
@@ -23610,7 +23626,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::OpenScreenAssistantSettings)));
+            .any(|a| matches!(a, UiAction::ShowLanternDodgeSetting)));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -23669,6 +23685,7 @@ mod close_policy_tests {
         };
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
         app.lantern_animation = false;
+        app.updates.entry = crate::release_notes::for_version("1.20.0");
         let page = render(&mut app);
         assert!(page.iter().any(|(_, t)| t == "Play demo"));
         let _ = click_at(&mut app, click_pos(&page, "Update library"));
@@ -23863,6 +23880,18 @@ mod close_policy_tests {
         );
 
         assert!(app.tour_registry.rect_of("settings.floating_card").is_some());
+        let dodge = app.tour_state.next().expect("Classic dodge step");
+        app.apply_tour_nav(dodge);
+        assert!(!app.settings_ui.screen_assistant_open);
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 760.0))),
+                ..Default::default()
+            }, |ctx| { let _ = app.render_shell(ctx, &p); });
+        }
+        assert!(app.tour_registry.rect_of("settings.lantern_dodge").is_some());
+        let first = app.tour_state.start_release_tour("1.20.0").unwrap();
+        app.apply_tour_nav(first);
         let delay = app.tour_state.next().expect("second step");
         app.apply_tour_nav(delay);
         assert!(app.settings_ui.screen_assistant_open);

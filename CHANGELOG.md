@@ -4,6 +4,13 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.20.1] - 2026-12-11
+
+### Changed
+
+- The red recording Lantern stays put by default. Drag the six dots to move it. Enable **Classic dodge** in the gear or Settings → General to bring back the 1.18 movement. Draftr remembers your choice.
+- The Lantern no longer displays a second copy of your dictation. Live typing and cleanup in supported text fields are unchanged.
+
 ## [1.20.0] - 2026-12-11
 
 ### Added

@@ -1576,6 +1576,7 @@ pub enum UiAction {
     OpenWhatsNew,
     OpenUpdateLibrary,
     ShowFloatingCardSetting,
+    ShowLanternDodgeSetting,
     WhatsNewStartWalkthrough,
     OpenReleaseNotesUrl(String),
 
