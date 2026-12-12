@@ -300,6 +300,8 @@ cargo build --release --locked
 
 You're welcome to use Draftr for free. If you sell it as-is or under your own name, please credit me as Sczitzo and link back to this project.
 
-This request applies to past, current, and future versions of Draftr. If you make money from those sales, I'd appreciate it if you shared some of what you earn. I put a lot of work into building Draftr, and I respect the work you put into selling it. Any payment is voluntary. [Support Draftr through PayPal](https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG).
+This request applies to past, current, and future versions of Draftr. If you make money from those sales, I'd appreciate it if you shared some of what you earn. I put a lot of work into building Draftr, and I respect the work you put into selling it. Any payment is voluntary.
+
+[![Buy Me a Taco (PayPal donation)](assets/donate-taco.svg)](https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG)
 
 Draftr is available under the [MIT license](LICENSE).
