@@ -1,11 +1,11 @@
 # Draftr
 
-> Draftr v1.20.1 is a free, MIT-licensed Windows 10 and 11 (x64) app for offline voice typing, file transcription and meeting notes without a bot. It uses a native Rust interface and a bundled English Parakeet 0.6B speech model on the CPU. English dictation needs no account, dedicated GPU or cloud service.
+> Draftr v1.20.2 is a free, MIT-licensed Windows 10 and 11 (x64) app for offline voice typing, file transcription and meeting notes without a bot. It uses a native Rust interface and a bundled English Parakeet 0.6B speech model on the CPU. English dictation needs no account, dedicated GPU or cloud service.
 
 ## Windows download
 
-- [Draftr v1.20.1 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1) — Download Draftr-v1.20.1-windows-x64.zip (814 MB). Extract all 22 files (817 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together.
-- The extracted folder includes the 731.4 MB speech model, 25.1 MB desktop app, 3.6 MB command-line tool and 56.8 MB of supporting files. Optional AI cleanup models add about 2.0–6.6 GB each.
+- [Draftr v1.20.2 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.2) — Download Draftr-v1.20.2-windows-x64.zip (815 MB). Extract all 22 files (818 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together.
+- The extracted folder includes the 731.4 MB speech model, 26.2 MB desktop app, 3.6 MB command-line tool and 56.8 MB of supporting files. Optional AI cleanup models add about 2.0–6.6 GB each.
 - [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) — The Microsoft Defender review and separate offline scan from December 10 apply only to v1.18.0. The v1.15.0 warning remains in place.
 
 ## Windows 11 benchmarks
