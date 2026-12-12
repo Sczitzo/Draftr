@@ -6134,6 +6134,7 @@ impl DraftrApp {
                 UiAction::SetDestination(d) => self.settings.destination = d,
                 UiAction::SetLivePreview(v) => self.settings.live_preview = v,
                 UiAction::SetFloatingCard(v) => self.settings.floating_card = v,
+                UiAction::SetLanternDodge(v) => self.settings.lantern_dodge = v,
                 UiAction::SetSounds(v) => self.settings.sounds = v,
                 UiAction::SetSoundPack(pack) => {
                     let normalized = pack.trim().to_ascii_lowercase();
@@ -15003,12 +15004,8 @@ impl DraftrApp {
             || snap.live_note == "Screen Assistant Live";
         let caption = if is_assistant_live {
             snap.live_note.as_str()
-        } else if snap.live_note == "Preview paused" {
-            "Preview paused"
         } else if self.snap_hands_free {
             "Tap hotkey to finish"
-        } else if self.settings.live_preview {
-            "Live preview"
         } else {
             "Recording"
         };
@@ -15081,17 +15078,12 @@ impl DraftrApp {
             ctx.request_repaint_after(self.lantern.repaint_delay(false));
             self.handle_recovery_stack_action(action);
         } else {
-            let body_text = if recording && self.settings.live_preview {
-                snap.live_text.as_str()
-            } else {
-                assistant_answer.as_deref().unwrap_or_default()
-            };
             let card = lantern::Card {
                 generation: snap.generation,
                 recording,
                 recovery: show_reply_card,
                 caption,
-                text: body_text,
+                text: assistant_answer.as_deref().unwrap_or_default(),
                 status,
                 show_lab_action: !self.settings.dictation_only,
                 speaking: assistant_answer.is_some() && self.core.tts_speaking(),
@@ -15100,7 +15092,7 @@ impl DraftrApp {
             let anchor = snap.anchor;
             let animated = self.lantern_animation;
             self.lantern.update(&card, t, self.core.level(), animated);
-            self.lantern.use_regular_recording_design(&card, self.settings.live_preview);
+            self.lantern.use_regular_recording_design(&card, self.settings.lantern_dodge);
             let action = self.lantern.show_recording_viewport(ctx, &card, anchor, t, animated);
             self.handle_lantern_action(action, generation, None, assistant_answer);
         }
@@ -15229,6 +15221,7 @@ impl DraftrApp {
                     self.core.shared.lock().unwrap().outcome = None;
                 }
             }
+            lantern::Action::SetLanternDodge(enabled) => self.settings.lantern_dodge = enabled,
             lantern::Action::AssistantSettings => {
                 if assistant_answer.is_some() && !self.settings.dictation_only {
                     self.open_screen_assistant_settings();
@@ -18593,6 +18586,22 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn lantern_dodge_is_shared_by_gear_and_general_and_preserves_live_preview() {
+        let path = test_profile("lantern-dodge-choice");
+        let mut app = make_test_app(&path);
+        let legacy: crate::storage::Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.lantern_dodge);
+        app.settings.live_preview = true;
+        app.handle_lantern_action(crate::lantern::Action::SetLanternDodge(true), 1, None, None);
+        let json = serde_json::to_string(&app.settings).unwrap();
+        let restored: crate::storage::Settings = serde_json::from_str(&json).unwrap();
+        assert!(restored.lantern_dodge && restored.live_preview);
+        app.handle_actions(&eframe::egui::Context::default(), vec![crate::ui::UiAction::SetLanternDodge(false)]);
+        assert!(!app.settings.lantern_dodge && app.settings.live_preview);
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn open_screen_assistant_settings_opens_general_drilldown_directly() {
         let path = test_profile("open-screen-assistant-settings");
         let mut app = make_test_app_on_page(&path, super::Page::Dictate);
@@ -20485,6 +20494,7 @@ mod close_policy_tests {
             let behavior_titles = [
                 "Live preview",
                 "Floating card",
+                "Classic dodge",
                 "Sound cues",
                 "Restore clipboard",
                 "Quiet / whisper mode",

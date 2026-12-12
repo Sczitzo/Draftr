@@ -1,51 +1,42 @@
 use super::{
-    chase::Chase, egui, pos2, vec2, Align2, Card, Color32, FontId, LanternPalette, Pos2, Rect,
-    State, Stroke, Vec2,
+    egui, pos2, vec2, Align2, Avoidance, Card, Color32, FontId, LanternPalette, Pos2, Rect, State,
+    Stroke, Vec2,
 };
 
 const WIDTH: f32 = 252.0;
 const HEADER: f32 = 64.0;
 const CARD_HEIGHT: f32 = 112.0;
-const TRANSCRIPT_HEIGHT: f32 = 72.0;
 
+#[derive(Default)]
 pub(super) struct RecordingCard {
-    position: Option<Pos2>,
     monitor: Option<(Rect, f32)>,
-    motion: Chase,
+    motion: Avoidance,
     settings_open: bool,
     motion_enabled: bool,
-    pub(super) show_transcript: bool,
     start_drag: Option<Vec2>,
     drag_offset: Option<Vec2>,
 }
 
-impl Default for RecordingCard {
-    fn default() -> Self {
-        Self {
-            position: None,
-            monitor: None,
-            motion: Chase::default(),
-            settings_open: false,
-            motion_enabled: true,
-            show_transcript: false,
-            start_drag: None,
-            drag_offset: None,
-        }
-    }
-}
-
 impl RecordingCard {
     pub(super) fn size(&self, work: Vec2) -> Vec2 {
-        // Keep the hit area steady when new words arrive so motion and drag stay continuous.
-        let transcript_height = if self.show_transcript {
-            TRANSCRIPT_HEIGHT
-        } else {
-            0.0
+        vec2(WIDTH.min(work.x.max(1.0)), CARD_HEIGHT.min(work.y.max(1.0)))
+    }
+
+    fn pin(&mut self, at: Pos2) {
+        self.motion = Avoidance {
+            pos: Some(at),
+            custom_home: Some(at),
+            ..Default::default()
         };
-        vec2(
-            WIDTH.min(work.x.max(1.0)),
-            (CARD_HEIGHT + transcript_height).min(work.y.max(1.0)),
-        )
+    }
+
+    pub(super) fn set_dodge(&mut self, enabled: bool) {
+        if self.motion_enabled != enabled {
+            self.motion_enabled = enabled;
+            if let Some(pos) = self.motion.pos {
+                self.pin(pos);
+            }
+        }
     }
 
     pub(super) fn place(
@@ -60,8 +51,7 @@ impl RecordingCard {
     ) -> Pos2 {
         if self.monitor != Some((work, scale)) {
             self.monitor = Some((work, scale));
-            self.position = None;
-            self.motion = Chase::default();
+            self.motion = Avoidance::default();
             self.drag_offset = None;
             self.start_drag = None;
         }
@@ -70,44 +60,59 @@ impl RecordingCard {
             (work.bottom() - size.y).max(work.top()),
         );
         let clamp = |p: Pos2| p.clamp(work.min, max);
-        // Leave room for a deliberate approach from any side.
-        let origin = clamp(
-            self.position
-                .unwrap_or_else(|| pos2(max.x - 112.0, max.y - 112.0)),
-        );
+        let origin = clamp(self.motion.pos.unwrap_or_else(|| {
+            if self.motion_enabled {
+                super::dock_origin(super::DockSlot::Home, work, size)
+            } else {
+                pos2(max.x - 112.0, max.y - 112.0)
+            }
+        }));
+        if !pointer_down {
+            self.drag_offset = None;
+        }
         if let Some(offset) = self.start_drag.take().filter(|_| pointer_down) {
             self.drag_offset = Some(offset);
         }
-        let position = if let (Some(offset), Some(cursor)) =
-            (self.drag_offset, cursor.filter(|_| pointer_down))
+        if let Some(offset) = self.drag_offset {
+            let dragged = cursor.map_or(origin, |p| clamp(p - offset));
+            self.pin(dragged);
+            return dragged;
+        }
+        // The old Lantern only guarded Cancel. Protect all three controls
+        // and the open settings panel from both pressure and return motion.
+        let controls =
+            Rect::from_min_size(origin + vec2(0.0, HEADER), vec2(size.x, size.y - HEADER));
+        if !self.motion_enabled
+            || !animated
+            || self.settings_open
+            || cursor.is_some_and(|p| controls.expand(6.0).contains(p))
         {
-            clamp(cursor - offset)
-        } else {
-            if self.drag_offset.take().is_some() {
-                self.motion = Chase::default();
-            }
-            let pressed_on_lantern = pointer_down
-                && cursor.is_some_and(|p| Rect::from_min_size(origin, size).contains(p));
-            self.motion.step(
-                work,
-                size,
-                origin,
-                cursor,
-                t,
-                pressed_on_lantern || self.settings_open,
-                animated && self.motion_enabled,
-            )
-        };
-        self.position = Some(position);
-        position
+            self.motion.pos = Some(origin);
+            self.motion.pressure = 0.0;
+            self.motion.last_cursor = cursor;
+            self.motion.last_t = Some(t);
+            self.motion.dent_depth = 0.0;
+            self.motion.dent_vel = 0.0;
+            return origin;
+        }
+        self.motion.step_interactive(
+            work,
+            size,
+            scale,
+            cursor,
+            true,
+            false,
+            t,
+            animated,
+            pointer_down,
+        )
     }
 }
 
 impl State {
     pub fn reset_preview_position(&mut self) {
         if let Some(preview) = &mut self.recording_card {
-            preview.position = None;
-            preview.motion = Chase::default();
+            preview.motion = Avoidance::default();
             preview.start_drag = None;
             preview.drag_offset = None;
         } else {
@@ -125,12 +130,6 @@ impl State {
         if let Some(preview) = &mut self.recording_card {
             preview.settings_open = !preview.settings_open;
         }
-    }
-
-    pub fn card_motion_enabled(&mut self) -> Option<&mut bool> {
-        self.recording_card
-            .as_mut()
-            .map(|preview| &mut preview.motion_enabled)
     }
 
     pub(super) fn draw_recording_card(
@@ -153,7 +152,7 @@ impl State {
             .show(ctx, |ui| {
                 let rect = ui.max_rect().shrink(1.0);
                 let painter = ui.painter().clone();
-                super::draw_card_surface(&painter, rect, None, &pal);
+                super::draw_card_surface(&painter, rect, preview.motion.active_dent(rect), &pal);
                 let header_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER / 2.0);
                 let footer_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER + 24.0);
                 let icon = header_center + vec2(-54.0, 0.0);
@@ -169,14 +168,23 @@ impl State {
                         pos2(rect.left() + 16.0, rect.top() + 30.0),
                         vec2(rect.width() - 32.0, 25.0),
                     );
-                    ui.put(
-                        settings_rect,
-                        egui::Checkbox::new(
-                            &mut preview.motion_enabled,
-                            egui::RichText::new("Dodge slow pointers").color(pal.text),
-                        ),
-                    )
-                    .on_hover_text("Follows the Windows animation preference.");
+                    let mut dodge = preview.motion_enabled;
+                    if ui
+                        .put(
+                            settings_rect,
+                            egui::Checkbox::new(
+                                &mut dodge,
+                                egui::RichText::new("Classic dodge").color(pal.text),
+                            ),
+                        )
+                        .on_hover_text(
+                            "Move aside and return like Draftr 1.18. Turn off for drag only.",
+                        )
+                        .changed()
+                    {
+                        preview.set_dodge(dodge);
+                        action = super::Action::SetLanternDodge(dodge);
+                    }
                 } else {
                     self.anim.draw(
                         &painter,
@@ -188,8 +196,7 @@ impl State {
                         self.animated,
                         &voice,
                     );
-                    let show_caption = !self.demo_mode
-                        && matches!(card.caption, "Preview paused" | "Tap hotkey to finish");
+                    let show_caption = !self.demo_mode && card.caption == "Tap hotkey to finish";
                     painter.text(
                         header_center + vec2(-21.0, if show_caption { -8.0 } else { 0.0 }),
                         Align2::LEFT_CENTER,
@@ -266,37 +273,6 @@ impl State {
                 {
                     action = super::Action::Cancel;
                 }
-                if preview.show_transcript
-                    && !card.text.is_empty()
-                    && !preview.settings_open
-                    && rect.bottom() > rect.top() + CARD_HEIGHT + 9.0
-                {
-                    let top = rect.top() + CARD_HEIGHT - 2.0;
-                    painter.hline(
-                        rect.left() + 14.0..=rect.right() - 14.0,
-                        top,
-                        Stroke::new(1.0_f32, pal.border),
-                    );
-                    let body = Rect::from_min_max(
-                        pos2(rect.left() + 14.0, top + 6.0),
-                        pos2(rect.right() - 14.0, rect.bottom() - 6.0),
-                    );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                        ui.set_clip_rect(body);
-                        ui.set_height(body.height());
-                        egui::ScrollArea::vertical()
-                            .id_salt(("recording-lantern-text", card.generation))
-                            .max_height(body.height())
-                            .stick_to_bottom(true)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let text = egui::RichText::new(card.text)
-                                    .font(super::transcript_font())
-                                    .color(pal.text);
-                                ui.add(egui::Label::new(text).wrap().selectable(false));
-                            });
-                    });
-                }
             });
         action
     }
@@ -343,39 +319,205 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scaled_recording_card_dodges_slow_and_is_catchable_at_medium_speed() {
-        let work = Rect::from_min_max(Pos2::ZERO, pos2(1706.67, 912.0));
-        let scale = 2.25;
-        for x in [-1.0, 0.0, 1.0] {
-            for y in [-1.0, 0.0, 1.0] {
-                if x == 0.0 && y == 0.0 {
-                    continue;
-                }
-                let outward = vec2(x, y).normalized();
-                for speed in [120.0, 440.0] {
-                    let mut card = RecordingCard {
-                        show_transcript: true,
-                        ..Default::default()
-                    };
-                    let size = card.size(work.size());
-                    let origin = card.place(work, size, scale, None, 0.0, true, false);
-                    let edge = origin + size * 0.5 + vec2(x * size.x, y * size.y) * 0.5;
-                    let mut pos = origin;
-                    for frame in 0..=48 {
-                        let gap = 108.0 - speed * frame as f32 / 60.0;
-                        if gap < 10.0 {
-                            break;
+    fn drag_only_stays_put_at_any_speed_from_all_sides() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1706.67, 912.0));
+        for scale in [1.0, 2.25] {
+            for x in [-1.0, 0.0, 1.0] {
+                for y in [-1.0, 0.0, 1.0] {
+                    for pace in [1.0, 9.0] {
+                        let mut card = RecordingCard::default();
+                        let size = card.size(work.size());
+                        let origin = card.place(work, size, scale, None, 0.0, true, false);
+                        for frame in 1..=150 {
+                            let gap = 110.0 - pace * frame as f32;
+                            let p = origin
+                                + size * 0.5
+                                + vec2(x * (size.x * 0.5 + gap), y * (size.y * 0.5 + gap));
+                            assert_eq!(
+                                card.place(
+                                    work,
+                                    size,
+                                    scale,
+                                    Some(p),
+                                    frame as f64 / 60.0,
+                                    true,
+                                    false
+                                ),
+                                origin
+                            );
                         }
-                        let p = edge + outward * gap;
-                        let pixel = pos2((p.x * scale).round(), (p.y * scale).round()) / scale;
-                        pos = card.place(work, size, scale, Some(pixel), frame as f64 / 60.0, true, false);
-                    }
-                    if speed == 120.0 {
-                        assert!((origin - pos).dot(outward) > 30.0, "no escape from {outward:?}");
-                    } else {
-                        assert_eq!(pos, origin, "missed catch from {outward:?}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn recording_card_is_drag_only_by_default() {
+        let mut card = RecordingCard::default();
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let size = card.size(work.size());
+        let origin = card.place(work, size, 2.25, None, 0.0, true, false);
+        for i in 1..=100 {
+            let cursor = origin + vec2(i as f32 - 90.0, 32.0);
+            assert_eq!(
+                card.place(work, size, 2.25, Some(cursor), i as f64 / 60.0, true, false),
+                origin
+            );
+        }
+        let offset = vec2(48.0, 89.0);
+        card.start_drag = Some(offset);
+        let dest = pos2(430.0, 210.0);
+        assert_eq!(
+            card.place(work, size, 2.25, Some(dest + offset), 2.0, true, true),
+            dest
+        );
+        assert_eq!(
+            card.place(work, size, 2.25, Some(origin), 2.1, true, false),
+            dest
+        );
+    }
+
+    #[test]
+    fn classic_dodge_returns_to_the_dragged_position() {
+        let mut card = RecordingCard {
+            motion_enabled: true,
+            ..Default::default()
+        };
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let size = card.size(work.size());
+        card.place(work, size, 1.0, None, 0.0, true, false);
+        let offset = vec2(48.0, 89.0);
+        let dest = pos2(540.0, 440.0);
+        card.start_drag = Some(offset);
+        assert_eq!(
+            card.place(work, size, 1.0, Some(dest + offset), 0.05, true, true),
+            dest
+        );
+        let mut pos = dest;
+        for i in 1..=90 {
+            pos = card.place(
+                work,
+                size,
+                1.0,
+                Some(dest + vec2(6.0, 30.0)),
+                0.05 + i as f64 / 60.0,
+                true,
+                false,
+            );
+        }
+        assert!(pos.x > dest.x + 300.0, "no classic dodge: {pos:?}");
+        for i in 91..=240 {
+            pos = card.place(
+                work,
+                size,
+                1.0,
+                Some(pos2(60.0, 60.0)),
+                0.05 + i as f64 / 60.0,
+                true,
+                false,
+            );
+        }
+        assert!(pos.distance(dest) < 0.1, "lost drag position: {pos:?}");
+    }
+
+    #[test]
+    fn gear_and_drag_targets_stay_put_and_switching_off_cancels_return() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let mut card = RecordingCard::default();
+        card.set_dodge(true);
+        let size = card.size(work.size());
+        let home = card.place(work, size, 1.0, None, 0.0, true, false);
+        for i in 1..=120 {
+            let control = home + vec2(if i < 60 { 48.0 } else { 126.0 }, 89.0);
+            assert_eq!(
+                card.place(work, size, 1.0, Some(control), i as f64 / 60.0, true, false),
+                home
+            );
+        }
+        let mut pos = home;
+        for i in 121..=180 {
+            pos = card.place(
+                work,
+                size,
+                1.0,
+                Some(home + vec2(4.0, 25.0)),
+                i as f64 / 60.0,
+                true,
+                false,
+            );
+        }
+        assert!(pos.distance(home) > 200.0);
+        card.set_dodge(false);
+        for i in 181..=310 {
+            assert_eq!(
+                card.place(work, size, 1.0, None, i as f64 / 60.0, true, false),
+                pos
+            );
+        }
+    }
+
+    #[test]
+    fn gear_switches_classic_dodge_both_ways_without_showing_dictation() {
+        use super::super::Action;
+        for theme in crate::theme::ThemeId::ALL {
+            let ctx = egui::Context::default();
+            let mut state = State::default();
+            state.set_high_contrast(theme == crate::theme::ThemeId::HighContrast);
+            state.set_theme_palette(theme.is_textured().then(|| theme.palette()));
+            let card = Card {
+                generation: 1,
+                recording: true,
+                recovery: false,
+                show_lab_action: false,
+                speaking: false,
+                caption: "Recording",
+                text: "sentinel transcript",
+                status: "Listening",
+            };
+            state.use_regular_recording_design(&card, false);
+            let mut frame = |click: Option<(Pos2, bool)>| {
+                let mut action = Action::None;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, CARD_HEIGHT))),
+                    ..Default::default()
+                };
+                if let Some((pos, pressed)) = click {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let out = ctx.run(input, |ctx| {
+                    action = state.draw_recording_card(ctx, &card, 0.0);
+                });
+                let mut check = None;
+                for shape in out.shapes {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        assert!(!t.galley.text().contains("sentinel"));
+                        if t.galley.text() == "Classic dodge" {
+                            let bounds = Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(shape.clip_rect.contains_rect(bounds), "{theme:?}");
+                            check = Some(bounds.center());
+                        }
+                    }
+                }
+                (action, check)
+            };
+            frame(None);
+            let gear = pos2(126.0, 89.0);
+            frame(Some((gear, true)));
+            frame(Some((gear, false)));
+            let check = frame(None).1.expect("Classic dodge is visible in the gear");
+            for enabled in [true, false] {
+                frame(Some((check, true)));
+                assert_eq!(
+                    frame(Some((check, false))).0,
+                    Action::SetLanternDodge(enabled)
+                );
             }
         }
     }

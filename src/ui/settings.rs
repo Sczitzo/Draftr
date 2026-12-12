@@ -113,7 +113,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::General,
         title: "App mode, startup & behavior",
         location: "General · Behavior",
-        keywords: "app mode dictation only full workspace start minimized tray quiet whisper mode media pause resume audio playback music duck stacked messages preview floating card sound cues sound pack chime clipboard auto learn edits",
+        keywords: "app mode dictation only full workspace start minimized tray quiet whisper mode media pause resume audio playback music duck stacked messages preview floating card lantern classic dodge drag only sound cues sound pack chime clipboard auto learn edits",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "general.behavior",
@@ -2885,7 +2885,7 @@ fn render_general_behavior_card(
             ui,
             p,
             "Live preview",
-            Some("Show partial words on the indicator while speaking."),
+            Some("Show partial words in the Dictate workspace while speaking."),
             &mut live_preview,
         ) {
             actions.push(UiAction::SetLivePreview(live_preview));
@@ -2899,13 +2899,27 @@ fn render_general_behavior_card(
                 ui,
                 p,
                 "Floating card",
-                Some("Show the Lantern while recording. Move slowly to nudge it away or at a normal pace to catch it."),
+                Some("Show the Lantern while recording. Drag the six dots to move it."),
                 &mut floating_card,
             ) {
                 actions.push(UiAction::SetFloatingCard(floating_card));
             }
         });
         view.tour_registry.track("settings.floating_card", &floating_row.response);
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(6.0);
+
+        let mut dodge = view.settings.lantern_dodge;
+        if setting_toggle_row(
+            ui,
+            p,
+            "Classic dodge",
+            Some("Let the Lantern move aside and return. Turn off for drag only."),
+            &mut dodge,
+        ) {
+            actions.push(UiAction::SetLanternDodge(dodge));
+        }
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);

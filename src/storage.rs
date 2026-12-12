@@ -439,7 +439,9 @@ pub struct Settings {
     pub destination: Destination,
     pub sounds: bool,
     pub floating_card: bool,
-    /// Show words on the card while you speak (the original's `live_preview`, default on).
+    /// Move aside and return like 1.18. Off means drag only.
+    pub lantern_dodge: bool,
+    /// Show partial words in the Dictate workspace while speaking.
     pub live_preview: bool,
     pub restore_clipboard: bool,
     pub quiet_mode: bool,
@@ -736,6 +738,7 @@ impl Default for Settings {
             destination: Destination::LastApp,
             sounds: true,
             floating_card: true,
+            lantern_dodge: false,
             live_preview: true,
             restore_clipboard: true,
             quiet_mode: false,

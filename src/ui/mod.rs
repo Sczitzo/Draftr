@@ -1513,6 +1513,7 @@ pub enum UiAction {
     SetDestination(Destination),
     SetLivePreview(bool),
     SetFloatingCard(bool),
+    SetLanternDodge(bool),
     SetSounds(bool),
     SetSoundPack(String),
     SetRestoreClipboard(bool),

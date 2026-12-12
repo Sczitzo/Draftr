@@ -7,7 +7,6 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
-mod chase;
 mod recording_card;
 
 pub const WIDTH: f32 = 380.0;
@@ -34,6 +33,7 @@ pub enum Action {
     SendToLab,
     StopSpeech,
     AssistantSettings,
+    SetLanternDodge(bool),
     Dismiss,
 }
 
@@ -378,11 +378,11 @@ impl State {
     pub fn use_regular_recording_design(
         &mut self,
         card: &Card<'_>,
-        show_transcript: bool,
+        dodge: bool,
     ) {
         self.set_recording_card(card.recording && !card.recovery);
         if let Some(edge) = &mut self.recording_card {
-            edge.show_transcript = show_transcript;
+            edge.set_dodge(dodge);
         }
     }
 
@@ -1011,6 +1011,7 @@ struct EdgeDent {
 
 #[derive(Default)]
 struct Avoidance {
+    custom_home: Option<Pos2>,
     slot: DockSlot,
     pos: Option<Pos2>,
     vel: Vec2,
@@ -1127,7 +1128,7 @@ impl Avoidance {
         }
         self.last_card_size = Some(card_size);
 
-        let home_pos = dock_origin(DockSlot::Home, work, card_size);
+        let home_pos = self.custom_home.unwrap_or_else(|| dock_origin(DockSlot::Home, work, card_size));
         let current_pos = *self.pos.get_or_insert(home_pos);
 
         // Separate true frame delta (for cursor velocity) from clamped spring delta,
@@ -1237,9 +1238,9 @@ impl Avoidance {
                     } else {
                         push_dir = push_dir.normalized();
                     }
-                    let next_slot = pick_escape_slot(self.slot, work, card_size, cur, push_dir);
+                    let next_slot = pick_escape_slot(self.slot, work, card_size, home_pos, cur, push_dir);
                     if next_slot != self.slot {
-                        let next_origin = dock_origin(next_slot, work, card_size);
+                        let next_origin = if next_slot == DockSlot::Home { home_pos } else { dock_origin(next_slot, work, card_size) };
                         self.slot = next_slot;
                         self.returning_home = false;
                         self.pressure = 0.0;
@@ -1297,7 +1298,7 @@ impl Avoidance {
             }
         }
 
-        let target_pos = dock_origin(self.slot, work, card_size);
+        let target_pos = if self.slot == DockSlot::Home { home_pos } else { dock_origin(self.slot, work, card_size) };
         let mut pos = self.pos.unwrap_or(target_pos);
         if animated {
             step_spring(&mut pos.x, &mut self.vel.x, target_pos.x, 16.0, 0.88, dt);
@@ -1401,17 +1402,19 @@ fn pick_escape_slot(
     current: DockSlot,
     work: Rect,
     card_size: Vec2,
+    home: Pos2,
     cursor: Pos2,
     push_dir: Vec2,
 ) -> DockSlot {
-    let home_rect = Rect::from_min_size(dock_origin(DockSlot::Home, work, card_size), card_size);
-    let current_rect = Rect::from_min_size(dock_origin(current, work, card_size), card_size);
+    let origin_for = |slot| if slot == DockSlot::Home { home } else { dock_origin(slot, work, card_size) };
+    let home_rect = Rect::from_min_size(home, card_size);
+    let current_rect = Rect::from_min_size(origin_for(current), card_size);
 
     let is_clear = |slot: DockSlot| -> bool {
         if slot == current {
             return false;
         }
-        let origin = dock_origin(slot, work, card_size);
+        let origin = origin_for(slot);
         let r = Rect::from_min_size(origin, card_size);
         if r.expand(36.0).contains(cursor) {
             return false;
@@ -1439,10 +1442,10 @@ fn pick_escape_slot(
         .into_iter()
         .filter(|&slot| is_clear(slot))
         .max_by(|&a, &b| {
-            let da = Rect::from_min_size(dock_origin(a, work, card_size), card_size)
+            let da = Rect::from_min_size(origin_for(a), card_size)
                 .center()
                 .distance_sq(cursor);
-            let db = Rect::from_min_size(dock_origin(b, work, card_size), card_size)
+            let db = Rect::from_min_size(origin_for(b), card_size)
                 .center()
                 .distance_sq(cursor);
             da.total_cmp(&db)
@@ -2163,7 +2166,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_regular_dictation_card_uses_chase() {
+    fn the_recording_card_stays_compact_even_with_live_text() {
         let mut state = State::default();
         let mut card = Card {
             generation: 1,
@@ -2172,12 +2175,12 @@ mod tests {
             show_lab_action: false,
             speaking: false,
             caption: "Recording",
-            text: "",
+            text: "Live words should stay in the editor",
             status: "Listening",
         };
         state.use_regular_recording_design(&card, true);
         assert!(state.recording_card.is_some());
-        assert!(state.recording_card.as_ref().unwrap().show_transcript);
+        assert_eq!(state.recording_card.as_ref().unwrap().size(vec2(800.0, 600.0)), vec2(252.0, 112.0));
         card.status = "Screen Assistant";
         state.use_regular_recording_design(&card, true);
         assert!(state.recording_card.is_some());

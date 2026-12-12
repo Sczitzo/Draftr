@@ -394,7 +394,7 @@ const RELEASE_1_20_0_TOUR_STEPS: &[TourStep] = &[
         page: Page::Settings,
         settings_section: Some(SettingsSection::General),
         title: "Show the Lantern while recording",
-        body: "Turn on Floating card. Next time you dictate, approach slowly to move it away or at a normal pace to grab the six dots. The gear lets you turn dodging off.",
+        body: "Turn on Floating card. Drag the six dots to move the Lantern. Turn on Classic dodge from its gear if you want it to move aside and return.",
         sample_action: None,
     },
     TourStep {
@@ -414,7 +414,7 @@ const RELEASE_1_19_1_TOUR_STEPS: &[TourStep] = &[TourStep {
     page: Page::Settings,
     settings_section: Some(SettingsSection::General),
     title: "Try the red Lantern",
-    body: "Turn on Floating card to see the red Lantern during dictation. In the current version, a normal approach lets you drag it or open the gear.",
+    body: "Turn on Floating card to see the red Lantern during dictation. Drag the six dots to move it or open the gear to change how it moves.",
     sample_action: None,
 }];
 
