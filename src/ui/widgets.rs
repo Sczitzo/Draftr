@@ -1431,7 +1431,7 @@ pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool)
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             enabled,
-            if recording { "Stop recording" } else { "Start dictation" },
+            if recording { "Finish recording" } else { "Start voice test on Home" },
         )
     });
     if enabled {

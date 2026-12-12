@@ -533,8 +533,33 @@ pub enum HomeDrawer {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct KeptState {
+    pub scroll_to_review: bool,
+    pub unsaved: bool,
+    pub ids: Vec<u64>,
+    pub open: bool,
+    pub selected: Vec<u64>,
+    pub confirm: bool,
+    pub expanded: Option<u64>,
+    pub more: Option<u64>,
+    pub copied: Option<(u64, std::time::Instant)>,
+}
+
+pub fn kept_label(id: u64) -> String {
+    const WORKSPACE: u64 = 1 << 63;
+    if id & WORKSPACE != 0 {
+        format!("W{}", id & !WORKSPACE)
+    } else {
+        format!("#{id}")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct DictateUiState {
     pub sandbox_text: String,
+    pub voice_test: bool,
+    pub recording_mode: crate::engine::RecordingMode,
+    pub kept: KeptState,
     pub active_info_card_idx: usize,
     pub hands_free: bool,
     pub file_picker_open: bool,
@@ -1135,6 +1160,9 @@ pub enum UiAction {
     RestoreClipboard,
     DiscardClipboard,
     DismissRetained(usize),
+    CopyKept(u64),
+    MoveKept(u64),
+    RemoveKept(Vec<u64>),
     DismissStorageWarning(usize),
 
     // Guided Tour, Info Cards, Setup Checklist & Mic Quiz

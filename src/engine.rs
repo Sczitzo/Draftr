@@ -125,6 +125,7 @@ pub enum Cmd {
     MarkHandsFree,
     Finish,
     Cancel,
+    FinishRecording { generation: u64 },
     CancelLantern { generation: u64 },
     StartMeeting { include_system_audio: bool, reply: mpsc::SyncSender<Result<audio::MeetingStartInfo, String>> },
     StopMeeting { reply: mpsc::SyncSender<Result<(), String>> },
@@ -157,7 +158,7 @@ pub enum Cmd {
 
 pub enum UiEvent {
     History(HistoryEntry),
-    Retained { text: String, reason: String },
+    Retained { text: String, reason: String, show_card: bool },
     HomeSandbox(String),
     ToWorkspace {
         text: String,
@@ -202,6 +203,7 @@ pub struct Shared {
     pub outcome: Option<(String, Instant)>,
     /// Bumped on every new recording so an old preview worker knows to stop.
     pub rec_gen: u64,
+    pub recording_mode: RecordingMode,
     pub hands_free: bool,
     pub recording_error: String,
     pub shortcut_error: String,
@@ -209,7 +211,7 @@ pub struct Shared {
     pub active_draft: Option<(u64, u64)>,
     captured_draft: Option<(u64, u64)>,
     captured_in_app: bool,
-    captured_in_app_kind: InAppDictationKind,
+    pub(crate) captured_in_app_kind: InAppDictationKind,
     captured_cleanup: bool,
 }
 
@@ -628,6 +630,7 @@ impl Core {
                 live_note: String::new(),
                 outcome: None,
                 rec_gen: 0,
+                recording_mode: RecordingMode::Dictation,
                 hands_free: false,
                 recording_error: String::new(),
                 shortcut_error: String::new(),
@@ -3976,6 +3979,7 @@ fn commit_dictation_start_state(
         sh.captured_draft = sh.active_draft;
         sh.captured_in_app = captured_in_app;
         sh.captured_in_app_kind = captured_in_app_kind;
+        sh.recording_mode = RecordingMode::Dictation;
         sh.captured_cleanup = cleanup_enabled;
         sh.hands_free = hands_free;
         sh.rec_gen += 1;
@@ -4452,6 +4456,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.hands_free = hands_free;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
+                            sh.recording_mode = RecordingMode::Command;
                             sh.live_note = "Command Mode".into();
                             sh.outcome = None;
                             sh.rec_gen
@@ -4691,6 +4696,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.hands_free = hands_free;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
+                            sh.recording_mode = RecordingMode::Assistant;
                             sh.live_note = if live_active {
                                 "Screen Assistant Live".into()
                             } else {
@@ -4752,8 +4758,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.repaint();
                 }
             }
-            Cmd::Finish => {
-                if core.phase() != Phase::Recording {
+            action @ (Cmd::Finish | Cmd::FinishRecording { .. }) => {
+                let current = {
+                    let state = core.shared.lock().unwrap();
+                    state.phase == Phase::Recording
+                        && !matches!(action, Cmd::FinishRecording { generation } if generation != state.rec_gen)
+                };
+                if !current {
                     continue;
                 }
                 struct ControllerWorkingGuard<'a>(&'a Core);
@@ -5563,6 +5574,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 if target.is_some_and(Target::is_ours) {
                     core.emit(UiEvent::Retained {
                         text,
+                        show_card: false,
                         reason: "Draftr was the active window. Copy and paste where you want the draft.".into(),
                     });
                     core.set_status("Open Draftr to copy the saved draft.");
@@ -5589,7 +5601,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         | crate::winput::DeliveryError::NotSent(reason)
                         | crate::winput::DeliveryError::NotSentKeepClipboard(reason),
                     ) => {
-                        core.emit(UiEvent::Retained { text, reason });
+                        core.emit(UiEvent::Retained { text, reason, show_card: false });
                         core.set_status("Open Draftr to recover the saved draft.");
                         core.cue(Cue::DeliveryMissed);
                     }
@@ -8971,7 +8983,7 @@ fn save_and_deliver_with_store_and_fixes(
     };
     let text = entry.text().to_owned();
     if let Err(error) = append_history(&entry) {
-        core.emit(UiEvent::Retained { text, reason: "History could not be saved. Copy your text before closing Draftr.".into() });
+        core.emit(UiEvent::Retained { text, show_card: true, reason: "History could not be saved. Copy your text before closing Draftr.".into() });
         core.set_outcome("Open Draftr to recover text", 15.0);
         core.set_status(format!("Couldn't save dictation. Final text was not sent ({:?}).", error.kind()));
         core.cue(Cue::Error);
@@ -9019,7 +9031,7 @@ fn save_and_deliver_with_store_and_fixes(
                 "text sent".to_string()
             }
             Err(crate::winput::DeliveryError::Uncertain(reason)) => {
-                core.emit(UiEvent::Retained { text: text.clone(), reason });
+                core.emit(UiEvent::Retained { text: text.clone(), show_card: true, reason: format!("Check original app first · {reason}") });
                 core.set_outcome("Check the original app first", 15.0);
                 core.cue(Cue::DeliveryMissed);
                 "sent to Windows · paste not confirmed".to_string()
@@ -9030,7 +9042,7 @@ fn save_and_deliver_with_store_and_fixes(
                 "copied to clipboard".to_string()
             }
             Err(crate::winput::DeliveryError::NotSent(reason) | crate::winput::DeliveryError::NotSentKeepClipboard(reason)) => {
-                core.emit(UiEvent::Retained { text: text.clone(), reason });
+                core.emit(UiEvent::Retained { text: text.clone(), show_card: true, reason: format!("Not sent · {reason}") });
                 core.set_outcome("Open Draftr to recover text", 15.0);
                 core.cue(Cue::DeliveryMissed);
                 "kept in Draftr".to_string()
@@ -9055,6 +9067,15 @@ fn save_and_deliver_with_store_and_fixes(
         });
     }
     Some(outcome)
+}
+
+// Live status text can change while recording. Controls stay bound to the original mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordingMode {
+    #[default]
+    Dictation,
+    Command,
+    Assistant,
 }
 
 impl Shared {
@@ -11377,6 +11398,7 @@ mod tests {
                 live_note: String::new(),
                 outcome: None,
                 rec_gen: 0,
+                recording_mode: RecordingMode::Dictation,
                 hands_free: false,
                 recording_error: String::new(),
                 shortcut_error: String::new(),
@@ -11689,6 +11711,7 @@ mod tests {
                 live_note: String::new(),
                 outcome: None,
                 rec_gen: 0,
+                recording_mode: RecordingMode::Dictation,
                 hands_free: false,
                 recording_error: String::new(),
                 shortcut_error: String::new(),
@@ -11827,6 +11850,7 @@ mod tests {
                 live_note: String::new(),
                 outcome: None,
                 rec_gen: 0,
+                recording_mode: RecordingMode::Dictation,
                 hands_free: false,
                 recording_error: String::new(),
                 shortcut_error: String::new(),
@@ -13427,6 +13451,7 @@ mod tests {
                 live_note: String::new(),
                 outcome: None,
                 rec_gen: 0,
+                recording_mode: RecordingMode::Dictation,
                 hands_free: false,
                 recording_error: String::new(),
                 shortcut_error: String::new(),
@@ -14227,6 +14252,7 @@ mod tests {
                 live_note: String::new(),
                 outcome: None,
                 rec_gen: 0,
+                recording_mode: RecordingMode::Dictation,
                 hands_free: false,
                 recording_error: String::new(),
                 shortcut_error: String::new(),

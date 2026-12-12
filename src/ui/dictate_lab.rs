@@ -1722,8 +1722,6 @@ pub fn render_dictate(
     recent_open: &mut bool,
     actions: &mut Vec<UiAction>,
 ) {
-    render_recovery_banners(ui, p, view, actions);
-
     if !view.settings.dictation_only {
         if let Some(call) = view.active_call {
             render_active_call_banner(ui, p, call, actions);
@@ -1795,6 +1793,15 @@ pub fn render_dictate(
             render_home_utility_rail(ui, p, view, dictate_ui, can_start, recording, actions);
         },
     );
+
+    if !view.retained.is_empty() || view.clipboard_recovery {
+        ui.add_space(card_gap);
+        if std::mem::take(&mut dictate_ui.kept.scroll_to_review) {
+            ui.scroll_to_cursor(Some(Align::Min));
+        }
+        render_clipboard_recovery_banner(ui, p, view, actions);
+        render_kept(ui, p, view, &mut dictate_ui.kept, actions);
+    }
 
     // Live provisional transcript box (shown while recording or in demo mode).
     if recording {
@@ -1878,42 +1885,102 @@ fn render_clipboard_recovery_banner(
     }
 }
 
-fn render_recovery_banners(
+fn render_kept(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    kept: &mut super::KeptState,
     actions: &mut Vec<UiAction>,
 ) {
-    render_clipboard_recovery_banner(ui, p, view, actions);
-
-    for (idx, (text, reason)) in view.retained.iter().enumerate() {
-        Frame::default()
-            .fill(blend(p.surface, p.amber, 0.10))
-            .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let heading = if reason.trim().is_empty() {
-                    "Kept here — could not paste".to_owned()
-                } else {
-                    format!("Kept here — {reason}")
-                };
-                ui.label(RichText::new(heading).size(13.5).strong().color(p.amber));
-                ui.add_space(4.0);
-                ui.label(RichText::new(text).size(14.0).color(p.fg));
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
-                        actions.push(UiAction::CopyText(text.clone(), "Copied"));
-                    }
-                    if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
-                        actions.push(UiAction::DismissRetained(idx));
-                    }
-                });
-            });
-        ui.add_space(10.0);
+    let total = view.retained.len();
+    if total == 0 || total != kept.ids.len() {
+        return;
     }
+    Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.line_faint()))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{total} kept")).strong().color(p.fg));
+                let label = if kept.open { "Collapse" } else { "Review all" };
+                if widgets::secondary_btn(ui, p, label, true).clicked() {
+                    kept.open = !kept.open;
+                    kept.confirm = false;
+                    kept.selected.clear();
+                }
+                if kept.open && !kept.confirm && !kept.selected.is_empty() {
+                    let label = format!("Remove selected ({})…", kept.selected.len());
+                    if widgets::ghost_btn(ui, p, &label, true).clicked() {
+                        kept.confirm = true;
+                    }
+                }
+            });
+            if !kept.open {
+                if kept.ids.iter().any(|id| id & (1 << 63) == 0) || kept.unsaved {
+                    ui.label(RichText::new("Temporary text here. Save a copy before quitting.").color(p.fg));
+                }
+                return;
+            }
+            ui.add_space(6.0);
+            if kept.confirm {
+                ui.label(RichText::new(format!("Remove {} from Kept?", kept.selected.len())).strong().color(p.fg));
+                ui.label(RichText::new("A temporary item may be your only copy. History stays unchanged.").color(p.fg));
+            } else {
+                ui.label(RichText::new("Copy leaves the item here. Save temporary text before quitting.").color(p.fg));
+            }
+            for (&id, (text, reason)) in kept.ids.iter().zip(view.retained) {
+                let mut selected = kept.selected.contains(&id);
+                if kept.confirm && !selected {
+                    continue;
+                }
+                ui.push_id(("kept", id, kept.confirm), |ui| {
+                    ui.add_space(7.0);
+                    widgets::hline_soft(ui, p);
+                    ui.add_space(6.0);
+                    let tag = super::kept_label(id);
+                    if !kept.confirm {
+                        ui.horizontal_wrapped(|ui| {
+                            let kind = if id & (1 << 63) == 0 { "Temporary" } else { "Writing" };
+                            if ui.checkbox(&mut selected, RichText::new(format!("{tag} · {kind}")).strong().color(p.fg)).changed() {
+                                if selected {
+                                    kept.selected.push(id);
+                                } else {
+                                    kept.selected.retain(|other| *other != id);
+                                }
+                            }
+                            if widgets::secondary_btn(ui, p, "Copy", !view.clipboard_recovery).clicked() {
+                                actions.push(UiAction::CopyKept(id));
+                            }
+                            if !view.settings.dictation_only && widgets::ghost_btn(ui, p, "Move to Writing", true).clicked() {
+                                actions.push(UiAction::MoveKept(id));
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new(tag).strong().color(p.fg));
+                    }
+                    if !reason.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(reason).color(p.muted)).wrap());
+                    }
+                    ui.add(egui::Label::new(RichText::new(text).size(14.0).color(p.fg)).wrap());
+                });
+            }
+            if kept.confirm {
+                ui.add_space(10.0);
+                ui.push_id(("confirm-kept", &kept.selected), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::primary_btn(ui, p, "Keep items", true).clicked() {
+                            kept.confirm = false;
+                        }
+                        if widgets::secondary_btn(ui, p, "Remove selected", kept.confirm).clicked() {
+                            actions.push(UiAction::RemoveKept(kept.selected.clone()));
+                        }
+                    });
+                });
+            }
+        });
 }
 
 fn render_hotkey_keycap(ui: &mut Ui, p: &Palette, hotkey_text: &str, actions: &mut Vec<UiAction>) {
@@ -2026,6 +2093,39 @@ fn render_hero_details(
     actions: &mut Vec<UiAction>,
 ) {
     let humanist = FontFamily::Name("humanist".into());
+    // Keep Command Mode and Screen Assistant on their own existing controls.
+    if recording && dictate_ui.recording_mode == crate::engine::RecordingMode::Dictation {
+        let (mode, hint) = if dictate_ui.voice_test {
+            ("Voice test", "Finish adds this test to Home and History. Esc discards.")
+        } else if dictate_ui.hands_free {
+            ("Hands-free", "Tap your hotkey again to finish. Esc discards.")
+        } else {
+            ("Listening", "Release your hotkey to finish. Esc discards.")
+        };
+        ui.push_id(("home-recording", view.snap.generation), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
+                let finish = widgets::primary_btn(ui, p, "Finish", true);
+                view.tour_registry.track("dictate.puck", &finish);
+                if finish.clicked() {
+                    actions.push(UiAction::FinishDictation);
+                }
+                if widgets::secondary_btn(ui, p, "Discard", true).clicked() {
+                    actions.push(UiAction::CancelDictation);
+                }
+                draw_status_dot(ui, p.rec, true, view.time_secs);
+                ui.label(RichText::new(mode).strong().color(p.fg));
+                if let Some(started) = view.snap.started {
+                    let secs = started.elapsed().as_secs();
+                    ui.label(RichText::new(format!("{}:{:02}", secs / 60, secs % 60)).monospace().color(p.fg));
+                }
+                widgets::hero_bars(ui, p, view.levels, true, view.time_secs);
+            });
+            ui.add_space(5.0);
+            ui.add(egui::Label::new(RichText::new(hint).size(widgets::type_scale::BODY).color(p.muted)).wrap());
+        });
+        return;
+    }
     let headline = if recording {
         "Listening"
     } else if working {
@@ -2075,11 +2175,11 @@ fn render_hero_details(
             format!("Speech engine unavailable ({reason}). Check Settings -> Voice & AI.")
         }
     } else {
-        "Hold or tap your hotkey anywhere, or press the mic puck to test here.".to_owned()
+        "Hold or tap your hotkey to dictate. The mic starts a voice test here and saves it to History.".to_owned()
     };
 
     let puck_tip = if recording {
-        "Finish recording test"
+        "Finish this recording"
     } else {
         "Start a quick mic test in Voice test monitor below"
     };
@@ -2262,7 +2362,7 @@ fn render_hero_details(
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(format!(
-                        "Hold {hotkey_text} to dictate and release to finish, or tap {hotkey_text} once for hands-free recording and tap again when done. Press Esc at any time to cancel and discard. Say \"scratch that\" to undo the last phrase, \"new paragraph\" for a paragraph break, or set up Voice Snippets in Dictionary to expand spoken shortcuts."
+                        "Hold {hotkey_text} to dictate and release to finish, or tap {hotkey_text} once for hands-free recording and tap again when done. Press Esc while recording to discard. Say \"scratch that\" to undo the last phrase, \"new paragraph\" for a paragraph break, or set up Voice Snippets in Dictionary to expand spoken shortcuts."
                     ))
                     .size(12.5)
                     .line_height(Some(19.0))
@@ -7144,11 +7244,11 @@ fn render_lab_recovery_panel(
     state: &mut LabUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let count_badge = format!("{} saved", view.retained.len());
+    let count_badge = format!("{} kept", view.retained.len());
     widgets::frame_titled(ui, p, "Recovery", Some(&count_badge), false, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Saved rewrites and unapplied text")
+                RichText::new("Kept rewrites and unapplied text")
                     .size(12.0)
                     .color(p.muted),
             );
@@ -12291,7 +12391,7 @@ mod tests {
             collect_shape_texts(&c.shape, &mut hf_texts);
         }
         assert!(
-            hf_texts.iter().any(|t| t.contains("Click stop or tap Right Ctrl to finish.")),
+            hf_texts.iter().any(|t| t.contains("Tap your hotkey again to finish.")),
             "expected hands-free copy, got {hf_texts:?}"
         );
 
@@ -12312,9 +12412,43 @@ mod tests {
             collect_shape_texts(&c.shape, &mut ptt_texts);
         }
         assert!(
-            ptt_texts.iter().any(|t| t.contains("Release Right Ctrl to finish.")),
+            ptt_texts.iter().any(|t| t.contains("Release your hotkey to finish.")),
             "expected push-to-talk copy, got {ptt_texts:?}"
         );
+
+        for theme in ThemeId::ALL {
+            let (ctx, palette) = test_egui_ctx(theme);
+            let mut controls = DictateUiState { voice_test: true, ..Default::default() };
+            let mut frame = |events| {
+                let mut actions = Vec::new();
+                let out = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 760.0))),
+                    events,
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_dictate(ui, &palette, &rec_view, &mut controls, &mut false, &mut false, &mut actions);
+                    });
+                });
+                let mut labels = Vec::new();
+                for c in &out.shapes {
+                    collect_text_rects(&c.shape, &mut labels);
+                }
+                for name in ["Finish", "Discard", "Voice test"] {
+                    assert!(labels.iter().any(|(t, rect)| t == name && rect.right() <= 400.0 && rect.bottom() < 100.0), "{theme:?} {name}");
+                }
+                assert!(labels.iter().any(|(t, _)| t.contains("Home and History")));
+                actions
+            };
+            let key = |key| vec![egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }];
+            frame(vec![]);
+            frame(key(egui::Key::Tab));
+            assert!(matches!(frame(key(egui::Key::Enter)).as_slice(), [UiAction::FinishDictation]));
+            frame(key(egui::Key::Tab));
+            assert!(matches!(frame(key(egui::Key::Space)).as_slice(), [UiAction::CancelDictation]));
+        }
     }
 
     #[test]

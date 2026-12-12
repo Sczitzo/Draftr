@@ -6,6 +6,11 @@ use super::{
 const WIDTH: f32 = 252.0;
 const HEADER: f32 = 64.0;
 const CARD_HEIGHT: f32 = 112.0;
+const ACTION_SIZE: Vec2 = vec2(72.0, 34.0);
+
+fn finish_rect(card: Rect) -> Rect {
+    Rect::from_center_size(card.right_top() + vec2(-47.0, HEADER / 2.0), ACTION_SIZE)
+}
 
 #[derive(Default)]
 pub(super) struct RecordingCard {
@@ -78,14 +83,18 @@ impl RecordingCard {
             self.pin(dragged);
             return dragged;
         }
-        // The old Lantern only guarded Cancel. Protect all three controls
-        // and the open settings panel from both pressure and return motion.
+        // Keep the header action and footer targets still while aiming.
         let controls =
             Rect::from_min_size(origin + vec2(0.0, HEADER), vec2(size.x, size.y - HEADER));
         if !self.motion_enabled
             || !animated
             || self.settings_open
-            || cursor.is_some_and(|p| controls.expand(6.0).contains(p))
+            || cursor.is_some_and(|p| {
+                controls.expand(6.0).contains(p)
+                    || finish_rect(Rect::from_min_size(origin, size))
+                        .expand(6.0)
+                        .contains(p)
+            })
         {
             self.motion.pos = Some(origin);
             self.motion.pressure = 0.0;
@@ -155,7 +164,7 @@ impl State {
                 super::draw_card_surface(&painter, rect, preview.motion.active_dent(rect), &pal);
                 let header_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER / 2.0);
                 let footer_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER + 24.0);
-                let icon = header_center + vec2(-54.0, 0.0);
+                let dictation = !self.demo_mode && !matches!(card.status, "Screen Assistant" | "Command Mode");
                 if preview.settings_open {
                     painter.text(
                         pos2(rect.left() + 17.0, rect.top() + 16.0),
@@ -188,7 +197,7 @@ impl State {
                 } else {
                     self.anim.draw(
                         &painter,
-                        icon,
+                        header_center - vec2(if dictation { 96.0 } else { 54.0 }, 0.0),
                         38.0,
                         self.style,
                         self.energy,
@@ -196,22 +205,31 @@ impl State {
                         self.animated,
                         &voice,
                     );
-                    let show_caption = !self.demo_mode && card.caption == "Tap hotkey to finish";
+                    let label = header_center - vec2(if dictation { 71.0 } else { 21.0 }, 0.0);
                     painter.text(
-                        header_center + vec2(-21.0, if show_caption { -8.0 } else { 0.0 }),
+                        label - vec2(0.0, if dictation { 9.0 } else { 0.0 }),
                         Align2::LEFT_CENTER,
                         card.status,
                         FontId::proportional(16.0),
                         pal.text,
                     );
-                    if show_caption {
+                    if dictation {
+                        let hint = if card.caption == "Tap hotkey to finish" {
+                            "Tap again to finish"
+                        } else {
+                            "Release to finish"
+                        };
                         painter.text(
-                            header_center + vec2(-21.0, 11.0),
+                            label + vec2(0.0, 11.0),
                             Align2::LEFT_CENTER,
-                            card.caption,
+                            hint,
                             FontId::proportional(12.0),
                             pal.muted,
                         );
+                        if recording_button(ui, finish_rect(rect), "Finish", card.generation, &pal)
+                        {
+                            action = super::Action::Finish;
+                        }
                     }
                 }
                 painter.hline(
@@ -253,6 +271,13 @@ impl State {
                 }
                 draw_gear(&painter, gear_center, &pal);
 
+                if dictation {
+                    let discard = Rect::from_center_size(stop_center, ACTION_SIZE);
+                    if recording_button(ui, discard, "Discard", card.generation, &pal) {
+                        action = super::Action::Cancel;
+                    }
+                    return;
+                }
                 let stop_label = if self.demo_mode {
                     "Stop sample"
                 } else {
@@ -276,6 +301,51 @@ impl State {
             });
         action
     }
+}
+
+fn recording_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &'static str,
+    generation: u64,
+    pal: &LanternPalette,
+) -> bool {
+    // Scope keyboard focus to this recording, just like pointer presses.
+    let id = ui.id().with((label, generation));
+    let response = ui
+        .interact(rect, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let painter = ui.painter();
+    let color = if label == "Finish" {
+        painter.rect_filled(rect, 9, pal.accent);
+        pal.accent_fg
+    } else {
+        painter.rect_stroke(
+            rect,
+            9,
+            Stroke::new(1.0_f32, pal.muted),
+            egui::StrokeKind::Inside,
+        );
+        pal.text
+    };
+    if response.hovered() || response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            11,
+            Stroke::new(2.0_f32, pal.text),
+            egui::StrokeKind::Outside,
+        );
+    }
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(14.0),
+        color,
+    );
+    super::clicked_cancel_for_recording(ui.ctx(), ui, &response, generation)
+        || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary))
 }
 
 fn icon_button(
@@ -429,7 +499,12 @@ mod tests {
         let size = card.size(work.size());
         let home = card.place(work, size, 1.0, None, 0.0, true, false);
         for i in 1..=120 {
-            let control = home + vec2(if i < 60 { 48.0 } else { 126.0 }, 89.0);
+            let control = home
+                + match i {
+                    1..=40 => vec2(48.0, 89.0),
+                    41..=80 => vec2(126.0, 89.0),
+                    _ => vec2(205.0, 33.0),
+                };
             assert_eq!(
                 card.place(work, size, 1.0, Some(control), i as f64 / 60.0, true, false),
                 home
@@ -455,6 +530,104 @@ mod tests {
                 pos
             );
         }
+    }
+
+    #[test]
+    fn assistant_and_command_keep_their_existing_controls() {
+        for status in ["Screen Assistant", "Command Mode"] {
+            let ctx = egui::Context::default();
+            let mut state = State::default();
+            let card = Card {
+                generation: 1,
+                recording: true,
+                recovery: false,
+                show_lab_action: false,
+                speaking: false,
+                caption: status,
+                text: "",
+                status,
+            };
+            state.use_regular_recording_design(&card, false);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                state.draw_recording_card(ctx, &card, 0.0);
+            });
+            assert!(!out.shapes.iter().any(|s| matches!(
+                &s.shape, egui::Shape::Text(t) if matches!(t.galley.text(), "Finish" | "Discard")
+            )));
+        }
+    }
+
+    #[test]
+    fn finish_and_discard_require_the_same_control_and_recording() {
+        use super::super::Action;
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let mut card = Card {
+            generation: 1,
+            recording: true,
+            recovery: false,
+            show_lab_action: false,
+            speaking: false,
+            caption: "Tap hotkey to finish",
+            text: "sentinel transcript",
+            status: "Hands-free",
+        };
+        state.use_regular_recording_design(&card, false);
+        let mut frame = |generation, events| {
+            card.generation = generation;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, CARD_HEIGHT))),
+                events,
+                ..Default::default()
+            };
+            let mut action = Action::None;
+            let out = ctx.run(input, |ctx| {
+                action = state.draw_recording_card(ctx, &card, 0.0);
+            });
+            assert!(out.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Text(t)
+                    if t.galley.text() == "Tap again to finish" && t.pos.x + t.galley.size().x < 168.0
+            )));
+            action
+        };
+        let pointer = |pos, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let finish = pos2(205.0, 33.0);
+        let discard = pos2(203.5, 89.0);
+        frame(1, vec![]);
+        for (generation, at, other, expected) in [
+            (1, finish, discard, Action::Finish),
+            (2, discard, finish, Action::Cancel),
+        ] {
+            assert_eq!(frame(generation, pointer(at, true)), Action::None);
+            assert_eq!(frame(generation, pointer(at, false)), expected);
+            assert_eq!(frame(generation, pointer(at, true)), Action::None);
+            assert_eq!(frame(generation, pointer(other, false)), Action::None);
+            assert_eq!(frame(generation, pointer(at, true)), Action::None);
+            assert_eq!(frame(generation + 1, pointer(at, false)), Action::None);
+        }
+        let key = |key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        assert_eq!(frame(3, key(egui::Key::Tab)), Action::None);
+        assert_eq!(frame(3, key(egui::Key::Enter)), Action::Finish);
+        assert_eq!(frame(4, key(egui::Key::Space)), Action::None);
     }
 
     #[test]
@@ -495,19 +668,30 @@ mod tests {
                     action = state.draw_recording_card(ctx, &card, 0.0);
                 });
                 let mut check = None;
+                let mut seen = Vec::new();
                 for shape in out.shapes {
                     if let egui::Shape::Text(t) = shape.shape {
                         assert!(!t.galley.text().contains("sentinel"));
+                        let bounds = Rect::from_min_size(t.pos, t.galley.size());
+                        if matches!(t.galley.text(), "Finish" | "Discard" | "Release to finish") {
+                            assert!(shape.clip_rect.contains_rect(bounds), "{theme:?}");
+                            if t.galley.text() == "Release to finish" {
+                                assert!(
+                                    bounds.right() < 168.0,
+                                    "hint overlaps Finish in {theme:?}"
+                                );
+                            }
+                            seen.push(t.galley.text().to_owned());
+                        }
                         if t.galley.text() == "Classic dodge" {
-                            let bounds = Rect::from_min_size(t.pos, t.galley.size());
                             assert!(shape.clip_rect.contains_rect(bounds), "{theme:?}");
                             check = Some(bounds.center());
                         }
                     }
                 }
-                (action, check)
+                (action, check, seen)
             };
-            frame(None);
+            assert_eq!(frame(None).2, ["Release to finish", "Finish", "Discard"]);
             let gear = pos2(126.0, 89.0);
             frame(Some((gear, true)));
             frame(Some((gear, false)));

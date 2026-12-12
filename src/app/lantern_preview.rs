@@ -88,7 +88,7 @@ impl DraftrApp {
                 .lantern
                 .show_recording_viewport(ctx, &card, self.hwnd, t, animated)
             {
-                lantern::Action::Cancel => {
+                lantern::Action::Cancel | lantern::Action::Finish => {
                     preview.visible = false;
                     self.lantern.clear();
                     ctx.request_repaint();

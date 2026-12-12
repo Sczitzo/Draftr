@@ -30,7 +30,7 @@ pub const FEATURE_JUMP_DIRECTORY: &[FeatureJumpItem] = &[
     FeatureJumpItem {
         group: "Core Workflow",
         title: "Home Dictation",
-        body: "Hold your hotkey anywhere — or tap the puck — for fast local CPU transcription (0 MB VRAM) pasted straight into your active app.",
+        body: crate::tour::HOME_MIC_GUIDE,
         anchor_id: "dictate.puck",
         icon: Icon::Mic,
     },
@@ -586,7 +586,7 @@ fn render_shortcuts_reference(
         (
             "Esc".into(),
             "Cancel",
-            "Cancel recording, stop spoken reply, or close overlays & tour.",
+            "Discard a recording, stop a spoken reply, or close an overlay or tour.",
         ),
     ];
 

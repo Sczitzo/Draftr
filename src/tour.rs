@@ -144,6 +144,8 @@ pub struct TourStep {
     pub sample_action: Option<TourSampleAction>,
 }
 
+pub const HOME_MIC_GUIDE: &str = "Hold your hotkey to dictate, or tap it for hands-free recording. The Home mic starts a voice test. Finish adds the text to Home and History.";
+
 pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "home-dictate",
@@ -151,7 +153,7 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         page: Page::Dictate,
         settings_section: None,
         title: "Home Dictate",
-        body: "Hold your dictation hotkey anywhere — or click the puck — to transcribe locally on CPU (0 MB VRAM) and paste straight into your active app.",
+        body: HOME_MIC_GUIDE,
         sample_action: None,
     },
     TourStep {
@@ -871,7 +873,7 @@ pub const CHECKLIST_MILESTONES: &[ChecklistMilestone] = &[
     ChecklistMilestone {
         id: "first_dictation",
         title: "Try your first dictation",
-        subtitle: "Hold your hotkey or press Dictate on Home",
+        subtitle: "Hold your hotkey or test the mic on Home",
         page: Page::Dictate,
         settings_section: None,
         spotlight_target: Some("dictate.puck"),
@@ -1214,6 +1216,13 @@ fn rms_to_dbfs(rms: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_mic_explains_practice_and_history_in_tour_and_help() {
+        let tip = BUILT_IN_TOUR_STEPS.iter().find(|step| step.target_id == "dictate.puck").unwrap();
+        assert!(tip.body.contains("voice test") && tip.body.contains("History"));
+        assert_eq!(tip.body, crate::ui::help::FEATURE_JUMP_DIRECTORY[0].body);
+    }
 
     #[test]
     fn tour_registry_tracks_and_clears_per_frame_while_preserving_reveal() {

@@ -1420,6 +1420,45 @@ impl Workspace {
         None
     }
 
+    // Archive and replace in a single write. A failed move must leave the active
+    // draft untouched and must not poison the editor's next save attempt.
+    pub(crate) fn load_temporary_text(&mut self, text: &str) -> bool {
+        if self.read_only || text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
+            return false;
+        }
+        let mut next = self.state.clone();
+        if !next.active.text().trim().is_empty() {
+            let draft = Draft::new(next.next_id());
+            next.switch_draft(draft);
+        } else {
+            next.change_context();
+        }
+        next.active.add_revision(normalize_line_endings(text), "typed");
+        if !self.commit(next) {
+            return false;
+        }
+        self.last_pass = None;
+        true
+    }
+
+    // Validate the whole selection before touching any saved or session-only row.
+    pub(crate) fn remove_kept(&mut self, ids: &[u64]) -> bool {
+        if ids.is_empty() {
+            return true;
+        }
+        let mut next = self.state.clone();
+        next.retained.retain(|row| !ids.contains(&row.id));
+        if self.state.retained.len() - next.retained.len() != ids.len() {
+            return false;
+        }
+        if ids.iter().all(|id| *id > self.saved_sequence) {
+            self.state = next;
+            true
+        } else {
+            self.commit(next)
+        }
+    }
+
     fn commit(&mut self, mut next: State) -> bool {
         if self.read_only {
             return false;

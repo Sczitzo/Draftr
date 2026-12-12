@@ -4227,6 +4227,11 @@ impl DraftrApp {
         self.desk_more_open = false;
         self.compact_more_open = false;
         if self.page != next {
+            if self.page == Page::Dictate {
+                self.dictate_ui.kept.open = false;
+                self.dictate_ui.kept.confirm = false;
+                self.dictate_ui.kept.selected.clear();
+            }
             if self.page == Page::Insights {
                 self.insights_ui.vocab_session_reviewed = 0;
             }
@@ -4684,6 +4689,19 @@ impl DraftrApp {
                     let res = winput::discard_delivery_clipboard(true);
                     self.toast(res["message"].as_str().unwrap_or("Kept current clipboard"));
                 }
+                UiAction::CopyKept(id) => self.copy_kept(id),
+                UiAction::MoveKept(id) => self.move_kept(id),
+                UiAction::RemoveKept(ids) => {
+                    if self.dictate_ui.kept.confirm && self.dictate_ui.kept.selected == ids {
+                        if self.remove_kept(&ids) {
+                            self.dictate_ui.kept.selected.clear();
+                            self.toast(format!("Removed {} from Kept", ids.len()));
+                        } else {
+                            self.toast("Nothing removed. Check storage and review your selection again.");
+                        }
+                        self.dictate_ui.kept.confirm = false;
+                    }
+                }
                 UiAction::DismissRetained(idx) => {
                     if idx < self.retained.len() {
                         let (text, reason) = self.retained[idx].clone();
@@ -4778,8 +4796,8 @@ impl DraftrApp {
                         .set_in_app_dictation_kind(crate::engine::InAppDictationKind::HomeSandbox);
                     self.core.send(Cmd::Start { target: winput::capture_target(), hands_free: true });
                 }
-                UiAction::FinishDictation => self.core.send(Cmd::Finish),
-                UiAction::CancelDictation => self.core.send(Cmd::Cancel),
+                UiAction::FinishDictation => self.core.send(Cmd::FinishRecording { generation: self.snap.generation }),
+                UiAction::CancelDictation => self.core.send(Cmd::CancelLantern { generation: self.snap.generation }),
                 UiAction::StartScreenAssistant => {
                     self.core.send(Cmd::StartAssistant { target: winput::capture_target(), hands_free: true });
                 }
@@ -5315,67 +5333,7 @@ impl DraftrApp {
                     }
                     self.sync_lab_ui();
                 }
-                UiAction::LabLoadRetained(idx) => {
-                    self.cancel_active_lab_job();
-                    self.flush_lab_edits();
-                    if idx < self.retained.len() {
-                        if self.workspace.is_read_only() {
-                            let cur_draft = self.lab_ui.draft.clone();
-                            let msg = self.lab_save_failure_message(&cur_draft);
-                            self.sync_lab_ui();
-                            self.lab_ui.error = Some(msg);
-                        } else if self.lab_draft_save_error.is_some()
-                            || (!self.lab_ui.draft.trim().is_empty()
-                                && self.workspace.call("new_draft", &[]) != Some(json!(true)))
-                        {
-                            self.sync_lab_ui();
-                            self.lab_ui.error = Some(
-                                "Could not archive the current draft before loading recovery."
-                                    .into(),
-                            );
-                        } else {
-                            let (text, _) = self.retained[idx].clone();
-                            if self.save_lab_text(&text) {
-                                self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
-                                self.lab_app_context = None;
-                                self.clear_lab_unsaved_guards();
-                                self.lab_ui.draft = text;
-                                self.lab_ui.clear_draft_ephemeral(true);
-                                self.remove_retained_at(idx);
-                                self.sync_lab_ui();
-                                self.lab_ui.show_recovery = false;
-                                self.lab_ui.status_note = "Loaded recovery text into draft.".into();
-                                self.lab_ui.status_kind = "applied".into();
-                                self.lab_ui.status_retained = false;
-                            } else {
-                                let save_err = self.lab_ui.error.clone();
-                                self.sync_lab_ui();
-                                if self.lab_ui.error.is_none() {
-                                    self.lab_ui.error = save_err;
-                                }
-                            }
-                        }
-                    } else {
-                        let ws_idx = idx - self.retained.len();
-                        if let Some((id, ws_text, _)) = self.workspace_retained.get(ws_idx).cloned() {
-                            if self.workspace.call("load_retained", &[json!(id)]) == Some(json!(true)) {
-                                self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
-                                self.lab_app_context = None;
-                                self.clear_lab_unsaved_guards();
-                                self.lab_ui.clear_draft_ephemeral(true);
-                                self.lab_ui.show_recovery = false;
-                                self.sync_lab_ui();
-                                self.lab_ui.status_note = "Loaded recovery text into draft.".into();
-                                self.lab_ui.status_kind = "applied".into();
-                                self.lab_ui.status_retained = false;
-                            } else {
-                                let msg = self.lab_save_failure_message(&ws_text);
-                                self.sync_lab_ui();
-                                self.lab_ui.error = Some(msg);
-                            }
-                        }
-                    }
-                }
+                UiAction::LabLoadRetained(idx) => self.load_kept_into_writing(idx),
                 UiAction::LabUndo => {
                     if let Some(record) = self.lab_ui.last_undo.take() {
                         match record {
@@ -6460,6 +6418,7 @@ impl DraftrApp {
                         !self.retained.is_empty() || !self.workspace_retained.is_empty();
                     self.retained.clear();
                     self.retained_ids.clear();
+                    self.dictate_ui.kept = Default::default();
                     self.lab_ui.last_undo = None;
                     if had_recovery && self.assistant_reply.is_none() {
                         self.core.shared.lock().unwrap().outcome = None;
@@ -9231,6 +9190,8 @@ impl DraftrApp {
             _ => None,
         };
         self.snap_hands_free = sh.hands_free;
+        self.dictate_ui.recording_mode = sh.recording_mode;
+        self.dictate_ui.voice_test = sh.captured_in_app_kind == crate::engine::InAppDictationKind::HomeSandbox;
         let engine_changed = self.snap.engine != sh.engine;
         self.snap = Snap {
             phase: sh.phase,
@@ -9344,7 +9305,14 @@ impl DraftrApp {
                     self.invalidate_history_cache();
                     self.invalidate_vocab_cache();
                 }
-                UiEvent::Retained { text, reason } => self.retained.push((text, reason)),
+                UiEvent::Retained { text, reason, show_card } => {
+                    self.retained.push((text, reason));
+                    if show_card {
+                        self.sync_retained_ids();
+                        self.dictate_ui.kept.expanded = self.retained_ids.last().copied();
+                        self.dictate_ui.kept.more = None;
+                    }
+                }
                 UiEvent::HomeSandbox(t) => {
                     let trimmed = t.trim();
                     if !trimmed.is_empty() {
@@ -10606,7 +10574,7 @@ impl DraftrApp {
             return Some("Unsaved note edits could not be saved yet — resolve save errors first.");
         }
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
-            return Some("Copy or save your recovered text first.");
+            return Some("Review kept text on Home. Save a copy, then remove temporary items.");
         }
         if !self.preview() && winput::clipboard_recovery_pending() {
             return Some("Clipboard recovery is pending. Resolve it first.");
@@ -10712,7 +10680,7 @@ impl DraftrApp {
         self.persist();
         self.drain_events();
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
-            return reject(&self.core, "Copy or save your recovered text before closing Draftr.");
+            return reject(&self.core, "Review kept text on Home. Save a copy, then remove temporary items before quitting.");
         }
         if !self.preview() && winput::clipboard_recovery_pending() {
             return reject(&self.core, "Clipboard recovery is pending. Open Draftr and resolve it before quitting.");
@@ -12686,6 +12654,17 @@ impl DraftrApp {
     }
 
     fn render_shell(&mut self, ctx: &egui::Context, p: &Palette) -> Vec<UiAction> {
+        self.sync_retained_ids();
+        let kept = &mut self.dictate_ui.kept;
+        kept.unsaved = self.workspace.has_unsaved_recovery();
+        kept.ids.clone_from(&self.retained_ids);
+        kept.ids.extend(self.workspace_retained.iter().map(|row| Self::WORKSPACE_STACK_ID_BIT | row.0));
+        if kept.ids.is_empty() {
+            *kept = Default::default();
+        } else if kept.selected.iter().any(|id| !kept.ids.contains(id)) {
+            kept.confirm = false;
+            kept.selected.retain(|id| kept.ids.contains(id));
+        }
         self.dictate_ui.hands_free = self.snap_hands_free;
         self.dictate_ui.file_picker_open = self.file_picker_rx.is_some();
         if self.settings.dictation_only {
@@ -14617,7 +14596,7 @@ impl DraftrApp {
                 PCmd::Start => self.core.send(Cmd::Start { target: winput::capture_target(), hands_free: true }),
                 PCmd::StartAssistant => self.core.send(Cmd::StartAssistant { target: winput::capture_target(), hands_free: true }),
                 PCmd::StopAssistantSpeech => self.core.stop_tts(),
-                PCmd::Finish => self.core.send(Cmd::Finish),
+                PCmd::Finish => self.core.send(Cmd::FinishRecording { generation: self.snap.generation }),
                 PCmd::Cancel => self.core.send(Cmd::Cancel),
                 PCmd::PasteDraft => self.paste_draft(ctx),
                 PCmd::NewLabDraft => {
@@ -14867,18 +14846,6 @@ impl DraftrApp {
         Some(self.retained.remove(idx))
     }
 
-    fn remove_retained_source(&mut self, src: RetainedSource) {
-        match src {
-            RetainedSource::App(idx) => {
-                self.remove_retained_at(idx);
-            }
-            RetainedSource::Workspace(id) => {
-                let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
-                self.sync_lab_ui();
-            }
-        }
-    }
-
     fn resolve_recovery_stack_id(&mut self, stack_id: u64) -> Option<(RetainedSource, String)> {
         self.sync_retained_ids();
         if stack_id & Self::WORKSPACE_STACK_ID_BIT != 0 {
@@ -14906,7 +14873,7 @@ impl DraftrApp {
             if !text.trim().is_empty() {
                 items.push(lantern::RecoveryItem {
                     id: self.retained_ids[idx],
-                    label: reason.clone(),
+                    label: format!("{} · {reason}", ui::kept_label(self.retained_ids[idx])),
                     text: text.clone(),
                 });
                 if items.len() >= lantern::MAX_RECOVERY_STACK {
@@ -14918,7 +14885,7 @@ impl DraftrApp {
             if !text.trim().is_empty() {
                 items.push(lantern::RecoveryItem {
                     id: Self::WORKSPACE_STACK_ID_BIT | (*id),
-                    label: reason.clone(),
+                    label: format!("{} · {reason}", ui::kept_label(Self::WORKSPACE_STACK_ID_BIT | *id)),
                     text: text.clone(),
                 });
                 if items.len() >= lantern::MAX_RECOVERY_STACK {
@@ -14929,46 +14896,151 @@ impl DraftrApp {
         items
     }
 
-    fn move_retained_item_to_lab(&mut self, src: RetainedSource, text: String) {
-        if self.settings.dictation_only {
-            return;
-        }
-        if self.workspace.is_read_only() {
-            self.lab_ui.show_recovery = true;
-            self.switch_page(Page::Lab);
-            winput::show_window(self.hwnd);
-            self.core.shared.lock().unwrap().outcome = None;
-            self.toast("Prompt Lab is read-only · opened Recovery");
-            return;
-        }
+    fn load_kept_into_writing(&mut self, idx: usize) {
         self.cancel_active_lab_job();
         self.flush_lab_edits();
-        if !self.lab_ui.draft.trim().is_empty() {
-            let _ = self.workspace.call("new_draft", &[]);
+        if self.workspace.is_read_only() || self.lab_draft_save_error.is_some() {
+            let draft = self.lab_ui.draft.clone();
+            self.lab_ui.error = Some(self.lab_save_failure_message(&draft));
+            return;
         }
-        self.remove_retained_source(src);
+        let (saved, text) = if let Some((text, _)) = self.retained.get(idx) {
+            (self.workspace.load_temporary_text(text), text.clone())
+        } else if let Some((id, text, _)) = self.workspace_retained.get(idx - self.retained.len()) {
+            (self.workspace.call("load_retained", &[json!(id)]) == Some(json!(true)), text.clone())
+        } else {
+            return;
+        };
+        if !saved {
+            self.lab_ui.error = Some(self.lab_save_failure_message(&text));
+            return;
+        }
+        if idx < self.retained.len() {
+            self.remove_retained_at(idx);
+        }
         self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
         self.lab_app_context = None;
         self.clear_lab_unsaved_guards();
-        self.lab_ui.draft = text.clone();
-        self.lab_ui.gaps_signature.clear();
-        self.lab_ui.custom_annotations.clear();
-        self.lab_ui.annotation_draft.clear();
-        self.lab_ui.expanded_annotations.clear();
-        self.lab_ui.floating_annotation = None;
-        self.lab_ui.draft_selection = None;
-        let _ = self.save_lab_text(&text);
+        self.lab_ui.clear_draft_ephemeral(true);
+        self.lab_ui.show_recovery = false;
         self.sync_lab_ui();
-        self.switch_page(Page::Lab);
-        winput::show_window(self.hwnd);
-        if self.retained.is_empty() && self.workspace_retained.is_empty() {
-            self.core.shared.lock().unwrap().outcome = None;
+        self.lab_ui.status_note = "Loaded recovery text into draft.".into();
+        self.lab_ui.status_kind = "applied".into();
+        self.lab_ui.status_retained = false;
+    }
+
+    fn remove_kept(&mut self, ids: &[u64]) -> bool {
+        if ids.is_empty() {
+            return false;
         }
-        self.toast("Sent to Prompt Lab");
+        let mut app = Vec::new();
+        let mut workspace = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            if ids[..i].contains(id) {
+                return false;
+            }
+            match self.resolve_recovery_stack_id(*id) {
+                Some((RetainedSource::App(idx), _)) => app.push(idx),
+                Some((RetainedSource::Workspace(id), _)) => workspace.push(id),
+                None => return false,
+            }
+        }
+        // Disk can fail. Only drop the temporary copies after the whole write succeeds.
+        if !self.workspace.remove_kept(&workspace) {
+            return false;
+        }
+        app.sort_unstable();
+        for idx in app.into_iter().rev() {
+            self.remove_retained_at(idx);
+        }
+        if !workspace.is_empty() {
+            self.sync_lab_ui();
+        }
+        self.clear_empty_recovery();
+        true
+    }
+
+    fn clear_empty_recovery(&mut self) {
+        if self.retained.is_empty() && self.workspace_retained.is_empty() {
+            let mut sh = self.core.shared.lock().unwrap();
+            if sh.outcome.as_ref().is_some_and(|(msg, _)| is_missed_delivery_outcome(msg)) {
+                sh.outcome = None;
+            }
+        }
+    }
+
+    fn review_kept(&mut self, open: bool, remove: Option<u64>) {
+        let kept = &mut self.dictate_ui.kept;
+        kept.open = open;
+        kept.scroll_to_review = true;
+        kept.selected = remove.into_iter().collect();
+        kept.confirm = remove.is_some();
+        self.switch_page(Page::Dictate);
+        self.hide_lantern_reply_without_deleting_retained();
+        if !self.preview() {
+            winput::show_window(self.hwnd);
+        }
+    }
+
+    fn copy_kept(&mut self, id: u64) {
+        let Some((_, text)) = self.resolve_recovery_stack_id(id) else { return };
+        if !self.preview() && winput::clipboard_recovery_pending() {
+            self.review_kept(false, None);
+            self.toast("Resolve clipboard recovery before copying.");
+            return;
+        }
+        if self.preview() || arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
+            self.dictate_ui.kept.copied = Some((id, Instant::now()));
+            if !self.preview() {
+                self.core.cue(audio::Cue::Copied);
+            }
+            self.toast("Copied · still kept");
+        } else {
+            self.dictate_ui.kept.copied = None;
+            self.review_kept(false, None);
+            self.toast("Clipboard unavailable. Your text is still kept.");
+        }
+    }
+
+    fn move_kept(&mut self, id: u64) {
+        if self.settings.dictation_only {
+            return;
+        }
+        if self.workspace.busy() || self.active_lab_job.is_some() {
+            self.review_kept(false, None);
+            self.toast("Writing is busy. Your text is still kept. Try again when it finishes.");
+            return;
+        }
+        let idx = match self.resolve_recovery_stack_id(id) {
+            Some((RetainedSource::App(idx), _)) => idx,
+            Some((RetainedSource::Workspace(ws), _)) => {
+                let Some(idx) = self.workspace_retained.iter().position(|row| row.0 == ws) else { return };
+                self.retained.len() + idx
+            }
+            None => return,
+        };
+        self.load_kept_into_writing(idx);
+        if self.resolve_recovery_stack_id(id).is_some() {
+            self.review_kept(false, None);
+            self.toast("Writing couldn’t save this draft. Your text is still kept.");
+            return;
+        }
+        self.switch_page(Page::Lab);
+        self.hide_lantern_reply_without_deleting_retained();
+        if !self.preview() {
+            winput::show_window(self.hwnd);
+        }
+        self.toast("Moved to Writing");
     }
 
     fn hide_lantern_reply_without_deleting_retained(&mut self) {
-        self.core.shared.lock().unwrap().outcome = None;
+        let mut sh = self.core.shared.lock().unwrap();
+        if sh.outcome.as_ref().is_some_and(|(msg, _)| is_missed_delivery_outcome(msg) || msg == "Screen Assistant") {
+            sh.outcome = None;
+        }
+        drop(sh);
+        self.dictate_ui.kept.expanded = None;
+        self.dictate_ui.kept.more = None;
         self.lantern.clear();
     }
 
@@ -15026,8 +15098,7 @@ impl DraftrApp {
         }
 
         let snap = &self.snap;
-        let is_assistant_live = snap.live_note == "Screen Assistant"
-            || snap.live_note == "Screen Assistant Live";
+        let is_assistant_live = recording && self.dictate_ui.recording_mode == crate::engine::RecordingMode::Assistant;
         let caption = if is_assistant_live {
             snap.live_note.as_str()
         } else if self.snap_hands_free {
@@ -15037,6 +15108,7 @@ impl DraftrApp {
         };
         let status = match (&snap.engine, snap.phase) {
             (_, Phase::Recording) if is_assistant_live => "Screen Assistant",
+            (_, Phase::Recording) if self.dictate_ui.recording_mode == crate::engine::RecordingMode::Command => "Command Mode",
             (_, Phase::Recording) if self.snap_hands_free => "Hands-free",
             (_, Phase::Recording) => "Listening",
             (_, Phase::Working) if snap.live_note == "Thinking…" => "Thinking…",
@@ -15052,6 +15124,11 @@ impl DraftrApp {
             let rec_card = lantern::RecoveryCard {
                 generation: snap.generation,
                 items: &stack_items,
+                total: self.retained.len() + self.workspace_retained.len(),
+                expanded: self.dictate_ui.kept.expanded,
+                more: self.dictate_ui.kept.more,
+                pending: winput::clipboard_recovery_pending(),
+                copied: self.dictate_ui.kept.copied.filter(|(_, time)| time.elapsed().as_secs() < 3).map(|(id, _)| id),
                 show_lab_action: !self.settings.dictation_only,
             };
             let single_card = lantern::Card {
@@ -15120,59 +15197,27 @@ impl DraftrApp {
             self.lantern.update(&card, t, self.core.level(), animated);
             self.lantern.use_regular_recording_design(&card, self.settings.lantern_dodge);
             let action = self.lantern.show_recording_viewport(ctx, &card, anchor, t, animated);
-            self.handle_lantern_action(action, generation, None, assistant_answer);
+            self.handle_lantern_action(action, generation, assistant_answer);
         }
     }
 
     fn handle_recovery_stack_action(&mut self, action: lantern::RecoveryAction) {
         match action {
             lantern::RecoveryAction::None => {}
-            lantern::RecoveryAction::Copy(stack_id) => {
-                if !self.preview() && winput::clipboard_recovery_pending() {
-                    winput::show_window(self.hwnd);
-                    self.core.cue(audio::Cue::Error);
-                    self.toast("Resolve clipboard recovery in Draftr first.");
-                } else if let Some((src, text)) = self.resolve_recovery_stack_id(stack_id) {
-                    if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
-                        self.remove_retained_source(src);
-                        self.core.cue(audio::Cue::Copied);
-                        if self.retained.is_empty() && self.workspace_retained.is_empty() {
-                            self.core.shared.lock().unwrap().outcome = None;
-                        }
-                        self.toast("Copied recovery text");
-                    } else {
-                        winput::show_window(self.hwnd);
-                        self.core.cue(audio::Cue::Error);
-                        self.toast("Could not reach the clipboard.");
-                    }
-                }
+            lantern::RecoveryAction::Copy(id) => self.copy_kept(id),
+            lantern::RecoveryAction::SendToLab(id) => self.move_kept(id),
+            lantern::RecoveryAction::Dismiss(id) => self.review_kept(true, Some(id)),
+            lantern::RecoveryAction::Review => self.review_kept(true, None),
+            lantern::RecoveryAction::ResolveClipboard => self.review_kept(false, None),
+            lantern::RecoveryAction::Hide => self.hide_lantern_reply_without_deleting_retained(),
+            lantern::RecoveryAction::Reveal(id) => {
+                let kept = &mut self.dictate_ui.kept;
+                kept.expanded = (kept.expanded != Some(id)).then_some(id);
+                kept.more = None;
             }
-            lantern::RecoveryAction::SendToLab(stack_id) => {
-                if let Some((src, text)) = self.resolve_recovery_stack_id(stack_id) {
-                    self.move_retained_item_to_lab(src, text);
-                }
-            }
-            lantern::RecoveryAction::Dismiss(stack_id) => {
-                self.core.stop_tts();
-                if let Some((src, _)) = self.resolve_recovery_stack_id(stack_id) {
-                    self.remove_retained_source(src);
-                }
-                if self.retained.is_empty() && self.workspace_retained.is_empty() {
-                    self.core.shared.lock().unwrap().outcome = None;
-                }
-            }
-            lantern::RecoveryAction::DismissAll => {
-                self.core.stop_tts();
-                self.retained.clear();
-                self.retained_ids.clear();
-                let ws_ids: Vec<u64> = self.workspace_retained.iter().map(|(id, _, _)| *id).collect();
-                for id in ws_ids {
-                    let _ = self.workspace.call("dismiss_retained", &[json!(id)]);
-                }
-                if !self.workspace_retained.is_empty() {
-                    self.sync_lab_ui();
-                }
-                self.core.shared.lock().unwrap().outcome = None;
+            lantern::RecoveryAction::More(id) => {
+                let kept = &mut self.dictate_ui.kept;
+                kept.more = (kept.more != Some(id)).then_some(id);
             }
         }
     }
@@ -15191,11 +15236,11 @@ impl DraftrApp {
         &mut self,
         action: lantern::Action,
         generation: u64,
-        recovery_src: Option<(RetainedSource, String)>,
         assistant_answer: Option<String>,
     ) {
         match action {
             lantern::Action::None => {}
+            lantern::Action::Finish => self.core.send(Cmd::FinishRecording { generation }),
             lantern::Action::Cancel => {
                 self.core.send(Cmd::CancelLantern { generation });
             }
@@ -15204,19 +15249,6 @@ impl DraftrApp {
                     winput::show_window(self.hwnd);
                     self.core.cue(audio::Cue::Error);
                     self.toast("Resolve clipboard recovery in Draftr first.");
-                } else if let Some((src, text)) = recovery_src {
-                    if arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
-                        self.remove_retained_source(src);
-                        self.core.cue(audio::Cue::Copied);
-                        if self.retained.is_empty() && self.workspace_retained.is_empty() {
-                            self.core.shared.lock().unwrap().outcome = None;
-                        }
-                        self.toast("Copied recovery text");
-                    } else {
-                        winput::show_window(self.hwnd);
-                        self.core.cue(audio::Cue::Error);
-                        self.toast("Could not reach the clipboard.");
-                    }
                 } else if let Some(ans) = assistant_answer {
                     if arboard::Clipboard::new().and_then(|mut c| c.set_text(ans)).is_ok() {
                         self.core.cue(audio::Cue::Copied);
@@ -15233,9 +15265,7 @@ impl DraftrApp {
                 if self.settings.dictation_only {
                     return;
                 }
-                if let Some((src, text)) = recovery_src {
-                    self.move_retained_item_to_lab(src, text);
-                } else if let Some(ans) = assistant_answer {
+                if let Some(ans) = assistant_answer {
                     let _ = self.send_text_to_lab(
                         ans,
                         "Sent Screen Assistant answer to Prompt Lab",
@@ -15261,9 +15291,6 @@ impl DraftrApp {
             }
             lantern::Action::Dismiss => {
                 self.core.cancel_assistant_stream();
-                if let Some((src, _)) = recovery_src {
-                    self.remove_retained_source(src);
-                }
                 self.core.shared.lock().unwrap().outcome = None;
             }
         }
@@ -18605,7 +18632,7 @@ mod close_policy_tests {
             app.handle_actions(&ctx, vec![crate::ui::UiAction::SetAssistantLanternSeconds(requested)]);
             assert_eq!(app.settings.assistant_lantern_seconds, expected);
         }
-        app.handle_lantern_action(crate::lantern::Action::AssistantSettings, 1, None, Some("Answer".into()));
+        app.handle_lantern_action(crate::lantern::Action::AssistantSettings, 1, Some("Answer".into()));
         assert_eq!(app.page, super::Page::Settings);
         assert!(app.settings_ui.screen_assistant_open);
         remove_test_profile(&path);
@@ -18618,7 +18645,7 @@ mod close_policy_tests {
         let legacy: crate::storage::Settings = serde_json::from_str("{}").unwrap();
         assert!(!legacy.lantern_dodge);
         app.settings.live_preview = true;
-        app.handle_lantern_action(crate::lantern::Action::SetLanternDodge(true), 1, None, None);
+        app.handle_lantern_action(crate::lantern::Action::SetLanternDodge(true), 1, None);
         let json = serde_json::to_string(&app.settings).unwrap();
         let restored: crate::storage::Settings = serde_json::from_str(&json).unwrap();
         assert!(restored.lantern_dodge && restored.live_preview);
@@ -20722,7 +20749,6 @@ mod close_policy_tests {
         app.handle_lantern_action(
             crate::lantern::Action::SendToLab,
             1,
-            None,
             Some("New assistant answer".into()),
         );
         assert_eq!(app.lab_ui.draft, "New assistant answer");
@@ -20731,7 +20757,6 @@ mod close_policy_tests {
         app.handle_lantern_action(
             crate::lantern::Action::Dismiss,
             1,
-            None,
             Some("New assistant answer".into()),
         );
         assert_eq!(app.retained.len(), 1);
@@ -24870,6 +24895,157 @@ mod close_policy_tests {
         assert!(app.history_ui.filter.is_empty());
         assert!(!app.history_ui.collapsed_groups.contains("2026-12-05"));
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn kept_home_review_clicks_confirm_only_named_rows_after_an_arrival() {
+        use eframe::egui::{self, Event, Pos2, Rect, Shape};
+        fn gather(shape: &Shape, out: &mut Vec<(String, Pos2)>) {
+            match shape {
+                Shape::Text(t) => out.push((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                Shape::Vec(v) => v.iter().for_each(|s| gather(s, out)),
+                _ => {}
+            }
+        }
+        let path = test_profile("kept-ui");
+        let mut app = make_test_app_on_page(&path, super::Page::Dictate);
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.tour_state.skip();
+        for t in ["Hidden oldest", "Other one", "Other two", "Latest"] {
+            app.retained.push((t.to_owned(), String::new()));
+        }
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let frame = |app: &mut super::DraftrApp, events| {
+            let mut actions = Vec::new();
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(480.0, 760.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                actions = app.render_shell(ctx, &app.settings.theme.palette());
+            });
+            app.handle_actions(&ctx, actions);
+            let mut labels = Vec::new();
+            for shape in &out.shapes {
+                gather(&shape.shape, &mut labels);
+            }
+            labels
+        };
+        let click = |app: &mut super::DraftrApp, name: &str| {
+            let labels = frame(app, vec![]);
+            let pos = labels.iter().find(|(s, _)| s == name)
+                .unwrap_or_else(|| panic!("missing {name} in {labels:?}")).1;
+            assert!(pos.y < 760.0 && pos.x < 480.0, "{name} off screen {pos:?}");
+            for pressed in [true, false] {
+                frame(app, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE
+                }]);
+            }
+        };
+        frame(&mut app, vec![]);
+        assert!(!frame(&mut app, vec![]).iter().any(|(s, _)| s == "Hidden oldest"));
+        click(&mut app, "Review all");
+        click(&mut app, "#1 · Temporary");
+        click(&mut app, "Remove selected (1)…");
+        app.retained.push(("Later".into(), "Missed".into()));
+        let confirm = frame(&mut app, vec![]);
+        assert!(confirm.iter().any(|(s, _)| s == "Hidden oldest"));
+        assert!(!confirm.iter().any(|(s, _)| s == "Later" || s == "Other one"));
+        click(&mut app, "Keep items");
+        assert_eq!(app.retained.len(), 5);
+        click(&mut app, "Remove selected (1)…");
+        click(&mut app, "Remove selected");
+        assert_eq!(app.retained.len(), 4);
+        assert_eq!(app.retained[0].0, "Other one");
+        assert_eq!(app.retained[3].0, "Later");
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn kept_move_preserves_prior_draft_on_failure_and_saves_before_removal() {
+        let path = test_profile("kept-move");
+        let mut app = make_test_app(&path);
+        app.settings.dictation_only = false;
+        assert!(app.save_lab_text("Prior draft"));
+        app.sync_lab_ui();
+        app.retained.push(("x".repeat(super::MAX_LAB_TEXT_BYTES + 1), "Missed".into()));
+        let id = app.recovery_stack_items()[0].id;
+        app.move_kept(id);
+        assert_eq!(app.lab_ui.draft, "Prior draft");
+        assert_eq!(app.retained.len(), 1);
+        assert_eq!(make_test_app(&path).lab_ui.draft, "Prior draft");
+        app.retained[0].0 = "New text".into();
+        app.move_kept(id);
+        assert!(app.retained.is_empty());
+        assert!(app.lab_ui.archived.iter().any(|d| d.text == "Prior draft"));
+        assert_eq!(app.lab_ui.draft, "New text");
+        let reopened = make_test_app(&path);
+        assert_eq!(reopened.lab_ui.draft, "New text");
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn kept_mixed_selection_is_atomic_and_persists_only_the_requested_removal() {
+        let path = test_profile("kept-mixed");
+        let mut app = make_test_app(&path);
+        assert!(app.workspace.retain("Saved one", "Unapplied"));
+        assert!(app.workspace.retain("Saved two", "Unapplied"));
+        app.sync_lab_ui();
+        app.retained.push(("Temporary".into(), "Missed".into()));
+        let items = app.recovery_stack_items();
+        let ids = [items[0].id, items[1].id];
+        let file = path.join("workspace.json");
+        let backup = path.join("original.json");
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!app.remove_kept(&ids));
+        assert_eq!(app.retained.len(), 1);
+        assert_eq!(app.workspace_retained.len(), 2);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(backup, file).unwrap();
+        assert!(app.remove_kept(&ids));
+        assert!(app.retained.is_empty());
+        let mut reopened = make_test_app(&path);
+        reopened.sync_lab_ui();
+        assert_eq!(reopened.workspace_retained.len(), 1);
+        assert_eq!(reopened.workspace_retained[0].1, "Saved one");
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn kept_review_copies_without_removal_and_never_includes_late_arrivals() {
+        use crate::lantern::RecoveryAction;
+        let path = test_profile("kept-review");
+        let mut app = make_test_app(&path);
+        assert!(app.preview());
+        for text in ["Same", "Same", "Third"] {
+            app.retained.push((text.into(), "Missed".into()));
+        }
+        app.workspace_retained.push((1, "Fourth".into(), "Lab".into()));
+        let items = app.recovery_stack_items();
+        let chosen = vec![items[2].id, items[0].id];
+        app.handle_recovery_stack_action(RecoveryAction::Review);
+        assert!(app.dictate_ui.kept.open);
+        app.handle_recovery_stack_action(RecoveryAction::ResolveClipboard);
+        assert!(!app.dictate_ui.kept.open);
+        app.handle_recovery_stack_action(RecoveryAction::Copy(chosen[0]));
+        assert_eq!(app.retained.len(), 3);
+        app.handle_recovery_stack_action(RecoveryAction::Dismiss(chosen[0]));
+        assert_eq!(app.dictate_ui.kept.selected, vec![chosen[0]]);
+        assert!(app.dictate_ui.kept.confirm);
+        assert_eq!(app.retained.len(), 3);
+        app.retained.push(("Late".into(), "Missed".into()));
+        assert!(!app.remove_kept(&[chosen[0], 999]));
+        assert!(!app.remove_kept(&[chosen[0], chosen[0]]));
+        assert!(!app.remove_kept(&[chosen[0], super::DraftrApp::WORKSPACE_STACK_ID_BIT | 1]));
+        assert_eq!(app.retained.len(), 4);
+        assert!(app.remove_kept(&chosen));
+        assert_eq!(app.retained.len(), 2);
+        assert_eq!(app.retained_ids[0], items[1].id);
+        assert_eq!(app.retained[1].0, "Late");
+        assert_eq!(app.workspace_retained.len(), 1);
         remove_test_profile(&path);
     }
 
