@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.20.1] - 2026-12-11
 
+[Windows download](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1) · 814 MB ZIP · 817 MB extracted · [Dictation benchmarks and file checksums](tools/benchmark/v1.20.1.md)
+
 ### Changed
 
 - The red recording Lantern stays put by default. Drag the six dots to move it. Enable **Classic dodge** in the gear or Settings → General to bring back the 1.18 movement. Draftr remembers your choice.

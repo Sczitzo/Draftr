@@ -1,9 +1,5 @@
 # Draftr
 
-> [!NOTE]
-> **Windows v1.18.0 verification (December 10, 2026).** Microsoft removed the Defender detection for the submitted v1.18.0 executable. A separate offline scan of the published ZIP and all 23 extracted files found no threats. Draftr was not run for this check.
-> See the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status). The [v1.15.0 warning](https://github.com/Sczitzo/Draftr/releases/tag/v1.15.0) is unchanged.
-
 Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to type with your voice, transcribe audio files, or take meeting notes without inviting a bot. Speech recognition runs on your PC.
 
 [![CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml/badge.svg)](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)
@@ -54,6 +50,10 @@ Download the Windows ZIP from [v1.20.1](https://github.com/Sczitzo/Draftr/releas
 | **Total for all 22 files** | **816.9 MB** |
 
 The desktop app needs the model and runtime alongside it. [Exact sizes and checksums](tools/benchmark/v1.20.1.md#download-size)
+
+> [!NOTE]
+> **Earlier Windows verification for v1.18.0 only (December 10, 2026).** Microsoft removed the Defender detection for the submitted v1.18.0 executable. A separate offline scan of the published ZIP and all 23 extracted files found no threats. Draftr was not run for this check.
+> See the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status). The [v1.15.0 warning](https://github.com/Sczitzo/Draftr/releases/tag/v1.15.0) is unchanged.
 
 ### Try it
 
@@ -164,7 +164,7 @@ The feature tour includes screenshots from Draftr `v1.12.0` in the **Classic blu
 
 ### Voice typing & Lantern
 
-Hold **Right Ctrl** to speak and release to paste into any Windows app. Switch hotkeys (including mouse buttons or Xbox-compatible controllers), toggle **Quiet Mode** for soft speech, or enable media auto-pause while talking. Draftr restores your previous clipboard contents after pasting and saves any blocked paste in **Recovery**. The compact red **Lantern** stays where you put it during recording. Drag the six dots to move it, or enable **Classic dodge** from the gear. Live words stay in supported text fields and the Dictate workspace.
+Hold **Right Ctrl** to speak. Supported text fields can show words as you speak. Other compatible fields receive the text when you release the key. Switch hotkeys (including mouse buttons or Xbox-compatible controllers), toggle **Quiet Mode** for soft speech, or enable media auto-pause while talking. Turn on clipboard restoration to keep your previous clipboard text after a paste. If Windows blocks delivery, check **Recovery**. The compact red **Lantern** stays where you put it during recording. Drag the six dots to move it, or enable **Classic dodge** from the gear.
 
 ![Draftr Home screen recording live provisional dictation in Classic blueprint with the Listening status card and Voice test monitor.](docs/images/readme/dictation.png)
 

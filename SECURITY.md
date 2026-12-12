@@ -2,8 +2,11 @@
 
 ## Supported Versions
 
+The current Windows release is [v1.20.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1). Compare the ZIP with the [published checksums](tools/benchmark/v1.20.1.md#download-size). The [December 10 Defender review](https://sczitzo.github.io/Draftr/#windows-download-status) covered v1.18.0 only.
+
 | Version | Supported |
 | --- | --- |
+| `1.20.1` | Current Windows release |
 | `1.12.x` | Yes |
 | `< 1.12` | Please update via Draftr's in-app updater or the [latest release](https://github.com/Sczitzo/draftr/releases/latest) |
 

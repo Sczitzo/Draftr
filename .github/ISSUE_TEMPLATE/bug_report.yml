@@ -12,8 +12,8 @@ body:
     id: version
     attributes:
       label: Draftr Version
-      description: "Example: v1.12.0"
-      placeholder: v1.12.0
+      description: "Enter the version shown in Settings → System."
+      placeholder: v1.20.1
     validations:
       required: true
   - type: textarea
