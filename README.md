@@ -11,15 +11,16 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#prerequisites)
 
-[Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
+[Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
-**Current release** [v1.20.1](https://github.com/Sczitzo/draftr/releases/tag/v1.20.1)
+**Current release** [v1.20.1](https://github.com/Sczitzo/draftr/releases/tag/v1.20.1) · **814 MB** download · **817 MB** extracted, including offline English speech recognition
 
 ![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
 ## Table of Contents
 
 - [Quickstart](#quickstart)
+- [Benchmarks](#benchmarks)
 - [Compare Alternatives](#compare-alternatives)
 - [Minimal Working Example (CLI & MCP)](#minimal-working-example-cli--mcp)
 - [Architecture & Repository Structure](#architecture--repository-structure)
@@ -34,7 +35,8 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 ### Prerequisites
 
-- **Running Draftr (end users):** 64-bit Windows 10 or 11 (x64), a working microphone, and ~1 GB of free disk space for the portable bundle. No GPU, account, API key, Python, or Node.js runtime is required. Optional local AI cleanup models use ~2–6 GB disk space and 4–8 GB RAM/VRAM.
+- **Running Draftr** requires 64-bit Windows 10 or 11 (x64) and a microphone for dictation. Allow **2 GB free** to keep the ZIP and extract it on the same drive. Offline dictation needs no dedicated GPU, account, API key, Python or Node.js.
+- **Optional AI cleanup** models in the [model catalog](src/models.rs) add about 2.0–6.6 GB each. Leave extra room for recordings and any other models you download.
 - **Building from source (contributors):** Rust MSVC toolchain (`stable-x86_64-pc-windows-msvc`) and Windows 10/11 SDK.
 
 > **Platform note:** Draftr is a native Win32/OpenGL desktop application (`eframe` + `cpal` + WASAPI), so it runs directly on Windows rather than inside Linux browser sandboxes such as GitHub Codespaces or Gitpod.
@@ -42,6 +44,16 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 ### Windows download
 
 Download the Windows ZIP from [v1.20.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
+
+| Inside the v1.20.1 Windows ZIP | Extracted size |
+| --- | ---: |
+| English speech model | 731.4 MB |
+| Desktop app (`Draftr.exe`) | 25.1 MB |
+| Command-line app (`draftr-cli.exe`) | 3.6 MB |
+| Speech runtime, setup files and documentation | 56.8 MB |
+| **Total for all 22 files** | **816.9 MB** |
+
+The desktop app needs the model and runtime alongside it. [Exact sizes and checksums](tools/benchmark/v1.20.1.md#download-size)
 
 ### Try it
 
@@ -53,26 +65,42 @@ Download the Windows ZIP from [v1.20.1](https://github.com/Sczitzo/Draftr/releas
 
 ---
 
+## Benchmarks
+
+**Draftr v1.20.1 on Windows 11, December 11, 2026.** We played five synthetic English clips three times through a virtual microphone on an Intel Core i5-14400F with 32 GB RAM. Draftr used the bundled CPU speech model with live preview on and AI cleanup off.
+
+| What we measured | Result |
+| --- | ---: |
+| Right Ctrl release to final text | **34 ms median** (15–356 ms) |
+| Text reached the test box | 15/15 |
+| Clipboard text restored | 15/15 |
+| Word error rate | **2.9%** (21 edits in 717 scored words) |
+| Private memory at idle / after the long clip | 458.1 / 483.4 MiB |
+
+Draftr starts processing while you speak. The timing above starts when you release the key, 350 ms after playback ended. For the 52-second passage, the three delays were 356, 229 and 34 ms.
+
+The four scored clips contain 239 reference words per round. The self-correction clip counts toward timing and delivery only. All 21 edits came from the technical prompt, including “cube control” for `kubectl`. Results from one synthetic voice can't predict accuracy for different speakers or noisy rooms.
+
+In a separate offline test, the speech engine processed **101.81 seconds of prepared audio in 6.30 seconds** at the median across five runs (16.2× real time).
+
+[Full results, setup failure and test method](tools/benchmark/v1.20.1.md) · [Per-trial data](tools/benchmark/desktop-trials.csv) · [Repeat the benchmarks](tools/benchmark/README.md)
+
+---
+
 ## Compare Alternatives
 
-| Capability / Metric | Draftr (`v1.4.3` tested / `v1.18.0` current) | Wispr Flow (Free Cloud AI) | Superwhisper (`v1.7.7` Local GPU) | Superwhisper (`v1.7.7` Pro Cloud `S1-Voice`) | Windows Voice Access (Built-in OS) |
-| --- | --- | --- | --- | --- | --- |
-| **Platform** | Windows 10/11 (x64) | Windows, macOS, iOS | Windows, macOS, iOS | Windows, macOS, iOS | Windows 11 |
-| **Offline speech-to-text** | Yes (bundled CPU engine) | No (cloud required) | Yes (local model download) | No (cloud required) | Yes (built-in OS packs) |
-| **Pricing & quota** | Free, unlimited (MIT) | Free cap (`2,000` words/week) / Pro | Free local tier | Paid Pro tier (`$8.49/mo`) | Free (bundled with Windows) |
-| **Open source / license** | Yes (`MIT`) | No (proprietary) | No (proprietary) | No (proprietary) | No (proprietary OS) |
-| **Median paste latency** *(tested)* | `36 ms` (`75 ms` avg) | `1,398 ms` (`1,408 ms` avg) | `318 ms` (`422 ms` avg) | `120 ms` (`172 ms` avg) | Not tested |
-| **Aggregate WER** *(tested)* | `3.8%` (`96.2%` accuracy) | `5.9%` (`94.1%` accuracy) | `3.6%` (`96.4%` accuracy) | `1.3%` (`98.7%` accuracy) | Not tested |
-| **Clipboard restore** *(tested)* | `15/15` preserved | `15/15` preserved | `0/15` (overwrites by default) | `0/15` (overwrites by default) | Not tested |
-| **Active RAM** *(tested)* | `497.7 MB` | `921.2 MB` | `2,911.4 MB` | `1,232.7 MB` | Not tested |
-| **Bot-free meeting notes & files** | Yes (WASAPI + local files) | No | Audio/video file transcription | Audio/video file transcription | Dictation & OS commands only |
+**Earlier desktop comparison, November 30–December 1, 2026.** These were separate runs on the same PC using the same five synthetic clips, three times each. The other apps have not been retested against v1.20.1.
 
-> **Methodology & Sources:** Latency, Word Error Rate (WER), clipboard restore, and Private Commit RAM cells marked *(tested)* are **directly measured** on Windows 11 Home (`10.0.26300`, Intel Core i5-14400F, 32 GB RAM, RTX 4060, Dec 1, 2026) across 15 counted trials (`717` scored words from identical synthesized clips in raw speech mode for Draftr/Superwhisper vs. Wispr Flow's default cloud LLM pass). Full protocol, raw numbers, and reproducible script live in [`tools/benchmark/REPORT.md`](tools/benchmark/REPORT.md) and [`tools/benchmark/bench.py`](tools/benchmark/bench.py). Platform support, pricing, and feature rows reflect vendor documentation ([Wispr Flow](https://wisprflow.ai/), [Superwhisper](https://superwhisper.com/), and [Microsoft Windows Voice Access](https://support.microsoft.com/windows)) checked December 2026.
+| App and mode at the time | Median delay | Word error rate | Clipboard restored | Post-run memory |
+| --- | ---: | ---: | ---: | ---: |
+| Draftr v1.4.3, local CPU | 36 ms | 3.8% | 15/15 | 497.7 MiB |
+| Wispr Flow, free cloud with AI editing | 1,398 ms | 5.9% | 15/15 | 921.2 MiB |
+| Superwhisper v1.7.7, local Turbo | 318 ms | 3.6% | 0/15 | 2,911.4 MiB |
+| Superwhisper v1.7.7, S1-Voice cloud | 120 ms | 1.3% | 0/15 | 1,232.7 MiB |
 
-**Honest trade-offs:**
-- **Choose Wispr Flow** if you need automatic cloud LLM cleanup of mid-sentence self-corrections (`3/3` resolved automatically in our messy-speech test vs. `0/3` in Draftr without AI cleanup enabled) and cross-device mobile sync.
-- **Choose Superwhisper** if you want cross-platform Apple/Windows support or maximum raw jargon/word accuracy (`98.7%` on `S1-Voice` cloud).
-- **Choose Draftr** if you want a free, MIT-licensed Windows app with the fastest local paste (`36 ms` median), lowest RAM (`497.7 MB`), guaranteed clipboard restoration, bot-free meeting recording, and local CLI/MCP automation.
+All four modes delivered text in 15/15 trials. AI editing can change wording, cloud timing includes network delays, and Superwhisper used a toggle shortcut. Clipboard results reflect the settings tested. [Trial data](tools/benchmark/desktop-trials.csv) · [Scoring and limitations](tools/benchmark/v1.20.1.md#scoring-and-limitations)
+
+Draftr offers free, open-source Windows dictation, local file transcription and meeting notes. [Wispr Flow](https://wisprflow.ai/pricing) offers desktop and mobile dictation with a weekly allowance on its free plan. [Superwhisper](https://superwhisper.com/) supports offline transcription and multiple platforms. [Windows Voice Access](https://support.microsoft.com/en-us/accessibility/windows/voice-access/set-up-voice-access) provides offline dictation and PC control after setup on Windows 11. We didn't benchmark Voice Access.
 
 ---
 
