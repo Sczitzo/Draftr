@@ -6604,6 +6604,10 @@ impl DraftrApp {
                     self.apply_tour_nav(nav);
                 }
                 UiAction::OpenWhatsNew | UiAction::OpenUpdateLibrary => {
+                    if self.tour_state.release_version.is_some() {
+                        self.tour_state.skip();
+                        self.tour_registry.clear_reveal();
+                    }
                     self.updates = Default::default();
                     self.updates.browsing = matches!(action, UiAction::OpenUpdateLibrary);
                     let opener = ctx.memory(|m| m.focused());
@@ -11671,7 +11675,7 @@ impl DraftrApp {
                 }
             }
             HighlightVisual::DictationKeys | HighlightVisual::LiveSetup |
-            HighlightVisual::AppUpdates | HighlightVisual::McpTest |
+            HighlightVisual::AppUpdates | HighlightVisual::UpdateLibrary | HighlightVisual::McpTest |
             HighlightVisual::CompactLantern | HighlightVisual::ClassicDodge |
             HighlightVisual::LanternChase | HighlightVisual::AssistantDelay | HighlightVisual::LanternControls => {}
             HighlightVisual::Generic => {
@@ -12538,6 +12542,7 @@ impl DraftrApp {
                             Visual::DictationKeys => Some((385.0, 471.0 / 958.0)),
                             Visual::LiveSetup => Some((430.0, 327.0 / 1030.0)),
                             Visual::AppUpdates => Some((410.0, 230.0 / 958.0)),
+                            Visual::UpdateLibrary => Some((145.0, 117.0 / 282.0)),
                             Visual::McpTest => Some((185.0, 117.0 / 367.0)),
                             _ => None,
                         };
@@ -23597,6 +23602,7 @@ mod close_policy_tests {
                         "settings.mcp_test" => "Test MCP Handshake",
                         "settings.calls" => "Detect active video calls",
                         "settings.updates" => "Check for updates",
+                        "settings.update_library" => "Update library",
                         "settings.theme_deck" => "Color scheme",
                         "settings.local_ai" => "AI model",
                         "scratchpad.dictate" => "+ New note",
@@ -23629,6 +23635,9 @@ mod close_policy_tests {
         let latest = crate::release_notes::current();
         let steps = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(steps.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.dictation_keys", "settings.update_library"]);
+        let lantern = crate::tour::release_tour_steps("1.20.1").unwrap();
+        assert_eq!(lantern.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.floating_card", "settings.lantern_dodge"]);
         let live = crate::tour::release_tour_steps("1.19.0").unwrap();
         assert_eq!(live.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -23722,7 +23731,7 @@ mod close_policy_tests {
             }
         }
 
-        // Next reveals the Classic dodge switch and its settings shortcut.
+        // Next shows where to reopen the update library.
         let click_pos = |texts: &[(Pos2, String)], label: &str| -> Pos2 {
             texts
                 .iter()
@@ -23801,7 +23810,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.lantern_dodge")));
+            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.update_library")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -23982,7 +23991,7 @@ mod close_policy_tests {
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "settings.floating_card"
+            "settings.dictation_keys"
         );
 
         // The release walkthrough instruction card must
@@ -24058,6 +24067,18 @@ mod close_policy_tests {
             "spotlight scrim (idx {scrim_i}) must paint BEFORE walkthrough instruction card (idx {title_i})"
         );
 
+        assert!(app.tour_registry.rect_of("settings.dictation_keys").is_some());
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::System);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.update_library");
+        app.handle_actions(&ctx, vec![UiAction::OpenUpdateLibrary]);
+        assert!(app.show_whats_new && app.updates.browsing);
+        assert!(!app.tour_state.active);
+        app.dismiss_whats_new();
+
+        let lantern = app.tour_state.start_release_tour("1.20.1").unwrap();
+        app.apply_tour_nav(lantern);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| { let _ = app.render_shell(ctx, &p); });
         assert!(app.tour_registry.rect_of("settings.floating_card").is_some());
         let dodge = app.tour_state.next().expect("Classic dodge step");
         app.apply_tour_nav(dodge);

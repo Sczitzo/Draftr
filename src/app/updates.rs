@@ -7,6 +7,7 @@ use std::io::Cursor;
 const KEYS: &[u8] = include_bytes!("../../assets/whats-new/dictation-keys.png");
 const SETUP: &[u8] = include_bytes!("../../assets/whats-new/live-setup.png");
 const UPDATES: &[u8] = include_bytes!("../../assets/whats-new/app-updates.png");
+const LIBRARY: &[u8] = include_bytes!("../../assets/whats-new/update-library.png");
 const MCP: &[u8] = include_bytes!("../../assets/whats-new/mcp-test.png");
 const COMPACT: &[u8] = include_bytes!("../../assets/whats-new/drag-only.png");
 const DODGE: &[u8] = include_bytes!("../../assets/whats-new/classic-dodge.png");
@@ -74,6 +75,7 @@ impl Player {
                     HighlightVisual::DictationKeys => KEYS,
                     HighlightVisual::LiveSetup => SETUP,
                     HighlightVisual::AppUpdates => UPDATES,
+                    HighlightVisual::UpdateLibrary => LIBRARY,
                     HighlightVisual::McpTest => MCP,
                     HighlightVisual::CompactLantern => COMPACT,
                     HighlightVisual::ClassicDodge => DODGE,
@@ -126,7 +128,7 @@ mod tests {
     #[test]
     fn archived_control_captures_match_their_display_ratios() {
         for (bytes, size) in [(KEYS, (958, 471)), (SETUP, (1030, 327)),
-                              (UPDATES, (958, 230)), (MCP, (367, 117))] {
+                              (UPDATES, (958, 230)), (LIBRARY, (282, 117)), (MCP, (367, 117))] {
             assert_eq!(image::load_from_memory(bytes).unwrap().into_rgba8().dimensions(), size);
         }
     }

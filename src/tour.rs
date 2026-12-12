@@ -403,6 +403,24 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_20_2_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1202-controls",
+        title: "Find both dictation shortcuts",
+        body: "The outline shows your shortcuts for plain dictation and cleanup. Choose Next to see where to replay older guides.",
+        ..RELEASE_1_19_0_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1202-library",
+        target_id: "settings.update_library",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Open the Update library",
+        body: "Choose Update library, then a version. Select Walk me through it when available, or browse the highlights.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_20_1_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1201-floating-card",
@@ -479,6 +497,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.20.2" => Some(RELEASE_1_20_2_TOUR_STEPS),
         "1.20.1" => Some(RELEASE_1_20_1_TOUR_STEPS),
         "1.20.0" => Some(RELEASE_1_20_0_TOUR_STEPS),
         "1.19.1" => Some(RELEASE_1_19_1_TOUR_STEPS),

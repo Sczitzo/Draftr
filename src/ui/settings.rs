@@ -8251,10 +8251,10 @@ fn render_system_updates_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        if widgets::secondary_btn(ui, p, "Update library", true)
-            .on_hover_text("Replay highlights and guided tours from earlier versions.")
-            .clicked()
-        {
+        let library = widgets::secondary_btn(ui, p, "Update library", true)
+            .on_hover_text("Replay highlights and guided tours from earlier versions.");
+        view.tour_registry.track("settings.update_library", &library);
+        if library.clicked() {
             actions.push(UiAction::OpenUpdateLibrary);
         }
         ui.add_space(8.0);

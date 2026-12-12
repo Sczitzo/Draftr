@@ -15,6 +15,7 @@ pub enum HighlightVisual {
     DictationKeys,
     LiveSetup,
     AppUpdates,
+    UpdateLibrary,
     McpTest,
     Generic,
     InsightsDrillDown,
@@ -71,6 +72,21 @@ pub struct ReleaseEntry {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.20.2",
+        date: "December 2026",
+        summary: "Updated walkthroughs highlight the controls they explain. Replay them in Settings → System → Update library.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "See exactly where a feature lives",
+                detail: "What’s New now points to the controls it describes. Try Show shortcuts to see both dictation hotkeys in your settings. Your shortcuts stay the same.",
+            },
+            ReleaseHighlight {
+                title: "Replay an earlier walkthrough",
+                detail: "Open the Update library in Settings → System. Choose a version, then select Walk me through it where available. Older guides explain what’s changed since that release.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.20.1",
         date: "December 2026",
@@ -701,13 +717,18 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.20.2", 1) => HighlightSpotlight {
+            visual: HighlightVisual::UpdateLibrary,
+            cta_label: "Show library button",
+            target: HighlightTarget::Feature("settings.update_library"),
+        },
         ("1.20.1", 0) => HighlightSpotlight {
             visual: HighlightVisual::CompactLantern,
             cta_label: "Show floating card",
@@ -728,7 +749,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Set reply delay",
             target: HighlightTarget::Feature("settings.reply_delay"),
         },
-        ("1.19.0", 0) => HighlightSpotlight {
+        ("1.20.2" | "1.19.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::DictationKeys,
             cta_label: "Show shortcuts",
             target: HighlightTarget::Feature("settings.dictation_keys"),
