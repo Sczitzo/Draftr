@@ -1406,6 +1406,7 @@ fn render_integrations_right_col(
     let cd_sc = ui.scope(|ui| {
         render_integrations_call_detect_card(ui, p, view, actions);
     });
+    view.tour_registry.track("settings.calls", &cd_sc.response);
     maybe_highlight_search_target(ui, p, state, "integrations.calls", cd_sc.response.rect);
     ui.add_space(12.0);
     let vibe_sc = ui.scope(|ui| {
@@ -1614,7 +1615,9 @@ fn render_integrations_mcp_card(
                     } else {
                         "Test MCP Handshake"
                     };
-                    if widgets::secondary_btn(ui, p, test_lbl, !state.mcp_test_running).clicked() {
+                    let test = widgets::secondary_btn(ui, p, test_lbl, !state.mcp_test_running);
+                    view.tour_registry.track("settings.mcp_test", &test);
+                    if test.clicked() {
                         actions.push(UiAction::TestMcpHandshake);
                     }
                     if let Some(status) = &state.mcp_test_status {
@@ -2616,6 +2619,7 @@ fn render_general_dictation_card(
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Dictation", None, false, |ui| {
+        let keys_top = ui.cursor().min;
         setting_row(
             ui,
             p,
@@ -2683,6 +2687,8 @@ fn render_general_dictation_card(
                 }
             },
         );
+        view.tour_registry.track_rect("settings.dictation_keys", ui,
+            egui::Rect::from_min_max(keys_top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
 
         if !view.settings.dictation_only {
             ui.add_space(8.0);
@@ -8168,6 +8174,7 @@ fn render_system_updates_card(
             UpdatePhase::Error(err) => ("Update failed".to_owned(), err.clone(), true),
         };
 
+        let update_top = ui.cursor().min;
         setting_status_row(
             ui,
             p,
@@ -8216,6 +8223,8 @@ fn render_system_updates_card(
                 }
             },
         );
+        view.tour_registry.track_rect("settings.updates", ui,
+            egui::Rect::from_min_max(update_top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
         if is_err {
             ui.add_space(2.0);
             ui.label(
@@ -8336,9 +8345,6 @@ fn render_codex_live_setup(
     use crate::live_editor::SetupStatus;
 
     let status = crate::live_editor::setup_status();
-    if status == SetupStatus::Unavailable {
-        return;
-    }
     ui.add_space(12.0);
     let configured = [
         view.settings.registered_hotkey.as_deref(),
@@ -8347,7 +8353,7 @@ fn render_codex_live_setup(
         crate::winput::registered_keyboard_shortcut(key).is_some()
     });
     let idle = view.snap.phase == crate::engine::Phase::Idle && view.stacked_in_flight == 0;
-    widgets::frame_titled(ui, p, "Live dictation in text fields", None, false, |ui| {
+    let setup = ui.scope(|ui| widgets::frame_titled(ui, p, "Live dictation in text fields", None, false, |ui| {
         match status {
             SetupStatus::Busy => {
                 ui.label("Waiting for Windows input setup.");
@@ -8370,9 +8376,17 @@ fn render_codex_live_setup(
                     ui.label("Windows input setup didn’t finish. You can try again.");
                 }
             }
-            SetupStatus::Unavailable => {}
+            SetupStatus::Unavailable => {
+                ui.label("Windows setup files are missing. Use the complete Draftr Windows download to enable live typing.");
+            }
         }
-    });
+    }));
+    view.tour_registry.track("settings.live_setup", &setup.response);
+    if status == SetupStatus::Unavailable {
+        view.tour_registry.register("settings.setup_missing", setup.response.rect);
+    } else if matches!(status, SetupStatus::Ready { installed: false, .. }) && !configured {
+        view.tour_registry.register("settings.needs_keys", setup.response.rect);
+    }
 }
 
 fn render_system_maintenance_card(

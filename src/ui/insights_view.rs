@@ -1589,6 +1589,7 @@ fn render_vocabulary_triage_card(
     insights_ui: &InsightsUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    let top = ui.cursor().min;
     let total_rem = rep.triage_total_count.max(rep.triage_candidates.len());
     let saved_count = view.dictionary.entries.len();
     let dismissed_count = view.settings.vocab_dismissed.len();
@@ -1852,6 +1853,8 @@ fn render_vocabulary_triage_card(
             }
         },
     );
+    let rect = Rect::from_min_max(top, pos2(ui.max_rect().right(), ui.cursor().top()));
+    view.tour_registry.track_rect("insights.vocabulary", ui, rect);
 }
 
 fn paint_checkmark(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {

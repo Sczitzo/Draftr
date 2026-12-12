@@ -1575,8 +1575,7 @@ pub enum UiAction {
     SetAutoCheckUpdates(bool),
     OpenWhatsNew,
     OpenUpdateLibrary,
-    ShowFloatingCardSetting,
-    ShowLanternDodgeSetting,
+    ShowReleaseFeature(&'static str, &'static crate::tour::TourStep),
     WhatsNewStartWalkthrough,
     OpenReleaseNotesUrl(String),
 

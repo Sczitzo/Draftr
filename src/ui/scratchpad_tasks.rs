@@ -124,7 +124,7 @@ pub fn render_scratchpad(
     let create_folder_target = state.selected_folder_id.clone();
 
     if !wide
-        && view.tour_registry.requested_reveal() == Some("scratchpad.editor")
+        && matches!(view.tour_registry.requested_reveal(), Some("scratchpad.editor" | "scratchpad.dictate"))
         && state.selected_note_id.is_some()
     {
         state.compact_editor_open = true;
@@ -142,7 +142,12 @@ pub fn render_scratchpad(
         };
         widgets::badge(ui, p, &count_lbl, None);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::primary_btn(ui, p, "+ New note", true).clicked() {
+            let create = widgets::primary_btn(ui, p, "+ New note", true);
+            if state.selected_note_id.is_none() || (!wide && !state.compact_editor_open) {
+                view.tour_registry.track("scratchpad.dictate", &create);
+                view.tour_registry.register("scratchpad.create", create.rect);
+            }
+            if create.clicked() {
                 actions.push(UiAction::ScratchpadCreate {
                     folder_id: create_folder_target.clone(),
                 });
@@ -858,14 +863,19 @@ fn render_scratchpad_editor_pane(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
+            let dictate = if is_recording {
+                widgets::danger_btn(ui, p, "Stop dictation", true)
+            } else {
+                widgets::primary_btn(ui, p, "Dictate here", true)
+                    .on_hover_text("Start dictation and append straight into this note")
+            };
+            view.tour_registry.track("scratchpad.dictate", &dictate);
             if is_recording {
-                if widgets::danger_btn(ui, p, "Stop dictation", true).clicked() {
+                view.tour_registry.register("scratchpad.recording", dictate.rect);
+                if dictate.clicked() {
                     actions.push(UiAction::FinishDictation);
                 }
-            } else if widgets::primary_btn(ui, p, "Dictate here", true)
-                .on_hover_text("Start dictation and append straight into this note")
-                .clicked()
-            {
+            } else if dictate.clicked() {
                 ui.ctx().memory_mut(|m| m.request_focus(Id::new(SCRATCHPAD_BODY_ID)));
                 actions.push(UiAction::ScratchpadStartDictation);
             }
@@ -1170,7 +1180,7 @@ pub fn render_tasks(
     }
 
     // Quick-add bar card
-    widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+    let quick_add = widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
         let narrow = ui.available_width() < 600.0;
         let can_add = !state.new_task_text.trim().is_empty();
         let mut submit = false;
@@ -1253,6 +1263,7 @@ pub fn render_tasks(
             );
         }
     });
+    view.tour_registry.track_rect("tasks.add", ui, quick_add);
 
     ui.add_space(10.0);
 

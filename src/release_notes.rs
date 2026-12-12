@@ -12,6 +12,10 @@ pub enum HighlightVisual {
     LanternChase,
     AssistantDelay,
     LanternControls,
+    DictationKeys,
+    LiveSetup,
+    AppUpdates,
+    McpTest,
     Generic,
     InsightsDrillDown,
     VocabTriage,
@@ -33,21 +37,12 @@ pub enum HighlightVisual {
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HighlightTarget {
-    FloatingCard,
-    LanternDodge,
-    AssistantDelay,
+    /// Use the same control and instructions as the selected release's walkthrough.
+    Feature(&'static str),
     None,
     InsightsOverview,
     InsightsVocabulary,
     SettingsAppearance,
-    SettingsGeneral,
-    SettingsSystem,
-    SettingsVoiceAi,
-    PromptLab,
-    Meetings,
-    Scratchpad,
-    Tasks,
-    InsightsHistory,
 }
 
 #[allow(dead_code)]
@@ -97,8 +92,8 @@ pub const RELEASES: &[ReleaseEntry] = &[
         summary: "Catch the red Lantern at a normal pace, set the delay after spoken replies and replay past updates",
         highlights: &[
             ReleaseHighlight {
-                title: "Catch the Lantern at a normal pace",
-                detail: "While recording, move slowly toward the Lantern from any side and it slips away. Move a little faster to catch it. Drag the six dots or click the gear to turn off dodging.",
+                title: "How the Lantern moved in 1.20.0",
+                detail: "This clip shows the earlier pointer chase. Today the Lantern stays put by default. Drag the six dots to move it, or turn on Classic dodge from the gear.",
             },
             ReleaseHighlight {
                 title: "Two seconds after the last word",
@@ -112,12 +107,12 @@ pub const RELEASES: &[ReleaseEntry] = &[
         summary: "The red Lantern now appears during regular dictation with Edge Bounce and quick settings",
         highlights: &[
             ReleaseHighlight {
-                title: "Catch the red Lantern",
-                detail: "Move your pointer quickly to catch the card, drag it, or open settings. Approach slowly and it bounces away.",
+                title: "The original red Lantern",
+                detail: "In 1.19.1 the Lantern bounced away from slow pointers. Today you can drag it by the six dots or turn on Classic dodge in its settings.",
             },
             ReleaseHighlight {
                 title: "Steady controls as you speak",
-                detail: "Turn on Floating card and Live preview to see words on the Lantern. The text panel keeps the same size so the controls stay in place.",
+                detail: "This release showed live words on the Lantern. Since 1.20.1, the Lantern shows recording controls only. Live words appear in supported text boxes.",
             },
         ],
     },
@@ -128,11 +123,11 @@ pub const RELEASES: &[ReleaseEntry] = &[
         highlights: &[
             ReleaseHighlight {
                 title: "Live words from both dictation shortcuts",
-                detail: "Both shortcuts can show words as you speak in supported Windows text fields. Plain dictation keeps its existing behavior, and the cleanup shortcut applies its final edits in the same field.",
+                detail: "Choose your own keyboard shortcuts. With Windows live dictation set up, both can show words in supported fields. The cleanup shortcut also revises them there.",
             },
             ReleaseHighlight {
                 title: "Set up Windows live dictation from Draftr",
-                detail: "Open Settings → System to set up the optional Windows input profile. The signed Draftr update includes the setup files.",
+                detail: "Choose Set up under Live dictation in text fields, then use Windows + Space to select Draftr Live Dictation. If you see Remove setup, it’s already installed.",
             },
         ],
     },
@@ -146,12 +141,12 @@ pub const RELEASES: &[ReleaseEntry] = &[
                 detail: "Pick from six tactile studio finishes — Atelier Obsidian (new default), Cobalt, Spruce, Archival Vellum, Linen Press, and Limestone Studio — with verified WCAG AA contrast across all 24 themes.",
             },
             ReleaseHighlight {
-                title: "Signed companion CLI updates & 8 GB GPU lease",
-                detail: "In-app updates now verify and swap draftr-cli.exe alongside Draftr.exe, while MCP and GUI share a single local AI GPU lease and preserve future settings fields across versions.",
+                title: "Signed updates for both Draftr tools",
+                detail: "Draftr checks the update signature before replacing the app and its command-line tool together. The two tools share access to local AI to limit graphics memory use.",
             },
             ReleaseHighlight {
-                title: "Hardened Settings, Integrations & live MCP test",
-                detail: "Verified SHA-256 model downloads, all 4 sound packs, split Deep Links and Call Auto-Detect cards, Vibe Coding folder picker, and a live 4-second MCP stdio handshake check.",
+                title: "Test a local assistant connection",
+                detail: "Test MCP Handshake checks whether another app can connect to Draftr locally. You can run the test without letting that app change your data.",
             },
         ],
     },
@@ -211,8 +206,8 @@ pub const RELEASES: &[ReleaseEntry] = &[
                 detail: "Take live notes with dual Mic and System meters during calls, and dictate into other apps mid-meeting while Draftr mutes your mic inside the meeting track.",
             },
             ReleaseHighlight {
-                title: "Zero false call popups & instant AI cancel",
-                detail: "Verifies active microphone use and distinct headset endpoints to stop idle chat popups, auto-summarizes imported audio, and cancels local AI runs immediately.",
+                title: "Call detection and summary controls",
+                detail: "Call Auto-Detect checks for microphone activity to reduce unwanted prompts. You can also cancel local AI summaries while they run.",
             },
         ],
     },
@@ -716,114 +711,114 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
         ("1.20.1", 0) => HighlightSpotlight {
             visual: HighlightVisual::CompactLantern,
             cta_label: "Show floating card",
-            target: HighlightTarget::FloatingCard,
+            target: HighlightTarget::Feature("settings.floating_card"),
         },
         ("1.20.1", 1) => HighlightSpotlight {
             visual: HighlightVisual::ClassicDodge,
             cta_label: "Show classic dodge",
-            target: HighlightTarget::LanternDodge,
+            target: HighlightTarget::Feature("settings.lantern_dodge"),
         },
         ("1.20.0", 0) | ("1.19.1", 0 | 1) => HighlightSpotlight {
             visual: if clean == "1.20.0" { HighlightVisual::LanternChase } else { HighlightVisual::LanternControls },
             cta_label: "Show floating card",
-            target: HighlightTarget::FloatingCard,
+            target: HighlightTarget::Feature("settings.floating_card"),
         },
         ("1.20.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::AssistantDelay,
             cta_label: "Set reply delay",
-            target: HighlightTarget::AssistantDelay,
+            target: HighlightTarget::Feature("settings.reply_delay"),
         },
         ("1.19.0", 0) => HighlightSpotlight {
-            visual: HighlightVisual::Generic,
-            cta_label: "Open Dictation Settings",
-            target: HighlightTarget::SettingsGeneral,
+            visual: HighlightVisual::DictationKeys,
+            cta_label: "Show shortcuts",
+            target: HighlightTarget::Feature("settings.dictation_keys"),
         },
         ("1.19.0", 1) => HighlightSpotlight {
-            visual: HighlightVisual::Generic,
-            cta_label: "Open System Settings",
-            target: HighlightTarget::SettingsSystem,
+            visual: HighlightVisual::LiveSetup,
+            cta_label: "Show setup",
+            target: HighlightTarget::Feature("settings.live_setup"),
         },
         ("1.18.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsShaderJewels,
-            cta_label: "Open Appearance",
-            target: HighlightTarget::SettingsAppearance,
+            cta_label: "Show themes",
+            target: HighlightTarget::Feature("settings.theme_deck"),
         },
         ("1.18.0", 1) => HighlightSpotlight {
-            visual: HighlightVisual::SettingsInPageDrillDowns,
-            cta_label: "Open Voice & AI",
-            target: HighlightTarget::SettingsVoiceAi,
+            visual: HighlightVisual::AppUpdates,
+            cta_label: "Show updates",
+            target: HighlightTarget::Feature("settings.updates"),
         },
         ("1.18.0", 2) => HighlightSpotlight {
-            visual: HighlightVisual::SettingsCompactHeaderAndSearch,
-            cta_label: "Open Settings",
-            target: HighlightTarget::SettingsGeneral,
+            visual: HighlightVisual::McpTest,
+            cta_label: "Show MCP test",
+            target: HighlightTarget::Feature("settings.mcp_test"),
         },
         ("1.17.1" | "1.17.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::ScratchpadSplitAndVoice,
             cta_label: "Open Scratchpad",
-            target: HighlightTarget::Scratchpad,
+            target: HighlightTarget::Feature("scratchpad.dictate"),
         },
         ("1.17.1" | "1.17.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::UnifiedTasksDueAndUndo,
             cta_label: "Open Tasks",
-            target: HighlightTarget::Tasks,
+            target: HighlightTarget::Feature("tasks.add"),
         },
         ("1.17.1" | "1.17.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::InsightsAndPrivateAskScreen,
             cta_label: "Open History",
-            target: HighlightTarget::InsightsHistory,
+            target: HighlightTarget::Feature("insights.history"),
         },
         ("1.17.1", 3) => HighlightSpotlight {
             visual: HighlightVisual::SettingsShaderJewels,
-            cta_label: "Open Appearance",
-            target: HighlightTarget::SettingsAppearance,
+            cta_label: "Show themes",
+            target: HighlightTarget::Feature("settings.theme_deck"),
         },
         ("1.16.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::MeetingsAdaptiveReader,
-            cta_label: "Open Meetings",
-            target: HighlightTarget::Meetings,
+            cta_label: "Show reader",
+            target: HighlightTarget::Feature("meetings.reader"),
         },
         ("1.16.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::MeetingsLiveNotepadStudio,
-            cta_label: "Open Meetings",
-            target: HighlightTarget::Meetings,
+            cta_label: "Show recording",
+            target: HighlightTarget::Feature("meetings.record"),
         },
         ("1.16.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::MeetingsStrictCallDetect,
-            cta_label: "Open Meetings",
-            target: HighlightTarget::Meetings,
+            cta_label: "Show call detection",
+            target: HighlightTarget::Feature("settings.calls"),
         },
         ("1.15.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsCompactHeaderAndSearch,
-            cta_label: "Open Settings",
-            target: HighlightTarget::SettingsGeneral,
+            cta_label: "Show search",
+            target: HighlightTarget::Feature("settings.header"),
         },
         ("1.15.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::SettingsInPageDrillDowns,
-            cta_label: "Open Voice & AI",
-            target: HighlightTarget::SettingsVoiceAi,
+            cta_label: "Show AI model",
+            target: HighlightTarget::Feature("settings.local_ai"),
         },
         ("1.15.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::SettingsShaderJewels,
-            cta_label: "Open Appearance",
-            target: HighlightTarget::SettingsAppearance,
+            cta_label: "Show themes",
+            target: HighlightTarget::Feature("settings.theme_deck"),
         },
         ("1.14.4" | "1.14.3", 0) => HighlightSpotlight {
             visual: HighlightVisual::PromptLabFooterAndAi,
-            cta_label: "Open Prompt Lab",
-            target: HighlightTarget::PromptLab,
+            cta_label: "Show prompt actions",
+            target: HighlightTarget::Feature("lab.engineer"),
         },
         ("1.14.4" | "1.14.3", 1) => HighlightSpotlight {
             visual: HighlightVisual::PromptLabVoiceAndRecovery,
-            cta_label: "Open Prompt Lab",
-            target: HighlightTarget::PromptLab,
+            cta_label: "Show draft menu",
+            target: HighlightTarget::Feature("lab.more"),
         },
         ("1.14.4" | "1.14.3", 2) => HighlightSpotlight {
             visual: HighlightVisual::PromptLabFocusAndSafety,
-            cta_label: "Open Prompt Lab",
-            target: HighlightTarget::PromptLab,
+            cta_label: "Show Draft",
+            target: HighlightTarget::Feature("lab.draft"),
         },
-        // Older text-only releases have no matching demonstration or shortcut.
+        // These two earlier releases have interactive slides but no guided tour.
         ("1.12.1" | "1.12.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::InsightsDrillDown,
             cta_label: "Try it in Insights",
@@ -836,7 +831,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
         },
         ("1.12.1" | "1.12.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::StorageAndContrast,
-            cta_label: "Open Settings",
+            cta_label: "Show themes",
             target: HighlightTarget::SettingsAppearance,
         },
         _ => HighlightSpotlight {

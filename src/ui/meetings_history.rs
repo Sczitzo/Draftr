@@ -288,6 +288,9 @@ pub fn render_meetings(
 
     let is_live = state.active || state.summarizing;
     let avail_w = ui.available_width().max(260.0);
+    if is_live {
+        view.tour_registry.register("meetings.busy", ui.available_rect_before_wrap());
+    }
 
     // 1. Top Precision Capture Bar (idle) or Live Studio return strip
     if !is_live || state.browse_archive_during_live {
@@ -412,7 +415,9 @@ pub fn render_meetings(
                     .wrap(),
                 );
                 ui.add_space(12.0);
-                if widgets::primary_btn(ui, p, "Start first meeting", !is_live).clicked() {
+                let start = widgets::primary_btn(ui, p, "Start first meeting", !is_live);
+                view.tour_registry.track("meetings.list", &start);
+                if start.clicked() {
                     actions.push(UiAction::MeetingStart);
                 }
                 ui.add_space(8.0);
@@ -422,8 +427,8 @@ pub fn render_meetings(
             pos2(empty_left, empty_top),
             vec2(empty_w, (ui.cursor().min.y - empty_top).max(160.0)),
         );
-        view.tour_registry.register("meetings.list", empty_rect);
-        view.tour_registry.register("meetings.reader", empty_rect);
+        view.tour_registry.register("meetings.empty", empty_rect);
+        view.tour_registry.track_rect("meetings.reader", ui, empty_rect);
         return;
     }
 
@@ -452,6 +457,9 @@ pub fn render_meetings(
         state.selected_meeting_id = Some(state.notes[sel_i].id);
     }
 
+    if selected_idx.is_none() {
+        view.tour_registry.register("meetings.filtered", ui.available_rect_before_wrap());
+    }
     let use_split = meetings_uses_split_view(avail_w, state.hide_list);
     let can_resummarize = !state.active && !state.summarizing;
     let body_h = (ui.available_height() - 10.0).max(240.0);
@@ -1695,9 +1703,7 @@ fn render_meeting_detail_reader(
         .and_then(|fid| meeting_folders.iter().find(|f| f.id == fid))
         .cloned();
 
-    let card_left_x = ui.cursor().min.x;
     let card_top_y = ui.cursor().min.y;
-    let card_w = ui.available_width();
     widgets::elevated_card(ui, p, false, Margin::symmetric(16, 12), |ui| {
         ui.set_width(ui.available_width());
 
@@ -1867,7 +1873,7 @@ fn render_meeting_detail_reader(
             .count();
         let word_count = state.notes[idx].transcript.split_whitespace().count();
 
-        ui.horizontal_wrapped(|ui| {
+        let tabs = ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
             for tab in MeetingDetailTab::ALL {
                 let lbl = match tab {
@@ -1905,6 +1911,7 @@ fn render_meeting_detail_reader(
                 }
             }
         });
+        view.tour_registry.track("meetings.reader", &tabs.response);
 
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
@@ -2207,15 +2214,6 @@ fn render_meeting_detail_reader(
             );
         });
     });
-    let reader_rect = Rect::from_min_size(
-        pos2(card_left_x, card_top_y),
-        vec2(card_w, (ui.cursor().min.y - card_top_y).max(180.0)),
-    );
-    view.tour_registry.register("meetings.reader", reader_rect);
-    if view.tour_registry.requested_reveal() == Some("meetings.reader") {
-        view.tour_registry.clear_reveal();
-        ui.scroll_to_rect(reader_rect, Some(Align::Center));
-    }
 }
 
 fn render_meeting_tasks_list(
@@ -2822,7 +2820,8 @@ pub fn render_history(
     // Tools row: search box on left, Group by segmented control on right
     ui.add_space(12.0);
     let prev_grouping = state.grouping;
-    render_history_tools_row(ui, p, state);
+    let tools = ui.scope(|ui| render_history_tools_row(ui, p, state));
+    view.tour_registry.track("insights.history", &tools.response);
     if state.display_limit == 0 || state.filter != state.last_filter || state.grouping != prev_grouping {
         state.display_limit = HISTORY_PAGE_SIZE;
         state.last_filter = state.filter.clone();

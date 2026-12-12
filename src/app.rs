@@ -3811,6 +3811,7 @@ impl DraftrApp {
             match target {
                 "settings.reply_delay" => self.settings_ui.screen_assistant_open = !self.settings.dictation_only,
                 "insights.overview" => self.insights_ui.tab = InsightsTab::Overview,
+                "insights.history" => self.insights_ui.tab = InsightsTab::History,
                 "insights.voice" => self.insights_ui.tab = InsightsTab::VoiceProfile,
                 "dictate.sandbox" => self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest,
                 "meetings.list" => {
@@ -6598,19 +6599,9 @@ impl DraftrApp {
                         self.toast("Could not start the Windows input setup.");
                     }
                 }
-                UiAction::ShowLanternDodgeSetting => {
-                    self.apply_tour_nav(TourNavigation {
-                        page: Some(Page::Settings),
-                        settings_section: Some(SettingsSection::General),
-                        reveal_target: Some("settings.lantern_dodge"),
-                    });
-                }
-                UiAction::ShowFloatingCardSetting => {
-                    self.apply_tour_nav(TourNavigation {
-                        page: Some(Page::Settings),
-                        settings_section: Some(SettingsSection::General),
-                        reveal_target: Some("settings.floating_card"),
-                    });
+                UiAction::ShowReleaseFeature(version, step) => {
+                    let nav = self.tour_state.spotlight_step(step, Some(version));
+                    self.apply_tour_nav(nav);
                 }
                 UiAction::OpenWhatsNew | UiAction::OpenUpdateLibrary => {
                     self.updates = Default::default();
@@ -11679,6 +11670,8 @@ impl DraftrApp {
                     lx += 11.0 + gw + 14.0;
                 }
             }
+            HighlightVisual::DictationKeys | HighlightVisual::LiveSetup |
+            HighlightVisual::AppUpdates | HighlightVisual::McpTest |
             HighlightVisual::CompactLantern | HighlightVisual::ClassicDodge |
             HighlightVisual::LanternChase | HighlightVisual::AssistantDelay | HighlightVisual::LanternControls => {}
             HighlightVisual::Generic => {
@@ -12540,9 +12533,17 @@ impl DraftrApp {
                             ui.label(RichText::new(format!("Archive  ·  {}",entry.date)).size(12.0).color(p.muted));
                             ui.add_space(5.0);
                         }
-                        if matches!(visual, Visual::CompactLantern | Visual::ClassicDodge) {
-                            let width = w.min(345.0);
-                            let (row, _) = ui.allocate_exact_size(vec2(w, width * 112.0 / 252.0), Sense::hover());
+                        let still = match visual {
+                            Visual::CompactLantern | Visual::ClassicDodge => Some((345.0, 112.0 / 252.0)),
+                            Visual::DictationKeys => Some((385.0, 471.0 / 958.0)),
+                            Visual::LiveSetup => Some((430.0, 327.0 / 1030.0)),
+                            Visual::AppUpdates => Some((410.0, 230.0 / 958.0)),
+                            Visual::McpTest => Some((185.0, 117.0 / 367.0)),
+                            _ => None,
+                        };
+                        if let Some((max_width, ratio)) = still {
+                            let width = w.min(max_width);
+                            let (row, _) = ui.allocate_exact_size(vec2(w, width * ratio), Sense::hover());
                             let canvas = egui::Rect::from_center_size(row.center(), vec2(width, row.height()));
                             self.updates.player.draw(ui, canvas, visual, false);
                         } else if matches!(visual,Visual::LanternChase|Visual::LanternControls|Visual::AssistantDelay) {
@@ -12569,9 +12570,6 @@ impl DraftrApp {
                         ui.add(egui::Label::new(RichText::new(item.title).strong().size(19.0).color(p.fg)).wrap());
                         ui.add_space(4.0);
                         ui.add(egui::Label::new(RichText::new(item.detail).size(14.0).color(p.fg)).wrap());
-                        if (entry.version == "1.19.1" || entry.version == "1.20.0") && slide == 0 {
-                            ui.label(RichText::new("Since 1.20.1, the Lantern stays put unless you turn on Classic dodge.").color(p.muted));
-                        }
                     });
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -12581,17 +12579,29 @@ impl DraftrApp {
                         ui.label(RichText::new(format!("{} of {}",slide+1,count)).color(p.muted));
                         if slide+1<count && primary_btn(ui,p,"Next",true).clicked() { self.whats_new_slide += 1; }
                     }
-                    let blocked = self.settings.dictation_only && matches!(spotlight.target, Target::InsightsOverview|Target::PromptLab|Target::Meetings|Target::Scratchpad|Target::Tasks|Target::InsightsHistory|Target::AssistantDelay);
+                    let feature = match spotlight.target {
+                        Target::Feature(id) => crate::tour::release_tour_steps(entry.version)
+                            .and_then(|steps| steps.iter().find(|s| s.target_id == id))
+                            .filter(|step| !self.settings.dictation_only || (
+                                step.settings_section.is_some_and(|s| SettingsSection::DICTATION_ONLY.contains(&s))
+                                    && step.target_id != "settings.reply_delay"
+                            )),
+                        _ => None,
+                    };
+                    let blocked = matches!(spotlight.target, Target::Feature(_)) && feature.is_none()
+                        || self.settings.dictation_only && spotlight.target == Target::InsightsOverview;
                     let cta = if self.settings.dictation_only && spotlight.target == Target::InsightsVocabulary { "Open Dictionary" } else { spotlight.cta_label };
                     if !blocked && spotlight.target != Target::None && secondary_btn(ui,p,cta,true).clicked() {
                         match spotlight.target {
-                            Target::LanternDodge => actions.push(UiAction::ShowLanternDodgeSetting),
-                            Target::FloatingCard => actions.push(UiAction::ShowFloatingCardSetting),
-                            Target::AssistantDelay => actions.push(UiAction::OpenScreenAssistantSettings),
-                            Target::InsightsOverview | Target::InsightsHistory => {
-                                let tab = if spotlight.target == Target::InsightsOverview { InsightsTab::Overview } else { InsightsTab::History };
-                                actions.push(UiAction::GoInsightsTab(tab));
+                            Target::Feature(_) => {
+                                if let Some(step) = feature {
+                                    actions.push(UiAction::ShowReleaseFeature(entry.version, step));
+                                }
+                            }
+                            Target::InsightsOverview => {
+                                actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
                                 actions.push(UiAction::GoPage(Page::Insights));
+                                self.tour_registry.request_reveal("insights.overview");
                             }
                             Target::InsightsVocabulary if self.settings.dictation_only => {
                                 actions.push(UiAction::GoDictionaryTab(ui::DictionaryTab::Dictionary));
@@ -12600,15 +12610,12 @@ impl DraftrApp {
                                 self.insights_ui.show_all_kpis = false;
                                 actions.push(UiAction::GoInsightsTab(InsightsTab::Overview));
                                 actions.push(UiAction::GoPage(Page::Insights));
+                                self.tour_registry.request_reveal("insights.vocabulary");
                             }
-                            Target::SettingsAppearance => actions.push(UiAction::GoSettingsSection(SettingsSection::Appearance)),
-                            Target::SettingsGeneral => actions.push(UiAction::GoSettingsSection(SettingsSection::General)),
-                            Target::SettingsSystem => actions.push(UiAction::GoSettingsSection(SettingsSection::System)),
-                            Target::SettingsVoiceAi => actions.push(UiAction::GoSettingsSection(SettingsSection::VoiceAi)),
-                            Target::PromptLab => actions.push(UiAction::GoPage(Page::Lab)),
-                            Target::Meetings => actions.push(UiAction::GoPage(Page::Meetings)),
-                            Target::Scratchpad => actions.push(UiAction::GoPage(Page::Scratchpad)),
-                            Target::Tasks => actions.push(UiAction::GoPage(Page::Tasks)),
+                            Target::SettingsAppearance => {
+                                actions.push(UiAction::GoSettingsSection(SettingsSection::Appearance));
+                                self.tour_registry.request_reveal("settings.theme_deck");
+                            }
                             Target::None => {}
                         }
                         dismiss = true;
@@ -23453,11 +23460,179 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn every_release_feature_button_opens_its_own_spotlight() {
+        use crate::release_notes::{spotlight_for, HighlightTarget, RELEASES};
+        use crate::ui::UiAction;
+        use eframe::egui::{self, vec2, Pos2, Rect};
+
+        let path = test_profile("archive-feature-buttons");
+        let mut app = make_test_app(&path);
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.settings.dictation_only = false;
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let p = app.settings.theme.palette();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(480., 760.));
+        let mut time = 0.;
+        let mut frame = |app: &mut super::DraftrApp, events| {
+            time += 0.25;
+            app.tour_registry.begin_frame();
+            let mut actions = Vec::new();
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ctx| actions = app.render_shell(ctx, &p));
+            app.handle_actions(&ctx, actions);
+            out
+        };
+        for entry in RELEASES {
+            for index in 0..entry.highlights.len() {
+                let slide = spotlight_for(entry.version, index);
+                if slide.target == HighlightTarget::None {
+                    assert!(!crate::release_notes::has_release_walkthrough(entry.version));
+                    continue;
+                }
+                app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
+                app.updates.entry = Some(entry);
+                app.whats_new_slide = index;
+                for _ in 0..3 {
+                    frame(&mut app, vec![]);
+                }
+                let out = frame(&mut app, vec![]);
+                let key = format!("{} {}", entry.version, slide.cta_label);
+                let pos = out.shapes.iter().rev().find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == slide.cta_label
+                        && c.clip_rect.contains(t.pos) => Some(t.pos + t.galley.size() * 0.5),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing button {key}"));
+                assert!(screen.contains(pos), "offscreen button {key} at {pos:?}");
+                let click = |pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                frame(&mut app, vec![egui::Event::PointerMoved(pos), click(true), click(false)]);
+                assert!(!app.show_whats_new, "button failed {key}");
+                for _ in 0..6 {
+                    frame(&mut app, vec![]);
+                }
+                let target = match slide.target {
+                    HighlightTarget::Feature(id) => {
+                        let card = app.tour_state.active_card().expect("feature spotlight");
+                        assert_eq!(card.target_id, id, "{key}");
+                        assert!(card.is_ad_hoc);
+                        app.handle_actions(&ctx, vec![UiAction::TourFinish]);
+                        id
+                    }
+                    HighlightTarget::InsightsVocabulary => "insights.vocabulary",
+                    HighlightTarget::InsightsOverview => "insights.overview",
+                    HighlightTarget::SettingsAppearance => "settings.theme_deck",
+                    HighlightTarget::None => unreachable!(),
+                };
+                let rect = app.tour_registry.rect_of(target).unwrap_or_else(|| panic!("{key} missing {target}"));
+                assert!(screen.intersects(rect), "{key} offscreen {rect:?}");
+            }
+        }
+        drop(app);
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn every_release_walkthrough_reveals_visible_controls() {
+        use crate::theme::LayoutId;
+        use crate::ui::UiAction;
+        use eframe::egui::{self, vec2, Pos2, Rect};
+
+        let mut issues = Vec::new();
+        for (layout, width) in [(LayoutId::Compact, 480.), (LayoutId::Desk, 920.), (LayoutId::Sidebar, 1060.)] {
+            let path = test_profile(&format!("walkthrough-{layout:?}"));
+            let mut app = make_test_app(&path);
+            app.settings.layout = layout;
+            app.settings.dictation_only = false;
+            let ctx = egui::Context::default();
+            super::install_fonts(&ctx);
+            let p = app.settings.theme.palette();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 760.));
+            let mut time = 0.;
+            for entry in crate::release_notes::RELEASES {
+                let Some(steps) = crate::tour::release_tour_steps(entry.version) else { continue };
+                if entry.version == "1.16.0" {
+                    app.meeting_ui.notes.push(crate::meeting::MeetingNote {
+                        id: 1, title: "Sample".into(), ..Default::default()
+                    });
+                }
+                app.show_whats_new = true;
+                app.updates.entry = Some(entry);
+                app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
+                for step in steps {
+                    assert_eq!(app.page, step.page);
+                    assert_eq!(app.tour_state.active_card().unwrap().target_id, step.target_id);
+                    if let Some(section) = step.settings_section {
+                        assert_eq!(app.settings_ui.section, section);
+                    }
+                    let mut out = egui::FullOutput::default();
+                    for _ in 0..7 {
+                        time += 0.25;
+                        app.tour_registry.begin_frame();
+                        out = ctx.run(egui::RawInput {
+                            screen_rect: Some(screen), time: Some(time), ..Default::default()
+                        }, |ctx| { let _ = app.render_shell(ctx, &p); });
+                    }
+                    let key = format!("{layout:?} {} {}", entry.version, step.target_id);
+                    let Some(target) = app.tour_registry.rect_of(step.target_id) else {
+                        issues.push(format!("{key} missing"));
+                        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+                        continue;
+                    };
+                    let card = ctx.memory(|m| m.area_rect(egui::Id::new("draftr-tour-callout"))).unwrap();
+                    let visible = target.intersect(screen);
+                    let labels: Vec<_> = out.shapes.iter().filter_map(|c| match &c.shape {
+                        egui::Shape::Text(t) if c.clip_rect.contains(t.pos) && visible.contains(t.pos)
+                            && !card.contains(t.pos) => Some(t.galley.text()),
+                        _ => None,
+                    }).collect();
+                    let expected = match step.target_id {
+                        "settings.live_setup" => "Live dictation in text fields",
+                        "settings.dictation_keys" => "Dictate, Clean & Paste hotkey",
+                        "settings.lantern_dodge" => "Classic dodge",
+                        "settings.floating_card" => "Floating card",
+                        "settings.reply_delay" => "Hide reply after",
+                        "settings.mcp_test" => "Test MCP Handshake",
+                        "settings.calls" => "Detect active video calls",
+                        "settings.updates" => "Check for updates",
+                        "settings.theme_deck" => "Color scheme",
+                        "settings.local_ai" => "AI model",
+                        "scratchpad.dictate" => "+ New note",
+                        "tasks.add" => "Add",
+                        "insights.history" => "Group by:",
+                        "meetings.list" => "Search meetings... (Ctrl+F)",
+                        "meetings.reader" => "My Notes",
+                        "meetings.record" => "Start meeting",
+                        "lab.engineer" => "Engineer",
+                        _ => "",
+                    };
+                    if !expected.is_empty() && !labels.contains(&expected) {
+                        issues.push(format!("{key} missing {expected} in {labels:?}"));
+                    }
+                    if !visible.is_positive() || visible.intersects(card)
+                        || !screen.expand(1.).contains_rect(card) {
+                        issues.push(format!("{key} obscured {target:?} {card:?}"));
+                    }
+                    app.handle_actions(&ctx, vec![UiAction::TourNext]);
+                }
+            }
+            drop(app);
+            remove_test_profile(&path);
+        }
+        assert!(issues.is_empty(), "{issues:#?}");
+    }
+
+    #[test]
     fn whats_new_has_correct_controls_and_consistent_archive_metadata() {
         let latest = crate::release_notes::current();
         let steps = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(steps.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.floating_card", "settings.lantern_dodge"]);
+        let live = crate::tour::release_tour_steps("1.19.0").unwrap();
+        assert_eq!(live.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.dictation_keys", "settings.live_setup"]);
         let previous = crate::tour::release_tour_steps("1.20.0").unwrap();
         assert_eq!(previous[1].target_id, "settings.reply_delay");
         for release in crate::release_notes::RELEASES {
@@ -23626,7 +23801,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::ShowLanternDodgeSetting)));
+            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.lantern_dodge")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -23700,7 +23875,11 @@ mod close_policy_tests {
         let start = click_at(&mut app, click_pos(&historical, "Walk me through it"));
         app.handle_actions(&ctx, start);
         assert_eq!(app.tour_state.release_version, Some("1.19.0"));
+        assert_eq!(app.settings_ui.section, super::SettingsSection::General);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.dictation_keys");
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
         assert_eq!(app.settings_ui.section, super::SettingsSection::System);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.live_setup");
         assert_eq!(app.settings.last_seen_version, entry.version);
         app.tour_state.skip();
         app.handle_actions(&ctx, vec![UiAction::OpenUpdateLibrary]);

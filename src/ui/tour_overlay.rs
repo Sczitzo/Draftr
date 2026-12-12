@@ -109,9 +109,52 @@ pub fn render_tour_overlay(
     can_load_lab_sample: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let Some(card) = tour_state.active_card() else {
+    let Some(mut card) = tour_state.active_card() else {
         return;
     };
+    // A saved meeting or an installed input component may not exist yet.
+    if tour_state.release_version.is_some() {
+        let shown = |id| registry.rect_of(id).is_some();
+        let alternate = match card.target_id.as_str() {
+            "scratchpad.dictate" if shown("scratchpad.create") => Some((
+                "Create or open a note",
+                "Choose + New note or open an existing note. In the editor, Dictate here adds speech to the end of your note.",
+            )),
+            "scratchpad.dictate" if shown("scratchpad.recording") => Some((
+                "Dictation is running",
+                "Stop dictation ends the current recording. When idle, this button lets you dictate into the open note.",
+            )),
+            "meetings.record" if shown("meetings.busy") => Some((
+                "A meeting is already in progress",
+                "Draftr is recording or preparing a summary. You can browse saved meetings without starting a new recording.",
+            )),
+            "meetings.list" if shown("meetings.empty") => Some((
+                "Your first meeting",
+                "There are no saved meetings yet. Start first meeting records a real meeting. Choose Next to keep exploring without recording.",
+            )),
+            "meetings.reader" if shown("meetings.empty") => Some((
+                "Where your notes will appear",
+                "After you save a meeting, select it here to read Summary & Tasks, My Notes and Transcript.",
+            )),
+            "meetings.reader" if shown("meetings.filtered") => Some((
+                "No meetings match this filter",
+                "Clear the search or choose another folder, then select a meeting to see its notes and transcript.",
+            )),
+            "settings.live_setup" if shown("settings.setup_missing") => Some((
+                "Windows setup is unavailable",
+                "This copy is missing the setup files. The complete Draftr Windows download includes them.",
+            )),
+            "settings.live_setup" if shown("settings.needs_keys") => Some((
+                "Choose a shortcut before setup",
+                "In Settings → General, assign a keyboard combination to either dictation hotkey. Then return here and choose Set up.",
+            )),
+            _ => None,
+        };
+        if let Some((title, body)) = alternate {
+            card.title = title.to_owned();
+            card.body = body.to_owned();
+        }
+    }
     let screen = ctx.screen_rect();
     if !screen.is_positive() {
         return;
