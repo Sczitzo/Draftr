@@ -1708,6 +1708,28 @@ fn badge_inner(
     resp
 }
 
+// A keyboard dispatch is not a receipt. An interrupted paste can also have
+// different wording in memory and in the last durable History entry.
+pub(super) fn needs_delivery_check(outcome: &str) -> bool {
+    let status = outcome.trim();
+    status.eq_ignore_ascii_case("text sent")
+        || status.eq_ignore_ascii_case("sent to Windows · paste not confirmed")
+        || status.eq_ignore_ascii_case("saved · delivery not confirmed")
+}
+
+pub(super) fn delivery_hint(ui: &mut Ui, p: &Palette, outcome: &str) {
+    if needs_delivery_check(outcome) {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("Check the original app before pasting.")
+                    .size(13.0)
+                    .color(p.amber),
+            )
+            .wrap(),
+        );
+    }
+}
+
 pub fn badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
     badge_inner(ui, p, text, tint, BadgeMode::Static)
 }

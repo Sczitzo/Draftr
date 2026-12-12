@@ -3617,9 +3617,15 @@ fn render_history_entry_card(
                 }
             }
             if !outcome.is_empty() {
-                widgets::badge(ui, p, outcome, outcome_tint(p, outcome));
+                let label = if widgets::needs_delivery_check(outcome) && !outcome.eq_ignore_ascii_case("text sent") {
+                    "Delivery not confirmed"
+                } else {
+                    outcome
+                };
+                widgets::badge(ui, p, label, outcome_tint(p, outcome));
             }
         });
+        widgets::delivery_hint(ui, p, outcome);
         ui.add_space(6.0);
         // Main cleaned text (readable wrapped Label, expandable when long)
             let main_text = entry.text();
@@ -4081,21 +4087,18 @@ fn extract_time_hhmm(when: &str) -> &str {
 }
 
 fn outcome_tint(p: &Palette, outcome: &str) -> Option<Color32> {
-    let lower = outcome.to_ascii_lowercase();
+    let lower = outcome.trim().to_ascii_lowercase();
     if lower.contains("fail") || lower.contains("error") || lower.contains("cancel") {
         Some(p.rec)
-    } else if lower.contains("copy")
+    } else if widgets::needs_delivery_check(outcome)
+        || lower == "kept in draftr"
+        || lower.contains("copy")
         || lower.contains("retain")
         || lower.contains("fallback")
         || lower.contains("clip")
     {
         Some(p.amber)
-    } else if lower.contains("paste")
-        || lower.contains("typed")
-        || lower.contains("insert")
-        || lower.contains("ok")
-        || lower.contains("sent")
-    {
+    } else if lower == "paste confirmed" {
         Some(p.green)
     } else {
         None
@@ -4151,6 +4154,35 @@ fn format_count(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_hint_covers_live_and_reopened_entries_without_flagging_known_failures() {
+        for status in ["sent to Windows · paste not confirmed", "saved · delivery not confirmed", "text sent"] {
+            assert!(widgets::needs_delivery_check(status), "{status}");
+        }
+        for status in ["paste confirmed", "kept in Draftr", "copied to clipboard", "voice test", ""] {
+            assert!(!widgets::needs_delivery_check(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn history_reserves_green_for_confirmed_pastes() {
+        let p = crate::theme::ThemeId::WarmCharcoal.palette();
+        assert_eq!(outcome_tint(&p, "paste confirmed"), Some(p.green));
+        for status in [
+            "sent to Windows · paste not confirmed",
+            "saved · delivery not confirmed",
+            "text sent",
+            "kept in Draftr",
+            "copied to clipboard",
+        ] {
+            assert_eq!(outcome_tint(&p, status), Some(p.amber), "{status}");
+        }
+        assert_eq!(outcome_tint(&p, "paste failed"), Some(p.rec));
+        for unknown in ["", "pasted", "not sent", "token", "insert skipped", "untyped"] {
+            assert_ne!(outcome_tint(&p, unknown), Some(p.green), "{unknown}");
+        }
+    }
 
     #[test]
     fn formatting_helpers_handle_edge_cases() {

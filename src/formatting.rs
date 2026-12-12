@@ -217,9 +217,42 @@ fn question_mark_anchors(text: &str) -> Vec<(String, usize)> {
     questions
 }
 
-/// Move a chunk-final question mark only when overlapping speech confirms where it belongs.
+// Avoid a second listen for ordinary unpunctuated speech. A direct question
+// followed by a new subject is a candidate, never evidence by itself.
+pub(crate) fn possible_missing_question(left: &str, next: &str) -> bool {
+    if !left.ends_with(char::is_alphabetic)
+        || left.contains(['.', '?', '!', ':', ';', '"', '\n', '`'])
+        || !next.starts_with(char::is_uppercase)
+    {
+        return false;
+    }
+    let mut words = left.split_whitespace();
+    let auxiliary = words.next().unwrap_or_default().to_ascii_lowercase();
+    let subject = words.next().unwrap_or_default().to_ascii_lowercase();
+    let pronoun = |word: &str| matches!(word, "i" | "we" | "you" | "he" | "she" | "they" | "it");
+    matches!(auxiliary.as_str(), "do" | "does" | "did" | "can" | "could" | "will" | "would"
+        | "should" | "have" | "has" | "is" | "are" | "was" | "were")
+        && pronoun(&subject)
+        && words.next().is_some()
+        && pronoun(&next.split_whitespace().next().unwrap_or_default().to_ascii_lowercase())
+}
+
+pub(crate) fn clipped_question_context(left: &str, next: &str, context: &str) -> bool {
+    if !left.ends_with('?') || context.contains(['.', '?', '!', ',']) {
+        return false;
+    }
+    let heard = words(context);
+    let start = words(left);
+    let rest = words(next);
+    heard.len() >= start.len() + 2
+        && heard.len() < start.len() + rest.len()
+        && heard.starts_with(&start)
+        && rest.starts_with(&heard[start.len()..])
+}
+
+/// Move or restore a question mark only when overlapping speech confirms where it belongs.
 pub(crate) fn repair_question_pause(left: &mut String, continuation: &mut [String], context: &str) -> Option<()> {
-    let left_body = left.strip_suffix('?')?;
+    let left_body = left.strip_suffix('?').unwrap_or(left);
     let right = continuation.join(" ");
     let left_words: Vec<_> = WORD.find_iter(left_body).collect();
     let right_words: Vec<_> = WORD.find_iter(&right).collect();
@@ -244,6 +277,17 @@ pub(crate) fn repair_question_pause(left: &mut String, continuation: &mut [Strin
     }
     let first_heard = words[anchor.len()];
     let separator = context[words[anchor.len() - 1].end()..first_heard.start()].trim();
+    if !left.ends_with('?') {
+        if separator != "?"
+            || start + anchor.len() != left_words.len()
+            || !spoken.iter().zip(&left_words).all(|(a, b)| same_word(a, b))
+            || SENTENCE_END.is_match(&context[..words[anchor.len() - 1].end()])
+        {
+            return None;
+        }
+        left.push('?');
+        return Some(());
+    }
     if !matches!(separator, "" | ",") {
         return None;
     }

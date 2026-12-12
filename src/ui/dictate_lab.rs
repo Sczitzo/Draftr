@@ -3122,6 +3122,7 @@ fn render_recent_section(
                                 ui.set_width(middle_w);
                                 ui.set_max_width(middle_w);
                                 render_recent_meta_line(ui, p, entry, time);
+                                widgets::delivery_hint(ui, p, &entry.outcome);
                                 ui.add_space(2.0);
                                 ui.add(
                                     egui::Label::new(
@@ -3188,6 +3189,7 @@ fn render_recent_section(
                             );
                         });
                     });
+                    widgets::delivery_hint(ui, p, &entry.outcome);
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(

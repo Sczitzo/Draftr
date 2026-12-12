@@ -7548,11 +7548,25 @@ struct IncrementalTranscript {
     repaired_question_pause: bool,
 }
 
+// The live splitter can commit before the pause is over. Find the actual
+// quiet interval around that cut, preserving at least 450 ms of silence.
+fn shorter_question_gap(audio: &[f32], seam: usize) -> Option<Vec<f32>> {
+    let trim = speech::SAMPLE_RATE * 450 / 1000;
+    let before = audio[..seam].iter().rev().take(2 * trim).take_while(|s| s.abs() < 0.001).count();
+    let after = audio[seam..].iter().take(2 * trim).take_while(|s| s.abs() < 0.001).count();
+    if before == 0 || after == 0 || before + after < 2 * trim {
+        return None;
+    }
+    let start = seam - before + (before + after - trim) / 2;
+    Some([&audio[..start], &audio[start + trim..]].concat())
+}
+
 fn finish_cached_transcript(
     samples: &[f32],
     pieces: &[CommittedPiece],
     tail_raw: String,
     tail_end: usize,
+    language: &str,
     transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
 ) -> IncrementalTranscript {
     let mut parts: Vec<_> = pieces.iter().map(|p| p.raw.clone()).collect();
@@ -7565,11 +7579,18 @@ fn finish_cached_transcript(
     } else {
         tail_end
     };
+    // Cap the new recovery work at one extra local request per dictation.
+    let mut extra_check_available = language == "en";
     for i in (0..parts.len().saturating_sub(1)).rev() {
         let start = i.checked_sub(1).map_or(0, |previous| pieces[previous].sample_end);
         let seam = pieces[i].sample_end;
-        if parts[i].ends_with('?') && start < seam && seam < end && end <= samples.len() {
-            // Keep each retry within a single request even on Whisper's smaller context.
+        let missing = extra_check_available
+            && crate::formatting::possible_missing_question(&parts[i], &parts[i + 1]);
+        if (parts[i].ends_with('?') || missing) && start < seam && seam < end && end <= samples.len() {
+            if missing {
+                extra_check_available = false;
+            }
+            // Keep each request within Whisper's smaller context.
             let limit = speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES;
             let from = if end - start <= limit {
                 start
@@ -7577,7 +7598,19 @@ fn finish_cached_transcript(
                 start.max(seam.saturating_sub(limit / 2))
             };
             let to = end.min(from + limit);
-            let Ok(context) = transcribe(&samples[from..to]) else { break };
+            let Ok(mut context) = transcribe(&samples[from..to]) else { break };
+            // Only try a shorter gap when the model returned an exact but
+            // unfinished prefix. Never edit the recording or cut into speech.
+            if extra_check_available
+                && crate::formatting::clipped_question_context(&parts[i], &parts[i + 1], &context)
+            {
+                if let Some(clip) = shorter_question_gap(&samples[from..to], seam - from) {
+                    extra_check_available = false;
+                    if let Ok(retry) = transcribe(&clip) {
+                        context = retry;
+                    }
+                }
+            }
             let later_pieces = pieces[i + 1..].iter().take_while(|piece| piece.sample_end < to).count();
             let right_count = (later_pieces + 1).min(parts.len() - i - 1);
             let (left, right) = parts.split_at_mut(i + 1);
@@ -7613,6 +7646,7 @@ fn resolve_incremental_transcript(
     let clean_tail_boundary = cache.tail_end == cache.committed_upto
         || cache.tail_end == samples.len()
         || (cache.tail_end >= PREVIEW_WIN
+            && cache.tail_end <= samples.len()
             && speech::rms(&samples[cache.tail_end - PREVIEW_WIN..cache.tail_end]) < silence_rms);
 
     if can_reuse
@@ -7623,7 +7657,7 @@ fn resolve_incremental_transcript(
         && speech::peak_window_rms(&samples[cache.tail_end..]) < silence_rms
     {
         return Ok(finish_cached_transcript(
-            samples, &cache.committed, cache.tail_text.trim().to_owned(), cache.tail_end, &mut transcribe,
+            samples, &cache.committed, cache.tail_text.trim().to_owned(), cache.tail_end, speech_language, &mut transcribe,
         ));
     }
 
@@ -7635,7 +7669,7 @@ fn resolve_incremental_transcript(
             String::new()
         };
         return Ok(finish_cached_transcript(
-            samples, &cache.committed, tail_raw, samples.len(), &mut transcribe,
+            samples, &cache.committed, tail_raw, samples.len(), speech_language, &mut transcribe,
         ));
     }
 
@@ -9170,6 +9204,35 @@ mod offline_flow {
     }
 
     #[test]
+    fn blocked_history_keeps_final_text_once_without_sending_or_copying() {
+        let (core, events) = Core::new(Settings {
+            destination: Destination::LastApp, sounds: false, ..Settings::default()
+        }, true);
+        let result = save_and_deliver_with_store(
+            &core, "draft".into(), "Final text.".into(), 1.0, 0.2,
+            Some(Target::fixture()), false,
+            |_, _| panic!("no send before saving"),
+            |_| panic!("no clipboard change"),
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+            |_, _| panic!("no saved row to update"),
+        );
+        assert!(result.is_none());
+        let mut retained = Vec::new();
+        for event in events.try_iter() {
+            match event {
+                UiEvent::Retained { text, show_card, reason } => {
+                    assert!(show_card);
+                    assert!(reason.contains("Copy your text before closing"));
+                    retained.push(text);
+                }
+                UiEvent::History(_) => panic!("History must not imply a successful save"),
+                _ => {}
+            }
+        }
+        assert_eq!(retained, ["Final text."]);
+    }
+
+    #[test]
     #[ignore = "requires a disposable APPDATA profile; does not use the physical clipboard"]
     fn unsupported_delivery_copies_once_and_reuses_the_original_target() {
         use std::cell::Cell;
@@ -9548,6 +9611,123 @@ mod offline_flow {
     }
 
     #[test]
+    fn stale_preview_longer_than_the_final_audio_uses_the_available_recording() {
+        let samples = vec![0.2; speech::SAMPLE_RATE];
+        let cache = LiveCache {
+            gen: 7,
+            tail_end: samples.len() + 1,
+            tail_text: "Stale preview".into(),
+            ..LiveCache::default()
+        };
+        let result = resolve_incremental_transcript(
+            &samples, &cache, 7, "", "en", SILENCE_RMS, true, |clip| {
+                assert_eq!(clip, samples);
+                Ok("Actual recording.".into())
+            },
+        ).unwrap();
+        assert_eq!(result.raw, "Actual recording.");
+    }
+
+    #[test]
+    fn thinking_pause_skips_mixed_sentences_other_languages_and_short_gaps() {
+        let sr = speech::SAMPLE_RATE;
+        let mut samples = vec![0.25; 4 * sr];
+        samples[2 * sr..2 * sr + sr / 2].fill(0.0);
+        for (first, language, allowed) in [
+            ("Did you get it? I think so", "en", 0),
+            ("Did you get my email yesterday", "es", 0),
+            ("We sent the report", "en", 0),
+            ("Can you check?", "en", 1),
+        ] {
+            let pieces = [CommittedPiece {
+                raw: first.into(), cleaned: PieceClean::Pending, sample_end: 2 * sr + sr / 4,
+            }];
+            let mut calls = 0;
+            let next = "I can send it again.";
+            let result = finish_cached_transcript(
+                &samples, &pieces, next.into(), samples.len(), language, &mut |_| {
+                    calls += 1;
+                    Ok("Can you check I can send it".into())
+                },
+            );
+            assert_eq!(calls, allowed, "{first}");
+            assert_eq!(result.raw, format!("{first} {next}"));
+        }
+    }
+
+    #[test]
+    fn thinking_pause_restores_only_a_confirmed_missing_question() {
+        let sr = speech::SAMPLE_RATE;
+        let samples = vec![0.25; 4 * sr];
+        let first = "Did you get my email yesterday";
+        let next = "I can send it again.";
+        let piece = CommittedPiece {
+            raw: first.into(),
+            cleaned: PieceClean::Pending,
+            sample_end: 2 * sr,
+        };
+        for (heard, expected) in [
+            ("Did you get my email yesterday? I can send it again.", true),
+            ("Did you get my email yesterday. I can send it again.", false),
+            ("Did you get my email yesterday? We can send it again.", false),
+            ("Did you get your email yesterday? I can send it again.", false),
+            ("My email yesterday? I can. My email yesterday? I can.", false),
+            ("Did you get my email yesterday, I can send it again?", false),
+        ] {
+            let result = finish_cached_transcript(
+                &samples, std::slice::from_ref(&piece), next.into(), samples.len(), "en",
+                &mut |_| Ok(heard.into()),
+            );
+            let mark = if expected { "?" } else { "" };
+            assert_eq!(result.raw, format!("{first}{mark} {next}"), "{heard}");
+            assert_eq!(result.repaired_question_pause, expected);
+            assert_eq!(result.preclean_eligible, !expected);
+        }
+    }
+
+    #[test]
+    fn thinking_pause_rechecks_a_clipped_ending_only_across_long_silence() {
+        let sr = speech::SAMPLE_RATE;
+        let mut samples = vec![0.25; 4 * sr];
+        let pad = 450 * sr / 1000;
+        samples[2 * sr..2 * sr + 2 * pad].fill(0.0);
+        // Live recording commits after 500 ms, before the pause is over.
+        let seam = find_commit_cut(&samples[..2 * sr + sr / 2], SILENCE_RMS).unwrap();
+        assert_eq!(seam, 2 * sr + 3 * PREVIEW_WIN);
+        let pieces = [CommittedPiece {
+            raw: "Can you check?".into(),
+            cleaned: PieceClean::Pending,
+            sample_end: seam,
+        }];
+        let split = "Can you check? The settings before I send it.";
+        let whole = "Can you check the settings before I send it?";
+        for (first, retry) in [
+            ("Can you check the settings before I send", true),
+            ("Can you check the settings before I send it", false),
+            ("Can you check the settings before I send.", false),
+            ("Can you check the options before I send", false),
+            (split, false),
+        ] {
+            let mut calls = 0;
+            let result = finish_cached_transcript(
+                &samples, &pieces, "The settings before I send it.".into(), samples.len(), "en",
+                &mut |clip| {
+                    calls += 1;
+                    if calls == 1 {
+                        assert_eq!(clip, samples);
+                        Ok(first.into())
+                    } else {
+                        assert_eq!(clip.len(), samples.len() - pad);
+                        Ok(whole.into())
+                    }
+                },
+            );
+            assert_eq!(result.raw, if retry { whole } else { split });
+            assert_eq!(calls, if retry { 2 } else { 1 });
+        }
+    }
+
+    #[test]
     fn thinking_pause_retry_is_bounded_and_keeps_the_original_on_uncertainty() {
         let sr = speech::SAMPLE_RATE;
         let samples = vec![0.2; 16 * sr];
@@ -9564,7 +9744,7 @@ mod offline_flow {
             },
         ];
         let repair = |response: Result<&str, &str>| {
-            finish_cached_transcript(&samples, &pieces, String::new(), samples.len(), &mut |clip| {
+            finish_cached_transcript(&samples, &pieces, String::new(), samples.len(), "en", &mut |clip| {
                 assert_eq!(clip.len(), speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES);
                 response.map(str::to_owned).map_err(str::to_owned)
             })
@@ -9584,7 +9764,7 @@ mod offline_flow {
             assert_eq!(kept.raw, "Before I send that could you check? The settings for me. The rest stays here.");
             assert_eq!(kept.committed_count, 2);
         }
-        let final_question = finish_cached_transcript(&samples, &pieces[..1], String::new(), 8 * sr, &mut |_| {
+        let final_question = finish_cached_transcript(&samples, &pieces[..1], String::new(), 8 * sr, "en", &mut |_| {
             panic!("A question followed only by silence should keep the cached result")
         });
         assert_eq!(final_question.raw, pieces[0].raw);
@@ -9595,7 +9775,7 @@ mod offline_flow {
             CommittedPiece { raw: "The settings and make sure".into(), cleaned: PieceClean::Pending, sample_end: 4 * sr },
         ];
         let repaired = finish_cached_transcript(
-            &samples, &pieces, "The report is ready.".into(), samples.len(), &mut |audio| {
+            &samples, &pieces, "The report is ready.".into(), samples.len(), "en", &mut |audio| {
                 assert_eq!(audio.len(), 6 * sr);
                 Ok("Can you check the settings and make sure the report is ready?".into())
             },
@@ -9792,7 +9972,8 @@ mod offline_flow {
                 assert!(result.raw.ends_with("check the settings before I send it?"));
             } else {
                 assert!(result.raw.contains("yesterday? I can send it again"));
-                assert!(!result.repaired_question_pause);
+                // Preserve a real question, whether already marked or restored from overlap.
+                assert_eq!(result.repaired_question_pause, !left.ends_with('?'));
             }
         }
         assert!(saw_repair, "sample voice must reproduce an early question mark to exercise repair");
