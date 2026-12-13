@@ -619,6 +619,9 @@ fn render_notes_vertical_list(
                                     .strong()
                                     .color(p.fg),
                             );
+                            if note.incomplete {
+                                widgets::badge(ui, p, "Incomplete", Some(p.amber));
+                            }
                         });
                         let preview = note_body_preview(&note.body, 64);
                         if !preview.is_empty() {
@@ -642,6 +645,19 @@ fn render_notes_vertical_list(
                 let click_resp = ui
                     .interact(row_resp.rect, Id::new(("scratch_note_row", note.id)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let row_a11y_label = if note.incomplete {
+                    format!("{} (Incomplete)", note.display_title())
+                } else {
+                    note.display_title().to_owned()
+                };
+                click_resp.widget_info(move || {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        true,
+                        selected,
+                        row_a11y_label.clone(),
+                    )
+                });
                 if click_resp.clicked() {
                     actions.push(UiAction::ScratchpadSelect(note.id));
                 }

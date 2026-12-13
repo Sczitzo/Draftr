@@ -597,6 +597,8 @@ pub struct Core {
     pub file_import: Mutex<FileImportState>,
     /// Serializes all `meetings.json` disk writes. Lock ordering: ALWAYS acquire OUTSIDE `meeting`.
     pub(crate) meetings_io: Mutex<()>,
+    #[cfg(test)]
+    pub(crate) test_meetings_path: Mutex<Option<std::path::PathBuf>>,
     /// Serializes all `meeting-draft.json` disk reads/writes/clears. Lock ordering: ALWAYS acquire OUTSIDE `meeting`.
     pub(crate) draft_io: Mutex<()>,
     /// Serializes read-modify-write updates to `dictionary.json`.
@@ -718,6 +720,8 @@ impl Core {
                 ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
+            #[cfg(test)]
+            test_meetings_path: Mutex::new(None),
             draft_io: Mutex::new(()),
             dictionary_io: Mutex::new(()),
             transforms_io: Mutex::new(()),
@@ -1102,10 +1106,24 @@ impl Core {
             .filter(|id| !id.is_empty());
     }
 
-    fn mutate_meeting_notes<M>(&self, mutate: M) -> Result<bool, String>
+    fn mutate_meeting_notes<M>(&self, mut mutate: M) -> Result<bool, String>
     where
         M: FnMut(&mut Vec<crate::meeting::MeetingNote>) -> bool,
     {
+        #[cfg(test)]
+        if let Some(path) = self.test_meetings_path.lock().unwrap().clone() {
+            let _io = self.meetings_io.lock().unwrap();
+            let mut disk_notes = crate::meeting::load_meetings_from_strict(&path)?;
+            if !mutate(&mut disk_notes) {
+                return Ok(false);
+            }
+            crate::meeting::save_meetings_to(&path, &disk_notes)
+                .map_err(|e| format!("Failed to save meetings: {e}"))?;
+            let mut m = self.meeting.lock().unwrap();
+            m.notes = disk_notes;
+            m.notes_ver = m.notes_ver.wrapping_add(1);
+            return Ok(true);
+        }
         if self.preview {
             return persist_meeting_notes_unconditional(self, mutate, |_| Ok(()));
         }
@@ -1647,7 +1665,11 @@ impl Core {
     }
 
     pub fn save_transcript_as_meeting(&self, import: &FileImportSnapshot) -> Result<u64, String> {
-        if self.preview {
+        #[cfg(test)]
+        let has_test_disk = self.test_meetings_path.lock().unwrap().is_some();
+        #[cfg(not(test))]
+        let has_test_disk = false;
+        if self.preview && !has_test_disk {
             return Err("Saving to Meetings is unavailable in sample mode.".into());
         }
         if import.transcript.trim().is_empty() {
@@ -3469,12 +3491,17 @@ fn persist_meeting_notes_unconditional_disk<M>(
 where
     M: FnMut(&mut Vec<crate::meeting::MeetingNote>) -> bool,
 {
-    if core.preview {
+    #[cfg(test)]
+    let test_override = core.test_meetings_path.lock().unwrap().clone();
+    #[cfg(not(test))]
+    let test_override: Option<std::path::PathBuf> = None;
+
+    if core.preview && test_override.is_none() {
         return persist_meeting_notes_unconditional(core, mutate, |_| Ok(()));
     }
     let _io = core.meetings_io.lock().unwrap();
     let _lock = crate::storage::DataWriteLock::acquire()?;
-    let path = crate::storage::data_dir().join("meetings.json");
+    let path = test_override.unwrap_or_else(|| crate::storage::data_dir().join("meetings.json"));
     let mut disk_notes = crate::meeting::load_meetings_from_strict(&path)?;
     if !mutate(&mut disk_notes) {
         return Ok(false);
@@ -5416,19 +5443,20 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let orig_ts = note.ts.clone();
                             let template_id = note.template_id.clone();
                             let my_notes = note.my_notes.clone();
+                            let incomplete = note.incomplete;
                             let work_cancel = Arc::new(AtomicBool::new(false));
                             m.gen = m.gen.wrapping_add(1);
                             let my_gen = m.gen;
                             m.transcribing = true;
                             m.work_cancel = Some(work_cancel.clone());
                             m.status = "Re-summarizing meeting…".into();
-                            Ok((my_gen, transcript, orig_ts, template_id, my_notes, work_cancel))
+                            Ok((my_gen, transcript, incomplete, orig_ts, template_id, my_notes, work_cancel))
                         }
                     } else {
                         Err("Meeting note not found.".to_owned())
                     }
                 };
-                let (my_gen, transcript, orig_ts, template_id, my_notes, work_cancel) = match prep {
+                let (my_gen, transcript, incomplete, orig_ts, template_id, my_notes, work_cancel) = match prep {
                     Ok(v) => v,
                     Err(msg) => {
                         let _ = reply.send(Err(msg));
@@ -5445,9 +5473,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let s = fin_core.settings();
                         let cancel_core = fin_core.clone();
                         let cancel_check = work_cancel.clone();
+                        let summary_transcript = if incomplete {
+                            format!(
+                                "[Incomplete transcript — canceled before finishing]\n\n{transcript}"
+                            )
+                        } else {
+                            transcript.clone()
+                        };
                         let summary_res = cleanup::summarize_meeting_with_template_cancellable_with_token(
                             &s,
-                            &transcript,
+                            &summary_transcript,
                             template_id.as_deref(),
                             &my_notes,
                             Some(&work_cancel),
@@ -11867,6 +11902,8 @@ mod tests {
                 ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
+            #[cfg(test)]
+            test_meetings_path: Mutex::new(None),
             draft_io: Mutex::new(()),
             dictionary_io: Mutex::new(()),
             transforms_io: Mutex::new(()),
@@ -12282,6 +12319,8 @@ mod tests {
                 ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
+            #[cfg(test)]
+            test_meetings_path: Mutex::new(None),
             draft_io: Mutex::new(()),
             dictionary_io: Mutex::new(()),
             transforms_io: Mutex::new(()),
@@ -12421,6 +12460,8 @@ mod tests {
                 ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
+            #[cfg(test)]
+            test_meetings_path: Mutex::new(None),
             draft_io: Mutex::new(()),
             dictionary_io: Mutex::new(()),
             transforms_io: Mutex::new(()),
@@ -14022,6 +14063,8 @@ mod tests {
                 ..MeetingState::default()
             }),
             meetings_io: Mutex::new(()),
+            #[cfg(test)]
+            test_meetings_path: Mutex::new(None),
             draft_io: Mutex::new(()),
             dictionary_io: Mutex::new(()),
             transforms_io: Mutex::new(()),

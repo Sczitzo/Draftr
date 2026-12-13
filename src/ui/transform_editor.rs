@@ -598,6 +598,7 @@ impl TransformEditor {
     }
 
     pub fn open_sample(&mut self, ctx: &egui::Context, draft: &str) {
+        crate::ui::clear_transforms_text_edit_state(ctx);
         self.draft_version = self.draft_version.wrapping_add(1);
         self.sample_loaded = true;
         self.select_passage(ctx, draft);
@@ -877,6 +878,7 @@ impl TransformEditor {
                     ));
                 }
                 if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
+                    crate::ui::clear_transforms_text_edit_state(&ctx);
                     draft.clear();
                     self.replace_draft();
                 }

@@ -734,6 +734,9 @@ pub struct DraftrApp {
     compact_more_open: bool,
     tour_state: TourState,
     tour_registry: TourRegistry,
+    tour_opener_id: Option<egui::Id>,
+    tour_opener_origin: Option<(Page, SettingsSection)>,
+    tour_subview_sig: Option<(bool, u8, InsightsTab, std::mem::Discriminant<ui::HomeDrawer>)>,
     checklist: SetupChecklist,
     mic_quiz: MicQuizState,
     mic_quiz_monitor: Option<audio::MicLevelMonitor>,
@@ -1376,6 +1379,9 @@ impl DraftrApp {
             compact_more_open: false,
             tour_state: TourState::default(),
             tour_registry: TourRegistry::new(),
+            tour_opener_id: None,
+            tour_opener_origin: None,
+            tour_subview_sig: None,
             checklist,
             mic_quiz: MicQuizState::default(),
             mic_quiz_monitor: None,
@@ -2973,11 +2979,7 @@ impl DraftrApp {
 
     fn replace_rewrite_draft(&mut self, ctx: &egui::Context, text: String, reason: &str) {
         // Both editors use stable IDs. Their native Undo and selection belong to the old draft.
-        ctx.data_mut(|data| {
-            for id in [ui::TRANSFORMS_INPUT_ID, ui::transform_editor::INSTRUCTION] {
-                data.remove::<egui::text_edit::TextEditState>(egui::Id::new(id));
-            }
-        });
+        ui::clear_transforms_text_edit_state(ctx);
         let previous = std::mem::replace(&mut self.transforms_ui.input_text, text);
         self.transforms_ui.previous_draft = None;
         if !previous.trim().is_empty() && previous != self.transforms_ui.input_text {
@@ -2987,6 +2989,7 @@ impl DraftrApp {
         }
         self.transforms_ui.editor.replace_draft();
         self.switch_page(Page::Transforms);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(ui::TRANSFORMS_INPUT_ID)));
     }
 
     fn return_to_draft(&mut self, ctx: &egui::Context, id: u64) {
@@ -3330,7 +3333,11 @@ impl DraftrApp {
     }
 
     fn sync_meetings_ui(&mut self) {
-        if self.preview() {
+        #[cfg(test)]
+        let has_test_disk = self.core.test_meetings_path.lock().unwrap().is_some();
+        #[cfg(not(test))]
+        let has_test_disk = false;
+        if self.preview() && !has_test_disk {
             return;
         }
         let prev_ver = self.last_meeting_notes_ver;
@@ -3885,6 +3892,65 @@ impl DraftrApp {
             }
             self.tour_registry.request_reveal(target);
         }
+        self.tour_subview_sig = Some((
+            self.settings_ui.screen_assistant_open,
+            self.settings_ui.voice_modal,
+            self.insights_ui.tab,
+            std::mem::discriminant(&self.dictate_ui.active_drawer),
+        ));
+    }
+
+    fn close_tour_and_restore_focus(&mut self, ctx: &egui::Context, finish: bool) {
+        let was_ad_hoc = self.tour_state.active_card().is_some_and(|c| c.is_ad_hoc);
+        if finish {
+            self.tour_state.finish();
+        } else {
+            self.tour_state.skip();
+        }
+        self.tour_registry.clear_reveal();
+        self.tour_subview_sig = None;
+        let opener_id = self.tour_opener_id.take();
+        let origin = self.tour_opener_origin.take();
+        let mut focus_target = None;
+        if let Some((orig_page, orig_sec)) = origin {
+            let same_place = self.page == orig_page
+                && (orig_page != Page::Settings || self.settings_ui.section == orig_sec);
+            if (!finish || !was_ad_hoc) && opener_id.is_some() {
+                if !same_place {
+                    self.switch_page(orig_page);
+                    if orig_page == Page::Settings {
+                        self.settings_ui.section = orig_sec;
+                    }
+                }
+                focus_target = opener_id;
+            } else if same_place {
+                focus_target = opener_id;
+            } else {
+                focus_target =
+                    ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("active_nav_focus_id")));
+            }
+        } else if let Some(id) = opener_id {
+            focus_target = Some(id);
+        }
+        if let Some(id) = focus_target {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    fn active_mic_missing(&self) -> bool {
+        if self.mics.is_empty() {
+            return true;
+        }
+        let chosen = self.settings.microphone.trim();
+        !chosen.is_empty() && !self.mics.iter().any(|m| m.eq_ignore_ascii_case(chosen))
+    }
+
+    fn refresh_mics(&mut self) {
+        self.mics = if self.preview() {
+            vec!["Default Microphone (Simulated)".into()]
+        } else {
+            audio::input_devices()
+        };
     }
 
     fn handle_deeplink_target(&mut self, target: DeepLinkTarget) {
@@ -4481,7 +4547,8 @@ impl DraftrApp {
         };
         ctx.memory_mut(|mem| mem.close_popup());
         if self.transforms_ui.input_text.is_empty() {
-            self.launch_scratchpad_transform(ctx, recipe_id, note.body.clone());
+            let text = crate::file_import::label_copy(note.incomplete, note.body.clone());
+            self.launch_scratchpad_transform(ctx, recipe_id, text);
             return;
         }
         self.scratchpad_transform = Some(ScratchpadTransform {
@@ -4497,6 +4564,7 @@ impl DraftrApp {
 
     fn launch_scratchpad_transform(&mut self, ctx: &egui::Context, recipe_id: String, text: String) {
         use ui::transform_editor::{EditTarget, Rewrite};
+        ui::clear_transforms_text_edit_state(ctx);
         self.transforms_ui.selected_recipe_id.clone_from(&recipe_id);
         self.transforms_ui.editor.replace_draft();
         self.transforms_ui.previous_draft = None;
@@ -4511,19 +4579,26 @@ impl DraftrApp {
         if self.page != Page::Scratchpad || self.settings.dictation_only {
             return;
         }
-        let same_note = self.scratchpad_ui.selected_note_id == Some(pending.note_id)
-            && self.scratchpad.get(pending.note_id)
-                .is_some_and(|note| note.body == pending.note_text);
+        let note_incomplete = self
+            .scratchpad
+            .get(pending.note_id)
+            .filter(|note| self.scratchpad_ui.selected_note_id == Some(pending.note_id) && note.body == pending.note_text)
+            .map(|note| note.incomplete);
         let same_recipe = self.transforms.get(&pending.recipe_id)
             .is_some_and(|recipe| recipe.prompt == pending.recipe_prompt);
-        if !same_note || !same_recipe
+        let Some(incomplete) = note_incomplete else {
+            self.toast("The note, recipe, or Rewrite draft changed. Choose Run Transform again.");
+            return;
+        };
+        if !same_recipe
             || self.transforms_ui.editor.draft_id() != pending.draft_id
             || self.transforms_ui.input_text != pending.draft_text
         {
             self.toast("The note, recipe, or Rewrite draft changed. Choose Run Transform again.");
             return;
         }
-        self.launch_scratchpad_transform(ctx, pending.recipe_id, pending.note_text);
+        let text = crate::file_import::label_copy(incomplete, pending.note_text);
+        self.launch_scratchpad_transform(ctx, pending.recipe_id, text);
     }
 
     fn render_scratchpad_transform_confirmation(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -4734,6 +4809,9 @@ impl DraftrApp {
                     self.settings_ui.confirm_clear_logs = false;
                     self.settings_ui.confirm_clear_history = false;
                     self.settings_ui.filter.clear();
+                    if target_sec == SettingsSection::General {
+                        self.refresh_mics();
+                    }
                     self.switch_page(Page::Settings);
                 }
                 UiAction::OpenScreenAssistantSettings => {
@@ -4750,7 +4828,7 @@ impl DraftrApp {
                     self.toast(res["message"].as_str().unwrap_or("Kept current clipboard"));
                 }
                 UiAction::CopyKept(id) => self.copy_kept(id),
-                UiAction::MoveKept(id) => self.move_kept(id),
+                UiAction::MoveKept(id) => self.move_kept_with_ctx(Some(ctx), id),
                 UiAction::RemoveKept(ids) => {
                     if self.dictate_ui.kept.confirm && self.dictate_ui.kept.selected == ids {
                         if self.remove_kept(&ids) {
@@ -4851,6 +4929,15 @@ impl DraftrApp {
                     };
                 }
                 UiAction::StartDictation => {
+                    if !self.preview() && self.mics.is_empty() {
+                        self.refresh_mics();
+                    }
+                    if self.mics.is_empty() {
+                        let msg = "No microphone found. Connect or enable an input device in Windows, then try again.".to_owned();
+                        self.core.shared.lock().unwrap().recording_error = msg.clone();
+                        self.snap.recording_error = msg;
+                        continue;
+                    }
                     self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest;
                     self.core
                         .set_in_app_dictation_kind(crate::engine::InAppDictationKind::HomeSandbox);
@@ -5037,7 +5124,10 @@ impl DraftrApp {
                                     }
                                 }
                             }
-                            Err(msg) => self.toast(msg),
+                            Err(msg) => {
+                                self.push_storage_warning(format!("Could not save meeting: {msg}"));
+                                self.toast(msg);
+                            }
                         }
                     }
                 }
@@ -6657,6 +6747,18 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ShowReleaseFeature(version, step) => {
+                    let (wn_id, wn_origin) = ctx.data_mut(|d| {
+                        let key = egui::Id::new("whats_new_opener_id");
+                        let orig_key = egui::Id::new("whats_new_opener_origin");
+                        let id = d.get_temp::<egui::Id>(key);
+                        let orig = d.get_temp::<(Page, SettingsSection)>(orig_key);
+                        d.remove::<egui::Id>(key);
+                        d.remove::<(Page, SettingsSection)>(orig_key);
+                        (id, orig)
+                    });
+                    self.tour_opener_id = wn_id.or_else(|| ctx.memory(|m| m.focused()));
+                    self.tour_opener_origin =
+                        wn_origin.or(Some((self.page, self.settings_ui.section)));
                     let nav = self.tour_state.spotlight_step(step, Some(version));
                     self.apply_tour_nav(nav);
                 }
@@ -6668,18 +6770,32 @@ impl DraftrApp {
                     self.updates = Default::default();
                     self.updates.browsing = matches!(action, UiAction::OpenUpdateLibrary);
                     let opener = ctx.memory(|m| m.focused());
+                    let origin = (self.page, self.settings_ui.section);
                     ctx.data_mut(|d| {
                         if let Some(id) = opener {
                             d.insert_temp(egui::Id::new("whats_new_opener_id"), id);
+                            d.insert_temp(egui::Id::new("whats_new_opener_origin"), origin);
                         } else {
                             d.remove::<egui::Id>(egui::Id::new("whats_new_opener_id"));
+                            d.remove::<(Page, SettingsSection)>(egui::Id::new("whats_new_opener_origin"));
                         }
                     });
                     self.whats_new_slide = 0;
                     self.show_whats_new = true;
                 }
                 UiAction::WhatsNewStartWalkthrough => {
-                    ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::new("whats_new_opener_id")));
+                    let (wn_id, wn_origin) = ctx.data_mut(|d| {
+                        let key = egui::Id::new("whats_new_opener_id");
+                        let orig_key = egui::Id::new("whats_new_opener_origin");
+                        let id = d.get_temp::<egui::Id>(key);
+                        let orig = d.get_temp::<(Page, SettingsSection)>(orig_key);
+                        d.remove::<egui::Id>(key);
+                        d.remove::<(Page, SettingsSection)>(orig_key);
+                        (id, orig)
+                    });
+                    self.tour_opener_id = wn_id;
+                    self.tour_opener_origin =
+                        wn_origin.or(Some((self.page, self.settings_ui.section)));
                     let ver = self.updates.selected().version;
                     self.dismiss_whats_new();
                     if !self.settings.dictation_only {
@@ -6810,6 +6926,9 @@ impl DraftrApp {
                     self.settings_ui.confirm_clear_logs = false;
                     self.settings_ui.confirm_clear_history = false;
                     self.settings_ui.filter.clear();
+                    if target_sec == SettingsSection::General {
+                        self.refresh_mics();
+                    }
                     self.switch_page(Page::Settings);
                 }
                 UiAction::ToggleSidebarCollapsed => self.toggle_sidebar(ctx),
@@ -6833,6 +6952,8 @@ impl DraftrApp {
                 // Guided Tour, Info Cards, Setup Checklist & Mic Quiz
                 UiAction::TourStart => {
                     if !self.settings.dictation_only {
+                        self.tour_opener_id = ctx.memory(|m| m.focused());
+                        self.tour_opener_origin = Some((self.page, self.settings_ui.section));
                         let nav = self.tour_state.start_guided();
                         self.apply_tour_nav(nav);
                     }
@@ -6848,15 +6969,15 @@ impl DraftrApp {
                     }
                 }
                 UiAction::TourSkip => {
-                    self.tour_state.skip();
-                    self.tour_registry.clear_reveal();
+                    self.close_tour_and_restore_focus(ctx, false);
                 }
                 UiAction::TourFinish => {
-                    self.tour_state.finish();
-                    self.tour_registry.clear_reveal();
+                    self.close_tour_and_restore_focus(ctx, true);
                 }
                 UiAction::TourSpotlight(target) => {
                     if !self.settings.dictation_only {
+                        self.tour_opener_id = ctx.memory(|m| m.focused());
+                        self.tour_opener_origin = Some((self.page, self.settings_ui.section));
                         let nav = self.tour_state.spotlight_target(&target);
                         self.apply_tour_nav(nav);
                     }
@@ -6950,7 +7071,19 @@ impl DraftrApp {
                     }
                 }
                 UiAction::MicQuizOpen => {
+                    self.refresh_mics();
                     self.mic_quiz.open_with_mic(self.settings.microphone.clone());
+                }
+                UiAction::RefreshMics => {
+                    self.refresh_mics();
+                    if !self.active_mic_missing() {
+                        let err = self.snap.recording_error.to_ascii_lowercase();
+                        if err.contains("microphone") || err.contains("input device") {
+                            self.core.shared.lock().unwrap().recording_error.clear();
+                            self.snap.recording_error.clear();
+                        }
+                        self.mic_quiz.error = None;
+                    }
                 }
                 UiAction::MicQuizClose => {
                     self.mic_quiz.close();
@@ -7074,22 +7207,95 @@ impl DraftrApp {
                     default_label,
                     display_name,
                 } => {
-                    if self.preview() {
+                    let prev_info = self
+                        .meeting_ui
+                        .notes
+                        .iter()
+                        .find(|n| n.id == note_id)
+                        .map(|n| (n.speaker_names.get(&default_label).cloned(), !n.summary.trim().is_empty()));
+                    let clean = display_name.trim().to_owned();
+                    #[cfg(test)]
+                    let has_test_disk = self.core.test_meetings_path.lock().unwrap().is_some();
+                    #[cfg(not(test))]
+                    let has_test_disk = false;
+                    if self.preview() && !has_test_disk {
                         if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
-                            let clean = display_name.trim().to_owned();
-                            if clean.is_empty() {
-                                note.speaker_names.remove(&default_label);
-                            } else {
-                                note.speaker_names.insert(default_label, clean);
+                            let existing = note
+                                .speaker_names
+                                .get(&default_label)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            if existing != clean.as_str() {
+                                if clean.is_empty() {
+                                    note.speaker_names.remove(&default_label);
+                                } else {
+                                    note.speaker_names.insert(default_label.clone(), clean);
+                                }
+                                if let Some((prev_name, has_summary)) = prev_info {
+                                    self.meeting_ui.undo_speaker_rename =
+                                        Some((note_id, default_label, prev_name));
+                                    if has_summary {
+                                        self.toast("Speaker renamed. Check the summary before sharing.");
+                                    }
+                                }
                             }
                         }
                     } else {
-                        match self.core.rename_meeting_speaker(note_id, default_label, display_name) {
-                            Ok(_) => self.sync_meetings_ui(),
-                            Err(e) => self.push_storage_warning(format!("Could not rename speaker: {e}")),
+                        match self.core.rename_meeting_speaker(note_id, default_label.clone(), clean) {
+                            Ok(true) => {
+                                self.sync_meetings_ui();
+                                if let Some((prev_name, has_summary)) = prev_info {
+                                    self.meeting_ui.undo_speaker_rename =
+                                        Some((note_id, default_label, prev_name));
+                                    if has_summary {
+                                        self.toast("Speaker renamed. Check the summary before sharing.");
+                                    }
+                                }
+                            }
+                            Ok(false) => {
+                                self.sync_meetings_ui();
+                            }
+                            Err(e) => {
+                                self.sync_meetings_ui();
+                                self.push_storage_warning(format!("Could not rename speaker: {e}"));
+                            }
                         }
                     }
                     self.meeting_ui.renaming_speaker = None;
+                }
+                UiAction::MeetingUndoSpeakerRename => {
+                    if let Some((note_id, default_label, prev_name)) =
+                        self.meeting_ui.undo_speaker_rename.clone()
+                    {
+                        let restore = prev_name.unwrap_or_default();
+                        #[cfg(test)]
+                        let has_test_disk = self.core.test_meetings_path.lock().unwrap().is_some();
+                        #[cfg(not(test))]
+                        let has_test_disk = false;
+                        if self.preview() && !has_test_disk {
+                            if let Some(note) = self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id) {
+                                if restore.is_empty() {
+                                    note.speaker_names.remove(&default_label);
+                                } else {
+                                    note.speaker_names.insert(default_label, restore);
+                                }
+                            }
+                            self.meeting_ui.undo_speaker_rename = None;
+                            self.toast("Restored previous speaker name");
+                        } else {
+                            match self.core.rename_meeting_speaker(note_id, default_label, restore) {
+                                Ok(_) => {
+                                    self.sync_meetings_ui();
+                                    self.meeting_ui.undo_speaker_rename = None;
+                                    self.toast("Restored previous speaker name");
+                                }
+                                Err(e) => {
+                                    self.sync_meetings_ui();
+                                    self.push_storage_warning(format!("Could not undo speaker rename: {e}"));
+                                }
+                            }
+                        }
+                    }
                 }
                 UiAction::MeetingRunSkill { note_id, skill_id } => {
                     let note = self
@@ -7109,6 +7315,25 @@ impl DraftrApp {
                         }
                         self.meeting_ui.skill_error = None;
                         self.meeting_ui.skill_note_id = Some(note_id);
+                        let included_notes: Vec<crate::meeting::MeetingNote> = if skill.multi_meeting {
+                            let mut multi = vec![note.clone()];
+                            for other in &self.meeting_ui.notes {
+                                if other.id != note.id {
+                                    multi.push(other.clone());
+                                }
+                                if multi.len() >= 10 {
+                                    break;
+                                }
+                            }
+                            multi
+                        } else {
+                            vec![note.clone()]
+                        };
+                        self.meeting_ui.skill_source_incomplete =
+                            included_notes.iter().any(|n| n.incomplete);
+                        self.meeting_ui.skill_source_unreviewed_speakers = included_notes
+                            .iter()
+                            .any(meeting_qa::note_has_unreviewed_remote_speakers);
                         if self.preview() {
                             self.meeting_ui.skill_running = false;
                             self.meeting_ui.skill_output = Some((
@@ -7117,19 +7342,9 @@ impl DraftrApp {
                             ));
                         } else {
                             let prompt = if skill.multi_meeting {
-                                let mut multi: Vec<crate::meeting::MeetingNote> = Vec::new();
-                                multi.push(note.clone());
-                                for other in &self.meeting_ui.notes {
-                                    if other.id != note.id {
-                                        multi.push(other.clone());
-                                    }
-                                    if multi.len() >= 10 {
-                                        break;
-                                    }
-                                }
                                 meeting_qa::build_multi_meeting_skill_prompt(
                                     &skill,
-                                    &multi,
+                                    &included_notes,
                                     meeting_qa::MAX_QA_CONTEXT_CHARS,
                                 )
                             } else {
@@ -10277,8 +10492,7 @@ impl DraftrApp {
         }
         if esc {
             if self.tour_state.active {
-                self.tour_state.skip();
-                self.tour_registry.clear_reveal();
+                self.close_tour_and_restore_focus(ctx, false);
             } else if self.mic_quiz.open {
                 self.mic_quiz.close();
                 self.stop_mic_quiz_monitor();
@@ -10316,9 +10530,39 @@ impl DraftrApp {
             } else if narrative_esc_active {
                 self.cancel_narrative_job();
             } else if voice_modal_open && !popup_open {
+                let was_screen_assistant = self.settings_ui.screen_assistant_open;
+                let prev_voice_modal = self.settings_ui.voice_modal;
+                self.core.stop_tts();
+                self.settings_ui.voice_preview_active = None;
                 self.settings_ui.voice_modal = 0;
                 self.settings_ui.screen_assistant_open = false;
                 self.settings_ui.zonos_paths_open = false;
+                let opener_key = if was_screen_assistant {
+                    egui::Id::new("screen_assistant_opener_id")
+                } else {
+                    egui::Id::new("voice_modal_opener_id")
+                };
+                let fallback_key = if was_screen_assistant {
+                    egui::Id::new(ui::SCREEN_ASSISTANT_OPEN_BTN_ID)
+                } else if prev_voice_modal == 1 {
+                    egui::Id::new(ui::VOICE_REC_CHANGE_BTN_ID)
+                } else {
+                    egui::Id::new(ui::AI_MODEL_CHANGE_BTN_ID)
+                };
+                let restore_id = ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("screen_assistant_was_open"), false);
+                    d.insert_temp(egui::Id::new("screen_assistant_focus_pending"), false);
+                    d.insert_temp(egui::Id::new("voice_modal_prev_kind"), 0u8);
+                    let stored = d.get_temp::<egui::Id>(opener_key);
+                    d.remove::<egui::Id>(opener_key);
+                    stored.or_else(|| d.get_temp::<egui::Id>(fallback_key))
+                });
+                if let Some(id) = restore_id {
+                    if id == egui::Id::new(ui::SETTINGS_SEARCH_ID) {
+                        self.settings_ui.compact_search_open = true;
+                    }
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
             } else if compact_settings_nav_open && !popup_open {
                 self.settings_ui.compact_nav_open = false;
             } else if settings_confirm_clear_open {
@@ -11016,6 +11260,9 @@ impl DraftrApp {
             }
         };
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label));
+        if active {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("active_nav_focus_id"), resp.id));
+        }
         self.tour_registry.track(page.tour_target_id(), &resp);
         if resp.clicked() {
             actions.push(page.shell_action());
@@ -11246,6 +11493,9 @@ impl DraftrApp {
                                                 font_size,
                                                 if narrow { 7.0 } else { btn_pad_x },
                                             );
+                                            if self.page == pg {
+                                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("active_nav_focus_id"), resp.id));
+                                            }
                                             if resp.clicked() {
                                                 actions.push(UiAction::GoPage(pg));
                                             }
@@ -11306,6 +11556,7 @@ impl DraftrApp {
                     .inner_margin(Margin::same(16)),
             )
             .show(ctx, |ui| {
+                ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
                 let inner_w = (win_w - 32.0).max(240.0);
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
@@ -12575,6 +12826,7 @@ impl DraftrApp {
                     .rect_filled(r, CornerRadius::ZERO, p.spotlight_scrim());
             });
         let mut start_tour = false;
+        let mut launched_spotlight = false;
         let modal = egui::Window::new("What's new in Draftr")
             .id(egui::Id::new("draftr_whats_new_modal"))
             .title_bar(false).collapsible(false).resizable(false)
@@ -12708,6 +12960,7 @@ impl DraftrApp {
                             Target::Feature(_) => {
                                 if let Some(step) = feature {
                                     actions.push(UiAction::ShowReleaseFeature(entry.version, step));
+                                    launched_spotlight = true;
                                 }
                             }
                             Target::InsightsOverview => {
@@ -12765,13 +13018,15 @@ impl DraftrApp {
             actions.push(UiAction::WhatsNewStartWalkthrough);
         } else if dismiss {
             self.dismiss_whats_new();
-            if let Some(id) = ctx.data_mut(|d| {
-                let key = egui::Id::new("whats_new_opener_id");
-                let id = d.get_temp::<egui::Id>(key);
-                d.remove::<egui::Id>(key);
-                id
-            }) {
-                ctx.memory_mut(|m| m.request_focus(id));
+            if !launched_spotlight {
+                if let Some(id) = ctx.data_mut(|d| {
+                    let key = egui::Id::new("whats_new_opener_id");
+                    let id = d.get_temp::<egui::Id>(key);
+                    d.remove::<egui::Id>(key);
+                    id
+                }) {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
             }
         }
     }
@@ -12787,6 +13042,8 @@ impl DraftrApp {
             match &self.snap.engine {
                 EngineState::Loading => ("Loading", p.amber),
                 EngineState::Unavailable(_) => ("Offline", p.rec),
+                EngineState::Ready(_) if self.mics.is_empty() => ("No mic", p.amber),
+                EngineState::Ready(_) if self.active_mic_missing() => ("Mic offline", p.amber),
                 EngineState::Ready(_) => ("Ready", p.green),
             }
         }
@@ -12886,6 +13143,9 @@ impl DraftrApp {
                                                                     nav.btn_pad_x,
                                                                 );
                                                                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label));
+                                                                if active {
+                                                                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("active_nav_focus_id"), resp.id));
+                                                                }
                                                                 self.tour_registry.track(pg.tour_target_id(), &resp);
                                                                 if resp.clicked() {
                                                                     actions.push(pg.shell_action());
@@ -12903,6 +13163,9 @@ impl DraftrApp {
                                                                 nav.btn_pad_x,
                                                             );
                                                             more_anchor_rect = Some(more_resp.rect);
+                                                            if more_active {
+                                                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("active_nav_focus_id"), more_resp.id));
+                                                            }
                                                             if more_resp.clicked() {
                                                                 self.desk_more_open = !self.desk_more_open;
                                                             }
@@ -13350,6 +13613,9 @@ impl DraftrApp {
                                     false,
                                 );
                                 self.tour_registry.track(pg.tour_target_id(), &resp);
+                                if active {
+                                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("active_nav_focus_id"), resp.id));
+                                }
                                 if resp.clicked() {
                                     self.compact_more_open = false;
                                     actions.push(pg.shell_action());
@@ -13366,6 +13632,9 @@ impl DraftrApp {
                                 more_active,
                                 !self.dictionary.suggestions.is_empty(),
                             );
+                            if more_active {
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("active_nav_focus_id"), more_resp.id));
+                            }
                             if more_resp.clicked() {
                                 self.compact_more_open = !self.compact_more_open;
                             }
@@ -13991,12 +14260,26 @@ impl DraftrApp {
         }
 
         // Navigation behind the guide must never leave a spotlight on an
-        // unrelated page or settings section. TourNext sets the new location.
-        if self.tour_state.active && self.tour_state.location.is_some_and(|(page, section)| {
-            self.page != page || section.is_some_and(|s| s != self.settings_ui.section)
-        }) {
+        // unrelated page, settings section, or sub-view. TourNext sets the new location.
+        let subview_changed = self.tour_subview_sig.is_some_and(|sig| {
+            sig != (
+                self.settings_ui.screen_assistant_open,
+                self.settings_ui.voice_modal,
+                self.insights_ui.tab,
+                std::mem::discriminant(&self.dictate_ui.active_drawer),
+            )
+        });
+        if self.tour_state.active
+            && (subview_changed
+                || self.tour_state.location.is_some_and(|(page, section)| {
+                    self.page != page || section.is_some_and(|s| s != self.settings_ui.section)
+                }))
+        {
             self.tour_state.skip();
             self.tour_registry.clear_reveal();
+            self.tour_subview_sig = None;
+            self.tour_opener_id = None;
+            self.tour_opener_origin = None;
         }
         if self.tour_state.active {
             let can_load_lab_sample = !self.settings.dictation_only
@@ -14543,18 +14826,20 @@ impl DraftrApp {
                 } else {
                     note.title.trim()
                 };
+                let prefix = if note.incomplete { "[Incomplete] " } else { "" };
                 cmds.push((
                     "Meeting",
-                    format!("Open {title} — {}", palette_clip(&note.summary, 48)),
+                    format!("Open {prefix}{title} — {}", palette_clip(&note.summary, 48)),
                     PCmd::JumpMeeting(note.id),
                 ));
             }
             for note in self.scratchpad.sorted_notes(None, "").into_iter().take(50) {
                 let preview = palette_clip(&note.body, 48);
+                let prefix = if note.incomplete { "[Incomplete] " } else { "" };
                 let label = if preview.is_empty() {
-                    note.display_title().to_owned()
+                    format!("{prefix}{}", note.display_title())
                 } else {
-                    format!("{} — {preview}", note.display_title())
+                    format!("{prefix}{} — {preview}", note.display_title())
                 };
                 cmds.push(("Note", format!("Open {label}"), PCmd::JumpScratchNote(note.id)));
             }
@@ -14652,6 +14937,8 @@ impl DraftrApp {
             .default_width(palette_w)
             .min_width(palette_w)
             .max_width(palette_w)
+            .default_height((scroll_h + 72.0).max(180.0))
+            .max_height((screen.height() - top_off - 24.0).max(200.0))
             .frame(
                 Frame::default()
                     .fill(p.surface)
@@ -15045,10 +15332,16 @@ impl DraftrApp {
         self.sync_retained_ids();
         let mut items = Vec::with_capacity(lantern::MAX_RECOVERY_STACK);
         for (idx, (text, reason)) in self.retained.iter().enumerate().rev() {
+            let id = self.retained_ids[idx];
+            // Keep the floating missed-delivery Lantern stack focused on undelivered dictations
+            // so a displaced Rewrite draft (reachable via Rewrite/Home Kept) never crowds them out.
+            if self.transforms_ui.previous_draft == Some(id) {
+                continue;
+            }
             if !text.trim().is_empty() {
                 items.push(lantern::RecoveryItem {
-                    id: self.retained_ids[idx],
-                    label: format!("{} · {reason}", ui::kept_label(self.retained_ids[idx])),
+                    id,
+                    label: format!("{} · {reason}", ui::kept_label(id)),
                     text: text.clone(),
                 });
                 if items.len() >= lantern::MAX_RECOVERY_STACK {
@@ -15178,7 +15471,36 @@ impl DraftrApp {
     }
 
     fn move_kept(&mut self, id: u64) {
+        self.move_kept_with_ctx(None, id);
+    }
+
+    fn move_kept_with_ctx(&mut self, ctx: Option<&egui::Context>, id: u64) {
         if self.settings.dictation_only {
+            return;
+        }
+        if self.transforms_ui.previous_draft == Some(id) {
+            if let Some(ctx) = ctx {
+                self.return_to_draft(ctx, id);
+            } else if self.can_switch_rewrite_draft() {
+                if let Some((RetainedSource::App(idx), _)) = self.resolve_recovery_stack_id(id) {
+                    if let Some((text, _)) = self.remove_retained_at(idx) {
+                        let previous = std::mem::replace(&mut self.transforms_ui.input_text, text);
+                        self.transforms_ui.previous_draft = None;
+                        if !previous.trim().is_empty() && previous != self.transforms_ui.input_text {
+                            self.retained.push((previous, "Kept when you returned to the previous draft.".into()));
+                            self.sync_retained_ids();
+                            self.transforms_ui.previous_draft = self.retained_ids.last().copied();
+                        }
+                        self.transforms_ui.editor.replace_draft();
+                        self.switch_page(Page::Transforms);
+                        self.toast("Previous draft restored");
+                    }
+                }
+            }
+            self.hide_lantern_reply_without_deleting_retained();
+            if !self.preview() {
+                winput::show_window(self.hwnd);
+            }
             return;
         }
         if self.workspace.busy() || self.active_lab_job.is_some() {
@@ -15354,7 +15676,7 @@ impl DraftrApp {
                 },
             );
             ctx.request_repaint_after(self.lantern.repaint_delay(false));
-            self.handle_recovery_stack_action(action);
+            self.handle_recovery_stack_action_with_ctx(Some(ctx), action);
         } else {
             let card = lantern::Card {
                 generation: snap.generation,
@@ -15377,10 +15699,18 @@ impl DraftrApp {
     }
 
     fn handle_recovery_stack_action(&mut self, action: lantern::RecoveryAction) {
+        self.handle_recovery_stack_action_with_ctx(None, action);
+    }
+
+    fn handle_recovery_stack_action_with_ctx(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        action: lantern::RecoveryAction,
+    ) {
         match action {
             lantern::RecoveryAction::None => {}
             lantern::RecoveryAction::Copy(id) => self.copy_kept(id),
-            lantern::RecoveryAction::SendToLab(id) => self.move_kept(id),
+            lantern::RecoveryAction::SendToLab(id) => self.move_kept_with_ctx(ctx, id),
             lantern::RecoveryAction::Dismiss(id) => self.review_kept(true, Some(id)),
             lantern::RecoveryAction::Review => self.review_kept(true, None),
             lantern::RecoveryAction::ResolveClipboard => self.review_kept(false, None),
@@ -17349,6 +17679,13 @@ fn sync_meeting_ui_from_core(
         })) {
             meeting_ui.undo_speaker = None;
         }
+        if meeting_ui
+            .undo_speaker_rename
+            .as_ref()
+            .is_some_and(|(note_id, _, _)| !notes.iter().any(|n| n.id == *note_id))
+        {
+            meeting_ui.undo_speaker_rename = None;
+        }
         meeting_ui.notes = notes;
         *last_notes_ver = Some(snap.notes_ver);
     }
@@ -17831,6 +18168,9 @@ mod close_policy_tests {
             compact_more_open: false,
             tour_state: crate::tour::TourState::default(),
             tour_registry: crate::tour::TourRegistry::new(),
+            tour_opener_id: None,
+            tour_opener_origin: None,
+            tour_subview_sig: None,
             checklist: crate::tour::SetupChecklist::default(),
             mic_quiz: crate::tour::MicQuizState::default(),
             mic_quiz_monitor: None,
@@ -17858,7 +18198,7 @@ mod close_policy_tests {
             models_refreshing: false,
             was_voice_ai_open: false,
             was_voice_modal_2_open: false,
-            mics: Vec::new(),
+            mics: vec!["Default Microphone".into()],
             ui_check: None,
             ui_check_step_idx: 0,
             screenshot: None,
@@ -28212,6 +28552,726 @@ mod close_policy_tests {
             app.unified_tasks.iter().any(|t| t.text.contains("Synced task despite corrupt meetings")),
             "unified_tasks must still refresh even when meetings.json fails to parse"
         );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn milestone2_native_shell_first_minute_practice_nomic_and_tour_keyboard_return() {
+        use super::{Page, UiAction};
+        use eframe::egui::{self, Event, Pos2, Rect, vec2};
+
+        let path = test_profile("m2-shell");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        app.settings.dictation_only = false;
+        app.settings.mode_chosen = false;
+        app.saved.mode_chosen = false;
+        app.show_mode_picker = true;
+        app.show_whats_new = false;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        super::install_fonts(&ctx);
+
+        let run_shell = |app: &mut super::DraftrApp, size: egui::Vec2, events: Vec<Event>| {
+            let palette = app.settings.theme.palette();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.tour_registry.begin_frame();
+                    app.shortcuts(ctx);
+                    let actions = app.render_shell(ctx, &palette);
+                    app.handle_actions(ctx, actions);
+                },
+            )
+        };
+        let collect_texts = |out: &egui::FullOutput| -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => {
+                        out.push((t.galley.text().to_owned(), Rect::from_min_size(t.pos, t.galley.size())));
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut v = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut v);
+            }
+            v
+        };
+
+        // 1. Fresh profile Mode Picker renders without What's New colliding and persists chosen mode.
+        let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        let out = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        let texts = collect_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Choose your Draftr mode"));
+        assert!(!app.show_whats_new);
+        let _ = run_shell(
+            &mut app,
+            vec2(960.0, 720.0),
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!app.show_mode_picker && app.settings.mode_chosen && !app.settings.dictation_only);
+        let m2_settings_path = path.join("settings.json");
+        let mut pre_choice_saved = crate::storage::Settings {
+            mode_chosen: false,
+            ..app.saved.clone()
+        };
+        super::persist_settings_rmw_at(&m2_settings_path, &mut app.settings, &mut pre_choice_saved).unwrap();
+        assert!(crate::storage::load_settings_from_strict(&m2_settings_path).unwrap().mode_chosen);
+
+        // 2. Local practice Discard keeps History untouched; Finish records voice_test honestly.
+        app.handle_actions(&ctx, vec![UiAction::StartDictation]);
+        app.handle_actions(&ctx, vec![UiAction::CancelDictation]);
+        assert!(app.history.is_empty(), "Discarding a voice test must not add a History row");
+        app.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest;
+        app.settings.dictation_only = true;
+        let out_do = run_shell(&mut app, vec2(480.0, 760.0), vec![]);
+        let do_joined: String = collect_texts(&out_do).into_iter().map(|(t, _)| t).collect::<Vec<_>>().join("\n");
+        assert!(
+            do_joined.contains("Recent on Home") && !do_joined.contains("Finish saves to History"),
+            "Dictation Only Home copy must direct practice to Recent on Home, not History"
+        );
+        assert!(
+            !do_joined.contains("Your words stay right here."),
+            "Voice test monitor placeholder must honestly reflect local persistence"
+        );
+        app.core.emit(crate::engine::UiEvent::History(crate::storage::HistoryEntry {
+            when: "2026-12-13 09:10".into(),
+            app_name: "Voice test".into(),
+            raw: "Testing one two".into(),
+            cleaned: "Testing one two.".into(),
+            outcome: "voice test".into(),
+            ..Default::default()
+        }));
+        app.drain_events();
+        assert_eq!(app.history.len(), 1, "Finished voice test must record one local row");
+        assert_eq!(app.history[0].outcome, "voice test");
+        app.settings.dictation_only = false;
+
+        // 3. No-microphone & disconnected saved-microphone states across Desk and Compact.
+        app.mics.clear();
+        app.dictate_ui.active_drawer = crate::ui::HomeDrawer::None;
+        let out_nomic = run_shell(&mut app, vec2(480.0, 760.0), vec![]);
+        let nomic_joined: String = collect_texts(&out_nomic).into_iter().map(|(t, _)| t).collect::<Vec<_>>().join("\n");
+        assert!(nomic_joined.contains("No microphone found"), "Empty mics must show No microphone found");
+        assert!(nomic_joined.contains("Open General Settings"), "No-mic state must offer General Settings recovery");
+        assert!(nomic_joined.contains("Refresh mics"), "No-mic state must offer Refresh mics");
+        assert!(!nomic_joined.contains("Ready when you are"), "No-mic state must not falsely claim Ready");
+        assert_eq!(app.shell_status_badge(&app.settings.theme.palette()).0, "No mic");
+        app.handle_actions(&ctx, vec![UiAction::StartDictation]);
+        assert_eq!(app.dictate_ui.active_drawer, crate::ui::HomeDrawer::None, "Failed no-mic StartDictation must not open VoiceTest drawer");
+        assert!(app.snap.recording_error.contains("No microphone found"));
+
+        app.handle_actions(&ctx, vec![UiAction::RefreshMics]);
+        assert!(!app.mics.is_empty(), "RefreshMics in preview must restore simulated mic");
+        assert!(app.snap.recording_error.is_empty(), "Restoring mic must clear prior no-mic error");
+
+        app.settings.microphone = "Disconnected USB Mic".into();
+        let out_disc = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        let disc_joined: String = collect_texts(&out_disc).into_iter().map(|(t, _)| t).collect::<Vec<_>>().join("\n");
+        assert!(disc_joined.contains("Selected microphone unavailable"));
+        assert_eq!(app.shell_status_badge(&app.settings.theme.palette()).0, "Mic offline");
+        app.settings.microphone.clear();
+
+        // 4. Guided tour keyboard focus placement, real Esc cross-page focus return, and sub-view auto-dismiss.
+        app.switch_page(Page::Help);
+        let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        let help_nav_id = ctx
+            .data(|d| d.get_temp::<egui::Id>(egui::Id::new("active_nav_focus_id")))
+            .expect("Help page active nav button ID must be tracked");
+        ctx.memory_mut(|m| m.request_focus(help_nav_id));
+        let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        app.handle_actions(&ctx, vec![UiAction::TourStart]);
+        assert!(app.tour_state.active);
+        assert_eq!(app.page, Page::Dictate);
+        let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        let primary_id = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new(crate::ui::TOUR_PRIMARY_BTN_ID)));
+        assert!(primary_id.is_some(), "Tour overlay must register primary button focus id");
+        assert_eq!(ctx.memory(|m| m.focused()), primary_id, "Tour open must place keyboard focus on primary callout button");
+        // Real Esc key dismisses tour, returns to Help origin, and keeps focus on the real opener across the next frame.
+        let _ = run_shell(
+            &mut app,
+            vec2(960.0, 720.0),
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        assert!(!app.tour_state.active);
+        assert_eq!(app.page, Page::Help, "Esc dismissing cross-page tour must return to opener page");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(help_nav_id),
+            "Closing tour via Esc must keep real keyboard focus on opener across subsequent frames"
+        );
+
+        // Sub-view change on the same page/section cleanly ends spotlight without leaving a stranded scrim.
+        app.handle_actions(&ctx, vec![UiAction::TourSpotlight("settings.hotkey".into())]);
+        assert!(app.tour_state.active);
+        let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        app.settings_ui.screen_assistant_open = true;
+        let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        assert!(!app.tour_state.active, "Changing same-page sub-view must cleanly dismiss active spotlight");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn milestone3_native_shell_reopen_incomplete_disclosures_speaker_undo_and_blocked_write() {
+        use super::{Page, UiAction};
+        use crate::meeting::{MeetingNote, Speaker, TranscriptSegment};
+        use eframe::egui::{self, Pos2, Rect, vec2};
+
+        let path = test_profile("m3-shell");
+        let incomplete_note = MeetingNote {
+            id: 301,
+            ts: "2026-12-13 10:00".into(),
+            title: "Canceled Import".into(),
+            duration_secs: 229,
+            transcript: "Partial transcript line.".into(),
+            incomplete: true,
+            segments: vec![TranscriptSegment {
+                speaker: Speaker::SystemAudio,
+                speaker_id: Some(1),
+                start_ms: 5_000,
+                end_ms: 12_000,
+                text: "Ship on Tuesday.".into(),
+            }],
+            summary: "Team plans to ship on Tuesday.".into(),
+            action_items: vec!["Confirm Tuesday slot".into()],
+            ..Default::default()
+        };
+        let legacy_note = MeetingNote {
+            id: 302,
+            ts: "2026-12-13 11:00".into(),
+            title: "Complete Legacy Note".into(),
+            duration_secs: 60,
+            transcript: "Everything finished.".into(),
+            incomplete: false,
+            summary: "All complete.".into(),
+            ..Default::default()
+        };
+        crate::meeting::save_meetings_to(&path.join("meetings.json"), &[incomplete_note.clone(), legacy_note.clone()])
+            .unwrap();
+
+        // Reopen in a fresh DraftrApp shell (Desk + Compact 480x760).
+        let mut app = make_test_app_on_page(&path, Page::Meetings);
+        app.settings.dictation_only = false;
+        let loaded = crate::meeting::load_meetings_from(&path.join("meetings.json"));
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded[0].incomplete && !loaded[1].incomplete);
+        app.meeting_ui.notes = loaded;
+        app.meeting_ui.selected_meeting_id = Some(301);
+        app.meeting_ui.ask_drawer_open = true;
+        let passages = crate::meeting_qa::retrieve_passages(&app.meeting_ui.notes, "Tuesday", 4);
+        assert!(passages.iter().any(|p| p.incomplete && p.unreviewed_speakers));
+        let fallback_ans = crate::meeting_qa::extractive_fallback_answer("Tuesday", &passages);
+        assert!(fallback_ans.contains("incomplete"), "Offline cited answer must disclose incomplete source");
+        app.meeting_qa = crate::engine::MeetingQaState {
+            version: 1,
+            running: false,
+            meeting_id: None,
+            question: "When do we ship?".into(),
+            answer: "Team plans to ship on Tuesday [00:05].".into(),
+            citations: crate::meeting_qa::parse_timestamp_citations("Team plans to ship on Tuesday [00:05]."),
+            passages,
+            used_llm: true,
+            error: None,
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        super::install_fonts(&ctx);
+        let run_shell = |app: &mut super::DraftrApp, size: egui::Vec2| {
+            let palette = app.settings.theme.palette();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.tour_registry.begin_frame();
+                    let actions = app.render_shell(ctx, &palette);
+                    app.handle_actions(ctx, actions);
+                },
+            )
+        };
+        let collect_texts = |out: &egui::FullOutput| -> String {
+            fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut v = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut v);
+            }
+            v.join("\n")
+        };
+
+        // Desk & Compact both surface Incomplete list badge + Ask drawer review warning + Copy answer.
+        for size in [vec2(1140.0, 860.0), vec2(480.0, 760.0)] {
+            app.meeting_ui.compact_detail_open = false;
+            let list_text = collect_texts(&run_shell(&mut app, size));
+            assert!(list_text.contains("Incomplete"), "Meetings list must badge incomplete note at {size:?}");
+        }
+        let desk_text = collect_texts(&run_shell(&mut app, vec2(1140.0, 860.0)));
+        assert!(desk_text.contains("Review:"), "Ask drawer must render amber review strip for incomplete cited answer");
+        assert!(desk_text.contains("Copy answer"), "Ask drawer must expose Copy answer with disclosure");
+
+        // Multi-meeting skill starting from COMPLETE note 302 still detects incomplete note 301.
+        app.meeting_ui.selected_meeting_id = Some(302);
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::MeetingRunSkill {
+                note_id: 302,
+                skill_id: "weekly-recap".into(),
+            }],
+        );
+        assert!(app.meeting_ui.skill_source_incomplete, "Multi-meeting skill must flag incomplete sibling meeting");
+        assert!(app.meeting_ui.skill_source_unreviewed_speakers, "Multi-meeting skill must flag unreviewed remote speakers");
+
+        // Ctrl+K marks incomplete meetings and incomplete Scratchpad notes.
+        let note_id = app
+            .scratchpad
+            .try_create_note("Partial Scratch", "Cut short text", None, "file_import", 1_700_000_000)
+            .unwrap()
+            .id;
+        app.scratchpad.get_mut(note_id).unwrap().incomplete = true;
+        let palette_cmds = app.build_palette_commands();
+        assert!(palette_cmds.iter().any(|(k, l, _)| *k == "Meeting" && l.contains("[Incomplete] Canceled Import")));
+        assert!(palette_cmds.iter().any(|(k, l, _)| *k == "Note" && l.contains("[Incomplete] Partial Scratch")));
+
+        // ScratchpadRunTransform preserves INCOMPLETE_WARNING on incomplete Scratchpad notes.
+        app.page = Page::Scratchpad;
+        app.transforms_ui.input_text.clear();
+        let recipe_id = app.transforms.recipes[0].id.clone();
+        app.request_scratchpad_transform(&ctx, note_id, recipe_id);
+        assert!(
+            app.transforms_ui.input_text.contains(crate::file_import::INCOMPLETE_WARNING),
+            "ScratchpadRunTransform must disclose incomplete warning on partial notes"
+        );
+
+        // Global speaker rename warns about summary staleness and supports 1-step Undo.
+        app.page = Page::Meetings;
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::MeetingRenameSpeaker {
+                note_id: 301,
+                default_label: "Speaker 1".into(),
+                display_name: "Priya".into(),
+            }],
+        );
+        assert_eq!(
+            app.meeting_ui.notes[0].speaker_names.get("Speaker 1").map(String::as_str),
+            Some("Priya")
+        );
+        assert!(
+            app.toast.as_ref().is_some_and(|(m, _)| m.contains("Check the summary before sharing")),
+            "Global speaker rename on summarized meeting must warn about summary freshness"
+        );
+        assert!(app.meeting_ui.undo_speaker_rename.is_some());
+        app.handle_actions(&ctx, vec![UiAction::MeetingUndoSpeakerRename]);
+        assert!(app.meeting_ui.notes[0].speaker_names.get("Speaker 1").is_none());
+        assert!(app.meeting_ui.undo_speaker_rename.is_none());
+
+        // No-op global speaker rename must NOT overwrite Undo or fire staleness toast.
+        app.toast = None;
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::MeetingRenameSpeaker {
+                note_id: 301,
+                default_label: "Speaker 1".into(),
+                display_name: "".into(),
+            }],
+        );
+        assert!(app.meeting_ui.undo_speaker_rename.is_none());
+        assert!(app.toast.is_none(), "No-op speaker rename must not show staleness toast");
+
+        // Safe blocked-write failure (directory occupies meetings.json — zero drive-filling) keeps UI consistent & warns.
+        let blocked_path = test_profile("m3-blocked");
+        let mut live_app = make_test_app_on_page(&blocked_path, Page::Meetings);
+        live_app.settings.dictation_only = false;
+        {
+            let mut m = live_app.core.meeting.lock().unwrap();
+            m.notes = vec![incomplete_note.clone()];
+            m.notes_ver = m.notes_ver.wrapping_add(1);
+        }
+        let blocked_meetings = blocked_path.join("meetings.json");
+        std::fs::create_dir_all(&blocked_meetings).unwrap();
+        *live_app.core.test_meetings_path.lock().unwrap() = Some(blocked_meetings);
+        live_app.sync_meetings_ui();
+        live_app.handle_actions(
+            &ctx,
+            vec![UiAction::MeetingRenameSpeaker {
+                note_id: 301,
+                default_label: "Speaker 1".into(),
+                display_name: "ShouldRollback".into(),
+            }],
+        );
+        assert!(
+            live_app.meeting_ui.notes[0].speaker_names.get("Speaker 1").is_none(),
+            "Failed disk write must never leave optimistic speaker rename in UI"
+        );
+        assert!(
+            live_app.storage_warnings.iter().any(|w| w.contains("Could not rename speaker")),
+            "Failed speaker rename must record persistent storage warning"
+        );
+        live_app.file_import.transcript = "Retained partial import".into();
+        live_app.file_import.incomplete = true;
+        live_app.handle_actions(&ctx, vec![UiAction::SaveAudioImportToMeetings]);
+        assert_eq!(live_app.file_import.transcript, "Retained partial import");
+        assert!(
+            live_app
+                .storage_warnings
+                .iter()
+                .any(|w| w.contains("Could not save meeting") && !w.contains("sample mode")),
+            "Failed SaveAudioImportToMeetings must hit real blocked-disk error (not sample mode): {:?}",
+            live_app.storage_warnings
+        );
+
+        remove_test_profile(&path);
+        remove_test_profile(&blocked_path);
+    }
+
+    #[test]
+    fn milestone4_native_shell_keyboard_mouse_focus_undo_isolation_and_dictation_switch() {
+        use super::{Page, UiAction};
+        use crate::storage::HistoryEntry;
+        use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, vec2};
+
+        let path = test_profile("m4-shell");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        app.settings.dictation_only = false;
+        app.transforms_ui.input_text = "Earlier unfinished draft".into();
+        app.history = vec![HistoryEntry {
+            when: "2026-12-13 09:30".into(),
+            app_name: "Notepad".into(),
+            raw: "Move the review to Friday.".into(),
+            cleaned: "Move the review to Friday.".into(),
+            outcome: "paste confirmed".into(),
+            ..Default::default()
+        }];
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        super::install_fonts(&ctx);
+
+        let run_shell = |app: &mut super::DraftrApp, size: egui::Vec2, events: Vec<Event>| {
+            let palette = app.settings.theme.palette();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.tour_registry.begin_frame();
+                    app.shortcuts(ctx);
+                    let actions = app.render_shell(ctx, &palette);
+                    app.handle_actions(ctx, actions);
+                },
+            )
+        };
+
+        // 1. Home Recent exposes contextual AccessKit button labels (Desk & Compact).
+        for size in [vec2(1140.0, 860.0), vec2(480.0, 760.0)] {
+            let out = run_shell(&mut app, size, vec![]);
+            let upd = out.platform_output.accesskit_update.expect("accesskit update");
+            assert!(
+                upd.nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("To Writing: Move the review"))),
+                "Home Recent To Writing button must expose contextual Narrator/UIA label at {size:?}"
+            );
+            assert!(
+                upd.nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Copy: Move the review"))),
+                "Home Recent Copy button must expose contextual Narrator/UIA label at {size:?}"
+            );
+        }
+
+        // 2. Clicking real "To Writing" on Home Recent focuses TRANSFORMS_INPUT_ID and isolates real Ctrl+Z undo.
+        let edit_id = egui::Id::new(crate::ui::TRANSFORMS_INPUT_ID);
+        let out_home = run_shell(&mut app, vec2(1140.0, 860.0), vec![]);
+        let to_writing_pos = out_home
+            .shapes
+            .iter()
+            .find_map(|c| {
+                let egui::Shape::Text(t) = &c.shape else { return None };
+                let r = Rect::from_min_size(t.pos, t.galley.size());
+                (t.galley.text() == "To Writing" && c.clip_rect.contains_rect(r)).then(|| r.center())
+            })
+            .expect("To Writing button must be visible on Home Recent");
+        for pressed in [true, false] {
+            let _ = run_shell(
+                &mut app,
+                vec2(1140.0, 860.0),
+                vec![
+                    Event::PointerMoved(to_writing_pos),
+                    Event::PointerButton {
+                        pos: to_writing_pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.page, Page::Transforms);
+        assert_eq!(app.transforms_ui.input_text, "Move the review to Friday.");
+        let prev_id = app.transforms_ui.previous_draft.expect("previous draft kept");
+        let _ = run_shell(&mut app, vec2(1140.0, 860.0), vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(edit_id),
+            "Switching to a copied entry must land keyboard focus in Rewrite text editor"
+        );
+        // Type real text and press Ctrl+Z: undo must stay isolated to this copy and never leak previous draft.
+        let _ = run_shell(
+            &mut app,
+            vec2(1140.0, 860.0),
+            vec![Event::Text(" Edited copy.".into())],
+        );
+        let _ = run_shell(
+            &mut app,
+            vec2(1140.0, 860.0),
+            vec![Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+        );
+        assert!(
+            !app.transforms_ui.input_text.contains("Earlier unfinished draft"),
+            "Ctrl+Z in Rewrite text must never leak the replaced previous draft"
+        );
+        app.transforms_ui.input_text = "Move the review to Friday. Edited copy.".into();
+
+        // 3. In-app dictation (target_is_ours) lands in focused Rewrite editor without clobbering previous_draft,
+        //    and external missed delivery stays isolated in the Lantern stack.
+        let _ = run_shell(&mut app, vec2(1140.0, 860.0), vec![]);
+        app.update_focused_draftr_field(&ctx);
+        app.core.emit(crate::engine::UiEvent::ToWorkspace {
+            text: "Dictated addition.".into(),
+            draft: None,
+            app_label: None,
+            target_is_ours: true,
+        });
+        app.drain_events();
+        assert!(
+            app.transforms_ui.input_text.contains("Dictated addition."),
+            "In-app dictation while Rewrite text is focused must append to Rewrite text"
+        );
+        assert_eq!(app.transforms_ui.previous_draft, Some(prev_id));
+        app.transforms_ui.input_text = "Move the review to Friday. Edited copy.".into();
+
+        app.retained.push(("Missed Notepad sentence".into(), "Could not paste into Notepad.".into()));
+        let stack = app.recovery_stack_items();
+        assert_eq!(stack.len(), 1, "Displaced Rewrite draft must not crowd floating Lantern missed-delivery stack");
+        assert_eq!(stack[0].text, "Missed Notepad sentence");
+
+        // 4. MoveKept on previous_draft restores it to Rewrite text (NOT Prompt Lab), with focus on Rewrite editor.
+        app.lab_ui.draft = "Untouched Prompt Lab draft".into();
+        app.handle_actions(&ctx, vec![UiAction::MoveKept(prev_id)]);
+        assert_eq!(app.page, Page::Transforms, "MoveKept on previous Rewrite draft must return to Rewrite text");
+        assert_eq!(app.transforms_ui.input_text, "Earlier unfinished draft");
+        assert_eq!(app.lab_ui.draft, "Untouched Prompt Lab draft", "Prompt Lab draft must remain untouched");
+        let _ = run_shell(&mut app, vec2(1140.0, 860.0), vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
+
+        // 5. Return to previous draft via mouse click swaps back to edited copy and keeps focus in Rewrite editor.
+        let out_ret = run_shell(&mut app, vec2(480.0, 760.0), vec![]);
+        let ret_pos = out_ret
+            .shapes
+            .iter()
+            .find_map(|c| {
+                let egui::Shape::Text(t) = &c.shape else { return None };
+                let r = Rect::from_min_size(t.pos, t.galley.size());
+                (t.galley.text() == "Return to previous draft" && c.clip_rect.contains_rect(r))
+                    .then(|| r.center())
+            })
+            .expect("Return to previous draft must be visible at 480x760");
+        for pressed in [true, false] {
+            let _ = run_shell(
+                &mut app,
+                vec2(480.0, 760.0),
+                vec![
+                    Event::PointerMoved(ret_pos),
+                    Event::PointerButton {
+                        pos: ret_pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.transforms_ui.input_text, "Move the review to Friday. Edited copy.");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
+
+        // 6. Dictation Only hides Writing while keeping drafts preserved.
+        app.set_dictation_only(true);
+        assert_eq!(app.page, Page::Dictate);
+        assert_eq!(app.transforms_ui.input_text, "Move the review to Friday. Edited copy.");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn milestone5_native_shell_search_reverse_reload_focus_and_insights_recorded_fixes() {
+        use super::{Page, UiAction};
+        use crate::storage::HistoryEntry;
+        use crate::ui::{InsightsTab, SettingsSection};
+        use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, vec2};
+
+        let path = test_profile("m5-shell");
+        let mut app = make_test_app_on_page(&path, Page::Settings);
+        app.settings.dictation_only = false;
+        app.settings_ui.section = SettingsSection::General;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        super::install_fonts(&ctx);
+
+        let run_shell = |app: &mut super::DraftrApp, size: egui::Vec2, events: Vec<Event>| {
+            let palette = app.settings.theme.palette();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.tour_registry.begin_frame();
+                    app.shortcuts(ctx);
+                    let actions = app.render_shell(ctx, &palette);
+                    app.handle_actions(ctx, actions);
+                },
+            )
+        };
+
+        // 1. Desktop Settings section tabs expose named SelectableLabel nodes in AccessKit.
+        let out = run_shell(&mut app, vec2(1140.0, 860.0), vec![]);
+        let upd = out.platform_output.accesskit_update.expect("settings accesskit update");
+        for tab_name in ["General", "Voice & AI", "Appearance", "Prompt Lab", "System", "Integrations"] {
+            assert!(
+                upd.nodes.iter().any(|(_, n)| n.label() == Some(tab_name)),
+                "Desktop Settings tab {tab_name:?} must expose accessible name"
+            );
+        }
+
+        // 2. Search-opened drilldown Esc clears voice preview AND restores focus to Settings search box
+        //    across both Desk (1140x860) and Compact (480x760), even AFTER open frames rendered!
+        let search_id = egui::Id::new(crate::ui::SETTINGS_SEARCH_ID);
+        for (size, is_compact) in [(vec2(1140.0, 860.0), false), (vec2(480.0, 760.0), true)] {
+            app.settings_ui.section = SettingsSection::General;
+            app.settings_ui.screen_assistant_open = true;
+            app.settings_ui.compact_search_open = false;
+            app.settings_ui.voice_preview_active = Some("windows:test".into());
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("screen_assistant_opener_id"), search_id));
+            // Render an open frame first so screen_assistant_was_open becomes true (proves Esc doesn't get clobbered).
+            let _ = run_shell(&mut app, size, vec![]);
+            let _ = run_shell(
+                &mut app,
+                size,
+                vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            // Render a post-Esc frame to verify real rendered focus persistence.
+            let _ = run_shell(&mut app, size, vec![]);
+            assert!(!app.settings_ui.screen_assistant_open, "Esc must close Screen Assistant drilldown at {size:?}");
+            assert!(app.settings_ui.voice_preview_active.is_none(), "Esc must clear voice_preview_active at {size:?}");
+            if is_compact {
+                assert!(app.settings_ui.compact_search_open, "Compact return to SETTINGS_SEARCH_ID must reopen search input");
+            }
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(search_id),
+                "Esc must preserve focus on Settings search box across next frame at {size:?}"
+            );
+        }
+
+        // 3. Toggle & reverse a setting (auto_pause_media) persists to settings.json and syncs Core.
+        let settings_path = path.join("settings.json");
+        let orig = app.settings.auto_pause_media;
+        app.handle_actions(&ctx, vec![UiAction::SetAutoPauseMedia(!orig)]);
+        super::persist_settings_rmw_at(&settings_path, &mut app.settings, &mut app.saved).unwrap();
+        assert_eq!(
+            crate::storage::load_settings_from_strict(&settings_path).unwrap().auto_pause_media,
+            !orig
+        );
+        app.handle_actions(&ctx, vec![UiAction::SetAutoPauseMedia(orig)]);
+        super::persist_settings_rmw_at(&settings_path, &mut app.settings, &mut app.saved).unwrap();
+        assert_eq!(
+            crate::storage::load_settings_from_strict(&settings_path).unwrap().auto_pause_media,
+            orig
+        );
+        assert_eq!(app.core.settings.lock().unwrap().auto_pause_media, orig);
+
+        // 4. Insights Overview shows Recorded fixes (never speech accuracy) and drills cleanly to History & back.
+        app.history = vec![HistoryEntry {
+            when: "2026-12-13 09:45".into(),
+            app_name: "Notepad".into(),
+            raw: "helo world".into(),
+            cleaned: "hello world".into(),
+            outcome: "paste confirmed".into(),
+            ..Default::default()
+        }];
+        app.insights_dirty = true;
+        app.refresh_insights_cache();
+        app.switch_page(Page::Insights);
+        app.insights_ui.tab = InsightsTab::Overview;
+        let ins_out = run_shell(&mut app, vec2(1140.0, 860.0), vec![]);
+        let mut ins_texts = Vec::new();
+        fn walk_t(s: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|x| walk_t(x, out)),
+                _ => {}
+            }
+        }
+        for c in &ins_out.shapes {
+            walk_t(&c.shape, &mut ins_texts);
+        }
+        let ins_joined = ins_texts.join("\n");
+        assert!(ins_joined.contains("Recorded fixes"), "Insights must label metric honestly as Recorded fixes");
+        assert!(!ins_joined.contains("0 edits needed"), "Insights must never show misleading '0 edits needed'");
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::InsightsDrillHistory {
+                day: None,
+                category: None,
+                fixes_only: true,
+                query: None,
+            }],
+        );
+        assert_eq!(app.insights_ui.tab, InsightsTab::History);
+        assert!(app.history_ui.fixes_only);
+        app.handle_actions(&ctx, vec![UiAction::GoInsightsTab(InsightsTab::Overview)]);
+        assert_eq!(app.insights_ui.tab, InsightsTab::Overview);
+        assert!(!app.history_ui.fixes_only, "Returning to Overview must clear History drill-down");
 
         remove_test_profile(&path);
     }

@@ -1013,6 +1013,18 @@ fn tool_ask_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         })
         .collect();
 
+    let review_notice = meeting_qa::qa_review_notice(&passages).or_else(|| {
+        if passages.is_empty() && scoped.len() == 1 {
+            let note = &scoped[0];
+            meeting_qa::review_notice_for_flags(
+                note.incomplete,
+                meeting_qa::note_has_unreviewed_remote_speakers(note),
+            )
+        } else {
+            None
+        }
+    });
+
     let passage_rows: Vec<Value> = passages
         .iter()
         .map(|p| {
@@ -1024,6 +1036,8 @@ fn tool_ask_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
                 "speaker": p.speaker,
                 "score": p.score,
                 "text": p.text,
+                "incomplete": p.incomplete,
+                "unreviewed_speakers": p.unreviewed_speakers,
             })
         })
         .collect();
@@ -1033,6 +1047,7 @@ fn tool_ask_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         "scope_meeting_id": meeting_id,
         "mode": mode,
         "answer": answer,
+        "review_notice": review_notice,
         "citations": citations,
         "passages": passage_rows,
     }))
@@ -2062,7 +2077,7 @@ mod tests {
         .unwrap();
         assert!(m_full["transcript"].as_str().unwrap().contains("[02:05] You:"));
 
-        // 5. ask_meetings returns BM25 extractive fallback with [MM:SS] citations
+        // 5. ask_meetings returns BM25 extractive fallback with [MM:SS] citations and review disclosure
         let qa = execute_tool(
             &ctx,
             "ask_meetings",
@@ -2072,6 +2087,12 @@ mod tests {
         assert_eq!(qa["mode"], "extractive");
         assert!(qa["answer"].as_str().unwrap().contains("[02:05]"));
         assert!(!qa["citations"].as_array().unwrap().is_empty());
+        assert_eq!(qa["passages"][0]["incomplete"], true);
+        assert_eq!(qa["passages"][0]["unreviewed_speakers"], true);
+        let notice = qa["review_notice"].as_str().expect("review_notice present");
+        assert!(notice.contains("incomplete transcript"));
+        assert!(notice.contains("unreviewed remote speaker"));
+        assert!(qa["answer"].as_str().unwrap().contains(notice));
 
         // 6 & 7 & 8. scratchpad add + list + get, tasks add + list + toggle across all 3 sources
         let added_note = execute_tool(

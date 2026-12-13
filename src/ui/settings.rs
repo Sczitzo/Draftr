@@ -257,7 +257,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::PromptLab,
         title: "Allow paid cloud APIs",
         location: "Prompt Lab · Paid cloud APIs",
-        keywords: "cloud ai permission provider api key cost privacy internet online anthropic openai gemini",
+        keywords: "cloud ai permission provider api key cost privacy internet online anthropic openai gemini elevenlabs",
         dictation_only_ok: false,
         target: SettingsSearchTarget::Tab,
         target_key: "prompt_lab.cloud",
@@ -355,7 +355,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         section: SettingsSection::General,
         title: "Auto-learn dictionary edits",
-        location: "General · Experience",
+        location: "General · Behavior",
         keywords: "auto learn auto-learn dictionary edits spelling corrections suggestions",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
@@ -363,7 +363,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
 ];
 
-fn search_settings_entries(query_lower: &str, dictation_only: bool) -> Vec<SettingsSearchEntry> {
+fn normalize_settings_search_tokens(query_lower: &str) -> Vec<String> {
     let mut tokens = crate::ui::query_tokens(query_lower);
     // Restrict spelling aliases to navigation. A match never applies a setting.
     for token in &mut tokens {
@@ -376,6 +376,11 @@ fn search_settings_entries(query_lower: &str, dictation_only: bool) -> Vec<Setti
         };
         *token = canonical.into();
     }
+    tokens
+}
+
+fn search_settings_entries(query_lower: &str, dictation_only: bool) -> Vec<SettingsSearchEntry> {
+    let tokens = normalize_settings_search_tokens(query_lower);
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -395,6 +400,41 @@ fn search_settings_entries(query_lower: &str, dictation_only: bool) -> Vec<Setti
         .collect()
 }
 
+fn empty_search_hint(query: &str, dictation_only: bool) -> (String, bool) {
+    if dictation_only {
+        let query_lower = query.trim().to_lowercase();
+        let full_hits = search_settings_entries(&query_lower, false);
+        if !full_hits.is_empty() {
+            let tokens = normalize_settings_search_tokens(&query_lower);
+            let is_cloud_query = tokens.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "cloud" | "openai" | "gemini" | "claude" | "anthropic" | "elevenlabs"
+                )
+            });
+            let msg = if is_cloud_query
+                && full_hits
+                    .iter()
+                    .any(|e| e.section == SettingsSection::PromptLab)
+            {
+                "Cloud settings are in Full Workspace under Prompt Lab. Switch App mode in General · Behavior."
+                    .to_owned()
+            } else {
+                let first = &full_hits[0];
+                format!(
+                    "{} ({}) is available in Full Workspace. Switch App mode in General · Behavior.",
+                    first.title, first.location
+                )
+            };
+            return (msg, true);
+        }
+    }
+    (
+        "Try a different search term or clear the filter.".to_owned(),
+        false,
+    )
+}
+
 fn apply_settings_search_jump(
     ctx: &egui::Context,
     state: &mut SettingsUiState,
@@ -411,12 +451,24 @@ fn apply_settings_search_jump(
         SettingsSearchTarget::Tab => {}
         SettingsSearchTarget::ScreenAssistant => {
             state.screen_assistant_open = true;
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::new("screen_assistant_opener_id"),
+                    Id::new(crate::ui::SETTINGS_SEARCH_ID),
+                );
+            });
         }
         SettingsSearchTarget::VoiceModal { kind, ai_tab } => {
             state.voice_modal = kind;
             if let Some(tab) = ai_tab {
                 state.voice_ai_tab = tab;
             }
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::new("voice_modal_opener_id"),
+                    Id::new(crate::ui::SETTINGS_SEARCH_ID),
+                );
+            });
         }
         SettingsSearchTarget::FineTune => {
             state.style_ui.fine_tune_open = true;
@@ -514,6 +566,13 @@ fn active_drilldown_header(
     }
 }
 
+fn restore_settings_focus(ctx: &egui::Context, state: &mut SettingsUiState, id: Id) {
+    if id == Id::new(crate::ui::SETTINGS_SEARCH_ID) {
+        state.compact_search_open = true;
+    }
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 fn close_active_drilldown(
     ctx: &egui::Context,
     state: &mut SettingsUiState,
@@ -524,24 +583,35 @@ fn close_active_drilldown(
         state.screen_assistant_open = false;
         let opener = ctx.data_mut(|d| {
             d.insert_temp(Id::new("screen_assistant_was_open"), false);
-            let id = d.get_temp::<Id>(Id::new("screen_assistant_opener_id"));
+            d.insert_temp(Id::new("screen_assistant_focus_pending"), false);
+            let id = d
+                .get_temp::<Id>(Id::new("screen_assistant_opener_id"))
+                .or_else(|| d.get_temp::<Id>(Id::new(crate::ui::SCREEN_ASSISTANT_OPEN_BTN_ID)));
             d.remove::<Id>(Id::new("screen_assistant_opener_id"));
             id
         });
         if let Some(id) = opener {
-            ctx.memory_mut(|m| m.request_focus(id));
+            restore_settings_focus(ctx, state, id);
         }
     }
     if state.voice_modal != 0 {
+        let prev_kind = state.voice_modal;
         state.voice_modal = 0;
+        let fallback_key = if prev_kind == 1 {
+            Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID)
+        } else {
+            Id::new(crate::ui::AI_MODEL_CHANGE_BTN_ID)
+        };
         let opener = ctx.data_mut(|d| {
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
-            let id = d.get_temp::<Id>(Id::new("voice_modal_opener_id"));
+            let id = d
+                .get_temp::<Id>(Id::new("voice_modal_opener_id"))
+                .or_else(|| d.get_temp::<Id>(fallback_key));
             d.remove::<Id>(Id::new("voice_modal_opener_id"));
             id
         });
         if let Some(id) = opener {
-            ctx.memory_mut(|m| m.request_focus(id));
+            restore_settings_focus(ctx, state, id);
         }
     }
     if was_any_open && state.voice_preview_active.is_some() {
@@ -557,6 +627,7 @@ fn clear_drilldown_temp_state(ctx: &egui::Context, clear_voice: bool, clear_assi
         }
         if clear_assistant {
             d.insert_temp(Id::new("screen_assistant_was_open"), false);
+            d.insert_temp(Id::new("screen_assistant_focus_pending"), false);
             d.remove::<Id>(Id::new("screen_assistant_opener_id"));
         }
     });
@@ -611,8 +682,38 @@ fn render_compact_top_bar(
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if let Some((parent_lbl, title_lbl)) = drill {
                         let back_w = 104.0_f32;
-                        let (back_r, back_resp) =
-                            ui.allocate_exact_size(vec2(back_w, 34.0), Sense::click());
+                        let is_sa_drill = state.section == SettingsSection::General
+                            && state.screen_assistant_open
+                            && !view.settings.dictation_only;
+                        let (back_r, back_resp) = if is_sa_drill {
+                            ui.push_id(crate::ui::SCREEN_ASSISTANT_BACK_BTN_ID, |ui| {
+                                ui.allocate_exact_size(vec2(back_w, 34.0), Sense::click())
+                            })
+                            .inner
+                        } else {
+                            ui.allocate_exact_size(vec2(back_w, 34.0), Sense::click())
+                        };
+                        if is_sa_drill {
+                            let needs_focus = ui.ctx().data(|d| {
+                                !d.get_temp::<bool>(Id::new("screen_assistant_was_open"))
+                                    .unwrap_or(false)
+                                    || d.get_temp::<bool>(Id::new("screen_assistant_focus_pending"))
+                                        .unwrap_or(false)
+                            });
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    Id::new(crate::ui::SCREEN_ASSISTANT_BACK_BTN_ID),
+                                    back_resp.id,
+                                );
+                                if needs_focus {
+                                    d.insert_temp(Id::new("screen_assistant_was_open"), true);
+                                    d.insert_temp(Id::new("screen_assistant_focus_pending"), false);
+                                }
+                            });
+                            if needs_focus {
+                                back_resp.request_focus();
+                            }
+                        }
                         back_resp.widget_info(|| {
                             egui::WidgetInfo::labeled(
                                 egui::WidgetType::Button,
@@ -853,26 +954,35 @@ fn render_search_jump_results(
     state: &mut SettingsUiState,
     matches: &[SettingsSearchEntry],
     enter_submitted: bool,
+    dictation_only: bool,
 ) {
     let avail_w = ui.available_width().max(200.0);
     if matches.is_empty() {
+        let (hint_msg, offer_mode_link) = empty_search_hint(&state.filter, dictation_only);
         widgets::frame_titled(ui, p, "No matching settings", None, false, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new(if state.filter.trim().eq_ignore_ascii_case("cloud") {
-                        "Cloud settings are in Full Workspace under Prompt Lab. Switch modes in General."
-                    } else {
-                        "Try a different search term or clear the filter."
-                    })
-                        .size(13.0)
-                        .color(p.muted),
+                ui.add(
+                    egui::Label::new(RichText::new(&hint_msg).size(13.0).color(p.muted)).wrap(),
                 );
                 ui.add_space(8.0);
-                if widgets::secondary_btn(ui, p, "Clear filter", true).clicked() {
-                    state.filter.clear();
-                    state.compact_search_open = false;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if offer_mode_link
+                        && widgets::secondary_btn(ui, p, "Go to App mode", true).clicked()
+                    {
+                        if let Some(entry) = SETTINGS_SEARCH_INDEX
+                            .iter()
+                            .find(|e| e.target_key == "general.behavior")
+                        {
+                            apply_settings_search_jump(ui.ctx(), state, entry);
+                        }
+                    }
+                    if widgets::secondary_btn(ui, p, "Clear filter", true).clicked() {
+                        state.filter.clear();
+                        state.compact_search_open = false;
+                    }
+                });
                 ui.add_space(8.0);
             });
         });
@@ -997,13 +1107,20 @@ pub fn render_settings(
                 p,
                 &mut state.filter,
                 "Search settings…",
-                Some("draftr-settings-search"),
+                Some(crate::ui::SETTINGS_SEARCH_ID),
                 "Clear filter",
                 Some(avail_w),
             );
             ui.add_space(6.0);
             if !query.is_empty() {
-                render_search_jump_results(ui, p, state, &search_matches, enter_submitted);
+                render_search_jump_results(
+                    ui,
+                    p,
+                    state,
+                    &search_matches,
+                    enter_submitted,
+                    view.settings.dictation_only,
+                );
                 ui.add_space(8.0);
                 if search_matches.is_empty() {
                     return;
@@ -1027,7 +1144,7 @@ pub fn render_settings(
                     p,
                     &mut state.filter,
                     "Filter settings…",
-                    Some("draftr-settings-search"),
+                    Some(crate::ui::SETTINGS_SEARCH_ID),
                     "Clear filter",
                     Some(search_w),
                 );
@@ -1037,7 +1154,14 @@ pub fn render_settings(
 
         if !query.is_empty() {
             ui.add_space(8.0);
-            render_search_jump_results(ui, p, state, &search_matches, enter_submitted);
+            render_search_jump_results(
+                ui,
+                p,
+                state,
+                &search_matches,
+                enter_submitted,
+                view.settings.dictation_only,
+            );
             if search_matches.is_empty() {
                 ui.add_space(16.0);
                 return;
@@ -1133,6 +1257,14 @@ fn render_workbench_tab(
 ) -> bool {
     let desired = vec2(width, 32.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            active,
+            section.label(),
+        )
+    });
     let painter = ui.painter();
 
     let fill = if active {
@@ -2426,12 +2558,28 @@ fn render_desktop_breadcrumb(
     p: &Palette,
     parent_lbl: &str,
     title_lbl: &str,
+    back_id_salt: Option<&str>,
+    request_back_focus: bool,
 ) -> bool {
     let mut back_clicked = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let back_w = (parent_lbl.len() as f32 * 7.2 + 72.0).clamp(112.0, 180.0);
-        let (back_r, back_resp) = ui.allocate_exact_size(vec2(back_w, 30.0), Sense::click());
+        let (back_r, back_resp) = if let Some(salt) = back_id_salt {
+            ui.push_id(salt, |ui| {
+                ui.allocate_exact_size(vec2(back_w, 30.0), Sense::click())
+            })
+            .inner
+        } else {
+            ui.allocate_exact_size(vec2(back_w, 30.0), Sense::click())
+        };
+        if let Some(salt) = back_id_salt {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(Id::new(salt), back_resp.id));
+        }
+        if request_back_focus {
+            back_resp.request_focus();
+        }
         let label = format!("Back to {parent_lbl}");
         back_resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
@@ -2509,6 +2657,9 @@ fn render_screen_assistant_summary_card(
                 |ui| {
                     let btn = widgets::secondary_btn(ui, p, "Configure", true);
                     let btn_id = btn.id;
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(Id::new(crate::ui::SCREEN_ASSISTANT_OPEN_BTN_ID), btn_id);
+                    });
                     if btn
                         .on_hover_text("Open Screen Assistant hotkey, capture scope, AI engine, and voice controls")
                         .clicked()
@@ -2533,8 +2684,27 @@ fn render_general(
 ) {
     let avail_w = ui.available_width();
     let was_open_key = Id::new("screen_assistant_was_open");
+    let focus_pending_key = Id::new("screen_assistant_focus_pending");
     if !view.settings.dictation_only && state.screen_assistant_open {
-        ui.ctx().data_mut(|d| d.insert_temp(was_open_key, true));
+        let (was_open, focus_pending) = ui.ctx().data(|d| {
+            (
+                d.get_temp::<bool>(was_open_key).unwrap_or(false),
+                d.get_temp::<bool>(focus_pending_key).unwrap_or(false),
+            )
+        });
+        let compact = is_compact_settings_chrome(view, avail_w);
+        let request_back_focus = !was_open || focus_pending;
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(was_open_key, true);
+            if compact && !was_open {
+                d.insert_temp(focus_pending_key, true);
+            } else if !compact && request_back_focus {
+                d.insert_temp(focus_pending_key, false);
+            }
+        });
+        if compact && !was_open {
+            ui.ctx().request_repaint();
+        }
         let mut esc_closed = false;
         if !ui.ctx().memory(|m| m.any_popup_open())
             && ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -2545,8 +2715,15 @@ fn render_general(
             close_active_drilldown(ui.ctx(), state, actions);
             return;
         }
-        if !is_compact_settings_chrome(view, avail_w)
-            && render_desktop_breadcrumb(ui, p, "General", "Screen Assistant")
+        if !compact
+            && render_desktop_breadcrumb(
+                ui,
+                p,
+                "General",
+                "Screen Assistant",
+                Some(crate::ui::SCREEN_ASSISTANT_BACK_BTN_ID),
+                request_back_focus,
+            )
         {
             close_active_drilldown(ui.ctx(), state, actions);
             return;
@@ -2562,12 +2739,15 @@ fn render_general(
     if was_open {
         let opener = ui.ctx().data_mut(|d| {
             d.insert_temp(was_open_key, false);
-            let id = d.get_temp::<Id>(Id::new("screen_assistant_opener_id"));
+            d.insert_temp(focus_pending_key, false);
+            let id = d
+                .get_temp::<Id>(Id::new("screen_assistant_opener_id"))
+                .or_else(|| d.get_temp::<Id>(Id::new(crate::ui::SCREEN_ASSISTANT_OPEN_BTN_ID)));
             d.remove::<Id>(Id::new("screen_assistant_opener_id"));
             id
         });
         if let Some(id) = opener {
-            ui.ctx().memory_mut(|m| m.request_focus(id));
+            restore_settings_focus(ui.ctx(), state, id);
         }
     }
 
@@ -2816,34 +2996,60 @@ fn render_general_dictation_card(
                     selected.clone()
                 };
                 let mut changed = false;
-                widgets::bounded_combo(
-                    ui,
-                    "settings_microphone",
-                    &current_label,
-                    Some(&current_label),
-                    240.0,
-                    |ui| {
-                        if ui
-                            .selectable_value(&mut selected, String::new(), DEFAULT_MIC_LABEL)
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        for mic in view.mics {
-                            if mic.is_empty() {
-                                continue;
-                            }
-                            if ui.selectable_value(&mut selected, mic.clone(), mic).changed() {
+                let avail_w = ui.available_width();
+                let refresh_w = 72.0_f32;
+                let gap = 6.0_f32;
+                let combo_w = (avail_w - refresh_w - gap).clamp(120.0, 220.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    widgets::bounded_combo(
+                        ui,
+                        "settings_microphone",
+                        &current_label,
+                        Some(&current_label),
+                        combo_w,
+                        |ui| {
+                            if ui
+                                .selectable_value(&mut selected, String::new(), DEFAULT_MIC_LABEL)
+                                .changed()
+                            {
                                 changed = true;
                             }
-                        }
-                    },
-                );
+                            for mic in view.mics {
+                                if mic.is_empty() {
+                                    continue;
+                                }
+                                if ui.selectable_value(&mut selected, mic.clone(), mic).changed() {
+                                    changed = true;
+                                }
+                            }
+                        },
+                    );
+                    if widgets::secondary_btn(ui, p, "Refresh", true)
+                        .on_hover_text("Re-scan connected Windows audio input devices")
+                        .clicked()
+                    {
+                        actions.push(UiAction::RefreshMics);
+                    }
+                });
                 if changed {
                     actions.push(UiAction::SetMicrophone(selected));
                 }
             },
         );
+        if view.mics.is_empty() {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "No microphone detected. Plug in a mic or check Windows sound settings, then choose Refresh.",
+                    )
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.amber, p.surface, p.fg)),
+                )
+                .wrap(),
+            );
+        }
         let mic_rect = egui::Rect::from_min_max(mic_top, pos2(ui.max_rect().right(), ui.cursor().top()));
         maybe_highlight_search_target(ui, p, state, "general.microphone", mic_rect);
 
@@ -3712,7 +3918,69 @@ fn render_general_screen_assistant_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        if !is_live {
+        if is_live {
+            let mut backend = if view.settings.assistant_use_zonos {
+                AssistantTtsBackend::Zonos
+            } else if view.settings.assistant_use_elevenlabs {
+                AssistantTtsBackend::ElevenLabs
+            } else {
+                AssistantTtsBackend::Windows
+            };
+            let opts = [
+                (AssistantTtsBackend::Windows, "Windows voice (free)"),
+                (AssistantTtsBackend::Zonos, "Zonos (local · on-demand)"),
+                (AssistantTtsBackend::ElevenLabs, "ElevenLabs (API)"),
+            ];
+            let lbl = match backend {
+                AssistantTtsBackend::Windows => "Windows voice (free)",
+                AssistantTtsBackend::Zonos => "Zonos (local · on-demand)",
+                AssistantTtsBackend::ElevenLabs => "ElevenLabs (API)",
+            };
+            setting_row(
+                ui,
+                p,
+                "Fallback spoken voice",
+                Some("Used if Gemini Live falls back to text replies. Switch to Windows voice (free) to avoid ElevenLabs voice charges."),
+                |ui| {
+                    if widgets::styled_combo(
+                        ui,
+                        "settings_assistant_live_fallback_tts",
+                        &mut backend,
+                        lbl,
+                        175.0,
+                        &opts,
+                    ) {
+                        actions.push(UiAction::SetAssistantTtsBackend(backend));
+                    }
+                },
+            );
+            if view.settings.assistant_speak_reply
+                && view.settings.assistant_use_elevenlabs
+                && !view.settings.assistant_use_zonos
+            {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    widgets::badge(ui, p, "ElevenLabs fallback active", Some(p.amber));
+                    if widgets::secondary_btn(ui, p, "Use Windows voice", true).clicked() {
+                        actions.push(UiAction::SetAssistantTtsBackend(
+                            AssistantTtsBackend::Windows,
+                        ));
+                    }
+                });
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "If Live fails, ElevenLabs may receive the reply and charge for voice.",
+                        )
+                        .size(11.5)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+        } else {
             let mut speak = view.settings.assistant_speak_reply;
             if setting_toggle_row(
                 ui,
@@ -5045,8 +5313,14 @@ fn render_voice_ai(
     let prev_modal = ui
         .ctx()
         .data(|d| d.get_temp::<u8>(prev_modal_key).unwrap_or(0));
-    let mut change_speech_id = ui.make_persistent_id("voice_rec_change_fallback");
-    let mut change_ai_id = ui.make_persistent_id("ai_model_change_fallback");
+    let change_speech_id = ui
+        .ctx()
+        .data(|d| d.get_temp::<Id>(Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID)))
+        .unwrap_or_else(|| ui.make_persistent_id("voice_rec_change_fallback"));
+    let change_ai_id = ui
+        .ctx()
+        .data(|d| d.get_temp::<Id>(Id::new(crate::ui::AI_MODEL_CHANGE_BTN_ID)))
+        .unwrap_or_else(|| ui.make_persistent_id("ai_model_change_fallback"));
 
     let avail_w = ui.available_width();
     let col_w = avail_w.min(680.0);
@@ -5083,7 +5357,7 @@ fn render_voice_ai(
                     d.remove::<Id>(Id::new("voice_modal_opener_id"));
                     id
                 }).unwrap_or(fallback);
-                ui.ctx().memory_mut(|m| m.request_focus(opener_id));
+                restore_settings_focus(ui.ctx(), state, opener_id);
             }
 
             // ===============================================================
@@ -5124,7 +5398,9 @@ fn render_voice_ai(
                     p.muted,
                     |ui| {
                         let btn = widgets::secondary_btn(ui, p, "Change", true);
-                        change_speech_id = btn.id;
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID), btn.id);
+                        });
                         if btn.clicked() {
                             ui.ctx()
                                 .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
@@ -5266,7 +5542,9 @@ fn render_voice_ai(
                                     actions.push(UiAction::InstallLocalLlm(target_id));
                                 }
                                 let btn = widgets::secondary_btn(ui, p, "Change", true);
-                                change_ai_id = btn.id;
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(Id::new(crate::ui::AI_MODEL_CHANGE_BTN_ID), btn.id);
+                                });
                                 if btn.clicked() {
                                     ui.ctx()
                                         .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
@@ -5579,7 +5857,7 @@ fn render_voice_drilldown(
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
             d.remove::<Id>(Id::new("voice_modal_opener_id"));
         });
-        ctx.memory_mut(|m| m.request_focus(opener_id));
+        restore_settings_focus(&ctx, state, opener_id);
         return;
     }
 
@@ -5598,7 +5876,7 @@ fn render_voice_drilldown(
         _ => "AI writing model & benchmarks",
     };
     if !is_compact_settings_chrome(view, ui.available_width())
-        && render_desktop_breadcrumb(ui, p, "Voice & AI", title)
+        && render_desktop_breadcrumb(ui, p, "Voice & AI", title, None, false)
     {
         state.voice_modal = 0;
         if state.voice_preview_active.is_some() {
@@ -5608,7 +5886,7 @@ fn render_voice_drilldown(
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
             d.remove::<Id>(Id::new("voice_modal_opener_id"));
         });
-        ctx.memory_mut(|m| m.request_focus(opener_id));
+        restore_settings_focus(&ctx, state, opener_id);
         return;
     }
 
@@ -6725,7 +7003,7 @@ fn render_voice_drilldown(
         }
     });
     if state.voice_modal == 0 {
-        ctx.memory_mut(|m| m.request_focus(opener_id));
+        restore_settings_focus(&ctx, state, opener_id);
     }
 }
 
@@ -7985,11 +8263,20 @@ fn render_prompt_lab_cloud_card(
             ui,
             p,
             "Allow paid cloud APIs",
-            Some("Allow Anthropic, OpenAI, and Gemini cloud requests when selected in Prompt Lab or Screen Assistant."),
+            Some("Allow Anthropic, OpenAI, Gemini, and ElevenLabs cloud requests when selected in Prompt Lab, Screen Assistant / spoken voice, or cloud cleanup."),
             &mut cloud,
         ) {
             actions.push(UiAction::SetCloudEnabled(cloud));
         }
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new("Applies to Anthropic, OpenAI, Gemini, and ElevenLabs when selected in Prompt Lab, Screen Assistant / spoken voice, or cloud cleanup.")
+                    .size(11.5)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
         let cloud_rect = egui::Rect::from_min_max(cloud_top, pos2(ui.max_rect().right(), ui.cursor().top()));
         maybe_highlight_search_target(ui, p, state, "prompt_lab.cloud", cloud_rect);
         if !cloud
@@ -14512,7 +14799,14 @@ mod tests {
                             egui::CentralPanel::default().show(ctx, |ui| {
                                 egui::ScrollArea::vertical().show(ui, |ui| {
                                     if frame == 0 {
-                                        render_search_jump_results(ui, &p, &mut state, &hits, true);
+                                        render_search_jump_results(
+                                            ui,
+                                            &p,
+                                            &mut state,
+                                            &hits,
+                                            true,
+                                            dictation_only,
+                                        );
                                     }
                                     render_settings(ui, &p, &view, &mut state, &mut actions);
                                 });
@@ -14664,6 +14958,470 @@ mod tests {
         assert!(
             calls.iter().any(|e| e.target_key == "integrations.calls"),
             "call auto-detect search must target integrations.calls"
+        );
+    }
+
+    #[test]
+    fn desktop_settings_tabs_expose_selectable_widget_info_and_focus_ring() {
+        let (ctx, p) = init_modal_test_ctx();
+        ctx.enable_accesskit();
+        let settings = Settings::default();
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let mut state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let upd = out
+            .platform_output
+            .accesskit_update
+            .expect("desktop Settings must emit accesskit update");
+        for sec in SettingsSection::ALL {
+            let want_toggled = if sec == SettingsSection::VoiceAi {
+                egui::accesskit::Toggled::True
+            } else {
+                egui::accesskit::Toggled::False
+            };
+            let found = upd.nodes.iter().any(|(_, node)| {
+                node.label() == Some(sec.label()) && node.toggled() == Some(want_toggled)
+            });
+            assert!(
+                found,
+                "Desktop Settings tab {:?} must expose SelectableLabel WidgetInfo with toggled={want_toggled:?}",
+                sec.label()
+            );
+        }
+    }
+
+    #[test]
+    fn drilldown_focus_returns_to_real_opener_or_settings_search_and_focuses_screen_assistant_back() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings::default();
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let desktop_screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0));
+
+        // 1. Voice & AI Change buttons persist real widget IDs so fallback focus returns to them.
+        let mut state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let speech_change_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID)))
+            .expect("Voice recognition Change button ID must be persisted");
+        let ai_change_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new(crate::ui::AI_MODEL_CHANGE_BTN_ID)))
+            .expect("AI model Change button ID must be persisted");
+        assert_ne!(speech_change_id, ai_change_id);
+
+        // Programmatic open of Modal 2 (no opener override) -> Esc returns focus to real AI Change btn.
+        state.voice_modal = 2;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        assert_eq!(state.voice_modal, 0);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(ai_change_id),
+            "Closing Voice Modal 2 must return focus to the real AI Change button ID"
+        );
+
+        // 2. Search jump into VoiceModal sets opener to SETTINGS_SEARCH_ID; Esc restores it.
+        let offline_hit = search_settings_entries("offline", false);
+        assert!(!offline_hit.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &offline_hit[0]);
+        assert_eq!(state.voice_modal, 1);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(Id::new(crate::ui::SETTINGS_SEARCH_ID)),
+            "Closing search-jumped Voice drilldown must restore focus to Settings search box"
+        );
+
+        // 3. Search jump into ScreenAssistant focuses Back to General on open and returns to search on Esc.
+        let zonos_hit = search_settings_entries("zonos", false);
+        assert!(!zonos_hit.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &zonos_hit[0]);
+        assert!(state.screen_assistant_open);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let sa_back_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new(crate::ui::SCREEN_ASSISTANT_BACK_BTN_ID)))
+            .expect("Screen Assistant Back to General ID must be persisted");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(sa_back_id),
+            "Opening Screen Assistant drilldown must request initial focus on Back to General"
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        assert!(!state.screen_assistant_open);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(Id::new(crate::ui::SETTINGS_SEARCH_ID)),
+            "Closing search-jumped Screen Assistant drilldown must return focus to Settings search box"
+        );
+    }
+
+    #[test]
+    fn gemini_live_exposes_elevenlabs_fallback_off_switch_and_cloud_api_subtitle_names_elevenlabs() {
+        let (ctx, p) = init_modal_test_ctx();
+        ctx.enable_accesskit();
+        let settings = Settings {
+            assistant_provider: PromptProvider::Gemini,
+            assistant_live_mode: true,
+            assistant_use_elevenlabs: true,
+            assistant_use_zonos: false,
+            cloud_enabled: true,
+            ..Settings::default()
+        };
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let mut state = SettingsUiState {
+            section: SettingsSection::General,
+            screen_assistant_open: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 1200.0));
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general_screen_assistant_card(ui, &p, &view, &mut state, &mut actions);
+                    });
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        assert!(
+            texts.iter().any(|(t, _)| t == "Fallback spoken voice"),
+            "Gemini Live must expose Fallback spoken voice row: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "ElevenLabs fallback active"),
+            "Gemini Live with ElevenLabs enabled must warn about ElevenLabs fallback: {texts:?}"
+        );
+        let use_win_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Use Windows voice")
+            .map(|(_, r)| *r)
+            .expect("Gemini Live with ElevenLabs enabled must show 1-click Use Windows voice button");
+        assert!(
+            use_win_rect.right() <= screen.right(),
+            "Use Windows voice must stay inside 480px Compact width: {use_win_rect:?}"
+        );
+        let use_win_pos = use_win_rect.center();
+
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        Event::PointerMoved(use_win_pos),
+                        Event::PointerButton {
+                            pos: use_win_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general_screen_assistant_card(
+                                ui,
+                                &p,
+                                &view,
+                                &mut state,
+                                &mut actions,
+                            );
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::SetAssistantTtsBackend(AssistantTtsBackend::Windows)
+            )),
+            "Clicking Use Windows voice must emit SetAssistantTtsBackend(Windows): {actions:?}"
+        );
+
+        // Prompt Lab "Allow paid cloud APIs" help text must name Anthropic, OpenAI, Gemini, and ElevenLabs.
+        let cloud_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_prompt_lab_cloud_card(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut cloud_texts = Vec::new();
+        cloud_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut cloud_texts));
+        let cloud_joined: String = cloud_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let has_complete_cloud_subtitle = cloud_joined.contains("Anthropic")
+            && cloud_joined.contains("OpenAI")
+            && cloud_joined.contains("Gemini")
+            && cloud_joined.contains("ElevenLabs");
+        assert!(
+            has_complete_cloud_subtitle,
+            "Allow paid cloud APIs subtitle must name Anthropic, OpenAI, Gemini, and ElevenLabs; got:\n{cloud_joined}"
+        );
+    }
+
+    #[test]
+    fn dictation_only_empty_search_explains_full_workspace_controls_and_behavior_label() {
+        // Auto-learn dictionary edits location must match the "Behavior" card title.
+        let autolearn_entry = SETTINGS_SEARCH_INDEX
+            .iter()
+            .find(|e| e.target_key == "integrations.autolearn")
+            .expect("autolearn search entry must exist");
+        assert_eq!(autolearn_entry.location, "General · Behavior");
+
+        // Typo aliases ("cluod", "colud") and Full-Workspace-only queries explain Full Workspace mode.
+        for q in [
+            "cluod",
+            "colud",
+            "cloud",
+            "cloud api",
+            "openai",
+            "gemini",
+            "claude",
+            "ask screen",
+            "prompt",
+            "mcp",
+            "integrations",
+            "meetings",
+        ] {
+            assert!(
+                search_settings_entries(q, true).is_empty(),
+                "{q:?} should have no Dictation Only hits"
+            );
+            let (msg, offer_mode) = empty_search_hint(q, true);
+            assert!(
+                offer_mode && msg.contains("Full Workspace"),
+                "Dictation Only empty search for {q:?} must explain Full Workspace; got {msg:?}"
+            );
+        }
+
+        // Unmatched gibberish still falls back to generic hint without offering App mode jump.
+        let (generic_msg, offer_generic) = empty_search_hint("zzzyyyxxx", true);
+        assert!(!offer_generic);
+        assert!(generic_msg.contains("Try a different search term"));
+    }
+
+    #[test]
+    fn microphone_row_renders_refresh_button_and_empty_mic_amber_hint() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings::default();
+        let mut view = crate::ui::make_test_view(Page::Settings, &settings);
+        view.mics = &[];
+        let mut state = SettingsUiState {
+            section: SettingsSection::General,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0));
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_general_dictation_card(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            joined.contains("No microphone detected"),
+            "Empty mic list must show clear amber hint; got:\n{joined}"
+        );
+        let refresh_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Refresh")
+            .map(|(_, r)| r.center())
+            .expect("Microphone row must render Refresh button");
+
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        Event::PointerMoved(refresh_pos),
+                        Event::PointerButton {
+                            pos: refresh_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_general_dictation_card(ui, &p, &view, &mut state, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::RefreshMics)),
+            "Clicking Microphone Refresh must emit UiAction::RefreshMics: {actions:?}"
+        );
+
+        // When at least one mic is present, the empty-mic warning disappears.
+        let mics = ["USB Microphone".to_owned()];
+        let view_with_mic = UiView { mics: &mics, ..view };
+        let out_with_mic = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_general_dictation_card(ui, &p, &view_with_mic, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut texts_with_mic = Vec::new();
+        out_with_mic
+            .shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts_with_mic));
+        assert!(
+            !texts_with_mic
+                .iter()
+                .any(|(t, _)| t.contains("No microphone detected")),
+            "Detected microphones must hide the No microphone detected hint"
         );
     }
 }

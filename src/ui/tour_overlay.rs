@@ -109,7 +109,15 @@ pub fn render_tour_overlay(
     can_load_lab_sample: bool,
     actions: &mut Vec<UiAction>,
 ) {
+    let focus_step_key = Id::new("draftr_tour_focus_step");
+    let focus_pass_key = Id::new("draftr_tour_focus_pass");
+    let primary_btn_temp_key = Id::new(crate::ui::TOUR_PRIMARY_BTN_ID);
     let Some(mut card) = tour_state.active_card() else {
+        ctx.data_mut(|d| {
+            d.remove::<(String, String)>(focus_step_key);
+            d.remove::<u64>(focus_pass_key);
+            d.remove::<Id>(primary_btn_temp_key);
+        });
         return;
     };
     // A saved meeting or an installed input component may not exist yet.
@@ -166,10 +174,10 @@ pub fn render_tour_overlay(
         .map(|r| r.expand(4.0).intersect(screen))
         .filter(|r| r.is_positive());
 
-    // Paint the 4 cutout scrim rects (or full-screen fallback scrim) on `Order::Middle` so the
-    // hole over `target_rect` remains 100% live and clickable while the `Order::Foreground`
-    // instruction callout card stays strictly above the scrim and brightly illuminated.
-    let scrim_painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("draftr-tour-scrim")));
+    // Paint the 4 cutout scrim rects (or full-screen fallback scrim) as interactable `Order::Middle`
+    // `Area`s so dimmed background controls cannot be clicked through the scrim while the hole over
+    // `target_rect` remains 100% live and clickable and the `Order::Foreground` instruction callout
+    // card stays strictly above the scrim and brightly illuminated.
     let pulse = if animated && crate::ui::main_window_visible(ctx) {
         let t = ctx.input(|i| i.time);
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
@@ -177,10 +185,37 @@ pub fn render_tour_overlay(
     } else {
         None
     };
-    if let Some(cutout) = target_rect {
-        for strip in compute_cutout_scrim_rects(screen, cutout) {
-            scrim_painter.rect_filled(strip, CornerRadius::ZERO, scrim_col);
+    let scrim_strips = match target_rect {
+        Some(cutout) => compute_cutout_scrim_rects(screen, cutout),
+        None => vec![screen],
+    };
+    let mut scrim_clicked = false;
+    let primary_clicked = ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary));
+    for (strip_idx, strip) in scrim_strips.into_iter().enumerate() {
+        let area = egui::Area::new(Id::new(("draftr-tour-scrim", strip_idx)))
+            .order(Order::Middle)
+            .fixed_pos(strip.min)
+            .movable(false)
+            .constrain(false)
+            .fade_in(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                // Use Sense::hover() (not Sense::click()) so dimmed scrim strips block pointer clicks
+                // without inserting unnamed focus stops into keyboard Tab order.
+                let (r, resp) = ui.allocate_exact_size(strip.size(), Sense::hover());
+                ui.painter().rect_filled(r, CornerRadius::ZERO, scrim_col);
+                resp.contains_pointer() && primary_clicked
+            });
+        if area.inner || area.response.clicked() {
+            scrim_clicked = true;
         }
+    }
+    if scrim_clicked {
+        actions.push(UiAction::TourSkip);
+    }
+    if let Some(cutout) = target_rect {
+        let scrim_painter =
+            ctx.layer_painter(LayerId::new(Order::Middle, Id::new("draftr-tour-scrim")));
         // Subtle animated pulse halo when animations are enabled; crisp 2px focus border always.
         if let Some(pulse) = pulse {
             let halo_alpha = (36.0 + 48.0 * pulse).round() as u8;
@@ -203,8 +238,6 @@ pub fn render_tour_overlay(
             Stroke::new(2.0_f32, p.accent),
             StrokeKind::Outside,
         );
-    } else {
-        scrim_painter.rect_filled(screen, CornerRadius::ZERO, scrim_col);
     }
 
     // Floating callout card in Foreground order above the scrim.
@@ -238,6 +271,8 @@ pub fn render_tour_overlay(
         }
     }
 
+    let mut primary_btn_id: Option<Id> = None;
+    let mut tour_closing = scrim_clicked;
     let area_resp = egui::Area::new(Id::new("draftr-tour-callout"))
         .order(Order::Foreground)
         .fixed_pos(callout_pos)
@@ -303,6 +338,7 @@ pub fn render_tour_overlay(
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
+                                tour_closing = true;
                                 actions.push(UiAction::TourSkip);
                             }
                         });
@@ -326,16 +362,29 @@ pub fn render_tour_overlay(
                     // Footer buttons: Skip on left; Back + Next/Done on right.
                     ui.horizontal(|ui| {
                         if !card.is_ad_hoc && widgets::ghost_btn(ui, p, "Skip", true).clicked() {
+                            tour_closing = true;
                             actions.push(UiAction::TourSkip);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let is_last = card.is_ad_hoc || card.step_num >= card.total_steps;
-                            if is_last {
-                                if widgets::primary_btn(ui, p, "Done", true).clicked() {
+                            let primary_resp = ui
+                                .push_id(crate::ui::TOUR_PRIMARY_BTN_ID, |ui| {
+                                    widgets::primary_btn(
+                                        ui,
+                                        p,
+                                        if is_last { "Done" } else { "Next" },
+                                        true,
+                                    )
+                                })
+                                .inner;
+                            primary_btn_id = Some(primary_resp.id);
+                            if primary_resp.clicked() {
+                                if is_last {
+                                    tour_closing = true;
                                     actions.push(UiAction::TourFinish);
+                                } else {
+                                    actions.push(UiAction::TourNext);
                                 }
-                            } else if widgets::primary_btn(ui, p, "Next", true).clicked() {
-                                actions.push(UiAction::TourNext);
                             }
                             if !card.is_ad_hoc && card.step_num > 1 {
                                 ui.add_space(4.0);
@@ -367,6 +416,28 @@ pub fn render_tour_overlay(
             StrokeKind::Outside,
         );
     }
+    if tour_closing {
+        ctx.data_mut(|d| {
+            d.remove::<(String, String)>(focus_step_key);
+            d.remove::<u64>(focus_pass_key);
+            d.remove::<Id>(primary_btn_temp_key);
+        });
+    } else if let Some(primary_id) = primary_btn_id {
+        let step_key = (card.target_id.clone(), card.badge_label.clone());
+        let pass_nr = ctx.cumulative_pass_nr();
+        let prev_step = ctx.data(|d| d.get_temp::<(String, String)>(focus_step_key));
+        let prev_pass = ctx.data(|d| d.get_temp::<u64>(focus_pass_key));
+        let reopened = prev_pass.is_none_or(|prev| pass_nr > prev.saturating_add(1));
+        ctx.data_mut(|d| {
+            d.insert_temp(primary_btn_temp_key, primary_id);
+            d.insert_temp(focus_step_key, step_key.clone());
+            d.insert_temp(focus_pass_key, pass_nr);
+        });
+        if reopened || prev_step.as_ref() != Some(&step_key) {
+            ctx.memory_mut(|m| m.request_focus(primary_id));
+        }
+    }
+
     let measured_h = callout_rect.height();
     if measured_h.is_finite() && measured_h > 40.0 {
         let prev_h = ctx.data(|d| d.get_temp::<f32>(height_key));
@@ -594,5 +665,258 @@ mod tests {
             Rect::from_min_size(pos2(460.0, 140.0), vec2(470.0, 520.0)),
         );
         assert_callout_above_scrim(&rel, &reg2, "release-walkthrough-1.17.0");
+    }
+
+    #[test]
+    fn dimmed_scrim_intercepts_clicks_and_emits_tour_skip_without_passing_through() {
+        let ctx = egui::Context::default();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0));
+        let mut tour = TourState::default();
+        let _ = tour.start_guided();
+        let reg = TourRegistry::new();
+        let dimmed_rect = Rect::from_min_size(pos2(24.0, 24.0), vec2(120.0, 32.0));
+        let target_rect = Rect::from_min_size(pos2(360.0, 180.0), vec2(120.0, 36.0));
+        reg.register("dictate.puck", target_rect);
+
+        let run_frame = |ctx: &egui::Context,
+                         tour: &TourState,
+                         reg: &TourRegistry,
+                         events: Vec<egui::Event>|
+         -> (bool, bool, Vec<UiAction>) {
+            let mut dimmed_clicked = false;
+            let mut target_clicked = false;
+            let mut actions = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if ui
+                            .put(dimmed_rect, egui::Button::new("Dimmed action"))
+                            .clicked()
+                        {
+                            dimmed_clicked = true;
+                        }
+                        if ui
+                            .put(target_rect, egui::Button::new("Spotlight target"))
+                            .clicked()
+                        {
+                            target_clicked = true;
+                        }
+                    });
+                    render_tour_overlay(ctx, &p, tour, reg, false, false, &mut actions);
+                },
+            );
+            (dimmed_clicked, target_clicked, actions)
+        };
+
+        // Warmup so scrim Areas and panel rects register.
+        let _ = run_frame(&ctx, &tour, &reg, Vec::new());
+
+        // Clicking a dimmed button outside the cutout must be absorbed by the Order::Middle scrim
+        // and emit UiAction::TourSkip without clicking the dimmed control.
+        let dimmed_pos = dimmed_rect.center();
+        let mut saw_dimmed_click = false;
+        let mut saw_skip = false;
+        for pressed in [true, false] {
+            let (d_click, _, acts) = run_frame(
+                &ctx,
+                &tour,
+                &reg,
+                vec![
+                    egui::Event::PointerMoved(dimmed_pos),
+                    egui::Event::PointerButton {
+                        pos: dimmed_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            saw_dimmed_click |= d_click;
+            saw_skip |= acts.iter().any(|a| matches!(a, UiAction::TourSkip));
+        }
+        assert!(
+            !saw_dimmed_click,
+            "dimmed control behind scrim must not receive clicks"
+        );
+        assert!(
+            saw_skip,
+            "clicking dimmed scrim strip must emit UiAction::TourSkip"
+        );
+
+        // Clicking inside the cutout hole must still reach the live spotlighted target without skipping.
+        let target_pos = target_rect.center();
+        let mut saw_target_click = false;
+        let mut saw_cutout_skip = false;
+        for pressed in [true, false] {
+            let (_, t_click, acts) = run_frame(
+                &ctx,
+                &tour,
+                &reg,
+                vec![
+                    egui::Event::PointerMoved(target_pos),
+                    egui::Event::PointerButton {
+                        pos: target_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            saw_target_click |= t_click;
+            saw_cutout_skip |= acts.iter().any(|a| matches!(a, UiAction::TourSkip));
+        }
+        assert!(
+            saw_target_click,
+            "spotlighted widget inside cutout hole must remain clickable"
+        );
+        assert!(
+            !saw_cutout_skip,
+            "clicking inside the cutout hole must not emit TourSkip"
+        );
+
+        // Full-screen fallback scrim (when target_rect is None) also intercepts clicks and emits TourSkip.
+        let empty_reg = TourRegistry::new();
+        let _ = run_frame(&ctx, &tour, &empty_reg, Vec::new());
+        let mut fallback_dimmed_click = false;
+        let mut fallback_skip = false;
+        for pressed in [true, false] {
+            let (d_click, _, acts) = run_frame(
+                &ctx,
+                &tour,
+                &empty_reg,
+                vec![
+                    egui::Event::PointerMoved(dimmed_pos),
+                    egui::Event::PointerButton {
+                        pos: dimmed_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            fallback_dimmed_click |= d_click;
+            fallback_skip |= acts.iter().any(|a| matches!(a, UiAction::TourSkip));
+        }
+        assert!(
+            !fallback_dimmed_click,
+            "fallback full-screen scrim must block dimmed background clicks"
+        );
+        assert!(
+            fallback_skip,
+            "clicking fallback full-screen scrim must emit UiAction::TourSkip"
+        );
+
+        // Keyboard Tab traversal must never focus any of the dimmed scrim strips.
+        let mut tab_events = Vec::new();
+        for _ in 0..8 {
+            tab_events.push(egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let (_, _, acts) = run_frame(&ctx, &tour, &reg, tab_events.split_off(0));
+            assert!(
+                !acts.iter().any(|a| matches!(a, UiAction::TourSkip)),
+                "Tab traversal while tour scrim is active must not silently emit TourSkip"
+            );
+            let focused = ctx.memory(|m| m.focused());
+            for strip_idx in 0..4usize {
+                let area_id = Id::new(("draftr-tour-scrim", strip_idx));
+                assert_ne!(
+                    focused,
+                    Some(area_id),
+                    "Dimmed scrim strip {strip_idx} must not enter keyboard Tab focus order"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tour_overlay_focuses_primary_button_on_open_and_step_change() {
+        let ctx = egui::Context::default();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0));
+        let mut tour = TourState::default();
+        let _ = tour.start_guided();
+        let reg = TourRegistry::new();
+        reg.register("dictate.puck", Rect::from_min_size(pos2(120.0, 140.0), vec2(120.0, 48.0)));
+
+        let run_step = |ctx: &egui::Context, tour: &TourState| -> Id {
+            let mut actions = Vec::new();
+            let mut other_id = Id::NULL;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        other_id = ui.button("Other focusable").id;
+                    });
+                    render_tour_overlay(ctx, &p, tour, &reg, false, true, &mut actions);
+                },
+            );
+            other_id
+        };
+
+        // Opening tour requests focus on the primary Next/Done button.
+        let other_focus_id = run_step(&ctx, &tour);
+        let primary_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new(crate::ui::TOUR_PRIMARY_BTN_ID)))
+            .expect("primary tour button ID must be recorded");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(primary_id),
+            "opening tour must focus the primary Next/Done button"
+        );
+
+        // Staying on the same step must not steal focus away after user moves focus elsewhere.
+        ctx.memory_mut(|m| m.request_focus(other_focus_id));
+        let _ = run_step(&ctx, &tour);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(other_focus_id),
+            "unchanged tour step must not steal focus on subsequent frames"
+        );
+
+        // Advancing to the next step must place focus back on the primary button.
+        let _ = tour.next();
+        let _ = run_step(&ctx, &tour);
+        let step2_primary_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new(crate::ui::TOUR_PRIMARY_BTN_ID)))
+            .expect("step 2 primary tour button ID must be recorded");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(step2_primary_id),
+            "advancing tour step must focus the primary Next/Done button"
+        );
+
+        // Closing tour clears draftr_tour_focus_step so reopening on step 1 focuses again.
+        tour.skip();
+        let _ = run_step(&ctx, &tour);
+        assert!(
+            ctx.data(|d| d.get_temp::<(String, String)>(Id::new("draftr_tour_focus_step")))
+                .is_none(),
+            "inactive tour must clear draftr_tour_focus_step"
+        );
+        let _ = tour.start_guided();
+        ctx.memory_mut(|m| m.request_focus(other_focus_id));
+        let _ = run_step(&ctx, &tour);
+        let reopened_primary_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new(crate::ui::TOUR_PRIMARY_BTN_ID)))
+            .expect("reopened tour primary button ID must be recorded");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(reopened_primary_id),
+            "reopening tour must focus the primary button again"
+        );
     }
 }

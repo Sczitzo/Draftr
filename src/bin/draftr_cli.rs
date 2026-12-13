@@ -987,13 +987,23 @@ fn format_human(tool_name: &str, val: &Value) -> String {
                 let ts = m["ts"].as_str().unwrap_or("");
                 let title = m["title"].as_str().unwrap_or("Untitled");
                 let open = m["open_action_items_count"].as_u64().unwrap_or(0);
-                out.push_str(&format!("#{id}  [{ts}]  {title}  ({open} open actions)\n"));
+                let incomplete_tag = if m["incomplete"].as_bool().unwrap_or(false) {
+                    " [Incomplete]"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("#{id}  [{ts}]  {title}{incomplete_tag}  ({open} open actions)\n"));
             }
             out.trim_end().to_owned()
         }
         "get_meeting" => {
+            let incomplete_tag = if val["incomplete"].as_bool().unwrap_or(false) {
+                " [Incomplete]"
+            } else {
+                ""
+            };
             let mut out = format!(
-                "#{} {} ({})\n",
+                "#{} {} ({}){incomplete_tag}\n",
                 val["id"].as_u64().unwrap_or(0),
                 val["title"].as_str().unwrap_or("Untitled"),
                 val["ts"].as_str().unwrap_or("")
@@ -1017,7 +1027,23 @@ fn format_human(tool_name: &str, val: &Value) -> String {
             }
             out.trim_end().to_owned()
         }
-        "ask_meetings" => val["answer"].as_str().unwrap_or("").to_owned(),
+        "ask_meetings" => {
+            let answer = val["answer"].as_str().unwrap_or("").trim_end();
+            let notice = val["review_notice"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match notice {
+                Some(n) if !answer.contains(n) => {
+                    if answer.is_empty() {
+                        format!("Note: {n}")
+                    } else {
+                        format!("{answer}\n\nNote: {n}")
+                    }
+                }
+                _ => answer.to_owned(),
+            }
+        }
         "list_tasks" => {
             let rows = val["tasks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             if rows.is_empty() {
@@ -1068,17 +1094,29 @@ fn format_human(tool_name: &str, val: &Value) -> String {
                     let id = n["id"].as_u64().unwrap_or(0);
                     let pin = if n["pinned"].as_bool().unwrap_or(false) { "*" } else { " " };
                     let title = n["title"].as_str().unwrap_or("Untitled");
-                    out.push_str(&format!("{pin}#{id}  {title}\n"));
+                    let incomplete_tag = if n["incomplete"].as_bool().unwrap_or(false) {
+                        " [Incomplete]"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("{pin}#{id}  {title}{incomplete_tag}\n"));
                 }
                 out.trim_end().to_owned()
             }
-            Some("get") => format!(
-                "# {}\n\n{}",
-                val["title"].as_str().unwrap_or("Untitled"),
-                val["body"].as_str().unwrap_or("")
-            )
-            .trim_end()
-            .to_owned(),
+            Some("get") => {
+                let incomplete_tag = if val["incomplete"].as_bool().unwrap_or(false) {
+                    " [Incomplete]"
+                } else {
+                    ""
+                };
+                format!(
+                    "# {}{incomplete_tag}\n\n{}",
+                    val["title"].as_str().unwrap_or("Untitled"),
+                    val["body"].as_str().unwrap_or("")
+                )
+                .trim_end()
+                .to_owned()
+            }
             Some("add") => format!(
                 "Added Scratchpad note #{} — {}",
                 val["id"].as_u64().unwrap_or(0),
@@ -1601,5 +1639,66 @@ mod cli_tests {
         assert!(list_out.contains(r#""due_date": "--json""#) || list_out.contains(r#""due_date":"--json""#), "due_date value '--json' should be stored literally: {list_out}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_human_output_surfaces_incomplete_tags_and_ask_review_notice() {
+        let meetings_list = format_human(
+            "list_meetings",
+            &json!({
+                "meetings": [
+                    {"id": 1, "ts": "2026-12-01 10:00", "title": "Partial Sync", "open_action_items_count": 2, "incomplete": true},
+                    {"id": 2, "ts": "2026-12-01 11:00", "title": "Full Sync", "open_action_items_count": 0, "incomplete": false}
+                ]
+            }),
+        );
+        assert!(meetings_list.contains("Partial Sync [Incomplete]"));
+        assert!(!meetings_list.contains("Full Sync [Incomplete]"));
+
+        let meeting_get = format_human(
+            "get_meeting",
+            &json!({"id": 1, "ts": "2026-12-01 10:00", "title": "Partial Sync", "incomplete": true, "summary": "Early summary"}),
+        );
+        assert!(meeting_get.starts_with("#1 Partial Sync (2026-12-01 10:00) [Incomplete]"));
+
+        let ask_llm = format_human(
+            "ask_meetings",
+            &json!({
+                "answer": "Ship Friday [02:05].",
+                "review_notice": "Includes an incomplete transcript canceled before finishing. Review before sharing."
+            }),
+        );
+        assert!(ask_llm.contains("Ship Friday [02:05]."));
+        assert!(ask_llm.contains("Note: Includes an incomplete transcript canceled before finishing. Review before sharing."));
+
+        // Extractive answer that already includes the review_notice must not duplicate it.
+        let notice = "Includes an incomplete transcript canceled before finishing. Review before sharing.";
+        let ask_extractive = format_human(
+            "ask_meetings",
+            &json!({
+                "answer": format!("Top matching moments:\n- [02:05] Ship Friday\n\nNote: {notice}"),
+                "review_notice": notice
+            }),
+        );
+        assert_eq!(ask_extractive.matches(notice).count(), 1);
+
+        let notes_list = format_human(
+            "scratchpad",
+            &json!({
+                "action": "list",
+                "notes": [
+                    {"id": 10, "pinned": false, "title": "Partial Import", "incomplete": true},
+                    {"id": 11, "pinned": true, "title": "Clean Note", "incomplete": false}
+                ]
+            }),
+        );
+        assert!(notes_list.contains("#10  Partial Import [Incomplete]"));
+        assert!(!notes_list.contains("Clean Note [Incomplete]"));
+
+        let note_get = format_human(
+            "scratchpad",
+            &json!({"action": "get", "id": 10, "title": "Partial Import", "incomplete": true, "body": "Opening lines"}),
+        );
+        assert!(note_get.starts_with("# Partial Import [Incomplete]"));
     }
 }

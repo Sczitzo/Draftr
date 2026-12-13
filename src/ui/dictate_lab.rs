@@ -581,16 +581,23 @@ fn home_rail_btn(
     }
 }
 
-fn home_row_action_btn(ui: &mut Ui, p: &Palette, label: &str) -> Response {
+fn home_row_action_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    enabled: bool,
+    a11y_label: &str,
+) -> Response {
     let font = FontId::proportional(11.5);
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, p.fg));
     let w = (galley.size().x + 18.0).max(46.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
-    let (fg, fill, stroke) = widgets::icon_action_btn_colors(p, resp.hovered(), true);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), sense);
+    let (fg, fill, stroke) = widgets::icon_action_btn_colors(p, enabled && resp.hovered(), enabled);
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(6), fill);
     painter.rect_stroke(rect, CornerRadius::same(6), stroke, StrokeKind::Inside);
-    if resp.has_focus() {
+    if enabled && resp.has_focus() {
         painter.rect_stroke(
             rect,
             CornerRadius::same(6),
@@ -603,8 +610,12 @@ fn home_row_action_btn(ui: &mut Ui, p: &Palette, label: &str) -> Response {
         galley,
         fg,
     );
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, a11y_label));
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 fn render_slim_tip_cta(ui: &mut Ui, p: &Palette, label: &str) -> Response {
@@ -1249,7 +1260,31 @@ fn render_mic_quiz_device_picker(
                 }
             }
         });
+        if widgets::ghost_btn(ui, p, "Refresh mics", true).clicked() {
+            actions.push(UiAction::RefreshMics);
+        }
     });
+    if mics.is_empty() {
+        ui.add_space(6.0);
+        let fill = blend(p.surface, p.amber, if p.dark { 0.14 } else { 0.10 });
+        let fg = Palette::ensure_text_aa(p.amber, fill, p.fg);
+        Frame::default()
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, blend(p.line_soft(), p.amber, 0.55)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("No microphone found. Connect or enable an input device in Windows, then click Refresh mics.")
+                            .size(12.0)
+                            .color(fg),
+                    )
+                    .wrap(),
+                );
+            });
+    }
 }
 
 fn render_mic_quiz_progress_segments(
@@ -1355,6 +1390,7 @@ pub fn render_mic_quiz_modal(
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .constrain(true)
         .show(ctx, |ui| {
+            ctx.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
             Frame::default()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.5_f32, p.accent))
@@ -1383,8 +1419,23 @@ pub fn render_mic_quiz_modal(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (x_r, x_resp) =
                                 ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                            x_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    "Close microphone calibration",
+                                )
+                            });
                             if x_resp.hovered() {
                                 ui.painter().rect_filled(x_r, CornerRadius::same(6), p.surface2);
+                            }
+                            if x_resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    x_r.expand(1.5),
+                                    CornerRadius::same(6),
+                                    Stroke::new(2.0_f32, p.accent),
+                                    StrokeKind::Outside,
+                                );
                             }
                             widgets::draw_close_x(
                                 ui.painter(),
@@ -1776,8 +1827,14 @@ pub fn render_dictate(
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if widgets::secondary_btn(ui, p, "Open General Settings", true).clicked() {
+                        actions.push(UiAction::OpenSettingsSection(SettingsSection::General));
+                    }
                     if widgets::secondary_btn(ui, p, "Calibrate mic", true).clicked() {
                         actions.push(UiAction::MicQuizOpen);
+                    }
+                    if widgets::ghost_btn(ui, p, "Refresh mics", true).clicked() {
+                        actions.push(UiAction::RefreshMics);
                     }
                     if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
                         actions.push(UiAction::ClearRecordingError);
@@ -2126,7 +2183,12 @@ fn render_hero_details(
     // Keep Command Mode and Screen Assistant on their own existing controls.
     if recording && dictate_ui.recording_mode == crate::engine::RecordingMode::Dictation {
         let (mode, hint) = if dictate_ui.voice_test {
-            ("Voice test", "Finish adds this test to Home and History. Discard (Esc) cancels this recording.")
+            let dest = if view.settings.dictation_only {
+                "Finish adds this test to Recent on Home. Discard (Esc) cancels this recording."
+            } else {
+                "Finish adds this test to Home and History. Discard (Esc) cancels this recording."
+            };
+            ("Voice test", dest)
         } else if dictate_ui.hands_free {
             ("Hands-free", "Tap your hotkey again to finish. Discard (Esc) cancels this recording.")
         } else {
@@ -2156,6 +2218,17 @@ fn render_hero_details(
         });
         return;
     }
+    let no_mic = !recording && !working && !loading && !unavailable && view.mics.is_empty();
+    let saved_mic = view.settings.microphone.trim();
+    let missing_saved_mic = !recording
+        && !working
+        && !loading
+        && !unavailable
+        && !no_mic
+        && !saved_mic.is_empty()
+        && !view.mics.iter().any(|m| m == saved_mic);
+    let can_start_hero = can_start && !no_mic && !missing_saved_mic;
+
     let headline = if recording {
         "Listening"
     } else if working {
@@ -2164,6 +2237,10 @@ fn render_hero_details(
         "Getting ready…"
     } else if unavailable {
         "Speech unavailable"
+    } else if no_mic {
+        "No microphone found"
+    } else if missing_saved_mic {
+        "Selected microphone unavailable"
     } else {
         "Ready when you are"
     };
@@ -2176,6 +2253,10 @@ fn render_hero_details(
         ("loading", p.amber, false, None)
     } else if unavailable {
         ("unavailable", p.rec, false, None)
+    } else if no_mic {
+        ("no microphone", p.amber, false, Some("Connect or enable a microphone in Windows, then click Refresh mics."))
+    } else if missing_saved_mic {
+        ("mic unavailable", p.amber, false, Some("Your chosen microphone is disconnected. Choose another in Settings -> General."))
     } else {
         hero_ready_status(p, view)
     };
@@ -2206,12 +2287,20 @@ fn render_hero_details(
         } else {
             format!("Speech engine unavailable ({reason}). Check Settings -> Voice & AI.")
         }
+    } else if no_mic {
+        "Connect or enable a microphone in Windows, then click Refresh mics or open General Settings.".to_owned()
+    } else if missing_saved_mic {
+        format!("Saved microphone \"{saved_mic}\" is not connected. Open General Settings to pick another or click Refresh mics.")
+    } else if view.settings.dictation_only {
+        "Click a text box in another app, then hold your shortcut. Test here with the mic. Finish saves to Recent on Home. Discard cancels.".to_owned()
     } else {
         "Click a text box in another app, then hold your shortcut. Test here with the mic. Finish saves to History. Discard cancels.".to_owned()
     };
 
     let puck_tip = if recording {
         "Finish this recording"
+    } else if view.settings.dictation_only {
+        "Start a voice test. Finish saves it to Recent on Home. Discard cancels it."
     } else {
         "Start a voice test. Finish saves it to History. Discard cancels it."
     };
@@ -2225,6 +2314,10 @@ fn render_hero_details(
         "Speech engine is loading…"
     } else if unavailable {
         "Speech unavailable. Check Settings → Voice & AI."
+    } else if no_mic {
+        "No microphone found. Connect a mic and click Refresh mics."
+    } else if missing_saved_mic {
+        "Selected microphone is disconnected. Choose another in Settings → General."
     } else {
         "Finish the current operation first"
     };
@@ -2233,14 +2326,14 @@ fn render_hero_details(
     if wide_stage {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
-            let puck = widgets::puck_record_btn(ui, p, recording, recording || can_start)
+            let puck = widgets::puck_record_btn(ui, p, recording, recording || can_start_hero)
                 .on_hover_text(puck_tip)
                 .on_disabled_hover_text(puck_disabled_tip);
             view.tour_registry.track("dictate.puck", &puck);
             if puck.clicked() {
                 if recording {
                     actions.push(UiAction::FinishDictation);
-                } else if can_start {
+                } else if can_start_hero {
                     actions.push(UiAction::StartDictation);
                 }
             }
@@ -2264,6 +2357,17 @@ fn render_hero_details(
                     if widgets::secondary_btn(ui, p, "Open Voice & AI", true).clicked() {
                         actions.push(UiAction::OpenSettingsSection(SettingsSection::VoiceAi));
                     }
+                } else if no_mic || missing_saved_mic {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        if widgets::secondary_btn(ui, p, "Open General Settings", true).clicked() {
+                            actions.push(UiAction::OpenSettingsSection(SettingsSection::General));
+                        }
+                        if widgets::ghost_btn(ui, p, "Refresh mics", true).clicked() {
+                            actions.push(UiAction::RefreshMics);
+                        }
+                    });
                 }
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -2313,14 +2417,14 @@ fn render_hero_details(
     } else {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            let puck = widgets::puck_record_btn(ui, p, recording, recording || can_start)
+            let puck = widgets::puck_record_btn(ui, p, recording, recording || can_start_hero)
                 .on_hover_text(puck_tip)
                 .on_disabled_hover_text(puck_disabled_tip);
             view.tour_registry.track("dictate.puck", &puck);
             if puck.clicked() {
                 if recording {
                     actions.push(UiAction::FinishDictation);
-                } else if can_start {
+                } else if can_start_hero {
                     actions.push(UiAction::StartDictation);
                 }
             }
@@ -2357,6 +2461,17 @@ fn render_hero_details(
             if widgets::secondary_btn(ui, p, "Open Voice & AI", true).clicked() {
                 actions.push(UiAction::OpenSettingsSection(SettingsSection::VoiceAi));
             }
+        } else if no_mic || missing_saved_mic {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if widgets::secondary_btn(ui, p, "Open General Settings", true).clicked() {
+                    actions.push(UiAction::OpenSettingsSection(SettingsSection::General));
+                }
+                if widgets::ghost_btn(ui, p, "Refresh mics", true).clicked() {
+                    actions.push(UiAction::RefreshMics);
+                }
+            });
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
@@ -2569,13 +2684,18 @@ fn render_dictate_sandbox_drawer(
                 dictate_ui.active_drawer = HomeDrawer::None;
             }
             ui.add_space(6.0);
+            let sandbox_hint = if view.settings.dictation_only {
+                "Speak here to test your mic. Finished tests stay in Draftr (Recent on Home) without pasting elsewhere."
+            } else {
+                "Speak here to test your mic. Finished tests stay in Draftr (Recent on Home and History) without pasting elsewhere."
+            };
             ui.add(
                 TextEdit::multiline(&mut dictate_ui.sandbox_text)
                     .id(sandbox_id)
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
                     .margin(Margin::symmetric(10, 8))
-                    .hint_text("Speak here to test your mic. Your words stay right here."),
+                    .hint_text(sandbox_hint),
             );
             let has_text = !dictate_ui.sandbox_text.trim().is_empty();
             if has_text {
@@ -2776,34 +2896,57 @@ fn render_file_import_drawer(
                             });
                     });
                 ui.add_space(8.0);
+                let actions_ready = !fi.active;
+                let busy_tip = "Wait for transcription to finish or click Cancel.";
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    if widgets::primary_btn(ui, p, "Copy", true).clicked() {
+                    if widgets::primary_btn(ui, p, "Copy", actions_ready)
+                        .on_disabled_hover_text(busy_tip)
+                        .clicked()
+                    {
                         actions.push(UiAction::CopyAudioImport);
                     }
                     if !view.settings.dictation_only {
-                        if widgets::secondary_btn(ui, p, "Send to Lab", true).clicked() {
+                        if widgets::secondary_btn(ui, p, "Send to Lab", actions_ready)
+                            .on_disabled_hover_text(busy_tip)
+                            .clicked()
+                        {
                             actions.push(UiAction::SendAudioImportToLab);
                         }
-                        if widgets::secondary_btn(ui, p, "Send to Rewrite", true).clicked() {
+                        if widgets::secondary_btn(ui, p, "Send to Rewrite", actions_ready)
+                            .on_disabled_hover_text(busy_tip)
+                            .clicked()
+                        {
                             actions.push(UiAction::SendAudioImportToTransforms);
                         }
-                        if widgets::secondary_btn(ui, p, "Save to Meetings", true)
-                            .on_hover_text("Saves text without speaker turns and starts a local summary when available.").clicked() {
+                        if widgets::secondary_btn(ui, p, "Save to Meetings", actions_ready)
+                            .on_hover_text("Saves text without speaker turns and starts a local summary when available.")
+                            .on_disabled_hover_text(busy_tip)
+                            .clicked()
+                        {
                             actions.push(UiAction::SaveAudioImportToMeetings);
                         }
-                        if widgets::secondary_btn(ui, p, "Save to Scratchpad", true).clicked() {
+                        if widgets::secondary_btn(ui, p, "Save to Scratchpad", actions_ready)
+                            .on_disabled_hover_text(busy_tip)
+                            .clicked()
+                        {
                             actions.push(UiAction::SaveAudioImportToScratchpad);
                         }
                     }
-                    if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
+                    if widgets::ghost_btn(ui, p, "Clear", actions_ready)
+                        .on_disabled_hover_text(busy_tip)
+                        .clicked()
+                    {
                         dictate_ui.active_drawer = HomeDrawer::None;
                         actions.push(UiAction::ClearAudioFileImport);
                     }
                 });
             } else if fi.error.is_some() || !fi.status.trim().is_empty() {
                 ui.add_space(6.0);
-                if widgets::ghost_btn(ui, p, "Clear", true).clicked() {
+                if widgets::ghost_btn(ui, p, "Clear", !fi.active)
+                    .on_disabled_hover_text("Wait for transcription to finish or click Cancel.")
+                    .clicked()
+                {
                     dictate_ui.active_drawer = HomeDrawer::None;
                     actions.push(UiAction::ClearAudioFileImport);
                 }
@@ -3176,16 +3319,21 @@ fn render_recent_section(
                             },
                         );
 
+                        let a11y_snip = clip_text(text, 36);
+                        let write_a11y = format!("To Writing: {a11y_snip}");
+                        let copy_a11y = format!("Copy: {a11y_snip}");
+                        let can_write = !view.transform_run.running;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if !view.settings.dictation_only
-                                && home_row_action_btn(ui, p, "To Writing")
-                                    .on_hover_text("Send this dictation to Rewrite text")
+                                && home_row_action_btn(ui, p, "To Writing", can_write, &write_a11y)
+                                    .on_hover_text("Edit a copy in Rewrite. Your previous draft stays in Kept.")
+                                    .on_disabled_hover_text("Wait for the current Rewrite edit to finish.")
                                     .clicked()
                             {
                                 actions.push(UiAction::SendRecentToWriting(crate::file_import::history_copy(entry, text)));
                             }
-                            if home_row_action_btn(ui, p, "Copy")
+                            if home_row_action_btn(ui, p, "Copy", true, &copy_a11y)
                                 .on_hover_text("Copy dictation to clipboard")
                                 .clicked()
                             {
@@ -3194,39 +3342,45 @@ fn render_recent_section(
                         });
                     });
                 } else {
+                    let a11y_snip = clip_text(text, 36);
+                    let write_a11y = format!("To Writing: {a11y_snip}");
+                    let copy_a11y = format!("Copy: {a11y_snip}");
+                    let can_write = !view.transform_run.running;
+                    let actions_reserve = if view.settings.dictation_only { 58.0 } else { 138.0 };
                     ui.horizontal(|ui| {
+                        let left_w = (ui.available_width() - actions_reserve - 6.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, 0.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(left_w);
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if !entry.app_name.trim().is_empty() {
+                                    widgets::app_icon(ui, p, &entry.app_name, app_icon, 20.0);
+                                } else if entry.kind == "file_import" {
+                                    render_recent_source_badge_icon(ui, p, widgets::Icon::AudioFile);
+                                } else {
+                                    render_recent_source_badge_icon(ui, p, widgets::Icon::Mic);
+                                }
+                                render_recent_meta_line(ui, p, entry, time);
+                            },
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if !view.settings.dictation_only
-                                && home_row_action_btn(ui, p, "To Writing")
-                                    .on_hover_text("Send this dictation to Rewrite text")
+                                && home_row_action_btn(ui, p, "To Writing", can_write, &write_a11y)
+                                    .on_hover_text("Edit a copy in Rewrite. Your previous draft stays in Kept.")
+                                    .on_disabled_hover_text("Wait for the current Rewrite edit to finish.")
                                     .clicked()
                             {
                                 actions.push(UiAction::SendRecentToWriting(crate::file_import::history_copy(entry, text)));
                             }
-                            if home_row_action_btn(ui, p, "Copy")
+                            if home_row_action_btn(ui, p, "Copy", true, &copy_a11y)
                                 .on_hover_text("Copy dictation to clipboard")
                                 .clicked()
                             {
                                 actions.push(UiAction::CopyText(crate::file_import::history_copy(entry, text), "Copied"));
                             }
-                            let left_w = ui.available_width().max(80.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(left_w, 0.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.set_max_width(left_w);
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    if !entry.app_name.trim().is_empty() {
-                                        widgets::app_icon(ui, p, &entry.app_name, app_icon, 20.0);
-                                    } else if entry.kind == "file_import" {
-                                        render_recent_source_badge_icon(ui, p, widgets::Icon::AudioFile);
-                                    } else {
-                                        render_recent_source_badge_icon(ui, p, widgets::Icon::Mic);
-                                    }
-                                    render_recent_meta_line(ui, p, entry, time);
-                                },
-                            );
                         });
                     });
                     widgets::delivery_hint(ui, p, &entry.outcome);
@@ -12327,7 +12481,7 @@ mod tests {
                 vocab_suggestions: &[],
                 models: &[],
                 ollama_available,
-                mics: &[],
+                mics: crate::ui::test_default_mics(),
                 model_status,
                 update_status,
                 api_keys_present: api_keys,
@@ -12667,7 +12821,7 @@ mod tests {
             vocab_suggestions: &suggestions,
             models: &[],
             ollama_available: false,
-            mics: &[],
+            mics: crate::ui::test_default_mics(),
             model_status: &model_status,
             update_status: &update_status,
             api_keys_present: (false, false, false),
@@ -13045,7 +13199,7 @@ mod tests {
             vocab_suggestions: &[],
             models: &[],
             ollama_available: false,
-            mics: &[],
+            mics: crate::ui::test_default_mics(),
             model_status: &model_status,
             update_status: &update_status,
             api_keys_present: (false, false, false),

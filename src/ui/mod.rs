@@ -65,6 +65,21 @@ pub const TONE_COMPARISON_INPUT_ID: &str = "draftr-tone-comparison-input";
 pub const MEETING_ASK_INPUT_ID: &str = "draftr-meeting-ask-input";
 pub const SETTINGS_SEARCH_ID: &str = "draftr-settings-search";
 pub const HELP_SEARCH_ID: &str = "draftr-help-search";
+pub const TOUR_PRIMARY_BTN_ID: &str = "draftr-tour-primary-btn";
+pub const VOICE_REC_CHANGE_BTN_ID: &str = "draftr-voice-rec-change-btn";
+pub const AI_MODEL_CHANGE_BTN_ID: &str = "draftr-ai-model-change-btn";
+pub const SCREEN_ASSISTANT_OPEN_BTN_ID: &str = "draftr-screen-assistant-open-btn";
+pub const SCREEN_ASSISTANT_BACK_BTN_ID: &str = "draftr-screen-assistant-back-btn";
+
+/// Clear native egui `TextEditState` (Undo/selection) for Rewrite text editors so Undo
+/// never crosses draft boundaries.
+pub fn clear_transforms_text_edit_state(ctx: &eframe::egui::Context) {
+    ctx.data_mut(|data| {
+        for id in [TRANSFORMS_INPUT_ID, transform_editor::INSTRUCTION] {
+            data.remove::<eframe::egui::text_edit::TextEditState>(eframe::egui::Id::new(id));
+        }
+    });
+}
 
 /// Returns `true` when Draftr's main window is visible on screen (neither hidden/parked to tray
 /// nor minimized). Used to pause purely decorative animation timers without touching Lantern or
@@ -663,6 +678,8 @@ pub struct MeetingUiState {
     pub ask_all_meetings: bool,
     pub ask_input: String,
     pub skill_output: Option<(String, String)>,
+    pub skill_source_incomplete: bool,
+    pub skill_source_unreviewed_speakers: bool,
     pub skill_running: bool,
     pub skill_note_id: Option<u64>,
     pub skill_error: Option<String>,
@@ -691,6 +708,7 @@ pub struct MeetingUiState {
     pub renaming_speaker: Option<(u64, String, String)>,
     pub speaker_picker: Option<(u64, usize)>,
     pub undo_speaker: Option<crate::meeting::SpeakerChange>,
+    pub undo_speaker_rename: Option<(u64, String, Option<String>)>,
 }
 
 #[allow(dead_code)]
@@ -1029,6 +1047,7 @@ impl Default for TestUiStores {
 struct TestUiViewDefaults {
     snap: Snap,
     levels: VecDeque<f32>,
+    mics: Vec<String>,
     history_stats: HistoryStatsView,
     model_status: ModelStatusSnapshot,
     update_status: crate::updater::UpdateSnapshot,
@@ -1052,6 +1071,7 @@ fn test_view_defaults() -> &'static TestUiViewDefaults {
             outcome: None,
         },
         levels: VecDeque::new(),
+        mics: vec!["Default Microphone".into()],
         history_stats: HistoryStatsView::default(),
         model_status: ModelStatusSnapshot::default(),
         update_status: crate::updater::UpdateSnapshot::default(),
@@ -1075,7 +1095,7 @@ pub(crate) fn make_test_view<'a>(page: Page, settings: &'a Settings) -> UiView<'
         vocab_suggestions: &[],
         models: &[],
         ollama_available: false,
-        mics: &[],
+        mics: &d.mics,
         model_status: &d.model_status,
         update_status: &d.update_status,
         api_keys_present: (false, false, false),
@@ -1116,6 +1136,12 @@ pub(crate) fn make_test_view<'a>(page: Page, settings: &'a Settings) -> UiView<'
         stacked_in_flight: 0,
         deeplink_os_registered: false,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_default_mics() -> &'static [String] {
+    static MICS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    MICS.get_or_init(|| vec!["Default Microphone".into()])
 }
 
 #[cfg(test)]
@@ -1192,6 +1218,7 @@ pub enum UiAction {
     MicQuizStartWhisperTest,
     MicQuizFinishWhisperTest,
     MicQuizApplyRecommendations,
+    RefreshMics,
 
     // Call Auto-Detect banner
     CallRecordNow,
@@ -1289,6 +1316,7 @@ pub enum UiAction {
         default_label: String,
         display_name: String,
     },
+    MeetingUndoSpeakerRename,
     MeetingRunSkill {
         note_id: u64,
         skill_id: String,
