@@ -546,12 +546,51 @@ fn capitalize_first_char(s: &str) -> String {
     }
 }
 
-fn compile_wrong_regex(wrong: &str, case_sensitive: bool) -> Option<Regex> {
-    let parts: Vec<String> = wrong.split_whitespace().map(regex::escape).collect();
+// Only vary typography inside a word. Never drop punctuation or turn a space into a hyphen.
+fn alias_part(part: &str, flexible: bool) -> String {
+    if !flexible {
+        return regex::escape(part);
+    }
+    let mut pattern = String::new();
+    let mut from = 0;
+    for (at, punct) in part.match_indices(['\'', '’', '-', '‐', '‑']) {
+        let end = at + punct.len();
+        if part[..at].chars().next_back().is_some_and(char::is_alphanumeric)
+            && part[end..].chars().next().is_some_and(char::is_alphanumeric)
+        {
+            pattern.push_str(&regex::escape(&part[from..at]));
+            pattern.push_str(if matches!(punct, "'" | "’") { "['’]" } else { "[-‐‑]" });
+            from = end;
+        }
+    }
+    pattern.push_str(&regex::escape(&part[from..]));
+    pattern
+}
+
+// A necessary condition only. The regex still checks spacing, case and punctuation.
+fn contains_parts_in_order(mut text: &str, phrase: &str) -> bool {
+    for part in phrase.split_whitespace() {
+        let Some((_, rest)) = text.split_once(part) else {
+            return false;
+        };
+        text = rest;
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALIAS_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn compile_wrong_regex(wrong: &str, case_sensitive: bool, flexible: bool) -> Option<Regex> {
+    #[cfg(test)]
+    ALIAS_COMPILATIONS.with(|count| count.set(count.get() + 1));
+    let parts: Vec<String> = wrong.split_whitespace().map(|p| alias_part(p, flexible)).collect();
     if parts.is_empty() {
         return None;
     }
-    let body = parts.join(r"\s+");
+    let body = parts.join(r"[\t\p{Zs}]+");
     let pattern = if case_sensitive {
         body
     } else {
@@ -563,11 +602,13 @@ fn compile_wrong_regex(wrong: &str, case_sensitive: bool) -> Option<Regex> {
 /// Applies deterministic longest-match-first Unicode word-boundary dictionary replacements.
 ///
 /// - Skips vocabulary-hint entries where `wrong` is empty.
+/// - Keeps phrases on one line. Unambiguous, case-insensitive manual aliases also accept
+///   typographic variants of apostrophes and hyphens inside words.
 /// - Uses [`crate::formatting::has_whole_word_boundaries`] and skips apostrophe contractions
 ///   (e.g. `'t`, `'s`, `don't`, `cat's`).
 /// - Skips protected spans (code blocks/inline code, URLs, emails, and technical literals).
 /// - Preserves sentence-initial capitalization when `!case_sensitive` and `right` is lowercase
-///   (without internal camelCase brand styling such as `iPhone` or `macOS`).
+///   except for protected literals and internal camelCase styling such as `iPhone` or `macOS`.
 /// - Performs a single non-recursive pass, reserving already-canonical longer spans so shorter
 ///   overlapping rules cannot rewrite them, while ignoring no-op matches for hit counting.
 ///
@@ -609,10 +650,37 @@ pub fn apply_replacements(text: &str, entries: &[DictionaryEntry]) -> (String, V
     // (start, end, replacement, entry_id)
     let mut chosen: Vec<(usize, usize, String, u64)> = Vec::new();
     let mut reserved_spans: Vec<(usize, usize)> = Vec::new();
-    for &(_, entry) in &active {
-        let Some(re) = compile_wrong_regex(&entry.wrong, entry.case_sensitive) else {
+    // Every literal part must occur in the original text. Limit repeated scans to
+    // short ASCII dictations so Unicode folding and punctuation variants stay exact.
+    let folded = (text.len() <= 16_384 && text.is_ascii()).then(|| text.to_ascii_lowercase());
+    for &(norm_len, entry) in &active {
+        if let Some(lower) = folded.as_ref().filter(|_| entry.wrong.is_ascii()) {
+            let possible = if entry.case_sensitive {
+                contains_parts_in_order(text, &entry.wrong)
+            } else {
+                contains_parts_in_order(lower, &entry.wrong.to_ascii_lowercase())
+            };
+            if !possible {
+                continue;
+            }
+        }
+        let flexible = entry.source == DictSource::Manual
+            && !entry.case_sensitive
+            && entry.wrong.contains(['\'', '’', '-', '‐', '‑']);
+        let Some(mut re) = compile_wrong_regex(&entry.wrong, entry.case_sensitive, flexible) else {
             continue;
         };
+        // A second saved spelling must keep its literal punctuation. Check with
+        // the matcher itself: Unicode case folding can equate letters (ſ/s)
+        // that lowercasing keeps distinct. Only scan peers for an actual hit.
+        if flexible && re.is_match(text) && active.iter().any(|&(len, other)| {
+            len == norm_len && !std::ptr::eq(entry, other) && re.is_match(&other.wrong)
+        }) {
+            let Some(literal) = compile_wrong_regex(&entry.wrong, false, false) else {
+                continue;
+            };
+            re = literal;
+        }
         let right = entry.right.trim();
         let right_has_internal_upper = right.chars().skip(1).any(char::is_uppercase);
         for m in re.find_iter(text) {
@@ -634,6 +702,7 @@ pub fn apply_replacements(text: &str, entries: &[DictionaryEntry]) -> (String, V
                 && right.chars().next().is_some_and(char::is_lowercase)
                 && matched.chars().next().is_some_and(char::is_uppercase)
                 && is_sentence_start(text, start)
+                && crate::formatting::collect_protected_ranges(right).first().is_none_or(|r| r.0 != 0)
             {
                 capitalize_first_char(right)
             } else {
@@ -1007,6 +1076,120 @@ mod tests {
         assert_eq!(second, 0);
         assert_eq!(store.entries.len(), 3);
         assert_eq!(store.to_vocab_csv(), "Parakeet, Ollama, CLAUDE.md");
+    }
+
+    #[test]
+    fn skip_absent_aliases_without_changing_matches_or_counts() {
+        let mut entries: Vec<_> = (1..=500)
+            .map(|id| entry(id, &format!("project number {id}"), "wrong", false))
+            .collect();
+        entries.push(entry(501, "project number seven", "Project7", false));
+        entries.push(entry(502, "PROJECT NUMBER", "wrong", true));
+        entries.push(entry(503, "project", "wrong", false));
+        entries.push(entry(504, "seven seven seven", "wrong", false));
+        entries.push(entry(505, "seven number project", "wrong", false));
+        ALIAS_COMPILATIONS.with(|count| count.set(0));
+        let result = apply_replacements("Project\t NUMBER seven, project number seven.", &entries);
+        assert_eq!(result, ("Project7, Project7.".into(), vec![501, 501], 2));
+        assert_eq!(ALIAS_COMPILATIONS.with(|count| count.get()), 2);
+    }
+
+    #[test]
+    fn alias_filter_preserves_unicode_and_long_transcripts() {
+        let entries = [
+            entry(1, "kilo", "K", false),
+            entry(2, "sue's", "Sue", false),
+            entry(3, "co‑op", "Coop", false),
+            entry(4, "Kate", "Kate", false),
+        ];
+        assert_eq!(apply_replacements("Kilo sue’s co-op", &entries).0, "K Sue Coop");
+        assert_eq!(apply_replacements("meet kate", &entries).0, "meet Kate");
+        let long = format!("{}kilo", "keep ".repeat(4_000));
+        assert_eq!(apply_replacements(&long, &entries).1, vec![1]);
+    }
+
+    #[test]
+    fn spoken_aliases_preserve_literal_contact_details_at_sentence_start() {
+        let mut store = DictionaryStore::default();
+        for (wrong, right) in [
+            ("work email", "pat+orders@example.org"),
+            ("order page", "https://example.org/orders"),
+            ("project site", "example.org"),
+        ] {
+            store.add_entry(wrong, right, false, DictSource::Manual).unwrap();
+        }
+        let (out, ids, count) = apply_replacements(
+            "Work email, please. Order page! Project site?",
+            &store.entries,
+        );
+        assert_eq!(out, "pat+orders@example.org, please. https://example.org/orders! example.org?");
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(count, 3);
+        let prepared = crate::formatting::prepare_dictation_for_delivery(
+            &out, &store.to_vocab_csv(), &[], false,
+        );
+        assert_eq!(prepared.corrected, out);
+    }
+
+    #[test]
+    fn spoken_aliases_accept_only_equivalent_in_word_typography() {
+        let entries = [
+            entry(1, "sean o'neal", "Shawn O’Neill", false),
+            entry(2, "twenty-one elm", "21 Elm Street, Unit 4", false),
+            entry(3, "Pat O'Neil", "Pat O’Neill", true),
+        ];
+        let (out, ids, count) = apply_replacements(
+            "Invite Sean O’Neal to twenty‑one Elm. Also sean  o'neal.", &entries,
+        );
+        assert_eq!(out, "Invite Shawn O’Neill to 21 Elm Street, Unit 4. Also Shawn O’Neill.");
+        assert_eq!(ids, [1, 2, 1]);
+        assert_eq!(count, 3);
+
+        for input in [
+            "Sean Oneal", "Sean O’Nealy",
+            "Pat O’Neil", "pat o'neil", "twenty one Elm", "twenty—one Elm",
+            "Sean O’Neal’s", "unsean O’Neal", "see `sean o’neal`.",
+        ] {
+            assert_eq!(apply_replacements(input, &entries), (input.to_owned(), vec![], 0));
+        }
+    }
+
+    #[test]
+    fn spoken_aliases_do_not_combine_separate_lines() {
+        let entries = [entry(1, "office address", "21 Elm Street, Unit 4", false)];
+        for input in ["office\naddress", "office\r\naddress", "office\u{2029}address"] {
+            assert_eq!(apply_replacements(input, &entries), (input.to_owned(), vec![], 0));
+        }
+        assert_eq!(apply_replacements("office\u{a0}address", &entries).0, "21 Elm Street, Unit 4");
+    }
+
+    #[test]
+    fn spoken_aliases_respect_explicit_punctuation_when_saved_rules_differ() {
+        let entries = [
+            entry(1, "marie-claire", "Marie-Claire", false),
+            entry(2, "marie‑claire", "Marie Claire", false),
+        ];
+        let (out, ids, count) =
+            apply_replacements("Use marie-claire, marie‑claire and marie‐claire.", &entries);
+        assert_eq!(out, "Use Marie-Claire, Marie Claire and marie‐claire.");
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn spoken_aliases_respect_distinct_spelling_with_unicode_case_folding() {
+        // Rust's Unicode regex matches long s with s, and final sigma with sigma.
+        // A lowercase-only collision check lets the earlier rule steal the later one.
+        for (first, second) in [("sue's", "ſue’s"), ("ος-co", "οσ‑co")] {
+            for (a, b) in [(first, second), (second, first)] {
+                let entries = [entry(1, a, "First", false), entry(2, b, "Second", false)];
+                let text = format!("Use {a} then {b}.");
+                assert_eq!(
+                    apply_replacements(&text, &entries),
+                    ("Use First then Second.".into(), vec![1, 2], 2)
+                );
+            }
+        }
     }
 
     #[test]
