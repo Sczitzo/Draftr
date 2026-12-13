@@ -1523,10 +1523,10 @@ impl Core {
                     },
                 );
                 let mut history_to_persist: Option<HistoryEntry> = None;
+                let mut completed_status = String::new();
                 {
                     let mut fi = core.file_import.lock().unwrap();
                     if fi.gen == my_gen {
-                        fi.active = false;
                         match res {
                             Ok(outcome) => {
                                 fi.receive_transcript(outcome);
@@ -1558,12 +1558,17 @@ impl Core {
                                 fi.status = "Couldn't transcribe audio file.".into();
                             }
                         }
+                        // Keep Clear and the next import blocked until the History or
+                        // recovery event is queued. Never hold the import lock during I/O.
+                        fi.active = history_to_persist.is_some();
+                        if fi.active {
+                            completed_status = std::mem::replace(&mut fi.status, "Saving to History...".into());
+                        }
                         fi.ver = fi.ver.wrapping_add(1).max(1);
                     }
                 }
                 if let Some(entry) = history_to_persist {
-                    let _ = storage::append_history(&entry);
-                    core.emit(UiEvent::History(entry));
+                    core.record_import_history(my_gen, entry, completed_status, storage::append_history);
                 }
                 guard.armed = false;
                 core.apply_pending_speech_language();
@@ -1583,6 +1588,37 @@ impl Core {
             return Err(format!("Could not start transcription thread: {err}"));
         }
         Ok(())
+    }
+
+    fn record_import_history(
+        &self,
+        generation: u64,
+        entry: HistoryEntry,
+        completed_status: String,
+        append: impl FnOnce(&HistoryEntry) -> std::io::Result<()>,
+    ) {
+        let failure = "Could not save the transcript to History. A copy is in Kept until you close Draftr.";
+        let saved = append(&entry).is_ok();
+        let event = if saved {
+            UiEvent::History(entry)
+        } else {
+            UiEvent::Retained {
+                text: crate::file_import::history_copy(&entry, entry.text()),
+                reason: failure.into(),
+                // An import must never replace the last unsaved hotkey dictation.
+                kind: RetainedKind::Draft,
+            }
+        };
+        self.emit(event);
+        let mut fi = self.file_import.lock().unwrap();
+        if fi.gen == generation {
+            fi.active = false;
+            fi.status = completed_status;
+            if !saved {
+                fi.error = Some(failure.into());
+            }
+            fi.ver = fi.ver.wrapping_add(1).max(1);
+        }
     }
 
     pub fn cancel_file_import(&self) {
@@ -11907,6 +11943,45 @@ mod tests {
         core.file_import.lock().unwrap().update_preview("Partial words.".into());
         core.clear_file_import();
         assert_eq!(core.file_import_snapshot_if_changed(&mut version).unwrap(), FileImportSnapshot::default());
+    }
+
+    #[test]
+    fn file_import_disk_failure_keeps_text_without_claiming_saved_history() {
+        for (partial, fail) in [(true, true), (false, true), (true, false)] {
+            let (core, events) = Core::new(Settings::default(), true);
+            let mut state = core.file_import.lock().unwrap();
+            state.active = true;
+            state.gen = 42;
+            state.transcript = "Opening words".into();
+            state.incomplete = partial;
+            let entry = HistoryEntry {
+                raw: state.transcript.clone(), kind: "file_import".into(),
+                outcome: if partial { "audio file (partial)" } else { "audio file transcribed" }.into(),
+                ..Default::default()
+            };
+            drop(state);
+            core.record_import_history(42, entry, "Finished".into(), |_| {
+                core.cancel_file_import(); // A late cancel cannot undo a finished transcript.
+                assert!(core.file_import.try_lock().expect("unlocked during disk I/O").active);
+                core.clear_file_import();
+                assert_eq!(core.file_import_snapshot().transcript, "Opening words");
+                if fail { Err(std::io::Error::other("disk full")) } else { Ok(()) }
+            });
+            let events: Vec<_> = events.try_iter().collect();
+            if fail {
+                let [UiEvent::Retained { text, kind: RetainedKind::Draft, .. }] = events.as_slice()
+                    else { panic!("a failed save must only emit one recovery item") };
+                assert!(text.ends_with("Opening words"));
+                assert_eq!(text.contains(crate::file_import::INCOMPLETE_WARNING), partial);
+            } else {
+                assert!(matches!(events.as_slice(), [UiEvent::History(_)]));
+            }
+            let snapshot = core.file_import_snapshot();
+            assert_eq!(snapshot.transcript, "Opening words");
+            assert_eq!(snapshot.error.is_some(), fail);
+            assert_eq!(snapshot.status, "Finished");
+            assert!(!snapshot.active);
+        }
     }
 
     #[test]

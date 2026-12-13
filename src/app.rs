@@ -20675,6 +20675,15 @@ mod close_policy_tests {
         assert!(core_s.auto_pause_media);
         assert!(!core_s.auto_resume_media);
 
+        app.handle_actions(&ctx, vec![
+            crate::ui::UiAction::SetAutoPauseMedia(false),
+            crate::ui::UiAction::SetAutoResumeMedia(true),
+        ]);
+        app.persist();
+        let restored = app.core.settings.lock().unwrap().clone();
+        assert!(!restored.auto_pause_media && restored.auto_resume_media);
+        assert!(!app.settings.auto_pause_media && app.settings.auto_resume_media);
+
         remove_test_profile(&path);
     }
 
