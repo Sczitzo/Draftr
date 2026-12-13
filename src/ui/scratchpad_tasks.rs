@@ -1139,9 +1139,9 @@ pub fn render_tasks(
             widgets::badge(ui, p, &format!("{} done", counts.done), Some(p.green));
         }
         if completed_manual > 0 {
-            let clear_lbl = format!("Clear completed ({completed_manual})");
+            let clear_lbl = format!("Clear completed manual tasks ({completed_manual})");
             if widgets::ghost_btn(ui, p, &clear_lbl, true)
-                .on_hover_text("Remove completed manual tasks (supports 1-step Undo)")
+                .on_hover_text("Removes completed manual tasks across all filters. Meeting and Scratchpad tasks stay in place. Undo is available.")
                 .clicked()
             {
                 actions.push(UiAction::TasksClearCompleted);
@@ -1206,9 +1206,9 @@ pub fn render_tasks(
                         TextEdit::singleline(&mut state.new_task_due)
                             .id(Id::new(TASKS_DUE_INPUT_ID))
                             .desired_width(140.0)
-                            .hint_text("Due (YYYY-MM-DD)"),
+                            .hint_text("Date or label"),
                     )
-                    .on_hover_text("Optional due date: YYYY-MM-DD, today, tomorrow, or short text");
+                    .on_hover_text("Optional due date (YYYY-MM-DD, today or tomorrow) or a label such as Next sprint.");
                 if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
                 }
@@ -1235,9 +1235,9 @@ pub fn render_tasks(
                         TextEdit::singleline(&mut state.new_task_due)
                             .id(Id::new(TASKS_DUE_INPUT_ID))
                             .desired_width(150.0)
-                            .hint_text("Due (YYYY-MM-DD)"),
+                            .hint_text("Date or label"),
                     )
-                    .on_hover_text("Optional due date: YYYY-MM-DD, today, tomorrow, or short text");
+                    .on_hover_text("Optional due date (YYYY-MM-DD, today or tomorrow) or a label such as Next sprint.");
                 if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
                 }
@@ -1457,10 +1457,10 @@ fn render_task_row(
                                 TextEdit::singleline(&mut state.edit_due)
                                     .id(Id::new(TASKS_EDIT_DUE_ID))
                                     .desired_width(144.0)
-                                    .hint_text("Due (YYYY-MM-DD)"),
+                                    .hint_text("Date or label"),
                             )
                             .on_hover_text(
-                                "Optional due date: YYYY-MM-DD, today, tomorrow, or short text",
+                                "Optional due date (YYYY-MM-DD, today or tomorrow) or a label such as Next sprint.",
                             );
                         if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             save = true;
@@ -2600,8 +2600,12 @@ mod tests {
                 }
             }
             assert!(
-                texts.iter().any(|s| s.contains("Clear completed (1)")),
-                "width={width}: expected Clear completed (1)"
+                texts.iter().any(|s| s.contains("Clear completed manual tasks (1)")),
+                "width={width}: expected Clear completed manual tasks (1)"
+            );
+            assert!(
+                texts.iter().any(|s| s == "Date or label"),
+                "width={width}: due field must admit text labels"
             );
             assert!(
                 texts.iter().any(|s| s == "Due today"),

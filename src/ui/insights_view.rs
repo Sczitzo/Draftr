@@ -1228,7 +1228,7 @@ fn render_clean_rate_kpi(
             ui,
             p,
             "CLEAN RATE",
-            "Percent of dictated words needing no spelling or cleanup correction (100% - (corrections + dictionary fixes) / words; excludes snippet expansions).",
+            "The chart shows clean rate, 100% minus fixes per dictated word. Draftr counts cleanup and dictionary fixes or estimates them from text changes. Snippet expansions are excluded. A missed word can still score 100%.",
         );
         ui.add_space(2.0);
         let headline = match rep.deltas.clean_rate_pct {
@@ -1238,24 +1238,16 @@ fn render_clean_rate_kpi(
         render_kpi_value(ui, p, &headline);
         ui.add_space(4.0);
         if rep.deltas.clean_rate_pct.is_none() || rep.total_words == 0 {
-            render_kpi_delta_line(ui, p, "No dictations yet", None, "accuracy");
+            render_kpi_delta_line(ui, p, "No dictations yet", None, "");
         } else {
-            let (badge_txt, tint) = match rep.deltas.clean_rate_delta_pct {
-                Some(d) if d.is_finite() => {
-                    let sign = if d >= 0.0 { "+" } else { "" };
-                    let col = if d >= -0.05 { p.green } else { p.rec };
-                    (format!("{sign}{d:.1}%"), Some(col))
-                }
-                _ => {
-                    let txt = if rep.total_quality_fixes == 0 {
-                        "0 edits needed".to_owned()
-                    } else if rep.total_quality_fixes == 1 {
-                        "1 fix".to_owned()
-                    } else {
-                        format!("{} fixes", format_u64_commas(rep.total_quality_fixes))
-                    };
-                    (txt, Some(p.green))
-                }
+            let badge_txt = match rep.total_quality_fixes {
+                0 => "No fixes recorded".to_owned(),
+                n => format!("Recorded fixes ({})", format_u64_commas(n)),
+            };
+            let tint = Some(p.accent);
+            let context = match rep.deltas.clean_rate_delta_pct {
+                Some(d) if d.is_finite() => format!("{d:+.1} points {}", window_cmp_label(rep)),
+                _ => String::new(),
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1274,7 +1266,9 @@ fn render_clean_rate_kpi(
                 } else {
                     widgets::badge(ui, p, &badge_txt, tint);
                 }
-                ui.add(Label::new(RichText::new("accuracy").size(11.3).color(p.muted)).truncate());
+                if !context.is_empty() {
+                    ui.add(Label::new(RichText::new(context).size(11.3).color(p.muted)).truncate());
+                }
             });
         }
         ui.add_space(6.0);
@@ -1286,7 +1280,7 @@ fn render_clean_rate_kpi(
             format!("{v:.1}% clean")
         }) {
             if let Some(pt) = series.get(idx) {
-                let fixes_only = pt.clean_rate_pct.is_some_and(|pct| pct < 99.95);
+                let fixes_only = pt.clean_rate_pct.is_some_and(|pct| pct < 100.0);
                 actions.push(UiAction::InsightsDrillHistory {
                     day: Some(pt.date.clone()),
                     category: insights_ui.category_filter,
@@ -3839,6 +3833,35 @@ mod tests {
         }
         assert!(empty_texts.iter().any(|t| t == "No dictations yet"));
         assert!(!empty_texts.iter().any(|t| t == "0 edits needed"));
+        assert!(!empty_texts.iter().any(|t| t == "accuracy"));
+
+        // A misheard name left unchanged counts as zero recorded fixes.
+        let unchanged = crate::insights::compute_insights_with_options(
+            &[HistoryEntry {
+                when: "2026-12-05 10:00".into(),
+                unix: 1_796_464_800,
+                raw: "Send this to Jon".into(),
+                ..Default::default()
+            }],
+            MeetingStats::default(),
+            None,
+            "2026-12-07 12:00",
+            0,
+            crate::insights::InsightsComputeOptions::default(),
+        );
+        assert_eq!(unchanged.deltas.clean_rate_pct, Some(100.0));
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_kpi_group(ui, &p, &unchanged, &ui_state, &mut actions, ui.available_width(), &PRIMARY_KPI_CARDS);
+            });
+        });
+        let mut labels = Vec::new();
+        for shape in &out.shapes {
+            collect_texts(&shape.shape, &mut labels);
+        }
+        assert!(labels.iter().any(|t| t == "No fixes recorded"), "{labels:?}");
+        assert!(labels.iter().any(|t| t == "CLEAN RATE"));
+        assert!(!labels.iter().any(|t| t == "accuracy" || t == "0 edits needed"));
 
         // 2. Click-simulation across Snippets, Models, All 8 charts, Open Meetings, Add, Ignore, Undo.
         let entries = vec![

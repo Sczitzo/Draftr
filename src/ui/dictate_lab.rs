@@ -951,6 +951,33 @@ fn render_audio_rail_toggle(
     }
 }
 
+fn screen_capture_notice(view: &UiView<'_>) -> String {
+    let s = view.settings;
+    let scope = if s.assistant_capture_full_screen { "Full monitor" } else { "Active window" };
+    let live = s.assistant_provider == PromptProvider::Gemini && s.assistant_live_mode;
+    let engine = if live { "Gemini Live" } else { s.assistant_provider.label() };
+    let mut notice = format!("{scope} - {engine}");
+    if let Some((warning, _)) = super::provider_warning(s.assistant_provider, s.cloud_enabled, view.api_keys_present) {
+        notice.push_str(&format!(" - {warning}"));
+    } else if s.assistant_provider != PromptProvider::Local {
+        notice.push_str(" - ");
+        notice.push_str(super::assistant_capture_disclosure(live));
+    } else if !view.ollama_available {
+        notice.push_str(" - Check Ollama vision setup");
+    }
+    if s.assistant_speak_reply && s.assistant_use_elevenlabs && !s.assistant_use_zonos
+        && s.cloud_enabled && view.elevenlabs_key_present
+        && super::provider_warning(s.assistant_provider, s.cloud_enabled, view.api_keys_present).is_none()
+    {
+        notice.push_str(if live {
+            " If Live fails, ElevenLabs may receive the reply and charge for voice."
+        } else {
+            " ElevenLabs may receive the reply and charge for voice."
+        });
+    }
+    notice
+}
+
 fn render_home_utility_rail(
     ui: &mut Ui,
     p: &Palette,
@@ -1011,7 +1038,7 @@ fn render_home_utility_rail(
 
         if show_ask_screen
             && home_rail_btn(ui, p, widgets::Icon::Screen, "Ask screen", false, true, None)
-                .on_hover_text("Capture the screen once, ask a question out loud, and hear the reply")
+                .on_hover_text("Ask about one capture. For Active window, use the shortcut from the other app.")
                 .clicked()
         {
             actions.push(UiAction::StartScreenAssistant);
@@ -1038,6 +1065,9 @@ fn render_home_utility_rail(
         });
     }
 
+    if show_ask_screen {
+        ui.label(RichText::new(format!("Ask screen - {}", screen_capture_notice(view))).size(11.5).color(p.muted));
+    }
     if show_ai_state || ai_err.is_some() {
         ui.add_space(7.0);
         widgets::hline_soft(ui, p);
@@ -9849,6 +9879,30 @@ mod tests {
         assert!(joined.contains("Stop speaking"), "expected Stop speaking button while speaking");
         assert!(joined.contains("To Prompt Lab"), "expected To Prompt Lab button");
         assert!(joined.contains("Ask screen"), "expected Ask screen button on Dictate hero");
+        assert!(joined.contains("Ask screen - Active window - Local model"), "{joined}");
+        let mut cloud = settings.clone();
+        cloud.assistant_capture_full_screen = true;
+        cloud.assistant_provider = PromptProvider::Gemini;
+        cloud.assistant_live_mode = true;
+        cloud.cloud_enabled = true;
+        let cloud_view = UiView { settings: &cloud, ..view };
+        let notice = screen_capture_notice(&cloud_view);
+        assert!(notice.contains("Full monitor - Gemini Live") && notice.contains("Charges may apply"));
+        assert!(notice.contains("live microphone audio"));
+        assert!(!notice.contains("ElevenLabs"));
+        let mut external = cloud.clone();
+        external.assistant_speak_reply = true;
+        external.assistant_use_elevenlabs = true;
+        let speech_view = UiView { settings: &external, elevenlabs_key_present: true, ..cloud_view };
+        assert!(screen_capture_notice(&speech_view).contains("If Live fails, ElevenLabs"));
+        let local_voice = UiView { elevenlabs_key_present: false, ..speech_view };
+        assert!(!screen_capture_notice(&local_voice).contains("ElevenLabs"));
+        let mut standard = cloud.clone();
+        standard.assistant_live_mode = false;
+        let regular = screen_capture_notice(&UiView { settings: &standard, ..cloud_view });
+        assert!(regular.contains("question text") && !regular.contains("microphone audio"));
+        let missing = UiView { api_keys_present: (false, false, false), ..cloud_view };
+        assert!(screen_capture_notice(&missing).contains("Missing GEMINI_API_KEY"));
     }
 
     fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {

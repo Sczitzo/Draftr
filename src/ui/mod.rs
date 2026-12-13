@@ -1650,6 +1650,14 @@ pub enum UiAction {
     HotkeyModalCancel,
 }
 
+pub(crate) fn assistant_capture_disclosure(live: bool) -> &'static str {
+    if live {
+        "Sends the image and live microphone audio. Charges may apply."
+    } else {
+        "Sends the image and question text. Charges may apply."
+    }
+}
+
 pub(crate) fn provider_warning(
     provider: PromptProvider,
     cloud_enabled: bool,

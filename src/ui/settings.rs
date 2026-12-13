@@ -95,10 +95,19 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::General,
         title: "Dictation & clean hotkeys",
         location: "General · Dictation",
-        keywords: "general hotkey dictation clean paste mouse button right ctrl controller microphone",
+        keywords: "general hotkey dictation clean paste mouse button right ctrl controller",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "general.dictation",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Microphone",
+        location: "General · Dictation",
+        keywords: "mic input device audio recording sound default",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "general.microphone",
     },
     SettingsSearchEntry {
         section: SettingsSection::General,
@@ -122,7 +131,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::General,
         title: "Screen Assistant · Capture, AI & Voice",
         location: "General > Screen Assistant",
-        keywords: "screen assistant lantern hide reply after seconds timer capture scope vision gemini live zonos elevenlabs windows voice tts speak voice speed tone audio active window monitor",
+        keywords: "screen assistant ask screen privacy screenshot lantern hide reply after seconds timer capture scope vision gemini live zonos elevenlabs windows voice tts speak voice speed tone audio active window monitor",
         dictation_only_ok: false,
         target: SettingsSearchTarget::ScreenAssistant,
         target_key: "screen_assistant.tts",
@@ -131,7 +140,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::VoiceAi,
         title: "Voice recognition models & benchmarks",
         location: "Voice & AI > Speech models",
-        keywords: "voice recognition speech engine speech language language parakeet whisper local cpu download accuracy benchmark",
+        keywords: "voice recognition speech engine language parakeet whisper local cpu download accuracy benchmark offline on device internet",
         dictation_only_ok: true,
         target: SettingsSearchTarget::VoiceModal { kind: 1, ai_tab: None },
         target_key: "voice_ai.speech_models",
@@ -246,12 +255,30 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::PromptLab,
+        title: "Allow paid cloud APIs",
+        location: "Prompt Lab · Paid cloud APIs",
+        keywords: "cloud ai permission provider api key cost privacy internet online anthropic openai gemini",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "prompt_lab.cloud",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::PromptLab,
         title: "Prompt targets & cloud AI providers",
         location: "Prompt Lab",
         keywords: "prompt lab target auto coding general writing checking provider claude openai gemini local api key",
         dictation_only_ok: false,
         target: SettingsSearchTarget::Tab,
         target_key: "prompt_lab.main",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::System,
+        title: "Clear dictation history",
+        location: "System · Saved files & maintenance",
+        keywords: "delete remove erase clear history privacy saved dictation voice profile",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "system.history",
     },
     SettingsSearchEntry {
         section: SettingsSection::System,
@@ -337,7 +364,18 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
 ];
 
 fn search_settings_entries(query_lower: &str, dictation_only: bool) -> Vec<SettingsSearchEntry> {
-    let tokens = crate::ui::query_tokens(query_lower);
+    let mut tokens = crate::ui::query_tokens(query_lower);
+    // Restrict spelling aliases to navigation. A match never applies a setting.
+    for token in &mut tokens {
+        let canonical = match token.as_str() {
+            "microhpone" | "microfone" | "microphne" | "microponhe" => "microphone",
+            "ofline" | "offine" => "offline",
+            "histroy" | "histry" => "history",
+            "cluod" | "colud" => "cloud",
+            _ => continue,
+        };
+        *token = canonical.into();
+    }
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -822,7 +860,11 @@ fn render_search_jump_results(
             ui.vertical_centered(|ui| {
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("Try a different search term or clear the filter.")
+                    RichText::new(if state.filter.trim().eq_ignore_ascii_case("cloud") {
+                        "Cloud settings are in Full Workspace under Prompt Lab. Switch modes in General."
+                    } else {
+                        "Try a different search term or clear the filter."
+                    })
                         .size(13.0)
                         .color(p.muted),
                 );
@@ -2458,11 +2500,12 @@ fn render_screen_assistant_summary_card(
     let summary = format!("{hk} · {scope} · {engine}");
     let sc = ui.scope(|ui| {
         widgets::frame_titled(ui, p, "Screen Assistant", None, false, |ui| {
-            setting_row(
+            setting_status_row(
                 ui,
                 p,
                 "Configure vision, engine & voice",
-                Some(&summary),
+                &summary,
+                Some("Check what will be captured and which service will receive it."),
                 |ui| {
                     let btn = widgets::secondary_btn(ui, p, "Configure", true);
                     let btn_id = btn.id;
@@ -2536,7 +2579,7 @@ fn render_general(
             actions,
             |ui, state, actions| {
                 let dict_sc = ui.scope(|ui| {
-                    render_general_dictation_card(ui, p, view, actions);
+                    render_general_dictation_card(ui, p, view, state, actions);
                 });
                 maybe_highlight_search_target(ui, p, state, "general.dictation", dict_sc.response.rect);
                 if !view.settings.dictation_only {
@@ -2553,7 +2596,7 @@ fn render_general(
         );
     } else {
         let dict_sc = ui.scope(|ui| {
-            render_general_dictation_card(ui, p, view, actions);
+            render_general_dictation_card(ui, p, view, state, actions);
         });
         maybe_highlight_search_target(ui, p, state, "general.dictation", dict_sc.response.rect);
         ui.add_space(12.0);
@@ -2616,6 +2659,7 @@ fn render_general_dictation_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Dictation", None, false, |ui| {
@@ -2753,6 +2797,7 @@ fn render_general_dictation_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
+        let mic_top = ui.cursor().min;
         let mic_help = if view.settings.dictation_only {
             "Input device used for dictation."
         } else {
@@ -2799,6 +2844,8 @@ fn render_general_dictation_card(
                 }
             },
         );
+        let mic_rect = egui::Rect::from_min_max(mic_top, pos2(ui.max_rect().right(), ui.cursor().top()));
+        maybe_highlight_search_target(ui, p, state, "general.microphone", mic_rect);
 
         if !view.settings.dictation_only {
             ui.add_space(8.0);
@@ -3221,10 +3268,16 @@ fn render_general_screen_assistant_card(
             .iter()
             .find_map(|&(key, label)| (key == selected_engine).then_some(label))
             .unwrap_or("Local model (Ollama vision)");
-        setting_row(
+        let capture_notice = if view.settings.assistant_provider == PromptProvider::Local {
+            "Requires an Ollama vision model. Voice output has separate settings."
+        } else {
+            super::assistant_capture_disclosure(is_live)
+        };
+        setting_status_row(
             ui,
             p,
             "Assistant engine",
+            capture_notice,
             Some("Choose Gemini Live for instant spoken replies with live transcript (press Esc to stop), or streaming text + TTS."),
             |ui| {
                 if widgets::styled_combo(
@@ -5051,7 +5104,12 @@ fn render_voice_ai(
                 } else {
                     ""
                 };
-                let speech_sub = format!("{speech_name}{speech_rec}");
+                let speech_status = match &view.snap.engine {
+                    crate::engine::EngineState::Ready(_) => "Ready on this PC",
+                    crate::engine::EngineState::Loading => "Loading on this PC",
+                    crate::engine::EngineState::Unavailable(_) => "Unavailable · check setup",
+                };
+                let speech_sub = format!("{speech_status} · {speech_name}{speech_rec}");
                 let speech_help = if view.settings.dictation_only {
                     "Turns your voice into text locally on your device."
                 } else {
@@ -5590,7 +5648,7 @@ fn render_voice_drilldown(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "Turns your voice into text locally on CPU. Benchmark any installed model for word accuracy and speed.",
+                                        "Installed speech models work offline on this PC. Downloads need internet access. Benchmark a model to check accuracy and speed.",
                                     )
                                     .size(12.0)
                                     .color(p.muted),
@@ -7571,10 +7629,15 @@ fn render_prompt_lab_targets_card(
             .map(|&prov| (prov, prov.label()))
             .collect();
 
-        setting_row(
+        setting_status_row(
             ui,
             p,
             "Writing AI",
+            if view.settings.prompt_engine == PromptProvider::Local {
+                "Requires a local model."
+            } else {
+                "Sends text to this provider. Charges may apply."
+            },
             Some("Provider that drafts and rewrites prompts in Prompt Lab."),
             |ui| {
                 let mut prov = view.settings.prompt_engine;
@@ -7639,10 +7702,15 @@ fn render_prompt_lab_targets_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        setting_row(
+        setting_status_row(
             ui,
             p,
             "Checking AI",
+            if view.settings.prompt_judge == PromptProvider::Local {
+                "Requires a local model."
+            } else {
+                "Sends text to this provider. Charges may apply."
+            },
             Some("Provider that scores drafts and highlights gaps."),
             |ui| {
                 let mut prov = view.settings.prompt_judge;
@@ -7911,6 +7979,7 @@ fn render_prompt_lab_cloud_card(
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Paid cloud APIs", None, false, |ui| {
+        let cloud_top = ui.cursor().min;
         let mut cloud = view.settings.cloud_enabled;
         if setting_toggle_row(
             ui,
@@ -7921,6 +7990,8 @@ fn render_prompt_lab_cloud_card(
         ) {
             actions.push(UiAction::SetCloudEnabled(cloud));
         }
+        let cloud_rect = egui::Rect::from_min_max(cloud_top, pos2(ui.max_rect().right(), ui.cursor().top()));
+        maybe_highlight_search_target(ui, p, state, "prompt_lab.cloud", cloud_rect);
         if !cloud
             && (view.settings.prompt_engine != PromptProvider::Local
                 || view.settings.prompt_judge != PromptProvider::Local)
@@ -8122,7 +8193,7 @@ fn render_system_updates_card(
         let (status_title, status_sub, is_err) = match &view.update_status.phase {
             UpdatePhase::Idle => (
                 "Signed updates via GitHub Releases".to_owned(),
-                String::new(),
+                "Checking for updates needs internet access. Installed speech models work offline.".to_owned(),
                 false,
             ),
             UpdatePhase::Checking => (
@@ -8432,11 +8503,13 @@ fn render_system_maintenance_card(
         if !can_clear_history {
             state.confirm_clear_history = false;
         }
-        setting_row(
+        let history_top = ui.cursor().min;
+        setting_status_row(
             ui,
             p,
             "Clear dictation history",
-            Some("Removes saved dictation history entries and cached Voice Profile stats."),
+            "Removes all history entries and cached Voice Profile stats.",
+            Some("This also clears cached app icons. Saved drafts and notes stay in place."),
             |ui| {
                 if state.confirm_clear_history {
                     if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
@@ -8460,6 +8533,8 @@ fn render_system_maintenance_card(
                 }
             },
         );
+        let history_rect = egui::Rect::from_min_max(history_top, pos2(ui.max_rect().right(), ui.cursor().top()));
+        maybe_highlight_search_target(ui, p, state, "system.history", history_rect);
 
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
@@ -9311,6 +9386,8 @@ mod tests {
             let sum_joined = sum_texts.join("\n");
             assert!(sum_joined.contains("Screen Assistant"));
             assert!(sum_joined.contains("Configure"));
+            assert!(sum_joined.contains("Active window"));
+            assert!(sum_joined.contains(settings.assistant_provider.label()));
 
             ui_state.screen_assistant_open = true;
             let mut actions = Vec::new();
@@ -9647,6 +9724,7 @@ mod tests {
                 collect(&c.shape, &mut texts);
             }
             let joined = texts.join("\n");
+            assert!(joined.contains("live microphone audio"));
             assert!(joined.contains("Gemini Live (Instant voice)"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Live voice"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Live model"), "w={w} h={h} got:\n{joined}");
@@ -11640,6 +11718,7 @@ mod tests {
         assert!(pl_joined.contains("Gemini"));
         assert!(pl_joined.contains("Cloud model for writing"));
         assert!(pl_joined.contains("Cloud model for checking"));
+        assert_eq!(pl_joined.matches("Charges may apply").count(), 2);
         assert!(!pl_joined.contains("when selected above"));
         assert!(!pl_joined.contains("Custom model ID"));
     }
@@ -13555,7 +13634,7 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            render_general_dictation_card(ui, &p, &view, &mut actions);
+                            render_general_dictation_card(ui, &p, &view, &mut SettingsUiState::default(), &mut actions);
                         });
                     });
                 },
@@ -13599,7 +13678,7 @@ mod tests {
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                render_general_dictation_card(ui, &p, &view, &mut actions);
+                                render_general_dictation_card(ui, &p, &view, &mut SettingsUiState::default(), &mut actions);
                             });
                         });
                     },
@@ -14391,6 +14470,69 @@ mod tests {
                 let (fg, fill, _) = widgets::icon_toggle_btn_colors(&tp, sel, hov);
                 let ratio = crate::theme::contrast_ratio(fg, fill);
                 assert!(ratio >= 4.5, "{}: icon_toggle_btn contrast = {ratio:.2}", theme.label());
+            }
+        }
+    }
+
+    #[test]
+    fn settings_search_privacy_jumps_reach_the_named_controls_without_changing_them() {
+        for dictation_only in [false, true] {
+            let settings = Settings { dictation_only, ..Settings::default() };
+            let view = crate::ui::make_test_view(Page::Settings, &settings);
+            for (query, key, section) in [
+                ("microphone", "general.microphone", SettingsSection::General),
+                ("mic", "general.microphone", SettingsSection::General),
+                ("microhpone", "general.microphone", SettingsSection::General),
+                ("ofline", "voice_ai.speech_models", SettingsSection::VoiceAi),
+                ("histroy", "system.history", SettingsSection::System),
+                ("offline", "voice_ai.speech_models", SettingsSection::VoiceAi),
+                ("history", "system.history", SettingsSection::System),
+                ("clear history", "system.history", SettingsSection::System),
+                ("cloud", "prompt_lab.cloud", SettingsSection::PromptLab),
+            ] {
+                let hits = search_settings_entries(query, dictation_only);
+                if dictation_only && query == "cloud" {
+                    assert!(hits.is_empty(), "Cloud controls require Full Workspace");
+                    continue;
+                }
+                assert_eq!(hits.first().map(|hit| hit.target_key), Some(key), "{query}");
+                let (ctx, p) = init_modal_test_ctx();
+                let mut state = SettingsUiState { filter: query.into(), ..Default::default() };
+                let mut actions = Vec::new();
+                let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0));
+                let mut labels = Vec::new();
+                for frame in 0..4 {
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(f64::from(frame) * 0.25),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                egui::ScrollArea::vertical().show(ui, |ui| {
+                                    if frame == 0 {
+                                        render_search_jump_results(ui, &p, &mut state, &hits, true);
+                                    }
+                                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                                });
+                            });
+                        },
+                    );
+                    labels.clear();
+                    for shape in &out.shapes {
+                        collect_modal_texts(&shape.shape, &mut labels);
+                    }
+                }
+                let target = if key == "voice_ai.speech_models" { "Voice recognition model" } else { hits[0].title };
+                assert!(
+                    labels.iter().any(|(label, rect)| label == target && screen.contains_rect(*rect)),
+                    "Jump to {query} missed {target}: {labels:?}"
+                );
+                assert_eq!(state.section, section, "{query}");
+                assert_eq!(state.search_highlight_key.as_deref(), Some(key), "{query}");
+                assert!(state.search_scroll_to_key.is_none(), "No matching row for {query}");
+                assert!(!state.confirm_clear_history && actions.is_empty(), "{query}: {actions:?}");
             }
         }
     }
