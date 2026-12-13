@@ -6027,23 +6027,26 @@ fn is_already_clean_short(settings: &Settings, raw: &str, effective_vocab: &str)
 // acquire a second clause, so never infer punctuation while recording.
 fn direct_question(raw: &str, vocab: &str) -> Option<String> {
     let body = raw.strip_suffix('?').unwrap_or(raw);
-    if body.len() > 100 || !["How do I ", "How can I ", "Where can I ", "What is the "]
-        .iter().any(|start| body.starts_with(start))
-    {
+    let definition = body.starts_with("What does ") && body.ends_with(" mean");
+    let simple = ["How do I ", "How can I ", "Where can I ", "What is the "]
+        .iter().any(|start| body.starts_with(start));
+    if body.len() > 100 || !(definition || simple) {
         return None;
     }
+    let prefix_len = if definition { 2 } else { 3 };
     let mut seen = Vec::new();
     for word in body.split(' ') {
         if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic())
             || seen.len() == 10 || seen.iter().any(|w: &&str| w.eq_ignore_ascii_case(word))
-            || (seen.len() >= 3 && !word.bytes().all(|b| b.is_ascii_lowercase()))
+            || (seen.len() >= prefix_len && !word.bytes().all(|b| b.is_ascii_lowercase()))
+            || (definition && crate::formatting::is_tighten_filler(word))
             || matches!(word, "sorry" | "wait" | "no" | "instead" | "maybe" | "and" | "or" | "but")
         {
             return None;
         }
         seen.push(word);
     }
-    if seen.len() < 5 {
+    if seen.len() < prefix_len + 2 {
         return None;
     }
     let question = format!("{body}?");
@@ -6064,6 +6067,7 @@ fn finished_request_or_reference(text: &str, vocab: &str) -> bool {
     };
     let body = &text[..text.len() - 1];
     let mut reference = false;
+    let mut sentence_start = true;
     let mut seen = Vec::new();
     for token in body.split(' ') {
         let word = token.strip_suffix('.').unwrap_or(token);
@@ -6081,7 +6085,10 @@ fn finished_request_or_reference(text: &str, vocab: &str) -> bool {
                 return false;
             }
             reference = true;
+        } else if !sentence_start && word.bytes().any(|b| b.is_ascii_uppercase()) {
+            return false;
         }
+        sentence_start = token.ends_with('.');
         seen.push(lower);
     }
     let stops = body.matches('.').count();
@@ -10310,6 +10317,15 @@ mod offline_flow {
     }
 
     #[test]
+    fn direct_question_restores_missing_mark_in_a_short_definition_request() {
+        assert_eq!(direct_question("What does latency mean", "").as_deref(), Some("What does latency mean?"));
+        assert_eq!(direct_question("What does Really slow mean", ""), None);
+        assert_eq!(direct_question("What does that warning mean", "").as_deref(), Some("What does that warning mean?"));
+        assert_eq!(direct_question("What does the warning mean. Please wait", ""), None);
+        assert_eq!(direct_question("What does that warning mean exactly I wonder", ""), None);
+    }
+
+    #[test]
     fn finished_requests_and_references_avoid_rewriting_only_clear_text() {
         let mut settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
         let default = crate::app_tone::TonePreset::Default;
@@ -10337,7 +10353,7 @@ mod offline_flow {
             check(&settings, text, default, false);
         }
         for text in [
-            "Please really check the report today.", "Okay please file AB-1234 today.",
+            "Please do not Send the package today.", "Please really check the report today.", "Okay please file AB-1234 today.",
             "Order AB-1234,, shipped today.", "Please check the form..",
             "Please send the send the letter.", "Can someone, um, read this again?",
             "Please send my message actually no call her.", "Please explain how to make a list.",

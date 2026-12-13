@@ -257,15 +257,30 @@ pub(crate) fn allocate_loopback_port() -> Result<u16, String> {
     Ok(port)
 }
 
+// b12900 matches the text being dictated against the prompt and verifies
+// proposed tokens with the same model. Older runtimes can reject these flags.
+// Check the launcher, argument parser and server once per startup.
+fn supports_prompt_lookup(exe: &Path) -> bool {
+    let matches = |path: &Path, digest: &str| {
+        crate::update_manifest::sha256_size_and_pe_check(path).is_ok_and(|(hash, _)| hash == digest)
+    };
+    matches(exe, "596d562e41cd7c407433a40ac1c3c1913110e63c80c627f99f62c86af395bfc6")
+        && matches(&exe.with_file_name("llama-common.dll"),
+            "09eb51ac1ac81cab7b73391292180469806c3e538c467daafeca9662b0a43404")
+        && matches(&exe.with_file_name("llama-server-impl.dll"),
+            "ce4cc5f87a58d23e029d7c87a1043a325acf7fd918b4c3cedfe9340878bffb36")
+}
+
 fn build_llama_server_args(
     model_path: &Path,
     port: u16,
     api_key: &str,
     cpu_fallback: bool,
+    lookup_supported: bool,
 ) -> Vec<String> {
     let ngl = if cpu_fallback { "0" } else { "99" };
     let flash_attn = if cpu_fallback { "off" } else { "on" };
-    vec![
+    let mut args = vec![
         "--model".into(),
         model_path.to_string_lossy().into_owned(),
         "--host".into(),
@@ -283,7 +298,17 @@ fn build_llama_server_args(
         "--parallel".into(),
         "1".into(),
         "--no-webui".into(),
-    ]
+    ];
+    if lookup_supported && !cpu_fallback && find_catalog_entry("qwen2.5-1.5b")
+        .is_some_and(|model| model_path.file_name() == Some(std::ffi::OsStr::new(model.filename)))
+    {
+        args.extend([
+            "--spec-type", "ngram-simple",
+            "--spec-ngram-simple-size-n", "4",
+            "--spec-ngram-simple-size-m", "12",
+        ].map(String::from));
+    }
+    args
 }
 
 /// Pure watchdog decision function: determines whether an active `llama-server.exe` child should
@@ -1149,7 +1174,10 @@ fn spawn_and_wait_ready(
     let vram_lease = try_acquire_vram_lease_at(&lease_path)?;
     let port = allocate_loopback_port()?;
     let api_key = generate_api_key()?;
-    let args = build_llama_server_args(gguf, port, &api_key, cpu_fallback);
+    let args = build_llama_server_args(
+        gguf, port, &api_key, cpu_fallback,
+        !cpu_fallback && entry.id == "qwen2.5-1.5b" && supports_prompt_lookup(exe),
+    );
 
     let mut cmd = Command::new(exe);
     cmd.args(&args)
@@ -1414,9 +1442,25 @@ mod tests {
     }
 
     #[test]
+    fn prompt_lookup_uses_only_the_tested_local_runtime() {
+        let model = Path::new("Qwen2.5-1.5B-Instruct-Q4_K_M.gguf");
+        let args = build_llama_server_args(model, 51234, "test", false, true);
+        assert!(args.windows(2).any(|p| p == ["--spec-type", "ngram-simple"]));
+        assert!(args.windows(2).any(|p| p == ["--spec-ngram-simple-size-n", "4"]));
+        assert!(args.windows(2).any(|p| p == ["--spec-ngram-simple-size-m", "12"]));
+        assert!(!supports_prompt_lookup(Path::new("missing-server.exe")));
+        for (path, fallback, supported) in [
+            (model, false, false), (model, true, true), (Path::new("other.gguf"), false, true),
+        ] {
+            let ordinary = build_llama_server_args(path, 51234, "test", fallback, supported);
+            assert!(ordinary.iter().all(|flag| !flag.starts_with("--spec")));
+        }
+    }
+
+    #[test]
     fn server_args_cover_vulkan_and_cpu_fallback_modes() {
         let model = Path::new(r"C:\Models\Qwen3-4B-Q4_K_M.gguf");
-        let gpu_args = build_llama_server_args(model, 51234, "deadbeef", false);
+        let gpu_args = build_llama_server_args(model, 51234, "deadbeef", false, true);
         assert!(gpu_args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
         assert!(gpu_args.windows(2).any(|w| w == ["--port", "51234"]));
         assert!(gpu_args.windows(2).any(|w| w == ["--api-key", "deadbeef"]));
@@ -1427,7 +1471,7 @@ mod tests {
         assert!(gpu_args.windows(2).any(|w| w == ["--parallel", "1"]));
         assert!(gpu_args.iter().any(|a| a == "--no-webui"));
 
-        let cpu_args = build_llama_server_args(model, 51235, "deadbeef", true);
+        let cpu_args = build_llama_server_args(model, 51235, "deadbeef", true, true);
         assert!(cpu_args.windows(2).any(|w| w == ["--n-gpu-layers", "0"]));
         assert!(!cpu_args.iter().any(|a| a == "--ngl"));
         assert!(cpu_args.windows(2).any(|w| w == ["--flash-attn", "off"]));
