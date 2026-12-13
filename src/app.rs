@@ -23741,7 +23741,10 @@ mod close_policy_tests {
     #[test]
     fn whats_new_has_correct_controls_and_consistent_archive_metadata() {
         let latest = crate::release_notes::current();
-        let steps = crate::tour::release_tour_steps(latest.version).unwrap();
+        let current = crate::tour::release_tour_steps(latest.version).unwrap();
+        assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.dictation_keys", "scratchpad.dictate"]);
+        let steps = crate::tour::release_tour_steps("1.20.2").unwrap();
         assert_eq!(steps.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.dictation_keys", "settings.update_library"]);
         let lantern = crate::tour::release_tour_steps("1.20.1").unwrap();
@@ -23918,7 +23921,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.update_library")));
+            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "scratchpad.dictate")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -24176,6 +24179,12 @@ mod close_policy_tests {
         );
 
         assert!(app.tour_registry.rect_of("settings.dictation_keys").is_some());
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Scratchpad);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "scratchpad.dictate");
+
+        let library = app.tour_state.start_release_tour("1.20.2").unwrap();
+        app.apply_tour_nav(library);
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
         assert_eq!(app.settings_ui.section, super::SettingsSection::System);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.update_library");

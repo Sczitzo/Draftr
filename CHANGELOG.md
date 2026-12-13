@@ -4,6 +4,22 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.21.0] - 2026-12-12
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0) · 732 MB ZIP · 818 MB extracted
+
+### Changed
+
+- Choose Finish or Discard on Home and the Lantern. Home explains how voice tests are saved. Esc discards a recording.
+- Review Kept items on Home, copy without removing them and confirm which items to remove. Save temporary text before quitting.
+- History and diagnostics distinguish confirmed delivery, copying and unconfirmed pastes. Check the original app before retrying an uncertain paste.
+
+### Fixed
+
+- Switching Scratchpad notes keeps dictation in the starting note. If that note is gone, the words are recoverable.
+- Failed clears preserve temporary text. The tray opens recovery when the latest dictation could not be saved.
+- Improved punctuation around pauses and gave the sidebar Quit button a screen-reader label.
+
 ## [1.20.2] - 2026-12-11
 
 [Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.2) · 815 MB ZIP · 818 MB extracted

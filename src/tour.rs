@@ -405,6 +405,21 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_21_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1210-shortcuts",
+        title: "Finish or discard dictation",
+        body: "Hold your shortcut and release to finish. For hands-free recording, tap to start and tap again to finish. Press Esc to discard while recording.",
+        ..RELEASE_1_19_0_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1210-note",
+        title: "Dictate into the starting note",
+        body: "Create or select a note, then choose Dictate here. Switching notes won’t redirect the recording. If the original note is gone, look in Kept on Home.",
+        ..RELEASE_1_17_0_TOUR_STEPS[0]
+    },
+];
+
 const RELEASE_1_20_2_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1202-controls",
@@ -499,6 +514,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.21.0" => Some(RELEASE_1_21_0_TOUR_STEPS),
         "1.20.2" => Some(RELEASE_1_20_2_TOUR_STEPS),
         "1.20.1" => Some(RELEASE_1_20_1_TOUR_STEPS),
         "1.20.0" => Some(RELEASE_1_20_0_TOUR_STEPS),

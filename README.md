@@ -9,7 +9,7 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
-**Current release** [v1.20.2](https://github.com/Sczitzo/draftr/releases/tag/v1.20.2) · **815 MB** download · **818 MB** extracted, including offline English speech recognition
+**Current release** [v1.21.0](https://github.com/Sczitzo/draftr/releases/tag/v1.21.0) · **732 MB** download · **818 MB** extracted, including offline English speech recognition
 
 ![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
@@ -39,17 +39,17 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 ### Windows download
 
-Download the Windows ZIP from [v1.20.2](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.2). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
+Download the Windows ZIP from [v1.21.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
 
-| Inside the v1.20.2 Windows ZIP | Extracted size |
+| Inside the v1.21.0 Windows ZIP | Extracted size |
 | --- | ---: |
 | English speech model | 731.4 MB |
-| Desktop app (`Draftr.exe`) | 26.2 MB |
+| Desktop app (`Draftr.exe`) | 26.4 MB |
 | Command-line app (`draftr-cli.exe`) | 3.6 MB |
 | Speech runtime, setup files and documentation | 56.8 MB |
-| **Total for all 22 files** | **818.1 MB** |
+| **Total for all 25 files** | **818.2 MB** |
 
-The desktop app needs the model and runtime alongside it. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.2)
+The desktop app needs the model and runtime alongside it. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0)
 
 > [!NOTE]
 > **Earlier Windows verification for v1.18.0 only (December 10, 2026).** Microsoft removed the Defender detection for the submitted v1.18.0 executable. A separate offline scan of the published ZIP and all 23 extracted files found no threats. Draftr was not run for this check.
@@ -60,7 +60,7 @@ The desktop app needs the model and runtime alongside it. [Exact sizes and check
 1. Open **Notepad** (or any text box), hold **Right Ctrl**, and say: *"This is my first dictation."* Release **Right Ctrl** to paste.
 2. **Pre-populated out-of-the-box tools:**
    - **Bundled speech model:** English speech recognition (`Parakeet 0.6B`) works offline immediately on CPU.
-   - **Voice test monitor:** Speak on the **Home** screen to verify your mic locally without pasting anywhere.
+   - **Voice test monitor:** Click the microphone on **Home**. Choose **Finish** to save the test in History or **Discard** to cancel it.
    - **Sample drafts & CLI fixtures:** Click **Try sample** in **Writing → Rewrite text** or **Try a sample prompt** in **Writing → Prompt Lab** to test formatting and rewrites immediately, or run [`examples/`](examples/README.md) against bundled sample JSON/JSONL data.
 
 ---
@@ -164,7 +164,13 @@ The feature tour includes screenshots from Draftr `v1.12.0` in the **Classic blu
 
 ### Voice typing & Lantern
 
-Hold **Right Ctrl** to speak. Supported text fields can show words as you speak. Other compatible fields receive the text when you release the key. Switch hotkeys (including mouse buttons or Xbox-compatible controllers), toggle **Quiet Mode** for soft speech, or enable media auto-pause while talking. Turn on clipboard restoration to keep your previous clipboard text after a paste. If Windows blocks delivery, check **Recovery**. The compact red **Lantern** stays where you put it during recording. Drag the six dots to move it, or enable **Classic dodge** from the gear.
+Hold **Right Ctrl** to speak. Supported text fields can show words as you speak. Other compatible fields receive the text when you release the key. Switch hotkeys (including mouse buttons or Xbox-compatible controllers), toggle **Quiet Mode** for soft speech, or enable media auto-pause while talking. Turn on clipboard restoration to keep your previous clipboard text after a paste.
+
+Tap your shortcut to start hands-free recording and tap again to finish. You can also choose **Finish** or **Discard** on Home or the Lantern. Press **Esc** to discard while recording.
+
+If Draftr says **Copied**, paste with **Ctrl+V**. If delivery is uncertain, check the original app first. To recover text, open **Home → Kept → Review all**. Copying leaves the item there. Save temporary text before quitting.
+
+The compact red **Lantern** stays where you put it during recording. Drag the six dots to move it, or enable **Classic dodge** from the gear.
 
 ![Draftr Home screen recording live provisional dictation in Classic blueprint with the Listening status card and Voice test monitor.](docs/images/readme/dictation.png)
 

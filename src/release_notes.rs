@@ -73,6 +73,21 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.21.0",
+        date: "December 2026",
+        summary: "Finish or discard a recording, recover text when delivery fails and keep Scratchpad dictation in the note where you started.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Finish or discard a recording",
+                detail: "Hold your shortcut and release to finish, or tap to start and tap again to finish. On Home, choose Finish to keep a voice test or Discard to cancel. Esc also cancels.",
+            },
+            ReleaseHighlight {
+                title: "Keep dictation in the right note",
+                detail: "In Scratchpad, choose a note and select Dictate here. If you switch notes, your words still go to the first one. If Draftr can’t save them, check Kept on Home before quitting.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.20.2",
         date: "December 2026",
         summary: "Updated walkthroughs highlight the controls they explain. Replay them in Settings → System → Update library.",
@@ -717,7 +732,7 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
@@ -749,7 +764,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Set reply delay",
             target: HighlightTarget::Feature("settings.reply_delay"),
         },
-        ("1.20.2" | "1.19.0", 0) => HighlightSpotlight {
+        ("1.21.0" | "1.20.2" | "1.19.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::DictationKeys,
             cta_label: "Show shortcuts",
             target: HighlightTarget::Feature("settings.dictation_keys"),
@@ -774,7 +789,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Show MCP test",
             target: HighlightTarget::Feature("settings.mcp_test"),
         },
-        ("1.17.1" | "1.17.0", 0) => HighlightSpotlight {
+        ("1.21.0", 1) | ("1.17.1" | "1.17.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::ScratchpadSplitAndVoice,
             cta_label: "Open Scratchpad",
             target: HighlightTarget::Feature("scratchpad.dictate"),
