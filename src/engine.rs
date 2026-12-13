@@ -6050,6 +6050,64 @@ fn direct_question(raw: &str, vocab: &str) -> Option<String> {
     clean_short_text(&question, vocab).then_some(question)
 }
 
+// A finished request or reference needs no rewrite when it already reads cleanly.
+// Unlike direct_question, this path never supplies missing punctuation.
+fn finished_request_or_reference(text: &str, vocab: &str) -> bool {
+    if text.len() > 160 || !text.ends_with(['.', '?']) || !text.is_ascii() {
+        return false;
+    }
+    let request = if text.ends_with('?') {
+        ["Can you ", "Can we ", "Can someone ", "Could you ", "Would you ", "What does ", "Where is "]
+            .iter().any(|prefix| text.starts_with(prefix))
+    } else {
+        text.starts_with("Please ") || text.starts_with("Explain ")
+    };
+    let body = &text[..text.len() - 1];
+    let mut reference = false;
+    let mut seen = Vec::new();
+    for token in body.split(' ') {
+        let word = token.strip_suffix('.').unwrap_or(token);
+        let lower = word.to_ascii_lowercase();
+        if word.is_empty() || seen.len() == 12 || crate::formatting::is_tighten_filler(&lower)
+            || matches!(lower.as_str(), "sorry" | "wait" | "no" | "instead" | "maybe" | "and" | "or" | "but")
+            || (seen.contains(&lower) && lower != "a" && lower != "the")
+        {
+            return false;
+        }
+        if !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let prefix = word.bytes().take_while(u8::is_ascii_uppercase).count();
+            let digits = word[prefix..].strip_prefix('-').unwrap_or(&word[prefix..]);
+            if reference || !(2..=6).contains(&prefix) || digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            reference = true;
+        }
+        seen.push(lower);
+    }
+    let stops = body.matches('.').count();
+    !body.ends_with('.') && seen.len() >= 4 && ((reference && stops <= 1) || (request && stops == 0))
+        && clean_short_text(text, vocab)
+}
+
+// Both Finish and the preclean wait must agree before skipping any model work.
+fn local_finished_text(
+    settings: &Settings,
+    prepared: &crate::formatting::PreparedDictation,
+    tone: crate::app_tone::TonePreset,
+    vocab: &str,
+) -> Option<String> {
+    if !settings.cleanup || prepared.locally_edited || prepared.local_list.is_some()
+        || tone != crate::app_tone::TonePreset::Default || !settings.snippets.is_empty()
+    {
+        return None;
+    }
+    let text = &prepared.corrected;
+    direct_question(text, vocab).or_else(|| {
+        (settings.style == crate::storage::Style::Tighten
+            && finished_request_or_reference(text, vocab)).then(|| text.clone())
+    })
+}
+
 fn clean_short_text(raw: &str, effective_vocab: &str) -> bool {
     let text = raw.trim();
     if text.is_empty() || text.len() > 160 || text.contains(['\r', '\n']) {
@@ -7036,13 +7094,14 @@ fn run_dictation_pipeline_full(
         );
         let style_prompt_block = policy.style_prompt_block.as_deref();
 
-        let local_question = (settings.cleanup && !needs_context && !prepared.locally_edited
-            && policy.effective_tone == crate::app_tone::TonePreset::Default
-            && style_prompt_block.is_none() && dict_count == 0 && settings.snippets.is_empty())
-            .then(|| direct_question(&prepared.corrected, &effective_vocab)).flatten();
+        let local_text = if !needs_context && style_prompt_block.is_none() && dict_count == 0 {
+            local_finished_text(settings, &prepared, policy.effective_tone, &effective_vocab)
+        } else {
+            None
+        };
         let mut used_llm = false;
-        if let Some(question) = local_question {
-            current_text = question;
+        if let Some(text) = local_text {
+            current_text = text;
         } else if let Some((pc_cleaned, pc_note)) =
             precleaned.filter(|_| {
                 !needs_context && !prepared.self_corrected && dict_count == 0 && style_prompt_block.is_none()
@@ -8700,7 +8759,7 @@ fn process_dictation_into_delivery(
         &raw,
         auto_recipe_active,
         policy.style_prompt_block.is_some(),
-    ) {
+    ) && local_finished_text(&s, &prepared_check, policy.effective_tone, &effective_vocab).is_none() {
         let committed_pieces = {
             let (lock, cvar) = &core.live_cache;
             let mut cache = lock.lock().unwrap();
@@ -10248,6 +10307,50 @@ mod offline_flow {
             );
             assert!(called, "{raw}");
         }
+    }
+
+    #[test]
+    fn finished_requests_and_references_avoid_rewriting_only_clear_text() {
+        let mut settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
+        let default = crate::app_tone::TonePreset::Default;
+        let check = |s: &Settings, raw: &str, tone, expect_model: bool| {
+            let mut called = false;
+            let outcome = run_dictation_pipeline(
+                s, raw, tone, None, None, false, &[], None, None, None, None, None,
+                |_, _, _| { called = true; Err("offline".into()) },
+                |_, _, _| panic!("unexpected transformation"),
+            );
+            assert_eq!(called, expect_model, "{raw}");
+            if !expect_model {
+                let PipelineOutcome::Deliver { cleaned, note, .. } = outcome else { panic!("lost text") };
+                assert_eq!(if cleaned.is_empty() { raw } else { &cleaned }, raw);
+                assert!(note.is_empty());
+            }
+        };
+        for text in [
+            "What does that warning mean?", "Can someone check the report today?",
+            "Could you please open the window?", "Explain how a water filter works.",
+            "Please do not send the package today.", "Explain what a water pump does with a diagram.",
+            "The tracking number is AZ-74291. Please check it today.",
+            "Has order NW-4567 shipped yet?", "PR1976 is ready for review.",
+        ] {
+            check(&settings, text, default, false);
+        }
+        for text in [
+            "Please really check the report today.", "Okay please file AB-1234 today.",
+            "Order AB-1234,, shipped today.", "Please check the form..",
+            "Please send the send the letter.", "Can someone, um, read this again?",
+            "Please send my message actually no call her.", "Please explain how to make a list.",
+            "Can you do it and can you send it?", "Please open the", "Please send me a new line.",
+            "Can someone check the file? Wait, I have the answer.", "Please use the word comma.",
+            "The ticket is AZ-74291, sorry, AZ-74219.", "Order AB-1234. wait until Monday.",
+            "Order AB-1234. Order AB-1234.", "It is AB-1212 or AB-2212.",
+        ] {
+            check(&settings, text, default, true);
+        }
+        check(&settings, "What does that warning mean?", crate::app_tone::TonePreset::Polished, true);
+        settings.vocab = "Water Filter".into();
+        check(&settings, "Explain how a water filter works.", default, true);
     }
 
     #[test]

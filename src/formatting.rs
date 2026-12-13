@@ -1883,7 +1883,7 @@ fn operator_segments_match_tighten(source: &str, content: &str) -> bool {
     true
 }
 
-fn is_tighten_filler(w: &str) -> bool {
+pub(crate) fn is_tighten_filler(w: &str) -> bool {
     is_vocal_filler_word(w)
         || matches!(
             w,

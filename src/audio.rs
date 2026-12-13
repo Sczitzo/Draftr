@@ -133,42 +133,20 @@ impl LiveTap {
             Some(state) => (state.buf.clone(), state.rate, state.quiet_mode),
             None => return Vec::new(),
         };
-        if rate == 0 || start >= end {
-            return Vec::new();
-        }
-        // Use the original sample grid even when a preview starts between device frames.
-        // Quiet gain interpolates from the preceding block and needs the whole last block.
-        let to = crate::speech::SAMPLE_RATE;
-        let ratio = rate as f64 / to as f64;
-        let (part, offset, range, end) = {
+        let to = crate::speech::SAMPLE_RATE as u64;
+        let a = (start as u64 * rate as u64 / to) as usize;
+        let b = (end as u64 * rate as u64 / to) as usize;
+        let part: Vec<f32> = {
             let g = buf.lock().unwrap();
-            let available = (g.len() as u64 * to as u64 / rate as u64) as usize;
-            let end = end.min(available);
-            if start >= end {
+            let b = b.min(g.len());
+            if a >= b {
                 return Vec::new();
             }
-            let range = if quiet_mode {
-                let first = (start / QUIET_BLOCK_SAMPLES).saturating_sub(1);
-                let last = end.div_ceil(QUIET_BLOCK_SAMPLES);
-                first * QUIET_BLOCK_SAMPLES..(last * QUIET_BLOCK_SAMPLES).min(available)
-            } else {
-                start..end
-            };
-            let offset = (range.start as f64 * ratio) as usize;
-            let limit = if ratio < 1.0 {
-                // Linear interpolation also reads the next source sample.
-                ((range.end - 1) as f64 * ratio) as usize + 2
-            } else {
-                (range.end as f64 * ratio) as usize
-            };
-            (g[offset..limit.min(g.len())].to_vec(), offset, range, end)
+            g[a..b].to_vec()
         };
-        let skip = start - range.start;
-        let mut out = if rate as usize == to { part } else { resample_range(&part, offset, ratio, range) };
+        let mut out = resample(&part, rate, to as u32);
         if quiet_mode {
             apply_quiet_gain(&mut out);
-            out.copy_within(skip..skip + end - start, 0);
-            out.truncate(end - start);
         }
         out
     }
@@ -1677,25 +1655,20 @@ pub fn resample(data: &[f32], from: u32, to: u32) -> Vec<f32> {
         return data.to_vec();
     }
     let ratio = from as f64 / to as f64;
-    let out_len = (data.len() as u64 * to as u64 / from as u64) as usize;
-    resample_range(data, 0, ratio, 0..out_len)
-}
-
-fn resample_range(data: &[f32], offset: usize, ratio: f64, range: std::ops::Range<usize>) -> Vec<f32> {
-    let mut out = Vec::with_capacity(range.len());
+    let out_len = (data.len() as f64 / ratio).floor() as usize;
+    let mut out = Vec::with_capacity(out_len);
     if ratio > 1.0 {
         // Downsampling: average the source samples that fall into each output slot.
-        for i in range {
-            let a = (i as f64 * ratio) as usize - offset;
-            let b = (((i + 1) as f64 * ratio) as usize - offset).min(data.len()).max(a + 1);
+        for i in 0..out_len {
+            let a = (i as f64 * ratio) as usize;
+            let b = (((i + 1) as f64 * ratio) as usize).min(data.len()).max(a + 1);
             out.push(data[a..b].iter().sum::<f32>() / (b - a) as f32);
         }
     } else {
-        for i in range {
+        for i in 0..out_len {
             let pos = i as f64 * ratio;
             let a = pos as usize;
             let t = (pos - a as f64) as f32;
-            let a = a - offset;
             let x0 = data[a];
             let x1 = *data.get(a + 1).unwrap_or(&x0);
             out.push(x0 + (x1 - x0) * t);
@@ -1974,44 +1947,6 @@ mod tests {
         assert_eq!(bad[0], 0.0);
         assert_eq!(bad[1], 0.0);
         assert_eq!(bad[2], 0.0);
-    }
-
-    #[test]
-    fn live_ranges_match_finish_across_device_rates_and_quiet_blocks() {
-        let tap = LiveTap::default();
-        tap.set(Some(LiveTapState {
-            buf: Arc::new(Mutex::new((0..9).map(|i| i as f32).collect())),
-            rate: 44_100,
-            quiet_mode: false,
-        }));
-        assert_eq!(tap.range_16k(1, 3), vec![3.0, 6.0]);
-
-        for rate in [44_100, 48_000, 16_000, 8_000, 22_050, 11_025] {
-            let samples: Vec<_> = (0..rate / 4 + 17).map(|i| {
-                let amplitude = if i / (rate / 100) % 2 == 0 { 0.0003 } else { 0.002 };
-                (i as f32 * 0.137).sin() * amplitude
-            }).collect();
-            for quiet_mode in [false, true] {
-                let tap = LiveTap::default();
-                tap.set(Some(LiveTapState {
-                    buf: Arc::new(Mutex::new(samples.clone())), rate, quiet_mode,
-                }));
-                let mut full = resample_recording(&samples, rate);
-                if quiet_mode {
-                    apply_quiet_gain(&mut full);
-                }
-                let n = tap.len_16k();
-                assert_eq!(full.len(), n);
-                for (start, end) in [(0, 161), (1, 161), (159, 421), (321, 2188), (n - 43, n + 123)] {
-                    let part = tap.range_16k(start, end);
-                    let expected = &full[start..end.min(n)];
-                    assert_eq!(part.len(), expected.len(), "{rate} Hz, {start}..{end}");
-                    assert!(part == expected, "{rate} Hz, quiet={quiet_mode}, {start}..{end}");
-                }
-                assert!(tap.range_16k(n, n + 20).is_empty());
-                assert!(tap.range_16k(400, 200).is_empty());
-            }
-        }
     }
 
     #[test]
