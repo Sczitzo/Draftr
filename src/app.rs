@@ -409,6 +409,7 @@ enum FocusedDraftrField {
     LabAnnotationNote,
     LabFloatingAnnotation,
     ScratchpadEditor(Option<u64>),
+    ScratchpadSelection(u64),
     ScratchpadSearch,
     TasksQuickAdd,
     TasksInlineEdit { id: u64, session: u64 },
@@ -636,6 +637,8 @@ pub struct DraftrApp {
     favorites: Vec<Favorite>,
     retained: Vec<(String, String)>,
     retained_ids: Vec<u64>,
+    // Keep blocking stale tray copies even if the unsaved item is subsequently removed.
+    last_unsaved_dictation: Option<u64>,
     next_retained_id: u64,
     workspace_retained: Vec<(u64, String, String)>,
     dictate_ui: DictateUiState,
@@ -1272,6 +1275,7 @@ impl DraftrApp {
             favorites,
             retained: Vec::new(),
             retained_ids: Vec::new(),
+            last_unsaved_dictation: None,
             next_retained_id: 1,
             workspace_retained: Vec::new(),
             dictate_ui: DictateUiState::default(),
@@ -4649,6 +4653,7 @@ impl DraftrApp {
     }
 
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
+        let original_note = self.scratchpad_ui.selected_note_id;
         for action in actions {
             match action {
                 UiAction::GoPage(p) => self.switch_page(p),
@@ -6403,16 +6408,30 @@ impl DraftrApp {
                     self.flush_gemini_model();
                 }
                 UiAction::ClearDrafts => {
+                    self.settings_ui.confirm_clear_drafts = false;
+                    if self.core.phase() != Phase::Idle || self.core.stacked_in_flight() > 0
+                        || self.core.draft_delivery_pending.load(Ordering::Acquire)
+                    {
+                        self.toast("Finish dictation or delivery before clearing drafts.");
+                        continue;
+                    }
+                    // A finishing worker can queue recovery after the frame's first drain.
+                    if self.drain_events() {
+                        self.toast("New text arrived. Review it before clearing drafts.");
+                        continue;
+                    }
+                    let res = self.workspace.call("clear_private_data", &[json!("workspace"), json!("DELETE")]);
+                    if res.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) != Some(true) {
+                        self.toast("Could not clear drafts and recovery. Your text is still here.");
+                        continue;
+                    }
                     self.cancel_active_lab_job();
                     self.clear_lab_unsaved_guards();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     self.lab_app_context = None;
-                    let res = self.workspace.call("clear_private_data", &[json!("workspace"), json!("DELETE")]);
-                    if res.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true) {
-                        self.settings.lab_recent_folders.clear();
-                        if !self.preview() {
-                            self.persist();
-                        }
+                    self.settings.lab_recent_folders.clear();
+                    if !self.preview() {
+                        self.persist();
                     }
                     let had_recovery =
                         !self.retained.is_empty() || !self.workspace_retained.is_empty();
@@ -6432,8 +6451,15 @@ impl DraftrApp {
                     self.lab_ui.floating_annotation = None;
                     self.lab_ui.draft_selection = None;
                     self.lab_ui.show_project_popover = false;
+                    // The editors keep a private undo buffer even when Writing is not visible.
+                    ctx.data_mut(|data| {
+                        for id in [ui::dictate_lab::LAB_DRAFT_ID, ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID,
+                            ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID]
+                        {
+                            data.remove::<egui::text_edit::TextEditState>(egui::Id::new(id));
+                        }
+                    });
                     self.sync_lab_ui();
-                    self.settings_ui.confirm_clear_drafts = false;
                     let msg = res
                         .as_ref()
                         .and_then(|v| v.get("message"))
@@ -9161,6 +9187,15 @@ impl DraftrApp {
                 }
             }
         }
+        // A selection click is applied after the frame's focus pass. Update the next
+        // hotkey target immediately without retargeting an in-progress recording.
+        if self.page == Page::Scratchpad && original_note != self.scratchpad_ui.selected_note_id
+            && self.snap.phase == Phase::Idle && self.core.phase() == Phase::Idle
+            && matches!(self.focused_draftr_field, FocusedDraftrField::ScratchpadSelection(_)
+                | FocusedDraftrField::None)
+        {
+            self.update_focused_draftr_field(ctx);
+        }
     }
 
     fn refresh_snap(&mut self) {
@@ -9297,19 +9332,32 @@ impl DraftrApp {
         }
     }
 
-    fn drain_events(&mut self) {
+    /// Returns true if a pending clear must be reconfirmed for newly arrived text.
+    fn drain_events(&mut self) -> bool {
+        let mut new_text = false;
         while let Ok(ev) = self.rx.try_recv() {
+            if matches!(&ev, UiEvent::Retained { .. } | UiEvent::ToWorkspace { .. }) {
+                self.settings_ui.confirm_clear_drafts = false;
+                new_text = true;
+            }
             match ev {
                 UiEvent::History(e) => {
+                    if e.kind != "file_import" {
+                        self.last_unsaved_dictation = None;
+                    }
                     self.history.push(e);
                     self.invalidate_history_cache();
                     self.invalidate_vocab_cache();
                 }
-                UiEvent::Retained { text, reason, show_card } => {
+                UiEvent::Retained { text, reason, kind } => {
                     self.retained.push((text, reason));
-                    if show_card {
+                    if kind != crate::engine::RetainedKind::Draft {
                         self.sync_retained_ids();
-                        self.dictate_ui.kept.expanded = self.retained_ids.last().copied();
+                        let id = self.retained_ids.last().copied();
+                        if kind == crate::engine::RetainedKind::HistorySaveFailed {
+                            self.last_unsaved_dictation = id;
+                        }
+                        self.dictate_ui.kept.expanded = id;
                         self.dictate_ui.kept.more = None;
                     }
                 }
@@ -9609,6 +9657,7 @@ impl DraftrApp {
                 }
             }
         }
+        new_text
     }
 
     fn tick_levels(&mut self) {
@@ -10325,6 +10374,41 @@ impl DraftrApp {
         }
     }
 
+    fn copy_last_dictation(&mut self, copy: impl FnOnce(String) -> bool) {
+        if self.core.phase() != Phase::Idle || self.core.stacked_in_flight() > 0
+            || self.core.draft_delivery_pending.load(Ordering::Acquire)
+        {
+            self.toast("Wait for dictation to finish before copying.");
+            return;
+        }
+        self.drain_events();
+        if !self.preview() && winput::clipboard_recovery_pending() {
+            winput::show_window(self.hwnd);
+            self.core.cue(audio::Cue::Error);
+            self.toast("Resolve clipboard recovery in Draftr first");
+        } else if let Some(id) = self.last_unsaved_dictation {
+            self.review_kept(false, None);
+            if self.retained_ids.contains(&id) {
+                self.dictate_ui.kept.expanded = Some(id);
+                self.toast("Latest dictation wasn’t saved. Choose Review all to copy it.");
+            } else {
+                self.toast("Latest dictation is no longer in Kept. Nothing copied.");
+            }
+        } else if let Some(entry) = self.history.last() {
+            let text = entry.text().to_owned();
+            if !text.is_empty() && copy(text) {
+                self.core.cue(audio::Cue::Copied);
+                self.toast("Copied last dictation");
+            } else {
+                winput::show_window(self.hwnd);
+                self.core.cue(audio::Cue::Error);
+                self.toast("Could not reach the clipboard.");
+            }
+        } else {
+            self.toast("No dictation history yet");
+        }
+    }
+
     fn tray_step(&mut self, ctx: &egui::Context) {
         use crate::tray::{TrayAction, TrayState};
         if winput::take_show_request() {
@@ -10345,27 +10429,9 @@ impl DraftrApp {
                     }
                 }
                 TrayAction::Settings => self.switch_page(Page::Settings),
-                TrayAction::CopyLastDictation => {
-                    if !self.preview() && winput::clipboard_recovery_pending() {
-                        winput::show_window(self.hwnd);
-                        self.core.cue(audio::Cue::Error);
-                        self.toast("Resolve clipboard recovery in Draftr first");
-                    } else if let Some(entry) = self.history.last() {
-                        let text = entry.text().to_owned();
-                        if !text.is_empty()
-                            && arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok()
-                        {
-                            self.core.cue(audio::Cue::Copied);
-                            self.toast("Copied last dictation");
-                        } else {
-                            winput::show_window(self.hwnd);
-                            self.core.cue(audio::Cue::Error);
-                            self.toast("Could not reach the clipboard.");
-                        }
-                    } else {
-                        self.toast("No dictation history yet");
-                    }
-                }
+                TrayAction::CopyLastDictation => self.copy_last_dictation(|text| {
+                    arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok()
+                }),
                 TrayAction::ToggleMeeting => {
                     if !self.settings.dictation_only {
                         let act = if self.meeting_ui.active {
@@ -10459,7 +10525,8 @@ impl DraftrApp {
                 crate::mark::theme_accent(self.settings.theme),
                 &status,
                 &self.favorites,
-                !self.history.is_empty(),
+                self.last_unsaved_dictation
+                    .map_or_else(|| !self.history.is_empty(), |id| self.retained_ids.contains(&id)),
                 self.meeting_ui.active,
                 self.meeting_ui.summarizing,
                 self.settings.quiet_mode,
@@ -13098,6 +13165,9 @@ impl DraftrApp {
                                 resp.on_hover_text("Quit Draftr completely")
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                             };
+                            quit_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Quit Draftr")
+                            });
                             if quit_resp.clicked() {
                                 actions.push(UiAction::RequestQuit);
                             }
@@ -13922,11 +13992,16 @@ impl DraftrApp {
             return;
         }
         let focused = ctx.memory(|m| m.focused());
+        // Bind the note now, including when the editor itself has no keyboard focus.
+        let note_target = match (self.page, self.scratchpad_ui.selected_note_id) {
+            (Page::Scratchpad, Some(id)) => FocusedDraftrField::ScratchpadSelection(id),
+            _ => FocusedDraftrField::None,
+        };
         let Some(fid) = focused else {
-            self.focused_draftr_field = FocusedDraftrField::None;
+            self.focused_draftr_field = note_target;
             let kind = if self.page == Page::Dictate {
                 crate::engine::InAppDictationKind::HomeSandbox
-            } else if (self.page == Page::Scratchpad && self.scratchpad_ui.selected_note_id.is_some())
+            } else if note_target != FocusedDraftrField::None
                 || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some())
                 || self.is_lab_draft_dictation_target()
             {
@@ -13946,7 +14021,10 @@ impl DraftrApp {
         } else if fid == egui::Id::new(ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID) {
             FocusedDraftrField::LabFloatingAnnotation
         } else if fid == egui::Id::new(ui::SCRATCHPAD_BODY_ID) {
-            FocusedDraftrField::ScratchpadEditor(self.scratchpad_ui.selected_note_id)
+            self.scratchpad_ui.selected_note_id.map_or(
+                FocusedDraftrField::ScratchpadEditor(None),
+                FocusedDraftrField::ScratchpadSelection,
+            )
         } else if self.page == Page::Scratchpad && fid == egui::Id::new(ui::SCRATCHPAD_SEARCH_ID) {
             FocusedDraftrField::ScratchpadSearch
         } else if self.page == Page::Tasks && fid == egui::Id::new(ui::TASKS_QUICK_ADD_ID) {
@@ -13989,6 +14067,8 @@ impl DraftrApp {
                 .is_some_and(|id| fid == egui::Id::new(("meeting_my_notes", id)))
         {
             FocusedDraftrField::MeetingMyNotes(self.meeting_ui.selected_meeting_id.unwrap())
+        } else if !ctx.wants_keyboard_input() {
+            note_target
         } else {
             FocusedDraftrField::None
         };
@@ -13998,9 +14078,6 @@ impl DraftrApp {
         {
             crate::engine::InAppDictationKind::HomeSandbox
         } else if next != FocusedDraftrField::None
-            || (!ctx.wants_keyboard_input()
-                && self.page == Page::Scratchpad
-                && self.scratchpad_ui.selected_note_id.is_some())
             || (self.page == Page::Lab && self.lab_ui.floating_annotation.is_some())
             || (self.is_lab_draft_dictation_target() && !ctx.wants_keyboard_input())
         {
@@ -14141,6 +14218,10 @@ impl DraftrApp {
                 append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
                 return true;
             }
+            FocusedDraftrField::ScratchpadSelection(id) => {
+                self.append_dictation_to_scratchpad(Some(id), trimmed);
+                return true;
+            }
             FocusedDraftrField::ScratchpadEditor(bound_id) => {
                 self.append_dictation_to_scratchpad(bound_id, trimmed);
                 return true;
@@ -14253,10 +14334,11 @@ impl DraftrApp {
                     return true;
                 }
                 if self.page == Page::Scratchpad {
-                    if let Some(note_id) = self.scratchpad_ui.selected_note_id {
-                        self.append_dictation_to_scratchpad(Some(note_id), trimmed);
-                        return true;
-                    }
+                    self.retained.push((
+                        trimmed.to_owned(),
+                        "The original note could not be identified. Copy your dictation here.".into(),
+                    ));
+                    return true;
                 }
                 if self.page == Page::Lab {
                     if let Some(ref mut floating) = self.lab_ui.floating_annotation {
@@ -17558,6 +17640,7 @@ mod close_policy_tests {
             favorites: Vec::new(),
             retained: Vec::new(),
             retained_ids: Vec::new(),
+            last_unsaved_dictation: None,
             next_retained_id: 1,
             workspace_retained: Vec::new(),
             dictate_ui: crate::ui::DictateUiState::default(),
@@ -24517,6 +24600,7 @@ mod close_policy_tests {
         app.settings.theme = crate::theme::ThemeId::GraphiteDesk;
         let p = app.settings.theme.palette();
 
+        ctx.enable_accesskit();
         let out_collapsed = ctx.run(
             eframe::egui::RawInput {
                 screen_rect: Some(eframe::egui::Rect::from_min_size(
@@ -24530,6 +24614,14 @@ mod close_policy_tests {
             },
         );
 
+        let assert_quit_button = |output: &eframe::egui::FullOutput| {
+            let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+            assert!(tree.nodes.iter().any(|(_, node)| {
+                node.role() == eframe::egui::accesskit::Role::Button
+                    && node.label() == Some("Quit Draftr")
+            }), "Quit must have a spoken name and button role");
+        };
+        assert_quit_button(&out_collapsed);
         let mut collapsed_meshes = Vec::new();
         for c in &out_collapsed.shapes {
             collect_textured_meshes(&c.shape, &mut collapsed_meshes);
@@ -24599,6 +24691,7 @@ mod close_policy_tests {
             .expect("expanded sidebar should cache theme-tinted draftr_brand_mark_tex");
         assert_eq!(cached_accent, [0xf4, 0x83, 0x3b]);
 
+        assert_quit_button(&out_expanded);
         let mut expanded_meshes = Vec::new();
         for c in &out_expanded.shapes {
             collect_textured_meshes(&c.shape, &mut expanded_meshes);
@@ -24983,6 +25076,138 @@ mod close_policy_tests {
         assert_eq!(app.lab_ui.draft, "New text");
         let reopened = make_test_app(&path);
         assert_eq!(reopened.lab_ui.draft, "New text");
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn tray_never_copies_older_text_after_a_failed_save() {
+        use crate::engine::UiEvent;
+        let path = test_profile("unsaved-tray");
+        let mut app = make_test_app_on_page(&path, super::Page::Settings);
+        app.history.push(crate::storage::HistoryEntry { raw: "Older private text".into(), ..Default::default() });
+        app.core.emit(UiEvent::Retained {
+            text: "Unsaved sentence".into(), reason: "History write failed".into(),
+            kind: crate::engine::RetainedKind::HistorySaveFailed,
+        });
+        // The save failure is still queued when the tray action arrives.
+        app.copy_last_dictation(|_| panic!("must not copy an older dictation"));
+        assert_eq!(app.page, super::Page::Dictate);
+        assert!(app.dictate_ui.kept.scroll_to_review);
+        assert!(!app.dictate_ui.kept.open);
+        assert_eq!(app.retained.len(), 1);
+        app.core.emit(UiEvent::History(crate::storage::HistoryEntry {
+            raw: "Unrelated import".into(), kind: "file_import".into(), ..Default::default()
+        }));
+        app.drain_events();
+        app.copy_last_dictation(|_| panic!("import must not replace the unsaved dictation"));
+        app.remove_retained_at(0);
+        app.copy_last_dictation(|_| panic!("removal is not permission to copy older text"));
+        app.core.emit(UiEvent::History(crate::storage::HistoryEntry {
+            raw: "New dictation".into(), ..Default::default()
+        }));
+        app.drain_events();
+        let mut copied = None;
+        app.copy_last_dictation(|text| { copied = Some(text); true });
+        assert_eq!(copied.as_deref(), Some("New dictation"));
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn queued_text_cancels_a_pending_clear_even_without_a_count_change() {
+        for during_action in [true, false] {
+            let path = test_profile("clear-new-draft");
+            let mut app = make_test_app(&path);
+            let ctx = eframe::egui::Context::default();
+            app.settings_ui.confirm_clear_drafts = true;
+            app.core.emit(UiEvent::ToWorkspace {
+                text: "Just arrived".into(),
+                draft: Some((app.workspace.context(), app.draft_change_stamp)),
+                app_label: None,
+                target_is_ours: false,
+            });
+            if during_action {
+                app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
+            } else {
+                app.drain_events();
+            }
+            assert!(app.lab_ui.draft.contains("Just arrived"));
+            assert!(!app.settings_ui.confirm_clear_drafts);
+            remove_test_profile(&path);
+        }
+    }
+
+    #[test]
+    fn clear_drafts_waits_for_capture_and_delivery() {
+        let path = test_profile("busy-clear");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.retained.push(("Temporary".into(), "Missed".into()));
+        for phase in [crate::engine::Phase::Recording, crate::engine::Phase::Working, crate::engine::Phase::Idle] {
+            app.core.shared.lock().unwrap().phase = phase;
+            app.core.draft_delivery_pending.store(phase == crate::engine::Phase::Idle, std::sync::atomic::Ordering::Release);
+            app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
+            assert_eq!(app.retained.len(), 1);
+        }
+        app.core.draft_delivery_pending.store(false, std::sync::atomic::Ordering::Release);
+        app.core.emit(UiEvent::Retained {
+            text: "Just arrived".into(), reason: "Save failed".into(),
+            kind: crate::engine::RetainedKind::HistorySaveFailed,
+        });
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
+        assert_eq!(app.retained.len(), 2);
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn failed_clear_preserves_temporary_and_saved_text_until_a_successful_retry() {
+        let path = test_profile("failed-clear");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        assert!(app.workspace.retain("Saved", "Unapplied"));
+        app.sync_lab_ui();
+        app.retained.push(("Only copy".into(), "History failed".into()));
+        app.sync_retained_ids();
+        let id = app.retained_ids[0];
+        app.dictate_ui.kept.selected.push(id);
+        app.lab_ui.draft = "Unsaved edit".into();
+        let editor_ids = [
+            crate::ui::dictate_lab::LAB_DRAFT_ID,
+            crate::ui::dictate_lab::LAB_ANNOTATION_DRAFT_ID,
+            crate::ui::dictate_lab::LAB_FLOATING_ANNOTATION_ID,
+        ].map(eframe::egui::Id::new);
+        for id in editor_ids {
+            let mut state = eframe::egui::text_edit::TextEditState::default();
+            let mut undo = state.undoer();
+            undo.add_undo(&(Default::default(), "Private draft".to_owned()));
+            state.set_undoer(undo);
+            state.store(&ctx, id);
+        }
+        let stamp = app.draft_change_stamp;
+        let file = path.join("workspace.json");
+        let backup = path.join("original.json");
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
+        assert_eq!(app.retained_ids, [id]);
+        assert_eq!(app.retained[0].0, "Only copy");
+        assert!(app.dictate_ui.kept.selected.contains(&id));
+        assert_eq!(app.workspace_retained.len(), 1);
+        assert_eq!(app.draft_change_stamp, stamp);
+        assert_eq!(app.lab_ui.draft, "Unsaved edit");
+        for id in editor_ids {
+            assert!(eframe::egui::text_edit::TextEditState::load(&ctx, id).is_some());
+        }
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(backup, file).unwrap();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
+        assert!(app.retained.is_empty() && app.retained_ids.is_empty());
+        assert!(app.workspace_retained.is_empty() && app.dictate_ui.kept.selected.is_empty());
+        for id in editor_ids {
+            assert!(eframe::egui::text_edit::TextEditState::load(&ctx, id).is_none(), "Undo can restore a deleted draft");
+        }
+        let mut reopened = make_test_app(&path);
+        reopened.sync_lab_ui();
+        assert!(reopened.workspace_retained.is_empty());
         remove_test_profile(&path);
     }
 
@@ -26339,6 +26564,61 @@ mod close_policy_tests {
         assert_eq!(app.voice_profile_cache.narrative, "Existing summary.");
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn scratchpad_does_not_guess_a_destination_after_a_page_change() {
+        let path = test_profile("scratchpad-late-selection");
+        let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
+        let ctx = eframe::egui::Context::default();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::ScratchpadCreate { folder_id: None }]);
+        let selected = app.scratchpad_ui.selected_note_id.unwrap();
+        app.focused_draftr_field = super::FocusedDraftrField::None;
+        assert!(app.route_focused_in_app_dictation("No bound note"));
+        assert!(app.scratchpad.get(selected).unwrap().body.is_empty());
+        assert!(app.retained.iter().any(|(text, _)| text == "No bound note"));
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn scratchpad_hotkey_without_editor_focus_keeps_the_starting_note() {
+        use crate::ui::UiAction;
+        for delete in [false, true] {
+            let path = test_profile("scratchpad-hotkey");
+            let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
+            let ctx = eframe::egui::Context::default();
+            app.handle_actions(&ctx, vec![UiAction::ScratchpadCreate { folder_id: None }]);
+            let first = app.scratchpad_ui.selected_note_id.unwrap();
+            app.handle_actions(&ctx, vec![UiAction::ScratchpadCreate { folder_id: None }]);
+            let second = app.scratchpad_ui.selected_note_id.unwrap();
+            app.handle_actions(&ctx, vec![UiAction::ScratchpadSelect(first)]);
+            let _ = ctx.run(eframe::egui::RawInput { focused: true, ..Default::default() }, |ctx| {
+                assert!(ctx.memory(|m| m.focused()).is_none());
+                app.update_focused_draftr_field(ctx);
+            });
+            assert!(app.core.has_in_app_dictation_target());
+            // The user can press the hotkey immediately after selecting a different note.
+            app.handle_actions(&ctx, vec![UiAction::ScratchpadSelect(second)]);
+            assert_eq!(app.focused_draftr_field, super::FocusedDraftrField::ScratchpadSelection(second));
+            app.handle_actions(&ctx, vec![UiAction::ScratchpadSelect(first)]);
+            app.snap.phase = crate::engine::Phase::Recording;
+            app.handle_actions(&ctx, vec![UiAction::ScratchpadSelect(second)]);
+            if delete {
+                app.handle_actions(&ctx, vec![UiAction::ScratchpadDelete(first)]);
+            }
+            app.update_focused_draftr_field(&ctx);
+            app.core.emit(crate::engine::UiEvent::ToWorkspace {
+                text: "For the original note".into(), draft: None, app_label: None, target_is_ours: true,
+            });
+            app.drain_events();
+            assert!(app.scratchpad.get(second).unwrap().body.is_empty());
+            if delete {
+                assert!(app.retained.iter().any(|(s, _)| s == "For the original note"));
+            } else {
+                assert_eq!(app.scratchpad.get(first).unwrap().body, "For the original note");
+            }
+            remove_test_profile(&path);
+        }
     }
 
     #[test]

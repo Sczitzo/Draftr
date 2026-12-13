@@ -1827,7 +1827,13 @@ impl Workspace {
                 next.archived.clear();
                 next.retained.clear();
                 next.change_context();
+                // An explicit clear must not archive a pending rewrite as a new recovery item.
+                // Restore the in-flight request if the storage change fails.
+                let pending = self.local.take();
                 let saved = self.commit(next);
+                if !saved {
+                    self.local = pending;
+                }
                 json!({"ok": saved, "message": if saved { "Drafts and recovery text cleared." } else { "The change could not be saved. Try again." }})
             }
             _ => return None,
@@ -2699,6 +2705,32 @@ mod tests {
             1
         );
 
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn clear_during_assessment_preserves_work_on_failure_and_rejects_late_results() {
+        let path = profile("clear-assessing");
+        let mut w = Workspace::load(&path);
+        let ctx = w.context();
+        assert!(w.save_edit(&[json!("Draft"), json!(ctx), json!(1)]));
+        let pass = w.begin_local("draft_pass", &[json!(ctx), json!("Draft"), json!(false)],
+            "Writer", PromptTarget::Auto).unwrap();
+        let assess = w.finish_local(pass.id, Ok("Proposed edit".into()), "Writer").unwrap();
+        let clear = |w: &mut Workspace| w.call("clear_private_data", &[json!("workspace"), json!("DELETE")]).unwrap();
+        let file = w.path.clone();
+        w.path = path.join("missing").join("workspace.json");
+        assert_eq!(clear(&mut w)["ok"], false);
+        assert!(w.busy());
+        assert_eq!(w.state.active.text(), "Draft");
+        w.path = file;
+        assert_eq!(clear(&mut w)["ok"], true);
+        assert!(!w.busy());
+        assert!(w.finish_local(assess.id, Ok(assessment("")), "Checker").is_none());
+        assert!(w.state.retained.is_empty());
+        let reopened = Workspace::load(&path);
+        assert!(reopened.state.active.text().is_empty());
+        assert!(reopened.state.retained.is_empty());
         clean_profile(&path);
     }
 

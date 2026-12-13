@@ -2096,11 +2096,11 @@ fn render_hero_details(
     // Keep Command Mode and Screen Assistant on their own existing controls.
     if recording && dictate_ui.recording_mode == crate::engine::RecordingMode::Dictation {
         let (mode, hint) = if dictate_ui.voice_test {
-            ("Voice test", "Finish adds this test to Home and History. Esc discards.")
+            ("Voice test", "Finish adds this test to Home and History. Discard (Esc) cancels this recording.")
         } else if dictate_ui.hands_free {
-            ("Hands-free", "Tap your hotkey again to finish. Esc discards.")
+            ("Hands-free", "Tap your hotkey again to finish. Discard (Esc) cancels this recording.")
         } else {
-            ("Listening", "Release your hotkey to finish. Esc discards.")
+            ("Listening", "Release your hotkey to finish. Discard (Esc) cancels this recording.")
         };
         ui.push_id(("home-recording", view.snap.generation), |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -2110,7 +2110,7 @@ fn render_hero_details(
                 if finish.clicked() {
                     actions.push(UiAction::FinishDictation);
                 }
-                if widgets::secondary_btn(ui, p, "Discard", true).clicked() {
+                if widgets::danger_btn(ui, p, "Discard", true).clicked() {
                     actions.push(UiAction::CancelDictation);
                 }
                 draw_status_dot(ui, p.rec, true, view.time_secs);
@@ -2175,13 +2175,13 @@ fn render_hero_details(
             format!("Speech engine unavailable ({reason}). Check Settings -> Voice & AI.")
         }
     } else {
-        "Hold or tap your hotkey to dictate. The mic starts a voice test here and saves it to History.".to_owned()
+        "Hold or tap your hotkey to dictate. Click the mic for a test. Choose Finish to save it in History or Discard to cancel.".to_owned()
     };
 
     let puck_tip = if recording {
         "Finish this recording"
     } else {
-        "Start a quick mic test in Voice test monitor below"
+        "Start a voice test. Finish saves it to History. Discard cancels it."
     };
     let puck_disabled_tip = if view.file_import.active {
         "Wait for audio file transcription to finish or press Esc to cancel"
@@ -12369,6 +12369,27 @@ mod tests {
             &settings, &snap_rec, &levels, &history_stats, &model_status, &update_status,
             &idle_llm, &fi, false, (false, false, false), &builtin_installed,
         );
+        let idle_view = make_hero_view(
+            &settings, &snap_idle, &levels, &history_stats, &model_status, &update_status,
+            &idle_llm, &fi, false, (false, false, false), &builtin_installed,
+        );
+        let (ctx_idle, _) = test_egui_ctx(ThemeId::WarmCharcoal);
+        let idle = ctx_idle.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_dictate(ui, &p, &idle_view, &mut DictateUiState::default(),
+                    &mut false, &mut false, &mut Vec::new());
+            });
+        });
+        let mut idle_labels = Vec::new();
+        for c in &idle.shapes {
+            collect_text_rects(&c.shape, &mut idle_labels);
+        }
+        assert!(idle_labels.iter().any(|(text, rect)| text.contains("Finish")
+            && text.contains("Discard") && text.contains("History") && rect.right() <= 480.0),
+            "Show both choices before the microphone starts");
         let (ctx_hf, _) = test_egui_ctx(ThemeId::WarmCharcoal);
         let mut dictate_ui = DictateUiState {
             hands_free: true,
@@ -12440,6 +12461,7 @@ mod tests {
                     assert!(labels.iter().any(|(t, rect)| t == name && rect.right() <= 400.0 && rect.bottom() < 100.0), "{theme:?} {name}");
                 }
                 assert!(labels.iter().any(|(t, _)| t.contains("Home and History")));
+                assert!(labels.iter().any(|(t, _)| t.contains("Discard") && t.contains("Esc")));
                 actions
             };
             let key = |key| vec![egui::Event::Key {

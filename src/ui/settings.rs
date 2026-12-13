@@ -8402,7 +8402,7 @@ fn render_system_maintenance_card(
                 ui,
                 p,
                 "Clear drafts & recovery",
-                Some("Removes saved Prompt Lab drafts, archived drafts, and recovery snapshots."),
+                Some("Removes current and archived drafts and all recovery text, including temporary items in Kept."),
                 |ui| {
                     if state.confirm_clear_drafts {
                         if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {

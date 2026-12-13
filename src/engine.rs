@@ -156,9 +156,16 @@ pub enum Cmd {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RetainedKind {
+    Draft,
+    MissedDelivery,
+    HistorySaveFailed,
+}
+
 pub enum UiEvent {
     History(HistoryEntry),
-    Retained { text: String, reason: String, show_card: bool },
+    Retained { text: String, reason: String, kind: RetainedKind },
     HomeSandbox(String),
     ToWorkspace {
         text: String,
@@ -5574,7 +5581,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 if target.is_some_and(Target::is_ours) {
                     core.emit(UiEvent::Retained {
                         text,
-                        show_card: false,
+                        kind: RetainedKind::Draft,
                         reason: "Draftr was the active window. Copy and paste where you want the draft.".into(),
                     });
                     core.set_status("Open Draftr to copy the saved draft.");
@@ -5601,7 +5608,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         | crate::winput::DeliveryError::NotSent(reason)
                         | crate::winput::DeliveryError::NotSentKeepClipboard(reason),
                     ) => {
-                        core.emit(UiEvent::Retained { text, reason, show_card: false });
+                        core.emit(UiEvent::Retained { text, reason, kind: RetainedKind::Draft });
                         core.set_status("Open Draftr to recover the saved draft.");
                         core.cue(Cue::DeliveryMissed);
                     }
@@ -9017,7 +9024,7 @@ fn save_and_deliver_with_store_and_fixes(
     };
     let text = entry.text().to_owned();
     if let Err(error) = append_history(&entry) {
-        core.emit(UiEvent::Retained { text, show_card: true, reason: "History could not be saved. Copy your text before closing Draftr.".into() });
+        core.emit(UiEvent::Retained { text, kind: RetainedKind::HistorySaveFailed, reason: "History could not be saved. Copy your text before closing Draftr.".into() });
         core.set_outcome("Open Draftr to recover text", 15.0);
         core.set_status(format!("Couldn't save dictation. Final text was not sent ({:?}).", error.kind()));
         core.cue(Cue::Error);
@@ -9041,18 +9048,16 @@ fn save_and_deliver_with_store_and_fixes(
         core.repaint();
         let result = deliver(&text, target);
         core.shared.lock().unwrap().paste_waiting = false;
-        if let Err(
-            crate::winput::DeliveryError::NotSent(ref reason)
-            | crate::winput::DeliveryError::NotSentKeepClipboard(ref reason)
-            | crate::winput::DeliveryError::Uncertain(ref reason),
-        ) = result
-        {
-            if !core.preview {
-                crate::diagnostics::error(&format!("Delivery did not complete automatically: {reason}"));
-            }
-        }
+        let mut copy_reason = "Automatic insertion unavailable.";
         let result = match result {
-            Err(crate::winput::DeliveryError::NotSent(_)) if copy_fallback(&text) => Ok(Delivery::Copied),
+            Err(crate::winput::DeliveryError::NotSent(reason)) if copy_fallback(&text) => {
+                // Report only a known cause. The original error may also describe
+                // a recovery action that was superseded by the successful copy.
+                if reason.starts_with("The original destination lost focus.") {
+                    copy_reason = "The original destination lost focus.";
+                }
+                Ok(Delivery::Copied)
+            }
             result => result,
         };
         match result {
@@ -9065,18 +9070,27 @@ fn save_and_deliver_with_store_and_fixes(
                 "text sent".to_string()
             }
             Err(crate::winput::DeliveryError::Uncertain(reason)) => {
-                core.emit(UiEvent::Retained { text: text.clone(), show_card: true, reason: format!("Check original app first · {reason}") });
+                if !core.preview {
+                    crate::diagnostics::error(&format!("Delivery not confirmed. Check the original app. {reason}"));
+                }
+                core.emit(UiEvent::Retained { text: text.clone(), kind: RetainedKind::MissedDelivery, reason: format!("Check original app first · {reason}") });
                 core.set_outcome("Check the original app first", 15.0);
                 core.cue(Cue::DeliveryMissed);
                 "sent to Windows · paste not confirmed".to_string()
             }
             Ok(Delivery::Copied) => {
+                if !core.preview {
+                    crate::diagnostics::record_event("delivery", &format!("{copy_reason} Copied to clipboard for manual paste."));
+                }
                 core.set_outcome("Copied · Press Ctrl+V", 3.0);
                 core.cue(Cue::DeliveryMissed);
                 "copied to clipboard".to_string()
             }
             Err(crate::winput::DeliveryError::NotSent(reason) | crate::winput::DeliveryError::NotSentKeepClipboard(reason)) => {
-                core.emit(UiEvent::Retained { text: text.clone(), show_card: true, reason: format!("Not sent · {reason}") });
+                if !core.preview {
+                    crate::diagnostics::error(&format!("Not sent. Kept in Draftr. {reason}"));
+                }
+                core.emit(UiEvent::Retained { text: text.clone(), kind: RetainedKind::MissedDelivery, reason: format!("Not sent · {reason}") });
                 core.set_outcome("Open Draftr to recover text", 15.0);
                 core.cue(Cue::DeliveryMissed);
                 "kept in Draftr".to_string()
@@ -9220,8 +9234,8 @@ mod offline_flow {
         let mut retained = Vec::new();
         for event in events.try_iter() {
             match event {
-                UiEvent::Retained { text, show_card, reason } => {
-                    assert!(show_card);
+                UiEvent::Retained { text, kind, reason } => {
+                    assert!(kind == RetainedKind::HistorySaveFailed);
                     assert!(reason.contains("Copy your text before closing"));
                     retained.push(text);
                 }
@@ -9236,9 +9250,14 @@ mod offline_flow {
     #[ignore = "requires a disposable APPDATA profile; does not use the physical clipboard"]
     fn unsupported_delivery_copies_once_and_reuses_the_original_target() {
         use std::cell::Cell;
-        let (core, _) = Core::new(Settings {
+        let (mut core, _) = Core::new(Settings {
             destination: Destination::LastApp, sounds: false, ..Settings::default()
         }, true);
+        // Use the real diagnostics writer without starting a controller or capturing speech.
+        Arc::get_mut(&mut core).unwrap().preview = false;
+        let profile = storage::data_dir();
+        let error_path = profile.join("last-error.txt");
+        let previous_error = std::fs::read(&error_path).ok();
         let original = Target::fixture();
         let fixture = "Sample dictation for recovery.";
         let copies = Cell::new(0);
@@ -9246,7 +9265,7 @@ mod offline_flow {
             Some(original), |text, destination| {
                 assert_eq!(text, fixture);
                 assert_eq!(destination, Some(original));
-                Err("The destination cannot accept a verified edit.".into())
+                Err("The original destination lost focus. Your text was kept in Draftr.".into())
             }, |text| {
                 assert_eq!(text, fixture);
                 copies.set(copies.get() + 1);
@@ -9258,10 +9277,16 @@ mod offline_flow {
             Some("Copied · Press Ctrl+V"));
         let history = storage::load_history();
         assert_eq!(history.last().unwrap().outcome, "copied to clipboard");
+        let events = crate::diagnostics::read_recent_events(&profile);
+        let last = events.last().expect("clipboard fallback must be recorded");
+        assert!(last.contains("Copied to clipboard") && !last.contains(fixture), "{last}");
+        assert!(last.contains("lost focus") && !last.contains("kept in Draftr"), "{last}");
+        assert_eq!(std::fs::read(&error_path).ok(), previous_error);
         let unverified = save_and_deliver_using(&core, fixture.into(), String::new(), 1.0, 0.25,
             Some(original), |_, _| Err(crate::winput::DeliveryError::Uncertain("Delayed edit.".into())),
             |_| panic!("A possibly inserted transcript must not be copied for automatic recovery."));
         assert_eq!(unverified.as_deref(), Some("sent to Windows · paste not confirmed"));
+        assert!(std::fs::read_to_string(&error_path).unwrap().contains("Delivery not confirmed"));
         let sent = save_and_deliver_using(&core, fixture.into(), String::new(), 1.0, 0.25,
             Some(original), |_, _| Ok(crate::winput::Delivery::Sent),
             |_| panic!("A sent transcript must not fall back to clipboard copy."));
@@ -9274,6 +9299,8 @@ mod offline_flow {
         let failed_copy = save_and_deliver_using(&core, fixture.into(), String::new(), 1.0, 0.25,
             None, |_, _| Err("No destination.".into()), |_| false);
         assert_eq!(failed_copy.as_deref(), Some("kept in Draftr"));
+        let last_error = std::fs::read_to_string(error_path).unwrap();
+        assert!(last_error.contains("Kept in Draftr") && !last_error.contains(fixture));
     }
 
     #[test]
