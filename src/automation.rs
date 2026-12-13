@@ -850,6 +850,7 @@ fn tool_list_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, To
                 "folder_id": m.folder_id,
                 "folder_name": folder_name,
                 "template_id": m.template_id,
+                "incomplete": m.incomplete,
                 "summary_snippet": truncate_chars(&m.summary, 220),
                 "action_items_count": m.action_items.len(),
                 "open_action_items_count": open_actions,
@@ -915,6 +916,7 @@ fn tool_get_meeting(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
         "folder_id": note.folder_id,
         "folder_name": folder_name,
         "template_id": note.template_id,
+        "incomplete": note.incomplete,
         "summary": note.summary,
         "my_notes": note.my_notes,
         "action_items": action_items,
@@ -1250,6 +1252,7 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
                         "source": n.source,
                         "created_unix": n.created_unix,
                         "updated_unix": n.updated_unix,
+                        "incomplete": n.incomplete,
                         "preview": truncate_chars(&n.body, 180),
                         "checklist_count": checklist.len(),
                     })
@@ -1279,6 +1282,7 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
                 "action": "get",
                 "id": note.id,
                 "title": note.title,
+                "incomplete": note.incomplete,
                 "body": note.body,
                 "folder_id": note.folder_id,
                 "folder_name": folder_name,
@@ -1987,6 +1991,7 @@ mod tests {
             id: 42,
             ts: "2026-12-01 09:30".into(),
             title: "GPU Architecture Sync".into(),
+            incomplete: true,
             duration_secs: 600,
             folder_id: Some(eng_id.clone()),
             summary: "Agreed on 180s idle GPU unload and Friday release.".into(),
@@ -2045,6 +2050,8 @@ mod tests {
 
         // 4. get_meeting with and without transcript
         let m_short = execute_tool(&ctx, "get_meeting", &json!({"id": 42})).unwrap();
+        assert_eq!(m_list["meetings"][0]["incomplete"], true);
+        assert_eq!(m_short["incomplete"], true);
         assert!(m_short.get("transcript").is_none());
         assert_eq!(m_short["action_items"][0]["task_key"], "meeting:42:0");
         let m_full = execute_tool(

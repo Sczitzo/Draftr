@@ -367,8 +367,27 @@ pub struct FileImportSnapshot {
     pub progress: f32,
     pub status: String,
     pub transcript: String,
+    pub incomplete: bool,
     pub error: Option<String>,
     pub duration_secs: u64,
+}
+
+impl FileImportSnapshot {
+    fn meeting_note(&self, id: u64, ts: &str) -> crate::meeting::MeetingNote {
+        crate::meeting::MeetingNote {
+            id,
+            ts: ts.to_owned(),
+            title: if self.file_name.trim().is_empty() {
+                format!("Audio file — {ts}")
+            } else {
+                self.file_name.trim().to_owned()
+            },
+            duration_secs: self.duration_secs,
+            transcript: self.transcript.trim().to_owned(),
+            incomplete: self.incomplete,
+            ..Default::default()
+        }
+    }
 }
 
 pub struct FileImportState {
@@ -377,6 +396,7 @@ pub struct FileImportState {
     pub progress: f32,
     pub status: String,
     pub transcript: String,
+    pub incomplete: bool,
     pub error: Option<String>,
     pub duration_secs: u64,
     pub cancel: Arc<AtomicBool>,
@@ -392,12 +412,50 @@ impl Default for FileImportState {
             progress: 0.0,
             status: String::new(),
             transcript: String::new(),
+            incomplete: false,
             error: None,
             duration_secs: 0,
             cancel: Arc::new(AtomicBool::new(false)),
             gen: 0,
             ver: 0,
         }
+    }
+}
+
+impl FileImportState {
+    fn update_preview(&mut self, text: String) {
+        // If the worker stops unexpectedly this preview is all we have.
+        self.incomplete = !text.trim().is_empty();
+        self.transcript = text;
+    }
+
+    fn receive_transcript(&mut self, outcome: crate::file_import::FileTranscribeOutcome) {
+        self.transcript = outcome.text;
+        self.duration_secs = outcome.duration_secs;
+        self.incomplete = (outcome.cancelled || outcome.partial) && !self.transcript.trim().is_empty();
+        if !outcome.cancelled && !outcome.partial {
+            self.progress = 1.0;
+        }
+        self.status = if outcome.cancelled {
+            if outcome.partial {
+                "Canceled — partial transcript kept.".into()
+            } else {
+                "Audio transcription canceled.".into()
+            }
+        } else if outcome.partial {
+            "Finished partway — partial transcript kept.".into()
+        } else if self.transcript.trim().is_empty() {
+            "No speech heard in this audio file.".into()
+        } else if outcome.duration_secs > 0 {
+            format!(
+                "Done ({}).",
+                crate::file_import::format_duration_brief(
+                    outcome.duration_secs
+                )
+            )
+        } else {
+            "Done.".into()
+        };
     }
 }
 
@@ -881,6 +939,7 @@ impl Core {
             progress: fi.progress,
             status: fi.status.clone(),
             transcript: fi.transcript.clone(),
+            incomplete: fi.incomplete,
             error: fi.error.clone(),
             duration_secs: fi.duration_secs,
         }
@@ -898,6 +957,7 @@ impl Core {
             progress: fi.progress,
             status: fi.status.clone(),
             transcript: fi.transcript.clone(),
+            incomplete: fi.incomplete,
             error: fi.error.clone(),
             duration_secs: fi.duration_secs,
         })
@@ -1366,6 +1426,7 @@ impl Core {
                 progress: fi.progress,
                 status: fi.status.clone(),
                 transcript: fi.transcript.clone(),
+                incomplete: fi.incomplete,
                 error: fi.error.clone(),
                 duration_secs: fi.duration_secs,
             };
@@ -1377,6 +1438,7 @@ impl Core {
             fi.progress = 0.0;
             fi.status = format!("Transcribing {file_name} locally…");
             fi.transcript.clear();
+            fi.incomplete = false;
             fi.error = None;
             fi.duration_secs = 0;
             fi.cancel = Arc::clone(&cancel);
@@ -1410,6 +1472,7 @@ impl Core {
                     fi.progress = prev_snapshot.progress;
                     fi.status = prev_snapshot.status;
                     fi.transcript = prev_snapshot.transcript;
+                    fi.incomplete = prev_snapshot.incomplete;
                     fi.error = prev_snapshot.error;
                     fi.duration_secs = prev_snapshot.duration_secs;
                     fi.cancel = prev_cancel;
@@ -1451,7 +1514,7 @@ impl Core {
                                 fi.status = "Transcribing final segment…".into();
                             }
                             if let Some(partial_text) = prog.partial_text {
-                                fi.transcript = partial_text;
+                                fi.update_preview(partial_text);
                             }
                             fi.ver = fi.ver.wrapping_add(1).max(1);
                         }
@@ -1466,31 +1529,7 @@ impl Core {
                         fi.active = false;
                         match res {
                             Ok(outcome) => {
-                                fi.transcript = outcome.text;
-                                fi.duration_secs = outcome.duration_secs;
-                                if !outcome.cancelled {
-                                    fi.progress = 1.0;
-                                }
-                                fi.status = if outcome.cancelled {
-                                    if outcome.partial {
-                                        "Canceled — partial transcript kept.".into()
-                                    } else {
-                                        "Audio transcription canceled.".into()
-                                    }
-                                } else if outcome.partial {
-                                    "Finished partway — partial transcript kept.".into()
-                                } else if fi.transcript.trim().is_empty() {
-                                    "No speech heard in this audio file.".into()
-                                } else if outcome.duration_secs > 0 {
-                                    format!(
-                                        "Done ({}).",
-                                        crate::file_import::format_duration_brief(
-                                            outcome.duration_secs
-                                        )
-                                    )
-                                } else {
-                                    "Done.".into()
-                                };
+                                fi.receive_transcript(outcome);
                                 let trimmed = fi.transcript.trim().to_owned();
                                 if !trimmed.is_empty() && !core.preview {
                                     let (when, unix) = storage::now_stamp();
@@ -1499,10 +1538,10 @@ impl Core {
                                         unix,
                                         raw: trimmed.clone(),
                                         cleaned: trimmed,
-                                        seconds: outcome.duration_secs as f32,
+                                        seconds: fi.duration_secs as f32,
                                         processing_secs: import_started.elapsed().as_secs_f32(),
                                         engine: core.shared.lock().unwrap().engine_label(),
-                                        outcome: if outcome.cancelled || outcome.partial {
+                                        outcome: if fi.incomplete {
                                             "audio file (partial)".into()
                                         } else {
                                             "audio file transcribed".into()
@@ -1564,51 +1603,26 @@ impl Core {
             fi.progress = 0.0;
             fi.status.clear();
             fi.transcript.clear();
+            fi.incomplete = false;
             fi.error = None;
             fi.duration_secs = 0;
             fi.ver = fi.ver.wrapping_add(1).max(1);
         }
     }
 
-    pub fn save_transcript_as_meeting(
-        &self,
-        title: String,
-        transcript: String,
-        duration_secs: u64,
-    ) -> Result<u64, String> {
+    pub fn save_transcript_as_meeting(&self, import: &FileImportSnapshot) -> Result<u64, String> {
         if self.preview {
             return Err("Saving to Meetings is unavailable in sample mode.".into());
         }
-        let cleaned_transcript = transcript.trim().to_owned();
-        if cleaned_transcript.is_empty() {
+        if import.transcript.trim().is_empty() {
             return Err("Transcript is empty.".into());
         }
         let (ts, unix) = storage::now_stamp();
-        let note_title = if title.trim().is_empty() {
-            format!("Audio file — {ts}")
-        } else {
-            title.trim().to_owned()
-        };
         let mut created_id = 0u64;
         self.mutate_meeting_notes(|notes| {
             let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
-            let id = unix.max(max_existing.saturating_add(1));
-            created_id = id;
-            notes.insert(
-                0,
-                crate::meeting::MeetingNote {
-                    id,
-                    ts: ts.clone(),
-                    title: note_title.clone(),
-                    duration_secs,
-                    loopback_used: false,
-                    transcript: cleaned_transcript.clone(),
-                    segments: Vec::new(),
-                    summary: String::new(),
-                    action_items: Vec::new(),
-                    ..Default::default()
-                },
-            );
+            created_id = unix.max(max_existing.saturating_add(1));
+            notes.insert(0, import.meeting_note(created_id, &ts));
             true
         })
         .map(|_| {
@@ -1785,109 +1799,18 @@ impl Core {
         }
     }
 
-    pub fn cycle_meeting_turn_speaker(&self, note_id: u64, seg_indices: &[usize]) -> bool {
-        if seg_indices.is_empty() {
-            return false;
+    pub fn change_meeting_speaker(
+        &self, edit: &crate::meeting::SpeakerChange,
+    ) -> Result<crate::meeting::SpeakerChange, String> {
+        let mut undo = None;
+        let changed = self.mutate_meeting_notes(|notes| {
+            undo = notes.iter_mut().find(|n| n.id == edit.note_id).and_then(|n| edit.apply(n));
+            undo.is_some()
+        })?;
+        if changed {
+            self.repaint();
         }
-        if self.preview {
-            return self.cycle_meeting_turn_speaker_with_saver(note_id, seg_indices, |_| Ok(()));
-        }
-        let target_id = {
-            let m = self.meeting.lock().unwrap();
-            let Some(note) = m.notes.iter().find(|n| n.id == note_id) else {
-                return false;
-            };
-            let Some(cur_id) = seg_indices
-                .iter()
-                .filter_map(|&idx| note.segments.get(idx))
-                .find(|seg| seg.speaker == crate::meeting::Speaker::SystemAudio)
-                .map(|seg| seg.speaker_id)
-            else {
-                return false;
-            };
-            crate::meeting::next_remote_speaker_id(cur_id)
-        };
-        match persist_meeting_notes_unconditional_disk(self, |notes| {
-            let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
-                return false;
-            };
-            crate::meeting::set_note_turn_speaker(note, seg_indices, target_id)
-        }) {
-            Ok(changed) => {
-                if changed {
-                    self.repaint();
-                }
-                changed
-            }
-            Err(err) => {
-                let mut m = self.meeting.lock().unwrap();
-                m.status = format!("Couldn't update speaker tag: {err}");
-                drop(m);
-                self.repaint();
-                false
-            }
-        }
-    }
-
-    pub(crate) fn cycle_meeting_turn_speaker_with_saver<S>(
-        &self,
-        note_id: u64,
-        seg_indices: &[usize],
-        mut save: S,
-    ) -> bool
-    where
-        S: FnMut(&[crate::meeting::MeetingNote]) -> std::io::Result<()>,
-    {
-        if seg_indices.is_empty() {
-            return false;
-        }
-        let _io = self.meetings_io.lock().unwrap();
-        // Compute target speaker ONCE before any retry loop so concurrent notes_ver bumps never double-cycle.
-        let target_id = {
-            let m = self.meeting.lock().unwrap();
-            let Some(note) = m.notes.iter().find(|n| n.id == note_id) else {
-                return false;
-            };
-            let Some(cur_id) = seg_indices
-                .iter()
-                .filter_map(|&idx| note.segments.get(idx))
-                .find(|seg| seg.speaker == crate::meeting::Speaker::SystemAudio)
-                .map(|seg| seg.speaker_id)
-            else {
-                return false;
-            };
-            crate::meeting::next_remote_speaker_id(cur_id)
-        };
-        loop {
-            let (ver, candidate) = {
-                let m = self.meeting.lock().unwrap();
-                let mut cloned = m.notes.clone();
-                let Some(note) = cloned.iter_mut().find(|n| n.id == note_id) else {
-                    return false;
-                };
-                if !crate::meeting::set_note_turn_speaker(note, seg_indices, target_id) {
-                    return false;
-                }
-                (m.notes_ver, cloned)
-            };
-
-            if let Err(err) = save(&candidate) {
-                let mut m = self.meeting.lock().unwrap();
-                m.status = format!("Couldn't update speaker tag: {err}");
-                drop(m);
-                self.repaint();
-                return false;
-            }
-
-            let mut m = self.meeting.lock().unwrap();
-            if m.notes_ver == ver {
-                m.notes = candidate;
-                m.notes_ver = m.notes_ver.wrapping_add(1);
-                drop(m);
-                self.repaint();
-                return true;
-            }
-        }
+        undo.ok_or_else(|| "This turn has changed. Reopen the transcript before editing.".to_owned())
     }
 
     pub fn set_ctx(&self, ctx: egui::Context) {
@@ -5509,6 +5432,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                             return false;
                                         };
                                         found = true;
+                                        if note.effective_transcript() != transcript
+                                            || note.my_notes != my_notes || note.template_id != template_id
+                                        {
+                                            return false;
+                                        }
                                         if !t.trim().is_empty() {
                                             note.title = t.clone();
                                         } else if note.title.trim().is_empty() {
@@ -5538,7 +5466,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     Ok(false) if !found => {
                                         m.status = "Meeting note was deleted before re-summarization finished.".into();
                                     }
-                                    Ok(false) => {}
+                                    Ok(false) => {
+                                        m.status = "Meeting changed. Generate the summary again to include the edits.".into();
+                                    }
                                     Err(err) => {
                                         m.status = format!(
                                             "Summary generated, but couldn't save to disk: {err}"
@@ -10815,7 +10745,7 @@ mod tests {
     }
 
     #[test]
-    fn cycle_meeting_turn_speaker_updates_segments_and_rolls_back_on_error() {
+    fn change_meeting_turn_speaker_updates_segments_and_rolls_back_on_error() {
         let (core, _) = Core::new(Settings::default(), true);
         let mut note = sample_note(55, "Zoom Sync");
         note.segments = vec![
@@ -10841,25 +10771,29 @@ mod tests {
             m.notes_ver = 1;
         }
 
-        let failed = core.cycle_meeting_turn_speaker_with_saver(55, &[0], |candidate| {
+        let edit = crate::meeting::SpeakerChange {
+            note_id: 55,
+            names: Default::default(),
+            original: vec![(0, core.meeting.lock().unwrap().notes[0].segments[0].clone())],
+            target: Some(2),
+        };
+        let failed = persist_meeting_notes_unconditional(&core, |notes| {
+            edit.apply(&mut notes[0]).is_some()
+        }, |candidate| {
             assert!(core.meeting.try_lock().is_ok());
             assert_eq!(candidate[0].segments[0].speaker_id, Some(2));
-            Err(std::io::Error::new(std::io::ErrorKind::Other, "disk locked"))
+            Err(std::io::Error::other("disk locked"))
         });
-        assert!(!failed);
+        assert!(failed.unwrap_err().contains("disk locked"));
         {
             let m = core.meeting.lock().unwrap();
             assert_eq!(m.notes[0].segments[0].speaker_id, None);
             assert_eq!(m.notes_ver, 1);
-            assert!(m.status.contains("disk locked"));
         }
 
-        let ok = core.cycle_meeting_turn_speaker_with_saver(55, &[0], |candidate| {
-            assert!(core.meeting.try_lock().is_ok());
-            assert_eq!(candidate[0].segments[0].speaker_id, Some(2));
-            Ok(())
-        });
-        assert!(ok);
+        let undo = core.change_meeting_speaker(&edit).unwrap();
+        assert_eq!(undo.target, None);
+        assert!(core.change_meeting_speaker(&edit).is_err());
         let m = core.meeting.lock().unwrap();
         assert_eq!(m.notes[0].segments[0].speaker_id, Some(2));
         assert!(m.notes[0].transcript.contains("Speaker 2: First speaker."));
@@ -11935,6 +11869,64 @@ mod tests {
     }
 
     #[test]
+    fn file_import_incomplete_tracks_preview_cancellation_failure_completion_and_clear() {
+        let (core, _) = Core::new(Settings::default(), true);
+        let mut version = 0;
+        {
+            let mut fi = core.file_import.lock().unwrap();
+            fi.active = true;
+            fi.update_preview("Opening words.".into());
+            fi.ver += 1;
+        }
+        let preview = core.file_import_snapshot_if_changed(&mut version).unwrap();
+        assert!(preview.incomplete);
+        core.cancel_file_import();
+        assert!(core.file_import_snapshot_if_changed(&mut version).unwrap().incomplete);
+        core.clear_file_import();
+        assert_eq!(core.file_import_snapshot().transcript, "Opening words.");
+
+        for (cancelled, partial, text, expected) in [
+            (true, true, "Canceled partway.", true),
+            (false, true, "Reader stopped.", true),
+            (true, false, "", false),
+            (false, false, "All done.", false),
+        ] {
+            {
+                let mut fi = core.file_import.lock().unwrap();
+                fi.active = false;
+                fi.receive_transcript(crate::file_import::FileTranscribeOutcome {
+                    text: text.into(), duration_secs: 27, partial, cancelled,
+                });
+                fi.ver += 1;
+            }
+            let result = core.file_import_snapshot_if_changed(&mut version).unwrap();
+            assert_eq!(result.incomplete, expected);
+            assert_eq!(result.transcript, text);
+            assert_eq!(result.meeting_note(77, "stamp").incomplete, expected);
+        }
+        core.file_import.lock().unwrap().update_preview("Partial words.".into());
+        core.clear_file_import();
+        assert_eq!(core.file_import_snapshot_if_changed(&mut version).unwrap(), FileImportSnapshot::default());
+    }
+
+    #[test]
+    fn file_import_incomplete_meeting_preserves_flat_text_and_duration() {
+        let source = FileImportSnapshot {
+            file_name: "interview.wav".into(),
+            transcript: "Available words.".into(),
+            duration_secs: 11,
+            incomplete: true,
+            ..Default::default()
+        };
+        let note = source.meeting_note(77, "stamp");
+        assert_eq!(note.title, source.file_name);
+        assert_eq!(note.duration_secs, source.duration_secs);
+        assert!(note.incomplete);
+        assert!(note.segments.is_empty());
+        assert_eq!(note.effective_transcript(), source.transcript);
+    }
+
+    #[test]
     fn file_import_active_blocks_engine_reload_and_cancels_cleanly() {
         let (core, _) = Core::new(Settings::default(), true);
         assert!(core.can_reload_engine());
@@ -11950,7 +11942,12 @@ mod tests {
         assert!(core.file_import.lock().unwrap().cancel.load(Ordering::Acquire));
         assert_eq!(core.file_import_snapshot().status, "Canceling…");
         assert!(core
-            .save_transcript_as_meeting("clip.mp3".into(), "Hello".into(), 5)
+            .save_transcript_as_meeting(&FileImportSnapshot {
+                file_name: "clip.mp3".into(),
+                transcript: "Hello".into(),
+                duration_secs: 5,
+                ..Default::default()
+            })
             .is_err());
     }
 
@@ -14497,6 +14494,7 @@ mod tests {
             let mut fi = core.file_import.lock().unwrap();
             fi.gen = 7;
             fi.active = true;
+            fi.update_preview("First segment.".into());
             fi.status = "Transcribing…".into();
         }
         *core.pending_speech_language.lock().unwrap() = Some("fr".into());
@@ -14512,6 +14510,8 @@ mod tests {
         assert!(!core.file_import_active(), "panic guard must clear fi.active");
         let snap = core.file_import_snapshot();
         assert!(snap.error.as_deref().is_some_and(|e| e.contains("unexpectedly")));
+        assert!(snap.incomplete);
+        assert_eq!(snap.transcript, "First segment.");
         assert!(core.pending_speech_language.lock().unwrap().is_none());
         match core.engine.lock().unwrap().as_ref().unwrap() {
             Speech::Cli { language, .. } => assert_eq!(language, "fr"),

@@ -4926,10 +4926,12 @@ impl DraftrApp {
                 }
                 UiAction::CopyAudioImport => {
                     let text = self.file_import.transcript.trim().to_owned();
+                    let text = crate::file_import::label_copy(self.file_import.incomplete, text);
                     self.copy_text_to_clipboard(text, "Copied transcript");
                 }
                 UiAction::SendAudioImportToLab => {
                     let text = self.file_import.transcript.clone();
+                    let text = crate::file_import::label_copy(self.file_import.incomplete, text);
                     let _ = self.send_text_to_lab(
                         text,
                         "Sent transcript to Prompt Lab",
@@ -4940,6 +4942,7 @@ impl DraftrApp {
                 }
                 UiAction::SendAudioImportToTransforms => {
                     let text = self.file_import.transcript.trim().to_owned();
+                    let text = crate::file_import::label_copy(self.file_import.incomplete, text);
                     self.send_text_to_transforms(
                         text,
                         "Replaced in Rewrite text by imported audio transcript.",
@@ -4954,11 +4957,8 @@ impl DraftrApp {
                     );
                 }
                 UiAction::SaveAudioImportToMeetings => {
-                    let text = self.file_import.transcript.trim().to_owned();
-                    if !self.settings.dictation_only && !text.is_empty() {
-                        let title = self.file_import.file_name.trim().to_owned();
-                        let duration = self.file_import.duration_secs;
-                        match self.core.save_transcript_as_meeting(title, text, duration) {
+                    if !self.settings.dictation_only && !self.file_import.transcript.trim().is_empty() {
+                        match self.core.save_transcript_as_meeting(&self.file_import) {
                             Ok(new_id) => {
                                 self.sync_meetings_ui();
                                 self.meeting_ui.selected_folder_id = None;
@@ -5001,10 +5001,12 @@ impl DraftrApp {
                         let auto_pin =
                             raw_folder.as_deref() == Some(scratchpad::PINNED_FOLDER_SENTINEL);
                         let clean_folder = if auto_pin { None } else { raw_folder };
+                        let incomplete = self.file_import.incomplete;
                         match self.try_mutate_scratchpad(|store| {
                             let id = store
                                 .try_create_note(&title, &text, clean_folder, "file_import", now_unix)?
                                 .id;
+                            store.get_mut(id).ok_or("The imported note was not found.")?.incomplete = incomplete;
                             if auto_pin {
                                 let _ = store.toggle_pin(id);
                             }
@@ -5688,18 +5690,29 @@ impl DraftrApp {
                         }
                     }
                 }
-                UiAction::MeetingCycleTurnSpeaker {
-                    note_id,
-                    seg_indices,
-                } => {
-                    if self.preview() {
-                        if let Some(note) =
-                            self.meeting_ui.notes.iter_mut().find(|n| n.id == note_id)
-                        {
-                            crate::meeting::cycle_note_turn_speaker(note, &seg_indices);
+                UiAction::MeetingChangeSpeaker(edit) => {
+                    let is_undo = self.meeting_ui.undo_speaker.as_ref() == Some(&edit);
+                    let result = if self.preview() {
+                        self.meeting_ui.notes.iter_mut().find(|n| n.id == edit.note_id)
+                            .and_then(|note| edit.apply(note))
+                            .ok_or_else(|| "This turn has changed. Check the transcript.".to_owned())
+                    } else {
+                        self.core.change_meeting_speaker(&edit)
+                    };
+                    match result {
+                        Ok(undo) => {
+                            if !self.preview() {
+                                self.sync_meetings_ui();
+                            }
+                            self.meeting_ui.undo_speaker = if is_undo {
+                                None
+                            } else {
+                                Some(undo)
+                            };
+                            self.meeting_ui.speaker_picker = None;
+                            self.toast("Speaker updated. Check the summary before sharing.");
                         }
-                    } else if self.core.cycle_meeting_turn_speaker(note_id, &seg_indices) {
-                        self.sync_meetings_ui();
+                        Err(err) => self.toast(format!("Speaker was not changed. {err}")),
                     }
                 }
 
@@ -7468,7 +7481,7 @@ impl DraftrApp {
                             note.body
                         };
                         let _ = self.send_text_to_lab(
-                            payload,
+                            crate::file_import::label_copy(note.incomplete, payload),
                             "Sent Scratchpad note to Prompt Lab",
                             "Prompt Lab is read-only. Copy the note instead.",
                             "Could not save your current Prompt Lab draft.",
@@ -10399,7 +10412,7 @@ impl DraftrApp {
                 self.toast("Latest dictation is no longer in Kept. Nothing copied.");
             }
         } else if let Some(entry) = self.history.last() {
-            let text = entry.text().to_owned();
+            let text = crate::file_import::history_copy(entry, entry.text());
             if !text.is_empty() && copy(text) {
                 self.core.cue(audio::Cue::Copied);
                 self.toast("Copied last dictation");
@@ -14503,7 +14516,7 @@ impl DraftrApp {
                 cmds.push((
                     "History",
                     format!("{prefix}{}", palette_clip(text, 56)),
-                    PCmd::CopyHistory(text.to_owned()),
+                    PCmd::CopyHistory(crate::file_import::history_copy(entry, text)),
                 ));
             }
         }
@@ -17259,6 +17272,14 @@ fn sync_meeting_ui_from_core(
             if let Some(n) = notes.iter_mut().find(|n| n.id == dirty_id) {
                 n.my_notes = dirty_text.clone();
             }
+        }
+        // A refresh can regroup turns. Never keep an open picker on a shifted row.
+        meeting_ui.speaker_picker = None;
+        if meeting_ui.undo_speaker.as_ref().is_some_and(|edit| !notes.iter().any(|n| {
+            n.id == edit.note_id && edit.names == n.speaker_names
+                && edit.original.iter().all(|(i, seg)| n.segments.get(*i) == Some(seg))
+        })) {
+            meeting_ui.undo_speaker = None;
         }
         meeting_ui.notes = notes;
         *last_notes_ver = Some(snap.notes_ver);
@@ -20250,6 +20271,7 @@ mod close_policy_tests {
             progress: 1.0,
             status: "Done (42 s).".into(),
             transcript: "Reviewed the roadmap and agreed to test WAV and M4A import.".into(),
+            incomplete: false,
             error: None,
             duration_secs: 42,
         };
@@ -22102,6 +22124,32 @@ mod close_policy_tests {
         assert_eq!(app.file_import.status, "Canceling…");
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn file_import_incomplete_scratchpad_save_reopen_and_export() {
+        let dir = test_profile("incomplete-import");
+        let path = dir.join("scratchpad.json");
+        let mut app = make_test_app_on_page(&dir, super::Page::Dictate);
+        let ctx = eframe::egui::Context::default();
+        app.settings.dictation_only = false;
+        app.file_import.file_name = "interview.wav".into();
+        app.file_import.transcript = "Opening words only.".into();
+        for incomplete in [true, false] {
+            app.file_import.incomplete = incomplete;
+            app.handle_actions(&ctx, vec![super::UiAction::SaveAudioImportToScratchpad]);
+            let id = app.scratchpad_ui.selected_note_id.unwrap();
+            crate::scratchpad::save_scratchpad_to(&path, &app.scratchpad).unwrap();
+            let reopened = crate::scratchpad::load_scratchpad_from_strict(&path).unwrap();
+            let note = reopened.get(id).unwrap();
+            assert_eq!(note.incomplete, incomplete);
+            assert_eq!(note.body, app.file_import.transcript);
+            let md = crate::scratchpad::export_markdown(note, None);
+            assert_eq!(md.contains(crate::file_import::INCOMPLETE_WARNING), incomplete);
+            assert_eq!(md.matches(&note.body).count(), 1);
+        }
+        std::fs::remove_file(&path).unwrap();
+        remove_test_profile(&dir);
     }
 
     #[test]
@@ -25156,6 +25204,14 @@ mod close_policy_tests {
         let mut copied = None;
         app.copy_last_dictation(|text| { copied = Some(text); true });
         assert_eq!(copied.as_deref(), Some("New dictation"));
+        app.history.last_mut().unwrap().outcome = "audio file (partial)".into();
+        app.copy_last_dictation(|text| { copied = Some(text); true });
+        let copy = copied.unwrap();
+        assert!(copy.starts_with(crate::file_import::INCOMPLETE_WARNING));
+        assert!(copy.ends_with("New dictation"));
+        assert!(app.build_palette_commands().iter().any(|(_, _, cmd)| {
+            matches!(cmd, super::PCmd::CopyHistory(text) if text == &copy)
+        }));
         remove_test_profile(&path);
     }
 
@@ -26870,6 +26926,7 @@ mod close_policy_tests {
             duration_secs: 60,
             loopback_used: false,
             transcript: "hi".into(),
+            incomplete: false,
             summary: String::new(),
             action_items: Vec::new(),
             completed_action_items: Vec::new(),

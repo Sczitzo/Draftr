@@ -1859,6 +1859,12 @@ fn render_meeting_detail_reader(
 
         ui.add_space(8.0);
 
+        if state.notes[idx].incomplete {
+            ui.label(RichText::new(crate::file_import::INCOMPLETE_WARNING).strong().color(p.fg));
+        }
+        if needs_speaker_review(&state.notes[idx]) {
+            ui.label(RichText::new(SPEAKER_REVIEW).size(12.0).color(p.muted));
+        }
         // 3 Non-Redundant Sub-Tabs: Summary & Tasks | My Notes | Transcript
         let tasks_total = state.notes[idx]
             .action_items
@@ -2048,7 +2054,7 @@ fn render_meeting_detail_reader(
             (
                 format_meeting_summary_copy(note),
                 format_meeting_action_items_copy(note),
-                note.effective_transcript(),
+                crate::file_import::label_copy(note.incomplete, note.effective_transcript()),
                 resummarize_label(&note.summary),
             )
         };
@@ -2324,12 +2330,17 @@ fn render_meeting_transcript_panel(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
 
+            if let Some(edit) = state.undo_speaker.as_ref().filter(|e| e.note_id == note_id) {
+                if widgets::secondary_btn(ui, p, "Undo speaker change", true).clicked() {
+                    actions.push(UiAction::MeetingChangeSpeaker(edit.clone()));
+                }
+            }
             // Speaker rename bar (compact inline chips when segmented turns exist)
             if !unique_speakers.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                     ui.label(
-                        RichText::new("Speakers:")
+                        RichText::new("Rename throughout this meeting")
                             .size(11.4)
                             .strong()
                             .color(p.faint),
@@ -2345,7 +2356,7 @@ fn render_meeting_transcript_panel(
                             *nid == note_id && lbl == base
                         });
                         if segment_btn(ui, p, &chip_lbl, is_editing)
-                            .on_hover_text("Click to set a custom display name for this speaker")
+                            .on_hover_text("Change this name on every turn in this meeting")
                             .clicked()
                         {
                             if is_editing {
@@ -2564,17 +2575,14 @@ fn render_meeting_transcript_panel(
                                                         StrokeKind::Outside,
                                                     );
                                                 }
-                                                if tag_resp
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(
-                                                        "Click to color-code remote speakers (System / Speaker 1-4)",
-                                                    )
-                                                    .clicked()
+                                                tag_resp.widget_info(|| egui::WidgetInfo::labeled(
+                                                    egui::WidgetType::Button, true, format!("Change speaker for this turn, {who_lbl}"),
+                                                ));
+                                                if tag_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text("Change speaker for this turn").clicked()
                                                 {
-                                                    actions.push(UiAction::MeetingCycleTurnSpeaker {
-                                                        note_id: note.id,
-                                                        seg_indices: turn.seg_indices.clone(),
-                                                    });
+                                                    let key = (note.id, turn_idx);
+                                                    state.speaker_picker = (state.speaker_picker != Some(key)).then_some(key);
                                                 }
                                             }
                                             ui.label(
@@ -2588,6 +2596,29 @@ fn render_meeting_transcript_panel(
                                             );
                                         });
                                     });
+                                    if !is_you && state.speaker_picker == Some((note.id, turn_idx)) {
+                                        ui.label(format!("Change {who_lbl} for this turn only"));
+                                        ui.horizontal_wrapped(|ui| {
+                                            for target in [None, Some(1), Some(2), Some(3), Some(4)] {
+                                                if target == turn.speaker_id {
+                                                    continue;
+                                                }
+                                                let base = target.map_or_else(|| "System".to_owned(), |id| format!("Speaker {id}"));
+                                                let name = note.resolve_speaker_name(&base);
+                                                let label = if name == base { base } else { format!("{name} ({base})") };
+                                                if widgets::secondary_btn(ui, p, &label, true).clicked() {
+                                                    let original = turn.seg_indices.iter()
+                                                        .map(|&i| (i, note.segments[i].clone())).collect();
+                                                    actions.push(UiAction::MeetingChangeSpeaker(crate::meeting::SpeakerChange {
+                                                        note_id: note.id, original, names: note.speaker_names.clone(), target,
+                                                    }));
+                                                }
+                                            }
+                                            if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                                                state.speaker_picker = None;
+                                            }
+                                        });
+                                    }
                                     ui.add(
                                         Label::new(
                                             RichText::new(&turn.text)
@@ -2638,6 +2669,7 @@ fn render_meeting_skill_result_card(
     if !is_owner {
         return;
     }
+    let Some(owner_idx) = state.notes.iter().position(|note| note.id == note_id) else { return };
 
     if state.skill_running {
         ui.add_space(10.0);
@@ -2735,10 +2767,10 @@ fn render_meeting_skill_result_card(
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if widgets::secondary_btn(ui, p, "Copy", true).clicked() {
-                        actions.push(UiAction::CopyText(output.clone(), "Copied skill output"));
+                        actions.push(UiAction::CopyText(reviewed_meeting_copy(&state.notes[owner_idx], output.clone()), "Copied skill output"));
                     }
                     if widgets::ghost_btn(ui, p, "Send to Lab", true).clicked() {
-                        actions.push(UiAction::TransformSendToLab(output.clone()));
+                        actions.push(UiAction::TransformSendToLab(reviewed_meeting_copy(&state.notes[owner_idx], output.clone())));
                     }
                 });
             });
@@ -3701,12 +3733,12 @@ fn render_history_entry_card(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if widgets::secondary_btn(ui, p, "Copy", !main_text.is_empty()).clicked() {
-                    actions.push(UiAction::CopyText(main_text.to_owned(), "Copied"));
+                    actions.push(UiAction::CopyText(crate::file_import::history_copy(entry, main_text), "Copied"));
                 }
                 if has_distinct_raw
                     && widgets::ghost_btn(ui, p, "Copy original", true).clicked()
                 {
-                    actions.push(UiAction::CopyText(entry.raw.clone(), "Copied original"));
+                    actions.push(UiAction::CopyText(crate::file_import::history_copy(entry, &entry.raw), "Copied original"));
                 }
                 if !app.is_empty() {
                     let rule_idx = view
@@ -3952,6 +3984,13 @@ fn resummarize_label(summary: &str) -> &'static str {
     }
 }
 
+const SPEAKER_REVIEW: &str = "Check speaker names against the transcript. Earlier summaries may use different labels.";
+
+fn needs_speaker_review(note: &MeetingNote) -> bool {
+    note.segments.iter().any(|s| s.speaker == Speaker::SystemAudio)
+        && (!note.summary.is_empty() || !note.action_items.is_empty())
+}
+
 fn format_meeting_summary_copy(note: &MeetingNote) -> String {
     let mut out = String::new();
     let title = if note.title.trim().is_empty() {
@@ -3964,15 +4003,27 @@ fn format_meeting_summary_copy(note: &MeetingNote) -> String {
         out.push_str("\n\nSummary:\n");
         out.push_str(note.summary.trim());
     }
-    let items_txt = format_meeting_action_items_copy(note);
+    let items_txt = meeting_action_items(note);
     if !items_txt.is_empty() {
         out.push_str("\n\nAction items:\n");
         out.push_str(&items_txt);
     }
-    out
+    reviewed_meeting_copy(note, out)
+}
+
+fn reviewed_meeting_copy(note: &MeetingNote, mut out: String) -> String {
+    if !out.trim().is_empty() && note.segments.iter().any(|s| s.speaker == Speaker::SystemAudio) {
+        out.push_str("\n\n");
+        out.push_str(SPEAKER_REVIEW);
+    }
+    crate::file_import::label_copy(note.incomplete, out)
 }
 
 pub(crate) fn format_meeting_action_items_copy(note: &MeetingNote) -> String {
+    reviewed_meeting_copy(note, meeting_action_items(note))
+}
+
+fn meeting_action_items(note: &MeetingNote) -> String {
     note.action_items
         .iter()
         .map(|s| s.trim())
@@ -4300,6 +4351,26 @@ mod tests {
     }
 
     #[test]
+    fn saved_record_warnings_travel_with_copies_without_changing_source() {
+        let mut note = MeetingNote {
+            id: 101, title: "Interview".into(), transcript: "Opening only".into(),
+            summary: "Discussion".into(), action_items: vec!["Read notes".into()],
+            incomplete: true, ..Default::default()
+        };
+        let copy = format_meeting_summary_copy(&note);
+        assert_eq!(copy.matches("Incomplete transcript").count(), 1);
+        assert!(format_meeting_action_items_copy(&note).contains("Incomplete transcript"));
+        assert_eq!(note.transcript, "Opening only");
+        note.incomplete = false;
+        assert!(!format_meeting_summary_copy(&note).contains("Incomplete transcript"));
+        note.segments.push(crate::meeting::TranscriptSegment {
+            speaker: Speaker::SystemAudio, speaker_id: Some(1), text: "Opening only".into(),
+            ..Default::default()
+        });
+        assert!(format_meeting_summary_copy(&note).contains("Check speaker"));
+    }
+
+    #[test]
     fn meetings_ui_renders_speaker_tags_cleanly_at_compact_and_legacy_notes() {
         use crate::meeting::{Speaker, TranscriptSegment};
 
@@ -4513,56 +4584,79 @@ mod tests {
         }
         assert_eq!(
             format_meeting_action_items_copy(&state.notes[0]),
-            "- Run final tests"
+            format!("- Run final tests\n\n{SPEAKER_REVIEW}")
         );
         assert_eq!(
             format_meeting_action_items_copy(&MeetingNote::default()),
             ""
         );
 
-        // Clicking remote speaker label ("System") emits MeetingCycleTurnSpeaker for note 101.
+        // A click must let the user choose a person before it changes anything.
         let click_pos = pos2(sys_pos.x + 12.0, sys_pos.y + 6.0);
-        for events in [
-            vec![
-                egui::Event::PointerMoved(click_pos),
-                egui::Event::PointerButton {
-                    pos: click_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            vec![
-                egui::Event::PointerMoved(click_pos),
-                egui::Event::PointerButton {
-                    pos: click_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        ] {
-            actions.clear();
-            let pass_in = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 1020.0))),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run(pass_in, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ScrollArea::vertical().show(ui, |ui| {
-                        render_meetings(ui, &p, &view, &mut state, &mut actions);
+        let click_at = |click_pos: egui::Pos2, state: &mut MeetingUiState, actions: &mut Vec<UiAction>| {
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ] {
+                actions.clear();
+                let pass_in = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 1020.0))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(pass_in, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ScrollArea::vertical().show(ui, |ui| {
+                            render_meetings(ui, &p, &view, state, actions);
+                        });
                     });
                 });
+            }
+        };
+        click_at(click_pos, &mut state, &mut actions);
+        assert!(actions.is_empty(), "Opening the picker must not change the transcript");
+        assert_eq!(state.notes[0].segments[1].speaker_id, None);
+        assert_eq!(state.speaker_picker, Some((101, 1)));
+
+        let mut choices = Vec::new();
+        let out = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 1020.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    render_meetings(ui, &p, &view, &mut state, &mut actions);
+                });
             });
+        });
+        for clipped in &out.shapes {
+            collect_shape_texts(&clipped.shape, &mut choices);
         }
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                UiAction::MeetingCycleTurnSpeaker { note_id: 101, seg_indices } if seg_indices == &[1]
-            )),
-            "Clicking remote speaker tag must emit MeetingCycleTurnSpeaker, got {actions:?}"
-        );
+        let (_, pos) = choices.iter().find(|(t, _)| t == "Speaker 3").unwrap();
+        let click_pos = *pos + vec2(10.0, 5.0);
+        click_at(click_pos, &mut state, &mut actions);
+        let [UiAction::MeetingChangeSpeaker(edit)] = actions.as_slice() else { panic!("{actions:?}") };
+        assert_eq!(edit.target, Some(3));
+        assert_eq!(edit.original, vec![(1, state.notes[0].segments[1].clone())]);
+        let undo = edit.apply(&mut state.notes[0]).unwrap();
+        assert!(undo.apply(&mut state.notes[0]).is_some());
+        assert_eq!(state.notes[0].segments[1].speaker_id, None);
 
         // Second pass at 480x760 Compact with only the legacy note so it is inside the viewport.
         let mut legacy_state = MeetingUiState {
@@ -5034,6 +5128,7 @@ mod tests {
             id: 77,
             ts: "2026-12-01 10:00".into(),
             title: "Vulkan Sync".into(),
+            incomplete: false,
             duration_secs: 300,
             loopback_used: true,
             folder_id: Some(folder_id),

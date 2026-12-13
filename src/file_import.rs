@@ -9,6 +9,19 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+pub use crate::meeting::INCOMPLETE_WARNING;
+
+pub fn label_copy(incomplete: bool, text: String) -> String {
+    if incomplete && !text.trim().is_empty() {
+        format!("{INCOMPLETE_WARNING}\n\n{text}")
+    } else {
+        text
+    }
+}
+
+pub fn history_copy(entry: &crate::storage::HistoryEntry, text: &str) -> String {
+    label_copy(entry.outcome == "audio file (partial)", text.to_owned())
+}
 
 /// Extensions highlighted in the file picker and drag-and-drop hints.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "mp4", "flac", "wma", "aac"];

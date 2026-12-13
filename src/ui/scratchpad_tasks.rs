@@ -700,6 +700,9 @@ fn render_scratchpad_editor_pane(
     };
 
     let note_id = note.id;
+    if note.incomplete {
+        ui.label(RichText::new(crate::file_import::INCOMPLETE_WARNING).strong().color(p.fg));
+    }
     let is_recording = view.snap.phase == Phase::Recording;
     let body_focused = ui
         .ctx()
@@ -902,7 +905,7 @@ fn render_scratchpad_editor_pane(
             });
 
             if widgets::secondary_btn(ui, p, "Copy", has_body).clicked() {
-                actions.push(UiAction::CopyText(state.editor_body.clone(), "Copied note"));
+                actions.push(UiAction::CopyText(crate::file_import::label_copy(note.incomplete, state.editor_body.clone()), "Copied note"));
             }
             if widgets::secondary_btn(ui, p, "To Prompt Lab", has_body).clicked() {
                 actions.push(UiAction::ScratchpadSendToLab(note_id));

@@ -103,6 +103,40 @@ impl TranscriptTurn {
     }
 }
 
+/// A picker choice, or its inverse. The original segments must still
+/// match when we write, including their text and current speaker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeakerChange {
+    pub note_id: u64,
+    pub original: Vec<(usize, TranscriptSegment)>,
+    pub names: HashMap<String, String>,
+    pub target: Option<u8>,
+}
+
+impl SpeakerChange {
+    pub fn apply(&self, note: &mut MeetingNote) -> Option<Self> {
+        let old = self.original.first()?.1.speaker_id;
+        if note.id != self.note_id || self.names != note.speaker_names || old == self.target
+            || self.target.is_some_and(|id| !(1..=4).contains(&id))
+            || self.original.iter().any(|(idx, seg)| {
+                seg.speaker != Speaker::SystemAudio || seg.speaker_id != old
+                    || note.segments.get(*idx) != Some(seg)
+            })
+        {
+            return None;
+        }
+        let indices: Vec<_> = self.original.iter().map(|(idx, _)| *idx).collect();
+        set_note_turn_speaker(note, &indices, self.target);
+        Some(Self {
+            note_id: note.id,
+            original: indices.into_iter().map(|i| (i, note.segments[i].clone())).collect(),
+            names: self.names.clone(),
+            target: old,
+        })
+    }
+}
+
+#[cfg(test)]
 pub fn next_remote_speaker_id(current: Option<u8>) -> Option<u8> {
     match current {
         None => Some(2),
@@ -137,6 +171,7 @@ pub fn set_note_turn_speaker(
 }
 
 /// Update `speaker_id` for all remote segments belonging to a turn and refresh `note.transcript`.
+#[cfg(test)]
 pub fn cycle_note_turn_speaker(note: &mut MeetingNote, seg_indices: &[usize]) -> bool {
     let cur = seg_indices
         .iter()
@@ -150,6 +185,8 @@ pub fn cycle_note_turn_speaker(note: &mut MeetingNote, seg_indices: &[usize]) ->
     set_note_turn_speaker(note, seg_indices, next_id)
 }
 
+pub const INCOMPLETE_WARNING: &str = "Incomplete transcript. Only part of the audio was transcribed.";
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeetingNote {
@@ -159,6 +196,9 @@ pub struct MeetingNote {
     pub duration_secs: u64,
     pub loopback_used: bool,
     pub transcript: String,
+    /// Only part of the imported audio was transcribed. Keep this separate from the text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<TranscriptSegment>,
     pub summary: String,
@@ -1534,6 +1574,26 @@ mod tests {
     }
 
     #[test]
+    fn file_import_incomplete_meeting_round_trip_and_legacy_default() {
+        let dir = temp_test_dir("incomplete");
+        let path = dir.join("meetings.json");
+        std::fs::write(&path, r#"[{"id":1,"transcript":"Old text."}]"#).unwrap();
+        let mut notes = load_meetings_from_strict(&path).unwrap();
+        assert!(!notes[0].incomplete);
+        assert!(serde_json::to_value(&notes[0]).unwrap().get("incomplete").is_none());
+        notes.push(MeetingNote {
+            id: 2,
+            transcript: "Opening words only.".into(),
+            incomplete: true,
+            ..Default::default()
+        });
+        save_meetings_to(&path, &notes).unwrap();
+        assert_eq!(load_meetings_from_strict(&path).unwrap(), notes);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn meetings_persistence_round_trip_and_cap() {
         let dir = temp_test_dir("persist");
         let path = dir.join("meetings.json");
@@ -2332,6 +2392,26 @@ mod tests {
         assert!(!err.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_record_one_turn_edit_and_undo_reject_stale_text() {
+        let seg = TranscriptSegment { speaker: Speaker::SystemAudio, text: "Hello".into(), ..Default::default() };
+        let mut note = MeetingNote { id: 1, segments: vec![seg.clone(), seg.clone(), seg.clone()], ..Default::default() };
+        let edit = SpeakerChange { note_id: 1, names: HashMap::new(), original: vec![(0, seg.clone()), (1, seg)], target: Some(3) };
+        note.speaker_names.insert("Speaker 3".into(), "Someone else".into());
+        assert!(edit.apply(&mut note).is_none(), "Names changed after opening the picker");
+        note.speaker_names.clear();
+        let undo = edit.apply(&mut note).unwrap();
+        assert_eq!(note.segments[2].speaker_id, None);
+        assert_eq!(note.segments[1].speaker_id, Some(3));
+        assert!(edit.apply(&mut note).is_none());
+        let mut reopened: MeetingNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert!(undo.apply(&mut reopened).is_some());
+        assert!(reopened.segments.iter().all(|seg| seg.speaker_id.is_none()));
+        note.segments[1].text = "Updated".into();
+        assert!(undo.apply(&mut note).is_none());
+        assert_eq!(note.segments[0].speaker_id, Some(3));
     }
 
     #[test]

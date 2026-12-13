@@ -2721,6 +2721,9 @@ fn render_file_import_drawer(
             }
 
             if !fi.transcript.trim().is_empty() {
+                if fi.incomplete && !fi.active {
+                    ui.label(RichText::new(crate::file_import::INCOMPLETE_WARNING).strong().color(p.fg));
+                }
                 ui.add_space(8.0);
                 Frame::default()
                     .fill(p.surface2)
@@ -2755,7 +2758,8 @@ fn render_file_import_drawer(
                         if widgets::secondary_btn(ui, p, "Send to Rewrite", true).clicked() {
                             actions.push(UiAction::SendAudioImportToTransforms);
                         }
-                        if widgets::secondary_btn(ui, p, "Save to Meetings", true).clicked() {
+                        if widgets::secondary_btn(ui, p, "Save to Meetings", true)
+                            .on_hover_text("Saves text without speaker turns and starts a local summary when available.").clicked() {
                             actions.push(UiAction::SaveAudioImportToMeetings);
                         }
                         if widgets::secondary_btn(ui, p, "Save to Scratchpad", true).clicked() {
@@ -3091,7 +3095,11 @@ fn render_recent_section(
             widgets::hline(ui, p);
         }
         let text = entry.text();
-        let clipped = clip_text(text, 180);
+        let clipped = if entry.outcome == "audio file (partial)" {
+            format!("Incomplete - {}", clip_text(text, 160))
+        } else {
+            clip_text(text, 180)
+        };
         let time = short_time(&entry.when);
         let key = entry.app_name.trim().to_ascii_lowercase();
         let app_icon = icon_map
@@ -3145,13 +3153,13 @@ fn render_recent_section(
                                     .on_hover_text("Send this dictation to Rewrite text")
                                     .clicked()
                             {
-                                actions.push(UiAction::SendRecentToWriting(text.to_owned()));
+                                actions.push(UiAction::SendRecentToWriting(crate::file_import::history_copy(entry, text)));
                             }
                             if home_row_action_btn(ui, p, "Copy")
                                 .on_hover_text("Copy dictation to clipboard")
                                 .clicked()
                             {
-                                actions.push(UiAction::CopyText(text.to_owned(), "Copied"));
+                                actions.push(UiAction::CopyText(crate::file_import::history_copy(entry, text), "Copied"));
                             }
                         });
                     });
@@ -3164,13 +3172,13 @@ fn render_recent_section(
                                     .on_hover_text("Send this dictation to Rewrite text")
                                     .clicked()
                             {
-                                actions.push(UiAction::SendRecentToWriting(text.to_owned()));
+                                actions.push(UiAction::SendRecentToWriting(crate::file_import::history_copy(entry, text)));
                             }
                             if home_row_action_btn(ui, p, "Copy")
                                 .on_hover_text("Copy dictation to clipboard")
                                 .clicked()
                             {
-                                actions.push(UiAction::CopyText(text.to_owned(), "Copied"));
+                                actions.push(UiAction::CopyText(crate::file_import::history_copy(entry, text), "Copied"));
                             }
                             let left_w = ui.available_width().max(80.0);
                             ui.allocate_ui_with_layout(

@@ -688,6 +688,8 @@ pub struct MeetingUiState {
     pub custom_template_sections: String,
     pub custom_template_instructions: String,
     pub renaming_speaker: Option<(u64, String, String)>,
+    pub speaker_picker: Option<(u64, usize)>,
+    pub undo_speaker: Option<crate::meeting::SpeakerChange>,
 }
 
 #[allow(dead_code)]
@@ -1267,10 +1269,7 @@ pub enum UiAction {
         my_notes: String,
     },
     MeetingResummarize(u64),
-    MeetingCycleTurnSpeaker {
-        note_id: u64,
-        seg_indices: Vec<usize>,
-    },
+    MeetingChangeSpeaker(crate::meeting::SpeakerChange),
     MeetingSetFolder {
         note_id: u64,
         folder_id: Option<String>,

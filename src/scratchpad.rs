@@ -315,6 +315,9 @@ pub struct ScratchNote {
     pub updated_unix: u64,
     /// Origin tag: `"voice"`, `"manual"`, `"meeting"`, or `"cli"`.
     pub source: String,
+    /// Only part of the imported audio was transcribed. Keep this separate from the text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<NoteVersion>,
 }
@@ -480,6 +483,7 @@ impl ScratchpadStore {
             } else {
                 source.trim().to_owned()
             },
+            incomplete: false,
             versions: Vec::new(),
         };
         self.notes.push(note);
@@ -669,6 +673,11 @@ pub fn export_markdown(note: &ScratchNote, folder_name: Option<&str>) -> String 
     out.push('\n');
     if let Some(folder) = folder_name.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str(&format!("\n_Folder: {folder}_\n"));
+    }
+    if note.incomplete {
+        out.push_str("\n> ");
+        out.push_str(crate::meeting::INCOMPLETE_WARNING);
+        out.push('\n');
     }
     if !note.body.trim().is_empty() {
         out.push('\n');
@@ -865,6 +874,19 @@ mod tests {
     }
 
     #[test]
+    fn file_import_incomplete_scratchpad_export_protects_text_after_edits() {
+        let mut store = ScratchpadStore::default();
+        let id = store.create_note("clip.wav", "Part one.", None, "file_import", 100).id;
+        store.get_mut(id).unwrap().incomplete = true;
+        assert!(store.update_note(id, "New title", "Part one with edits.", None, 200));
+        let note = store.get(id).unwrap();
+        assert!(note.incomplete);
+        let md = export_markdown(note, Some("Work"));
+        assert_eq!(md.matches(crate::meeting::INCOMPLETE_WARNING).count(), 1);
+        assert_eq!(note.body, "Part one with edits.");
+    }
+
+    #[test]
     fn scratchpad_versions_sorting_search_markdown_and_checklists() {
         let dir = std::env::temp_dir().join(format!("draftr-scratchpad-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -942,6 +964,8 @@ mod tests {
         let legacy = load_scratchpad_from(&path);
         assert_eq!(legacy.notes.len(), 1);
         assert_eq!(legacy.next_id, 8);
+        assert!(!legacy.notes[0].incomplete);
+        assert!(serde_json::to_value(&legacy.notes[0]).unwrap().get("incomplete").is_none());
         assert_eq!(extract_checklist_lines(&legacy.notes[0].body).len(), 1);
 
         // CRLF line endings preserved on toggle
