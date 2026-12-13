@@ -3182,6 +3182,18 @@ fn is_safe_for_style(
     style: crate::storage::Style,
     preserved_triggers: &[&str],
 ) -> bool {
+    // Repeated spoken digits can be significant even when the identifier
+    // cannot be compacted. Neither style may treat them as ordinary stutters.
+    static DIGIT_RUN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:zero|one|two|three|four|five|six|seven|eight|nine)",
+            r"(?:,?[ \t]+(?:zero|one|two|three|four|five|six|seven|eight|nine))+\b"
+        )).unwrap()
+    });
+    let digits = |m: regex::Match<'_>| parse_spoken_frac_digits(&m.as_str().replace(',', ""));
+    if !DIGIT_RUN.find_iter(raw).map(digits).eq(DIGIT_RUN.find_iter(formatted).map(digits)) {
+        return false;
+    }
     match style {
         crate::storage::Style::Clean => {
             is_safe(raw, formatted, vocabulary)
@@ -3562,7 +3574,7 @@ pub(crate) struct PreparedDictation {
     pub(crate) corrected: String,
     /// Optional locally formatted spoken list derived from [`Self::corrected`].
     pub(crate) local_list: Option<String>,
-    /// True when [`apply_self_corrections`] resolved at least one spoken self-correction.
+    /// A spoken correction or identifier requires the full utterance, even when chunks were precleaned.
     pub(crate) self_corrected: bool,
     /// True when any deterministic local transform (self-correction, spoken command, or vocab post-pass) modified the transcript.
     pub(crate) locally_edited: bool,
@@ -3882,6 +3894,58 @@ fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32) {
     (current, removed)
 }
 
+// Only compact a complete, explicitly labelled sequence. Do not guess
+// unknown digits, letter sounds, missing separators or a numeric value.
+static SPOKEN_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i:\b(?:(?:invoice|ticket|reference|report|order)[ \t]+number|garage[ \t]+code)",
+        r"(?:[ \t]+is)?[ \t]+)",
+        r"(?:(?P<prefix>[A-Z]{2})[ \t]+(?P<dash>(?i:dash)[ \t]+)?)??",
+        r"(?P<digits>(?i:(?:(?:zero|one|two|three|four|five|six|seven|eight|nine)[ \t]+){3,11}",
+        r"(?:zero|one|two|three|four|five|six|seven|eight|nine)))\b",
+    )).unwrap()
+});
+
+fn compact_spoken_ids(text: &str, vocabulary: &str) -> Option<String> {
+    if text.len() > 16_384 || !SPOKEN_ID.is_match(text) {
+        return None;
+    }
+    let protected = collect_protected_ranges(text);
+    let saved = collect_vocab_ranges(text, vocabulary);
+    let mut out = String::new();
+    let mut cursor = 0;
+    for caps in SPOKEN_ID.captures_iter(text) {
+        let whole = caps.get(0).unwrap();
+        let end = whole.end();
+        let rest = &text[end..];
+        if !(rest.trim().is_empty() || rest == "." || rest.starts_with(". ") || rest.starts_with(", but "))
+            || is_protected_span(text, &protected, whole.start(), end)
+            || range_overlaps_protected(&saved, whole.start(), end)
+        {
+            continue;
+        }
+        let digits = caps.name("digits").unwrap();
+        let prefix = caps.name("prefix");
+        if prefix.is_some_and(|p| matches!(p.as_str(), "OH" | "IS" | "IN" | "NO" | "OR" | "TO" | "AT" | "ON")) {
+            continue;
+        }
+        out.push_str(&text[cursor..prefix.unwrap_or(digits).start()]);
+        if let Some(code) = prefix {
+            out.push_str(code.as_str());
+            if caps.name("dash").is_some() {
+                out.push('-');
+            }
+        }
+        out.push_str(&parse_spoken_frac_digits(digits.as_str())?);
+        cursor = end;
+    }
+    if cursor == 0 {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
 /// Runs deterministic spoken self-corrections, spoken commands, vocab post-pass, and explicit spoken-list formatting on `raw`.
 pub(crate) fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
     prepare_dictation_with_exclusions(raw, vocabulary, &[])
@@ -3922,7 +3986,14 @@ pub(crate) fn prepare_dictation_for_delivery(
             vocabulary: vocabulary.to_owned(),
         };
     }
-    let (after_nums, nums_changed) = normalize_spoken_numbers_and_currency(&after_cmds);
+    let ids = if resolve_restarted_schedules {
+        compact_spoken_ids(&after_cmds, vocabulary)
+    } else {
+        None
+    };
+    let self_corrected = self_corrected || ids.is_some();
+    let (after_nums, nums_changed) =
+        normalize_spoken_numbers_and_currency(ids.as_deref().unwrap_or(&after_cmds));
     let (corrected, vocab_fixes) =
         apply_vocab_postpass_with_exclusions(&after_nums, vocabulary, excluded_lowercase_targets);
     let locally_edited = self_corrected || cmds_changed || nums_changed || vocab_fixes > 0;
@@ -3932,6 +4003,7 @@ pub(crate) fn prepare_dictation_for_delivery(
         fillers: 0,
         corrections: self_count
             .saturating_add(cmd_count)
+            .saturating_add(u32::from(ids.is_some()))
             .saturating_add(u32::from(nums_changed))
             .saturating_add(u32::from(list_formatted)),
         dictionary: vocab_fixes,
@@ -5058,8 +5130,28 @@ fn repeated_value<'a>(
             .is_some_and(|day| (1..=31).contains(&day))
     };
     let (first, old, new) = match (before, after) {
+        // Restrict recipient changes to a complete repeated imperative. A
+        // leading negation, quoted request or trailing qualifier changes its meaning.
+        ([lead @ .., verb, old], [repeat, new])
+            if matches!(text[after_end..].trim(), "" | ".")
+                && (lead.is_empty() || matches!(lead, [please] if please.text.eq_ignore_ascii_case("please")))
+                && text[..verb.start].trim().eq_ignore_ascii_case(if lead.is_empty() { "" } else { "please" })
+                && matches!(verb.text.to_ascii_lowercase().as_str(), "call" | "email" | "text")
+                && verb.text.eq_ignore_ascii_case(repeat.text)
+                && [old, new].iter().all(|name|
+                    is_proper_name_token(name.text) && name.text.chars().all(char::is_alphabetic))
+                => (verb, old, new),
+        ([.., label, old], [repeat, new])
+            if text[..label.start].trim().eq_ignore_ascii_case("use")
+                && matches!(text[after_end..].trim(), "" | ".")
+                && matches!(label.text.to_ascii_lowercase().as_str(), "ticket" | "invoice" | "order")
+                && label.text.eq_ignore_ascii_case(repeat.text)
+                && [old, new].iter().all(|n|
+                    (3..=12).contains(&n.text.len()) && n.text.bytes().all(|b| b.is_ascii_digit()))
+                => (label, old, new),
         ([.., label, old], [repeat, new])
             if label.text.eq_ignore_ascii_case(repeat.text)
+                && !matches!(label.text.to_ascii_lowercase().as_str(), "ticket" | "invoice" | "order")
                 && (is_proper_name_token(label.text)
                     || matches!(label.text.to_ascii_lowercase().as_str(), "version" | "build" | "release"))
                 && is_version(old.text) && is_version(new.text) => (label, old, new),
@@ -5128,6 +5220,15 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
             }
         }
         let after_slice = &text[pivot.repl_start..after_end];
+        // A partial restart on another line cannot safely replace a name.
+        // Nor can a lone corrected digit tell us where a whole ID should change.
+        if text[after_end..].starts_with(['\r', '\n', '\u{2028}', '\u{2029}'])
+            || before_tokens.iter().rev().take(2).filter(|token| {
+                parse_spoken_unit_word(&token.text.to_ascii_lowercase()).is_some_and(|n| n < 10)
+            }).count() == 2
+        {
+            continue;
+        }
         let after_tokens = tokenize_slice(after_slice, pivot.repl_start);
         if after_tokens.is_empty() {
             continue;
@@ -5151,6 +5252,14 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
             {
                 return Some([prefix, suffix].concat());
             }
+        }
+
+        // A failed recipient or ID restart must not be reinterpreted as
+        // a generic proper name just because the repeated verb was capitalized.
+        if matches!(after_tokens[0].text.to_ascii_lowercase().as_str(),
+            "call" | "text" | "email" | "ticket" | "invoice" | "order")
+        {
+            continue;
         }
 
         // For contextual pivots (`actually`, `I mean`, `sorry,`) preceded by a period,
@@ -5230,7 +5339,7 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
 // An abandoned "let's" has no action before the explicit restart. Keep
 // complete negative instructions, quoted speech and questions untouched.
 static LETS_RESTART: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^yes,[ \t]+let['’]s,?[ \t]+no,[ \t]+(let['’]s[ \t]+\p{L}[^?!\r\n]*)$").unwrap()
+    Regex::new(r"(?i)^yes,[ \t]+let['’]s,?[ \t]+no,?[ \t]+(let['’]s[ \t]+\p{L}[^?!\r\n]*)$").unwrap()
 });
 
 fn apply_self_corrections_counted(raw: &str, resolve_restarted_schedules: bool) -> (String, u32) {
@@ -6323,6 +6432,83 @@ mod list_tests {
             ),
         ] {
             assert_eq!(apply_self_corrections(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn repeated_spoken_digits_are_not_stutters() {
+        use crate::storage::Style;
+        for style in [Style::Clean, Style::Tighten] {
+            for (raw, bad) in [
+                ("Ticket number one.", "Ticket number one one."),
+                ("Ticket number zero, zero, one.", "Ticket number zero, one."),
+                ("Ticket number zero zero one.", "Ticket number zero one."),
+                ("Ticket number seven seven seven seven or eight.", "Ticket number seven or eight."),
+                ("The code is nine nine one.", "The code is nine one."),
+            ] {
+                let p = prepare_dictation_for_delivery(raw, "", &[], true);
+                assert!(!p.is_safe_output_for_style(bad, style, &[]), "{raw} {style:?}");
+                assert!(p.is_safe_output_for_style(raw, style, &[]), "{raw} {style:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn spoken_identifiers_require_the_label_and_the_whole_digit_sequence() {
+        for (raw, expected) in [
+            ("Garage code is four eight one nine. Love you.", "Garage code is 4819. Love you."),
+            ("We got invoice number eight eight four one, but it's late.", "We got invoice number 8841, but it's late."),
+            ("The reference number is AB seven seven three nine", "The reference number is AB7739"),
+            ("Use report number ER dash three three one two.", "Use report number ER-3312."),
+            ("Ticket number zero zero one nine.", "Ticket number 0019."),
+            ("Ticket number ZERO one two three four.", "Ticket number 01234."),
+        ] {
+            let prep = prepare_dictation_for_delivery(raw, "", &[], true);
+            assert_eq!(prep.corrected, expected, "{raw}");
+            assert!(prep.locally_edited);
+            assert_eq!(prepare_dictation_for_delivery(raw, "", &[], false).corrected, raw);
+        }
+        for raw in [
+            "She said \"garage code is one two three four. Love you.\"",
+            "Garage code is OH one two three four.", "Ticket number DASH one two three four.",
+            "Send four eight one nine.", "Ticket number one two three.",
+            "Garage code is one two three four five hundred.", "Invoice number one two three four point five.",
+            "Ticket number AB three three 1, 2.", "Ticket number seven seven seven seven or eight.",
+            "Ticket number one two three four, five.", "Ticket number one two three four three 7.",
+            "Garage code is one two three four\nfive", "Ticket number one two three four five six seven eight nine zero one two three.",
+            "Ticket number one two three four?", "Do not edit `ticket number one two three four`.",
+            "She said \"garage code is one two three four.\"", "Ticket number one two three four-inch labels.",
+            "Ticket number one two three four, sorry, five.", "Ticket number one two three four / five.",
+        ] {
+            assert_eq!(prepare_dictation_for_delivery(raw, "", &[], true).corrected, raw, "{raw}");
+        }
+    }
+
+    #[test]
+    fn repeated_recipient_or_ticket_requires_a_complete_self_correction() {
+        for (raw, expected) in [
+            ("Call Ben, sorry, call Priya.", "Call Priya."),
+            ("Please email Mira, no wait, email Lena.", "Please email Lena."),
+            ("Text Maya. Sorry, text Clara.", "Text Clara."),
+            ("Use ticket 0019, sorry, ticket 0082.", "Use ticket 0082."),
+            ("Yes, let's no let's wait on that", "Let's wait on that"),
+        ] {
+            assert_eq!(apply_self_corrections_counted(raw, true), (expected.into(), 1), "{raw}");
+            assert_eq!(apply_self_corrections_counted(raw, false), (raw.into(), 0), "{raw}");
+        }
+        for raw in [
+            "Don't call Ben. Sorry, Call Priya.", "Call Ben, sorry, Call Priya or Max.",
+            "Don't use Ticket 0019, sorry, Ticket 0082.",
+            "Call Ben, sorry, call Priya?", "Don't call Ben, sorry, call Priya.",
+            "Call Ben, sorry, call Priya too.", "Call Ben, sorry, call Priya, then Ben.",
+            "Call Ben, sorry, call Priya instead of Mia.", "Call Ben, sorry, call Priya or Max.",
+            "Call Ben, sorry, Text Priya.", "Call Ben Smith, sorry, Call Priya or Max.",
+            "Call Ben, sorry, text Priya.", "Call Ben, sorry, call\nPriya.",
+            "I can call Ben, sorry, call Priya.", "Call Ben, sorry, call Priya's office.",
+            "Use ticket 0019, sorry, ticket 0082 or 0090.", "Use ticket 1795, sorry, ticket 1800?",
+            "Yes, let's no let's wait?", "Yes, let's not go, let's wait.",
+        ] {
+            assert_eq!(apply_self_corrections_counted(raw, true), (raw.into(), 0), "{raw}");
         }
     }
 

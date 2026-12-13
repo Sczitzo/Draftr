@@ -385,7 +385,10 @@ impl DllEngine {
     fn run(&mut self, chunk: &[f32]) -> Result<String, String> {
         match &mut self.backend {
             #[cfg(any(not(windows), test))]
-            DllBackend::InProcess(e) => e.run(chunk),
+            DllBackend::InProcess(e) => {
+                let clean: Vec<_> = chunk.iter().map(|&s| finite_sample(s)).collect();
+                e.run_finite(&clean)
+            }
             #[cfg(windows)]
             DllBackend::Worker(w) => w.run(chunk),
         }
@@ -485,9 +488,9 @@ impl InProcessEngine {
         }
     }
 
-    fn run(&mut self, chunk: &[f32]) -> Result<String, String> {
-        // transcribe_run refuses the whole chunk if one sample is NaN/infinite (@0x180018840).
-        let clean: Vec<f32> = chunk.iter().map(|s| if s.is_finite() { *s } else { 0.0 }).collect();
+    // The worker validates samples as it decodes the request. Don't allocate
+    // and copy the full recording a second time immediately before inference.
+    fn run_finite(&mut self, clean: &[f32]) -> Result<String, String> {
         unsafe {
             // Use the library's per-run defaults. CPU threads are set when the session opens.
             let rc = (self.run)(self.session, clean.as_ptr(), clean.len() as i32, std::ptr::null_mut());
@@ -593,6 +596,11 @@ fn read_status_reply(r: &mut impl Read) -> io::Result<Result<String, String>> {
     }
 }
 
+// transcribe_run refuses the entire chunk on a single NaN or infinity.
+fn finite_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
 fn write_run_req(w: &mut impl Write, samples: &[f32]) -> io::Result<()> {
     if samples.len() > MAX_CHUNK_SAMPLES {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "speech chunk exceeds limit"));
@@ -600,13 +608,12 @@ fn write_run_req(w: &mut impl Write, samples: &[f32]) -> io::Result<()> {
     if samples.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "speech chunk is empty"));
     }
-    let mut payload = Vec::with_capacity(4 + samples.len() * 4);
-    payload.extend_from_slice(&(samples.len() as u32).to_le_bytes());
-    for &s in samples {
-        let v = if s.is_finite() { s } else { 0.0 };
-        payload.extend_from_slice(&v.to_le_bytes());
+    let mut payload = vec![[0u8; 4]; samples.len() + 1];
+    payload[0] = (samples.len() as u32).to_le_bytes();
+    for (word, &sample) in payload[1..].iter_mut().zip(samples) {
+        *word = finite_sample(sample).to_le_bytes();
     }
-    w.write_all(&payload)
+    w.write_all(payload.as_flattened())
 }
 
 fn write_shutdown_req(w: &mut impl Write) -> io::Result<()> {
@@ -627,12 +634,9 @@ fn read_run_req(r: &mut impl Read) -> io::Result<Option<Vec<f32>>> {
     if count > MAX_CHUNK_SAMPLES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "speech chunk exceeds limit"));
     }
-    let mut bytes = vec![0u8; count * 4];
-    r.read_exact(&mut bytes)?;
-    let samples = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
+    let mut bytes = vec![[0u8; 4]; count];
+    r.read_exact(bytes.as_flattened_mut())?;
+    let samples = bytes.iter().map(|&b| finite_sample(f32::from_le_bytes(b))).collect();
     Ok(Some(samples))
 }
 
@@ -741,7 +745,7 @@ fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
     loop {
         match read_run_req(inp) {
             Ok(Some(samples)) => {
-                let res = engine.run(&samples);
+                let res = engine.run_finite(&samples);
                 let wire = match &res {
                     Ok(t) => write_status_reply(out, Ok(t)),
                     Err(e) => write_status_reply(out, Err(e)),
@@ -1549,6 +1553,19 @@ mod tests {
         assert_eq!(got, vec![0.25, 0.0, 0.0, -0.5]);
         assert_eq!(read_run_req(&mut cur).unwrap(), None);
         assert_eq!(read_run_req(&mut Cursor::new(Vec::<u8>::new())).unwrap(), None);
+    }
+
+    #[test]
+    fn worker_checks_received_samples_even_when_sender_skips_cleanup() {
+        let mut wire = 4_u32.to_le_bytes().to_vec();
+        for v in [f32::NEG_INFINITY, -0.0, f32::NAN, -0.75] {
+            wire.extend_from_slice(&v.to_le_bytes());
+        }
+        let samples = read_run_req(&mut Cursor::new(&wire)).unwrap().unwrap();
+        assert_eq!(samples, [0.0, -0.0, 0.0, -0.75]);
+        assert!(samples[1].is_sign_negative());
+        wire.pop();
+        assert_eq!(read_run_req(&mut Cursor::new(wire)).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

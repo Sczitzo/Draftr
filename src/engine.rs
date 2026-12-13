@@ -10558,6 +10558,28 @@ mod offline_flow {
     }
 
     #[test]
+    fn delivery_keeps_confirmed_recipients_and_identifiers_after_a_stale_preview() {
+        let settings = Settings { cleanup: true, ..Settings::default() };
+        let aliases = [crate::dictionary::DictionaryEntry {
+            id: 1, wrong: "Okefor".into(), right: "Okafor".into(), ..Default::default()
+        }];
+        for (raw, expected, unsafe_rewrite) in [
+            ("Call Ben, sorry, call Okefor.", "Call Okafor.", "Call Ben."),
+            ("Use ticket 0019, sorry, ticket 0082.", "Use ticket 0082.", "Use ticket 82."),
+            ("Ticket number zero zero one nine.", "Ticket number 0019.", "Ticket number 19."),
+            ("Yes, let's no let's wait on that", "Let's wait on that", "Let's go."),
+        ] {
+            let out = run_dictation_pipeline(
+                &settings, raw, crate::app_tone::TonePreset::Default, Some("Notepad.exe"), None,
+                false, &aliases, None, None, None, None, Some(("Stale preview.".into(), String::new())),
+                |_, _, _| Ok(unsafe_rewrite.to_owned()), |_, _, _| panic!("no transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, .. } = out else { panic!("no delivery") };
+            assert_eq!(cleaned, expected, "{raw}");
+        }
+    }
+
+    #[test]
     fn cleanup_keeps_the_restarted_schedule_from_a_live_dictation() {
         let heard = "Let's meet Thursday. Actually, let's meet Friday after two.";
         let cleanup = Settings { cleanup: true, ..Settings::default() };
