@@ -313,7 +313,7 @@ impl Session {
             return;
         }
         self.stopped = Some(Instant::now());
-        let mut recorded = recorder.stop();
+        let mut recorded = recorder.stop().samples;
         recorded.truncate(SAMPLE_RATE * MAX_CAPTURE.as_secs() as usize);
         self.final_audio = Some(recorded);
         log.status("mic_stopped", Some(self.target.app));

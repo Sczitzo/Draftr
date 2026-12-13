@@ -7545,7 +7545,7 @@ fn recording_failed(core: &Core, message: String) {
 
 pub(crate) fn sample_recording_outcome(samples: Vec<f32>, held: Duration) -> String {
     let (core, _) = Core::new(Settings::default(), true);
-    process(&core, samples, held, None, None, EditorDelivery::default());
+    process(&core, audio::Recording { samples, quiet_mode: false }, held, None, None, EditorDelivery::default());
     let mut state = core.shared.lock().unwrap();
     state.outcome.take().map_or_else(String::new, |(message, _)| message)
 }
@@ -7814,7 +7814,7 @@ fn assemble_precleaned_with_exclusions(
 
 fn process_command(
     core: &Arc<Core>,
-    samples: Vec<f32>,
+    audio::Recording { samples, quiet_mode }: audio::Recording,
     held: Duration,
     target: Option<Target>,
     mut clipboard: Option<u32>,
@@ -7836,7 +7836,7 @@ fn process_command(
         return;
     }
     let s = core.settings();
-    let silence_rms = audio::silence_rms(s.quiet_mode);
+    let silence_rms = audio::silence_rms(quiet_mode);
     let secs = samples.len() as f32 / speech::SAMPLE_RATE as f32;
     if secs < 0.25 || speech::peak_window_rms(&samples) < silence_rms {
         core.set_status("Nothing heard — Command Mode cancelled.");
@@ -8002,7 +8002,7 @@ impl Drop for AssistantWorkerGuard {
 
 fn process_assistant(
     core: &Arc<Core>,
-    samples: Vec<f32>,
+    audio::Recording { samples, quiet_mode }: audio::Recording,
     held: Duration,
     asst_ctx: ActiveAssistant,
     cancel: Arc<AtomicBool>,
@@ -8033,7 +8033,7 @@ fn process_assistant(
         return;
     }
     let s = core.settings();
-    let silence_rms = audio::silence_rms(s.quiet_mode);
+    let silence_rms = audio::silence_rms(quiet_mode);
     let secs = samples.len() as f32 / speech::SAMPLE_RATE as f32;
     if secs < 0.25 || speech::peak_window_rms(&samples) < silence_rms {
         if live_active {
@@ -8521,7 +8521,7 @@ fn set_live_text_for_gen(core: &Core, gen: u64, text: String) {
 fn process_dictation_into_delivery(
     core: &Arc<Core>,
     gen: u64,
-    samples: Vec<f32>,
+    audio::Recording { samples, quiet_mode }: audio::Recording,
     held: Duration,
     target: Option<Target>,
     clipboard: Option<u32>,
@@ -8545,7 +8545,8 @@ fn process_dictation_into_delivery(
     }
     let mut s = core.settings();
     s.cleanup = capture.cleanup_enabled;
-    let silence_rms = audio::silence_rms(s.quiet_mode);
+    s.quiet_mode = quiet_mode;
+    let silence_rms = audio::silence_rms(quiet_mode);
     let secs = samples.len() as f32 / speech::SAMPLE_RATE as f32;
     if secs < 0.25 || speech::peak_window_rms(&samples) < silence_rms {
         core.set_status("Nothing heard — the recording was silent.");
@@ -8819,7 +8820,7 @@ fn process_dictation_into_delivery(
 
 fn process(
     core: &Arc<Core>,
-    samples: Vec<f32>,
+    samples: audio::Recording,
     held: Duration,
     target: Option<Target>,
     clipboard: Option<u32>,
@@ -9164,7 +9165,7 @@ mod offline_flow {
             (2000, vec![0.0; 2 * speech::SAMPLE_RATE], ""),
         ] {
             let (core, _) = Core::new(Settings::default(), true);
-            process(&core, samples, Duration::from_millis(held_ms), None, None, EditorDelivery::default());
+            process(&core, audio::Recording { samples, quiet_mode: false }, Duration::from_millis(held_ms), None, None, EditorDelivery::default());
             let state = core.shared.lock().unwrap();
             let expected = if expected_error.is_empty() { "No speech heard" } else { "Processing failed" };
             assert_eq!(state.outcome.as_ref().map(|(message, _)| message.as_str()), Some(expected), "{held_ms} ms");
@@ -9467,7 +9468,7 @@ mod offline_flow {
             std::path::Path::new(&installed_runtime), std::path::Path::new(&installed_model), 4,
         ).unwrap();
         *core.engine.lock().unwrap() = Some(Speech::Dll(model));
-        process(&core, samples, Duration::from_secs(3), None, None, EditorDelivery::default());
+        process(&core, audio::Recording { samples, quiet_mode: false }, Duration::from_secs(3), None, None, EditorDelivery::default());
         let entries = storage::load_history();
         assert_eq!(entries.len(), 1, "one completed dictation must be saved exactly once");
         let raw = entries[0].raw.to_ascii_lowercase();
@@ -9475,7 +9476,7 @@ mod offline_flow {
             assert!(raw.contains(expected), "fixture speech did not contain {expected}");
         }
         assert!(events.try_iter().any(|event| matches!(event, UiEvent::Retained { .. })));
-        process(&core, vec![0.0; speech::SAMPLE_RATE], Duration::from_secs(1), None, None, EditorDelivery::default());
+        process(&core, audio::Recording { samples: vec![0.0; speech::SAMPLE_RATE], quiet_mode: false }, Duration::from_secs(1), None, None, EditorDelivery::default());
         assert_eq!(storage::load_history().len(), 1, "silence must not create a History row");
     }
 
@@ -15199,6 +15200,25 @@ mod tests {
         );
         assert!(transform_called);
         assert!(matches!(clean_auto_out, PipelineOutcome::Deliver { cleaned, .. } if cleaned == "Transformed: hello team"));
+    }
+
+    #[test]
+    fn quiet_threshold_follows_recorded_audio_after_mode_switch() {
+        for (quiet_mode, level, expect_speech) in [(true, 0.002, true), (false, 0.002, false), (true, 0.0, false)] {
+            let (core, _rx) = Core::new(Settings { quiet_mode, sounds: false, ..Settings::default() }, true);
+            lock_dictation_start_state(&core, DictationCleanupMode::Plain, None, false);
+            core.settings.lock().unwrap().quiet_mode = !quiet_mode;
+            let samples = vec![level; speech::SAMPLE_RATE];
+            process(&core, audio::Recording { samples, quiet_mode }, Duration::from_secs(1), None, None, EditorDelivery::default());
+            // No engine in this fixture. Reaching recognition proves Finish admitted the audio.
+            let state = core.shared.lock().unwrap();
+            assert_eq!(state.recording_error.contains("engine isn't loaded"), expect_speech, "quiet={quiet_mode}");
+            if !expect_speech {
+                assert_eq!(state.outcome.as_ref().unwrap().0, "No speech heard");
+            }
+            drop(state);
+            assert_eq!(core.settings().quiet_mode, !quiet_mode);
+        }
     }
 
     #[test]
