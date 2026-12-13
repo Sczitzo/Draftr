@@ -2939,23 +2939,45 @@ impl DraftrApp {
 
     fn send_text_to_transforms(
         &mut self,
+        ctx: &egui::Context,
         text: String,
         replace_reason: &str,
         toast_msg: &'static str,
     ) {
-        let trimmed = text.trim().to_owned();
-        if self.settings.dictation_only || trimmed.is_empty() {
+        if self.settings.dictation_only || text.trim().is_empty() {
             return;
         }
-        if self.transform_run.running {
-            self.toast("Wait for Rewrite to finish before opening another draft.");
+        if self.transforms_ui.input_text == text {
+            self.switch_page(Page::Transforms);
             return;
         }
-        self.replace_rewrite_draft(trimmed, replace_reason);
+        if !self.can_switch_rewrite_draft() {
+            return;
+        }
+        self.replace_rewrite_draft(ctx, text, replace_reason);
         self.toast(toast_msg);
     }
 
-    fn replace_rewrite_draft(&mut self, text: String, reason: &str) {
+    fn can_switch_rewrite_draft(&mut self) -> bool {
+        if self.transform_run.running {
+            self.toast("Wait for Rewrite to finish before switching drafts.");
+            return false;
+        }
+        if self.transforms_ui.editor.instruction_id().is_some() {
+            self.switch_page(Page::Transforms);
+            self.toast("Apply or cancel your instruction before switching drafts.");
+            return false;
+        }
+        true
+    }
+
+    fn replace_rewrite_draft(&mut self, ctx: &egui::Context, text: String, reason: &str) {
+        // Both editors use stable IDs. Their native Undo and selection belong to the old draft.
+        ctx.data_mut(|data| {
+            for id in [ui::TRANSFORMS_INPUT_ID, ui::transform_editor::INSTRUCTION] {
+                data.remove::<egui::text_edit::TextEditState>(egui::Id::new(id));
+            }
+        });
         let previous = std::mem::replace(&mut self.transforms_ui.input_text, text);
         self.transforms_ui.previous_draft = None;
         if !previous.trim().is_empty() && previous != self.transforms_ui.input_text {
@@ -2967,12 +2989,11 @@ impl DraftrApp {
         self.switch_page(Page::Transforms);
     }
 
-    fn return_to_draft(&mut self, id: u64) {
+    fn return_to_draft(&mut self, ctx: &egui::Context, id: u64) {
         if self.settings.dictation_only || self.transforms_ui.previous_draft != Some(id) {
             return;
         }
-        if self.transform_run.running {
-            self.toast("Wait for Rewrite to finish before switching drafts.");
+        if !self.can_switch_rewrite_draft() {
             return;
         }
         let Some((RetainedSource::App(idx), _)) = self.resolve_recovery_stack_id(id) else {
@@ -2981,7 +3002,7 @@ impl DraftrApp {
             return;
         };
         if let Some((text, _)) = self.remove_retained_at(idx) {
-            self.replace_rewrite_draft(text, "Kept when you returned to the previous draft.");
+            self.replace_rewrite_draft(ctx, text, "Kept when you returned to the previous draft.");
             self.toast("Previous draft restored");
         }
     }
@@ -4974,15 +4995,17 @@ impl DraftrApp {
                     let text = self.file_import.transcript.trim().to_owned();
                     let text = crate::file_import::label_copy(self.file_import.incomplete, text);
                     self.send_text_to_transforms(
+                        ctx,
                         text,
                         "Replaced in Rewrite text by imported audio transcript.",
                         "Sent transcript to Rewrite text",
                     );
                 }
-                UiAction::ReturnToDraft(id) => self.return_to_draft(id),
+                UiAction::ReturnToDraft(id) => self.return_to_draft(ctx, id),
                 UiAction::SendRecentToWriting(text) => {
                     self.send_text_to_transforms(
-                        text.trim().to_owned(),
+                        ctx,
+                        text,
                         "Replaced in Rewrite text by a recent dictation.",
                         "Sent dictation to Rewrite text",
                     );
@@ -14802,7 +14825,7 @@ impl DraftrApp {
                 PCmd::ShareFeedback => {
                     self.handle_actions(ctx, vec![UiAction::OpenFeatureFeedback]);
                 }
-                PCmd::ReturnToDraft(id) => self.return_to_draft(id),
+                PCmd::ReturnToDraft(id) => self.return_to_draft(ctx, id),
                 PCmd::WriteHistory(text) => {
                     self.handle_actions(ctx, vec![UiAction::SendRecentToWriting(text)]);
                 }
@@ -22368,7 +22391,7 @@ mod close_policy_tests {
         app.settings.dictation_only = false;
         app.transforms_ui.input_text = " Earlier draft\n".into();
         app.history = (1..=7).map(|i| crate::storage::HistoryEntry {
-            raw: format!("raw {i}"), cleaned: format!("Finished line {i}."), ..Default::default()
+            raw: format!("raw {i}"), cleaned: format!("  Finished line {i}.\n"), ..Default::default()
         }).collect();
         let ctx = egui::Context::default();
         let enter = |app: &mut super::DraftrApp, query: &str| {
@@ -22387,16 +22410,25 @@ mod close_policy_tests {
                 });
             }
         };
+        let editor_id = egui::Id::new(crate::ui::TRANSFORMS_INPUT_ID);
+        egui::text_edit::TextEditState::default().store(&ctx, editor_id);
         enter(&mut app, "open writing finished line 1.");
+        assert!(egui::TextEdit::load_state(&ctx, editor_id).is_none(), "Undo cannot reveal a different draft");
+        let id = app.transforms_ui.previous_draft.unwrap();
+        egui::text_edit::TextEditState::default().store(&ctx, editor_id);
+        enter(&mut app, "open writing finished line 1.");
+        assert_eq!(app.transforms_ui.previous_draft, Some(id));
+        assert!(egui::TextEdit::load_state(&ctx, editor_id).is_some());
+        assert_eq!(app.retained.len(), 1);
         assert_eq!(app.page, super::Page::Transforms);
-        assert_eq!(app.transforms_ui.input_text, "Finished line 1.");
+        assert_eq!(app.transforms_ui.input_text, "  Finished line 1.\n");
         app.transforms_ui.input_text.push_str(" Edited");
         app.retained.push(("Unrelated".into(), "Other recovery".into()));
         enter(&mut app, "return previous draft");
         assert_eq!(app.transforms_ui.input_text, " Earlier draft\n");
         assert_eq!(app.history[0].raw, "raw 1");
-        assert_eq!(app.history[0].text(), "Finished line 1.");
-        assert!(app.retained.iter().any(|(s, _)| s == "Finished line 1. Edited"));
+        assert_eq!(app.history[0].text(), "  Finished line 1.\n");
+        assert!(app.retained.iter().any(|(s, _)| s == "  Finished line 1.\n Edited"));
         assert!(app.retained.iter().any(|(s, _)| s == "Unrelated"));
         assert!(!app.transform_run.running);
         app.settings.dictation_only = true;
