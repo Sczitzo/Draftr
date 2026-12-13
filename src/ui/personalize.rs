@@ -325,6 +325,15 @@ pub fn render_transforms(
         }
     }
 
+    if let Some(id) = state.previous_draft.filter(|_| !view.settings.dictation_only) {
+        ui.horizontal_wrapped(|ui| {
+            if widgets::secondary_btn(ui, p, "Return to previous draft", !view.transform_run.running).clicked() {
+                actions.push(UiAction::ReturnToDraft(id));
+            }
+            ui.label(RichText::new("Keeps your current text in Kept.").size(12.0).color(p.muted));
+        });
+        ui.add_space(6.0);
+    }
     let mut editor = std::mem::take(&mut state.editor);
     let dismissed = view.settings.dismissed_banners.iter().any(|id| id == TRANSFORMS_BANNER_ID);
     let empty = state.input_text.trim().is_empty();

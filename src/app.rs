@@ -469,6 +469,8 @@ enum PCmd {
     ReportBug,
     ShareFeedback,
     CopyHistory(String),
+    WriteHistory(String),
+    ReturnToDraft(u64),
     JumpMeeting(u64),
     JumpScratchNote(u64),
     LoadFavorite(usize),
@@ -2945,16 +2947,43 @@ impl DraftrApp {
         if self.settings.dictation_only || trimmed.is_empty() {
             return;
         }
-        if !self.transforms_ui.input_text.trim().is_empty() {
-            self.retained.push((
-                self.transforms_ui.input_text.clone(),
-                replace_reason.to_owned(),
-            ));
+        if self.transform_run.running {
+            self.toast("Wait for Rewrite to finish before opening another draft.");
+            return;
+        }
+        self.replace_rewrite_draft(trimmed, replace_reason);
+        self.toast(toast_msg);
+    }
+
+    fn replace_rewrite_draft(&mut self, text: String, reason: &str) {
+        let previous = std::mem::replace(&mut self.transforms_ui.input_text, text);
+        self.transforms_ui.previous_draft = None;
+        if !previous.trim().is_empty() && previous != self.transforms_ui.input_text {
+            self.retained.push((previous, reason.to_owned()));
+            self.sync_retained_ids();
+            self.transforms_ui.previous_draft = self.retained_ids.last().copied();
         }
         self.transforms_ui.editor.replace_draft();
-        self.transforms_ui.input_text = trimmed;
         self.switch_page(Page::Transforms);
-        self.toast(toast_msg);
+    }
+
+    fn return_to_draft(&mut self, id: u64) {
+        if self.settings.dictation_only || self.transforms_ui.previous_draft != Some(id) {
+            return;
+        }
+        if self.transform_run.running {
+            self.toast("Wait for Rewrite to finish before switching drafts.");
+            return;
+        }
+        let Some((RetainedSource::App(idx), _)) = self.resolve_recovery_stack_id(id) else {
+            self.transforms_ui.previous_draft = None;
+            self.toast("The previous draft is no longer in Kept.");
+            return;
+        };
+        if let Some((text, _)) = self.remove_retained_at(idx) {
+            self.replace_rewrite_draft(text, "Kept when you returned to the previous draft.");
+            self.toast("Previous draft restored");
+        }
     }
 
     fn send_text_to_lab(
@@ -4449,6 +4478,7 @@ impl DraftrApp {
         use ui::transform_editor::{EditTarget, Rewrite};
         self.transforms_ui.selected_recipe_id.clone_from(&recipe_id);
         self.transforms_ui.editor.replace_draft();
+        self.transforms_ui.previous_draft = None;
         self.transforms_ui.input_text.clone_from(&text);
         self.switch_page(Page::Transforms);
         let target = EditTarget { range: 0..text.len(), draft: text };
@@ -4949,6 +4979,7 @@ impl DraftrApp {
                         "Sent transcript to Rewrite text",
                     );
                 }
+                UiAction::ReturnToDraft(id) => self.return_to_draft(id),
                 UiAction::SendRecentToWriting(text) => {
                     self.send_text_to_transforms(
                         text.trim().to_owned(),
@@ -6454,6 +6485,7 @@ impl DraftrApp {
                         !self.retained.is_empty() || !self.workspace_retained.is_empty();
                     self.retained.clear();
                     self.retained_ids.clear();
+                    self.transforms_ui.previous_draft = None;
                     self.dictate_ui.kept = Default::default();
                     self.lab_ui.last_undo = None;
                     if had_recovery && self.assistant_reply.is_none() {
@@ -14490,7 +14522,7 @@ impl DraftrApp {
                 };
                 cmds.push((
                     "Meeting",
-                    format!("{title} — {}", palette_clip(&note.summary, 48)),
+                    format!("Open {title} — {}", palette_clip(&note.summary, 48)),
                     PCmd::JumpMeeting(note.id),
                 ));
             }
@@ -14501,7 +14533,12 @@ impl DraftrApp {
                 } else {
                     format!("{} — {preview}", note.display_title())
                 };
-                cmds.push(("Note", label, PCmd::JumpScratchNote(note.id)));
+                cmds.push(("Note", format!("Open {label}"), PCmd::JumpScratchNote(note.id)));
+            }
+        }
+        if !dict_only {
+            if let Some(id) = self.transforms_ui.previous_draft {
+                cmds.push(("Writing", "Return to previous draft".into(), PCmd::ReturnToDraft(id)));
             }
         }
         for entry in self.history.iter().rev().take(40) {
@@ -14513,11 +14550,12 @@ impl DraftrApp {
             };
             let text = entry.text();
             if !text.trim().is_empty() {
-                cmds.push((
-                    "History",
-                    format!("{prefix}{}", palette_clip(text, 56)),
-                    PCmd::CopyHistory(crate::file_import::history_copy(entry, text)),
-                ));
+                let snippet = format!("{prefix}{}", palette_clip(text, 56));
+                let copy = crate::file_import::history_copy(entry, text);
+                cmds.push(("History", format!("Copy {snippet}"), PCmd::CopyHistory(copy.clone())));
+                if !dict_only {
+                    cmds.push(("History", format!("Open in Writing - {snippet}"), PCmd::WriteHistory(copy)));
+                }
             }
         }
         for t in ThemeId::ALL {
@@ -14764,6 +14802,10 @@ impl DraftrApp {
                 PCmd::ShareFeedback => {
                     self.handle_actions(ctx, vec![UiAction::OpenFeatureFeedback]);
                 }
+                PCmd::ReturnToDraft(id) => self.return_to_draft(id),
+                PCmd::WriteHistory(text) => {
+                    self.handle_actions(ctx, vec![UiAction::SendRecentToWriting(text)]);
+                }
                 PCmd::CopyHistory(text) => {
                     self.handle_actions(ctx, vec![UiAction::CopyText(text, "Copied from History")]);
                 }
@@ -14949,7 +14991,10 @@ impl DraftrApp {
         if idx >= self.retained.len() {
             return None;
         }
-        self.retained_ids.remove(idx);
+        let removed_id = self.retained_ids.remove(idx);
+        if self.transforms_ui.previous_draft == Some(removed_id) {
+            self.transforms_ui.previous_draft = None;
+        }
         Some(self.retained.remove(idx))
     }
 
@@ -22316,6 +22361,52 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn history_seventh_item_opens_a_copy_and_restores_the_right_draft_by_keyboard() {
+        use eframe::egui;
+        let path = test_profile("history-reuse");
+        let mut app = make_test_app_on_page(&path, super::Page::Insights);
+        app.settings.dictation_only = false;
+        app.transforms_ui.input_text = " Earlier draft\n".into();
+        app.history = (1..=7).map(|i| crate::storage::HistoryEntry {
+            raw: format!("raw {i}"), cleaned: format!("Finished line {i}."), ..Default::default()
+        }).collect();
+        let ctx = egui::Context::default();
+        let enter = |app: &mut super::DraftrApp, query: &str| {
+            app.palette_open = true;
+            app.palette_query = query.into();
+            let p = app.settings.theme.palette();
+            for pressed in [true, false] {
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 760.0))),
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Enter, physical_key: None, pressed,
+                        repeat: false, modifiers: egui::Modifiers::NONE,
+                    }], ..Default::default()
+                }, |ctx| {
+                    if app.palette_open { app.command_palette(ctx, &p); }
+                });
+            }
+        };
+        enter(&mut app, "open writing finished line 1.");
+        assert_eq!(app.page, super::Page::Transforms);
+        assert_eq!(app.transforms_ui.input_text, "Finished line 1.");
+        app.transforms_ui.input_text.push_str(" Edited");
+        app.retained.push(("Unrelated".into(), "Other recovery".into()));
+        enter(&mut app, "return previous draft");
+        assert_eq!(app.transforms_ui.input_text, " Earlier draft\n");
+        assert_eq!(app.history[0].raw, "raw 1");
+        assert_eq!(app.history[0].text(), "Finished line 1.");
+        assert!(app.retained.iter().any(|(s, _)| s == "Finished line 1. Edited"));
+        assert!(app.retained.iter().any(|(s, _)| s == "Unrelated"));
+        assert!(!app.transform_run.running);
+        app.settings.dictation_only = true;
+        assert!(app.build_palette_commands().iter().all(|(_, label, _)| {
+            !label.contains("Open in Writing") && !label.contains("Return to previous draft")
+        }));
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn writing_navigation_never_submits_a_provider_request() {
         use super::{Page, UiAction};
         use crate::storage::PromptProvider;
@@ -22675,6 +22766,66 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::OpenWriting]);
         assert_eq!(app.page, Page::Lab);
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn history_reuse_mouse_and_stale_return_in_every_compact_theme() {
+        use super::{Page, UiAction};
+        use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, vec2};
+
+        let path = test_profile("writing-restore");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        app.settings.layout = crate::theme::LayoutId::Compact;
+        app.settings.dictation_only = false;
+        let ctx = eframe::egui::Context::default();
+        ctx.enable_accesskit();
+        super::install_fonts(&ctx);
+        let frame = |app: &mut super::DraftrApp, events| {
+            let palette = app.settings.theme.palette();
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                app.tour_registry.begin_frame();
+                let actions = app.render_shell(ctx, &palette);
+                app.handle_actions(ctx, actions);
+            })
+        };
+        let label_at = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else { return None };
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                (text.galley.text() == label && clipped.clip_rect.contains_rect(rect)).then(|| rect.center())
+            })
+        };
+        let click = |app: &mut super::DraftrApp, pos| {
+            for pressed in [true, false] {
+                let _ = frame(app, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        for theme in crate::theme::ThemeId::ALL {
+            app.settings.theme = theme;
+            app.transforms_ui.input_text = "First draft".into();
+            app.handle_actions(&ctx, vec![UiAction::SendRecentToWriting("Another".into())]);
+            app.transforms_ui.input_text.push_str(" line");
+            let old_id = app.transforms_ui.previous_draft.unwrap();
+            let _ = frame(&mut app, vec![]);
+            let out = frame(&mut app, vec![]);
+            let pos = label_at(&out, "Return to previous draft").expect("Return must be visible at 480x760");
+            click(&mut app, pos);
+            assert_eq!(app.transforms_ui.input_text, "First draft", "{theme:?}");
+            let id = app.transforms_ui.previous_draft.unwrap();
+            assert_ne!(old_id, id);
+            app.handle_actions(&ctx, vec![UiAction::ReturnToDraft(old_id)]);
+            assert_eq!(app.transforms_ui.input_text, "First draft");
+            assert_eq!(app.retained.last().unwrap().0, "Another line");
+            let _ = app.remove_retained_at(app.retained.len() - 1);
+            assert!(app.transforms_ui.previous_draft.is_none());
+        }
         remove_test_profile(&path);
     }
 

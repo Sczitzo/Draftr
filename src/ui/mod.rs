@@ -306,6 +306,7 @@ pub struct TasksUiState {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct TransformsUiState {
+    pub previous_draft: Option<u64>,
     pub selected_recipe_id: String,
     pub input_text: String,
     pub(crate) editor: transform_editor::TransformEditor,
@@ -1218,6 +1219,7 @@ pub enum UiAction {
     SendAudioImportToLab,
     SendAudioImportToTransforms,
     SendRecentToWriting(String),
+    ReturnToDraft(u64),
     SaveAudioImportToMeetings,
     SaveAudioImportToScratchpad,
     AcceptVocabSuggestion(String),

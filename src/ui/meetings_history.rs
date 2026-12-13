@@ -3731,7 +3731,7 @@ fn render_history_entry_card(
 
             // Action buttons row
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if widgets::secondary_btn(ui, p, "Copy", !main_text.is_empty()).clicked() {
                     actions.push(UiAction::CopyText(crate::file_import::history_copy(entry, main_text), "Copied"));
                 }
@@ -3740,7 +3740,15 @@ fn render_history_entry_card(
                 {
                     actions.push(UiAction::CopyText(crate::file_import::history_copy(entry, &entry.raw), "Copied original"));
                 }
-                if !app.is_empty() {
+                if !view.settings.dictation_only && widgets::secondary_btn(
+                    ui, p, "To Writing", !main_text.is_empty() && !view.transform_run.running,
+                ).on_hover_text("Edit a copy in Rewrite. Your previous draft stays in Kept.").clicked() {
+                    actions.push(UiAction::SendRecentToWriting(crate::file_import::history_copy(entry, main_text)));
+                }
+            });
+            if !app.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Future tone").size(11.5).color(p.muted));
                     let rule_idx = view
                         .settings
                         .app_tone_rules
@@ -3816,12 +3824,12 @@ fn render_history_entry_card(
                                 })
                                 .response
                                 .on_hover_text(format!(
-                                    "AI tone for {app}. Applies when AI cleanup is on."
+                                    "Applies to future dictation in {app} with AI cleanup on. This entry stays unchanged."
                                 ));
                         });
                     });
-                }
-            });
+                });
+            }
         });
 }
 
@@ -4826,19 +4834,21 @@ mod tests {
                 });
             },
         );
-        fn find_auto(shape: &egui::epaint::Shape) -> Option<Rect> {
+        fn find_text(shape: &egui::epaint::Shape, label: &str) -> Option<Rect> {
             match shape {
-                egui::epaint::Shape::Text(t) if t.galley.text() == "Auto" => {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => {
                     Some(Rect::from_min_size(t.pos, t.galley.size()))
                 }
-                egui::epaint::Shape::Vec(v) => v.iter().find_map(find_auto),
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_text(s, label)),
                 _ => None,
             }
         }
-        if let Some(r) = out.shapes.iter().find_map(|c| find_auto(&c.shape)) {
+        if let Some(r) = out.shapes.iter().find_map(|c| find_text(&c.shape, "Auto")) {
             text_rect = r;
         }
         assert_ne!(text_rect, Rect::NOTHING, "Compact Tone label 'Auto' must render");
+        let writing = out.shapes.iter().find_map(|c| find_text(&c.shape, "To Writing")).unwrap();
+        assert!(out.shapes.iter().any(|c| find_text(&c.shape, "Future tone").is_some()));
         if combo_rect != Rect::NOTHING {
             assert!(
                 combo_rect.width() <= 84.0 && combo_rect.height() <= 24.0,
@@ -4849,30 +4859,34 @@ mod tests {
         assert!(text_rect.height() <= 16.0);
 
         // Open the History tone popup and check "Tone for Discord" + conditional "Manage in Voice & AI".
-        let click_pos = text_rect.center();
-        for pressed in [true, false] {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 760.0))),
-                    events: vec![
-                        egui::Event::PointerMoved(click_pos),
-                        egui::Event::PointerButton {
-                            pos: click_pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        ScrollArea::vertical().show(ui, |ui| {
-                            render_history(ui, &p, &view, &mut hstate, &mut actions);
+        for (click_pos, writing_click) in [(writing.center(), true), (text_rect.center(), false)] {
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 760.0))),
+                        events: vec![
+                            egui::Event::PointerMoved(click_pos),
+                            egui::Event::PointerButton {
+                                pos: click_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ScrollArea::vertical().show(ui, |ui| {
+                                render_history(ui, &p, &view, &mut hstate, &mut actions);
+                            });
                         });
-                    });
-                },
-            );
+                    },
+                );
+            }
+            if writing_click {
+                assert!(actions.iter().any(|a| matches!(a, UiAction::SendRecentToWriting(t) if t == "Test dictation.")));
+            }
         }
         let popup_out = ctx.run(
             egui::RawInput {
@@ -4952,6 +4966,7 @@ mod tests {
         );
 
         // When dictation_only == true, reopen popup and verify "Manage in Voice & AI" is hidden.
+        let click_pos = text_rect.center();
         let mut dict_only_settings = settings.clone();
         dict_only_settings.dictation_only = true;
         let dict_view = UiView {
