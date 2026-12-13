@@ -2397,7 +2397,13 @@ fn tighten_preserves_negations(
         .filter(|w| is_negative_word(w))
         .collect();
     if before_negs == after_negs {
-        return true;
+        // An unchanged "not" can still switch to a different action.
+        fn targets(words: &[String]) -> impl Iterator<Item = Option<&str>> {
+            words.iter().enumerate().filter(|(_, w)| is_negative_word(w)).map(|(i, _)| {
+                words[i + 1..].iter().map(String::as_str).find(|w| !is_tighten_filler(w))
+            })
+        }
+        return before_negs.is_empty() || targets(before_exp).eq(targets(after_exp));
     }
     if after_negs.is_empty() || after_negs.len() > before_negs.len() {
         return false;
@@ -2809,6 +2815,62 @@ fn content_ending_preserved(
     false
 }
 
+// Keep question endings in order, while allowing an abandoned opener
+// ("Did you? Did you ...?") to be folded into the finished question.
+fn preserves_question_endings(src: &str, content: &str) -> bool {
+    if !src.contains('?') {
+        return true;
+    }
+    let mut endings = question_mark_anchors(content).into_iter();
+    let mut rest = src;
+    while let Some((part, tail)) = rest.split_once('?') {
+        rest = tail.trim_start_matches('?').trim_start();
+        let offset = src.len() - tail.len() - 1 - part.len();
+        let part = part.trim_end();
+        if part.is_empty()
+            || (part.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("hold on, "))
+                && rest.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("oh yeah,")))
+            || (rest.get(..part.len()).is_some_and(|s| s.eq_ignore_ascii_case(part))
+                && rest[part.len()..].starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        // A pause can split one question into two. Do not consume the
+        // real ending while checking a dangling preposition.
+        let next_start = src.len() - rest.len();
+        let next_word_end = next_start + rest.split_whitespace().next().map_or(0, str::len);
+        if rest.contains('?')
+            && has_dangling_pause_before(&src[offset..next_word_end], next_start - offset)
+        {
+            continue;
+        }
+        let Some(last) = WORD.find_iter(part).last() else { return false };
+        let word = last.as_str().to_lowercase().replace('’', "'");
+        if !endings.any(|(w, _)| w == word) {
+            return false;
+        }
+    }
+    true
+}
+
+// A deletion can be a perfectly ordered subsequence yet change a request
+// into an order, or a suggestion into a statement. Speech may omit the '?'.
+fn preserves_requests(before: &[String], after: &[String]) -> bool {
+    fn cues(words: &[String]) -> Vec<(&str, &str)> {
+        let mut result = Vec::new();
+        for pair in words.windows(2) {
+            let cue = (pair[0].as_str(), pair[1].as_str());
+            if matches!(cue, ("can" | "could" | "would" | "will" | "should", "you" | "we")
+                | ("what", "if" | "about") | ("how", "about"))
+            {
+                result.push(cue);
+            }
+        }
+        result
+    }
+    cues(before) == cues(after)
+}
+
 fn is_safe_tighten(
     raw: &str,
     formatted: &str,
@@ -2906,7 +2968,11 @@ fn is_safe_tighten(
     let (before_exp, from_contraction) = expand_contractions_with_origin(&before);
     let after_exp = expand_contractions(&after);
 
-    if !tighten_preserves_negations(src, &before_exp, &after_exp, &from_contraction) {
+    if (src.contains('?') && before == after && question_mark_anchors(src) != question_mark_anchors(&content))
+        || !preserves_question_endings(src, &content)
+        || !preserves_requests(&before_exp, &after_exp)
+        || !tighten_preserves_negations(src, &before_exp, &after_exp, &from_contraction)
+    {
         return false;
     }
 
@@ -4946,11 +5012,91 @@ fn restarted_schedule<'a>(
     Some((&text[..old_day.start], &text[new_day.start..]))
 }
 
+static UNCERTAIN_REPLACEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:or|not|never|no|without|neither|either|both|also|too|unless|if|but|instead|rather|maybe|unsupported|impossible|required|is|are|was|were|will|would|could|should|cannot|can|does|did|won't|fails|failed|conflicts)\b|n['’]t\b").unwrap()
+});
+
+/// A restarted label supplies context that a bare number lacks. Only accept
+/// complete, typed replacements, never a loose similarity between phrases.
+fn repeated_value<'a>(
+    text: &'a str,
+    pivot: PivotMatch,
+    after_end: usize,
+    before: &[SpanToken<'_>],
+    after: &[SpanToken<'_>],
+) -> Option<(&'a str, &'a str)> {
+    if !(pivot.has_comma_sep || pivot.has_period_sep)
+        || !(pivot.kind.strength() == PivotStrength::Explicit || pivot.kind == PivotKind::Sorry)
+        || is_inside_quotes_or_backticks(text, pivot.sep_start, pivot.repl_start)
+        || !text[pivot.repl_start..after_end].split_whitespace().eq(after.iter().map(|t| t.text))
+    {
+        return None;
+    }
+    // Only allow a complete replacement. A qualifying clause can explain why
+    // the second option is *wrong* or ask the listener to choose between them.
+    if text[pivot.repl_start..after_end].contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+        return None;
+    }
+    if let Some(rest) = text[after_end..].strip_prefix([',', ';', '—']) {
+        let clause = &rest[..find_after_clause_end(rest, 0)];
+        if !clause.trim_start().to_ascii_lowercase().starts_with("and ")
+            || rest[clause.len()..].starts_with([',', ';', '—', '?'])
+            || UNCERTAIN_REPLACEMENT.is_match(clause)
+        {
+            return None;
+        }
+    }
+    if UNCERTAIN_REPLACEMENT.is_match(&text[pivot.repl_start..after_end]) {
+        return None;
+    }
+    let is_version = |s: &str| {
+        s.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let is_day_number = |s: &str| {
+        ["st", "nd", "rd", "th"].iter().find_map(|suffix| s.strip_suffix(*suffix))
+            .and_then(|day| day.parse::<u8>().ok())
+            .is_some_and(|day| (1..=31).contains(&day))
+    };
+    let (first, old, new) = match (before, after) {
+        ([.., label, old], [repeat, new])
+            if label.text.eq_ignore_ascii_case(repeat.text)
+                && (is_proper_name_token(label.text)
+                    || matches!(label.text.to_ascii_lowercase().as_str(), "version" | "build" | "release"))
+                && is_version(old.text) && is_version(new.text) => (label, old, new),
+        ([.., verb, at, old], [repeat, at2, new, rest @ ..])
+            if matches!(verb.text.to_ascii_lowercase().as_str(), "starting" | "ending")
+                && verb.text.eq_ignore_ascii_case(repeat.text)
+                && at.text.eq_ignore_ascii_case("at") && at2.text.eq_ignore_ascii_case("at")
+                && is_hour_like(old.text) && is_hour_like(new.text)
+                && rest.first().is_none_or(|t| t.text.eq_ignore_ascii_case("at")) => (verb, old, new),
+        ([.., day, the, old], [new_day, the2, new, rest @ ..])
+            if is_day_word(day.text) && is_day_word(new_day.text)
+                && the.text.eq_ignore_ascii_case("the") && the2.text.eq_ignore_ascii_case("the")
+                && is_day_number(old.text) && is_day_number(new.text)
+                && rest.first().is_none_or(|t| {
+                    t.text.eq_ignore_ascii_case("to") || t.text.eq_ignore_ascii_case("at")
+                }) => (day, day, new_day),
+        _ => return None,
+    };
+    if text[first.start..pivot.sep_start].contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+        || !text[first.start..pivot.sep_start].split_whitespace()
+        .eq(before.iter().filter(|t| t.start >= first.start).map(|t| t.text))
+    {
+        return None;
+    }
+    Some((&text[..old.start], &text[new.start..]))
+}
+
 fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) -> Option<String> {
     for caps in SELF_CORRECTION_PIVOT.captures_iter(text) {
         let Some(pivot) = pivot_from_capture(text, &caps) else {
             continue;
         };
+        // The pivot pattern allows whitespace, including line breaks. Separate
+        // lines can be separate speakers or notes and must never be spliced.
+        if text[pivot.sep_start..pivot.repl_start].contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            continue;
+        }
 
         let sent_start = find_sentence_start(text, pivot.sep_start);
         let before_slice = &text[sent_start..pivot.sep_start];
@@ -4966,13 +5112,40 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
         }
 
         let after_end = find_after_clause_end(text, pivot.repl_start);
+        // Guard both the typed corrections and the single-word fallback.
+        // A question or an alternative can leave the original value in play.
+        let tail = &text[after_end..];
+        if tail.starts_with('?') {
+            continue;
+        }
+        if let Some(rest) = tail.strip_prefix([',', ';', '—']) {
+            let rest = rest.trim_start();
+            let next = rest.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+            if matches!(next.to_ascii_lowercase().as_str(), "or" | "not" | "also" | "too" | "either")
+                || rest.split(['.', '!', '\n', '\r']).next().is_some_and(|clause| clause.contains('?'))
+            {
+                continue;
+            }
+        }
         let after_slice = &text[pivot.repl_start..after_end];
         let after_tokens = tokenize_slice(after_slice, pivot.repl_start);
         if after_tokens.is_empty() {
             continue;
         }
 
+        // Do not let the ordinary one-word correction turn "version 2, sorry,
+        // version" into "version version", even with AI cleanup turned off.
+        if matches!((&before_tokens[..], &after_tokens[..]), ([.., label, old], [repeat])
+            if is_number_like(old.text) && label.text.eq_ignore_ascii_case(repeat.text))
+        {
+            continue;
+        }
         if resolve_restarted_schedules {
+            if let Some((prefix, suffix)) =
+                repeated_value(text, pivot, after_end, &before_tokens, &after_tokens)
+            {
+                return Some([prefix, suffix].concat());
+            }
             if let Some((prefix, suffix)) =
                 restarted_schedule(text, sent_start, pivot, after_end, &before_tokens, &after_tokens)
             {
@@ -5054,12 +5227,27 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
     None
 }
 
+// An abandoned "let's" has no action before the explicit restart. Keep
+// complete negative instructions, quoted speech and questions untouched.
+static LETS_RESTART: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^yes,[ \t]+let['’]s,?[ \t]+no,[ \t]+(let['’]s[ \t]+\p{L}[^?!\r\n]*)$").unwrap()
+});
+
 fn apply_self_corrections_counted(raw: &str, resolve_restarted_schedules: bool) -> (String, u32) {
-    if raw.is_empty() || raw.len() > 2_000_000 || !FAST_PIVOT_HINT.is_match(raw) {
+    if raw.is_empty() || raw.len() > 2_000_000 {
         return (raw.to_owned(), 0);
     }
     let mut current = raw.to_owned();
     let mut count = 0u32;
+    if resolve_restarted_schedules {
+        if let Some(caps) = LETS_RESTART.captures(raw) {
+            current = format!("L{}", &caps[1][1..]);
+            count = 1;
+        }
+    }
+    if !FAST_PIVOT_HINT.is_match(&current) {
+        return (current, count);
+    }
     for _ in 0..16 {
         let Some(next) = try_apply_one_self_correction(&current, resolve_restarted_schedules) else {
             break;
@@ -6135,6 +6323,192 @@ mod list_tests {
             ),
         ] {
             assert_eq!(apply_self_corrections(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn self_corrections_repeated_numeric_labels_require_cleanup() {
+        for (raw, expected) in [
+            (
+                "Upgrade the project to Node 20, sorry, Node 22, and update the config.",
+                "Upgrade the project to Node 22, and update the config.",
+            ),
+            (
+                "Use version 1.4, make that version 1.5.",
+                "Use version 1.5.",
+            ),
+            (
+                "It's this Saturday, starting at 9, sorry, starting at 10 at the garden.",
+                "It's this Saturday, starting at 10 at the garden.",
+            ),
+            (
+                "He's coming Tuesday the 14th. No wait, Wednesday the 15th to finish up.",
+                "He's coming Wednesday the 15th to finish up.",
+            ),
+        ] {
+            let on = prepare_dictation_for_delivery(raw, "", &[], true);
+            assert_eq!(on.corrected, expected, "{raw}");
+            assert_eq!(on.fixes.corrections, 1);
+            assert!(on.self_corrected);
+            let off = prepare_dictation_for_delivery(raw, "", &[], false);
+            assert_eq!(off.corrected, raw, "{raw}");
+            assert!(!off.self_corrected);
+        }
+    }
+
+    #[test]
+    fn self_corrections_do_not_consume_clarifying_questions() {
+        for raw in [
+            "Use Node 20. Sorry, Node 22?",
+            "Use Node 20. Sorry, Node 22, right?",
+            "The meeting is starting at 9. Sorry, starting at 10?",
+            "He's coming Tuesday the 14th. No wait, Wednesday the 15th?",
+            "The deadline is May 3. Sorry, June 4?",
+            "The deadline is Monday. Sorry, Tuesday?",
+            "We meet Thursday. Actually, we meet Friday?",
+            "Call Alex. Sorry, Jordan?",
+        ] {
+            for cleanup in [true, false] {
+                let (corrected, count) = apply_self_corrections_counted(raw, cleanup);
+                assert_eq!(corrected, raw, "{raw}");
+                assert_eq!(count, 0, "{raw}");
+            }
+        }
+        let (corrected, count) = apply_self_corrections_counted(
+            "Use Node 20. Sorry, Node 22. Can you help?", true,
+        );
+        assert_eq!(corrected, "Use Node 22. Can you help?");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn self_corrections_do_not_merge_separate_lines() {
+        for raw in [
+            "Use Node 20.\n\nSorry, Node 22.",
+            "Use version 4.1.\r\nSorry, version 4.2.",
+            "He's coming Tuesday the 14th.\nNo wait, Wednesday the 15th.",
+            "The deadline is May 3. Sorry,\nJune 4.",
+            "Meet Thursday.\nActually, meet Friday.",
+            "Call Alex,\nI mean Jordan.",
+        ] {
+            for cleanup in [true, false] {
+                let (corrected, count) = apply_self_corrections_counted(raw, cleanup);
+                assert_eq!(corrected, raw, "{raw}");
+                assert_eq!(count, 0, "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn self_corrections_keep_alternatives_after_clause_separators() {
+        for raw in [
+            "Use Node 20, sorry, Node 22 — or 23.",
+            "Use Node 20, sorry, Node 22; or 23.",
+            "Use Node 20, sorry, Node 22, or 23.",
+            "It starts at 4 PM, sorry, 5 PM — or 6 PM.",
+            "Meet Monday, sorry, Tuesday; or Wednesday.",
+            "He's coming Tuesday the 14th. No wait, Wednesday the 15th — or Thursday.",
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(raw, true);
+            assert_eq!(corrected, raw, "{raw}");
+            assert_eq!(count, 0, "{raw}");
+        }
+    }
+
+    #[test]
+    fn self_corrections_repeated_numeric_labels_preserve_ambiguous_cases() {
+        for raw in [
+            "Use Node 20, sorry, Python 22.",
+            "Use Node 20, sorry, Node 22 is not supported.",
+            "Use Node 20, sorry, Node 22 or 23.",
+            "Use Node 20, sorry, Node (22).",
+            "Use Node 20, sorry, Node 22, too.",
+            "Keep 'Node 20, sorry, Node 22' in the quote.",
+            "Use Node 20, sorry, Node 22, not 20.",
+            "Use Node 20, actually Node 22 is faster.",
+            "Use Node 20, sorry, Node 22%",
+            "Use Node 20, sorry, Node.",
+            "Use Node 20. Sorry, Node 22 failed.",
+            "Use `Node 20, sorry, Node 22` in the example.",
+            "It's starting at 9, sorry, starting at 10 dollars.",
+            "He's coming Tuesday the 14th. No wait, Wednesday the 15th is busy.",
+        ] {
+            // Currency normalization runs separately and still converts "10 dollars" to "$10".
+            let (corrected, count) = apply_self_corrections_counted(raw, true);
+            assert_eq!(corrected, raw, "{raw}");
+            assert_eq!(count, 0, "{raw}");
+        }
+    }
+
+    #[test]
+    fn corrections_keep_uncertain_values_and_late_qualifiers() {
+        for raw in [
+            "Use Node 20. Sorry, Node 22, as I understand it, is unsupported.",
+            "Use Node 20. Sorry, Node 22, I think, right?",
+            "Starting at 9, sorry, starting at 10 at home or at 11 in town.",
+            "Use version 2, sorry, version.",
+            "Use version 1.4, make that version 1.5, unless the patch fails.",
+            "Use Node 20, sorry, Node 22, and not 23.",
+            "Use version 2, sorry, version\n3.",
+            "Call Alex. Sorry, Jordan, is that right?",
+            "Call Alex. Sorry, Jordan, I think, right?",
+            "We are starting at 9. Sorry, starting at 10 at home is impossible.",
+            "Book Tuesday the 14th. Sorry, Wednesday the 15th at noon is booked.",
+            "Schedule Tuesday the 14th. Sorry, Wednesday the 15th at noon won't work.",
+            "Use Node 20. Sorry, Node 22, and the old one is required.",
+            "Use version 2, sorry, version 3, and then 4 instead.",
+        ] {
+            for cleanup in [true, false] {
+                assert_eq!(apply_self_corrections_counted(raw, cleanup), (raw.into(), 0), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn tighten_keeps_requests_and_the_speakers_final_question() {
+        use crate::storage::Style;
+        for (raw, wrong) in [
+            ("Before closing, can you restock the paper and lock the door? Thanks.",
+             "Before closing, restock the paper and lock the door. Thanks."),
+            ("Can you summarize the meeting notes below into three takeaways?",
+             "Summarize the meeting notes below into three takeaways."),
+            ("I was going to what if we split a dinner and some flowers for the anniversary?",
+             "I was going to split a dinner and some flowers for the anniversary."),
+            ("Could you please check the report for me this afternoon",
+             "Please check the report for me this afternoon."),
+            ("Are we ready to start the meeting?", "Are we ready to start the meeting."),
+            ("Are we ready? Is the report final?", "Are we ready. Is the report final?"),
+            ("Are you ready? We are ready.", "Are you ready. We are ready?"),
+            ("We should not approve the report and send the draft.",
+             "We should not send the draft."),
+            ("Do not send the report to Alex. Send the copy to Kim.",
+             "Do not send the copy to Kim."),
+            ("Check with Priya about the 12.50 charge.", "Check with Priya about the 1250 charge."),
+            ("Ask Priya about the schedule for tomorrow.", "Ask about the schedule for tomorrow."),
+        ] {
+            assert!(!is_safe_for_style(raw, wrong, "", Style::Tighten, &[]), "{raw}");
+        }
+        for (raw, good) in [
+            ("Um, can you check the report?", "Can you check the report?"),
+            ("Did you? Did you take the trash out already?", "Did you take the trash out already?"),
+            ("I was going to what if we split a dinner and some flowers for the anniversary?",
+             "What if we split a dinner and some flowers for the anniversary?"),
+        ] {
+            assert!(is_safe_for_style(raw, good, "", Style::Tighten, &[]), "{raw}");
+        }
+    }
+
+    #[test]
+    fn explicit_lets_restart_keeps_the_final_choice_only_with_cleanup() {
+        assert_eq!(apply_self_corrections_counted("Yes, let's no, let's meet Monday, sorry, Tuesday.", true),
+                   ("Let's meet Tuesday.".into(), 2));
+        for raw in ["Yes, let's no, let's wait on that", "Yes, let's, no, let's wait on that"] {
+            assert_eq!(apply_self_corrections_counted(raw, true), ("Let's wait on that".into(), 1));
+            assert_eq!(apply_self_corrections_counted(raw, false), (raw.into(), 0));
+        }
+        for raw in ["Yes, let's say no, let's wait on that", "Yes, let's no, let's wait?",
+                    "Yes, let's no, let's", "He said “Yes, let's no, let's go.”"] {
+            assert_eq!(apply_self_corrections_counted(raw, true), (raw.into(), 0));
         }
     }
 

@@ -6054,6 +6054,37 @@ fn is_already_clean_short(settings: &Settings, raw: &str, effective_vocab: &str)
     if settings.style != crate::storage::Style::Clean {
         return false;
     }
+    clean_short_text(raw, effective_vocab)
+}
+
+// Limit this to a whole, short direct question. A live fragment might still
+// acquire a second clause, so never infer punctuation while recording.
+fn direct_question(raw: &str, vocab: &str) -> Option<String> {
+    let body = raw.strip_suffix('?').unwrap_or(raw);
+    if body.len() > 100 || !["How do I ", "How can I ", "Where can I ", "What is the "]
+        .iter().any(|start| body.starts_with(start))
+    {
+        return None;
+    }
+    let mut seen = Vec::new();
+    for word in body.split(' ') {
+        if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic())
+            || seen.len() == 10 || seen.iter().any(|w: &&str| w.eq_ignore_ascii_case(word))
+            || (seen.len() >= 3 && !word.bytes().all(|b| b.is_ascii_lowercase()))
+            || matches!(word, "sorry" | "wait" | "no" | "instead" | "maybe" | "and" | "or" | "but")
+        {
+            return None;
+        }
+        seen.push(word);
+    }
+    if seen.len() < 5 {
+        return None;
+    }
+    let question = format!("{body}?");
+    clean_short_text(&question, vocab).then_some(question)
+}
+
+fn clean_short_text(raw: &str, effective_vocab: &str) -> bool {
     let text = raw.trim();
     if text.is_empty() || text.len() > 160 || text.contains(['\r', '\n']) {
         return false;
@@ -7039,8 +7070,14 @@ fn run_dictation_pipeline_full(
         );
         let style_prompt_block = policy.style_prompt_block.as_deref();
 
+        let local_question = (settings.cleanup && !needs_context && !prepared.locally_edited
+            && policy.effective_tone == crate::app_tone::TonePreset::Default
+            && style_prompt_block.is_none() && dict_count == 0 && settings.snippets.is_empty())
+            .then(|| direct_question(&prepared.corrected, &effective_vocab)).flatten();
         let mut used_llm = false;
-        if let Some((pc_cleaned, pc_note)) =
+        if let Some(question) = local_question {
+            current_text = question;
+        } else if let Some((pc_cleaned, pc_note)) =
             precleaned.filter(|_| {
                 !needs_context && !prepared.self_corrected && dict_count == 0 && style_prompt_block.is_none()
             })
@@ -7742,7 +7779,7 @@ fn assemble_precleaned_with_exclusions(
     exclusions: &[String],
     clean_tail: impl FnOnce(&str) -> Result<String, String>,
 ) -> Option<(String, String)> {
-    let prepared = crate::formatting::prepare_dictation_with_exclusions(raw, vocab, exclusions);
+    let prepared = crate::formatting::prepare_dictation_for_delivery(raw, vocab, exclusions, settings.cleanup);
     if !settings.cleanup
         || committed.is_empty()
         || prepared.discarded
@@ -8686,7 +8723,7 @@ fn process_dictation_into_delivery(
     let mut precleaned_result = None;
     let dict_has_rules = dict_store.entries.iter().any(|e| !e.wrong.trim().is_empty());
     let prepared_check =
-        crate::formatting::prepare_dictation_with_exclusions(&raw, &effective_vocab, &exclusions);
+        crate::formatting::prepare_dictation_for_delivery(&raw, &effective_vocab, &exclusions, s.cleanup);
     if should_wait_for_preclean(
         &s,
         &prepared_check,
@@ -9512,6 +9549,20 @@ mod offline_flow {
     }
 
     #[test]
+    fn live_accuracy_cleanup_reconsiders_a_corrected_version() {
+        let settings = Settings { cleanup: true, ..Settings::default() };
+        let pieces = [CommittedPiece {
+            raw: "Use version 1.4,".into(),
+            cleaned: PieceClean::Done("Use version 1.4.".into(), String::new()),
+            sample_end: 1,
+        }];
+        assert!(assemble_precleaned(
+            &settings, "Use version 1.4, make that version 1.5.", &pieces, "make that version 1.5.",
+            |_| panic!("Do not separately edit an incomplete correction"),
+        ).is_none());
+    }
+
+    #[test]
     fn incremental_transcription_reuses_committed_chunks_and_guards_edge_cases() {
         let sr = speech::SAMPLE_RATE;
         // 5 s recording: first 3 s committed, 3..4 s speech in tail, 4..5 s silence.
@@ -10204,6 +10255,32 @@ mod offline_flow {
             "pears, milk.",
             |_| panic!("should have bypassed preclean for spoken list"),
         ).is_none());
+    }
+
+    #[test]
+    fn direct_question_keeps_its_words_without_waiting_for_an_answer() {
+        let settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
+        for raw in ["How do I fix a squeaky door hinge", "How do I fix a squeaky door hinge?"] {
+            let outcome = run_dictation_pipeline(
+                &settings, raw, crate::app_tone::TonePreset::Default, None, None, false, &[],
+                None, None, None, None, None, |_, _, _| panic!("do not ask AI to answer"),
+                |_, _, _| panic!("no transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, note, .. } = outcome else { panic!("lost question") };
+            assert_eq!(if cleaned.is_empty() { raw } else { &cleaned }, "How do I fix a squeaky door hinge?");
+            assert!(note.is_empty());
+        }
+        for raw in ["How do I um fix the door", "How do I fix the the door", "How do I fix it, actually change it",
+                    "How do I get there. Can you help?", "How do I use the new line command",
+                    "How do I fix it how do I change it", "How do I fix it I wonder"] {
+            let mut called = false;
+            let _ = run_dictation_pipeline(
+                &settings, raw, crate::app_tone::TonePreset::Default, None, None, false, &[],
+                None, None, None, None, None, |_, _, _| { called = true; Err("unavailable".into()) },
+                |_, _, _| panic!("no transform"),
+            );
+            assert!(called, "{raw}");
+        }
     }
 
     #[test]
