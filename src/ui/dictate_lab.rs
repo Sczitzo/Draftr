@@ -1002,7 +1002,7 @@ fn render_home_utility_rail(
             actions.push(UiAction::SetQuietMode(!quiet_on));
         }
 
-        if home_rail_btn(ui, p, widgets::Icon::Wave, "Mic test", false, true, None)
+        if home_rail_btn(ui, p, widgets::Icon::Wave, "Calibrate mic", false, true, None)
             .on_hover_text("Calibrate your microphone and Quiet Mode sensitivity")
             .clicked()
         {
@@ -1746,7 +1746,7 @@ pub fn render_dictate(
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    if widgets::secondary_btn(ui, p, "Mic test", true).clicked() {
+                    if widgets::secondary_btn(ui, p, "Calibrate mic", true).clicked() {
                         actions.push(UiAction::MicQuizOpen);
                     }
                     if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
@@ -2132,6 +2132,8 @@ fn render_hero_details(
         "Working…"
     } else if loading {
         "Getting ready…"
+    } else if unavailable {
+        "Speech unavailable"
     } else {
         "Ready when you are"
     };
@@ -2143,7 +2145,7 @@ fn render_hero_details(
     } else if loading {
         ("loading", p.amber, false, None)
     } else if unavailable {
-        ("speech offline", p.rec, false, None)
+        ("unavailable", p.rec, false, None)
     } else {
         hero_ready_status(p, view)
     };
@@ -2175,7 +2177,7 @@ fn render_hero_details(
             format!("Speech engine unavailable ({reason}). Check Settings -> Voice & AI.")
         }
     } else {
-        "Hold or tap your hotkey to dictate. Click the mic for a test. Choose Finish to save it in History or Discard to cancel.".to_owned()
+        "Click a text box in another app, then hold your shortcut. Test here with the mic. Finish saves to History. Discard cancels.".to_owned()
     };
 
     let puck_tip = if recording {
@@ -2192,7 +2194,7 @@ fn render_hero_details(
     } else if loading {
         "Speech engine is loading…"
     } else if unavailable {
-        "Speech engine is offline — check Settings -> Voice & AI"
+        "Speech unavailable. Check Settings → Voice & AI."
     } else {
         "Finish the current operation first"
     };
@@ -2362,7 +2364,7 @@ fn render_hero_details(
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(format!(
-                        "Hold {hotkey_text} to dictate and release to finish, or tap {hotkey_text} once for hands-free recording and tap again when done. Press Esc while recording to discard. Say \"scratch that\" to undo the last phrase, \"new paragraph\" for a paragraph break, or set up Voice Snippets in Dictionary to expand spoken shortcuts."
+                        "Click in Notepad or another text box. Hold {hotkey_text} and release to finish, or tap {hotkey_text} to start and tap again to finish. Press Esc while recording to discard. Say \"scratch that\" to undo the last phrase, \"new paragraph\" for a paragraph break, or set up Voice Snippets in Dictionary to expand spoken shortcuts."
                     ))
                     .size(12.5)
                     .line_height(Some(19.0))
@@ -2683,7 +2685,7 @@ fn render_file_import_drawer(
             } else if matches!(view.snap.engine, EngineState::Loading) {
                 "Wait for the local speech engine to finish loading"
             } else if matches!(view.snap.engine, EngineState::Unavailable(_)) {
-                "Speech engine is offline — check Settings -> Voice & AI"
+                "Speech unavailable. Check Settings → Voice & AI."
             } else {
                 "Wait for the current dictation or cleanup to finish"
             };
@@ -10867,7 +10869,7 @@ mod tests {
             }
 
             // Visible streamlined surfaces (drawers collapsed by default behind hero rail triggers)
-            assert!(joined.contains("Mic test"), "Expected Mic test button at {width}x{height}");
+            assert!(joined.contains("Calibrate mic"), "Expected Calibrate mic button at {width}x{height}");
             assert!(joined.contains("Voice test"), "Expected Voice test drawer trigger at {width}x{height}");
             assert!(
                 joined.contains("Audio file"),
@@ -10903,7 +10905,7 @@ mod tests {
             }
         }
 
-        // Clicking Mic test emits UiAction::MicQuizOpen
+        // Clicking Calibrate mic emits UiAction::MicQuizOpen
         let mut dictate_ui = DictateUiState::default();
         let mut show_how = false;
         let mut recent_open = true;
@@ -10942,9 +10944,9 @@ mod tests {
         }
         let pos = click_items
             .iter()
-            .find(|(t, _)| t == "Mic test")
+            .find(|(t, _)| t == "Calibrate mic")
             .map(|(_, r)| r.center())
-            .expect("Mic test rect must exist");
+            .expect("Calibrate mic rect must exist");
         for pressed in [true, false] {
             actions.clear();
             let _ = ctx.run(
@@ -10983,7 +10985,7 @@ mod tests {
         }
         assert!(
             actions.iter().any(|a| matches!(a, UiAction::MicQuizOpen)),
-            "Clicking Mic test must emit UiAction::MicQuizOpen, got {actions:?}"
+            "Clicking Calibrate mic must emit UiAction::MicQuizOpen, got {actions:?}"
         );
     }
 
@@ -12390,6 +12392,31 @@ mod tests {
         assert!(idle_labels.iter().any(|(text, rect)| text.contains("Finish")
             && text.contains("Discard") && text.contains("History") && rect.right() <= 480.0),
             "Show both choices before the microphone starts");
+        let missing = crate::app::Snap {
+            engine: crate::engine::EngineState::Unavailable("Missing speech model".into()),
+            ..snap_idle.clone()
+        };
+        let missing_view = make_hero_view(
+            &settings, &missing, &levels, &history_stats, &model_status, &update_status,
+            &idle_llm, &fi, false, (false, false, false), &builtin_installed,
+        );
+        let out = ctx_idle.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_dictate(ui, &p, &missing_view, &mut DictateUiState::default(),
+                    &mut false, &mut false, &mut Vec::new());
+            });
+        });
+        let mut labels = Vec::new();
+        for c in &out.shapes {
+            collect_text_rects(&c.shape, &mut labels);
+        }
+        assert!(!labels.iter().any(|(s, _)| s == "Ready when you are"));
+        for needle in ["Speech unavailable", "Missing speech model", "Open Voice & AI"] {
+            assert!(labels.iter().any(|(s,r)| s.contains(needle) && r.right() <= 480.0 && r.bottom() <= 760.0), "{needle}");
+        }
         let (ctx_hf, _) = test_egui_ctx(ThemeId::WarmCharcoal);
         let mut dictate_ui = DictateUiState {
             hands_free: true,

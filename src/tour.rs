@@ -144,7 +144,7 @@ pub struct TourStep {
     pub sample_action: Option<TourSampleAction>,
 }
 
-pub const HOME_MIC_GUIDE: &str = "Hold your hotkey to dictate, or tap it for hands-free recording. The Home mic starts a voice test. Finish adds the text to Home and History.";
+pub const HOME_MIC_GUIDE: &str = "Click a text box in another app, then hold your shortcut and release to finish. The Home mic starts a voice test here. Finish saves it to History. Discard cancels it.";
 
 pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     TourStep {
@@ -424,7 +424,7 @@ const RELEASE_1_20_2_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1202-controls",
         title: "Find both dictation shortcuts",
-        body: "The outline shows your shortcuts for plain dictation and cleanup. Choose Next to see where to replay older guides.",
+        body: "These are your shortcuts for plain dictation and cleanup. Select a shortcut to change it.",
         ..RELEASE_1_19_0_TOUR_STEPS[0]
     },
     TourStep {
@@ -566,6 +566,7 @@ pub struct ActiveTourCard {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TourState {
+    pub location: Option<(Page, Option<SettingsSection>)>,
     pub active: bool,
     pub step_index: usize,
     pub ad_hoc: Option<AdHocSpotlight>,
@@ -804,6 +805,7 @@ impl TourState {
 
     pub fn skip(&mut self) {
         self.active = false;
+        self.location = None;
         self.ad_hoc = None;
         self.release_version = None;
     }
@@ -811,6 +813,7 @@ impl TourState {
     pub fn finish(&mut self) {
         let was_release = self.release_version.is_some();
         self.active = false;
+        self.location = None;
         self.ad_hoc = None;
         self.release_version = None;
         if !was_release {
@@ -1232,6 +1235,20 @@ fn rms_to_dbfs(rms: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_minute_single_shortcut_tip_does_not_promise_another_step() {
+        let mut tour = TourState::default();
+        let step = &release_tour_steps("1.20.2").unwrap()[0];
+        tour.spotlight_step(step, Some("1.20.2"));
+        let card = tour.active_card().unwrap();
+        assert!(!card.body.contains("Next"));
+        assert!(tour.next().is_none());
+        assert!(tour.start_release_tour("1.20.2").is_some());
+        assert_eq!(tour.next().unwrap().reveal_target, Some("settings.update_library"));
+        assert!(HOME_MIC_GUIDE.contains("text box"));
+        assert!(HOME_MIC_GUIDE.contains("Discard"));
+    }
 
     #[test]
     fn home_mic_explains_practice_and_history_in_tour_and_help() {

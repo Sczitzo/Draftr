@@ -526,12 +526,12 @@ fn render_shortcuts_reference(
         (
             dictation_key,
             "Push-to-Talk",
-            "Hold to dictate anywhere; release to transcribe and paste.",
+            "Click a text box in another app. Hold to speak and release to finish.",
         ),
         (
             hands_free_key,
             "Hands-Free",
-            "Quick tap locks hands-free dictation; tap again to finish.",
+            "Tap to start, then tap again to finish. Esc discards the recording.",
         ),
         (
             clean_key,

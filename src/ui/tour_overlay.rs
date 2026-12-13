@@ -130,7 +130,7 @@ pub fn render_tour_overlay(
             )),
             "meetings.list" if shown("meetings.empty") => Some((
                 "Your first meeting",
-                "There are no saved meetings yet. Start first meeting records a real meeting. Choose Next to keep exploring without recording.",
+                "There are no saved meetings yet. Start first meeting records a real meeting. You can leave this guide without recording.",
             )),
             "meetings.reader" if shown("meetings.empty") => Some((
                 "Where your notes will appear",

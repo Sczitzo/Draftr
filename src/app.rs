@@ -3811,6 +3811,10 @@ impl DraftrApp {
         if let Some(pg) = nav.page {
             self.switch_page(pg);
         }
+        self.tour_state.location = Some((
+            self.page,
+            (self.page == Page::Settings).then_some(self.settings_ui.section),
+        ));
         if let Some(target) = nav.reveal_target {
             match target {
                 "settings.reply_delay" => self.settings_ui.screen_assistant_open = !self.settings.dictation_only,
@@ -11250,7 +11254,7 @@ impl DraftrApp {
                         ui.add_space(2.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Pick the experience that fits how you work today.")
+                                RichText::new("You can change this later in Settings.")
                                     .size(12.5)
                                     .color(p.muted),
                             )
@@ -11366,11 +11370,11 @@ impl DraftrApp {
                                 true,
                                 ui::widgets::Icon::Mic,
                                 "Dictation Only",
-                                "Fast, distraction-free voice-to-text into any app.",
+                                "Speak into a text box in another app.",
                                 [
                                     "Global hotkey dictation & live preview",
                                     "Dictionary, voice snippets & AI cleanup",
-                                    "Clean 3-tab top bar with zero clutter",
+                                    "Practice and review on Home",
                                 ],
                                 "Start in Dictation Only",
                                 true,
@@ -11379,7 +11383,7 @@ impl DraftrApp {
                                 false,
                                 ui::widgets::Icon::Lab,
                                 "Full Workspace",
-                                "All dictation, Prompt Lab, meetings, and productivity tools.",
+                                "Dictate, edit drafts and take meeting notes.",
                                 [
                                     "Prompt Lab, Command Mode & Ask Screen",
                                     "Local Meeting notes, Scratchpad & Tasks",
@@ -13918,6 +13922,14 @@ impl DraftrApp {
             ui::dictate_lab::render_mic_quiz_modal(ctx, p, &view, actions);
         }
 
+        // Navigation behind the guide must never leave a spotlight on an
+        // unrelated page or settings section. TourNext sets the new location.
+        if self.tour_state.active && self.tour_state.location.is_some_and(|(page, section)| {
+            self.page != page || section.is_some_and(|s| s != self.settings_ui.section)
+        }) {
+            self.tour_state.skip();
+            self.tour_registry.clear_reveal();
+        }
         if self.tour_state.active {
             let can_load_lab_sample = !self.settings.dictation_only
                 && self.lab_ui.draft.trim().is_empty()
@@ -19871,7 +19883,7 @@ mod close_policy_tests {
         let (help_boxes, help_circles) = run_sidebar_page(&mut app, super::Page::Help, crate::ui::SettingsSection::General);
         let help_desc = help_boxes
             .iter()
-            .find(|(_, t)| t.contains("Hold your hotkey"))
+            .find(|(_, t)| t == crate::tour::HOME_MIC_GUIDE)
             .map(|(r, _)| *r)
             .expect("Help feature description must render");
         assert!(
@@ -24080,6 +24092,32 @@ mod close_policy_tests {
         assert!(!app.checklist.dismissed);
         assert_eq!(app.checklist.completed_count(), 0);
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn first_minute_spotlight_ends_when_user_leaves_the_target_section() {
+        use eframe::egui;
+        let path = test_profile("guide-navigation");
+        let mut app = make_test_app(&path);
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let p = app.settings.theme.palette();
+        for (w, h) in [(480.0, 760.0), (920.0, 720.0)] {
+            let step = &crate::tour::release_tour_steps("1.20.2").unwrap()[0];
+            let nav = app.tour_state.spotlight_step(step, Some("1.20.2"));
+            app.apply_tour_nav(nav);
+            let render = |app: &mut super::DraftrApp| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w,h))),
+                ..Default::default()
+            }, |ctx| { let _ = app.render_shell(ctx, &p); });
+            let _ = render(&mut app);
+            assert!(app.tour_state.active);
+            app.settings_ui.section = super::SettingsSection::Appearance;
+            let _ = render(&mut app);
+            assert!(!app.tour_state.active);
+            assert!(app.tour_registry.requested_reveal().is_none());
+        }
         remove_test_profile(&path);
     }
 
