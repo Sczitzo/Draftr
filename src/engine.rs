@@ -6109,6 +6109,19 @@ fn local_finished_text(
         return None;
     }
     let text = &prepared.corrected;
+    // A bare sequence of digits is not enough. Match only a complete,
+    // labelled statement, retaining the spelling of every leading zero.
+    static IDENTIFIER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:The (?:(?:invoice|order|ticket|reference|report) number|(?:garage )?code) is ",
+            r"|(?:Invoice|Order|Ticket|Reference|Report) number (?:is )?)[0-9]{4,12}\.?$",
+        )).unwrap()
+    });
+    if settings.style == crate::storage::Style::Tighten && IDENTIFIER.is_match(text)
+        && !vocab_could_match_raw(vocab, text)
+    {
+        return Some(if text.ends_with('.') { text.clone() } else { format!("{text}.") });
+    }
     direct_question(text, vocab).or_else(|| {
         (settings.style == crate::storage::Style::Tighten
             && finished_request_or_reference(text, vocab)).then(|| text.clone())
@@ -10326,6 +10339,21 @@ mod offline_flow {
     }
 
     #[test]
+    fn complete_identifier_supersedes_partial_preview_without_losing_leading_zeroes() {
+        let s = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
+        for raw in ["The invoice number is 0047", "The invoice number is 0047."] {
+            let outcome = run_dictation_pipeline(
+                &s, raw, crate::app_tone::TonePreset::Default, Some("Notepad.exe"), None,
+                false, &[], None, None, None, None, Some(("The invoice number is 004.".into(), String::new())),
+                |_, _, _| panic!("no model needed"), |_, _, _| panic!("no transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, note, .. } = outcome else { panic!("lost ID") };
+            assert_eq!(if cleaned.is_empty() { raw } else { &cleaned }, "The invoice number is 0047.");
+            assert!(note.is_empty());
+        }
+    }
+
+    #[test]
     fn finished_requests_and_references_avoid_rewriting_only_clear_text() {
         let mut settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
         let default = crate::app_tone::TonePreset::Default;
@@ -10349,6 +10377,8 @@ mod offline_flow {
             "Please do not send the package today.", "Explain what a water pump does with a diagram.",
             "The tracking number is AZ-74291. Please check it today.",
             "Has order NW-4567 shipped yet?", "PR1976 is ready for review.",
+            "The invoice number is 0047.", "Invoice number 0047.", "Ticket number 0072.",
+            "The order number is 0012.", "The code is 0047.",
         ] {
             check(&settings, text, default, false);
         }
@@ -10361,10 +10391,18 @@ mod offline_flow {
             "Can someone check the file? Wait, I have the answer.", "Please use the word comma.",
             "The ticket is AZ-74291, sorry, AZ-74219.", "Order AB-1234. wait until Monday.",
             "Order AB-1234. Order AB-1234.", "It is AB-1212 or AB-2212.",
+            "The invoice number is 0047?", "The invoice number is 0047. Or 0048.",
+            "The invoice number is 0047, sorry, 0048.", "The invoice number is 00.47.",
+            "The invoice number is 0047 or 0048.", "The invoice number is 004.",
+            "The invoice number is 0047-5.", "The invoice number is 0047. Do not send it.",
+            "The invoice number is O047.", "The invoice number is 0123456789012.",
         ] {
             check(&settings, text, default, true);
         }
         check(&settings, "What does that warning mean?", crate::app_tone::TonePreset::Polished, true);
+        check(&settings, "The invoice number is 0047.", crate::app_tone::TonePreset::Polished, true);
+        settings.vocab = "Invoice".into();
+        check(&settings, "The invoice number is 0047.", default, true);
         settings.vocab = "Water Filter".into();
         check(&settings, "Explain how a water filter works.", default, true);
     }

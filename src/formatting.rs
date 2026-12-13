@@ -4891,11 +4891,9 @@ fn pivot_from_capture(text: &str, caps: &regex::Captures<'_>) -> Option<PivotMat
         return None;
     }
 
-    // Guard 2: "sorry," requires a comma/period separator before it and must not be an apology ("I'm sorry,").
+    // Guard 2: exclude apologies. A missing separator before "sorry,"
+    // is handled below only for a complete repeated recipient command.
     if kind == PivotKind::Sorry {
-        if !has_comma_sep && !has_period_sep {
-            return None;
-        }
         let prev_word = text[..sep.start()]
             .rsplit(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
             .find(|w| !w.is_empty())
@@ -5097,8 +5095,7 @@ fn repeated_value<'a>(
     before: &[SpanToken<'_>],
     after: &[SpanToken<'_>],
 ) -> Option<(&'a str, &'a str)> {
-    if !(pivot.has_comma_sep || pivot.has_period_sep)
-        || !(pivot.kind.strength() == PivotStrength::Explicit || pivot.kind == PivotKind::Sorry)
+    if !(pivot.kind.strength() == PivotStrength::Explicit || pivot.kind == PivotKind::Sorry)
         || is_inside_quotes_or_backticks(text, pivot.sep_start, pivot.repl_start)
         || !text[pivot.repl_start..after_end].split_whitespace().eq(after.iter().map(|t| t.text))
     {
@@ -5139,8 +5136,12 @@ fn repeated_value<'a>(
                 && matches!(verb.text.to_ascii_lowercase().as_str(), "call" | "email" | "text")
                 && verb.text.eq_ignore_ascii_case(repeat.text)
                 && [old, new].iter().all(|name|
-                    is_proper_name_token(name.text) && name.text.chars().all(char::is_alphabetic))
+                    is_proper_name_token(name.text) && name.text.chars().all(char::is_alphabetic)
+                        && !matches!(name.text.to_ascii_lowercase().as_str(),
+                            "later" | "back" | "again" | "now" | "soon" | "instead" | "tomorrow"
+                            | "today" | "tonight" | "please" | "first" | "next"))
                 => (verb, old, new),
+        _ if !pivot.has_comma_sep && !pivot.has_period_sep => return None,
         ([.., label, old], [repeat, new])
             if text[..label.start].trim().eq_ignore_ascii_case("use")
                 && matches!(text[after_end..].trim(), "" | ".")
@@ -5241,12 +5242,18 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
         {
             continue;
         }
-        if resolve_restarted_schedules {
+        let separated = pivot.has_comma_sep || pivot.has_period_sep;
+        if resolve_restarted_schedules && (separated || pivot.kind == PivotKind::Sorry) {
             if let Some((prefix, suffix)) =
                 repeated_value(text, pivot, after_end, &before_tokens, &after_tokens)
             {
                 return Some([prefix, suffix].concat());
             }
+        }
+        if pivot.kind == PivotKind::Sorry && !separated {
+            continue;
+        }
+        if resolve_restarted_schedules {
             if let Some((prefix, suffix)) =
                 restarted_schedule(text, sent_start, pivot, after_end, &before_tokens, &after_tokens)
             {
@@ -6488,6 +6495,8 @@ mod list_tests {
     fn repeated_recipient_or_ticket_requires_a_complete_self_correction() {
         for (raw, expected) in [
             ("Call Ben, sorry, call Priya.", "Call Priya."),
+            ("Call Ben Sorry, call Priya.", "Call Priya."),
+            ("Please text Maya sorry, text Clara.", "Please text Clara."),
             ("Please email Mira, no wait, email Lena.", "Please email Lena."),
             ("Text Maya. Sorry, text Clara.", "Text Clara."),
             ("Use ticket 0019, sorry, ticket 0082.", "Use ticket 0082."),
@@ -6499,6 +6508,11 @@ mod list_tests {
         for raw in [
             "Don't call Ben. Sorry, Call Priya.", "Call Ben, sorry, Call Priya or Max.",
             "Don't use Ticket 0019, sorry, Ticket 0082.",
+            "Call Ben sorry, call Later.", "Call Ben sorry, call Back.", "Text Lea sorry, text Again.",
+            "Call Ben Sorry, call Priya?", "Call Ben sorry, text Priya.",
+            "Don't call Ben sorry, call Priya.", "Call Ben sorry, call Priya too.",
+            "I am sorry, call Priya.", "Use version 2 sorry, version 3.",
+            "Call Ben sorry, call Priya or Max.", "Call Ben\nsorry, call Priya.",
             "Call Ben, sorry, call Priya?", "Don't call Ben, sorry, call Priya.",
             "Call Ben, sorry, call Priya too.", "Call Ben, sorry, call Priya, then Ben.",
             "Call Ben, sorry, call Priya instead of Mia.", "Call Ben, sorry, call Priya or Max.",
