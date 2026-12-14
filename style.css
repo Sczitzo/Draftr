@@ -49,6 +49,8 @@ body {
   display: inline-flex;
   align-items: center;
   gap: var(--space-sm);
+  flex-shrink: 0;
+  white-space: nowrap;
   text-decoration: none;
   font-family: var(--font-display);
   font-size: var(--text-lg);
@@ -165,6 +167,10 @@ body {
   max-width: 56rem;
   display: grid;
   gap: var(--space-xl);
+}
+
+.guide a {
+  padding-block: 2px;
 }
 
 .guide h1 {
@@ -426,5 +432,19 @@ body {
   .split-grid,
   .workflows-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 680px) {
+  .header-inner {
+    flex-wrap: wrap;
+    padding-block: var(--space-sm);
+    row-gap: var(--space-xs);
+    column-gap: var(--space-md);
+  }
+
+  .site-nav {
+    width: 100%;
+    gap: var(--space-xs) var(--space-md);
   }
 }
