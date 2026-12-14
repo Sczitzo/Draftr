@@ -35,6 +35,8 @@ Draftr stores local data in `%APPDATA%\Draftr`. Optional AI features can use loc
 ## Project references
 
 - [Official website](https://sczitzo.github.io/Draftr/)
+- [Frequently Asked Questions (FAQ)](https://sczitzo.github.io/Draftr/faq.html)
+- [About Cam (@Sczitzo)](https://sczitzo.github.io/Draftr/about.html)
 - [GitHub repository and README](https://github.com/Sczitzo/Draftr)
 - [Release history](https://github.com/Sczitzo/Draftr/blob/main/CHANGELOG.md)
 - [Security and privacy](https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md)
