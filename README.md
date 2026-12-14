@@ -31,8 +31,13 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 ### Prerequisites
 
-- **Running Draftr** requires 64-bit Windows 10 or 11 (x64) and a microphone for dictation. Allow **2 GB free** to keep the ZIP and extract it on the same drive. Offline dictation needs no dedicated GPU, account, API key, Python or Node.js.
-- **Optional AI cleanup** models in the [model catalog](src/models.rs) add about 2.0–6.6 GB each. Leave extra room for recordings and any other models you download.
+- **CPU & RAM (offline English dictation):** 64-bit Windows 10 or 11 (x64) and a microphone. Bundled English speech (`Parakeet 0.6B`) runs offline on CPU across up to 8 threads, using **~458–486 MiB** private memory for the app and isolated speech worker (`0 MB` GPU memory). **8 GB+ system RAM** is recommended for comfortable Windows and browser multitasking; latency on older 4-core laptops has not been benchmarked. No dedicated GPU, account, API key, Python, or Node.js is required.
+- **Disk space:** Allow **2 GB free** on the same drive to download (`729 MB`) and extract (`819 MB`) the ZIP. Leave extra room for recordings and any optional models you download.
+- **Optional Built-in Local AI cleanup (GPU & automatic fallback):** Downloadable in one click inside **Settings → Voice & AI**, built-in `llama-server.exe` runs on Vulkan GPUs (`0 MB` startup VRAM; unloads back to `0 MB` after 3 minutes idle or when a fullscreen 3D game runs) with 3 Apache-2.0 models:
+  - **Qwen 2.5 1.5B (`Q4_K_M`)** — `986 MB` disk, `~1.5 GB` VRAM *(fast default; fits 4 GB GPUs)*
+  - **Qwen 3 4B (`Q4_K_M`)** — `2.5 GB` disk, `~3.3 GB` VRAM *(balanced; suited for 6–8 GB+ GPUs)*
+  - **Qwen 2.5 7B (`Q4_K_M`)** — `4.7 GB` disk, `~5.4 GB` VRAM *(heavy; complex rewrites and long transcripts)*
+  - Optional Ollama catalog models in the [model catalog](src/models.rs) add about `2.0–6.6 GB` each. If Vulkan cannot start (such as on unsupported integrated graphics), Draftr automatically falls back to CPU (`--n-gpu-layers 0`) and caps live dictation cleanup at **15 seconds**, falling back to instant deterministic filler and self-correction cleanup so dictation never stalls.
 - **Building from source (contributors):** Rust MSVC toolchain (`stable-x86_64-pc-windows-msvc`) and Windows 10/11 SDK.
 
 > **Platform note:** Draftr is a native Win32/OpenGL desktop application (`eframe` + `cpal` + WASAPI), so it runs directly on Windows rather than inside Linux browser sandboxes such as GitHub Codespaces or Gitpod.
@@ -40,6 +45,8 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 ### Windows download
 
 Download the Windows ZIP from [v1.23.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
+
+- **First launch & Windows SmartScreen:** `Draftr.exe` is open-source and does not carry a paid Microsoft EV Authenticode certificate, so Windows SmartScreen may show *"Windows protected your PC"* on a fresh browser download. Verify the `SHA-256` checksum on the [v1.23.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) first, then choose **More info → Run anyway**. Subsequent normal in-app updates (~30 MB) automatically verify `SHA-256` and `Ed25519` cryptographic signatures before replacing binaries.
 
 | Inside the v1.23.1 Windows ZIP | Extracted size |
 | --- | ---: |
@@ -54,6 +61,12 @@ The desktop app needs the model and runtime alongside it. Normal in-app updates 
 > [!NOTE]
 > **Earlier Windows verification for v1.18.0 only (December 10, 2026).** Microsoft removed the Defender detection for the submitted v1.18.0 executable. A separate offline scan of the published ZIP and all 23 extracted files found no threats. Draftr was not run for this check.
 > See the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status). The [v1.15.0 warning](https://github.com/Sczitzo/Draftr/releases/tag/v1.15.0) is unchanged.
+
+#### Portable lifecycle, system tray & shortcuts
+
+- **Portable app + `%APPDATA%\Draftr` user data:** `Draftr.exe`, `draftr-cli.exe`, and the `731.4 MB` English speech model run portably from the extracted folder, while settings, history, dictionary, notes, and optional downloaded models live in `%APPDATA%\Draftr` (and runtimes in `%LOCALAPPDATA%\Draftr\runtimes`), so updates keep your workspace intact.
+- **System tray & Windows startup:** Clicking the window close button (`×`) hides Draftr to the system tray (right-click the tray icon and choose **Quit** to exit completely). Enable **Start minimized to tray** in **Settings → General**. Draftr never writes silent Windows registry auto-run entries; to launch at login, drop a shortcut to `Draftr.exe` into `shell:startup`.
+- **`Right Ctrl` & VirtualBox/VMware shortcuts:** Default `Right Ctrl` uses a non-blocking observer that cancels recording immediately if you press another key chord (`Ctrl+C`, etc.). If `Right Ctrl` is your VirtualBox/VMware Host key or a terminal shortcut, rebind dictation in **Settings → General** to a chord (`Ctrl + Left`), mouse button, or Xbox-compatible controller.
 
 ### Try it
 
@@ -76,13 +89,17 @@ Measured on Windows 11 (Intel Core i5-14400F, 32 GB RAM, 8 GB RTX 4060) across *
 | **Plain Dictation** (`Parakeet 0.6B` on CPU, `Ctrl + Left`) | **362 ms** | **363 ms** | 277–411 ms | 5/5 |
 | **Clean Dictation + Self-Correction** (`Parakeet 0.6B` CPU + Built-in `Qwen3-4B Q4_K_M` Vulkan GPU, `Tighten`, `Ctrl + Down`) | **503 ms** | **502 ms** | 358–674 ms | 5/5 |
 
-Built-in `Qwen3-4B` loads on demand (`0 MB` idle startup VRAM). A cold first-use load takes about `4.3 s` to map weights into VRAM (or falls back to deterministic filler removal if you release early), after which warm takes run at the sub-second speeds above.
+**Cold start vs. warm latency:**
+- **Bundled speech (`Parakeet 0.6B` on CPU):** Warms automatically when Draftr launches in **~1.1 s cold** (`1,070 ms` on first process spawn; `0.27–0.29 s` when Windows file cache is warm), so your first dictation is ready by the time you switch apps.
+- **Built-in AI (`Qwen3-4B` on Vulkan GPU):** Stays at `0 MB` idle startup VRAM until first AI use. A cold first-use load takes about `4.3 s` to map weights into VRAM (or falls back to deterministic filler removal if you release early), after which warm takes run at the sub-second speeds above and unload back to `0 MB` after 3 minutes idle or during fullscreen 3D games.
 
 ![Draftr v1.23.1 uncut 1.0x plain dictation demo showing Ctrl + Left release pasting offline CPU speech into a target editor in 380 ms.](docs/images/readme/proof-plain-speed.gif)
 
 ![Draftr v1.23.1 uncut 1.0x Clean Dictation demo showing Built-in Qwen3-4B local AI resolving a spoken self-correction and pasting in 418 ms.](docs/images/readme/proof-clean-self-correction.gif)
 
 ### Synthetic virtual-microphone benchmark (v1.20.1, December 11, 2026)
+
+*Why `34 ms` here differs from `363 ms` above:* Draftr transcribes while you speak. This automated stopwatch held **Right Ctrl** for `350 ms` *after* audio playback ended before releasing, whereas the `v1.23.1` live-microphone test (`363 ms` median) measures natural human key release right after finishing a sentence.
 
 **Draftr v1.20.1 on Windows 11, December 11, 2026.** We played five synthetic English clips three times through a virtual microphone on an Intel Core i5-14400F with 32 GB RAM. Draftr used the bundled CPU speech model with live preview on and AI cleanup off.
 
@@ -106,7 +123,9 @@ In a separate offline test, the speech engine processed **101.81 seconds of prep
 
 ## Compare Alternatives
 
-**Earlier desktop comparison, November 30–December 1, 2026.** These were separate runs on the same PC using the same five synthetic clips, three times each. The other apps have not been retested against v1.20.1.
+### 1. Directly tested desktop benchmark (November 30–December 1, 2026)
+
+These were separate runs on the same PC using the same five synthetic clips (three rounds each, with the same `350 ms` post-audio key hold used in the `v1.20.1` synthetic run above, where Draftr measured `34 ms` median; see the [v1.23.1 live-microphone results](#benchmarks) for natural human release latency). Wispr Flow and Superwhisper have not been retested since December 1, 2026.
 
 | App and mode at the time | Median delay | Word error rate | Clipboard restored | Post-run memory |
 | --- | ---: | ---: | ---: | ---: |
@@ -118,6 +137,20 @@ In a separate offline test, the speech engine processed **101.81 seconds of prep
 All four modes delivered text in 15/15 trials. AI editing can change wording, cloud timing includes network delays, and Superwhisper used a toggle shortcut. Clipboard results reflect the settings tested. [Trial data](tools/benchmark/desktop-trials.csv) · [Scoring and limitations](tools/benchmark/v1.20.1.md#scoring-and-limitations)
 
 Draftr offers free, open-source Windows dictation, local file transcription and meeting notes. [Wispr Flow](https://wisprflow.ai/pricing) offers desktop and mobile dictation with a weekly allowance on its free plan. [Superwhisper](https://superwhisper.com/) supports offline transcription and multiple platforms. [Windows Voice Access](https://support.microsoft.com/en-us/accessibility/windows/voice-access/set-up-voice-access) provides offline dictation and PC control after setup on Windows 11. We didn't benchmark Voice Access.
+
+### 2. Open-source peer capability comparison (published repository specs, December 2026)
+
+| Capability | **Draftr (`v1.23.1`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
+| --- | --- | --- | --- | --- |
+| **Platforms** | Windows 10/11 x64 | Windows, macOS, Linux | Windows, macOS, Linux | Windows 10/11 |
+| **Desktop runtime** | 100% Pure Rust (`eframe`/Win32, `27.2 MB` exe) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
+| **Offline speech engines** | Bundled Parakeet 0.6B CPU (`819 MB` extracted) + optional Whisper (`99+` langs) | Local Parakeet & Whisper (downloaded on setup) | Local Whisper & Parakeet + Cloud BYOK | Local Whisper (`~150 MB`) + Deepgram / OpenAI BYOK |
+| **Local AI cleanup & rewrites** | Built-in `llama.cpp` (`Qwen` 1.5B/4B/7B) + Ollama + Cloud BYOK + Command Mode & Prompt Lab | Focused on raw speech-to-text | Local & Cloud BYOK cleanup, assistant & translation | Ollama or Gemini / OpenAI cleanup |
+| **Bot-free meeting notes** | Local mic + system audio, Live Notepad, speaker grouping & Tasks | No | Call detection, dual audio & local/cloud diarization | Dual mic + system audio recorder & AI notes |
+| **CLI & MCP automation** | Bundled `draftr-cli.exe` + local `Draftr.exe mcp` (read-only default) | Community CLI offshoots | Public API & MCP server | Focused on tray push-to-talk |
+| **License** | MIT | MIT | MIT | MIT |
+
+*Source: Each project's public GitHub repository documentation as of December 2026. Handy, OpenWhispr, and PipeVoice have not been run through Draftr's local 15-trial stopwatch benchmark; latency and word error rate depend on the model and hardware selected.*
 
 ---
 
