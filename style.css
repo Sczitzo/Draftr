@@ -7,12 +7,6 @@
 
 body {
   background-color: var(--color-paper);
-  background-image:
-    linear-gradient(to right, var(--color-grid-major) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--color-grid-major) 1px, transparent 1px),
-    linear-gradient(to right, var(--color-grid-minor) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--color-grid-minor) 1px, transparent 1px);
-  background-size: 96px 96px, 96px 96px, 24px 24px, 24px 24px;
 }
 
 .skip-link {
