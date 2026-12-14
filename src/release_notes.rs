@@ -73,6 +73,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.23.1",
+        date: "December 2026",
+        summary: "Sub-second Built-in Qwen3-4B Clean Dictation (~503 ms warm), day-part & quantity self-corrections, and the Mycelium & Fractals Prism Trip sketchbook.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Refined Prism Trip sketchbook & Compact polish",
+                detail: "Prism Trip now pairs subtle mycelium, fractal, and consciousness margin sketches with automatic Lantern restoration on theme switch and crisp Compact 480×760 live-polishing headers.",
+            },
+            ReleaseHighlight {
+                title: "Sub-second Built-in Local AI (~503 ms warm)",
+                detail: "Prompt-lookup speculative decoding, warm system-prompt KV caching (0 MB startup VRAM), and day-part/quantity self-corrections cut warm Qwen3-4B Clean Dictation to ~503 ms (~362 ms Plain CPU).",
+            },
+            ReleaseHighlight {
+                title: "Fast ~30 MB signed in-app updates",
+                detail: "Normal in-app updates download only the Ed25519-verified executables (~30 MB) while keeping your installed 731 MB offline English speech model intact.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.23.0",
         date: "December 2026",
         summary: "10 signature themes (including Prism Trip + Kaleidoscope Lantern), faster live Clean Dictation with Matrix-cipher polish, and hesitant self-corrections.",
@@ -781,7 +800,7 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
@@ -813,7 +832,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Set reply delay",
             target: HighlightTarget::Feature("settings.reply_delay"),
         },
-        ("1.23.0", 1) | ("1.21.0" | "1.20.2" | "1.19.0", 0) => HighlightSpotlight {
+        ("1.23.1" | "1.23.0", 1) | ("1.21.0" | "1.20.2" | "1.19.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::DictationKeys,
             cta_label: "Show shortcuts",
             target: HighlightTarget::Feature("settings.dictation_keys"),
@@ -823,12 +842,12 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Show setup",
             target: HighlightTarget::Feature("settings.live_setup"),
         },
-        ("1.23.0", 0) | ("1.18.0", 0) => HighlightSpotlight {
+        ("1.23.1" | "1.23.0", 0) | ("1.18.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsShaderJewels,
             cta_label: "Show themes",
             target: HighlightTarget::Feature("settings.theme_deck"),
         },
-        ("1.23.0", 2) | ("1.22.1", 0) | ("1.22.0", 0) | ("1.18.0", 1) => HighlightSpotlight {
+        ("1.23.1" | "1.23.0", 2) | ("1.22.1", 0) | ("1.22.0", 0) | ("1.18.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::AppUpdates,
             cta_label: "Show updates",
             target: HighlightTarget::Feature("settings.updates"),

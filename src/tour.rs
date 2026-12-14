@@ -405,6 +405,36 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_23_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1231-themes",
+        target_id: "settings.theme_deck",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "Try the Prism Trip sketchbook",
+        body: "Prism Trip now layers subtle mycelium, fractal, and consciousness margin sketches while remembering your previous Lantern style when you switch themes.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1231-clean-keys",
+        target_id: "settings.dictation_keys",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Sub-second Built-in Clean Dictation",
+        body: "Dictate, Clean & Paste now runs warm Built-in Qwen3-4B cleanup in ~503 ms average (~362 ms Plain CPU) and resolves day-part and modified-quantity self-corrections.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1231-updates",
+        target_id: "settings.updates",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Updates keep your local model",
+        body: "Check for updates here. Normal in-app updates download only the updated executables (~30 MB) and reuse your installed English speech model.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_23_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1230-themes",
@@ -586,6 +616,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.23.1" => Some(RELEASE_1_23_1_TOUR_STEPS),
         "1.23.0" => Some(RELEASE_1_23_0_TOUR_STEPS),
         "1.22.1" => Some(RELEASE_1_22_1_TOUR_STEPS),
         "1.22.0" => Some(RELEASE_1_22_0_TOUR_STEPS),

@@ -4,6 +4,26 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.23.1] - 2026-12-14
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) · 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates)
+
+### Added
+
+- Prompt-lookup speculative decoding (`--spec-type ngram-simple --spec-ngram-simple-size-n 4 --spec-ngram-simple-size-m 12`) for Built-in `Qwen3-4B` alongside cancelable once-per-spawn GPU KV system-prompt pre-warming (`0 MB` idle startup VRAM), cutting warm Clean Dictation latency to **503 ms mean / 502 ms median** (**362 ms mean / 363 ms median** Plain CPU) across 10 unique live spoken sentences.
+- Expanded deterministic spoken self-correction handling for period-split STT hesitations (*"actually. That's ..."*), compound `* make that` pivots (*"sorry, make that ..."*), `<Day> <PartOfDay>` spans (*"Tuesday morning ... Wednesday afternoon instead"*), unpunctuated Parakeet hesitations (`Uh`/`Um`), and adjective-preserving modified-quantity updates (*"twelve wireless headsets ... 16 headsets"* → *"16 wireless headsets"*).
+- Uncut `1.0×` silent proof GIFs (`380 ms` Plain CPU and `418 ms` Clean Local AI self-correction) and live-microphone warm latency tables in the README and website.
+
+### Changed
+
+- Redesigned the psychedelic **`Prism trip`** theme into a subtler **Mycelium, Fractals & Consciousness Sketchbook** canvas with margin/card sketch notes and expanded `--ui-check` coverage to 44 checks across all 10 signature themes.
+- Switched background dictation pre-clean requests to streaming (`stream: true`) so superseded in-flight requests abort their TCP stream immediately on shortcut release.
+
+### Fixed
+
+- Persist `pre_prism_lantern_style` across restarts so switching away from **`Prism trip`** reliably restores your previous Lantern visualizer style.
+- Fixed the `480×760` Compact Home live-polishing header overlap so status controls stay crisp and readable at narrow widths.
+
 ## [1.23.0] - 2026-12-13
 
 [Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.0) · 729 MB ZIP · 819 MB extracted
