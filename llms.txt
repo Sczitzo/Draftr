@@ -1,15 +1,16 @@
 # Draftr
 
-> Draftr v1.23.0 is a free, MIT-licensed Windows 10 and 11 (x64) app for offline voice typing, file transcription and meeting notes without a bot. It uses a native Rust interface and a bundled English Parakeet 0.6B speech model on the CPU. English dictation needs no account, dedicated GPU or cloud service.
+> Draftr v1.23.1 is a free, MIT-licensed Windows 10 and 11 (x64) app for offline voice typing, file transcription and meeting notes without a bot. It uses a native Rust interface and a bundled English Parakeet 0.6B speech model on the CPU. English dictation needs no account, dedicated GPU or cloud service.
 
 ## Windows download
 
-- [Draftr v1.23.0 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.0) — Download Draftr-v1.23.0-windows-x64.zip (729 MB). Extract all 25 files (819 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together. Normal in-app updates download only the updated executables (~30 MB) and reuse the local English speech model.
-- The extracted folder includes the 731.4 MB speech model, 26.8 MB desktop app, 3.7 MB command-line tool and 56.8 MB of supporting files. Optional AI cleanup models add about 2.0–6.6 GB each.
+- [Draftr v1.23.1 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) — Download Draftr-v1.23.1-windows-x64.zip (729 MB). Extract all 25 files (819 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together. Normal in-app updates download only the updated executables (~30 MB) and reuse the local English speech model.
+- The extracted folder includes the 731.4 MB speech model, 27.2 MB desktop app, 3.7 MB command-line tool and 56.8 MB of supporting files. Optional AI cleanup models add about 2.0–6.6 GB each.
 - [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) — The Microsoft Defender review and separate offline scan from December 10 apply only to v1.18.0. The v1.15.0 warning remains in place.
 
 ## Windows 11 benchmarks
 
+- Draftr v1.23.1 live-microphone warm measurements (December 14, 2026) — Intel Core i5-14400F, 32 GB RAM, 8 GB RTX 4060, 10 unique live spoken sentences (5 Plain CPU, 5 messy sentences with fillers and spoken self-corrections, after 1 warm-up per mode). Physical shortcut key release to pasted text averaged 362 ms (363 ms median, 277–411 ms) for Plain Dictation on CPU and 503 ms (502 ms median, 358–674 ms) for Clean Dictation using Built-in Qwen3-4B Q4_K_M on Vulkan GPU (`0 MB` idle startup VRAM; cold first-use load ~4.3 s).
 - [Draftr v1.20.1 measurements, December 11, 2026](https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md) — Intel Core i5-14400F, 32 GB RAM, bundled CPU model, live preview on and AI cleanup off. Five synthetic English clips played through a virtual microphone in three rounds.
 - Median time from Right Ctrl release to final text was 34 ms (15–356 ms). The stopwatch released the key 350 ms after playback ended. Text reached the test box and the plain-text clipboard marker was restored in all 15 timed trials. One earlier warm-up timed out with another window in front.
 - Word error rate was 2.9% (21 edits in 717 scored words). All errors came from the technical prompt. Four clips contributed 239 reference words per round. The self-correction clip counted toward timing and delivery only.
