@@ -33,6 +33,7 @@ mod lantern_anim;
 mod lantern_style;
 mod local_llm;
 mod mark;
+mod matrix_polish;
 mod mcp;
 mod mechanics;
 mod media_duck;
@@ -205,6 +206,10 @@ fn main() -> eframe::Result<()> {
                 eprintln!("Could not create the isolated Lantern preview profile: {error}");
                 std::process::exit(1);
             })),
+            "--theme-preview" => opts.theme_preview = Some(new_lantern_preview_profile().unwrap_or_else(|error| {
+                eprintln!("Could not create the isolated theme preview profile: {error}");
+                std::process::exit(1);
+            })),
             "--dashboard-check" | "--ui-check" => {
                 let Some(directory) = args.next() else { return Ok(()) };
                 opts.ui_check = Some(PathBuf::from(directory));
@@ -225,6 +230,11 @@ fn main() -> eframe::Result<()> {
                 opts.demo_lantern = true;
             }
             "--theme" => opts.theme = args.next().and_then(|v| ThemeId::from_key(&v)),
+            "--lantern-style" => {
+                opts.lantern_style = args
+                    .next()
+                    .and_then(|v| crate::lantern_style::LanternStyle::from_id(&v));
+            }
             "--layout" => opts.layout = args.next().and_then(|v| LayoutId::from_key(&v)),
             "--page" => {
                 if let Some(v) = args.next() {
@@ -238,6 +248,7 @@ fn main() -> eframe::Result<()> {
             "--settings-section" => opts.settings_section = args.next(),
             "--dictation-only" => opts.dictation_only = Some(true),
             "--demo-recording" => opts.demo_recording = true,
+            "--demo-polishing" => opts.demo_polishing = true,
             "--demo-score-tooltip" => opts.demo_score_tooltip = true,
             other => {
                 if let Some(clean) = sanitize_deeplink_uri(other) {
@@ -314,7 +325,7 @@ fn main() -> eframe::Result<()> {
         settings.live_preview = true;
         settings.floating_card = true;
     }
-    let layout = if opts.screenshot.is_some() {
+    let layout = if opts.screenshot.is_some() || opts.theme_preview.is_some() {
         opts.layout.unwrap_or(LayoutId::Sidebar)
     } else if preview {
         opts.layout.unwrap_or(LayoutId::Desk)
@@ -323,8 +334,16 @@ fn main() -> eframe::Result<()> {
     };
     let size = if opts.lantern_preview.is_some() {
         [510.0, 350.0]
+    } else if opts.theme_preview.is_some() && layout != LayoutId::Compact {
+        [1080.0, 760.0]
     } else if opts.demo_lantern {
-        if opts.theme.unwrap_or(settings.theme).is_textured() {
+        if opts.demo_polishing {
+            if opts.theme.unwrap_or(settings.theme).is_textured() {
+                [lantern::WIDTH + 64.0, 276.0]
+            } else {
+                [lantern::WIDTH, 236.0]
+            }
+        } else if opts.theme.unwrap_or(settings.theme).is_textured() {
             [lantern::RECORDING_CARD_WIDTH + 64.0, lantern::RECORDING_CARD_HEIGHT + 64.0]
         } else {
             [lantern::RECORDING_CARD_WIDTH, lantern::RECORDING_CARD_HEIGHT]
@@ -344,18 +363,33 @@ fn main() -> eframe::Result<()> {
         layout.min_inner_size()
     };
 
+    let effective_theme = opts.theme.unwrap_or_else(|| {
+        if opts.theme_preview.is_some() {
+            ThemeId::PrismTrip
+        } else {
+            settings.theme
+        }
+    });
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if opts.lantern_preview.is_some() {
             "Draftr - Lantern Comparison"
+        } else if opts.theme_preview.is_some() {
+            "Draftr - Signature Themes & Matrix Clean Preview"
         } else if opts.hardware_trial.is_some() {
             "Draftr Trial"
         } else {
             "Draftr"
         })
-        .with_app_id(if opts.lantern_preview.is_some() { "draftr-lantern-preview" } else { "draftr" })
+        .with_app_id(if opts.lantern_preview.is_some() {
+            "draftr-lantern-preview"
+        } else if opts.theme_preview.is_some() {
+            "draftr-theme-preview"
+        } else {
+            "draftr"
+        })
         .with_inner_size(size)
         .with_min_inner_size(min_size)
-        .with_icon(mark::window_icon(opts.theme.unwrap_or(settings.theme)));
+        .with_icon(mark::window_icon(effective_theme));
     let start_minimized = !preview
         && opts.hardware_trial.is_none()
         && !is_fresh_install
@@ -365,7 +399,8 @@ fn main() -> eframe::Result<()> {
     if opts.hardware_trial.is_some() || start_minimized {
         viewport = viewport.with_active(false);
     }
-    if preview && opts.lantern_preview.is_none() {
+    let interactive_preview = opts.lantern_preview.is_some() || opts.theme_preview.is_some();
+    if preview && !interactive_preview {
         viewport = viewport.with_active(false);
         if opts.demo_lantern {
             viewport = viewport.with_decorations(false).with_resizable(false)
@@ -377,7 +412,6 @@ fn main() -> eframe::Result<()> {
         }
     }
     let native = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    let lantern_preview = opts.lantern_preview.is_some();
     let result = eframe::run_native(
         "Draftr",
         native,
@@ -394,7 +428,7 @@ fn main() -> eframe::Result<()> {
             &format!("Draftr could not start or run the desktop window: {err}"),
         );
     }
-    if lantern_preview && result.is_ok() {
+    if interactive_preview && result.is_ok() {
         // A crash report, if any, stays in the isolated directory.
         let _ = std::fs::remove_dir(&report_profile);
     }

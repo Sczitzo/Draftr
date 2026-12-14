@@ -93,6 +93,10 @@ pub struct VoiceAnimState {
 
     fourier_phase: f32,
     fourier_trail: VecDeque<[f32; 2]>,
+
+    prism_phase: f32,
+    prism_bloom: f32,
+    prism_vel: f32,
 }
 
 impl Default for VoiceAnimState {
@@ -132,6 +136,9 @@ impl Default for VoiceAnimState {
             phyllo_wave_phase: 0.0,
             fourier_phase: 0.0,
             fourier_trail: VecDeque::with_capacity(120),
+            prism_phase: 0.0,
+            prism_bloom: 0.25,
+            prism_vel: 0.0,
         }
     }
 }
@@ -188,6 +195,17 @@ impl VoiceAnimState {
                 }
             }
             LanternStyle::Fourier => self.step_fourier(energy, dt),
+            LanternStyle::LiquidPrism => {
+                let target_bloom = 0.22 + energy * 0.78;
+                step_spring(&mut self.prism_bloom, &mut self.prism_vel, target_bloom, 15.0, 0.70, dt);
+                self.prism_phase = (self.prism_phase + dt * (0.55 + energy * 2.15)) % TAU;
+                if !self.prism_phase.is_finite() {
+                    self.prism_phase = 0.0;
+                }
+                if !self.prism_bloom.is_finite() {
+                    self.prism_bloom = 0.25;
+                }
+            }
             LanternStyle::ClassicRing => {}
         }
     }
@@ -324,6 +342,9 @@ impl VoiceAnimState {
             }
             LanternStyle::Fourier => {
                 draw_fourier(painter, center, scale, self, energy, animated, pal);
+            }
+            LanternStyle::LiquidPrism => {
+                draw_liquid_prism(painter, center, scale, self, energy, t, animated, pal);
             }
             LanternStyle::ClassicRing => {
                 draw_classic_ring(painter, center, scale, energy, t, animated, pal);
@@ -748,6 +769,109 @@ fn draw_classic_ring(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_liquid_prism(
+    painter: &egui::Painter,
+    center: Pos2,
+    scale: f32,
+    state: &VoiceAnimState,
+    energy: f32,
+    t: f32,
+    animated: bool,
+    pal: &VoicePalette,
+) {
+    draw_badge_tile(painter, center, scale, pal, false);
+    let well_r = 35.0 * scale;
+    let is_hc = pal.tile_bg.r() <= 12
+        && pal.tile_bg.g() <= 12
+        && pal.tile_bg.b() <= 16
+        && pal.secondary == Color32::WHITE;
+    let well_fill = if is_hc {
+        pal.well_bg
+    } else {
+        Color32::from_rgb(10, 6, 24)
+    };
+    painter.circle_filled(center, well_r, well_fill);
+
+    let phase = if animated { state.prism_phase + t * 0.35 } else { 0.65 };
+    let bloom = if animated {
+        state.prism_bloom.clamp(0.15, 1.0)
+    } else {
+        0.55 + energy * 0.35
+    };
+
+    // Prismatic 1967 analog liquid-light spectrum (or monochrome high-contrast fallback)
+    let spectrum = if is_hc {
+        [pal.accent, pal.secondary, pal.accent, pal.secondary]
+    } else {
+        [
+            Color32::from_rgb(255, 92, 225), // Hot prism magenta
+            Color32::from_rgb(255, 190, 59), // Liquid solar gold
+            Color32::from_rgb(57, 243, 181), // Acid mint
+            Color32::from_rgb(71, 229, 255), // Electric cyan
+        ]
+    };
+
+    // Soft concentric liquid-oil aura rings inside the well
+    for (idx, &frac) in [0.92_f32, 0.68, 0.44].iter().enumerate() {
+        let col = spectrum[(idx + 3) % spectrum.len()];
+        painter.circle_filled(
+            center,
+            well_r * frac * (0.86 + bloom * 0.14),
+            with_alpha(col, if is_hc { 0.10 } else { 0.11 + idx as f32 * 0.03 }),
+        );
+    }
+
+    // Three counter-rotating 6-fold sacred-geometry oil-lamp rose mandalas
+    const STEPS: usize = 96;
+    for layer in 0..3 {
+        let dir = if layer % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+        let l_phase = phase * (0.8 + layer as f32 * 0.35) * dir + layer as f32 * 0.52;
+        let base_r = well_r * (0.86 - layer as f32 * 0.18) * (0.76 + bloom * 0.24);
+        let petals = if layer == 1 { 6.0_f32 } else { 3.0_f32 * (layer as f32 + 1.0) };
+        let col_a = spectrum[layer % spectrum.len()];
+        let col_b = spectrum[(layer + 1) % spectrum.len()];
+        let stroke_col = mix_color(col_a, col_b, 0.5 + 0.5 * (phase + layer as f32).sin());
+
+        let mut pts = Vec::with_capacity(STEPS + 1);
+        for i in 0..=STEPS {
+            let theta = (i as f32 / STEPS as f32) * TAU;
+            let wave = 0.66
+                + 0.24 * (petals * theta + l_phase).cos()
+                + 0.10 * (12.0 * theta - l_phase * 1.4).sin() * (0.5 + energy * 0.5);
+            let r = (base_r * wave).clamp(2.0 * scale, well_r - 1.5 * scale);
+            pts.push(center + vec2(theta.cos(), theta.sin()) * r);
+        }
+        // Subtle glow under-stroke + crisp luminous filament
+        painter.add(egui::Shape::line(
+            pts.clone(),
+            Stroke::new(3.2 * scale, with_alpha(stroke_col, 0.26)),
+        ));
+        painter.add(egui::Shape::line(
+            pts,
+            Stroke::new(1.45 * scale, with_alpha(stroke_col, 0.94)),
+        ));
+    }
+
+    // 12 orbiting liquid-light droplets expanding on speech peaks
+    for i in 0..12 {
+        let a = (i as f32 / 12.0) * TAU + phase * 0.65;
+        let orbit = well_r * (0.48 + 0.34 * ((a * 3.0 - phase * 1.7).sin() * 0.5 + 0.5)) * (0.78 + bloom * 0.22);
+        let p = center + vec2(a.cos(), a.sin()) * orbit.min(well_r - 3.0 * scale);
+        let col = spectrum[i % spectrum.len()];
+        let dot_r = (1.6 + energy * 1.35 + (i % 2) as f32 * 0.45) * scale;
+        painter.circle_filled(p, dot_r * 1.9, with_alpha(col, 0.24));
+        painter.circle_filled(p, dot_r, col);
+    }
+
+    // Luminous prism core jewel (guaranteed luminous over dark well even on light themes)
+    let core_col = mix_color(spectrum[0], spectrum[1], 0.5 + 0.5 * (phase * 1.5).sin());
+    let core_center = if is_hc { pal.secondary } else { Color32::from_rgb(248, 243, 255) };
+    painter.circle_filled(center, (5.5 + energy * 2.5) * scale, with_alpha(core_col, 0.38));
+    painter.circle_filled(center, (3.2 + energy * 1.4) * scale, core_center);
+    painter.circle_stroke(center, well_r, Stroke::new(1.2 * scale, with_alpha(spectrum[0], 0.65)));
+}
+
 /// Analytical damped harmonic oscillator (Ryan Juckett's formulation).
 /// Unconditionally stable for any frame delta.
 pub(crate) fn step_spring_with_snap(
@@ -851,6 +975,23 @@ mod tests {
             for g in &anim.chladni_grains {
                 assert!(g.x.is_finite() && g.y.is_finite() && g.x.hypot(g.y) <= 0.95);
             }
+        }
+    }
+
+    #[test]
+    fn liquid_prism_round_trips_and_stays_finite_under_extreme_inputs() {
+        assert_eq!(LanternStyle::from_id("liquid_prism"), Some(LanternStyle::LiquidPrism));
+        let mut anim = VoiceAnimState::default();
+        for i in 0..500 {
+            let energy = match i % 40 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => 9.0,
+                3 => 0.0,
+                _ => 0.75,
+            };
+            anim.step(LanternStyle::LiquidPrism, energy, 0.03, true);
+            assert!(anim.prism_phase.is_finite() && anim.prism_bloom.is_finite() && anim.prism_vel.is_finite());
         }
     }
 

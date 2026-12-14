@@ -1313,12 +1313,17 @@ fn ollama_chat_at_base_url(
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
             .ok_or("The local model check used the available time")?;
+        let effective_predict = if !include_think_false && is_reasoning_local_model(model) {
+            max_predict.max(1024)
+        } else {
+            max_predict
+        };
         let body = ollama_chat_payload(
             model,
             system,
             prompt,
             json_format.clone(),
-            max_predict,
+            effective_predict,
             stream,
             include_think_false,
         );

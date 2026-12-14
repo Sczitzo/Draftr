@@ -1890,10 +1890,10 @@ pub fn render_dictate(
         render_kept(ui, p, view, &mut dictate_ui.kept, actions);
     }
 
-    // Live provisional transcript box (shown while recording or in demo mode).
-    if recording {
+    // Live provisional / surgical Matrix-cipher polishing transcript box.
+    if recording || dictate_ui.polishing_active {
         ui.add_space(card_gap);
-        render_live_transcript(ui, p, view, actions);
+        render_live_transcript(ui, p, view, dictate_ui, actions);
     }
 
     if !view.settings.dictation_only {
@@ -2523,21 +2523,49 @@ fn render_live_transcript(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    dictate_ui: &DictateUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    let polishing = dictate_ui.polishing_active;
+    let card_title = if polishing {
+        "Local AI polishing · live cipher"
+    } else {
+        "Recording transcript · provisional"
+    };
     widgets::frame_titled(
         ui,
         p,
-        "Recording transcript · provisional",
+        card_title,
         None,
         true,
         |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Provisional. Final text is generated when you finish.")
-                        .size(12.0)
-                        .color(p.faint),
+                let (ico_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                let phase = if polishing {
+                    crate::matrix_polish::PolishVisualPhase::Polishing
+                } else {
+                    crate::matrix_polish::PolishVisualPhase::Listening
+                };
+                crate::matrix_polish::paint_polishing_icon(
+                    ui.painter(),
+                    ico_rect.center(),
+                    6.5,
+                    phase,
+                    view.time_secs,
+                    p.green,
+                    p.amber,
                 );
+                let hint = if polishing {
+                    "Polishing edited spans in place — pastes immediately when ready."
+                } else {
+                    "Provisional. Final text is generated when you finish."
+                };
+                let hint_col = if polishing {
+                    Palette::ensure_text_aa(p.amber, p.card_composite_bg(), p.fg)
+                } else {
+                    p.faint
+                };
+                ui.label(RichText::new(hint).size(12.0).color(hint_col));
                 if !view.snap.live_note.trim().is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(&view.snap.live_note).size(12.0).color(p.muted));
@@ -2547,7 +2575,7 @@ fn render_live_transcript(
             ui.add_space(8.0);
             Frame::default()
                 .fill(p.surface2)
-                .stroke(Stroke::new(1.0_f32, p.line_faint()))
+                .stroke(Stroke::new(1.0_f32, if polishing { p.amber } else { p.line_faint() }))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -2568,11 +2596,45 @@ fn render_live_transcript(
                             };
 
                             if let Some(text) = live_text {
+                                if polishing {
+                                    let amber_aa = Palette::ensure_text_aa(p.amber, p.surface2, p.fg);
+                                    let mut job = egui::text::LayoutJob::default();
+                                    let spans = crate::matrix_polish::build_surgical_spans(
+                                        text,
+                                        &dictate_ui.live_clean_stream,
+                                        view.time_secs,
+                                    );
+                                    for span in spans {
+                                        let fmt = if span.scrambling {
+                                            egui::TextFormat {
+                                                font_id: FontId::monospace(15.5),
+                                                color: amber_aa,
+                                                ..Default::default()
+                                            }
+                                        } else {
+                                            egui::TextFormat {
+                                                font_id: FontId::proportional(16.0),
+                                                color: p.fg,
+                                                ..Default::default()
+                                            }
+                                        };
+                                        job.append(&span.text, 0.0, fmt);
+                                    }
+                                    ui.add(egui::Label::new(job).wrap());
+                                } else {
+                                    ui.label(
+                                        RichText::new(text)
+                                            .size(16.0)
+                                            .line_height(Some(23.0))
+                                            .color(p.fg),
+                                    );
+                                }
+                            } else if polishing {
                                 ui.label(
-                                    RichText::new(text)
-                                        .size(16.0)
-                                        .line_height(Some(23.0))
-                                        .color(p.fg),
+                                    RichText::new("Polishing...")
+                                        .italics()
+                                        .size(15.0)
+                                        .color(p.muted),
                                 );
                             } else if !view.settings.live_preview {
                                 ui.label(

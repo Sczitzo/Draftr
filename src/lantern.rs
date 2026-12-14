@@ -258,6 +258,8 @@ pub struct State {
     hovered: bool,
     exclude_from_capture: bool,
     demo_mode: bool,
+    polishing: bool,
+    clean_stream: String,
     #[cfg(windows)]
     applied_capture_exclusion: Option<bool>,
     #[cfg(windows)]
@@ -283,6 +285,19 @@ impl State {
     /// Syncs Lantern colors and tactile finish with the active Textured Studio theme (`None` for classic warm stone).
     pub fn set_theme_palette(&mut self, palette: Option<crate::theme::Palette>) {
         self.theme_palette = palette;
+    }
+
+    /// Enables surgical Matrix-cipher polishing display on the Lantern while local AI cleanup streams.
+    pub fn set_polishing(&mut self, active: bool, clean_stream: &str) {
+        self.polishing = active;
+        if active {
+            if self.clean_stream != clean_stream {
+                self.clean_stream.clear();
+                self.clean_stream.push_str(clean_stream);
+            }
+        } else {
+            self.clean_stream.clear();
+        }
     }
 
     /// Returns true while the desktop cursor is positioned inside the floating Lantern window.
@@ -313,7 +328,7 @@ impl State {
     }
 
     pub fn repaint_delay(&self, recording: bool) -> Duration {
-        if recording || self.avoid.needs_fast_frame() {
+        if recording || self.polishing || self.avoid.needs_fast_frame() {
             Duration::from_millis(16)
         } else {
             Duration::from_millis(50)
@@ -350,6 +365,8 @@ impl State {
             let hovered = self.hovered;
             let exclude_from_capture = self.exclude_from_capture;
             let demo_mode = self.demo_mode;
+            let polishing = self.polishing;
+            let clean_stream = std::mem::take(&mut self.clean_stream);
             #[cfg(windows)]
             let applied_capture_exclusion = self.applied_capture_exclusion;
             *self = Self {
@@ -361,6 +378,8 @@ impl State {
                 hovered,
                 exclude_from_capture,
                 demo_mode,
+                polishing,
+                clean_stream,
                 #[cfg(windows)]
                 applied_capture_exclusion,
                 ..Self::default()
@@ -399,7 +418,7 @@ impl State {
         card: &Card<'_>,
         dodge: bool,
     ) {
-        self.set_recording_card(card.recording && !card.recovery);
+        self.set_recording_card(card.recording && !card.recovery && !self.polishing);
         if let Some(edge) = &mut self.recording_card {
             edge.set_dodge(dodge);
         }
@@ -468,7 +487,7 @@ impl State {
     pub fn size(&mut self, ctx: &egui::Context, work: egui::Vec2, card: &Card<'_>) -> egui::Vec2 {
         let width = WIDTH.min((work.x - MARGIN * 2.0).max(1.0));
         let available = (work.y - MARGIN * 2.0).max(1.0);
-        let header = if card.recording { HEADER } else { 0.0 };
+        let header = if card.recording || self.polishing { HEADER } else { 0.0 };
         let height = if card.text.is_empty() {
             (header + FOOTER).min(available)
         } else {
@@ -482,7 +501,7 @@ impl State {
             fitted_height(
                 text_height,
                 available,
-                if card.recording { self.height } else { 0.0 },
+                if card.recording || self.polishing { self.height } else { 0.0 },
                 header,
             )
         };
@@ -516,9 +535,43 @@ impl State {
             let dent = if demo || card.recovery || !card.recording { None } else { self.avoid.active_dent(rect) };
             let contour = draw_card_surface(&painter, rect, dent, &pal);
 
-            let header = if card.recording { HEADER } else { 0.0 };
+            let header = if card.recording || self.polishing { HEADER } else { 0.0 };
             let footer_top = rect.bottom() - FOOTER;
-            if card.recording {
+            if self.polishing {
+                let icon_center = rect.left_top() + vec2(14.0 + 26.0, 6.0 + 42.0);
+                let green = self.theme_palette.map_or(Color32::from_rgb(74, 222, 128), |tp| tp.green);
+                let amber = self.theme_palette.map_or(Color32::from_rgb(245, 178, 73), |tp| tp.amber);
+                let amber_aa = crate::theme::Palette::ensure_text_aa(amber, pal.bg, pal.text);
+                crate::matrix_polish::paint_polishing_icon(
+                    &painter,
+                    icon_center,
+                    15.0,
+                    crate::matrix_polish::PolishVisualPhase::Polishing,
+                    t,
+                    green,
+                    amber_aa,
+                );
+                let x = icon_center.x + 28.0;
+                let header_clip = Rect::from_min_max(
+                    pos2(x, rect.top()),
+                    pos2((rect.right() - 14.0).max(x), rect.top() + header),
+                );
+                let hp = painter.with_clip_rect(header_clip);
+                hp.text(
+                    pos2(x, icon_center.y - 6.0),
+                    Align2::LEFT_BOTTOM,
+                    "Polishing...",
+                    FontId::new(16.0, FontFamily::Name("humanist".into())),
+                    amber_aa,
+                );
+                hp.text(
+                    pos2(x, icon_center.y - 2.0),
+                    Align2::LEFT_TOP,
+                    "Local AI · pasting instantly when ready",
+                    FontId::proportional(13.0),
+                    pal.muted,
+                );
+            } else if card.recording {
                 let center = rect.left_top() + vec2(14.0 + 42.0, 6.0 + 42.0);
                 let voice_pal = pal.voice_palette(self.theme_palette, self.high_contrast);
                 self.anim.draw(
@@ -558,7 +611,31 @@ impl State {
                         .stick_to_bottom(!card.recovery)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(card.text).font(transcript_font()).color(pal.text)).wrap().selectable(false));
+                            if self.polishing {
+                                let amber = self.theme_palette.map_or(Color32::from_rgb(245, 178, 73), |tp| tp.amber);
+                                let amber_aa = crate::theme::Palette::ensure_text_aa(amber, pal.bg, pal.text);
+                                let mut job = egui::text::LayoutJob::default();
+                                let spans = crate::matrix_polish::build_surgical_spans(card.text, &self.clean_stream, t);
+                                for span in spans {
+                                    let fmt = if span.scrambling {
+                                        egui::TextFormat {
+                                            font_id: FontId::monospace(14.5),
+                                            color: amber_aa,
+                                            ..Default::default()
+                                        }
+                                    } else {
+                                        egui::TextFormat {
+                                            font_id: transcript_font(),
+                                            color: pal.text,
+                                            ..Default::default()
+                                        }
+                                    };
+                                    job.append(&span.text, 0.0, fmt);
+                                }
+                                ui.add(egui::Label::new(job).wrap().selectable(false));
+                            } else {
+                                ui.add(egui::Label::new(egui::RichText::new(card.text).font(transcript_font()).color(pal.text)).wrap().selectable(false));
+                            }
                         });
                 });
             }
