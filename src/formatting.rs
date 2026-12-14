@@ -3966,7 +3966,13 @@ pub(crate) fn prepare_dictation_for_delivery(
     excluded_lowercase_targets: &[String],
     resolve_restarted_schedules: bool,
 ) -> PreparedDictation {
-    let (after_self, self_count) = apply_self_corrections_counted(raw, resolve_restarted_schedules);
+    let vocab_protects_hesitation = !vocabulary.is_empty()
+        && crate::storage::vocab_words(vocabulary)
+            .iter()
+            .any(|w| VOCAL_FILLER.is_match(w));
+    let allow_hesitation = resolve_restarted_schedules && !vocab_protects_hesitation;
+    let (after_self, self_count) =
+        apply_self_corrections_counted_with_opts(raw, resolve_restarted_schedules, allow_hesitation);
     let self_corrected = self_count > 0;
     let (after_cmds, cmds_changed, discarded, cmd_count) = apply_spoken_commands(&after_self);
     if discarded {
@@ -4085,6 +4091,31 @@ static SELF_CORRECTION_PIVOT: LazyLock<Regex> = LazyLock::new(|| {
         r"(?P<ac>actually)\b",
         r")",
         r"(?P<after_sep>\s*,?\s*)"
+    ))
+    .unwrap()
+});
+
+static SELF_CORRECTION_PIVOT_CLEANUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)",
+        r"(?:",
+        r"(?P<sep_punct>\s*[,;—]\s*|\s+--?\s+|\s*\.\s+)",
+        r"(?P<hes_punct>(?:(?-i:(?:[Uu]h+|[Uu]m+|[Ee]rm+|[Hh]mm+))\b(?:\s*[,;—]\s*|\s+--?\s+|\s*\.\s+|\s+)){1,2})?",
+        r"|",
+        r"(?P<sep_ws>\s+)",
+        r"(?P<hes_ws>(?:(?-i:(?:uh+|um+|erm+|hmm+))\b(?:\s*[,;—]\s*|\s+--?\s+|\s*\.\s+|\s+)){1,2})?",
+        r")",
+        r"(?:",
+        r"(?P<amt>actually\s*,?\s*make\s+that)\b|",
+        r"(?P<mt>make\s+that)\b|",
+        r"(?P<nw>no\s*,?\s*wait)\b|",
+        r"(?P<wn>wait\s*,?\s*no)\b|",
+        r"(?P<sr>sorry\s*,)|",
+        r"(?P<im>i\s+mean)\b|",
+        r"(?P<ac>actually)\b",
+        r")",
+        r"(?P<after_sep>\s*,?\s*)",
+        r"(?P<after_hes>(?:(?-i:(?:[Uu]h+|[Uu]m+|[Ee]rm+|[Hh]mm+))\b(?:\s*,\s*|\s+)){1,2})?"
     ))
     .unwrap()
 });
@@ -4831,6 +4862,10 @@ fn find_sentence_start(text: &str, before_pos: usize) -> usize {
 }
 
 fn find_after_clause_end(text: &str, from: usize) -> usize {
+    find_after_clause_end_opts(text, from, false)
+}
+
+fn find_after_clause_end_opts(text: &str, from: usize, allow_hesitation: bool) -> usize {
     let slice = &text[from..];
     let mut end = slice.len();
 
@@ -4869,7 +4904,12 @@ fn find_after_clause_end(text: &str, from: usize) -> usize {
     }
 
     // Also stop before a subsequent self-correction pivot in the same clause.
-    if let Some(next_pivot) = SELF_CORRECTION_PIVOT.find(&slice[..end]) {
+    let pivot_re = if allow_hesitation {
+        &*SELF_CORRECTION_PIVOT_CLEANUP
+    } else {
+        &*SELF_CORRECTION_PIVOT
+    };
+    if let Some(next_pivot) = pivot_re.find(&slice[..end]) {
         end = next_pivot.start();
     }
 
@@ -4877,10 +4917,21 @@ fn find_after_clause_end(text: &str, from: usize) -> usize {
 }
 
 fn pivot_from_capture(text: &str, caps: &regex::Captures<'_>) -> Option<PivotMatch> {
-    let sep = caps.name("sep")?;
+    let sep = caps
+        .name("sep")
+        .or_else(|| caps.name("sep_punct"))
+        .or_else(|| caps.name("sep_ws"))?;
     let sep_str = sep.as_str();
-    let has_period_sep = sep_str.contains('.');
-    let has_comma_sep = sep_str.contains([',', ';', '—']) || sep_str.contains('-');
+    let hes_str = caps
+        .name("hes_punct")
+        .or_else(|| caps.name("hes_ws"))
+        .map_or("", |m| m.as_str());
+    let has_period_sep = sep_str.contains('.') || hes_str.contains('.');
+    let has_comma_sep = !has_period_sep
+        && (sep_str.contains([',', ';', '—'])
+            || sep_str.contains('-')
+            || hes_str.contains([',', ';', '—'])
+            || hes_str.contains('-'));
     let (kind, pivot_m) = if let Some(m) = caps.name("amt") {
         (PivotKind::ActuallyMakeThat, m)
     } else if let Some(m) = caps.name("mt") {
@@ -5003,7 +5054,10 @@ fn pivot_from_capture(text: &str, caps: &regex::Captures<'_>) -> Option<PivotMat
         }
     }
 
-    // Guard 6: Skip pivots inside quotes or inline code backticks.
+    // Guard 6: Skip pivots inside quotes, inline code backticks, or spanning quotes/brackets.
+    if contains_quote_or_bracket(&text[sep.start()..full.end()]) {
+        return None;
+    }
     let prefix = &text[..pivot_m.start()];
     if prefix.chars().filter(|&c| c == '`').count() % 2 == 1
         || prefix.chars().filter(|&c| c == '"').count() % 2 == 1
@@ -5101,6 +5155,28 @@ fn restarted_schedule<'a>(
 static UNCERTAIN_REPLACEMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:or|not|never|no|without|neither|either|both|also|too|unless|if|but|instead|rather|maybe|unsupported|impossible|required|is|are|was|were|will|would|could|should|cannot|can|does|did|won't|fails|failed|conflicts)\b|n['’]t\b").unwrap()
 });
+
+static UNCERTAIN_CONTINUATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:or|not|never|no|without|neither|either|both|also|too|unless|if|but|instead|rather|maybe|probably|cannot)\b|n['’]t\b").unwrap()
+});
+
+fn is_safe_trailing_continuation(text: &str, rem: &[SpanToken<'_>], after_end: usize) -> bool {
+    if rem.is_empty() {
+        return true;
+    }
+    let starter = rem[0].text.to_ascii_lowercase();
+    let min_len = if matches!(starter.as_str(), "so" | "because" | "since") {
+        3
+    } else if matches!(
+        starter.as_str(),
+        "for" | "with" | "to" | "before" | "after" | "until"
+    ) {
+        2
+    } else {
+        return false;
+    };
+    rem.len() >= min_len && !UNCERTAIN_CONTINUATION.is_match(&text[rem[0].start..after_end])
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ScheduleKind {
@@ -5381,14 +5457,28 @@ fn has_uncertain_trailing_clause(text: &str, after_end: usize) -> bool {
         {
             return true;
         }
-        // Walk any remaining comma/semicolon-separated clauses in the same sentence for '?'.
+        // Walk any remaining comma/semicolon-separated clauses in the same sentence so a
+        // filler clause like `, uh, or 5 PM` or `, um, maybe 5 PM` never hides trailing uncertainty.
         let mut cursor = clause_end;
         for _ in 0..8 {
             let Some(next_rest) = rest[cursor..].strip_prefix([',', ';', '—']) else {
                 break;
             };
             let step = find_after_clause_end(next_rest, 0);
-            if next_rest[step..].starts_with('?') {
+            let next_clause = &next_rest[..step];
+            let next_first = next_clause
+                .trim_start()
+                .split(|c: char| !c.is_alphabetic())
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if next_rest[step..].starts_with('?')
+                || matches!(
+                    next_first.as_str(),
+                    "or" | "not" | "also" | "too" | "either" | "unless"
+                )
+                || UNCERTAIN_REPLACEMENT.is_match(next_clause)
+            {
                 return true;
             }
             let prefix_len = rest[cursor..].len() - next_rest.len();
@@ -5569,6 +5659,7 @@ fn try_structured_cleanup_self_correction(
     after_end: usize,
     before_tokens: &[SpanToken<'_>],
     after_tokens: &[SpanToken<'_>],
+    allow_hesitation: bool,
 ) -> Option<String> {
     if text[pivot.repl_start..after_end].contains(['\r', '\n', '\u{2028}', '\u{2029}'])
         || contains_quote_or_bracket(&text[pivot.repl_start..after_end])
@@ -5608,32 +5699,45 @@ fn try_structured_cleanup_self_correction(
     }
 
     if let Some((_name_start_idx, old_name, old_sk)) = name_sched_match {
-        // Form A: Single-clause [lead_in?] + [new_name] + [new_sched]
+        // Form A: Single-clause [lead_in?] + [new_name] + [new_sched] + [safe continuation?]
         if !has_uncertain_trailing_clause(text, after_end) {
             let candidates: [Option<&[SpanToken<'_>]>; 2] = [
                 Some(after_tokens),
                 strip_correction_lead_in(after_tokens, false),
             ];
             for cand_after in candidates.into_iter().flatten() {
-                if cand_after.len() < 3
-                    || cand_after.len() > 10
-                    || UNCERTAIN_REPLACEMENT.is_match(&text[cand_after[0].start..after_end])
-                {
+                if cand_after.len() < 3 || cand_after.len() > 16 {
                     continue;
                 }
-                for split in (1..cand_after.len().min(4)).rev() {
-                    let new_name = &cand_after[..split];
-                    let new_sched = &cand_after[split..];
-                    if is_valid_name_span(new_name, false)
-                        && classify_schedule_span(new_sched)
-                            .is_some_and(|new_sk| schedules_compatible(old_sk, new_sk))
-                    {
-                        return Some(format!(
-                            "{}{}{}",
-                            &text[..old_name[0].start],
-                            &text[new_name[0].start..new_sched.last().unwrap().end],
-                            &text[after_end..],
-                        ));
+                for repl_end in (3..=cand_after.len().min(10)).rev() {
+                    let rem = &cand_after[repl_end..];
+                    if !is_safe_trailing_continuation(text, rem, after_end) {
+                        continue;
+                    }
+                    let prefix = &cand_after[..repl_end];
+                    let prefix_end_byte = prefix.last().unwrap().end;
+                    if UNCERTAIN_REPLACEMENT.is_match(&text[prefix[0].start..prefix_end_byte]) {
+                        continue;
+                    }
+                    for split in (1..prefix.len().min(4)).rev() {
+                        let new_name = &prefix[..split];
+                        let new_sched = &prefix[split..];
+                        if is_valid_name_span(new_name, false)
+                            && classify_schedule_span(new_sched)
+                                .is_some_and(|new_sk| schedules_compatible(old_sk, new_sk))
+                        {
+                            let tail_start = if rem.is_empty() {
+                                after_end
+                            } else {
+                                prefix_end_byte
+                            };
+                            return Some(format!(
+                                "{}{}{}",
+                                &text[..old_name[0].start],
+                                &text[new_name[0].start..prefix_end_byte],
+                                &text[tail_start..],
+                            ));
+                        }
                     }
                 }
             }
@@ -5675,7 +5779,7 @@ fn try_structured_cleanup_self_correction(
             && text[after_end..].starts_with(',')
         {
             let clause2_start = after_end + 1;
-            let clause2_end = find_after_clause_end(text, clause2_start);
+            let clause2_end = find_after_clause_end_opts(text, clause2_start, allow_hesitation);
             if !text[clause2_start..clause2_end].contains(['\r', '\n', '\u{2028}', '\u{2029}'])
                 && !contains_quote_or_bracket(&text[clause2_start..clause2_end])
                 && !text[clause2_end..].starts_with(['\r', '\n', '\u{2028}', '\u{2029}'])
@@ -5740,92 +5844,113 @@ fn try_structured_cleanup_self_correction(
         strip_correction_lead_in(after_tokens, false).map(|s| (s, true)),
     ];
     for (cand_after, used_lead_in) in candidates.into_iter().flatten() {
-        if cand_after.is_empty()
-            || cand_after.len() > 7
-            || UNCERTAIN_REPLACEMENT.is_match(&text[cand_after[0].start..after_end])
-        {
+        if cand_after.is_empty() || cand_after.len() > 16 {
             continue;
         }
         let max_target = before_tokens.len().min(7);
-        for target_len in (1..=max_target).rev() {
-            let target_start_idx = before_tokens.len() - target_len;
-            let target = &before_tokens[target_start_idx..];
-            if contains_quote_or_bracket(&text[target[0].start..pivot.sep_start])
-                || text[sent_start..target[0].start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| matches!(c, '"' | '“' | '`' | '(' | '[' | '{'))
-                || has_local_clause_negation(text, sent_start, target[0].start)
-            {
+        for repl_end in (1..=cand_after.len().min(7)).rev() {
+            let rem = &cand_after[repl_end..];
+            if !is_safe_trailing_continuation(text, rem, after_end) {
                 continue;
             }
-            let sched_match = match (classify_schedule_span(target), classify_schedule_span(cand_after)) {
-                (Some(tsk), Some(rsk)) => schedules_compatible(tsk, rsk),
-                _ => false,
-            };
-            let bare_time_after_at = target_start_idx > 0
-                && before_tokens[target_start_idx - 1].text.eq_ignore_ascii_case("at")
-                && is_time_span(target, true)
-                && is_time_span(cand_after, true);
-            let lead_in_typed_match = used_lead_in && {
-                let direct_typed = match (classify_span(target), classify_span(cand_after)) {
-                    (Some(SpanKind::ProperName), Some(SpanKind::ProperName)) => {
-                        is_valid_name_span(target, target_start_idx == 0)
-                            && is_valid_name_span(cand_after, false)
-                    }
-                    (Some(tk), Some(rk)) => tk == rk,
+            let prefix = &cand_after[..repl_end];
+            let prefix_end_byte = prefix.last().unwrap().end;
+            if UNCERTAIN_REPLACEMENT.is_match(&text[prefix[0].start..prefix_end_byte]) {
+                continue;
+            }
+            for target_len in (1..=max_target).rev() {
+                let target_start_idx = before_tokens.len() - target_len;
+                let target = &before_tokens[target_start_idx..];
+                if contains_quote_or_bracket(&text[target[0].start..pivot.sep_start])
+                    || text[sent_start..target[0].start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| matches!(c, '"' | '“' | '`' | '(' | '[' | '{'))
+                    || has_local_clause_negation(text, sent_start, target[0].start)
+                {
+                    continue;
+                }
+                let sched_match = match (classify_schedule_span(target), classify_schedule_span(prefix)) {
+                    (Some(tsk), Some(rsk)) => schedules_compatible(tsk, rsk),
                     _ => false,
                 };
-                let anchored_typed = target.len() >= 2
-                    && cand_after.len() >= 2
-                    && target[0].text.eq_ignore_ascii_case(cand_after[0].text)
-                    && matches!(
-                        target[0].text.to_ascii_lowercase().as_str(),
-                        "at" | "on" | "in" | "to" | "for" | "from" | "with" | "by"
-                    )
-                    && match (classify_span(&target[1..]), classify_span(&cand_after[1..])) {
+                let bare_time_after_at = target_start_idx > 0
+                    && before_tokens[target_start_idx - 1].text.eq_ignore_ascii_case("at")
+                    && is_time_span(target, true)
+                    && is_time_span(prefix, true);
+                let lead_in_typed_match = used_lead_in && rem.is_empty() && {
+                    let direct_typed = match (classify_span(target), classify_span(prefix)) {
                         (Some(SpanKind::ProperName), Some(SpanKind::ProperName)) => {
-                            is_valid_name_span(&target[1..], false)
-                                && is_valid_name_span(&cand_after[1..], false)
+                            is_valid_name_span(target, target_start_idx == 0)
+                                && is_valid_name_span(prefix, false)
                         }
                         (Some(tk), Some(rk)) => tk == rk,
                         _ => false,
                     };
-                direct_typed || anchored_typed
-            };
-            if sched_match || bare_time_after_at || lead_in_typed_match {
-                let target_start = target[0].start;
-                let mut replacement =
-                    text[cand_after[0].start..cand_after.last().unwrap().end].to_owned();
-                if target_start_idx == 0
-                    && text[target_start..]
-                        .chars()
-                        .next()
-                        .is_some_and(char::is_uppercase)
-                    && replacement
-                        .chars()
-                        .next()
-                        .is_some_and(char::is_lowercase)
-                {
-                    let mut chars = replacement.chars();
-                    if let Some(first) = chars.next() {
-                        replacement = format!("{}{}", first.to_uppercase(), chars.as_str());
+                    let anchored_typed = target.len() >= 2
+                        && prefix.len() >= 2
+                        && target[0].text.eq_ignore_ascii_case(prefix[0].text)
+                        && matches!(
+                            target[0].text.to_ascii_lowercase().as_str(),
+                            "at" | "on" | "in" | "to" | "for" | "from" | "with" | "by"
+                        )
+                        && match (classify_span(&target[1..]), classify_span(&prefix[1..])) {
+                            (Some(SpanKind::ProperName), Some(SpanKind::ProperName)) => {
+                                is_valid_name_span(&target[1..], false)
+                                    && is_valid_name_span(&prefix[1..], false)
+                            }
+                            (Some(tk), Some(rk)) => tk == rk,
+                            _ => false,
+                        };
+                    direct_typed || anchored_typed
+                };
+                if sched_match || bare_time_after_at || lead_in_typed_match {
+                    let target_start = target[0].start;
+                    let mut replacement = text[prefix[0].start..prefix_end_byte].to_owned();
+                    if target_start_idx == 0
+                        && text[target_start..]
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_uppercase)
+                        && replacement
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_lowercase)
+                    {
+                        let mut chars = replacement.chars();
+                        if let Some(first) = chars.next() {
+                            replacement = format!("{}{}", first.to_uppercase(), chars.as_str());
+                        }
                     }
+                    let tail_start = if rem.is_empty() {
+                        after_end
+                    } else {
+                        prefix_end_byte
+                    };
+                    return Some(format!(
+                        "{}{}{}",
+                        &text[..target_start],
+                        replacement,
+                        &text[tail_start..],
+                    ));
                 }
-                return Some(format!(
-                    "{}{}{}",
-                    &text[..target_start],
-                    replacement,
-                    &text[after_end..],
-                ));
             }
         }
     }
     None
 }
 
-fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) -> Option<String> {
-    for caps in SELF_CORRECTION_PIVOT.captures_iter(text) {
+fn try_apply_one_self_correction(
+    text: &str,
+    resolve_restarted_schedules: bool,
+    allow_hesitation: bool,
+) -> Option<String> {
+    let pivot_re = if allow_hesitation {
+        &*SELF_CORRECTION_PIVOT_CLEANUP
+    } else {
+        &*SELF_CORRECTION_PIVOT
+    };
+    for caps in pivot_re.captures_iter(text) {
         let Some(pivot) = pivot_from_capture(text, &caps) else {
             continue;
         };
@@ -5848,7 +5973,7 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
             continue;
         }
 
-        let after_end = find_after_clause_end(text, pivot.repl_start);
+        let after_end = find_after_clause_end_opts(text, pivot.repl_start, allow_hesitation);
         // Guard both the typed corrections and the single-word fallback.
         // A question or an alternative can leave the original value in play.
         let tail = &text[after_end..];
@@ -5858,7 +5983,27 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
         if let Some(rest) = tail.strip_prefix([',', ';', '—']) {
             let rest = rest.trim_start();
             let next = rest.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
-            if matches!(next.to_ascii_lowercase().as_str(), "or" | "not" | "also" | "too" | "either")
+            let mut next_uncertain = matches!(
+                next.to_ascii_lowercase().as_str(),
+                "or" | "not" | "also" | "too" | "either"
+            );
+            if !next_uncertain && VOCAL_FILLER.is_match(next) {
+                if let Some(after_hes_clause) = rest[next.len()..]
+                    .trim_start()
+                    .strip_prefix([',', ';', '—'])
+                {
+                    let second = after_hes_clause
+                        .trim_start()
+                        .split(|c: char| !c.is_alphabetic())
+                        .next()
+                        .unwrap_or_default();
+                    next_uncertain = matches!(
+                        second.to_ascii_lowercase().as_str(),
+                        "or" | "not" | "also" | "too" | "either"
+                    );
+                }
+            }
+            if next_uncertain
                 || rest.split(['.', '!', '\n', '\r']).next().is_some_and(|clause| clause.contains('?'))
             {
                 continue;
@@ -5924,6 +6069,7 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
                 after_end,
                 &before_tokens,
                 &after_tokens,
+                allow_hesitation,
             ) {
                 return Some(rewritten);
             }
@@ -5949,7 +6095,11 @@ fn try_apply_one_self_correction(text: &str, resolve_restarted_schedules: bool) 
             // If more words remain in the same clause after the replacement, only allow clean
             // adverbial/prepositional/conjunction continuations so we never splice a subject verb
             // clause (e.g. "4 PM, actually 3 PM works better" or "Alex, I mean Jordan knows").
-            if !repl_is_full_clause && !is_continuation_starter(after_tokens[repl_len].text) {
+            if !repl_is_full_clause
+                && (!is_continuation_starter(after_tokens[repl_len].text)
+                    || UNCERTAIN_CONTINUATION
+                        .is_match(&text[after_tokens[repl_len].start..after_end]))
+            {
                 continue;
             }
             for target_len in (1..=max_target).rev() {
@@ -6010,6 +6160,18 @@ static LETS_RESTART: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn apply_self_corrections_counted(raw: &str, resolve_restarted_schedules: bool) -> (String, u32) {
+    apply_self_corrections_counted_with_opts(
+        raw,
+        resolve_restarted_schedules,
+        resolve_restarted_schedules,
+    )
+}
+
+fn apply_self_corrections_counted_with_opts(
+    raw: &str,
+    resolve_restarted_schedules: bool,
+    allow_hesitation: bool,
+) -> (String, u32) {
     if raw.is_empty() || raw.len() > 2_000_000 {
         return (raw.to_owned(), 0);
     }
@@ -6025,7 +6187,11 @@ fn apply_self_corrections_counted(raw: &str, resolve_restarted_schedules: bool) 
         return (current, count);
     }
     for _ in 0..16 {
-        let Some(next) = try_apply_one_self_correction(&current, resolve_restarted_schedules) else {
+        let Some(next) = try_apply_one_self_correction(
+            &current,
+            resolve_restarted_schedules,
+            allow_hesitation,
+        ) else {
             break;
         };
         if next == current {
@@ -7539,6 +7705,114 @@ mod list_tests {
             Style::Tighten,
             &[],
         ));
+    }
+
+    #[test]
+    fn hesitation_fillers_and_trailing_purpose_clauses_in_self_corrections() {
+        for (raw, expected) in [
+            (
+                "Um, let's text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM. So everyone has the notes.",
+                "Um, let's text Sarah at 4 PM. So everyone has the notes.",
+            ),
+            (
+                "Um, let's text Jose at 3 PM — uh, actually, that's Sarah at 4 PM so everyone has the notes.",
+                "Um, let's text Sarah at 4 PM so everyone has the notes.",
+            ),
+            (
+                "Let's text Jose at 3 PM, uh, actually, uh, that's Sarah at 4 PM.",
+                "Let's text Sarah at 4 PM.",
+            ),
+            (
+                "Let's text Jose at 3 PM uh, actually, that's Sarah at 4 PM.",
+                "Let's text Sarah at 4 PM.",
+            ),
+            (
+                "I need to text Jose at 3 p.m. Uh, actually, that's Sarah at 4 p.m. So everyone is ready.",
+                "I need to text Sarah at 4 p.m. So everyone is ready.",
+            ),
+            (
+                "I need to text Jose at 3 p.m., uh, actually, that's Sarah at 4 p.m. so everyone is ready.",
+                "I need to text Sarah at 4 p.m. so everyone is ready.",
+            ),
+            (
+                "Let's meet Tuesday at 10 AM, um, make that Wednesday at 11 AM so we can prepare.",
+                "Let's meet Wednesday at 11 AM so we can prepare.",
+            ),
+            ("Call Ben. Um, sorry, call Priya.", "Call Priya."),
+            (
+                "Meet Tuesday, sorry, Wednesday, uh, actually Thursday.",
+                "Meet Thursday.",
+            ),
+            ("We visited UH, actually, make that Rice.", "We visited Rice."),
+            ("We visited Um, actually, make that Rice.", "We visited Rice."),
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(raw, true);
+            assert_eq!(corrected, expected, "raw={raw}");
+            assert!(count >= 1, "expected count >= 1 for raw={raw}");
+        }
+
+        // End-to-end prepare_dictation_for_delivery + filler strip + Tighten safety check.
+        let prep = prepare_dictation_for_delivery(
+            "Um, let's text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM. So everyone has the notes.",
+            "",
+            &[],
+            true,
+        );
+        assert!(prep.self_corrected);
+        assert_eq!(
+            strip_vocal_fillers(&prep.corrected, "").0,
+            "Let's text Sarah at 4 PM. So everyone has the notes."
+        );
+        assert!(prep.is_safe_output_for_style(
+            "Let's text Sarah at 4 PM so everyone has the notes.",
+            crate::storage::Style::Tighten,
+            &[],
+        ));
+
+        // Plain Dictation (cleanup == false) must preserve vocal fillers and avoid cleanup-only resolution.
+        let plain_raw = "Let's text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM.";
+        assert_eq!(
+            apply_self_corrections_counted(plain_raw, false),
+            (plain_raw.to_owned(), 0)
+        );
+
+        // Custom vocabulary explicitly protecting a hesitation (including elongated / multi-word forms) disables hesitation swallowing.
+        let vocab_prep = prepare_dictation_for_delivery(plain_raw, "uh", &[], true);
+        assert!(!vocab_prep.self_corrected);
+        let vocab_long = prepare_dictation_for_delivery(
+            "Let's text Jose at 3 PM. Uhhhh, actually, that's Sarah at 4 PM.",
+            "uhhhh",
+            &[],
+            true,
+        );
+        assert!(!vocab_long.self_corrected);
+
+        // Negative safety guards (hyphenated interjections, subject clauses, questions, alternatives, negation, newlines, parens, adversarial review counterexamples).
+        for untouched in [
+            "Uh-huh, actually, that's fine.",
+            "Actually, uh-huh, let's wait.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah is busy.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM so maybe wait?",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM or 5 PM.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM, uh, or 5 PM.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM, um, not 3 PM.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM, uh, maybe 5 PM.",
+            "Let's meet at 3 PM, actually, 4 PM to check with Jose but keep 3 PM open.",
+            "Let's meet Tuesday at 10 AM, um, make that Wednesday at 11 AM because if Sarah replies we keep Tuesday.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM because Sarah cannot make 4 PM.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM so no change to 3 PM.",
+            "We saw Jose. Actually, that's Sarah for you.",
+            "Ask Jose. Uh, actually, that's Sarah for sure.",
+            "Put it in the kitchen. Uh, actually, in the garage.",
+            "Turn left. Uh, actually, right.",
+            "Don't text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM.",
+            "Text Jose at 3 PM.\nUh, actually, that's Sarah at 4 PM.",
+            "Text Jose (uh, actually, that's Sarah) at 4 PM.",
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(untouched, true);
+            assert_eq!(corrected, untouched, "untouched={untouched}");
+            assert_eq!(count, 0, "expected count == 0 for untouched={untouched}");
+        }
     }
 
     #[test]

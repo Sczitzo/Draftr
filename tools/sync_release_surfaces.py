@@ -17,6 +17,7 @@ import tempfile
 
 TACO_DONATION_ID = "7UZT2UBJ6E9XG"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+GIF_MAGICS = (b"GIF87a", b"GIF89a")
 DEFAULT_FFMPEG = pathlib.Path(r"C:\Apps\FFmpeg\bin\ffmpeg.exe")
 _RUST_STR_RE = r'"((?:[^"\\]|\\.)*)"'
 
@@ -71,6 +72,16 @@ def validate_webp(path: pathlib.Path) -> int:
     if len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
         raise ValueError(f"{path} is not a valid WebP file")
     return len(data)
+
+
+def read_gif_dimensions(path: pathlib.Path) -> tuple[int, int]:
+    data = path.read_bytes()
+    if len(data) < 10 or data[:6] not in GIF_MAGICS:
+        raise ValueError(f"{path} is not a valid GIF file")
+    width, height = struct.unpack("<HH", data[6:10])
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{path} has non-positive GIF dimensions: {width}x{height}")
+    return width, height
 
 
 def parse_cargo_version(main_root: pathlib.Path) -> str:
@@ -213,6 +224,8 @@ def _check_local_media_files(
                 read_png_dimensions(target)
             elif suffix == ".webp":
                 validate_webp(target)
+            elif suffix == ".gif":
+                read_gif_dimensions(target)
         except ValueError as exc:
             errors.append(f"{label}: invalid media file '{rel}' ({exc})")
 

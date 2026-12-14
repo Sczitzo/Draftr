@@ -27,6 +27,10 @@ def make_webp() -> bytes:
     return b"RIFF" + struct.pack("<I", 12) + b"WEBP" + b"VP8 " + b"\x00\x00\x00\x00"
 
 
+def make_gif(width: int = 32, height: int = 24) -> bytes:
+    return b"GIF89a" + struct.pack("<HH", width, height) + b"\x00\x00\x00;"
+
+
 def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     main_root = root / "main"
     pages_root = root / "pages"
@@ -200,6 +204,44 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             bad_webp.write_bytes(b"RIFF\x00\x00\x00\x00AVI ")
             with self.assertRaises(ValueError):
                 srs.validate_webp(bad_webp)
+
+    def test_gif_validator_and_surface_media_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp)
+            ok_gif = p / "ok.gif"
+            ok_gif.write_bytes(make_gif(32, 24))
+            self.assertEqual(srs.read_gif_dimensions(ok_gif), (32, 24))
+
+            bad_gif = p / "bad.gif"
+            bad_gif.write_bytes(b"NOTGIF123456")
+            with self.assertRaises(ValueError):
+                srs.read_gif_dimensions(bad_gif)
+
+            zero_gif = p / "zero.gif"
+            zero_gif.write_bytes(make_gif(0, 24))
+            with self.assertRaises(ValueError):
+                srs.read_gif_dimensions(zero_gif)
+
+            main_root, pages_root, _ = build_valid_fixture(p / "fixture")
+            (main_root / "docs" / "images" / "readme" / "proof.gif").write_bytes(b"CORRUPT_GIF_DATA")
+            (pages_root / "images" / "proof.gif").write_bytes(b"CORRUPT_GIF_DATA")
+            readme = main_root / "README.md"
+            readme.write_text(
+                readme.read_text(encoding="utf-8") + "\n![Proof](docs/images/readme/proof.gif)\n",
+                encoding="utf-8",
+            )
+            index = pages_root / "index.html"
+            index.write_text(
+                index.read_text(encoding="utf-8").replace("</body>", '<img src="images/proof.gif" alt="Proof"></body>'),
+                encoding="utf-8",
+            )
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("README.md" in e and "proof.gif" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "proof.gif" in e for e in errors), errors)
+
+            (main_root / "docs" / "images" / "readme" / "proof.gif").write_bytes(make_gif(960, 540))
+            (pages_root / "images" / "proof.gif").write_bytes(make_gif(960, 540))
+            self.assertEqual(srs.verify_surfaces(main_root, pages_root=pages_root), [])
 
     def test_verify_passes_on_valid_fixture_and_allows_historical_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
