@@ -787,7 +787,6 @@ pub struct DraftrApp {
     theme_preview_active: bool,
     theme_preview_lantern: bool,
     theme_preview_polish_started: Option<Instant>,
-    pre_prism_lantern_style: Option<crate::lantern_style::LanternStyle>,
     demo_score_tooltip: bool,
     lantern: lantern::State,
     lantern_animation: bool,
@@ -818,6 +817,9 @@ impl DraftrApp {
             settings.checklist_dismissed = true;
         }
         if opts.theme_preview.is_some() {
+            if settings.lantern_style != crate::lantern_style::LanternStyle::LiquidPrism {
+                settings.pre_prism_lantern_style = Some(settings.lantern_style);
+            }
             settings.theme = ThemeId::PrismTrip;
             settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
             settings.layout = LayoutId::Sidebar;
@@ -826,10 +828,16 @@ impl DraftrApp {
         if let Some(t) = opts.theme {
             settings.theme = t;
             if t == ThemeId::PrismTrip && opts.lantern_style.is_none() {
+                if settings.lantern_style != crate::lantern_style::LanternStyle::LiquidPrism {
+                    settings.pre_prism_lantern_style = Some(settings.lantern_style);
+                }
                 settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
+            } else if t != ThemeId::PrismTrip {
+                settings.pre_prism_lantern_style = None;
             }
         }
         if let Some(ls) = opts.lantern_style {
+            settings.pre_prism_lantern_style = None;
             settings.lantern_style = ls;
         }
         if let Some(l) = opts.layout {
@@ -973,8 +981,8 @@ impl DraftrApp {
                 HistoryEntry {
                     when,
                     unix,
-                    raw: "Let's meet at 3 PM to review the native Rust UI across all 24 themes.".into(),
-                    cleaned: "Let's meet at 3 PM to review the native Rust UI across all 24 themes.".into(),
+                    raw: "Let's meet at 3 PM to review the native Rust UI across all 10 signature themes.".into(),
+                    cleaned: "Let's meet at 3 PM to review the native Rust UI across all 10 signature themes.".into(),
                     seconds: 3.8,
                     processing_secs: 0.3,
                     engine: "Parakeet".into(),
@@ -1473,7 +1481,6 @@ impl DraftrApp {
             theme_preview_active: opts.theme_preview.is_some(),
             theme_preview_lantern: false,
             theme_preview_polish_started: None,
-            pre_prism_lantern_style: None,
             demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern_state,
             lantern_animation: lantern::animations_enabled(),
@@ -6510,7 +6517,8 @@ impl DraftrApp {
                         if self.settings.lantern_style
                             != crate::lantern_style::LanternStyle::LiquidPrism
                         {
-                            self.pre_prism_lantern_style = Some(self.settings.lantern_style);
+                            self.settings.pre_prism_lantern_style =
+                                Some(self.settings.lantern_style);
                             self.settings.lantern_style =
                                 crate::lantern_style::LanternStyle::LiquidPrism;
                             self.lantern.set_style(self.settings.lantern_style);
@@ -6520,10 +6528,12 @@ impl DraftrApp {
                         && self.settings.lantern_style
                             == crate::lantern_style::LanternStyle::LiquidPrism
                     {
-                        if let Some(restored) = self.pre_prism_lantern_style.take() {
+                        if let Some(restored) = self.settings.pre_prism_lantern_style.take() {
                             self.settings.lantern_style = restored;
                             self.lantern.set_style(restored);
                         }
+                    } else if t != ThemeId::PrismTrip {
+                        self.settings.pre_prism_lantern_style = None;
                     }
                 }
                 UiAction::SetLayout(l) => self.settings.layout = l,
@@ -6533,7 +6543,7 @@ impl DraftrApp {
                     self.settings_ui.zoom_draft = None;
                 }
                 UiAction::SetLanternStyle(style) => {
-                    self.pre_prism_lantern_style = None;
+                    self.settings.pre_prism_lantern_style = None;
                     self.settings.lantern_style = style;
                     self.lantern.set_style(style);
                 }
@@ -15982,6 +15992,16 @@ impl DraftrApp {
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar, false, false, false),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Integrations, ThemeId::Obsidian, LayoutId::Sidebar, false, false, false),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact, false, false, false),
+            // All remaining curated v1.23+ signature GPU-motif themes across Desk, Sidebar & Compact 480x760
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::MidnightBeacon, LayoutId::Sidebar, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::KanagawaWave, LayoutId::Sidebar, false, false, false),
+            (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::RosePine, LayoutId::Desk, false, false, false),
+            (Page::Insights, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::MochaVelvet, LayoutId::Sidebar, false, false, false),
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::PrismTrip, LayoutId::Sidebar, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::PrismTrip, LayoutId::Compact, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::FlexokiPaper, LayoutId::Compact, false, false, false),
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::WoodcutParchment, LayoutId::Desk, false, false, false),
+            (Page::Tasks, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::RoseDawn, LayoutId::Compact, false, false, false),
             // Dictation Only at standard width (Desk 920x720)
             (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
             (Page::Dictionary, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
@@ -18442,7 +18462,6 @@ mod close_policy_tests {
             theme_preview_active: false,
             theme_preview_lantern: false,
             theme_preview_polish_started: None,
-            pre_prism_lantern_style: None,
             demo_score_tooltip: false,
             lantern: crate::lantern::State::default(),
             lantern_animation: false,
@@ -29958,6 +29977,156 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::RosePine)]);
         assert_eq!(app.settings.lantern_style, LanternStyle::Spirograph);
 
+        // Persisting while on PrismTrip survives an app restart and restores prior Lantern style.
+        let settings_path = path.join("settings.json");
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::AtelierObsidian)]);
+        app.handle_actions(&ctx, vec![UiAction::SetLanternStyle(LanternStyle::Fourier)]);
+        app.saved = crate::storage::Settings::default();
+        super::persist_settings_rmw_at(&settings_path, &mut app.settings, &mut app.saved).unwrap();
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::PrismTrip)]);
+        assert_eq!(app.settings.lantern_style, LanternStyle::LiquidPrism);
+        super::persist_settings_rmw_at(&settings_path, &mut app.settings, &mut app.saved).unwrap();
+
+        let reloaded_settings = crate::storage::load_settings_from_strict(&settings_path).unwrap();
+        let mut restarted = make_test_app_on_page(&path, Page::Dictate);
+        restarted.settings = reloaded_settings.clone();
+        restarted.saved = reloaded_settings;
+        restarted.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::WoodcutParchment)]);
+        assert_eq!(
+            restarted.settings.lantern_style,
+            LanternStyle::Fourier,
+            "Leaving PrismTrip after restart must restore the saved pre-Prism Lantern style"
+        );
+        super::persist_settings_rmw_at(&settings_path, &mut restarted.settings, &mut restarted.saved).unwrap();
+        let after_leave = crate::storage::load_settings_from_strict(&settings_path).unwrap();
+        assert_eq!(after_leave.lantern_style, LanternStyle::Fourier);
+        assert!(
+            after_leave.pre_prism_lantern_style.is_none(),
+            "pre_prism_lantern_style must clear on disk after restoring prior Lantern style"
+        );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn compact_home_live_polishing_header_never_overlaps_formatting_note() {
+        use super::Page;
+        use crate::theme::{LayoutId, ThemeId};
+        use eframe::egui;
+
+        fn gather_text_rects(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                        t.galley.text().to_owned(),
+                    ));
+                }
+                egui::Shape::Vec(items) => {
+                    for s in items {
+                        gather_text_rects(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let path = test_profile("compact-home-polishing-no-overlap");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        app.settings.layout = LayoutId::Compact;
+        app.settings.theme = ThemeId::FlexokiPaper;
+        app.settings.live_preview = true;
+        app.tour_state.skip();
+        app.snap.phase = crate::engine::Phase::Working;
+        app.snap.live_text = "Um we should actually clean up the uh theme list and paste fast.".into();
+        app.snap.live_note = "Formatting".into();
+        app.dictate_ui.polishing_active = true;
+        app.dictate_ui.live_clean_stream = "We should clean up the".into();
+
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let p = app.settings.theme.palette();
+        crate::theme::apply(&ctx, &p, app.settings.zoom);
+        let mut out = egui::FullOutput::default();
+        for i in 0..3 {
+            out = ctx.run(
+                egui::RawInput {
+                    time: Some(1.0 + i as f64 * 0.1),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+        }
+
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            gather_text_rects(&clipped.shape, &mut texts);
+        }
+        let hint_rect = texts
+            .iter()
+            .find(|(_, s)| s.contains("Polishing edited spans"))
+            .map(|(r, _)| *r)
+            .unwrap_or_else(|| panic!("Expected polishing hint text in Compact Home: {texts:?}"));
+        let note_rect = texts
+            .iter()
+            .find(|(_, s)| s == "Formatting")
+            .map(|(r, _)| *r)
+            .unwrap_or_else(|| panic!("Expected Formatting note text in Compact Home: {texts:?}"));
+
+        assert!(
+            !hint_rect.intersects(note_rect)
+                && hint_rect.right() + 4.0 <= note_rect.left()
+                && note_rect.right() <= 462.0,
+            "Compact Home polishing hint ({hint_rect:?}) overlapped or pushed Formatting badge ({note_rect:?}) out of 480px card"
+        );
+
+        // Also verify long 80-char recipe name at max zoom (1.60) stacks cleanly without overlap or overflow.
+        let long_recipe = "Executive Client Summary — Formal Bullet Points With Action Items And Deadlines!";
+        app.settings.zoom = 1.60;
+        app.snap.live_note = long_recipe.into();
+        let zoom_ctx = egui::Context::default();
+        super::install_fonts(&zoom_ctx);
+        crate::theme::apply(&zoom_ctx, &p, app.settings.zoom);
+        let mut z_out = egui::FullOutput::default();
+        for i in 0..3 {
+            z_out = zoom_ctx.run(
+                egui::RawInput {
+                    time: Some(2.0 + i as f64 * 0.1),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+        }
+        let mut z_texts = Vec::new();
+        for clipped in &z_out.shapes {
+            gather_text_rects(&clipped.shape, &mut z_texts);
+        }
+        let z_hint = z_texts
+            .iter()
+            .find(|(_, s)| s.contains("Polishing edited spans"))
+            .map(|(r, _)| *r)
+            .expect("Expected polishing hint at zoom 1.60");
+        let z_note = z_texts
+            .iter()
+            .find(|(_, s)| s.contains("Executive Client Summary"))
+            .map(|(r, _)| *r)
+            .expect("Expected stacked long recipe note at zoom 1.60");
+        assert!(
+            !z_hint.intersects(z_note) && z_note.right() <= 462.0,
+            "Long recipe note ({z_note:?}) overlapped hint ({z_hint:?}) or overflowed 480px card at zoom 1.60"
+        );
         remove_test_profile(&path);
     }
 }

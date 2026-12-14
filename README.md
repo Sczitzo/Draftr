@@ -272,7 +272,7 @@ Open **Settings → Integrations** to copy one-click MCP configurations for **Cl
 
 Choose from **10 WCAG AA-verified themes** in **Settings → Appearance** (`Atelier obsidian`, `Midnight beacon`, `Kanagawa wave`, `Rosé pine`, `Mocha velvet`, the psychedelic `Prism trip` paired with the new **Kaleidoscope Liquid Light** Lantern, `Flexoki paper`, `Woodcut parchment`, `Rosé dawn`, and `High contrast`; saved classic palettes remain supported) across 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **Settings → General**.
 
-![Animated showcase wiping smoothly across Classic blueprint, Blueprint paper, CAD slate, Vellum graph, Warm charcoal, and High contrast themes.](docs/images/readme/themes-showcase.gif)
+![Animated showcase wiping smoothly across Atelier obsidian, Midnight beacon, Kanagawa wave, Rosé pine, Prism trip, Flexoki paper, Woodcut parchment, and High contrast signature themes.](docs/images/readme/themes-showcase.gif)
 
 ![Settings Appearance screen displaying all 10 curated signature color scheme jewels and the Writer's desk, Sidebar, and Compact layout selectors.](docs/images/readme/appearance.png)
 

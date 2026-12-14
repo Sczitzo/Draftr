@@ -2539,7 +2539,32 @@ fn render_live_transcript(
         None,
         true,
         |ui| {
-            ui.horizontal(|ui| {
+            let live_note_clean: String = view
+                .snap
+                .live_note
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let has_note = !live_note_clean.is_empty();
+            let note_galley = has_note.then(|| {
+                ui.painter().layout_no_wrap(
+                    live_note_clean.clone(),
+                    FontId::proportional(12.0),
+                    p.muted,
+                )
+            });
+            let note_w = note_galley.as_ref().map_or(0.0, |g| g.size().x);
+            let amber_aa = Palette::ensure_text_aa(p.amber, p.card_composite_bg(), p.fg);
+            let row_left = ui.cursor().left();
+            let row_top = ui.cursor().top();
+            let row_w = ui.available_width();
+            let row_right = row_left + row_w;
+            let inline_note_fits = has_note
+                && note_w <= (row_w * 0.40).max(72.0)
+                && (row_w - 24.0 - (note_w + 14.0)) >= 120.0;
+            let mut hint_bottom = row_top;
+            ui.horizontal_top(|ui| {
+                ui.set_max_width(row_w);
                 let (ico_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                 let phase = if polishing {
                     crate::matrix_polish::PolishVisualPhase::Polishing
@@ -2553,25 +2578,41 @@ fn render_live_transcript(
                     phase,
                     view.time_secs,
                     p.green,
-                    p.amber,
+                    amber_aa,
                 );
                 let hint = if polishing {
                     "Polishing edited spans in place — pastes immediately when ready."
                 } else {
                     "Provisional. Final text is generated when you finish."
                 };
-                let hint_col = if polishing {
-                    Palette::ensure_text_aa(p.amber, p.card_composite_bg(), p.fg)
-                } else {
-                    p.faint
-                };
-                ui.label(RichText::new(hint).size(12.0).color(hint_col));
-                if !view.snap.live_note.trim().is_empty() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(&view.snap.live_note).size(12.0).color(p.muted));
-                    });
-                }
+                let hint_col = if polishing { amber_aa } else { p.faint };
+                let note_reserve = if inline_note_fits { note_w + 14.0 } else { 0.0 };
+                let hint_w = (row_right - ui.cursor().left() - note_reserve).max(80.0);
+                let resp = ui.allocate_ui_with_layout(
+                    vec2(hint_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(hint_w);
+                        ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(hint_col)).wrap());
+                    },
+                );
+                hint_bottom = resp.response.rect.bottom();
             });
+            if inline_note_fits {
+                if let Some(galley) = note_galley {
+                    let note_x = (row_right - galley.size().x).max(row_left);
+                    let note_clip = Rect::from_min_max(
+                        pos2(row_left, row_top - 2.0),
+                        pos2(row_right, hint_bottom.max(row_top + galley.size().y) + 2.0),
+                    );
+                    ui.painter()
+                        .with_clip_rect(note_clip)
+                        .galley(pos2(note_x, row_top), galley, p.muted);
+                }
+            } else if has_note {
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(&live_note_clean).size(12.0).color(p.muted)).wrap());
+            }
             ui.add_space(8.0);
             Frame::default()
                 .fill(p.surface2)
