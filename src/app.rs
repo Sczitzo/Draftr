@@ -24343,6 +24343,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.updates", "insights.history"]);
+        let v1221 = crate::tour::release_tour_steps("1.22.1").unwrap();
+        assert_eq!(v1221.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.updates", "insights.history"]);
         let v1220 = crate::tour::release_tour_steps("1.22.0").unwrap();
         assert_eq!(v1220.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.updates", "insights.history"]);
@@ -24590,6 +24593,20 @@ mod close_policy_tests {
         assert!(page.iter().any(|(_, t)| t == "Play demo"));
         let _ = click_at(&mut app, click_pos(&page, "Update library"));
         assert!(app.updates.browsing);
+        let _ = render(&mut app);
+        // Scroll the Update library list so archived v1.19.0 sits inside the visible viewport.
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(460.0, 380.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -320.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }, |ctx| { let _ = app.render_shell(ctx, &p); });
         let rows = render(&mut app);
         let old = rows.iter().find(|(_,t)| t.starts_with("v1.19.0 ")).unwrap();
         let _ = click_at(&mut app, old.0 + vec2(15.0, 6.0));

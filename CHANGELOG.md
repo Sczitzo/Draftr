@@ -4,6 +4,14 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.22.2] - 2026-12-13
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.2) · 729 MB ZIP · 818 MB extracted
+
+### Fixed
+
+- Resolve natural spoken self-corrections even when preceded by a hesitation filler such as *"Uh, actually, that's Sarah at 4 PM"* or followed by a trailing purpose clause such as *"so everyone has the notes"*, while leaving custom dictionary terms, plain dictation, and uncertain clauses (`or`, `maybe`, `but`, `unless`) untouched.
+
 ## [1.22.1] - 2026-12-13
 
 [Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.1) · 729 MB ZIP · 819 MB extracted

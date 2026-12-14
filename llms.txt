@@ -1,11 +1,11 @@
 # Draftr
 
-> Draftr v1.22.1 is a free, MIT-licensed Windows 10 and 11 (x64) app for offline voice typing, file transcription and meeting notes without a bot. It uses a native Rust interface and a bundled English Parakeet 0.6B speech model on the CPU. English dictation needs no account, dedicated GPU or cloud service.
+> Draftr v1.22.2 is a free, MIT-licensed Windows 10 and 11 (x64) app for offline voice typing, file transcription and meeting notes without a bot. It uses a native Rust interface and a bundled English Parakeet 0.6B speech model on the CPU. English dictation needs no account, dedicated GPU or cloud service.
 
 ## Windows download
 
-- [Draftr v1.22.1 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.1) — Download Draftr-v1.22.1-windows-x64.zip (729 MB). Extract all 25 files (819 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together. Normal in-app updates download only the updated executables (~30 MB) and reuse the local English speech model.
-- The extracted folder includes the 731.4 MB speech model, 26.7 MB desktop app, 3.7 MB command-line tool and 56.8 MB of supporting files. Optional AI cleanup models add about 2.0–6.6 GB each.
+- [Draftr v1.22.2 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.2) — Download Draftr-v1.22.2-windows-x64.zip (729 MB). Extract all 25 files (818 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together. Normal in-app updates download only the updated executables (~30 MB) and reuse the local English speech model.
+- The extracted folder includes the 731.4 MB speech model, 26.3 MB desktop app, 3.7 MB command-line tool and 56.8 MB of supporting files. Optional AI cleanup models add about 2.0–6.6 GB each.
 - [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) — The Microsoft Defender review and separate offline scan from December 10 apply only to v1.18.0. The v1.15.0 warning remains in place.
 
 ## Windows 11 benchmarks
