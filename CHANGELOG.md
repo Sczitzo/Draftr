@@ -4,6 +4,15 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.22.1] - 2026-12-13
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.1) · 729 MB ZIP · 819 MB extracted
+
+### Fixed
+
+- Stop Draftr from crashing when clicking **To Writing** (or **Edit a copy** from Recent or History) and during view switches or modal transitions while Windows accessibility tools or UI Automation are active (closes [#2](https://github.com/Sczitzo/Draftr/issues/2)).
+- Defer unrendered keyboard focus requests cleanly across root and floating viewports so the Rewrite text editor receives focus safely on repeat opens without panicking AccessKit.
+
 ## [1.22.0] - 2026-12-13
 
 [Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.0) · 729 MB ZIP · 818 MB extracted

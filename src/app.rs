@@ -24343,6 +24343,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.updates", "insights.history"]);
+        let v1220 = crate::tour::release_tour_steps("1.22.0").unwrap();
+        assert_eq!(v1220.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.updates", "insights.history"]);
         let v1210 = crate::tour::release_tour_steps("1.21.0").unwrap();
         assert_eq!(v1210.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.dictation_keys", "scratchpad.dictate"]);

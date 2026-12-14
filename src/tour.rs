@@ -405,6 +405,27 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_22_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1221-updates",
+        target_id: "settings.updates",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Updates keep your local model",
+        body: "Check for updates here. Normal in-app updates download the updated executables (~30 MB) and reuse your installed English speech model.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1221-history",
+        target_id: "insights.history",
+        page: Page::Insights,
+        settings_section: None,
+        title: "Reliable To Writing from History",
+        body: "Choose To Writing on any past dictation to edit a copy in Writing with Undo kept separate and Windows Accessibility focus preserved.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_22_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1220-updates",
@@ -535,6 +556,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.22.1" => Some(RELEASE_1_22_1_TOUR_STEPS),
         "1.22.0" => Some(RELEASE_1_22_0_TOUR_STEPS),
         "1.21.0" => Some(RELEASE_1_21_0_TOUR_STEPS),
         "1.20.2" => Some(RELEASE_1_20_2_TOUR_STEPS),
