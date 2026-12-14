@@ -694,7 +694,7 @@ Preserve exact names, numbers, dates, and technical terms as spoken. \
 Return ONLY a single raw JSON object (no markdown fences, no commentary) with exact keys: \
 \"title\" (a concise 3-8 word meeting title), \
 \"summary\" (a clear 2-5 sentence overview of the main topics and decisions), and \
-\"action_items\" (an array of concrete follow-up strings including owner or deadline if stated, or [] if none were stated).";
+\"action_items\" (an array of concrete future tasks, promises to act, or agreed requests stated in <transcript>, written in concise imperative or third-person form with owner and deadline if stated — include them even if already mentioned in \"summary\"; if the transcript only reports completed past work, decisions not to act / \"do not\" instructions, or undecided questions with no future tasks, return []).";
 
 /// System prompt for local or user-selected meeting summarization.
 pub fn meeting_summary_system_prompt() -> &'static str {
@@ -921,67 +921,166 @@ fn extract_clean_string(val: Option<&Value>) -> String {
     }
 }
 
-fn extract_action_items(val: Option<&Value>) -> Vec<String> {
-    match val {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| match item {
-                Value::String(s) => {
-                    let t = s.trim();
-                    (!t.is_empty()).then(|| t.to_string())
-                }
-                Value::Object(map) => format_action_item_object(map),
-                _ => None,
-            })
-            .collect(),
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                Vec::new()
-            } else {
-                vec![t.to_string()]
-            }
-        }
-        _ => Vec::new(),
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
     }
 }
 
+fn is_placeholder_meta(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let core = lower.trim_end_matches('.');
+    matches!(
+        core,
+        "" | "none" | "n/a" | "na" | "nil" | "null" | "-" | "--" | "—" | "tbd" | "unknown" | "unassigned"
+    )
+}
+
+fn clean_action_item_text(raw: &str) -> Option<String> {
+    let cleaned = strip_transcript_tags(raw);
+    let mut s = cleaned.trim();
+    while let Some(rest) = strip_ascii_prefix_ignore_case(s, "action items:")
+        .or_else(|| s.strip_prefix("- [ ]"))
+        .or_else(|| s.strip_prefix("- [x]"))
+        .or_else(|| s.strip_prefix("- [X]"))
+        .or_else(|| s.strip_prefix("* [ ]"))
+        .or_else(|| s.strip_prefix("* [x]"))
+        .or_else(|| s.strip_prefix("* [X]"))
+        .or_else(|| s.strip_prefix("[ ]"))
+        .or_else(|| s.strip_prefix("[x]"))
+        .or_else(|| s.strip_prefix("[X]"))
+        .or_else(|| s.strip_prefix("- "))
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        s = rest.trim();
+    }
+    if s.is_empty() || matches!(s, "-" | "--" | "—" | "*" | "•" | ":") {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let trimmed_punct = lower.trim_end_matches('.');
+    if matches!(
+        trimmed_punct,
+        "none"
+            | "none stated"
+            | "none mentioned"
+            | "n/a"
+            | "na"
+            | "nil"
+            | "null"
+            | "[]"
+            | "no action items"
+            | "no action items stated"
+            | "no action items were stated"
+            | "no action items mentioned"
+            | "no tasks"
+            | "no follow-ups"
+            | "no follow ups"
+    ) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn push_cleaned_action_item(
+    out: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+    raw: &str,
+) {
+    if let Some(item) = clean_action_item_text(raw) {
+        let key = item.to_lowercase();
+        if seen.insert(key) {
+            out.push(item);
+        }
+    }
+}
+
+fn has_bullet_continuation_line(s: &str) -> bool {
+    s.lines().skip(1).any(|line| {
+        let t = line.trim_start();
+        t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ")
+    })
+}
+
+fn extract_action_items(val: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    match val {
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(s) => {
+                        let unwrapped = strip_transcript_tags(s);
+                        if unwrapped.contains('\n') && has_bullet_continuation_line(&unwrapped) {
+                            for line in unwrapped.lines() {
+                                push_cleaned_action_item(&mut out, &mut seen, line);
+                            }
+                        } else {
+                            push_cleaned_action_item(&mut out, &mut seen, &unwrapped);
+                        }
+                    }
+                    Value::Object(map) => {
+                        if let Some(formatted) = format_action_item_object(map) {
+                            push_cleaned_action_item(&mut out, &mut seen, &formatted);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            let unwrapped = strip_transcript_tags(s);
+            for line in unwrapped.lines() {
+                push_cleaned_action_item(&mut out, &mut seen, line);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn format_action_item_object(map: &serde_json::Map<String, Value>) -> Option<String> {
-    let task = ["task", "item", "text", "description", "action"]
+    let raw_task = ["task", "item", "text", "description", "action"]
         .iter()
-        .find_map(|k| map.get(*k).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .find_map(|k| map.get(*k).and_then(Value::as_str))?;
+    let task = clean_action_item_text(raw_task)?;
 
     let owner = ["owner", "assignee"]
         .iter()
         .find_map(|k| map.get(*k).and_then(Value::as_str))
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !is_placeholder_meta(s));
 
     let deadline = ["deadline", "due", "due_date"]
         .iter()
         .find_map(|k| map.get(*k).and_then(Value::as_str))
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !is_placeholder_meta(s));
 
     let mut meta = Vec::with_capacity(2);
     if let Some(owner) = owner {
-        if !contains_case_insensitive_phrase(task, owner) {
+        if !contains_case_insensitive_phrase(&task, owner) {
             meta.push(owner.to_string());
         }
     }
     if let Some(deadline) = deadline {
         let core = strip_deadline_prefix(deadline);
-        if !contains_case_insensitive_phrase(task, deadline)
-            && !contains_case_insensitive_phrase(task, core)
+        if !is_placeholder_meta(core)
+            && !contains_case_insensitive_phrase(&task, deadline)
+            && !contains_case_insensitive_phrase(&task, core)
         {
             meta.push(format!("due {core}"));
         }
     }
 
     if meta.is_empty() {
-        Some(task.to_string())
+        Some(task)
     } else {
         Some(format!("{task} ({})", meta.join(", ")))
     }
@@ -2171,6 +2270,84 @@ mod tests {
         assert!(sys.contains("System audio:"));
         assert!(sys.contains("NOT person names"));
         assert!(sys.contains("action-item owner"));
+    }
+
+    #[test]
+    fn extract_action_items_strips_bullets_splits_multiline_and_ignores_none_placeholders() {
+        for placeholder in [
+            r#"{"title":"Sync","summary":"All caught up.","action_items":"None"}"#,
+            r#"{"title":"Sync","summary":"All caught up.","action_items":"N/A"}"#,
+            r#"{"title":"Sync","summary":"All caught up.","action_items":"No action items."}"#,
+            r#"{"title":"Sync","summary":"All caught up.","action_items":"No action items were stated."}"#,
+            r#"{"title":"Sync","summary":"All caught up.","action_items":"Action items: none"}"#,
+            r#"{"title":"Sync","summary":"All caught up.","action_items":"[]"}"#,
+            r#"{"title":"Sync","summary":"All caught up.","action_items":["None","N/A","no tasks","- ","- [ ] ","-","*","•","Action items:"]}"#,
+            r#"{"title":"Sync","summary":"All caught up.","action_items":[{"task":"None","owner":"N/A","deadline":"N/A"},{"task":"- [ ] ","owner":"Alice"}]}"#,
+        ] {
+            let (_, _, items) = parse_meeting_summary(placeholder).unwrap();
+            assert!(
+                items.is_empty(),
+                "placeholder should produce empty action_items, got {items:?} for {placeholder}"
+            );
+        }
+
+        let multiline = r#"{"title":"Exhibit","summary":"Opening Friday.","action_items":"Action items:\n- [ ] Robin to send invitations today\n- \n- [ ]Keep the blue poster for the entrance"}"#;
+        let (_, _, items) = parse_meeting_summary(multiline).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                "Robin to send invitations today",
+                "Keep the blue poster for the entrance",
+            ]
+        );
+
+        let wrapped_multiline = r#"{"title":"Exhibit","summary":"Opening Friday.","action_items":"<transcript>\n- Send invites\n</transcript>"}"#;
+        let (_, _, items) = parse_meeting_summary(wrapped_multiline).unwrap();
+        assert_eq!(items, vec!["Send invites"]);
+
+        let array_multiline = r#"{"title":"Exhibit","summary":"Opening Friday.","action_items":["- Task A\n- Task B","Task C\nwith details"]}"#;
+        let (_, _, items) = parse_meeting_summary(array_multiline).unwrap();
+        assert_eq!(items, vec!["Task A", "Task B", "Task C\nwith details"]);
+
+        let bulleted_and_duped = r#"{"title":"Exhibit","summary":"Opening Friday.","action_items":["- [ ] Send invitations","* Update poster","• Review CAFÉ menu","send invitations","review café menu","- [x] 2026-12-18 launch check",{"task":"Check entrance","owner":"N/A","deadline":"TBD"}]}"#;
+        let (_, _, items) = parse_meeting_summary(bulleted_and_duped).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                "Send invitations",
+                "Update poster",
+                "Review CAFÉ menu",
+                "2026-12-18 launch check",
+                "Check entrance",
+            ]
+        );
+
+        let single_str = r#"{"title":"Ops","summary":"Checked alerts.","action_items":"Rotate API key"}"#;
+        let (_, _, items) = parse_meeting_summary(single_str).unwrap();
+        assert_eq!(items, vec!["Rotate API key"]);
+    }
+
+    #[test]
+    fn meeting_summary_prompts_require_commitments_in_action_items_and_guard_speaker_labels() {
+        let sys = meeting_summary_system_prompt();
+        assert!(sys.contains("Speaker <N>"));
+        assert!(
+            sys.contains("promises to act") || sys.contains("commitments"),
+            "system prompt must explicitly cover stated commitments/promises: {sys}"
+        );
+        assert!(
+            sys.contains("even if") && sys.contains("\"summary\""),
+            "system prompt must require commitments in action_items even when already in summary: {sys}"
+        );
+        assert!(
+            sys.contains("past") && sys.contains("do not"),
+            "system prompt must exclude completed past actions and do-not prohibitions: {sys}"
+        );
+
+        let tmpl = crate::meeting_qa::find_template("engineering-design", &[])
+            .expect("engineering-design template");
+        let tmpl_sys = crate::meeting_qa::build_template_summary_system_prompt(&tmpl);
+        assert!(tmpl_sys.contains("even if") && tmpl_sys.contains("Speaker <N>"));
     }
 
     #[test]
