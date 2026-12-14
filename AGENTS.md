@@ -1,6 +1,6 @@
 # Draftr (`draftr`) Repository Guidelines
 
-100% pure-Rust Windows dictation, command mode, Prompt Lab, and meeting notetaker (`src/main.rs`, `src/bin/draftr_sign.rs`). Read `.ai-context/LESSONS.md` and `.ai-context/DECISIONS.md` before substantive changes.
+100% pure-Rust Windows dictation, command mode, Prompt Lab, and meeting notetaker (`src/main.rs`, `src/bin/draftr_sign.rs`). `G:\Apps\Listen` is the active **Draftr** source repository (`Sczitzo/draftr`); `G:\Apps\Draftr\Draftr.exe` is strictly the owner's live installed app + `mcp` binary (never edit or treat it as a coding checkout), and `G:\AI Projects\Whisper`, `Listen`, `listen-rs`, and `Keywick` are retired predecessors. Read `.ai-context/LESSONS.md` and `.ai-context/DECISIONS.md` before substantive changes.
 
 ## Release Delivery
 
