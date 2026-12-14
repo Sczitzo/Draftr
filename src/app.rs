@@ -430,6 +430,8 @@ enum FocusedDraftrField {
     MeetingMyNotes(u64),
     MeetingAskInput,
     MeetingTemplateInstructions,
+    HelpFeedback,
+    HelpFeedbackContact,
 }
 
 struct ScratchpadTransform {
@@ -475,6 +477,7 @@ enum PCmd {
     OpenWhatsNew,
     ReportBug,
     ShareFeedback,
+    RequestFeatureGitHub,
     CopyHistory(String),
     WriteHistory(String),
     ReturnToDraft(u64),
@@ -754,6 +757,9 @@ pub struct DraftrApp {
     narrative_rx: Option<Receiver<(u64, Result<(String, String), String>)>>,
     narrative_gen: u64,
     narrative_cancel: Option<Arc<AtomicBool>>,
+    feedback_rx: Option<Receiver<(u64, Result<(), String>)>>,
+    feedback_gen: u64,
+    feedback_cancel: Option<Arc<AtomicBool>>,
     call_detect_shared: Arc<Mutex<CallDetectShared>>,
     call_detect_stop: Arc<AtomicBool>,
 
@@ -1435,6 +1441,9 @@ impl DraftrApp {
             narrative_rx: None,
             narrative_gen: 0,
             narrative_cancel: None,
+            feedback_rx: None,
+            feedback_gen: 0,
+            feedback_cancel: None,
             call_detect_shared,
             call_detect_stop,
             draft_change_stamp: 0,
@@ -4362,6 +4371,54 @@ impl DraftrApp {
         }
     }
 
+    fn cancel_help_feedback(&mut self) {
+        if let Some(cancel) = self.feedback_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.feedback_rx = None;
+        self.feedback_gen = self.feedback_gen.wrapping_add(1);
+        self.help_ui.feedback_sending = false;
+        self.help_ui.feedback_status =
+            Some(Err("Stopped waiting — your comment is still here.".into()));
+    }
+
+    fn poll_feedback_rx(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.feedback_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((gen, Ok(()))) => {
+                if gen != self.feedback_gen {
+                    return;
+                }
+                self.feedback_rx = None;
+                self.feedback_cancel = None;
+                self.help_ui.feedback_sending = false;
+                self.help_ui.feedback_draft.clear();
+                self.help_ui.feedback_contact.clear();
+                ui::clear_help_feedback_text_edit_state(ctx);
+                self.help_ui.feedback_status =
+                    Some(Ok("Thanks — your comment was sent privately.".into()));
+                self.toast("Comment sent privately");
+            }
+            Ok((gen, Err(err))) => {
+                if gen != self.feedback_gen {
+                    return;
+                }
+                self.feedback_rx = None;
+                self.feedback_cancel = None;
+                self.help_ui.feedback_sending = false;
+                self.help_ui.feedback_status = Some(Err(err));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.feedback_rx = None;
+                self.feedback_cancel = None;
+                self.help_ui.feedback_sending = false;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     fn open_writing_preferences(&mut self) {
         if self.settings.dictation_only {
             return;
@@ -6772,9 +6829,87 @@ impl DraftrApp {
                             &ctx_diag,
                         );
                         match crate::diagnostics::open_approved_github_url(&url) {
-                            Ok(()) => self.toast("Opened GitHub feedback form"),
+                            Ok(()) => self.toast("Opened GitHub feature request form"),
                             Err(err) => self.toast(err),
                         }
+                    }
+                }
+                UiAction::FocusHelpFeedback => {
+                    self.switch_page(Page::Help);
+                    if self.page == Page::Help {
+                        self.help_ui.search.clear();
+                        self.help_ui.focus_feedback_requested = true;
+                    } else {
+                        self.toast(
+                            "Switch to Full Workspace (Settings → Appearance) to open Help & comments.",
+                        );
+                    }
+                }
+                UiAction::SubmitHelpFeedback => {
+                    if self.help_ui.feedback_sending {
+                        continue;
+                    }
+                    if self.preview() {
+                        self.help_ui.feedback_status =
+                            Some(Err("Sample mode skips sending online comments.".into()));
+                    } else {
+                        match crate::diagnostics::validate_feedback_payload(
+                            &self.help_ui.feedback_draft,
+                            env!("CARGO_PKG_VERSION"),
+                            &self.help_ui.feedback_contact,
+                        ) {
+                            Err(err) => {
+                                self.help_ui.feedback_status = Some(Err(err));
+                            }
+                            Ok(payload) => {
+                                if let Some(prev) = self.feedback_cancel.take() {
+                                    prev.store(true, Ordering::Release);
+                                }
+                                self.feedback_gen = self.feedback_gen.wrapping_add(1);
+                                let my_gen = self.feedback_gen;
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                let cancel_worker = Arc::clone(&cancel);
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                self.feedback_cancel = Some(cancel);
+                                self.feedback_rx = Some(rx);
+                                self.help_ui.feedback_sending = true;
+                                self.help_ui.feedback_status = None;
+                                let repaint_ctx = ctx.clone();
+                                if std::thread::Builder::new()
+                                    .name("help-feedback".into())
+                                    .spawn(move || {
+                                        let res = crate::diagnostics::submit_user_feedback(
+                                            &payload,
+                                            &cancel_worker,
+                                        );
+                                        let _ = tx.send((my_gen, res));
+                                        repaint_ctx.request_repaint();
+                                    })
+                                    .is_err()
+                                {
+                                    self.feedback_rx = None;
+                                    self.feedback_cancel = None;
+                                    self.help_ui.feedback_sending = false;
+                                    self.help_ui.feedback_status = Some(Err(
+                                        "Could not start feedback send thread — your comment is still here."
+                                            .into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                UiAction::CancelHelpFeedback => {
+                    if self.help_ui.feedback_sending {
+                        self.cancel_help_feedback();
+                    }
+                }
+                UiAction::ClearHelpFeedback => {
+                    if !self.help_ui.feedback_sending {
+                        self.help_ui.feedback_draft.clear();
+                        self.help_ui.feedback_contact.clear();
+                        self.help_ui.feedback_status = None;
+                        ui::clear_help_feedback_text_edit_state(ctx);
                     }
                 }
                 UiAction::DismissCrashBanner => {
@@ -10178,6 +10313,7 @@ impl DraftrApp {
                 || m.has_focus(egui::Id::new(crate::ui::MEETING_LIVE_NOTES_ID))
                 || selected_meeting_id.is_some_and(|id| m.has_focus(egui::Id::new(("meeting_my_notes", id))))
                 || m.has_focus(egui::Id::new(crate::ui::DICT_SNIPPET_EXPANSION_ID))
+                || m.has_focus(egui::Id::new(crate::ui::HELP_FEEDBACK_INPUT_ID))
         })
     }
 
@@ -10260,6 +10396,9 @@ impl DraftrApp {
         let settings_filter_esc = self.page == Page::Settings
             && !popup_open
             && !self.settings_ui.filter.is_empty();
+        let help_feedback_esc = self.page == Page::Help
+            && !popup_open
+            && self.help_ui.feedback_sending;
         let help_search_esc = self.page == Page::Help
             && !popup_open
             && !self.help_ui.search.is_empty();
@@ -10301,6 +10440,7 @@ impl DraftrApp {
             || (compact_settings_nav_open && !popup_open)
             || settings_confirm_clear_open
             || settings_filter_esc
+            || help_feedback_esc
             || help_search_esc
             || self.desk_more_open
             || self.compact_more_open
@@ -10675,6 +10815,8 @@ impl DraftrApp {
                 self.settings_ui.confirm_clear_history = false;
             } else if settings_filter_esc {
                 self.settings_ui.filter.clear();
+            } else if help_feedback_esc {
+                self.cancel_help_feedback();
             } else if help_search_esc {
                 self.help_ui.search.clear();
             } else if self.file_import.active && !popup_open {
@@ -11039,6 +11181,9 @@ impl DraftrApp {
             || self.lab_ui.project_scanning
         {
             return Some("Wait for the active AI or project task to finish first.");
+        }
+        if self.feedback_rx.is_some() {
+            return Some("Wait for your feedback comment to finish sending first.");
         }
         if self.file_picker_rx.is_some()
             || self.toolbox_file_picker_rx.is_some()
@@ -14534,6 +14679,10 @@ impl DraftrApp {
                 .is_some_and(|id| fid == egui::Id::new(("meeting_my_notes", id)))
         {
             FocusedDraftrField::MeetingMyNotes(self.meeting_ui.selected_meeting_id.unwrap())
+        } else if self.page == Page::Help && fid == egui::Id::new(ui::HELP_FEEDBACK_INPUT_ID) {
+            FocusedDraftrField::HelpFeedback
+        } else if self.page == Page::Help && fid == egui::Id::new(ui::HELP_FEEDBACK_CONTACT_ID) {
+            FocusedDraftrField::HelpFeedbackContact
         } else if !ctx.wants_keyboard_input() {
             note_target
         } else {
@@ -14793,6 +14942,36 @@ impl DraftrApp {
                 append_block_text(&mut self.meeting_ui.custom_template_instructions, trimmed);
                 return true;
             }
+            FocusedDraftrField::HelpFeedback => {
+                if self.page == Page::Help && !self.help_ui.feedback_sending {
+                    append_block_text(&mut self.help_ui.feedback_draft, trimmed);
+                    if matches!(self.help_ui.feedback_status, Some(Ok(_))) {
+                        self.help_ui.feedback_status = None;
+                    }
+                } else {
+                    self.retained.push((
+                        trimmed.to_owned(),
+                        "Help comment box closed or busy before dictation finished. Copy your note here."
+                            .into(),
+                    ));
+                }
+                return true;
+            }
+            FocusedDraftrField::HelpFeedbackContact => {
+                if self.page == Page::Help && !self.help_ui.feedback_sending {
+                    append_inline_text(&mut self.help_ui.feedback_contact, trimmed);
+                    if matches!(self.help_ui.feedback_status, Some(Ok(_))) {
+                        self.help_ui.feedback_status = None;
+                    }
+                } else {
+                    self.retained.push((
+                        trimmed.to_owned(),
+                        "Help reply field closed or busy before dictation finished. Copy your note here."
+                            .into(),
+                    ));
+                }
+                return true;
+            }
             FocusedDraftrField::LabDraft => return false,
             FocusedDraftrField::None => {
                 if self.page == Page::Dictate {
@@ -14905,7 +15084,18 @@ impl DraftrApp {
         cmds.push(("Action", "Check for updates".into(), PCmd::CheckUpdates));
         cmds.push(("Action", "What's new in Draftr".into(), PCmd::OpenWhatsNew));
         cmds.push(("Action", "Report a bug".into(), PCmd::ReportBug));
-        cmds.push(("Action", "Share feedback".into(), PCmd::ShareFeedback));
+        if !dict_only {
+            cmds.push((
+                "Action",
+                "Leave a comment / Share feedback".into(),
+                PCmd::ShareFeedback,
+            ));
+        }
+        cmds.push((
+            "Action",
+            "Request feature on GitHub".into(),
+            PCmd::RequestFeatureGitHub,
+        ));
         if !dict_only && self.core.tts_speaking() {
             cmds.push((
                 "Action",
@@ -15216,6 +15406,9 @@ impl DraftrApp {
                     self.handle_actions(ctx, vec![UiAction::OpenBugReport]);
                 }
                 PCmd::ShareFeedback => {
+                    self.handle_actions(ctx, vec![UiAction::FocusHelpFeedback]);
+                }
+                PCmd::RequestFeatureGitHub => {
                     self.handle_actions(ctx, vec![UiAction::OpenFeatureFeedback]);
                 }
                 PCmd::ReturnToDraft(id) => self.return_to_draft(ctx, id),
@@ -16280,6 +16473,7 @@ impl eframe::App for DraftrApp {
             }
         }
         self.poll_narrative_rx();
+        self.poll_feedback_rx(ctx);
         self.poll_export_md_rx();
 
         // Feed live RMS level to Mic Quiz while sampling, and immediately release hardware mic
@@ -16530,6 +16724,9 @@ impl eframe::App for DraftrApp {
         self.persist();
         self.installer.cancel();
         self.benchmarker.cancel();
+        if let Some(cancel) = self.feedback_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.mic_quiz.open = false;
         self.mic_quiz.sampling = false;
         self.stop_mic_quiz_monitor();
@@ -18418,6 +18615,9 @@ mod close_policy_tests {
             narrative_rx: None,
             narrative_gen: 0,
             narrative_cancel: None,
+            feedback_rx: None,
+            feedback_gen: 0,
+            feedback_cancel: None,
             call_detect_shared: std::sync::Arc::new(std::sync::Mutex::new(
                 super::CallDetectShared::default(),
             )),
@@ -30127,6 +30327,132 @@ mod close_policy_tests {
             !z_hint.intersects(z_note) && z_note.right() <= 462.0,
             "Long recipe note ({z_note:?}) overlapped hint ({z_hint:?}) or overflowed 480px card at zoom 1.60"
         );
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn help_feedback_focus_dictation_cancel_and_error_preserve_draft_safely() {
+        use super::{FocusedDraftrField, Page};
+        use crate::ui::UiAction;
+        use eframe::egui;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let path = test_profile("help-feedback-flow");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        app.tour_state.skip();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        super::install_fonts(&ctx);
+        let p = app.settings.theme.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        // 1. FocusHelpFeedback switches to Help and focuses HELP_FEEDBACK_INPUT_ID safely with AccessKit enabled.
+        app.handle_actions(&ctx, vec![UiAction::FocusHelpFeedback]);
+        assert_eq!(app.page, Page::Help);
+        assert!(app.help_ui.focus_feedback_requested);
+
+        for i in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(1.0 + i as f64 * 0.1),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _guard = crate::ui::AccessKitFocusGuard::new(ctx);
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            if let Some(upd) = &out.platform_output.accesskit_update {
+                assert!(
+                    upd.nodes.iter().any(|(id, _)| *id == upd.focus),
+                    "AccessKit focus must always resolve to a live node on frame {i}"
+                );
+            }
+        }
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new(crate::ui::HELP_FEEDBACK_INPUT_ID))),
+            "Help feedback TextEdit must receive focus"
+        );
+        assert!(
+            super::DraftrApp::is_non_draft_multiline_focused(&ctx, None),
+            "Focused Help feedback box must block global multiline-conflicting shortcuts"
+        );
+
+        // 2. Focused in-app dictation routes straight into feedback_draft, and falls back to retained if page changed.
+        app.update_focused_draftr_field(&ctx);
+        assert_eq!(app.focused_draftr_field, FocusedDraftrField::HelpFeedback);
+        assert!(app.route_focused_in_app_dictation("Love how fast dictation feels."));
+        assert_eq!(app.help_ui.feedback_draft, "Love how fast dictation feels.");
+
+        app.page = Page::Dictate;
+        let retained_before = app.retained.len();
+        assert!(app.route_focused_in_app_dictation("Late words after leaving Help."));
+        assert_eq!(app.retained.len(), retained_before + 1);
+        assert_eq!(app.help_ui.feedback_draft, "Love how fast dictation feels.");
+
+        // 3. Cancel and error preserve draft + contact; Ok clears draft + contact; stale gen is ignored.
+        app.page = Page::Help;
+        app.help_ui.feedback_contact = "@cam".into();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        app.feedback_gen = 5;
+        app.feedback_cancel = Some(Arc::clone(&cancel_flag));
+        app.feedback_rx = Some(stale_rx);
+        app.help_ui.feedback_sending = true;
+
+        app.handle_actions(&ctx, vec![UiAction::CancelHelpFeedback]);
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(!app.help_ui.feedback_sending);
+        assert_eq!(app.help_ui.feedback_draft, "Love how fast dictation feels.");
+        assert_eq!(app.help_ui.feedback_contact, "@cam");
+
+        // Stale gen=5 completion must be ignored.
+        let _ = stale_tx.send((5, Ok(())));
+        let (late_tx, late_rx) = std::sync::mpsc::channel();
+        let _ = late_tx.send((5, Ok(())));
+        app.feedback_rx = Some(late_rx);
+        app.poll_feedback_rx(&ctx);
+        assert_eq!(app.help_ui.feedback_draft, "Love how fast dictation feels.");
+
+        // Error preserves draft.
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        app.feedback_gen = 9;
+        app.help_ui.feedback_sending = true;
+        let _ = err_tx.send((9, Err("Offline".into())));
+        app.feedback_rx = Some(err_rx);
+        app.poll_feedback_rx(&ctx);
+        assert!(!app.help_ui.feedback_sending);
+        assert_eq!(app.help_ui.feedback_draft, "Love how fast dictation feels.");
+        assert!(matches!(app.help_ui.feedback_status, Some(Err(_))));
+
+        // Ok clears draft + contact and sets success banner.
+        let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+        app.feedback_gen = 10;
+        app.help_ui.feedback_sending = true;
+        let _ = ok_tx.send((10, Ok(())));
+        app.feedback_rx = Some(ok_rx);
+        app.poll_feedback_rx(&ctx);
+        assert!(!app.help_ui.feedback_sending);
+        assert!(app.help_ui.feedback_draft.is_empty());
+        assert!(app.help_ui.feedback_contact.is_empty());
+        assert!(matches!(app.help_ui.feedback_status, Some(Ok(_))));
+
+        // 4. Dictation Only mode must never strand focus_feedback_requested.
+        app.settings.dictation_only = true;
+        app.page = Page::Dictate;
+        app.help_ui.focus_feedback_requested = false;
+        app.handle_actions(&ctx, vec![UiAction::FocusHelpFeedback]);
+        assert_eq!(app.page, Page::Dictate);
+        assert!(
+            !app.help_ui.focus_feedback_requested,
+            "Dictation Only mode must not strand focus_feedback_requested"
+        );
+
         remove_test_profile(&path);
     }
 }

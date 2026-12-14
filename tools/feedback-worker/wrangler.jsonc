@@ -1,0 +1,26 @@
+{
+  "name": "draftr-feedback",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-14",
+  "account_id": "c270e8e7e3c3f0f72c1532bd6dbc51a4",
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "draftr-feedback",
+      "database_id": "25fbbd34-83b4-4e98-b973-30ca19ae4908"
+    }
+  ]
+}

@@ -284,7 +284,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::System,
         title: "Updates, shortcuts & diagnostics",
         location: "System",
-        keywords: "system shortcuts keyboard codex live dictation windows input saved files clear drafts logs diagnostics version update updates update library what's new highlights replay walkthrough release github auto report bug feedback crash",
+        keywords: "system shortcuts keyboard codex live dictation windows input saved files clear drafts logs diagnostics version update updates update library what's new highlights replay walkthrough release github auto report bug feedback comment leave a comment crash",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "system.main",
@@ -8472,7 +8472,7 @@ fn render_system(
                     #[cfg(windows)]
                     render_codex_live_setup(ui, p, view, actions);
                     ui.add_space(12.0);
-                    render_system_diagnostics_card(ui, p, state, actions);
+                    render_system_diagnostics_card(ui, p, view.settings.dictation_only, state, actions);
                 },
             );
         } else {
@@ -8484,7 +8484,7 @@ fn render_system(
             ui.add_space(12.0);
             render_system_maintenance_card(ui, p, view, state, actions);
             ui.add_space(12.0);
-            render_system_diagnostics_card(ui, p, state, actions);
+            render_system_diagnostics_card(ui, p, view.settings.dictation_only, state, actions);
         }
     });
     maybe_highlight_search_target(ui, p, state, "system.main", sc.response.rect);
@@ -8875,6 +8875,7 @@ fn render_system_maintenance_card(
 fn render_system_diagnostics_card(
     ui: &mut Ui,
     p: &Palette,
+    dictation_only: bool,
     state: &SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
@@ -8914,6 +8915,9 @@ fn render_system_diagnostics_card(
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             if widgets::secondary_btn(ui, p, "Copy diagnostics", true).clicked() {
                 actions.push(UiAction::CopyDiagnosticsReport);
+            }
+            if !dictation_only && widgets::secondary_btn(ui, p, "Leave a comment", true).clicked() {
+                actions.push(UiAction::FocusHelpFeedback);
             }
             if widgets::secondary_btn(ui, p, "Report a bug", true).clicked() {
                 actions.push(UiAction::OpenBugReport);
@@ -10578,7 +10582,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        render_system_diagnostics_card(ui, &p, &state, &mut actions);
+                        render_system_diagnostics_card(ui, &p, false, &state, &mut actions);
                     });
                 },
             );

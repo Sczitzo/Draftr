@@ -65,6 +65,8 @@ pub const TONE_COMPARISON_INPUT_ID: &str = "draftr-tone-comparison-input";
 pub const MEETING_ASK_INPUT_ID: &str = "draftr-meeting-ask-input";
 pub const SETTINGS_SEARCH_ID: &str = "draftr-settings-search";
 pub const HELP_SEARCH_ID: &str = "draftr-help-search";
+pub const HELP_FEEDBACK_INPUT_ID: &str = "draftr-help-feedback-input";
+pub const HELP_FEEDBACK_CONTACT_ID: &str = "draftr-help-feedback-contact";
 pub const TOUR_PRIMARY_BTN_ID: &str = "draftr-tour-primary-btn";
 pub const VOICE_REC_CHANGE_BTN_ID: &str = "draftr-voice-rec-change-btn";
 pub const AI_MODEL_CHANGE_BTN_ID: &str = "draftr-ai-model-change-btn";
@@ -76,6 +78,15 @@ pub const SCREEN_ASSISTANT_BACK_BTN_ID: &str = "draftr-screen-assistant-back-btn
 pub fn clear_transforms_text_edit_state(ctx: &eframe::egui::Context) {
     ctx.data_mut(|data| {
         for id in [TRANSFORMS_INPUT_ID, transform_editor::INSTRUCTION] {
+            data.remove::<eframe::egui::text_edit::TextEditState>(eframe::egui::Id::new(id));
+        }
+    });
+}
+
+/// Clear native egui `TextEditState` (Undo/selection) for Help feedback fields after send or Clear.
+pub fn clear_help_feedback_text_edit_state(ctx: &eframe::egui::Context) {
+    ctx.data_mut(|data| {
+        for id in [HELP_FEEDBACK_INPUT_ID, HELP_FEEDBACK_CONTACT_ID] {
             data.remove::<eframe::egui::text_edit::TextEditState>(eframe::egui::Id::new(id));
         }
     });
@@ -592,6 +603,11 @@ pub struct HelpUiState {
     pub active_topic: String,
     pub mcp_test_result: Option<Result<String, String>>,
     pub checklist_open: bool,
+    pub feedback_draft: String,
+    pub feedback_contact: String,
+    pub feedback_sending: bool,
+    pub feedback_status: Option<Result<String, String>>,
+    pub focus_feedback_requested: bool,
 }
 
 #[allow(dead_code)]
@@ -1703,6 +1719,10 @@ pub enum UiAction {
     OpenBugReport,
     OpenCrashReport,
     OpenFeatureFeedback,
+    FocusHelpFeedback,
+    SubmitHelpFeedback,
+    CancelHelpFeedback,
+    ClearHelpFeedback,
     DismissCrashBanner,
     CheckAppUpdates,
     InstallAppUpdate,

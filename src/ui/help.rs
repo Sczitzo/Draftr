@@ -156,12 +156,20 @@ pub fn render_help(
 
     ui.add_space(10.0);
 
+    let query_tokens = crate::ui::query_tokens(&state.search);
+    let promote_feedback =
+        !query_tokens.is_empty() && feedback_matches_query(&query_tokens);
+
+    if promote_feedback {
+        render_feedback_card(ui, p, state, actions);
+        ui.add_space(12.0);
+    }
+
     // 1. Quick-Start Interactive Actions Hero Card
     render_quick_start_hero(ui, p, view, state, actions);
     ui.add_space(12.0);
 
     // 2. Interactive Deep-Link Feature Jump Directory
-    let query_tokens = crate::ui::query_tokens(&state.search);
     render_feature_jump_directory(ui, p, avail_w, &query_tokens, state, actions);
     ui.add_space(12.0);
 
@@ -179,16 +187,20 @@ pub fn render_help(
             ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(right_w);
                 render_privacy_architecture_card(ui, p, actions);
-                ui.add_space(12.0);
-                render_feedback_card(ui, p, actions);
+                if !promote_feedback {
+                    ui.add_space(12.0);
+                    render_feedback_card(ui, p, state, actions);
+                }
             });
         });
     } else {
         render_shortcuts_reference(ui, p, view, &query_tokens);
         ui.add_space(12.0);
         render_privacy_architecture_card(ui, p, actions);
-        ui.add_space(12.0);
-        render_feedback_card(ui, p, actions);
+        if !promote_feedback {
+            ui.add_space(12.0);
+            render_feedback_card(ui, p, state, actions);
+        }
     }
 
     ui.add_space(16.0);
@@ -241,6 +253,12 @@ fn render_quick_start_hero(
             }
             if widgets::secondary_btn(ui, p, "Run mic & quiet-room quiz", true).clicked() {
                 actions.push(UiAction::MicQuizOpen);
+            }
+            if widgets::secondary_btn(ui, p, "Leave a comment", true)
+                .on_hover_text("Jump to the private zero-login comment box below")
+                .clicked()
+            {
+                actions.push(UiAction::FocusHelpFeedback);
             }
             if widgets::secondary_btn(ui, p, "Restore info cards", true).clicked() {
                 actions.push(UiAction::RestoreAllInfoBanners);
@@ -685,22 +703,176 @@ fn render_privacy_architecture_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<
     );
 }
 
-fn render_feedback_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
+fn feedback_matches_query(query_tokens: &[String]) -> bool {
+    const HAY: &str = "share feedback leave a comment comments note message contact developer report a bug request feature github copy diagnostics zero telemetry";
+    query_tokens.iter().all(|tok| HAY.contains(tok.as_str()))
+}
+
+fn render_feedback_card(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut HelpUiState,
+    actions: &mut Vec<UiAction>,
+) {
     widgets::frame_titled_badge_help(
         ui,
         p,
         "Feedback & Bug Reports",
         "Zero Telemetry",
         Some(p.accent),
-        Some("Nothing is sent automatically. Clicking Report a bug copies a redacted system summary (no transcripts, history, or API keys) and opens GitHub so you can review every line before posting."),
+        Some("Nothing is sent automatically. Private comments send only what you type plus your Draftr version (never history, files, or API keys). Public GitHub actions open a draft in your browser so you can review every line before posting."),
         false,
         |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Share feedback — sent privately to the Draftr developer with your app version only. No account or login needed, and nothing is sent until you click Send comment.",
+                    )
+                    .size(12.5)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            let feedback_id = egui::Id::new(crate::ui::HELP_FEEDBACK_INPUT_ID);
+            let draft_resp = ui.add(
+                egui::TextEdit::multiline(&mut state.feedback_draft)
+                    .id(feedback_id)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .interactive(!state.feedback_sending)
+                    .hint_text(
+                        "Type or dictate a quick comment about using Draftr — even without a bug or feature request…",
+                    ),
+            );
+            if draft_resp.changed() && matches!(state.feedback_status, Some(Ok(_))) {
+                state.feedback_status = None;
+            }
+            if state.focus_feedback_requested {
+                draft_resp.scroll_to_me(Some(Align::Center));
+                if !state.feedback_sending {
+                    ui.memory_mut(|m| m.request_focus(feedback_id));
+                }
+                state.focus_feedback_requested = false;
+            }
+
+            ui.add_space(6.0);
+            let contact_resp = ui.add(
+                egui::TextEdit::singleline(&mut state.feedback_contact)
+                    .id(egui::Id::new(crate::ui::HELP_FEEDBACK_CONTACT_ID))
+                    .desired_width(f32::INFINITY)
+                    .interactive(!state.feedback_sending)
+                    .hint_text("Reply email or handle (optional — leave blank to stay anonymous)"),
+            );
+            if contact_resp.changed() && matches!(state.feedback_status, Some(Ok(_))) {
+                state.feedback_status = None;
+            }
+
+            ui.add_space(8.0);
+            let char_count = state.feedback_draft.chars().count();
+            let contact_chars = state.feedback_contact.chars().count();
+            let comment_over = char_count > crate::diagnostics::MAX_FEEDBACK_COMMENT_CHARS;
+            let contact_over = contact_chars > crate::diagnostics::MAX_FEEDBACK_CONTACT_CHARS;
+            let over_limit = comment_over || contact_over;
+            let can_send = !state.feedback_sending
+                && !state.feedback_draft.trim().is_empty()
+                && !over_limit;
+            let card_bg = p.card_composite_bg();
+
+            if contact_over {
+                let err_col = Palette::ensure_text_aa(p.rec, card_bg, p.fg);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Optional reply contact is too long ({contact_chars}/{} characters).",
+                            crate::diagnostics::MAX_FEEDBACK_CONTACT_CHARS
+                        ))
+                        .size(11.5)
+                        .color(err_col),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+            }
+
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                if widgets::primary_btn(ui, p, "Report a bug", true).clicked() {
+                if state.feedback_sending {
+                    let _ = widgets::primary_btn(ui, p, "Sending…", false);
+                    if widgets::secondary_btn(ui, p, "Cancel", true).clicked() {
+                        actions.push(UiAction::CancelHelpFeedback);
+                    }
+                } else {
+                    if widgets::primary_btn(ui, p, "Send comment", can_send).clicked() {
+                        actions.push(UiAction::SubmitHelpFeedback);
+                    }
+                    if (!state.feedback_draft.is_empty() || !state.feedback_contact.is_empty())
+                        && widgets::ghost_btn(ui, p, "Clear", true).clicked()
+                    {
+                        actions.push(UiAction::ClearHelpFeedback);
+                    }
+                }
+                let counter_color = if comment_over {
+                    Palette::ensure_text_aa(p.rec, card_bg, p.fg)
+                } else {
+                    p.muted
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{char_count}/{}",
+                        crate::diagnostics::MAX_FEEDBACK_COMMENT_CHARS
+                    ))
+                    .size(11.5)
+                    .color(counter_color),
+                );
+            });
+
+            if let Some(status) = &state.feedback_status {
+                ui.add_space(6.0);
+                match status {
+                    Ok(msg) => {
+                        let ok_col = Palette::ensure_text_aa(p.green, card_bg, p.fg);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (ck_r, _) =
+                                ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            widgets::draw_icon(ui.painter(), ck_r, Icon::Check, ok_col);
+                            ui.add(
+                                egui::Label::new(RichText::new(msg).size(12.5).color(ok_col))
+                                    .wrap(),
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        let err_col = Palette::ensure_text_aa(p.rec, card_bg, p.fg);
+                        ui.add(
+                            egui::Label::new(RichText::new(err).size(12.5).color(err_col)).wrap(),
+                        );
+                    }
+                }
+            }
+
+            ui.add_space(10.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Public GitHub tracker (opens a browser draft; GitHub login required to post):",
+                    )
+                    .size(11.5)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if widgets::secondary_btn(ui, p, "Report a bug", true).clicked() {
                     actions.push(UiAction::OpenBugReport);
                 }
-                if widgets::secondary_btn(ui, p, "Share feedback", true).clicked() {
+                if widgets::secondary_btn(ui, p, "Request feature on GitHub", true).clicked() {
                     actions.push(UiAction::OpenFeatureFeedback);
                 }
                 if widgets::ghost_btn(ui, p, "Copy diagnostics", true).clicked() {
@@ -920,6 +1092,110 @@ mod tests {
         assert!(
             actions.iter().any(|a| matches!(a, UiAction::OpenBugReport)),
             "Clicking Report a bug should emit UiAction::OpenBugReport, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn help_feedback_composer_discloses_privacy_promotes_on_search_and_emits_actions() {
+        let ctx = test_egui_ctx();
+        let p = ThemeId::AtelierObsidian.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+        let settings = Settings::default();
+        let view = crate::ui::make_test_view(Page::Help, &settings);
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                _ => {}
+            }
+        }
+
+        let mut help_ui = HelpUiState {
+            search: "comment".into(),
+            feedback_draft: "Quick dictation note".into(),
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_help(ui, &p, &view, &mut help_ui, &mut actions);
+                    });
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect_texts(&c.shape, &mut texts);
+        }
+        let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("Share feedback"), "got:\n{joined}");
+        assert!(joined.contains("sent privately to the Draftr developer"), "got:\n{joined}");
+        assert!(joined.contains("No account or login needed"), "got:\n{joined}");
+        assert!(joined.contains("nothing is sent until you click Send comment"), "got:\n{joined}");
+        assert!(joined.contains("Request feature on GitHub"), "got:\n{joined}");
+        assert!(joined.contains("Clear"), "got:\n{joined}");
+
+        let send_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Send comment")
+            .map(|(_, r)| *r)
+            .expect("Send comment button must render");
+        assert!(
+            send_rect.top() < 420.0,
+            "Searching 'comment' must promote feedback card near top at Compact 480x760, got top={}",
+            send_rect.top()
+        );
+
+        let click_pos = send_rect.center();
+        for events in [
+            vec![
+                Event::PointerMoved(click_pos),
+                Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![
+                Event::PointerMoved(click_pos),
+                Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_help(ui, &p, &view, &mut help_ui, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::SubmitHelpFeedback)),
+            "Clicking Send comment must emit UiAction::SubmitHelpFeedback, got {actions:?}"
         );
     }
 }
