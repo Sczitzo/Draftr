@@ -19,10 +19,10 @@
 
 ## Workflows
 
-- [Voice typing and Lantern](https://github.com/Sczitzo/Draftr#voice-typing--lantern) — Hold Right Ctrl to speak. Supported text fields can show words live. Other compatible fields receive text on release. Drag the six dots to move the red recording control or turn on Classic dodge. Check Recovery if delivery is blocked.
-- [Transcribe a file offline](https://sczitzo.github.io/Draftr/guides/transcribe-mp3-offline.html) — Open WAV, MP3, M4A, MP4, FLAC, WMA or AAC files and save text to Scratchpad. Optional multilingual Whisper models require a separate download.
-- [Transcribe a meeting without a bot](https://sczitzo.github.io/Draftr/guides/transcribe-meeting-without-bot.html) — Record microphone and computer audio locally. Write in Live Notepad and review My Notes, speaker labels and the transcript afterward. The [meeting demo](https://github.com/Sczitzo/Draftr#meeting-notes) uses manually corrected speaker turns.
-- [Feature tour](https://github.com/Sczitzo/Draftr#feature-tour) — Prompt Lab, Rewrite text, Command Mode, Ask Screen, Dictionary, snippets, writing preferences, Insights, History, Scratchpad and Tasks.
+- [Voice typing and Lantern](https://github.com/Sczitzo/Draftr#voice-typing--lantern) — Hold Right Ctrl to speak. Supported text fields can show words live. Other compatible fields receive text on release. Choose Finish or Discard on Home or the Lantern, resolve natural spoken self-corrections with AI cleanup on, edit a copy of older dictations from History with separate Undo, drag the six dots to move the red Lantern or turn on Classic dodge, and check Kept/Recovery if delivery is uncertain.
+- [Transcribe a file offline](https://sczitzo.github.io/Draftr/guides/transcribe-mp3-offline.html) — Open WAV, MP3, M4A, MP4, FLAC, WMA or AAC files and save text to Scratchpad. Interrupted imports are clearly labeled Incomplete. Optional multilingual Whisper models require a separate download.
+- [Transcribe a meeting without a bot](https://sczitzo.github.io/Draftr/guides/transcribe-meeting-without-bot.html) — Record microphone and computer audio locally. Write in Live Notepad and review My Notes, grouped speaker labels with undoable renames, and the transcript afterward. The [meeting demo](https://github.com/Sczitzo/Draftr#meeting-notes) uses manually corrected speaker turns.
+- [Feature tour](https://github.com/Sczitzo/Draftr#feature-tour) — Prompt Lab, Rewrite text, Command Mode, Ask Screen, Dictionary, snippets, writing preferences, Insights, History, Scratchpad, Tasks, and 24 WCAG AA-verified themes across 3 layouts.
 - [Automation examples](https://github.com/Sczitzo/Draftr/blob/main/examples/README.md) — PowerShell examples for draftr-cli.exe and the local Draftr.exe mcp server, which defaults to read-only access.
 
 ## Privacy and updates
