@@ -526,6 +526,8 @@ pub struct Settings {
     pub sound_pack: String,
     #[serde(default)]
     pub lantern_style: crate::lantern_style::LanternStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_prism_lantern_style: Option<crate::lantern_style::LanternStyle>,
     #[serde(default)]
     pub dictation_only: bool,
     #[serde(default)]
@@ -793,6 +795,7 @@ impl Default for Settings {
             creator_mode: false,
             sound_pack: default_sound_pack(),
             lantern_style: crate::lantern_style::LanternStyle::default(),
+            pre_prism_lantern_style: None,
             dictation_only: false,
             mode_chosen: false,
             start_minimized_to_tray: false,

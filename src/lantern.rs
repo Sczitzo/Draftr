@@ -534,6 +534,14 @@ impl State {
             };
             let dent = if demo || card.recovery || !card.recording { None } else { self.avoid.active_dent(rect) };
             let contour = draw_card_surface(&painter, rect, dent, &pal);
+            if dent.is_none()
+                && !self.high_contrast
+                && self
+                    .theme_palette
+                    .is_some_and(|tp| tp.motif == crate::theme::CanvasMotif::LiquidLightShow)
+            {
+                crate::ui::widgets::paint_prism_lantern_accent(&painter, rect);
+            }
 
             let header = if card.recording || self.polishing { HEADER } else { 0.0 };
             let footer_top = rect.bottom() - FOOTER;

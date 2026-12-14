@@ -1088,58 +1088,58 @@ fn rounded_rect_grain_mesh(ctx: &egui::Context, rect: Rect, radius: f32, dark: b
     Shape::mesh(mesh)
 }
 
-/// Cached seamless 256x256 domain-warped 1967 analog liquid-light oil-projection GPU texture
+/// Cached seamless 256x256 dark archival sketchbook dot-grid & subtle mineral-moss GPU texture
 /// for `ThemeId::PrismTrip` (`CanvasMotif::LiquidLightShow`). Computed once and tiled at 0% CPU cost.
 fn prism_liquid_light_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    let key = Id::new("draftr_prism_liquid_light_v1");
+    let key = Id::new("draftr_prism_sketchbook_v2");
     if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         return tex;
     }
     const N: usize = 256;
     const TAU: f32 = std::f32::consts::TAU;
     let mut pixels = Vec::with_capacity(N * N);
-    // Palette pigments (deep violet, hot Fillmore magenta, electric cyan, liquid solar gold)
-    let c_void = [11.0_f32, 7.0, 24.0];
-    let c_violet = [109.0_f32, 29.0, 255.0];
-    let c_magenta = [255.0_f32, 54.0, 200.0];
-    let c_cyan = [18.0_f32, 214.0, 255.0];
-    let c_gold = [255.0_f32, 170.0, 29.0];
+    // Subtle nocturnal slate-moss paper base with whisper-faint golden-spore & lichen wash
+    let c_void = [16.0_f32, 19.0, 26.0];
+    let c_moss = [28.0_f32, 42.0, 44.0];
+    let c_ochre = [46.0_f32, 38.0, 28.0];
+    let c_iris = [34.0_f32, 30.0, 50.0];
 
     let fbm_tile = |u: f32, v: f32| -> f32 {
         let a = (u * TAU).sin() * (v * TAU).cos();
-        let b = ((u * 2.0 + v) * TAU + 0.7).sin() * 0.55;
-        let c = ((u - v * 2.0) * TAU + 1.9).cos() * 0.45;
-        let d = ((u * 3.0 + v * 2.0) * TAU + 2.6).sin() * 0.25;
-        (a + b + c + d) * 0.26 + 0.5
+        let b = ((u * 2.0 + v) * TAU + 0.7).sin() * 0.50;
+        let c = ((u - v * 2.0) * TAU + 1.9).cos() * 0.40;
+        (a + b + c) * 0.28 + 0.5
     };
 
     for y in 0..N {
         let v = y as f32 / N as f32;
         for x in 0..N {
             let u = x as f32 / N as f32;
-            // Two-layer seamless domain warping mimicking heated mineral oil & dye globules
             let qx = fbm_tile(u, v);
             let qy = fbm_tile(u + 0.37, v + 0.61);
-            let rx = fbm_tile(u + 0.28 * qx, v + 0.28 * qy);
-            let ry = fbm_tile(u - 0.24 * qy + 0.19, v + 0.24 * qx + 0.43);
-            let f = fbm_tile(u + 0.32 * rx, v + 0.32 * ry).clamp(0.0, 1.0);
+            let f = fbm_tile(u + 0.22 * qx, v + 0.22 * qy).clamp(0.0, 1.0);
 
-            // Smooth cellular oil ridges
-            let w_violet = (1.0 - (f - 0.32).abs() * 3.0).clamp(0.0, 1.0) * 0.28;
-            let w_mag = (1.0 - (f - 0.58).abs() * 3.4).clamp(0.0, 1.0) * 0.26;
-            let w_cyan = (1.0 - (rx - 0.62).abs() * 3.8).clamp(0.0, 1.0) * 0.19;
-            let w_gold = (1.0 - (ry - 0.68).abs() * 4.4).clamp(0.0, 1.0) * 0.16;
+            let w_moss = (1.0 - (f - 0.36).abs() * 2.6).clamp(0.0, 1.0) * 0.34;
+            let w_ochre = (1.0 - (qx - 0.64).abs() * 3.0).clamp(0.0, 1.0) * 0.22;
+            let w_iris = (1.0 - (qy - 0.52).abs() * 2.8).clamp(0.0, 1.0) * 0.26;
 
             let mut rgb = c_void;
-            for (pigment, w) in [
-                (c_violet, w_violet),
-                (c_magenta, w_mag),
-                (c_cyan, w_cyan),
-                (c_gold, w_gold),
-            ] {
+            for (pigment, w) in [(c_moss, w_moss), (c_ochre, w_ochre), (c_iris, w_iris)] {
                 for ch in 0..3 {
                     rgb[ch] += (pigment[ch] - rgb[ch]) * w;
                 }
+            }
+            // Subtle 32px field-journal dot grid
+            let gx = x % 32;
+            let gy = y % 32;
+            let dx = if gx <= 16 { gx as f32 } else { (32 - gx) as f32 };
+            let dy = if gy <= 16 { gy as f32 } else { (32 - gy) as f32 };
+            let dot_d = dx.hypot(dy);
+            if dot_d < 1.35 {
+                let k = (1.35 - dot_d) * 0.14;
+                rgb[0] += (216.0 - rgb[0]) * k;
+                rgb[1] += (195.0 - rgb[1]) * k;
+                rgb[2] += (148.0 - rgb[2]) * k;
             }
             pixels.push(Color32::from_rgb(
                 rgb[0].clamp(0.0, 255.0) as u8,
@@ -1155,7 +1155,7 @@ fn prism_liquid_light_texture(ctx: &egui::Context) -> egui::TextureHandle {
         wrap_mode: egui::TextureWrapMode::Repeat,
         mipmap_mode: None,
     };
-    let tex = ctx.load_texture("prism_liquid_light", img, opts);
+    let tex = ctx.load_texture("prism_sketchbook_bg", img, opts);
     ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
     tex
 }
@@ -1168,7 +1168,7 @@ fn prism_liquid_light_mesh(ctx: &egui::Context, rect: Rect) -> Shape {
     let mut mesh = egui::Mesh::with_texture(tex.id());
     let uv = Rect::from_min_max(
         pos2(0.0, 0.0),
-        pos2((rect.width() / 420.0).max(0.25), (rect.height() / 420.0).max(0.25)),
+        pos2((rect.width() / 256.0).max(0.25), (rect.height() / 256.0).max(0.25)),
     );
     mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
     Shape::mesh(mesh)
@@ -1349,31 +1349,515 @@ fn vellum_dots_tile_mesh(ctx: &egui::Context, rect: Rect, dot_col: Color32) -> S
     Shape::mesh(mesh)
 }
 
-fn prism_iridescent_top_rim(rect: Rect) -> Vec<Shape> {
-    let inset = 12.0_f32;
-    let span = (rect.width() - inset * 2.0).max(0.0);
-    if span < 24.0 {
-        return Vec::new();
+#[inline]
+fn rot_offset(origin: Pos2, dx: f32, dy: f32, cos_a: f32, sin_a: f32) -> Pos2 {
+    pos2(
+        origin.x + dx * cos_a - dy * sin_a,
+        origin.y + dx * sin_a + dy * cos_a,
+    )
+}
+
+fn push_rot_quad(
+    shapes: &mut Vec<Shape>,
+    center: Pos2,
+    w: f32,
+    h: f32,
+    angle: f32,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    let (s, c) = angle.sin_cos();
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let pts = vec![
+        rot_offset(center, -hw, -hh, c, s),
+        rot_offset(center, hw, -hh, c, s),
+        rot_offset(center, hw, hh, c, s),
+        rot_offset(center, -hw, hh, c, s),
+    ];
+    shapes.push(Shape::convex_polygon(pts, fill, stroke));
+}
+
+fn push_masking_tape(shapes: &mut Vec<Shape>, center: Pos2, w: f32, h: f32, angle: f32, alpha: u8) {
+    let fill = Color32::from_rgba_unmultiplied(226, 212, 174, alpha);
+    let edge = Color32::from_rgba_unmultiplied(242, 232, 202, alpha.saturating_add(18));
+    push_rot_quad(shapes, center, w, h, angle, fill, Stroke::new(0.75_f32, edge));
+}
+
+/// Hand-drawn botanical mushroom (curved stem, partial veil ring, convex bell cap, gill lines,
+/// cap speckles, and drifting spores). Optional `die_cut` renders an archival vinyl sticker border.
+#[allow(clippy::too_many_arguments)]
+fn push_mushroom(
+    shapes: &mut Vec<Shape>,
+    base: Pos2,
+    scale: f32,
+    tilt: f32,
+    cap_fill: Option<Color32>,
+    stem_col: Color32,
+    ink: Color32,
+    die_cut: bool,
+) {
+    let (s, c) = tilt.sin_cos();
+    let pt = |dx: f32, dy: f32| rot_offset(base, dx * scale, dy * scale, c, s);
+    let stem_pts = vec![
+        pt(0.0, 0.0),
+        pt(-1.4, -4.5),
+        pt(0.8, -9.5),
+        pt(0.3, -14.8),
+        pt(0.0, -18.5),
+    ];
+    let mut cap_pts = Vec::with_capacity(13);
+    for i in 0..=10 {
+        let t = i as f32 / 10.0;
+        let a = std::f32::consts::PI * (1.0 - t); // PI -> 0 (left rim over dome to right rim)
+        let rx = 10.2_f32;
+        let ry = 8.4_f32;
+        let x = a.cos() * rx;
+        // Subtle umbo peak in center of cap
+        let umbo = (-((x / 3.2) * (x / 3.2))).exp() * 1.6;
+        let y = -17.0 - a.sin() * ry - umbo;
+        cap_pts.push(pt(x, y));
     }
-    let y = rect.top() + 1.0;
-    let x0 = rect.left() + inset;
-    let x1 = x0 + span * 0.34;
-    let x2 = x0 + span * 0.68;
-    let x3 = rect.right() - inset;
-    vec![
-        Shape::line_segment(
-            [pos2(x0, y), pos2(x1, y)],
-            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 92, 225, 175)),
-        ),
-        Shape::line_segment(
-            [pos2(x1, y), pos2(x2, y)],
-            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 190, 59, 165)),
-        ),
-        Shape::line_segment(
-            [pos2(x2, y), pos2(x3, y)],
-            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(71, 229, 255, 175)),
-        ),
-    ]
+
+    if die_cut {
+        // Soft drop shadow + ivory die-cut vinyl silhouette behind cap and stem
+        let sh_off = vec2(1.8 * scale, 2.4 * scale);
+        let sh_col = Color32::from_rgba_unmultiplied(4, 6, 10, 88);
+        let vinyl = Color32::from_rgba_unmultiplied(238, 232, 214, 212);
+        let mut backing_cap = Vec::with_capacity(11);
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            let a = std::f32::consts::PI * (1.0 - t);
+            let x = a.cos() * 12.6;
+            let y = -16.6 - a.sin() * 10.8;
+            backing_cap.push(pt(x, y));
+        }
+        let sh_cap: Vec<Pos2> = backing_cap.iter().map(|p| *p + sh_off).collect();
+        shapes.push(Shape::convex_polygon(sh_cap, sh_col, Stroke::NONE));
+        let sh_stem: Vec<Pos2> = stem_pts.iter().map(|p| *p + sh_off).collect();
+        shapes.push(Shape::line(sh_stem, Stroke::new((6.4 * scale).max(2.0), sh_col)));
+        shapes.push(Shape::line(stem_pts.clone(), Stroke::new((6.2 * scale).max(2.0), vinyl)));
+        shapes.push(Shape::convex_polygon(backing_cap, vinyl, Stroke::NONE));
+    }
+
+    // Sinuous stem + delicate veil skirt
+    shapes.push(Shape::line(stem_pts.clone(), Stroke::new((2.8 * scale).max(1.0), stem_col)));
+    shapes.push(Shape::line(stem_pts, Stroke::new((0.9 * scale).max(0.6), ink)));
+    shapes.push(Shape::line(
+        vec![pt(-2.5, -12.6), pt(0.2, -11.4), pt(2.9, -12.7)],
+        Stroke::new((0.85 * scale).max(0.55), ink),
+    ));
+
+    // Cap underside shadow & fine gill striations
+    let gill_fill = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), (ink.a() / 3).max(16));
+    let underside = vec![
+        pt(-9.6, -17.0),
+        pt(-5.0, -15.2),
+        pt(0.0, -14.7),
+        pt(5.0, -15.2),
+        pt(9.6, -17.0),
+    ];
+    shapes.push(Shape::convex_polygon(underside, gill_fill, Stroke::NONE));
+    for g in -3..=3 {
+        let gx = g as f32 * 2.4;
+        shapes.push(Shape::line_segment(
+            [pt(0.0, -17.2), pt(gx, -15.4)],
+            Stroke::new((0.65 * scale).max(0.45), ink),
+        ));
+    }
+
+    // Bell cap fill + crisp botanical ink outline
+    if let Some(fill) = cap_fill {
+        shapes.push(Shape::convex_polygon(cap_pts.clone(), fill, Stroke::new((0.95 * scale).max(0.6), ink)));
+        let spot_col = Color32::from_rgba_unmultiplied(245, 239, 224, if die_cut { 205 } else { 145 });
+        for &(sx, sy, sr) in &[
+            (-4.2_f32, -21.2_f32, 1.15_f32),
+            (0.6, -23.6, 1.3),
+            (4.5, -20.8, 1.05),
+            (-1.2, -19.5, 0.9),
+            (2.4, -22.2, 0.8),
+        ] {
+            shapes.push(Shape::circle_filled(pt(sx, sy), (sr * scale).max(0.7), spot_col));
+        }
+    } else {
+        shapes.push(Shape::closed_line(cap_pts, Stroke::new((0.95 * scale).max(0.65), ink)));
+    }
+
+    // Tiny drifting spore dots above the cap
+    let spore = Color32::from_rgba_unmultiplied(226, 184, 108, if die_cut { 165 } else { 95 });
+    for &(sx, sy, sr) in &[(-5.5_f32, -28.0_f32, 0.9_f32), (3.2, -30.5, 1.1), (7.5, -26.2, 0.75)] {
+        shapes.push(Shape::circle_filled(pt(sx, sy), (sr * scale).max(0.65), spore));
+    }
+}
+
+/// Hand-drawn Fibonacci golden-ratio spiral & nested subdivision rectangles (subtle chalk geometry).
+fn push_fibonacci_spiral(shapes: &mut Vec<Shape>, origin: Pos2, scale: f32, chalk: Color32, gold: Color32) {
+    let box_st = Stroke::new(0.75_f32, chalk);
+    // Outer golden rectangle & nested subdivisions
+    let w = 130.0 * scale;
+    let h = 80.3 * scale;
+    let outer = Rect::from_min_size(origin, vec2(w, h));
+    shapes.push(Shape::rect_stroke(outer, CornerRadius::ZERO, box_st, StrokeKind::Middle));
+    // Vertical & horizontal golden-ratio partitions
+    let x1 = origin.x + h;
+    let y1 = origin.y + (w - h);
+    let x2 = x1 + (h - (w - h));
+    shapes.push(Shape::line_segment([pos2(x1, outer.top()), pos2(x1, outer.bottom())], box_st));
+    shapes.push(Shape::line_segment([pos2(x1, y1), pos2(outer.right(), y1)], box_st));
+    shapes.push(Shape::line_segment([pos2(x2, y1), pos2(x2, outer.bottom())], box_st));
+
+    // Smooth logarithmic golden spiral
+    let center = pos2(origin.x + w * 0.72, origin.y + h * 0.62);
+    let mut pts = Vec::with_capacity(64);
+    for i in 0..64 {
+        let t = i as f32 / 63.0;
+        let theta = t * std::f32::consts::TAU * 2.15 + 0.4;
+        let r = 2.4 * scale * (0.3063 * theta).exp();
+        if r > w * 0.78 {
+            break;
+        }
+        pts.push(pos2(center.x + theta.cos() * r, center.y + theta.sin() * r));
+    }
+    if pts.len() >= 2 {
+        shapes.push(Shape::line(pts, Stroke::new(1.1_f32, gold)));
+    }
+    // Fine radial construction rings around the eye of the spiral
+    shapes.push(Shape::circle_stroke(center, 11.0 * scale, box_st));
+    shapes.push(Shape::circle_filled(center, 1.8 * scale, gold));
+}
+
+/// Recursive organic fractal mycelium / canopy tree (depth-limited, deterministic).
+fn push_fractal_tree(
+    shapes: &mut Vec<Shape>,
+    root: Pos2,
+    len: f32,
+    angle: f32,
+    depth: u8,
+    branch_col: Color32,
+    spore_col: Color32,
+) {
+    if depth == 0 || len < 4.0 {
+        shapes.push(Shape::circle_filled(root, 1.4, spore_col));
+        return;
+    }
+    let tip = pos2(root.x + angle.cos() * len, root.y + angle.sin() * len);
+    let width = (0.55 + depth as f32 * 0.28).min(1.8);
+    shapes.push(Shape::line_segment([root, tip], Stroke::new(width, branch_col)));
+    push_fractal_tree(shapes, tip, len * 0.71, angle - 0.44, depth - 1, branch_col, spore_col);
+    push_fractal_tree(shapes, tip, len * 0.66, angle + 0.38, depth - 1, branch_col, spore_col);
+    if depth >= 3 {
+        // Fine mycelium mid-shoot
+        let mid = pos2((root.x + tip.x) * 0.5, (root.y + tip.y) * 0.5);
+        push_fractal_tree(shapes, mid, len * 0.45, angle + 0.72, depth - 2, branch_col, spore_col);
+    }
+}
+
+/// Sacred consciousness third-eye diagram (vesica piscis arcs, concentric wave rings, radiating rays,
+/// optional die-cut vinyl sticker diamond backing).
+#[allow(clippy::too_many_arguments)]
+fn push_consciousness_eye(
+    shapes: &mut Vec<Shape>,
+    center: Pos2,
+    radius: f32,
+    tilt: f32,
+    chalk: Color32,
+    gold: Color32,
+    teal: Color32,
+    die_cut: bool,
+) {
+    let (s, c) = tilt.sin_cos();
+    let pt = |dx: f32, dy: f32| rot_offset(center, dx, dy, c, s);
+
+    if die_cut {
+        let sh_off = vec2(2.0, 2.8);
+        let sh_col = Color32::from_rgba_unmultiplied(4, 6, 10, 92);
+        let vinyl = Color32::from_rgba_unmultiplied(238, 232, 214, 214);
+        let badge_fill = Color32::from_rgba_unmultiplied(26, 32, 46, 235);
+        let rx = radius * 1.48;
+        let ry = radius * 1.18;
+        let outer = vec![pt(0.0, -ry), pt(rx, 0.0), pt(0.0, ry), pt(-rx, 0.0)];
+        let inner = vec![
+            pt(0.0, -ry + 3.0),
+            pt(rx - 3.6, 0.0),
+            pt(0.0, ry - 3.0),
+            pt(-rx + 3.6, 0.0),
+        ];
+        shapes.push(Shape::convex_polygon(
+            outer.iter().map(|p| *p + sh_off).collect(),
+            sh_col,
+            Stroke::NONE,
+        ));
+        shapes.push(Shape::convex_polygon(outer, vinyl, Stroke::NONE));
+        shapes.push(Shape::convex_polygon(inner, badge_fill, Stroke::new(0.8_f32, gold)));
+    } else {
+        // Concentric harmonic wave rings & sacred diamond geometry
+        shapes.push(Shape::circle_stroke(center, radius * 1.38, Stroke::new(0.7_f32, chalk)));
+        shapes.push(Shape::circle_stroke(center, radius * 1.05, Stroke::new(0.75_f32, chalk)));
+        let tri = vec![
+            pt(0.0, -radius * 1.42),
+            pt(radius * 1.24, radius * 0.72),
+            pt(-radius * 1.24, radius * 0.72),
+        ];
+        shapes.push(Shape::closed_line(tri, Stroke::new(0.8_f32, chalk)));
+    }
+
+    // Vesica piscis almond eye curves
+    let mut upper = Vec::with_capacity(17);
+    let mut lower = Vec::with_capacity(17);
+    for i in 0..=16 {
+        let u = (i as f32 / 16.0) * 2.0 - 1.0; // -1 .. 1
+        let x = u * radius * 0.92;
+        let arch = (1.0 - u * u).max(0.0).powf(0.85) * radius * 0.48;
+        upper.push(pt(x, -arch));
+        lower.push(pt(x, arch));
+    }
+    let eye_stroke = Stroke::new(if die_cut { 1.25_f32 } else { 0.95_f32 }, gold);
+    shapes.push(Shape::line(upper, eye_stroke));
+    shapes.push(Shape::line(lower, eye_stroke));
+
+    // Iris, pupil & delicate consciousness rays
+    shapes.push(Shape::circle_stroke(center, radius * 0.34, Stroke::new(1.0_f32, teal)));
+    shapes.push(Shape::circle_filled(
+        center,
+        radius * 0.24,
+        Color32::from_rgba_unmultiplied(teal.r(), teal.g(), teal.b(), if die_cut { 70 } else { 36 }),
+    ));
+    shapes.push(Shape::circle_filled(center, radius * 0.12, gold));
+    for i in 0..10 {
+        let a = -std::f32::consts::PI * 0.85 + (i as f32 / 9.0) * std::f32::consts::PI * 0.70;
+        let p0 = pt(a.cos() * radius * 0.66, a.sin() * radius * 0.66 - radius * 0.14);
+        let p1 = pt(a.cos() * radius * 0.96, a.sin() * radius * 0.96 - radius * 0.14);
+        shapes.push(Shape::line_segment([p0, p1], Stroke::new(0.75_f32, chalk)));
+    }
+}
+
+/// Tilted matte paper post-it note with adhesive header band, corner fold, and tiny ink sketch.
+#[allow(clippy::too_many_arguments)]
+fn push_post_it_note(
+    shapes: &mut Vec<Shape>,
+    center: Pos2,
+    w: f32,
+    h: f32,
+    tilt: f32,
+    paper: Color32,
+    ink: Color32,
+    doodle_kind: u8,
+) {
+    let (s, c) = tilt.sin_cos();
+    let pt = |dx: f32, dy: f32| rot_offset(center, dx, dy, c, s);
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+
+    // Grounded paper shadow
+    push_rot_quad(
+        shapes,
+        center + vec2(2.5, 3.5),
+        w,
+        h,
+        tilt,
+        Color32::from_rgba_unmultiplied(4, 6, 10, 76),
+        Stroke::NONE,
+    );
+    // Matte paper square + subtle edge
+    let edge = Color32::from_rgba_unmultiplied(
+        paper.r().saturating_sub(28),
+        paper.g().saturating_sub(28),
+        paper.b().saturating_sub(24),
+        paper.a(),
+    );
+    push_rot_quad(shapes, center, w, h, tilt, paper, Stroke::new(0.8_f32, edge));
+    // Darker adhesive strip at top
+    let strip_col = Color32::from_rgba_unmultiplied(
+        paper.r().saturating_sub(20),
+        paper.g().saturating_sub(20),
+        paper.b().saturating_sub(18),
+        paper.a(),
+    );
+    let strip_h = (h * 0.18).clamp(5.0, 12.0);
+    push_rot_quad(
+        shapes,
+        pt(0.0, -hh + strip_h * 0.5),
+        w - 1.0,
+        strip_h,
+        tilt,
+        strip_col,
+        Stroke::NONE,
+    );
+    // Curled bottom-right corner crease
+    let curl = (w.min(h) * 0.18).clamp(5.0, 10.0);
+    let fold_pts = vec![pt(hw - curl, hh), pt(hw, hh - curl), pt(hw - curl, hh - curl)];
+    shapes.push(Shape::convex_polygon(fold_pts, edge, Stroke::NONE));
+
+    // Tiny hand-drawn sketch on the sticky note
+    let st = Stroke::new(0.85_f32, ink);
+    match doodle_kind % 3 {
+        0 => {
+            // Mini mushroom + 2 wavy note lines
+            let m_base = pt(-hw * 0.25, hh * 0.42);
+            push_mushroom(shapes, m_base, (w / 56.0).clamp(0.45, 1.0), tilt, None, ink, ink, false);
+            for row in 0..3 {
+                let ry = -hh * 0.12 + row as f32 * (h * 0.17);
+                let mut line = Vec::with_capacity(6);
+                for k in 0..6 {
+                    let u = k as f32 / 5.0;
+                    let lx = hw * 0.08 + u * (hw * 0.68);
+                    let ly = ry + ((k % 2) as f32 - 0.5) * 1.4;
+                    line.push(pt(lx, ly));
+                }
+                shapes.push(Shape::line(line, st));
+            }
+        }
+        1 => {
+            // Mini spiral + consciousness eye doodle
+            let sc = pt(0.0, hh * 0.08);
+            let mut sp = Vec::with_capacity(28);
+            for i in 0..28 {
+                let t = i as f32 / 27.0;
+                let a = t * std::f32::consts::TAU * 2.0;
+                let r = t * (w.min(h) * 0.24);
+                sp.push(pt(a.cos() * r, hh * 0.08 + a.sin() * r));
+            }
+            shapes.push(Shape::line(sp, st));
+            shapes.push(Shape::circle_filled(sc, 1.4, ink));
+            shapes.push(Shape::line(
+                vec![pt(-hw * 0.62, hh * 0.58), pt(0.0, hh * 0.55), pt(hw * 0.42, hh * 0.60)],
+                st,
+            ));
+        }
+        _ => {
+            // Mini Sierpinski fractal triangle + wave note
+            let r = w.min(h) * 0.24;
+            let cy = hh * 0.05;
+            let a = pt(0.0, cy - r);
+            let b = pt(r * 0.92, cy + r * 0.72);
+            let d = pt(-r * 0.92, cy + r * 0.72);
+            shapes.push(Shape::closed_line(vec![a, b, d], st));
+            let ab = pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+            let bd = pos2((b.x + d.x) * 0.5, (b.y + d.y) * 0.5);
+            let da = pos2((d.x + a.x) * 0.5, (d.y + a.y) * 0.5);
+            shapes.push(Shape::closed_line(vec![ab, bd, da], st));
+            shapes.push(Shape::line(
+                vec![pt(-hw * 0.60, hh * 0.60), pt(hw * 0.38, hh * 0.58)],
+                st,
+            ));
+        }
+    }
+}
+
+/// Subtle, deterministic sketchbook ephemera hanging off or peeking from behind card borders on
+/// `ThemeId::PrismTrip` (post-it tabs, sprouting mycelium mushrooms, corner masking tape, and
+/// mini die-cut corner stickers). Returns `(behind_card_shapes, over_corner_shapes)` strictly
+/// outside inner text/button areas so legibility and hit targets stay 100% unobstructed.
+fn prism_card_ephemera(rect: Rect, seed: u64, allow_top_sprouts: bool) -> (Vec<Shape>, Vec<Shape>) {
+    if !rect.is_positive() || !rect.is_finite() || rect.width() < 220.0 || rect.height() < 72.0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut behind = Vec::new();
+    let mut over = Vec::new();
+    let variant = (seed % 3) as u8;
+    let gold = Color32::from_rgba_unmultiplied(226, 164, 76, 155);
+    let coral = Color32::from_rgba_unmultiplied(216, 110, 96, 205);
+    let ochre = Color32::from_rgba_unmultiplied(214, 164, 78, 210);
+    let stem = Color32::from_rgba_unmultiplied(228, 220, 198, 200);
+    let ink = Color32::from_rgba_unmultiplied(36, 32, 24, 185);
+    let dark_ink = Color32::from_rgba_unmultiplied(22, 20, 18, 200);
+
+    match variant {
+        0 => {
+            // Sticky post-it tab peeking out behind the top-right edge + subtle corner masking tape
+            let tab_paper = Color32::from_rgba_unmultiplied(216, 196, 126, 205);
+            let tab_center = pos2(rect.right() + 1.0, rect.top() + 26.0);
+            push_post_it_note(&mut behind, tab_center, 24.0, 26.0, 0.14, tab_paper, ink, 1);
+            push_masking_tape(&mut over, pos2(rect.right() - 10.0, rect.top() + 2.0), 22.0, 6.5, 0.58, 52);
+        }
+        1 => {
+            // Pair of slender mushrooms sprouting up off the top-right card rim + bottom-right tape
+            if allow_top_sprouts {
+                let m1 = pos2(rect.right() - 30.0, rect.top() + 1.5);
+                let m2 = pos2(rect.right() - 18.0, rect.top() + 1.5);
+                push_mushroom(&mut behind, m1, 0.52, -0.14, Some(coral), stem, dark_ink, false);
+                push_mushroom(&mut behind, m2, 0.36, 0.18, Some(ochre), stem, dark_ink, false);
+            } else {
+                let tab_paper = Color32::from_rgba_unmultiplied(155, 184, 160, 200);
+                push_post_it_note(
+                    &mut behind,
+                    pos2(rect.right() + 1.0, rect.bottom() - 28.0),
+                    24.0,
+                    24.0,
+                    -0.12,
+                    tab_paper,
+                    ink,
+                    2,
+                );
+            }
+            push_masking_tape(&mut over, pos2(rect.right() - 10.0, rect.bottom() - 2.0), 22.0, 6.5, -0.56, 48);
+        }
+        _ => {
+            // Sage post-it scrap peeking out from behind the lower-right edge + tiny mushroom on rim
+            let sage = Color32::from_rgba_unmultiplied(158, 184, 162, 198);
+            push_post_it_note(
+                &mut behind,
+                pos2(rect.right() - 18.0, rect.bottom() + 1.0),
+                28.0,
+                20.0,
+                -0.11,
+                sage,
+                ink,
+                0,
+            );
+            if allow_top_sprouts {
+                push_mushroom(
+                    &mut behind,
+                    pos2(rect.right() - 22.0, rect.top() + 1.5),
+                    0.44,
+                    0.12,
+                    Some(ochre),
+                    stem,
+                    dark_ink,
+                    false,
+                );
+            }
+            // Delicate golden sketchbook tick flourish along top-right rim
+            over.push(Shape::line_segment(
+                [pos2(rect.right() - 78.0, rect.top() + 1.0), pos2(rect.right() - 16.0, rect.top() + 1.0)],
+                Stroke::new(1.2_f32, gold),
+            ));
+        }
+    }
+    (behind, over)
+}
+
+fn stable_title_seed(title: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in title.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Paint subtle Prism Trip bezel ephemera strictly inside the floating Lantern card rect
+/// (preserving Win32 window bounds, DWM transparency, and all interactive controls).
+pub fn paint_prism_lantern_accent(painter: &egui::Painter, rect: Rect) {
+    if !rect.is_positive() || !rect.is_finite() || rect.width() < 180.0 || rect.height() < 64.0 {
+        return;
+    }
+    let mut shapes = Vec::new();
+    let chalk = Color32::from_rgba_unmultiplied(226, 212, 178, 34);
+    let gold = Color32::from_rgba_unmultiplied(226, 164, 76, 62);
+    let teal = Color32::from_rgba_unmultiplied(91, 217, 164, 52);
+    push_masking_tape(&mut shapes, pos2(rect.right() - 16.0, rect.top() + 9.0), 24.0, 6.5, 0.56, 44);
+    push_consciousness_eye(
+        &mut shapes,
+        pos2(rect.right() - 28.0, rect.top() + 34.0),
+        12.0,
+        0.08,
+        chalk,
+        gold,
+        teal,
+        false,
+    );
+    painter.with_clip_rect(rect).extend(shapes);
 }
 
 /// Paint whisper-faint generative backdrop motifs behind app surfaces (`DraftingGrid`,
@@ -1394,34 +1878,144 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
         crate::theme::CanvasMotif::LiquidLightShow => {
             let mut shapes = Vec::new();
             shapes.push(prism_liquid_light_mesh(painter.ctx(), rect));
-            // Sweeping hypnotic Moiré harmonic curves across the liquid canvas
+
             let w = rect.width();
             let h = rect.height();
-            let step = (w / 32.0).clamp(10.0, 24.0);
-            let cols = [
-                Color32::from_rgba_unmultiplied(255, 92, 225, 42),
-                Color32::from_rgba_unmultiplied(255, 190, 59, 34),
-                Color32::from_rgba_unmultiplied(71, 229, 255, 40),
-                Color32::from_rgba_unmultiplied(57, 243, 181, 34),
-            ];
-            for band in 0..6 {
-                let y0 = rect.top() + h * (0.14 + band as f32 * 0.145);
-                let phase = band as f32 * 0.85;
-                let amp = (h * 0.042).clamp(6.0, 28.0);
-                let mut pts = Vec::new();
-                let mut x = rect.left();
-                loop {
-                    let u = ((x - rect.left()) / w.max(1.0)) * std::f32::consts::TAU;
-                    let dy = (u * 1.5 + phase).sin() * amp
-                        + (u * 3.0 - phase * 0.7).cos() * (amp * 0.36);
-                    pts.push(pos2(x, y0 + dy));
-                    if x >= rect.right() {
-                        break;
-                    }
-                    x = (x + step).min(rect.right());
-                }
-                shapes.push(Shape::line(pts, Stroke::new(1.15_f32, cols[band % cols.len()])));
+            let wide = w >= 620.0;
+            let chalk = Color32::from_rgba_unmultiplied(232, 222, 198, if wide { 28 } else { 22 });
+            let chalk_mid = Color32::from_rgba_unmultiplied(232, 222, 198, if wide { 42 } else { 30 });
+            let gold_sketch = Color32::from_rgba_unmultiplied(226, 164, 76, if wide { 46 } else { 32 });
+            let teal_sketch = Color32::from_rgba_unmultiplied(91, 217, 164, if wide { 38 } else { 26 });
+            let coral_sticker = Color32::from_rgba_unmultiplied(214, 108, 92, 178);
+            let ochre_sticker = Color32::from_rgba_unmultiplied(214, 162, 74, 178);
+            let stem_sticker = Color32::from_rgba_unmultiplied(232, 224, 202, 182);
+            let ink_dark = Color32::from_rgba_unmultiplied(30, 26, 22, 170);
+
+            // 1. Subtle chalk Fibonacci golden-ratio spiral in upper-right desk margin
+            let fib_scale = (w / 900.0).clamp(0.55, 1.05);
+            push_fibonacci_spiral(
+                &mut shapes,
+                pos2(rect.right() - 148.0 * fib_scale, rect.top() + 26.0),
+                fib_scale,
+                chalk,
+                gold_sketch,
+            );
+
+            // 2. Recursive fractal mycelium canopy growing gently from lower-left outer edge
+            push_fractal_tree(
+                &mut shapes,
+                pos2(rect.left() + if wide { 24.0 } else { 14.0 }, rect.bottom() - 16.0),
+                (h * if wide { 0.082 } else { 0.068 }).clamp(22.0, 54.0),
+                -std::f32::consts::FRAC_PI_2 + 0.16,
+                4,
+                chalk_mid,
+                teal_sketch,
+            );
+
+            // 3. Consciousness third-eye sacred geometry sketch in lower-right outer margin
+            push_consciousness_eye(
+                &mut shapes,
+                pos2(rect.right() - if wide { 56.0 } else { 36.0 }, rect.bottom() - 108.0),
+                (w * 0.036).clamp(18.0, 34.0),
+                -0.12,
+                chalk,
+                gold_sketch,
+                teal_sketch,
+                false,
+            );
+
+            // 4. Botanical mushroom ink study tucked on the far-left edge
+            push_mushroom(
+                &mut shapes,
+                pos2(rect.left() + if wide { 18.0 } else { 10.0 }, rect.top() + h * 0.58),
+                if wide { 0.98 } else { 0.72 },
+                0.10,
+                None,
+                chalk_mid,
+                chalk_mid,
+                false,
+            );
+            if wide {
+                push_mushroom(
+                    &mut shapes,
+                    pos2(rect.left() + 31.0, rect.top() + h * 0.60),
+                    0.66,
+                    -0.16,
+                    None,
+                    chalk_mid,
+                    chalk_mid,
+                    false,
+                );
             }
+
+            // 5. Tactile die-cut stickers & tilted matte post-it notes in wide outer desk margins
+            //    (kept off narrow Compact canvas so un-carded Recent rows stay 100% crisp)
+            if wide {
+                let st_base = pos2(rect.left() + 28.0, rect.bottom() - 22.0);
+                push_mushroom(
+                    &mut shapes,
+                    st_base,
+                    0.88,
+                    -0.15,
+                    Some(coral_sticker),
+                    stem_sticker,
+                    ink_dark,
+                    true,
+                );
+                push_mushroom(
+                    &mut shapes,
+                    st_base + vec2(15.0, 3.0),
+                    0.58,
+                    0.18,
+                    Some(ochre_sticker),
+                    stem_sticker,
+                    ink_dark,
+                    true,
+                );
+
+                let note_sage = Color32::from_rgba_unmultiplied(154, 180, 158, 152);
+                let note_canary = Color32::from_rgba_unmultiplied(214, 194, 124, 152);
+                let note_ink = Color32::from_rgba_unmultiplied(36, 34, 28, 165);
+                push_post_it_note(
+                    &mut shapes,
+                    pos2(rect.right() - 36.0, rect.bottom() - 40.0),
+                    50.0,
+                    48.0,
+                    0.10,
+                    note_sage,
+                    note_ink,
+                    1,
+                );
+                push_masking_tape(
+                    &mut shapes,
+                    pos2(rect.right() - 38.0, rect.bottom() - 64.0),
+                    22.0,
+                    6.5,
+                    -0.08,
+                    50,
+                );
+                push_post_it_note(
+                    &mut shapes,
+                    pos2(rect.left() + 42.0, rect.top() + 84.0),
+                    48.0,
+                    46.0,
+                    -0.09,
+                    note_canary,
+                    note_ink,
+                    0,
+                );
+                push_consciousness_eye(
+                    &mut shapes,
+                    pos2(rect.right() - 34.0, rect.top() + h * 0.62),
+                    15.5,
+                    0.12,
+                    Color32::from_rgba_unmultiplied(235, 224, 198, 118),
+                    Color32::from_rgba_unmultiplied(226, 164, 76, 185),
+                    Color32::from_rgba_unmultiplied(91, 217, 164, 180),
+                    true,
+                );
+            }
+
             if p.textured {
                 shapes.push(grain_mesh(painter.ctx(), rect, true));
             }
@@ -1803,7 +2397,15 @@ pub fn machined_bezel_frame(
     let card_rect = inner.response.rect;
     let inner_stroke = if focused { p.accent } else { p.line_soft() };
 
-    let mut shapes = card_surface_base(ui.ctx(), p, card_rect, p.hero_fill(), 14, 5);
+    let mut shapes = Vec::new();
+    let mut over_ephemera = Vec::new();
+    if p.motif == crate::theme::CanvasMotif::LiquidLightShow {
+        let seed = ui.next_auto_id().value().wrapping_add(1);
+        let (behind, over) = prism_card_ephemera(card_rect, seed, true);
+        shapes.extend(behind);
+        over_ephemera = over;
+    }
+    shapes.extend(card_surface_base(ui.ctx(), p, card_rect, p.hero_fill(), 14, 5));
     if p.grid.is_none() && grid_bg {
         shapes.extend(drafting_grid_shapes(card_rect, p));
     }
@@ -1821,9 +2423,7 @@ pub fn machined_bezel_frame(
         Stroke::new(1.0_f32, inner_stroke),
         StrokeKind::Inside,
     ));
-    if p.motif == crate::theme::CanvasMotif::LiquidLightShow {
-        shapes.extend(prism_iridescent_top_rim(card_rect));
-    }
+    shapes.extend(over_ephemera);
     ui.painter().set(bg_idx, Shape::Vec(shapes));
     card_rect
 }
@@ -1848,7 +2448,15 @@ pub fn elevated_card(
         });
     let rect = inner.response.rect;
     let border = if focused { p.accent } else { p.line_soft() };
-    let mut shapes = card_surface_base(ui.ctx(), p, rect, p.card_fill(), 14, 5);
+    let mut shapes = Vec::new();
+    let mut over_ephemera = Vec::new();
+    if p.motif == crate::theme::CanvasMotif::LiquidLightShow {
+        let seed = ui.next_auto_id().value().wrapping_add(2);
+        let (behind, over) = prism_card_ephemera(rect, seed, false);
+        shapes.extend(behind);
+        over_ephemera = over;
+    }
+    shapes.extend(card_surface_base(ui.ctx(), p, rect, p.card_fill(), 14, 5));
     if !p.textured {
         shapes.push(Shape::rect_stroke(
             rect.shrink(1.0),
@@ -1863,9 +2471,7 @@ pub fn elevated_card(
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     ));
-    if p.motif == crate::theme::CanvasMotif::LiquidLightShow {
-        shapes.extend(prism_iridescent_top_rim(rect));
-    }
+    shapes.extend(over_ephemera);
     ui.painter().set(bg_idx, Shape::Vec(shapes));
     rect
 }
@@ -2591,13 +3197,21 @@ fn frame_titled_ext_with_badges(
     let mut rect = inner.response.rect;
     rect.min.y += top_outer as f32;
     let painter = ui.painter();
-    let mut shapes = card_surface_base(ui.ctx(), p, rect, p.card_fill(), 10, 4);
+    let mut shapes = Vec::new();
+    let mut over_ephemera = Vec::new();
+    if p.motif == crate::theme::CanvasMotif::LiquidLightShow {
+        let (behind, over) = prism_card_ephemera(rect, stable_title_seed(cfg.title), true);
+        shapes.extend(behind);
+        over_ephemera = over;
+    }
+    shapes.extend(card_surface_base(ui.ctx(), p, rect, p.card_fill(), 10, 4));
     shapes.push(Shape::rect_stroke(
         rect,
         CornerRadius::same(12),
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     ));
+    shapes.extend(over_ephemera);
     painter.set(bg_idx, Shape::Vec(shapes));
 
     // Keep the seam mask strictly past the 12 px rounded top corners so it never clips the arc.
@@ -3511,14 +4125,28 @@ pub fn paint_shader_jewel(
     );
     clipped.rect_filled(line, CornerRadius::same(1), tp.muted.gamma_multiply(0.50));
     if theme.motif() == crate::theme::CanvasMotif::LiquidLightShow {
-        // 3-stop iridescent prism jewel ribbon for Prism Trip
+        // Miniature tilted sticky-note tab + coral mushroom cap dot + golden spiral line for Prism Trip
+        let tab = Rect::from_min_size(
+            pos2(card.right() - pad_x - 6.0, card.top() + pad_y - 1.0),
+            vec2(6.5, 6.0),
+        );
+        clipped.rect_filled(tab, CornerRadius::same(1), Color32::from_rgb(214, 194, 124));
         let y_mid = card.bottom() - pad_y * 0.85;
         let x0 = card.left() + pad_x;
-        let x3 = (card.right() - pad_x).max(x0 + 6.0);
-        let seg = (x3 - x0) / 3.0;
-        clipped.line_segment([pos2(x0, y_mid), pos2(x0 + seg, y_mid)], Stroke::new(2.2_f32, Color32::from_rgb(255, 92, 225)));
-        clipped.line_segment([pos2(x0 + seg, y_mid), pos2(x0 + seg * 2.0, y_mid)], Stroke::new(2.2_f32, Color32::from_rgb(255, 190, 59)));
-        clipped.line_segment([pos2(x0 + seg * 2.0, y_mid), pos2(x3, y_mid)], Stroke::new(2.2_f32, Color32::from_rgb(71, 229, 255)));
+        let x3 = (card.right() - pad_x - 5.0).max(x0 + 6.0);
+        let span = x3 - x0;
+        let spiral = vec![
+            pos2(x0, y_mid + 0.8),
+            pos2(x0 + span * 0.30, y_mid - 1.4),
+            pos2(x0 + span * 0.62, y_mid + 1.0),
+            pos2(x3, y_mid - 0.8),
+        ];
+        clipped.add(Shape::line(spiral, Stroke::new(1.3_f32, Color32::from_rgb(91, 217, 164))));
+        clipped.circle_filled(
+            pos2(card.left() + pad_x + 3.0, y_mid - 2.6),
+            2.1,
+            Color32::from_rgb(226, 114, 98),
+        );
     } else if theme.is_sculpted() {
         let y_mid = card.bottom() - pad_y * 0.9;
         let x0 = card.left() + pad_x;

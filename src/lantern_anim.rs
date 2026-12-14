@@ -800,29 +800,29 @@ fn draw_liquid_prism(
         0.55 + energy * 0.35
     };
 
-    // Prismatic 1967 analog liquid-light spectrum (or monochrome high-contrast fallback)
+    // Subtle botanical-psychedelic spore-gold, lichen, coral & twilight spectrum (or monochrome HC)
     let spectrum = if is_hc {
         [pal.accent, pal.secondary, pal.accent, pal.secondary]
     } else {
         [
-            Color32::from_rgb(255, 92, 225), // Hot prism magenta
-            Color32::from_rgb(255, 190, 59), // Liquid solar gold
-            Color32::from_rgb(57, 243, 181), // Acid mint
-            Color32::from_rgb(71, 229, 255), // Electric cyan
+            Color32::from_rgb(226, 164, 76), // Warm spore gold
+            Color32::from_rgb(91, 217, 164), // Bioluminescent lichen
+            Color32::from_rgb(240, 125, 120), // Amanita coral
+            Color32::from_rgb(168, 148, 224), // Twilight iris
         ]
     };
 
-    // Soft concentric liquid-oil aura rings inside the well
+    // Soft concentric botanical-aura rings inside the well
     for (idx, &frac) in [0.92_f32, 0.68, 0.44].iter().enumerate() {
         let col = spectrum[(idx + 3) % spectrum.len()];
         painter.circle_filled(
             center,
             well_r * frac * (0.86 + bloom * 0.14),
-            with_alpha(col, if is_hc { 0.10 } else { 0.11 + idx as f32 * 0.03 }),
+            with_alpha(col, if is_hc { 0.10 } else { 0.08 + idx as f32 * 0.025 }),
         );
     }
 
-    // Three counter-rotating 6-fold sacred-geometry oil-lamp rose mandalas
+    // Three counter-rotating 6-fold sacred-geometry fractal mandalas
     const STEPS: usize = 96;
     for layer in 0..3 {
         let dir = if layer % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
@@ -845,31 +845,33 @@ fn draw_liquid_prism(
         // Subtle glow under-stroke + crisp luminous filament
         painter.add(egui::Shape::line(
             pts.clone(),
-            Stroke::new(3.2 * scale, with_alpha(stroke_col, 0.26)),
+            Stroke::new(2.8 * scale, with_alpha(stroke_col, 0.20)),
         ));
         painter.add(egui::Shape::line(
             pts,
-            Stroke::new(1.45 * scale, with_alpha(stroke_col, 0.94)),
+            Stroke::new(1.35 * scale, with_alpha(stroke_col, 0.90)),
         ));
     }
 
-    // 12 orbiting liquid-light droplets expanding on speech peaks
+    // 12 orbiting spore-light motes expanding on speech peaks
     for i in 0..12 {
         let a = (i as f32 / 12.0) * TAU + phase * 0.65;
         let orbit = well_r * (0.48 + 0.34 * ((a * 3.0 - phase * 1.7).sin() * 0.5 + 0.5)) * (0.78 + bloom * 0.22);
         let p = center + vec2(a.cos(), a.sin()) * orbit.min(well_r - 3.0 * scale);
         let col = spectrum[i % spectrum.len()];
-        let dot_r = (1.6 + energy * 1.35 + (i % 2) as f32 * 0.45) * scale;
-        painter.circle_filled(p, dot_r * 1.9, with_alpha(col, 0.24));
+        let dot_r = (1.45 + energy * 1.25 + (i % 2) as f32 * 0.4) * scale;
+        painter.circle_filled(p, dot_r * 1.85, with_alpha(col, 0.20));
         painter.circle_filled(p, dot_r, col);
     }
 
-    // Luminous prism core jewel (guaranteed luminous over dark well even on light themes)
+    // Radiant mind's-eye core jewel (vesica arc + iris ring + luminous pupil)
     let core_col = mix_color(spectrum[0], spectrum[1], 0.5 + 0.5 * (phase * 1.5).sin());
-    let core_center = if is_hc { pal.secondary } else { Color32::from_rgb(248, 243, 255) };
-    painter.circle_filled(center, (5.5 + energy * 2.5) * scale, with_alpha(core_col, 0.38));
-    painter.circle_filled(center, (3.2 + energy * 1.4) * scale, core_center);
-    painter.circle_stroke(center, well_r, Stroke::new(1.2 * scale, with_alpha(spectrum[0], 0.65)));
+    let core_center = if is_hc { pal.secondary } else { Color32::from_rgb(245, 240, 228) };
+    let eye_r = (5.8 + energy * 2.2) * scale;
+    painter.circle_filled(center, eye_r, with_alpha(core_col, 0.30));
+    painter.circle_stroke(center, eye_r * 0.85, Stroke::new(1.0 * scale, with_alpha(core_col, 0.85)));
+    painter.circle_filled(center, (2.7 + energy * 1.1) * scale, core_center);
+    painter.circle_stroke(center, well_r, Stroke::new(1.15 * scale, with_alpha(spectrum[0], 0.58)));
 }
 
 /// Analytical damped harmonic oscillator (Ryan Juckett's formulation).
