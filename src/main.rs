@@ -325,9 +325,9 @@ fn main() -> eframe::Result<()> {
         [510.0, 350.0]
     } else if opts.demo_lantern {
         if opts.theme.unwrap_or(settings.theme).is_textured() {
-            [lantern::WIDTH + 64.0, 247.0 + 64.0]
+            [lantern::RECORDING_CARD_WIDTH + 64.0, lantern::RECORDING_CARD_HEIGHT + 64.0]
         } else {
-            [lantern::WIDTH, 247.0]
+            [lantern::RECORDING_CARD_WIDTH, lantern::RECORDING_CARD_HEIGHT]
         }
     } else if opts.screenshot.is_some() && layout != LayoutId::Compact {
         [1140.0, 760.0]

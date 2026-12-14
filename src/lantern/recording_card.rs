@@ -6,6 +6,8 @@ use super::{
 const WIDTH: f32 = 252.0;
 const HEADER: f32 = 64.0;
 const CARD_HEIGHT: f32 = 112.0;
+pub const RECORDING_CARD_WIDTH: f32 = WIDTH;
+pub const RECORDING_CARD_HEIGHT: f32 = CARD_HEIGHT;
 const ACTION_SIZE: Vec2 = vec2(72.0, 34.0);
 
 fn finish_rect(card: Rect) -> Rect {
@@ -147,6 +149,25 @@ impl State {
         card: &Card<'_>,
         t: f64,
     ) -> super::Action {
+        self.draw_recording_card_inner(ctx, card, t, false)
+    }
+
+    pub fn draw_recording_card_demo(
+        &mut self,
+        ctx: &egui::Context,
+        card: &Card<'_>,
+        t: f64,
+    ) -> super::Action {
+        self.draw_recording_card_inner(ctx, card, t, true)
+    }
+
+    fn draw_recording_card_inner(
+        &mut self,
+        ctx: &egui::Context,
+        card: &Card<'_>,
+        t: f64,
+        demo: bool,
+    ) -> super::Action {
         let preview = self.recording_card.as_mut().expect("recording card state");
         let pal = LanternPalette::resolve(self.theme_palette, self.high_contrast);
         let mut voice = pal.voice_palette(self.theme_palette, self.high_contrast);
@@ -159,12 +180,31 @@ impl State {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                let rect = ui.max_rect().shrink(1.0);
+                let full = ui.max_rect();
                 let painter = ui.painter().clone();
-                super::draw_card_surface(&painter, rect, preview.motion.active_dent(rect), &pal);
+                let rect = if demo {
+                    if let Some(tp) = self.theme_palette.filter(|p| p.textured && !self.high_contrast) {
+                        painter.rect_filled(full, 0.0, tp.bg);
+                        crate::ui::widgets::paint_canvas_grid(&painter, full, &tp);
+                        let card_rect = full.shrink2(vec2(32.0, 32.0));
+                        painter.extend(crate::ui::widgets::dual_card_shadows(
+                            &tp,
+                            card_rect,
+                            egui::CornerRadius::same(super::CARD_RADIUS as u8),
+                        ));
+                        card_rect
+                    } else {
+                        full.shrink(1.0)
+                    }
+                } else {
+                    full.shrink(1.0)
+                };
+                let dent = if demo { None } else { preview.motion.active_dent(rect) };
+                super::draw_card_surface(&painter, rect, dent, &pal);
                 let header_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER / 2.0);
                 let footer_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER + 24.0);
-                let dictation = !self.demo_mode && !matches!(card.status, "Screen Assistant" | "Command Mode");
+                let dictation = (demo || !self.demo_mode)
+                    && !matches!(card.status, "Screen Assistant" | "Command Mode");
                 if preview.settings_open {
                     painter.text(
                         pos2(rect.left() + 17.0, rect.top() + 16.0),

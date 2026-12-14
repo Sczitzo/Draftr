@@ -1,0 +1,575 @@
+"""Capture native Draftr release screenshots and verify public release surfaces."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import ctypes
+from dataclasses import dataclass
+import pathlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+TACO_DONATION_ID = "7UZT2UBJ6E9XG"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+DEFAULT_FFMPEG = pathlib.Path(r"C:\Apps\FFmpeg\bin\ffmpeg.exe")
+_RUST_STR_RE = r'"((?:[^"\\]|\\.)*)"'
+
+# Deterministic full-window + Lantern captures actively referenced in README.md (Classic blueprint).
+# Hand-recorded GIFs, crops, historical proof assets, and unreferenced PNGs are excluded.
+README_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("appearance.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "settings", "--settings-section", "appearance")),
+    ("command-mode.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "settings", "--settings-section", "general")),
+    ("dictation.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "home", "--demo-recording")),
+    ("dictionary.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "dictionary")),
+    ("insights.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "insights")),
+    ("integrations.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "settings", "--settings-section", "integrations")),
+    ("lantern.png", ("--screenshot-lantern", "{out}", "--theme", "blueprint")),
+    ("prompt-lab.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
+    ("scratchpad.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "scratchpad")),
+    ("tasks.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "tasks")),
+    ("transforms.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "transforms")),
+    ("writing-preferences.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "settings", "--settings-section", "voice-ai")),
+)
+
+# Deterministic captures actively referenced on the gh-pages website (Atelier obsidian).
+PAGES_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("dictation.png", ("--screenshot", "{out}", "--theme", "atelier-obsidian", "--layout", "sidebar", "--page", "home", "--demo-recording")),
+    ("lantern.png", ("--screenshot-lantern", "{out}", "--theme", "atelier-obsidian")),
+    ("prompt-lab.png", ("--screenshot", "{out}", "--theme", "atelier-obsidian", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
+)
+
+
+@dataclass(frozen=True)
+class DistMetrics:
+    zip_mb: int
+    extracted_mb: int
+    extracted_mb_1dp: str
+    file_count: int
+    model_mb_1dp: str | None = None
+    exe_mb_1dp: str | None = None
+    cli_mb_1dp: str | None = None
+
+
+def read_png_dimensions(path: pathlib.Path) -> tuple[int, int]:
+    data = path.read_bytes()
+    if len(data) < 24 or data[:8] != PNG_MAGIC or data[12:16] != b"IHDR":
+        raise ValueError(f"{path} is not a valid PNG file")
+    width, height = struct.unpack(">II", data[16:24])
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{path} has non-positive PNG dimensions: {width}x{height}")
+    return width, height
+
+
+def validate_webp(path: pathlib.Path) -> int:
+    data = path.read_bytes()
+    if len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        raise ValueError(f"{path} is not a valid WebP file")
+    return len(data)
+
+
+def parse_cargo_version(main_root: pathlib.Path) -> str:
+    cargo_toml = (main_root / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', cargo_toml, re.MULTILINE)
+    if not match:
+        raise ValueError("Could not find package version in Cargo.toml")
+    return match.group(1)
+
+
+def parse_theme_count(main_root: pathlib.Path) -> int:
+    theme_rs = (main_root / "src" / "theme.rs").read_text(encoding="utf-8")
+    match = re.search(r"pub const ALL:\s*\[ThemeId;\s*(\d+)\]", theme_rs)
+    if not match:
+        raise ValueError("Could not find ThemeId::ALL count in src/theme.rs")
+    return int(match.group(1))
+
+
+def _unescape_rust_str(raw: str) -> str:
+    return raw.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+
+
+def parse_latest_release_entry(main_root: pathlib.Path) -> tuple[str, str, list[tuple[str, str]]]:
+    text = (main_root / "src" / "release_notes.rs").read_text(encoding="utf-8")
+    start = text.find("pub const RELEASES")
+    if start == -1:
+        raise ValueError("Could not find RELEASES in src/release_notes.rs")
+    slice_text = text[start:]
+    first_pos = slice_text.find("ReleaseEntry {")
+    if first_pos == -1:
+        raise ValueError("Could not find first ReleaseEntry in src/release_notes.rs")
+    next_entry = slice_text.find("ReleaseEntry {", first_pos + 1)
+    first_block = slice_text[first_pos:next_entry] if next_entry != -1 else slice_text[first_pos:]
+
+    ver_m = re.search(r'version:\s*"(\d+\.\d+\.\d+)"', first_block)
+    sum_m = re.search(rf"summary:\s*{_RUST_STR_RE}", first_block)
+    if not ver_m or not sum_m:
+        raise ValueError("Could not parse first ReleaseEntry in src/release_notes.rs")
+    highlights = [
+        (_unescape_rust_str(t), _unescape_rust_str(d))
+        for t, d in re.findall(
+            rf"title:\s*{_RUST_STR_RE},\s*detail:\s*{_RUST_STR_RE}",
+            first_block,
+            re.DOTALL,
+        )
+    ]
+    return ver_m.group(1), _unescape_rust_str(sum_m.group(1)), highlights
+
+
+def inspect_dist_metrics(dist_dir: pathlib.Path, version: str) -> DistMetrics:
+    zip_path = dist_dir / f"Draftr-v{version}-windows-x64.zip"
+    stage_dir = dist_dir / "Draftr"
+    if not zip_path.is_file():
+        raise ValueError(f"Missing release ZIP: {zip_path}")
+    if not stage_dir.is_dir():
+        raise ValueError(f"Missing staged folder: {stage_dir}")
+    staged_files = [p for p in stage_dir.rglob("*") if p.is_file()]
+    total_bytes = sum(p.stat().st_size for p in staged_files)
+    zip_bytes = zip_path.stat().st_size
+
+    def mb_1dp(path: pathlib.Path) -> str | None:
+        return f"{path.stat().st_size / 1_000_000:.1f}" if path.is_file() else None
+
+    model_files = [
+        p
+        for p in staged_files
+        if p.suffix.lower() in (".gguf", ".onnx", ".bin") and p.stat().st_size > 100_000_000
+    ]
+    model_1dp = f"{sum(p.stat().st_size for p in model_files) / 1_000_000:.1f}" if model_files else None
+    return DistMetrics(
+        zip_mb=round(zip_bytes / 1_000_000),
+        extracted_mb=round(total_bytes / 1_000_000),
+        extracted_mb_1dp=f"{total_bytes / 1_000_000:.1f}",
+        file_count=len(staged_files),
+        model_mb_1dp=model_1dp,
+        exe_mb_1dp=mb_1dp(stage_dir / "Draftr.exe"),
+        cli_mb_1dp=mb_1dp(stage_dir / "draftr-cli.exe"),
+    )
+
+
+def _strip_query_fragment(ref: str) -> str:
+    return re.split(r"[?#]", ref, maxsplit=1)[0]
+
+
+def _is_external_ref(ref: str) -> bool:
+    return bool(re.match(r"^(?:https?:|data:|mailto:|#)", ref, re.IGNORECASE))
+
+
+def _find_relative_refs_markdown(text: str) -> list[str]:
+    refs: list[str] = []
+    for match in re.finditer(r"!\[[^\]]*\]\(([^)\s]+)\)", text):
+        refs.append(match.group(1))
+    for match in re.finditer(r'<img\b[^>]*\bsrc="([^"]+)"', text, re.IGNORECASE):
+        refs.append(match.group(1))
+    return [_strip_query_fragment(r) for r in refs if not _is_external_ref(r)]
+
+
+def _find_relative_media_html(text: str) -> list[str]:
+    refs: list[str] = []
+    for match in re.finditer(r'\bsrc="([^"]+)"', text, re.IGNORECASE):
+        val = _strip_query_fragment(match.group(1).strip())
+        if val and not _is_external_ref(val):
+            refs.append(val)
+    for match in re.finditer(r'\bsrcset="([^"]+)"', text, re.IGNORECASE):
+        for candidate in match.group(1).split(","):
+            parts = candidate.strip().split()
+            if not parts:
+                continue
+            val = _strip_query_fragment(parts[0])
+            if val and not _is_external_ref(val):
+                refs.append(val)
+    return refs
+
+
+def _check_local_media_files(
+    base_dir: pathlib.Path,
+    root_dir: pathlib.Path,
+    label: str,
+    refs: list[str],
+    errors: list[str],
+) -> None:
+    resolved_root = root_dir.resolve()
+    for rel in sorted(set(refs)):
+        if rel.startswith("/") or rel.startswith("\\"):
+            errors.append(f"{label}: root-relative media path '{rel}' is unsafe for GitHub Pages /Draftr/")
+            continue
+        target = (base_dir / rel).resolve()
+        if not target.is_relative_to(resolved_root):
+            errors.append(f"{label}: referenced media path '{rel}' escapes repository root")
+            continue
+        if not target.is_file():
+            errors.append(f"{label}: missing referenced media file '{rel}'")
+            continue
+        if target.stat().st_size == 0:
+            errors.append(f"{label}: referenced media file '{rel}' is empty")
+            continue
+        suffix = target.suffix.lower()
+        try:
+            if suffix == ".png":
+                read_png_dimensions(target)
+            elif suffix == ".webp":
+                validate_webp(target)
+        except ValueError as exc:
+            errors.append(f"{label}: invalid media file '{rel}' ({exc})")
+
+
+def _check_theme_counts(path: pathlib.Path, label: str, expected_themes: int, errors: list[str]) -> None:
+    text = path.read_text(encoding="utf-8")
+    for match in re.finditer(r"\b(\d+)\s+(?:WCAG\s+AA-verified\s+)?themes\b", text, re.IGNORECASE):
+        found = int(match.group(1))
+        if found != expected_themes:
+            errors.append(f"{label}: mentions '{match.group(0)}' but src/theme.rs defines {expected_themes} themes")
+
+
+def _check_alt_versions(text: str, label: str, tag: str, errors: list[str]) -> None:
+    for m in re.finditer(r'alt="([^"]*\bv\d+\.\d+\.\d+\b[^"]*)"', text):
+        alt_text = m.group(1)
+        for ver_hit in re.findall(r"v\d+\.\d+\.\d+", alt_text):
+            if ver_hit != tag:
+                errors.append(f"{label}: stale UI screenshot alt version '{ver_hit}' in alt=\"{alt_text}\"")
+
+
+def _check_component_sizes(text: str, label: str, dist_metrics: DistMetrics, errors: list[str]) -> None:
+    for field_name, val in (
+        ("speech model size", dist_metrics.model_mb_1dp),
+        ("desktop app size", dist_metrics.exe_mb_1dp),
+        ("CLI size", dist_metrics.cli_mb_1dp),
+    ):
+        if val is not None and f"{val} MB" not in text:
+            errors.append(f"{label}: missing {field_name} '{val} MB'")
+
+
+def verify_surfaces(
+    main_root: pathlib.Path,
+    pages_root: pathlib.Path | None = None,
+    dist_dir: pathlib.Path | None = None,
+    dist_metrics: DistMetrics | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    version = parse_cargo_version(main_root)
+    tag = f"v{version}"
+    expected_themes = parse_theme_count(main_root)
+    rn_version, _, _ = parse_latest_release_entry(main_root)
+    if rn_version != version:
+        errors.append(f"src/release_notes.rs: first RELEASES entry is {rn_version}, expected {version}")
+
+    if dist_metrics is None and dist_dir is not None:
+        dist_metrics = inspect_dist_metrics(dist_dir, version)
+
+    # 1. README.md
+    readme_path = main_root / "README.md"
+    readme = readme_path.read_text(encoding="utf-8")
+    if f"[{tag}](https://github.com/Sczitzo/Draftr/releases/tag/{tag})" not in readme:
+        errors.append(f"README.md: missing current release link for {tag}")
+    if f"Inside the {tag} Windows ZIP" not in readme:
+        errors.append(f"README.md: download table header does not reference {tag}")
+    for m in re.finditer(r"(?:Refreshed\s+|screenshots from Draftr\s+`?)(v\d+\.\d+\.\d+)`?", readme):
+        if m.group(1) != tag:
+            errors.append(f"README.md: stale screenshot label '{m.group(0)}' (expected {tag})")
+    _check_alt_versions(readme, "README.md", tag, errors)
+    if "assets/whats-new/drag-only.png" in readme:
+        errors.append("README.md: still references legacy v1.20.1 Lantern asset 'assets/whats-new/drag-only.png'")
+    if TACO_DONATION_ID not in readme:
+        errors.append(f"README.md: missing voluntary support link ({TACO_DONATION_ID})")
+    _check_theme_counts(readme_path, "README.md", expected_themes, errors)
+    _check_local_media_files(main_root, main_root, "README.md", _find_relative_refs_markdown(readme), errors)
+
+    # 2. CHANGELOG.md
+    changelog = (main_root / "CHANGELOG.md").read_text(encoding="utf-8")
+    if f"## [{version}]" not in changelog:
+        errors.append(f"CHANGELOG.md: missing section heading '## [{version}]'")
+
+    # 3. SECURITY.md
+    security = (main_root / "SECURITY.md").read_text(encoding="utf-8")
+    if f"[{tag}]" not in security or f"| `{version}` |" not in security:
+        errors.append(f"SECURITY.md: current supported version does not match {version}")
+
+    # 4. llms.txt
+    llms_path = main_root / "llms.txt"
+    llms = llms_path.read_text(encoding="utf-8")
+    if f"Draftr {tag}" not in llms or f"Draftr-{tag}-windows-x64.zip" not in llms:
+        errors.append(f"llms.txt: missing current release {tag} references")
+    _check_theme_counts(llms_path, "llms.txt", expected_themes, errors)
+
+    # 5. AGENTS.md
+    agents_path = main_root / "AGENTS.md"
+    if agents_path.is_file():
+        _check_theme_counts(agents_path, "AGENTS.md", expected_themes, errors)
+
+    # 6. Dist size & count parity on main docs
+    if dist_metrics is not None:
+        zip_str = f"{dist_metrics.zip_mb} MB"
+        ext_str = f"{dist_metrics.extracted_mb} MB"
+        ext_1dp = f"{dist_metrics.extracted_mb_1dp} MB"
+        files_str = f"{dist_metrics.file_count} files"
+        for label, text in (("README.md", readme), ("llms.txt", llms)):
+            if zip_str not in text:
+                errors.append(f"{label}: missing ZIP size '{zip_str}'")
+            if ext_str not in text and ext_1dp not in text:
+                errors.append(f"{label}: missing extracted size '{ext_str}' / '{ext_1dp}'")
+            if files_str not in text:
+                errors.append(f"{label}: missing extracted file count '{files_str}'")
+            _check_component_sizes(text, label, dist_metrics, errors)
+
+    # 7. Optional gh-pages verification
+    if pages_root is not None:
+        index_path = pages_root / "index.html"
+        index_html = index_path.read_text(encoding="utf-8")
+        if f'"softwareVersion": "{version}"' not in index_html:
+            errors.append(f"gh-pages/index.html: JSON-LD softwareVersion is not {version}")
+        if f"Draftr-{tag}-windows-x64.zip" not in index_html:
+            errors.append(f"gh-pages/index.html: downloadUrl does not reference {tag}")
+        if f"releases/tag/{tag}" not in index_html:
+            errors.append(f"gh-pages/index.html: missing release tag link for {tag}")
+        if "The review did not cover" in index_html and f"The review did not cover {tag}." not in index_html:
+            errors.append(f"gh-pages/index.html: Defender review caveat does not reference {tag}")
+        if TACO_DONATION_ID not in index_html:
+            errors.append(f"gh-pages/index.html: missing voluntary support link ({TACO_DONATION_ID})")
+        if "lantern-v1.20.1.png" in index_html or "earlier v1.20.1 recording Lantern" in index_html:
+            errors.append("gh-pages/index.html: still references stale lantern-v1.20.1.png")
+        _check_alt_versions(index_html, "gh-pages/index.html", tag, errors)
+        _check_theme_counts(index_path, "gh-pages/index.html", expected_themes, errors)
+        if dist_metrics is not None:
+            zip_str = f"{dist_metrics.zip_mb} MB"
+            ext_str = f"{dist_metrics.extracted_mb} MB"
+            files_str = f"{dist_metrics.file_count} files"
+            if zip_str not in index_html:
+                errors.append(f"gh-pages/index.html: missing ZIP size '{zip_str}'")
+            if ext_str not in index_html:
+                errors.append(f"gh-pages/index.html: missing extracted size '{ext_str}'")
+            if files_str not in index_html:
+                errors.append(f"gh-pages/index.html: missing extracted file count '{files_str}'")
+            _check_component_sizes(index_html, "gh-pages/index.html", dist_metrics, errors)
+        _check_local_media_files(pages_root, pages_root, "gh-pages/index.html", _find_relative_media_html(index_html), errors)
+
+        pages_llms_path = pages_root / "llms.txt"
+        if not pages_llms_path.is_file():
+            errors.append("gh-pages/llms.txt: file missing")
+        elif pages_llms_path.read_text(encoding="utf-8") != llms:
+            errors.append("gh-pages/llms.txt: differs from main/llms.txt")
+
+        guides_dir = pages_root / "guides"
+        if guides_dir.is_dir():
+            for guide_file in sorted(guides_dir.glob("*.html")):
+                g_text = guide_file.read_text(encoding="utf-8")
+                g_label = f"gh-pages/guides/{guide_file.name}"
+                if f"releases/tag/{tag}" not in g_text or f"Draftr {tag}" not in g_text:
+                    errors.append(f"{g_label}: missing current release notice for {tag}")
+                if dist_metrics is not None:
+                    if f"{dist_metrics.zip_mb} MB" not in g_text:
+                        errors.append(f"{g_label}: missing current ZIP size '{dist_metrics.zip_mb} MB'")
+                    if f"{dist_metrics.extracted_mb} MB" not in g_text:
+                        errors.append(f"{g_label}: missing current extracted size '{dist_metrics.extracted_mb} MB'")
+                _check_local_media_files(guide_file.parent, pages_root, g_label, _find_relative_media_html(g_text), errors)
+
+        sitemap_path = pages_root / "sitemap.xml"
+        if not sitemap_path.is_file():
+            errors.append("gh-pages/sitemap.xml: file missing")
+        else:
+            sm_text = sitemap_path.read_text(encoding="utf-8")
+            if not re.search(r"<lastmod>\d{4}-\d{2}-\d{2}</lastmod>", sm_text):
+                errors.append("gh-pages/sitemap.xml: missing valid <lastmod> date")
+
+    return errors
+
+
+def _resolve_ffmpeg(explicit: pathlib.Path | None) -> pathlib.Path:
+    if explicit is not None:
+        return explicit.resolve(strict=True)
+    found = shutil.which("ffmpeg")
+    if found:
+        return pathlib.Path(found)
+    if DEFAULT_FFMPEG.is_file():
+        return DEFAULT_FFMPEG
+    raise FileNotFoundError("ffmpeg not found on PATH or at C:\\Apps\\FFmpeg\\bin\\ffmpeg.exe")
+
+
+@contextmanager
+def _park_windows_cursor():
+    """Temporarily move cursor to (0, 0) on Windows so captures have no stray hover tooltips."""
+    if sys.platform != "win32":
+        yield
+        return
+
+    class _Point(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    user32 = ctypes.windll.user32
+    orig = _Point()
+    saved = bool(user32.GetCursorPos(ctypes.byref(orig)))
+    try:
+        user32.SetCursorPos(0, 0)
+        yield
+    finally:
+        if saved:
+            user32.SetCursorPos(orig.x, orig.y)
+
+
+def _run_capture_batch(
+    exe: pathlib.Path,
+    captures: tuple[tuple[str, tuple[str, ...]], ...],
+    dest_dir: pathlib.Path,
+    make_dictation_webp: bool = False,
+    ffmpeg_path: pathlib.Path | None = None,
+) -> list[tuple[str, str]]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    results: list[tuple[str, str]] = []
+    with _park_windows_cursor(), tempfile.TemporaryDirectory(prefix="draftr-screens-") as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        for filename, arg_template in captures:
+            tmp_out = tmp_dir / filename
+            cmd = [str(exe), *(a.format(out=str(tmp_out)) for a in arg_template)]
+            subprocess.run(cmd, check=True, timeout=45)
+            w, h = read_png_dimensions(tmp_out)
+            final_path = dest_dir / filename
+            shutil.copy2(tmp_out, final_path)
+            results.append((filename, f"{w}x{h}"))
+
+        if make_dictation_webp:
+            png_src = tmp_dir / "dictation.png"
+            webp_tmp = tmp_dir / "dictation.webp"
+            ffmpeg = _resolve_ffmpeg(ffmpeg_path)
+            subprocess.run(
+                [
+                    str(ffmpeg),
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(png_src),
+                    "-c:v",
+                    "libwebp",
+                    "-lossless",
+                    "0",
+                    "-q:v",
+                    "85",
+                    str(webp_tmp),
+                ],
+                check=True,
+                timeout=30,
+            )
+            size = validate_webp(webp_tmp)
+            shutil.copy2(webp_tmp, dest_dir / "dictation.webp")
+            results.append(("dictation.webp", f"{size} bytes"))
+    return results
+
+
+def build_reddit_brief(
+    main_root: pathlib.Path,
+    dist_dir: pathlib.Path | None = None,
+    dist_metrics: DistMetrics | None = None,
+) -> str:
+    version = parse_cargo_version(main_root)
+    _, summary, highlights = parse_latest_release_entry(main_root)
+    if dist_metrics is None and dist_dir is not None:
+        dist_metrics = inspect_dist_metrics(dist_dir, version)
+
+    update_mb = 30
+    if dist_metrics and dist_metrics.exe_mb_1dp and dist_metrics.cli_mb_1dp:
+        update_mb = round(float(dist_metrics.exe_mb_1dp) + float(dist_metrics.cli_mb_1dp))
+
+    lines = [
+        f"# Draftr v{version} Reddit Update Brief (Draft Only — Require Owner Approval)",
+        "",
+        "## Verified Current Specs",
+        f"- Release: `v{version}` (`https://github.com/Sczitzo/Draftr/releases/tag/v{version}`)",
+        "- Website: `https://sczitzo.github.io/Draftr/`",
+    ]
+    if dist_metrics is not None:
+        lines.append(
+            f"- Download: **{dist_metrics.zip_mb} MB** Windows x64 ZIP · **{dist_metrics.extracted_mb} MB** extracted "
+            f"({dist_metrics.file_count} files)"
+        )
+        if dist_metrics.model_mb_1dp:
+            lines.append(f"- Bundled offline CPU English speech model: **{dist_metrics.model_mb_1dp} MB** (no dedicated GPU needed)")
+    lines.append(f"- In-app updates: **~{update_mb} MB** executables only (reuses your local English speech model)")
+    lines.extend(["", "## Latest Release Highlights", f"- Summary: {summary}"])
+    for title, detail in highlights:
+        lines.append(f"- **{title}:** {detail}")
+
+    feedback_path = main_root / ".ai-context" / "REDDIT-FEEDBACK.md"
+    if feedback_path.is_file():
+        fb = feedback_path.read_text(encoding="utf-8")
+        watched = re.findall(r"-\s+\[(r/[^\]]+)\]\((https://www\.reddit\.com/[^)]+)\)\s+·\s+`([^`]+)`", fb)
+        if watched:
+            lines.extend(["", "## Watched Reddit Posts (Show Verbatim Before + After & Wait for Owner 'yes')"])
+            for sub, url, pid in watched:
+                lines.append(f"- {sub} (`{pid}`): {url}")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_cap = sub.add_parser("capture-screens", help="Regenerate native Draftr screenshots without .profile sidecars")
+    p_cap.add_argument("--exe", type=pathlib.Path, default=pathlib.Path("dist/Draftr/Draftr.exe"))
+    p_cap.add_argument("--readme-dir", type=pathlib.Path, help="Output folder for README Classic blueprint PNGs")
+    p_cap.add_argument("--pages-dir", type=pathlib.Path, help="Output folder for gh-pages Atelier obsidian images + dictation.webp")
+    p_cap.add_argument("--ffmpeg", type=pathlib.Path, help="Optional explicit path to ffmpeg.exe")
+
+    p_ver = sub.add_parser("verify", help="Verify release specs, versions, themes, and media across GitHub and gh-pages")
+    p_ver.add_argument("--main-root", type=pathlib.Path, default=pathlib.Path("."))
+    p_ver.add_argument("--pages-root", type=pathlib.Path, help="Optional gh-pages worktree path")
+    p_ver.add_argument("--dist", type=pathlib.Path, help="Optional dist/ folder containing the packaged ZIP and Draftr/")
+
+    p_red = sub.add_parser("reddit-brief", help="Print verified release facts and watched Reddit posts for owner-approved drafts")
+    p_red.add_argument("--main-root", type=pathlib.Path, default=pathlib.Path("."))
+    p_red.add_argument("--dist", type=pathlib.Path, help="Optional dist/ folder containing the packaged ZIP and Draftr/")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "capture-screens":
+        if not args.readme_dir and not args.pages_dir:
+            parser.error("capture-screens requires at least one of --readme-dir or --pages-dir")
+        exe = args.exe.resolve(strict=True)
+        if args.readme_dir:
+            captured = _run_capture_batch(exe, README_CAPTURES, args.readme_dir)
+            print(f"OK: captured {len(captured)} README screenshots into {args.readme_dir}")
+            for name, info in captured:
+                print(f"  {name}: {info}")
+        if args.pages_dir:
+            captured = _run_capture_batch(
+                exe,
+                PAGES_CAPTURES,
+                args.pages_dir,
+                make_dictation_webp=True,
+                ffmpeg_path=args.ffmpeg,
+            )
+            print(f"OK: captured {len(captured)} website images into {args.pages_dir}")
+            for name, info in captured:
+                print(f"  {name}: {info}")
+        return 0
+
+    if args.command == "verify":
+        main_root = args.main_root.resolve(strict=True)
+        pages_root = args.pages_root.resolve(strict=True) if args.pages_root else None
+        dist_dir = args.dist.resolve(strict=True) if args.dist else None
+        version = parse_cargo_version(main_root)
+        errors = verify_surfaces(main_root, pages_root=pages_root, dist_dir=dist_dir)
+        if errors:
+            for err in errors:
+                print(f"FAIL: {err}", file=sys.stderr)
+            return 1
+        print(f"OK: verified release surfaces for v{version}")
+        return 0
+
+    if args.command == "reddit-brief":
+        main_root = args.main_root.resolve(strict=True)
+        dist_dir = args.dist.resolve(strict=True) if args.dist else None
+        print(build_reddit_brief(main_root, dist_dir=dist_dir), end="")
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f"ERROR: {exc}")

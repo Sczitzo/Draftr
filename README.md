@@ -60,7 +60,7 @@ The desktop app needs the model and runtime alongside it. Normal in-app updates 
 1. Open **Notepad** (or any text box), hold **Right Ctrl**, and say: *"This is my first dictation."* Release **Right Ctrl** to paste.
 2. **Pre-populated out-of-the-box tools:**
    - **Bundled speech model:** English speech recognition (`Parakeet 0.6B`) works offline immediately on CPU.
-   - **Voice test monitor:** Click the microphone on **Home**. Choose **Finish** to save the test in History or **Discard** to cancel it.
+   - **Voice test monitor:** Click the microphone on **Home** to run a local voice test without leaving Draftr (choose **Finish** to save the test in History or **Discard** to cancel it). To dictate into another app, hold your global hotkey (`Right Ctrl`) while focused in that app.
    - **Sample drafts & CLI fixtures:** Click **Try sample** in **Writing → Rewrite text** or **Try a sample prompt** in **Writing → Prompt Lab** to test formatting and rewrites immediately, or run [`examples/`](examples/README.md) against bundled sample JSON/JSONL data.
 
 ---
@@ -149,7 +149,7 @@ draftr/
 │   └── ui/             # Native egui screens, Prompt Lab, Settings, and 24 WCAG-AA themes
 ├── examples/           # 3 self-contained PowerShell CLI & MCP automation examples
 ├── tools/              # Mechanics parity checker (check_mechanics.py) & Windows benchmark harness
-├── docs/images/readme/ # Refreshed v1.12.0 screenshots and animated GIFs
+├── docs/images/readme/ # Refreshed v1.22.0 screenshots and animated GIFs
 ├── assets/             # App icons and bundled Sora-SemiBold brand font
 └── .github/            # CI workflow, PR template, and structured bug/feature issue forms
 ```
@@ -160,13 +160,15 @@ draftr/
 
 [Voice typing & Lantern](#voice-typing--lantern) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Rewrite text](#rewrite-text) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization & Workspace](#personalization-and-workspace) · [CLI & MCP Integrations](#cli--mcp-integrations) · [Themes & Layouts](#themes-and-layouts)
 
-The feature tour includes screenshots from Draftr `v1.12.0` in the **Classic blueprint** theme with sample data. The Meetings screenshot comes from a separate podcast replay.
+The feature tour includes screenshots from Draftr `v1.22.0` in the **Classic blueprint** theme with sample data. The Meetings screenshot comes from a separate podcast replay.
 
 ### Voice typing & Lantern
 
 Hold **Right Ctrl** to speak. Supported text fields can show words as you speak. Other compatible fields receive the text when you release the key. Switch hotkeys (including mouse buttons or Xbox-compatible controllers), toggle **Quiet Mode** for soft speech, or enable media auto-pause while talking. Turn on clipboard restoration to keep your previous clipboard text after a paste.
 
-Tap your shortcut to start hands-free recording and tap again to finish. You can also choose **Finish** or **Discard** on Home or the Lantern. Press **Esc** to discard while recording.
+Tap your shortcut to start hands-free recording and tap again to finish. You can also choose **Finish** or **Discard** on Home or the Lantern. Press **Esc** to discard while recording. With AI cleanup on, natural spoken self-corrections such as *"I need to text Jose at 3 PM — actually, that's Sarah at 4 PM"* resolve automatically while preserving negations, questions, and numeric IDs.
+
+To revise an older dictation without overwriting your current work, choose **Edit a copy** from **Home → Recent** or **History** — Undo stays separate per draft and you can return to your previous draft in one click.
 
 If Draftr says **Copied**, paste with **Ctrl+V**. If delivery is uncertain, check the original app first. To recover text, open **Home → Kept → Review all**. Copying leaves the item there. Save temporary text before quitting.
 
@@ -175,12 +177,12 @@ The compact red **Lantern** stays where you put it during recording. Drag the si
 ![Draftr Home screen recording live provisional dictation in Classic blueprint with the Listening status card and Voice test monitor.](docs/images/readme/dictation.png)
 
 <p align="center">
-  <img src="assets/whats-new/drag-only.png" alt="Recording Lantern with a drag grip, settings gear and cancel button." width="300" />
+  <img src="docs/images/readme/lantern.png" alt="Draftr v1.22.0 recording Lantern showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="252" />
 </p>
 
 ### File transcription
 
-On **Home**, select **Audio file**, then **Open audio file…** or drop a recording onto the panel. Draftr supports WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks decoded by Windows Media Foundation. Transcripts stay local. You can copy the transcript, send it to **Prompt Lab**, or save it to **Meetings** or **Scratchpad**.
+On **Home**, select **Audio file**, then **Open audio file…** or drop a recording onto the panel. Draftr supports WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks decoded by Windows Media Foundation. Transcripts stay local. If an import stops early, Draftr clearly marks the partial result **Incomplete** across Scratchpad, Meetings, History, and copies so it is never mistaken for a finished transcript. You can copy the transcript, send it to **Prompt Lab**, or save it to **Meetings** or **Scratchpad**.
 
 #### Offline MP3 to Scratchpad in v1.18.0
 
@@ -200,7 +202,7 @@ Draftr transcribed this 13-second sample project update with internet access blo
 
 ### Meeting notes
 
-Open **Meetings** and select **Start meeting** to capture your mic and computer audio on your PC without inviting a bot into the call. Jot down what matters in the **Live Notepad** while the transcript comes in. Afterward, open **My Notes** to revisit what you saved or **Transcript** to review what was said. You can also organize meetings in folders, use templates and Meeting Skills, and keep track of action items.
+Open **Meetings** and select **Start meeting** to capture your mic and computer audio on your PC without inviting a bot into the call. Jot down what matters in the **Live Notepad** while the transcript comes in. Afterward, open **My Notes** to revisit what you saved or **Transcript** to review what was said, with grouped speaker selection and undoable speaker renames. You can also organize meetings in folders, use templates and Meeting Skills, and keep track of action items.
 
 ![Draftr’s My Notes tab shows an Apollo 11 replay with saved example notes and a separate Transcript tab.](docs/images/readme/draftr-meetings-saved-notes.png)
 
@@ -212,7 +214,7 @@ Open **Meetings** and select **Start meeting** to capture your mic and computer 
 
 Open **Writing → Prompt Lab** to draft, dictate, score, and refine prompts in place. Attach a local repository via **Add project folder** (respecting nested `.gitignore` rules and scrubbing secrets) so **Engineer**, **Refine**, and **Check** ground prompts in real project files, commands, and stack conventions.
 
-![Prompt Lab showing the Add project folder bar, Draft editor, Annotations panel, Check button, and Engineer action bar.](docs/images/readme/prompt-lab.png)
+![Prompt Lab showing a scored 8/10 draft with rubric breakdown popover, Add project folder bar, Saved locally status, Annotations panel, and Copy and Refine buttons.](docs/images/readme/prompt-lab.png)
 
 ### Rewrite text
 

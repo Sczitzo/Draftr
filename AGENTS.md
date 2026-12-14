@@ -4,8 +4,10 @@
 
 ## Release Delivery
 
-- For each approved Draftr release, test the build, push the matching source and version tag to GitHub, and publish the Windows downloads and signed update manifest.
-- Download the public release files from GitHub and verify they match the tested package. Confirm that the update signature is valid before reporting delivery.
+- Follow [`.agents/skills/release-delivery/SKILL.md`](.agents/skills/release-delivery/SKILL.md) and `python tools/sync_release_surfaces.py` for every approved Draftr release.
+- Test the build, push the matching source and version tag to GitHub, publish the Windows downloads and signed update manifest, and verify the public downloads and Ed25519 signature before reporting delivery.
+- Sync all public surfaces in the same release workflow: refresh native screenshots and specs/feature lists on GitHub (`README.md`, `CHANGELOG.md`, `SECURITY.md`, `llms.txt`, Release notes, GitHub About) and the `gh-pages` website (`index.html`, `guides/*.html`, `llms.txt`, `sitemap.xml`, `images/`), passing `python tools/sync_release_surfaces.py verify`.
+- Prepare exact **Before** and **After** update drafts for the watched Reddit posts in `.ai-context/REDDIT-FEEDBACK.md` (using `python tools/sync_release_surfaces.py reddit-brief`) and wait for explicit owner `"yes"` before editing or posting on Reddit.
 - Keep test builds in an isolated location. Leave the installed copy alone and let the owner choose when to install the published update through Draftr's in-app updater. If publication or verification is blocked, report the blocker and keep the update pending.
 
 ## Code Review Checklist
@@ -14,7 +16,7 @@ Apply this checklist in `$project-review`, `$ponytail-review`, and independent c
 
 - **Review Scope:** Check `git diff`, `git diff --cached`, and `git ls-files --others --exclude-standard` across `src/`, `tools/`, `Cargo.toml`, `build.rs`, `package.bat`, `mechanics.json`, `.github/`, `AGENTS.md`, and `.agents/`. Exclude `target/`, `dist/`, `docs/images/`, and `tools/__pycache__/` unless directly touched.
 - **Verification Gate:**
-  - Required: `cargo test --locked` (clear `http_proxy`/`https_proxy` if a sandbox proxy breaks `cleanup::local_tests::retry_backoff_and_cancellation_and_streaming` on `127.0.0.1`). Baseline: 588 passed, 0 failed, 6 ignored (`draftr`: 488; `draftr-cli`: 95; `draftr-sign`: 5). When changing Whisper speech code, also run `cargo test --locked --bin draftr whisper_server_live_smoke -- --ignored --nocapture` and confirm 0 lingering `whisper-server` processes.
+  - Required: `cargo test --locked` (clear `http_proxy`/`https_proxy` if a sandbox proxy breaks `cleanup::local_tests::retry_backoff_and_cancellation_and_streaming` on `127.0.0.1`). Baseline: 1,155 passed, 0 failed, 10 ignored (`draftr`: 959; `draftr-cli`: 187; `draftr-sign`: 9). When changing Whisper speech code, also run `cargo test --locked --bin draftr whisper_server_live_smoke -- --ignored --nocapture` and confirm 0 lingering `whisper-server` processes.
   - Release/mechanics (when release binary or `mechanics.json` changes): `cargo build --release --locked` and `python tools/check_mechanics.py`.
   - Advisory (non-blocking): `cargo clippy --locked --all-targets` (65 pre-existing warnings) and `cargo fmt --check` (repo is not rustfmt-clean; avoid unrelated reformatting).
 - **Top Regression Invariants (check against `.ai-context/LESSONS.md` & `DECISIONS.md`):**
@@ -31,4 +33,4 @@ Apply this checklist in `$project-review`, `$ponytail-review`, and independent c
 - **Zero-Delay Capture & Motion Hygiene:** Keep global hotkey triggers, capture/overlay open-close, and Command Mode transitions instant (zero entrance/exit animation delay). Keep any subtle visual feedback (`egui` hover/active states, Lantern pulse) non-blocking and under `150ms`, and never apply web/CSS/React UI skills or MCPs to this repo.
 - **Permissive Licenses & Attribution:** Only add dependencies or adapt logic under permissive licenses (`MIT`, `Apache-2.0`, `BSD` only — never `GPL`/`AGPL`/`MPL-2.0`). Record exact upstream repo URL, commit/version, and license in `NOTICE.md`, and never reuse third-party branding.
 - **Untracked Reference Repos:** Keep `/_refs/` listed in `.gitignore` and never commit cloned reference trees.
-- **UI Smoke & Contrast Verification:** When UI changes, run `Start-Process -Wait -PassThru -FilePath .\target\release\draftr.exe -ArgumentList "--ui-check", "$env:TEMP\draftr-ui-check"` (remove the temp folder afterward) AND verify new controls across all 18 themes (extending `theme::tests::all_themes_meet_wcag_aa_contrast` for any new badge/status color), keyboard navigation, and the `480×760` Compact layout.
+- **UI Smoke & Contrast Verification:** When UI changes, run `Start-Process -Wait -PassThru -FilePath .\target\release\draftr.exe -ArgumentList "--ui-check", "$env:TEMP\draftr-ui-check"` (remove the temp folder afterward) AND verify new controls across all 24 themes (extending `theme::tests::all_themes_meet_wcag_aa_contrast` for any new badge/status color), keyboard navigation, and the `480×760` Compact layout.

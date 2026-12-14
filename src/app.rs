@@ -15930,9 +15930,9 @@ impl eframe::App for DraftrApp {
                 generation: 1,
                 recording: true,
                 recovery: false,
-                caption: "Live preview",
-                text: lantern::SAMPLE_TEXT,
-                status: "",
+                caption: "Release hotkey to finish",
+                text: "",
+                status: "Listening",
                 show_lab_action: !self.settings.dictation_only,
                 speaking: false,
             };
@@ -15945,7 +15945,9 @@ impl eframe::App for DraftrApp {
                 self.settings.theme.is_textured().then(|| self.settings.theme.palette()),
             );
             self.lantern.update(&card, t, 0.092, true);
-            self.lantern.draw(ctx, &card, t, true);
+            self.lantern
+                .use_regular_recording_design(&card, self.settings.lantern_dodge);
+            let _ = self.lantern.draw_recording_card_demo(ctx, &card, t);
             self.screenshot_step(ctx);
             return;
         }

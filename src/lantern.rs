@@ -8,6 +8,7 @@ use eframe::egui::{
 use std::time::Duration;
 
 mod recording_card;
+pub use recording_card::{RECORDING_CARD_HEIGHT, RECORDING_CARD_WIDTH};
 
 pub const WIDTH: f32 = 380.0;
 pub const MAX_RECOVERY_STACK: usize = 3;
@@ -3285,5 +3286,60 @@ mod tests {
             }
             assert_eq!(out, expected);
         }
+    }
+
+    #[test]
+    fn demo_recording_card_renders_listening_finish_and_discard() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name("humanist".into()), proportional.clone());
+        fonts.families.insert(FontFamily::Name("lantern-transcript".into()), proportional);
+        ctx.set_fonts(fonts);
+
+        let mut state = State::default();
+        let card = Card {
+            generation: 1,
+            recording: true,
+            recovery: false,
+            show_lab_action: true,
+            speaking: false,
+            caption: "Release hotkey to finish",
+            text: "",
+            status: "Listening",
+        };
+        state.set_demo_mode(true);
+        state.set_theme_palette(Some(crate::theme::ThemeId::AtelierObsidian.palette()));
+        state.update(&card, 0.5, 0.092, true);
+        state.use_regular_recording_design(&card, false);
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(RECORDING_CARD_WIDTH + 64.0, RECORDING_CARD_HEIGHT + 64.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            let _ = state.draw_recording_card_demo(ctx, &card, 0.5);
+        });
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["Listening", "Release to finish", "Finish", "Discard"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "expected '{expected}' in demo Lantern shapes, got {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|t| t.contains("v1.12")),
+            "demo Lantern must not render legacy v1.12 text: {texts:?}"
+        );
     }
 }
