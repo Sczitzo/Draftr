@@ -6658,6 +6658,30 @@ fn clean_dictation_resolved_with_timeout(
     timeout: Duration,
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
+    let s_owned = s.clone();
+    clean_dictation_with_resolver_and_timeout(
+        s,
+        raw,
+        tone,
+        style_prompt_block,
+        effective_vocab,
+        timeout,
+        cancel,
+        move || resolve_local_endpoint_for_settings(&s_owned),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_dictation_with_resolver_and_timeout(
+    s: &Settings,
+    raw: &str,
+    tone: crate::app_tone::TonePreset,
+    style_prompt_block: Option<&str>,
+    effective_vocab: &str,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+    resolve: impl FnOnce() -> cleanup::ResolvedLocalEndpoint + Send + 'static,
+) -> Result<String, String> {
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
         system.push('\n');
@@ -6665,12 +6689,11 @@ fn clean_dictation_resolved_with_timeout(
     }
     let prompt = cleanup::wrap_untrusted_xml("transcript", raw);
     let max_tokens = cleanup_max_tokens(raw);
-    let s_owned = s.clone();
     let out = run_bounded_cleanup(timeout, cancel, move |cancel_flag| {
         if cancel_flag.load(Ordering::Acquire) {
             return Err("Local AI cleanup canceled.".into());
         }
-        let resolved = resolve_local_endpoint_for_settings(&s_owned);
+        let resolved = resolve();
         if cancel_flag.load(Ordering::Acquire) {
             return Err("Local AI cleanup canceled.".into());
         }
@@ -6681,7 +6704,7 @@ fn clean_dictation_resolved_with_timeout(
             timeout,
             max_tokens,
             None,
-            false,
+            true,
             Some(&cancel_flag),
             None,
         )
@@ -15899,6 +15922,155 @@ mod tests {
         );
         assert!(transform_called);
         assert!(matches!(clean_auto_out, PipelineOutcome::Deliver { cleaned, .. } if cleaned == "Transformed: hello team"));
+    }
+
+    #[test]
+    fn clean_dictation_resolved_streams_and_aborts_promptly_on_cancel() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let saw_stream_true = Arc::new(AtomicBool::new(false));
+        let saw_stream_srv = Arc::clone(&saw_stream_true);
+        let chunks_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chunks_sent_srv = Arc::clone(&chunks_sent);
+        let captured_chat_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_chat_srv = Arc::clone(&captured_chat_body);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+
+        let srv = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !stop_srv_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut raw_req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                let mut is_chunked = false;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw_req.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw_req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let h_end = pos + 4;
+                            header_end = Some(h_end);
+                            let headers = String::from_utf8_lossy(&raw_req[..pos]);
+                            for line in headers.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    } else if k.eq_ignore_ascii_case("transfer-encoding")
+                                        && v.to_ascii_lowercase().contains("chunked")
+                                    {
+                                        is_chunked = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(h_end) = header_end {
+                        if is_chunked {
+                            if raw_req[h_end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                                break;
+                            }
+                        } else if raw_req.len() >= h_end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&raw_req).into_owned();
+                let req_line = req_text.lines().next().unwrap_or("");
+                if req_line.contains("/v1/chat/completions") {
+                    *captured_chat_srv.lock().unwrap() = req_text.clone();
+                    if req_text.contains("\"stream\":true") {
+                        saw_stream_srv.store(true, Ordering::Release);
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                    );
+                    let _ = stream.flush();
+                    for _ in 0..30 {
+                        if stop_srv_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                        if stream
+                            .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"world \"}}]}\n\n")
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let _ = stream.flush();
+                        chunks_sent_srv.fetch_add(1, Ordering::Release);
+                    }
+                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                    let _ = stream.flush();
+                    break;
+                }
+            }
+        });
+
+        let s = Settings::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flip = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_flip.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let res = clean_dictation_with_resolver_and_timeout(
+            &s,
+            "um hello world",
+            crate::app_tone::TonePreset::Default,
+            None,
+            "",
+            Duration::from_secs(5),
+            cancel,
+            move || {
+                cleanup::ResolvedLocalEndpoint::BuiltIn(
+                    crate::local_llm::LocalLlmEndpoint::for_test(
+                        format!("http://127.0.0.1:{port}"),
+                        "test-secret",
+                        "qwen2.5-1.5b",
+                        false,
+                    ),
+                )
+            },
+        );
+        let elapsed = started.elapsed();
+        let _ = srv.join();
+        stop_srv.store(true, Ordering::Release);
+
+        let chat_req = captured_chat_body.lock().unwrap().clone();
+        assert!(
+            saw_stream_true.load(Ordering::Acquire),
+            "clean_dictation_resolved_with_timeout must request stream:true; res={res:?}; chat_req={chat_req}"
+        );
+        assert!(res.is_err(), "expected cancellation error, got {res:?}");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "expected prompt cancellation (<1200ms), took {elapsed:?}"
+        );
+        let sent = chunks_sent.load(Ordering::Acquire);
+        assert!(
+            sent < 15,
+            "expected TCP stream to close promptly on cancel (<15 chunks), server sent {sent}"
+        );
     }
 
     #[test]

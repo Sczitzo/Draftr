@@ -4106,16 +4106,16 @@ static SELF_CORRECTION_PIVOT_CLEANUP: LazyLock<Regex> = LazyLock::new(|| {
         r"(?P<hes_ws>(?:(?-i:(?:uh+|um+|erm+|hmm+))\b(?:\s*[,;—]\s*|\s+--?\s+|\s*\.\s+|\s+)){1,2})?",
         r")",
         r"(?:",
-        r"(?P<amt>actually\s*,?\s*make\s+that)\b|",
+        r"(?P<amt>actually\s*(?:[,.]\s*)?make\s+that)\b|",
         r"(?P<mt>make\s+that)\b|",
         r"(?P<nw>no\s*,?\s*wait)\b|",
         r"(?P<wn>wait\s*,?\s*no)\b|",
-        r"(?P<sr>sorry\s*,)|",
+        r"(?P<sr>sorry\s*[,.])|",
         r"(?P<im>i\s+mean)\b|",
         r"(?P<ac>actually)\b",
         r")",
-        r"(?P<after_sep>\s*,?\s*)",
-        r"(?P<after_hes>(?:(?-i:(?:[Uu]h+|[Uu]m+|[Ee]rm+|[Hh]mm+))\b(?:\s*,\s*|\s+)){1,2})?"
+        r"(?P<after_sep>\s*[,.]?\s*)",
+        r"(?P<after_hes>(?:(?-i:(?:[Uu]h+|[Uu]m+|[Ee]rm+|[Hh]mm+))\b(?:\s*[,.]\s*|\s+)){1,2})?"
     ))
     .unwrap()
 });
@@ -4916,6 +4916,69 @@ fn find_after_clause_end_opts(text: &str, from: usize, allow_hesitation: bool) -
     from + end
 }
 
+fn starts_with_correction_lead_in(slice: &str) -> bool {
+    let clause_end = find_after_clause_end(slice, 0);
+    let tokens = tokenize_slice(&slice[..clause_end], 0);
+    strip_correction_lead_in(&tokens, true).is_some()
+}
+
+fn starts_with_non_name_typed_replacement(slice: &str) -> bool {
+    let clause_end = find_after_clause_end(slice, 0);
+    let tokens = tokenize_slice(&slice[..clause_end], 0);
+    if tokens.is_empty() {
+        return false;
+    }
+    for k in 1..=tokens.len().min(7) {
+        if k < tokens.len() && !is_continuation_starter(tokens[k].text) {
+            continue;
+        }
+        let prefix = &tokens[..k];
+        if classify_schedule_span(prefix).is_some()
+            || is_time_span(prefix, true)
+            || matches!(
+                classify_span(prefix),
+                Some(
+                    SpanKind::Time
+                        | SpanKind::Day
+                        | SpanKind::MonthOrDate
+                        | SpanKind::Number
+                        | SpanKind::Technical
+                )
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn lowercase_mid_sentence_starter(target_in_text: &str, replacement: &mut String) {
+    if !target_in_text.chars().next().is_some_and(char::is_lowercase) {
+        return;
+    }
+    let first_word = replacement
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphabetic());
+    if first_word.is_empty() {
+        return;
+    }
+    let lower = first_word.to_ascii_lowercase();
+    let should_lower = is_anchor_word(&lower)
+        || is_number_word(&lower)
+        || matches!(
+            lower.as_str(),
+            "today" | "tomorrow" | "yesterday" | "tonight" | "noon" | "midnight"
+        );
+    if should_lower && replacement.chars().next().is_some_and(char::is_uppercase) {
+        let mut chars = replacement.chars();
+        if let Some(first) = chars.next() {
+            *replacement = format!("{}{}", first.to_lowercase(), chars.as_str());
+        }
+    }
+}
+
 fn pivot_from_capture(text: &str, caps: &regex::Captures<'_>) -> Option<PivotMatch> {
     let sep = caps
         .name("sep")
@@ -5051,6 +5114,52 @@ fn pivot_from_capture(text: &str, caps: &regex::Captures<'_>) -> Option<PivotMat
             ) {
                 return None;
             }
+        }
+    }
+
+    // Guard 5b: When STT puts a period right after a contextual pivot (`actually.`, `I mean.`, `sorry.`),
+    // require strict structural proof that the period was an STT pause rather than a real sentence boundary:
+    // - `sorry.` must be followed by an explicit correction lead-in or repeated imperative (`call`/`email`/`text`).
+    // - `actually.` / `I mean.` must NOT be a bare sentence-final `, actually.` (require either a hesitation filler
+    //   around the pivot or a genuine preceding sentence period where the pivot itself starts uppercase, excluding
+    //   `3 p.m. actually.`), AND must be followed by an explicit correction lead-in (`That's ...`, `It's ...`,
+    //   `Make it ...`) or a non-ProperName typed schedule/time/day/date/number (never guessing a single capitalized
+    //   word after `.` like `Cancelled.` / `Best` / `Wild.` as a ProperName).
+    let after_sep_str = caps.name("after_sep").map_or("", |m| m.as_str());
+    let after_hes_str = caps.name("after_hes").map_or("", |m| m.as_str());
+    let pivot_has_trailing_period = pivot_m.as_str().ends_with('.')
+        || after_sep_str.contains('.')
+        || after_hes_str.contains('.');
+    if pivot_has_trailing_period && kind.strength() == PivotStrength::Contextual {
+        let tail = &text[repl_start..];
+        let has_lead_in = starts_with_correction_lead_in(tail);
+        match kind {
+            PivotKind::Sorry => {
+                let repeated_imperative = tail
+                    .split_whitespace()
+                    .next()
+                    .map(|w| w.trim_matches(|c: char| !c.is_alphabetic()).to_ascii_lowercase())
+                    .is_some_and(|w| matches!(w.as_str(), "call" | "email" | "text"));
+                if !has_lead_in && !repeated_imperative {
+                    return None;
+                }
+            }
+            PivotKind::Actually | PivotKind::IMean => {
+                let has_hesitation = !hes_str.is_empty() || !after_hes_str.is_empty();
+                let pivot_starts_upper = pivot_m
+                    .as_str()
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_uppercase);
+                let isolated_after_period = has_period_sep && pivot_starts_upper;
+                if !has_hesitation && !isolated_after_period {
+                    return None;
+                }
+                if !has_lead_in && !starts_with_non_name_typed_replacement(tail) {
+                    return None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -5922,6 +6031,9 @@ fn try_structured_cleanup_self_correction(
                             replacement = format!("{}{}", first.to_uppercase(), chars.as_str());
                         }
                     }
+                    if target_start_idx > 0 {
+                        lowercase_mid_sentence_starter(&text[target_start..], &mut replacement);
+                    }
                     let tail_start = if rem.is_empty() {
                         after_end
                     } else {
@@ -6142,6 +6254,9 @@ fn try_apply_one_self_correction(
             if let Some(first) = chars.next() {
                 replacement = format!("{}{}", first.to_uppercase(), chars.as_str());
             }
+        }
+        if target_len < before_tokens.len() {
+            lowercase_mid_sentence_starter(&text[target_start..], &mut replacement);
         }
 
         let mut out = String::with_capacity(text.len());
@@ -7745,6 +7860,40 @@ mod list_tests {
             ),
             ("We visited UH, actually, make that Rice.", "We visited Rice."),
             ("We visited Um, actually, make that Rice.", "We visited Rice."),
+            (
+                "Um, let's text Jose at 3 p.m. Uh, actually. That's Sarah at 4 PM so everyone has the notes.",
+                "Um, let's text Sarah at 4 PM so everyone has the notes.",
+            ),
+            (
+                "Um, let's text Jose at 3 PM, uh, actually. That's Sarah at 4 PM so everyone has the notes.",
+                "Um, let's text Sarah at 4 PM so everyone has the notes.",
+            ),
+            (
+                "Let's text Jose at 3 p.m. Uh, actually, uh. That's Sarah at 4 PM.",
+                "Let's text Sarah at 4 PM.",
+            ),
+            (
+                "Let's meet at 3 p.m. Uh, actually. 4 p.m.",
+                "Let's meet at 4 p.m.",
+            ),
+            ("Call Ben. Um, sorry. Call Priya.", "Call Priya."),
+            ("Let's meet at 3 PM, actually. Make that 4 PM.", "Let's meet at 4 PM."),
+            (
+                "Um, let's text Jose at 3 PM, uh, actually. Make that Sarah at 4 PM.",
+                "Um, let's text Sarah at 4 PM.",
+            ),
+            (
+                "Let's text Jose at 3 PM. Actually. That's Sarah at 4 PM.",
+                "Let's text Sarah at 4 PM.",
+            ),
+            (
+                "Let's meet at 3 p.m. Uh, actually. At 4 p.m.",
+                "Let's meet at 4 p.m.",
+            ),
+            (
+                "Let's meet today. Uh, actually. Tomorrow.",
+                "Let's meet tomorrow.",
+            ),
         ] {
             let (corrected, count) = apply_self_corrections_counted(raw, true);
             assert_eq!(corrected, expected, "raw={raw}");
@@ -7764,6 +7913,23 @@ mod list_tests {
             "Let's text Sarah at 4 PM. So everyone has the notes."
         );
         assert!(prep.is_safe_output_for_style(
+            "Let's text Sarah at 4 PM so everyone has the notes.",
+            crate::storage::Style::Tighten,
+            &[],
+        ));
+
+        let prep_period = prepare_dictation_for_delivery(
+            "Um, let's text Jose at 3 p.m. Uh, actually. That's Sarah at 4 PM so everyone has the notes.",
+            "",
+            &[],
+            true,
+        );
+        assert!(prep_period.self_corrected);
+        assert_eq!(
+            strip_vocal_fillers(&prep_period.corrected, "").0,
+            "Let's text Sarah at 4 PM so everyone has the notes."
+        );
+        assert!(prep_period.is_safe_output_for_style(
             "Let's text Sarah at 4 PM so everyone has the notes.",
             crate::storage::Style::Tighten,
             &[],
@@ -7808,6 +7974,21 @@ mod list_tests {
             "Don't text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM.",
             "Text Jose at 3 PM.\nUh, actually, that's Sarah at 4 PM.",
             "Text Jose (uh, actually, that's Sarah) at 4 PM.",
+            "Let's meet Monday, actually. Tuesday.",
+            "We met Monday. Actually. Tuesday worked better.",
+            "We finished the sprint. Actually. Let's meet tomorrow.",
+            "Let's meet at 4 PM, actually.",
+            "I'm sorry. Call Priya.",
+            "I missed the call. Sorry. Driving.",
+            "Call Ben at 2 PM. Sorry. Busy.",
+            "Meet Jose at 3 PM. Actually. Cancelled.",
+            "I tried Claude. Actually. Best for coding.",
+            "I spoke with Sarah. I mean. Wild.",
+            "I'm free on Monday, actually. That's tomorrow.",
+            "I prefer Monday, actually. It is Friday.",
+            "We can meet at 3 PM, actually. It's 4 PM for Sarah.",
+            "I emailed Jose, actually. That's Sarah.",
+            "The flight lands at 3 p.m. actually. 4 p.m.",
         ] {
             let (corrected, count) = apply_self_corrections_counted(untouched, true);
             assert_eq!(corrected, untouched, "untouched={untouched}");
