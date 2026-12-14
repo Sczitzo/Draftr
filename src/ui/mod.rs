@@ -81,6 +81,84 @@ pub fn clear_transforms_text_edit_state(ctx: &eframe::egui::Context) {
     });
 }
 
+/// RAII frame guard preventing `egui-0.31.1` from emitting an `accesskit::TreeUpdate` whose
+/// `focus` points to a widget `Id` absent from `this_pass.accesskit_state.nodes` (which panics
+/// `accesskit_consumer-0.26.0` at `src/tree.rs:34`). Any unrendered focus target is deferred by
+/// one frame (max 1 retry per target so permanently unrendered widgets never cause a repaint loop).
+pub struct AccessKitFocusGuard {
+    ctx: eframe::egui::Context,
+}
+
+impl AccessKitFocusGuard {
+    pub fn new(ctx: &eframe::egui::Context) -> Self {
+        begin_accesskit_focus_frame(ctx);
+        Self { ctx: ctx.clone() }
+    }
+}
+
+impl Drop for AccessKitFocusGuard {
+    fn drop(&mut self) {
+        end_accesskit_focus_frame(&self.ctx);
+    }
+}
+
+fn deferred_accesskit_focus_keys(ctx: &eframe::egui::Context) -> (eframe::egui::Id, eframe::egui::Id) {
+    let vp = ctx.viewport_id();
+    (
+        eframe::egui::Id::new(("draftr_deferred_ak_focus", vp)),
+        eframe::egui::Id::new(("draftr_applied_ak_focus", vp)),
+    )
+}
+
+#[cfg(test)]
+pub fn pending_deferred_accesskit_focus(ctx: &eframe::egui::Context) -> Option<eframe::egui::Id> {
+    let (pending_key, _) = deferred_accesskit_focus_keys(ctx);
+    ctx.data(|d| d.get_temp::<eframe::egui::Id>(pending_key))
+}
+
+pub fn begin_accesskit_focus_frame(ctx: &eframe::egui::Context) {
+    let (pending_key, applied_key) = deferred_accesskit_focus_keys(ctx);
+    let pending = ctx.data_mut(|d| {
+        d.remove::<eframe::egui::Id>(applied_key);
+        let id = d.get_temp::<eframe::egui::Id>(pending_key);
+        d.remove::<eframe::egui::Id>(pending_key);
+        id
+    });
+    if let Some(id) = pending {
+        let esc_pressed = ctx.input(|i| i.key_pressed(eframe::egui::Key::Escape));
+        if !esc_pressed && ctx.memory(|m| m.focused().is_none()) {
+            ctx.data_mut(|d| d.insert_temp(applied_key, id));
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+}
+
+pub fn end_accesskit_focus_frame(ctx: &eframe::egui::Context) {
+    let (pending_key, applied_key) = deferred_accesskit_focus_keys(ctx);
+    let applied = ctx.data_mut(|d| {
+        let id = d.get_temp::<eframe::egui::Id>(applied_key);
+        d.remove::<eframe::egui::Id>(applied_key);
+        id
+    });
+    let Some(fid) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    let missing_from_accesskit = ctx.viewport(|vp| {
+        vp.this_pass
+            .accesskit_state
+            .as_ref()
+            .is_some_and(|ak| !ak.nodes.contains_key(&fid))
+    });
+    if missing_from_accesskit {
+        let newly_requested = !ctx.memory(|m| m.had_focus_last_frame(fid));
+        ctx.memory_mut(|m| m.surrender_focus(fid));
+        if newly_requested && applied != Some(fid) {
+            ctx.data_mut(|d| d.insert_temp(pending_key, fid));
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// Returns `true` when Draftr's main window is visible on screen (neither hidden/parked to tray
 /// nor minimized). Used to pause purely decorative animation timers without touching Lantern or
 /// active audio/recording pipelines.

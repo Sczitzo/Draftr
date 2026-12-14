@@ -2955,6 +2955,7 @@ impl DraftrApp {
         }
         if self.transforms_ui.input_text == text {
             self.switch_page(Page::Transforms);
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new(ui::TRANSFORMS_INPUT_ID)));
             return;
         }
         if !self.can_switch_rewrite_draft() {
@@ -15655,9 +15656,12 @@ impl DraftrApp {
                     .with_active(false)
                     .with_visible(false),
                 |ctx, class| {
+                    if class == egui::ViewportClass::Embedded {
+                        return lantern::RecoveryAction::None;
+                    }
+                    let _ak_focus_guard = ui::AccessKitFocusGuard::new(ctx);
                     let pointer_down = ctx.input(|i| i.pointer.primary_down());
-                    if class == egui::ViewportClass::Embedded
-                        || !self.lantern.show_without_focus(
+                    if !self.lantern.show_without_focus(
                             &title,
                             anchor,
                             ctx.pixels_per_point(),
@@ -15921,6 +15925,7 @@ impl DraftrApp {
 
 impl eframe::App for DraftrApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _ak_focus_guard = ui::AccessKitFocusGuard::new(ctx);
         if self.lantern_preview.is_some() {
             self.render_lantern_preview(ctx);
             return;
@@ -28579,19 +28584,28 @@ mod close_policy_tests {
 
         let run_shell = |app: &mut super::DraftrApp, size: egui::Vec2, events: Vec<Event>| {
             let palette = app.settings.theme.palette();
-            ctx.run(
+            let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
+                    let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
                     app.tour_registry.begin_frame();
                     app.shortcuts(ctx);
                     let actions = app.render_shell(ctx, &palette);
                     app.handle_actions(ctx, actions);
                 },
-            )
+            );
+            if let Some(upd) = out.platform_output.accesskit_update.as_ref() {
+                assert!(
+                    upd.nodes.iter().any(|(id, _)| *id == upd.focus),
+                    "AccessKit TreeUpdate.focus {:?} missing from TreeUpdate.nodes (would panic accesskit_consumer tree.rs:34)",
+                    upd.focus
+                );
+            }
+            out
         };
         let collect_texts = |out: &egui::FullOutput| -> Vec<(String, Rect)> {
             fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
@@ -28982,19 +28996,28 @@ mod close_policy_tests {
 
         let run_shell = |app: &mut super::DraftrApp, size: egui::Vec2, events: Vec<Event>| {
             let palette = app.settings.theme.palette();
-            ctx.run(
+            let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
+                    let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
                     app.tour_registry.begin_frame();
                     app.shortcuts(ctx);
                     let actions = app.render_shell(ctx, &palette);
                     app.handle_actions(ctx, actions);
                 },
-            )
+            );
+            if let Some(upd) = out.platform_output.accesskit_update.as_ref() {
+                assert!(
+                    upd.nodes.iter().any(|(id, _)| *id == upd.focus),
+                    "AccessKit TreeUpdate.focus {:?} missing from TreeUpdate.nodes (would panic accesskit_consumer tree.rs:34)",
+                    upd.focus
+                );
+            }
+            out
         };
 
         // 1. Home Recent exposes contextual AccessKit button labels (Desk & Compact).
@@ -29157,19 +29180,28 @@ mod close_policy_tests {
 
         let run_shell = |app: &mut super::DraftrApp, size: egui::Vec2, events: Vec<Event>| {
             let palette = app.settings.theme.palette();
-            ctx.run(
+            let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
+                    let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
                     app.tour_registry.begin_frame();
                     app.shortcuts(ctx);
                     let actions = app.render_shell(ctx, &palette);
                     app.handle_actions(ctx, actions);
                 },
-            )
+            );
+            if let Some(upd) = out.platform_output.accesskit_update.as_ref() {
+                assert!(
+                    upd.nodes.iter().any(|(id, _)| *id == upd.focus),
+                    "AccessKit TreeUpdate.focus {:?} missing from TreeUpdate.nodes (would panic accesskit_consumer tree.rs:34)",
+                    upd.focus
+                );
+            }
+            out
         };
 
         // 1. Desktop Settings section tabs expose named SelectableLabel nodes in AccessKit.
@@ -29277,6 +29309,345 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::GoInsightsTab(InsightsTab::Overview)]);
         assert_eq!(app.insights_ui.tab, InsightsTab::Overview);
         assert!(!app.history_ui.fixes_only, "Returning to Overview must clear History drill-down");
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn accesskit_focus_always_resolves_to_live_node_across_to_writing_and_modal_transitions() {
+        use super::{Page, UiAction};
+        use crate::storage::HistoryEntry;
+        use crate::ui::InsightsTab;
+        use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, vec2};
+
+        fn assert_valid_accesskit_update(out: &egui::FullOutput, step: &str) {
+            let upd = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update must be present");
+            assert!(
+                upd.nodes.iter().any(|(id, _)| *id == upd.focus),
+                "{step}: TreeUpdate.focus {:?} missing from TreeUpdate.nodes (panics accesskit_consumer tree.rs:34)",
+                upd.focus
+            );
+        }
+
+        fn find_visible_text(out: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+            fn walk(s: &egui::epaint::Shape, clip: Rect, needle: &str) -> Option<Pos2> {
+                match s {
+                    egui::epaint::Shape::Text(t) => {
+                        let r = Rect::from_min_size(t.pos, t.galley.size());
+                        (t.galley.text() == needle && clip.contains_rect(r)).then(|| r.center())
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().find_map(|x| walk(x, clip, needle)),
+                    _ => None,
+                }
+            }
+            out.shapes
+                .iter()
+                .find_map(|c| walk(&c.shape, c.clip_rect, needle))
+        }
+
+        let path = test_profile("ak-focus-transitions");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        app.settings.dictation_only = false;
+        app.transforms_ui.input_text = "Earlier unfinished draft".into();
+        app.history = vec![HistoryEntry {
+            when: "2026-12-13 09:30".into(),
+            app_name: "Notepad".into(),
+            raw: "Move the review to Friday.".into(),
+            cleaned: "Move the review to Friday.".into(),
+            outcome: "paste confirmed".into(),
+            ..Default::default()
+        }];
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        super::install_fonts(&ctx);
+
+        let run_frame = |app: &mut super::DraftrApp, events: Vec<Event>, step: &str| {
+            let palette = app.settings.theme.palette();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1140.0, 860.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
+                    app.tour_registry.begin_frame();
+                    app.shortcuts(ctx);
+                    let actions = app.render_shell(ctx, &palette);
+                    app.handle_actions(ctx, actions);
+                },
+            );
+            assert_valid_accesskit_update(&out, step);
+            out
+        };
+
+        let edit_id = egui::Id::new(crate::ui::TRANSFORMS_INPUT_ID);
+
+        // 1. Clicking "To Writing" on Home -> Recent must never emit an unrendered focus node,
+        //    and must land keyboard focus in Rewrite text on the very next frame.
+        let out_home = run_frame(&mut app, vec![], "home-initial");
+        let to_writing = find_visible_text(&out_home, "To Writing")
+            .expect("To Writing button must be visible on Home Recent");
+        for pressed in [true, false] {
+            let _ = run_frame(
+                &mut app,
+                vec![
+                    Event::PointerMoved(to_writing),
+                    Event::PointerButton {
+                        pos: to_writing,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                if pressed { "home-to-writing-down" } else { "home-to-writing-up" },
+            );
+        }
+        assert_eq!(app.page, Page::Transforms);
+        let prev_id = app.transforms_ui.previous_draft.expect("previous draft kept");
+        let _ = run_frame(&mut app, vec![], "transforms-after-home-click");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
+
+        // Repeat click when input_text already matches must still stay valid and focus editor.
+        app.switch_page(Page::Dictate);
+        let out_home_repeat = run_frame(&mut app, vec![], "home-repeat-before");
+        let to_writing_repeat = find_visible_text(&out_home_repeat, "To Writing")
+            .expect("To Writing button visible on repeat open");
+        for pressed in [true, false] {
+            let _ = run_frame(
+                &mut app,
+                vec![
+                    Event::PointerMoved(to_writing_repeat),
+                    Event::PointerButton {
+                        pos: to_writing_repeat,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                "home-to-writing-repeat",
+            );
+        }
+        assert_eq!(app.page, Page::Transforms);
+        let _ = run_frame(&mut app, vec![], "transforms-after-repeat-click");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
+
+        // 2. Clicking "To Writing" on Insights -> History.
+        app.switch_page(Page::Insights);
+        app.insights_ui.tab = InsightsTab::History;
+        app.transforms_ui.input_text = "Different draft before history copy".into();
+        let out_hist = run_frame(&mut app, vec![], "history-initial");
+        let hist_to_writing = find_visible_text(&out_hist, "To Writing")
+            .expect("To Writing button visible in History");
+        for pressed in [true, false] {
+            let _ = run_frame(
+                &mut app,
+                vec![
+                    Event::PointerMoved(hist_to_writing),
+                    Event::PointerButton {
+                        pos: hist_to_writing,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                "history-to-writing-click",
+            );
+        }
+        assert_eq!(app.page, Page::Transforms);
+        let _ = run_frame(&mut app, vec![], "transforms-after-history-click");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
+
+        // 3. ReturnToDraft & SendAudioImportToTransforms cross-frame focus.
+        {
+            let palette = app.settings.theme.palette();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1140.0, 860.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
+                    app.tour_registry.begin_frame();
+                    let _ = app.render_shell(ctx, &palette);
+                    app.handle_actions(ctx, vec![UiAction::ReturnToDraft(prev_id)]);
+                },
+            );
+            assert_valid_accesskit_update(&out, "return-to-draft");
+        }
+        let _ = run_frame(&mut app, vec![], "after-return-to-draft");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
+
+        app.switch_page(Page::Dictate);
+        app.file_import.transcript = "Imported audio sentence.".into();
+        let _ = run_frame(&mut app, vec![], "before-audio-to-transforms");
+        {
+            let palette = app.settings.theme.palette();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1140.0, 860.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
+                    app.tour_registry.begin_frame();
+                    let _ = app.render_shell(ctx, &palette);
+                    app.handle_actions(ctx, vec![UiAction::SendAudioImportToTransforms]);
+                },
+            );
+            assert_valid_accesskit_update(&out, "send-audio-import-to-transforms");
+        }
+        assert_eq!(app.page, Page::Transforms);
+        let _ = run_frame(&mut app, vec![], "after-audio-to-transforms");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
+
+        // 4. Dismissing "What's New" modal and Settings Screen Assistant modal with stored opener IDs.
+        app.switch_page(Page::Dictate);
+        let _ = run_frame(&mut app, vec![], "before-whats-new");
+        let opener_id = egui::Id::new("whats_new_missing_opener_from_other_page");
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("whats_new_opener_id"), opener_id));
+        app.show_whats_new = true;
+        let _ = run_frame(&mut app, vec![], "whats-new-open");
+        let _ = run_frame(
+            &mut app,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            "whats-new-dismiss-esc",
+        );
+        assert!(!app.show_whats_new);
+        let _ = run_frame(&mut app, vec![], "after-whats-new-dismiss");
+
+        app.switch_page(Page::Settings);
+        app.settings_ui.section = crate::ui::SettingsSection::VoiceAi;
+        app.settings_ui.screen_assistant_open = true;
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("screen_assistant_opener_id"),
+                egui::Id::new("settings_unrendered_opener_id"),
+            );
+        });
+        let _ = run_frame(&mut app, vec![], "settings-modal-open");
+        let _ = run_frame(
+            &mut app,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            "settings-modal-dismiss-esc",
+        );
+        assert!(!app.settings_ui.screen_assistant_open);
+        let _ = run_frame(&mut app, vec![], "after-settings-modal-dismiss");
+
+        // 5. Escape on frame 2 cancels a pending deferred focus cleanly.
+        app.switch_page(Page::Dictate);
+        let _ = run_frame(&mut app, vec![], "before-esc-cancel");
+        {
+            let palette = app.settings.theme.palette();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1140.0, 860.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
+                    app.tour_registry.begin_frame();
+                    let _ = app.render_shell(ctx, &palette);
+                    app.handle_actions(
+                        ctx,
+                        vec![UiAction::SendRecentToWriting("Fresh escape-cancel draft.".into())],
+                    );
+                },
+            );
+            assert_valid_accesskit_update(&out, "esc-cancel-frame-1");
+        }
+        let _ = run_frame(
+            &mut app,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            "esc-cancel-frame-2",
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+
+        // 6. Permanently unrendered widget ID surrenders cleanly after 1 retry frame with no repaint loop,
+        //    even when an embedded secondary viewport callback runs synchronously during the same pass.
+        app.switch_page(Page::Dictate);
+        app.lantern_animation = false;
+        app.toast = None;
+        let _ = run_frame(&mut app, vec![], "ghost-focus-pre-settle-1");
+        let _ = run_frame(&mut app, vec![], "ghost-focus-pre-settle-2");
+        let ghost_id = egui::Id::new("nonexistent_widget_never_drawn");
+        {
+            let palette = app.settings.theme.palette();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1140.0, 860.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
+                    app.tour_registry.begin_frame();
+                    let _ = app.render_shell(ctx, &palette);
+                    ctx.memory_mut(|m| m.request_focus(ghost_id));
+                },
+            );
+            assert_valid_accesskit_update(&out, "ghost-focus-frame-1");
+            assert_eq!(crate::ui::pending_deferred_accesskit_focus(&ctx), Some(ghost_id));
+        }
+        {
+            let palette = app.settings.theme.palette();
+            let out2 = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1140.0, 860.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
+                    app.tour_registry.begin_frame();
+                    let _ = app.render_shell(ctx, &palette);
+                    ctx.show_viewport_immediate(
+                        egui::ViewportId::from_hash_of("draftr-lantern"),
+                        egui::ViewportBuilder::default(),
+                        |ctx, class| {
+                            if class == egui::ViewportClass::Embedded {
+                                return;
+                            }
+                            let _nested = crate::ui::AccessKitFocusGuard::new(ctx);
+                        },
+                    );
+                },
+            );
+            assert_valid_accesskit_update(&out2, "ghost-focus-frame-2-retry-with-embedded-vp");
+            assert_eq!(
+                crate::ui::pending_deferred_accesskit_focus(&ctx),
+                None,
+                "Ghost focus retry must clear pending focus after 1 retry even with embedded viewport"
+            );
+        }
+        let out3 = run_frame(&mut app, vec![], "ghost-focus-frame-3-settled");
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        assert_eq!(crate::ui::pending_deferred_accesskit_focus(&ctx), None);
+        assert!(
+            out3.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                > std::time::Duration::ZERO,
+            "Settled frame after ghost focus must not keep repainting"
+        );
 
         remove_test_profile(&path);
     }

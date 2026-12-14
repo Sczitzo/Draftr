@@ -441,9 +441,12 @@ impl State {
                 .with_active(false)
                 .with_visible(false),
             |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    return Action::None;
+                }
+                let _ak_focus_guard = crate::ui::AccessKitFocusGuard::new(ctx);
                 let pointer_down = ctx.input(|i| i.pointer.primary_down());
-                if class == egui::ViewportClass::Embedded
-                    || !self.show_without_focus(
+                if !self.show_without_focus(
                         &title, anchor, ctx.pixels_per_point(), card.recording,
                         card.recovery, t, animated, pointer_down,
                     )
