@@ -267,12 +267,14 @@ pub struct LaunchOptions {
     pub theme_preview: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub theme: Option<ThemeId>,
+    pub lantern_style: Option<crate::lantern_style::LanternStyle>,
     pub layout: Option<LayoutId>,
     pub page: Option<Page>,
     pub insights_tab: Option<ui::InsightsTab>,
     pub dictionary_tab: Option<ui::DictionaryTab>,
     pub settings_section: Option<String>,
     pub demo_recording: bool,
+    pub demo_polishing: bool,
     pub demo_lantern: bool,
     pub demo_score_tooltip: bool,
     pub launch_target: Option<winput::Target>,
@@ -779,10 +781,12 @@ pub struct DraftrApp {
     snap: Snap,
     snap_hands_free: bool,
     demo_recording: bool,
+    demo_polishing: bool,
     demo_lantern: bool,
     lantern_preview: Option<lantern_preview::LanternPreview>,
     theme_preview_active: bool,
     theme_preview_lantern: bool,
+    theme_preview_polish_started: Option<Instant>,
     demo_score_tooltip: bool,
     lantern: lantern::State,
     lantern_animation: bool,
@@ -813,12 +817,19 @@ impl DraftrApp {
             settings.checklist_dismissed = true;
         }
         if opts.theme_preview.is_some() {
-            settings.theme = ThemeId::MidnightBeacon;
+            settings.theme = ThemeId::PrismTrip;
+            settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
             settings.layout = LayoutId::Sidebar;
             settings.checklist_dismissed = true;
         }
         if let Some(t) = opts.theme {
             settings.theme = t;
+            if t == ThemeId::PrismTrip && opts.lantern_style.is_none() {
+                settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
+            }
+        }
+        if let Some(ls) = opts.lantern_style {
+            settings.lantern_style = ls;
         }
         if let Some(l) = opts.layout {
             settings.layout = l;
@@ -1350,7 +1361,18 @@ impl DraftrApp {
             meeting_ui,
             last_meeting_notes_ver: None,
             history_ui: HistoryUiState::default(),
-            settings_ui,
+            settings_ui: {
+                let mut su = settings_ui;
+                if opts.screenshot.is_some()
+                    && opts
+                        .settings_section
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("appearance"))
+                {
+                    su.theme_deck_expanded = true;
+                }
+                su
+            },
             tone_comparison_job: None,
             hotkey_modal: HotkeyModalState::default(),
             hotkey_lease: None,
@@ -1444,10 +1466,12 @@ impl DraftrApp {
             },
             snap_hands_free: false,
             demo_recording: preview && opts.demo_recording,
+            demo_polishing: preview && opts.demo_polishing,
             demo_lantern: preview && opts.demo_lantern,
             lantern_preview: opts.lantern_preview.map(|_| lantern_preview::LanternPreview::default()),
             theme_preview_active: opts.theme_preview.is_some(),
             theme_preview_lantern: false,
+            theme_preview_polish_started: None,
             demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern_state,
             lantern_animation: lantern::animations_enabled(),
@@ -6477,7 +6501,13 @@ impl DraftrApp {
                         }
                     }
                 }
-                UiAction::SetTheme(t) => self.settings.theme = t,
+                UiAction::SetTheme(t) => {
+                    self.settings.theme = t;
+                    if t == ThemeId::PrismTrip {
+                        self.settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
+                        self.lantern.set_style(self.settings.lantern_style);
+                    }
+                }
                 UiAction::SetLayout(l) => self.settings.layout = l,
                 UiAction::SetZoom(z) => {
                     let snapped = ((z.clamp(0.85, 1.60) * 20.0).round() / 20.0).clamp(0.85, 1.60);
@@ -9529,6 +9559,7 @@ impl DraftrApp {
         self.snap_hands_free = sh.hands_free;
         self.dictate_ui.recording_mode = sh.recording_mode;
         self.dictate_ui.voice_test = sh.captured_in_app_kind == crate::engine::InAppDictationKind::HomeSandbox;
+        let live_clean_stream = sh.live_clean_stream.clone();
         let engine_changed = self.snap.engine != sh.engine;
         self.snap = Snap {
             phase: sh.phase,
@@ -9543,6 +9574,32 @@ impl DraftrApp {
             outcome,
         };
         drop(sh);
+        let preview_polishing = self
+            .theme_preview_polish_started
+            .is_some_and(|st| st.elapsed() < Duration::from_millis(1200));
+        if self.theme_preview_polish_started.is_some() && !preview_polishing {
+            self.theme_preview_polish_started = None;
+        }
+        if self.demo_polishing || preview_polishing {
+            self.snap.phase = Phase::Working;
+            self.snap.live_note = "Formatting".into();
+            self.snap.live_text = "Um we should actually clean up the uh theme list and paste fast.".into();
+            self.dictate_ui.polishing_active = true;
+            let elapsed = self
+                .theme_preview_polish_started
+                .map_or(0.42_f32, |st| st.elapsed().as_secs_f32());
+            self.dictate_ui.live_clean_stream = if elapsed < 0.35 {
+                "We should clean".into()
+            } else if elapsed < 0.72 {
+                "We should clean up the themes and".into()
+            } else {
+                "We should clean up the themes and paste instantly.".into()
+            };
+        } else {
+            self.dictate_ui.polishing_active =
+                self.snap.phase == Phase::Working && self.snap.live_note == "Formatting";
+            self.dictate_ui.live_clean_stream = live_clean_stream;
+        }
         if engine_changed {
             self.cached_diagnostics_summary = None;
         }
@@ -15598,18 +15655,28 @@ impl DraftrApp {
             .flatten();
         let show_reply_card = recovery || assistant_answer.is_some();
         if self.theme_preview_active {
-            if self.theme_preview_lantern {
+            let preview_polishing = self.dictate_ui.polishing_active;
+            if self.theme_preview_lantern || preview_polishing {
                 let card = lantern::Card {
                     generation: 1,
-                    recording: true,
+                    recording: !preview_polishing,
                     recovery: false,
                     show_lab_action: false,
                     speaking: false,
-                    caption: "Theme preview · Lantern",
-                    text: lantern::SAMPLE_TEXT,
-                    status: "Listening",
+                    caption: if preview_polishing {
+                        "Local AI · pasting instantly when ready"
+                    } else {
+                        "Signature preview · Lantern"
+                    },
+                    text: if preview_polishing {
+                        self.snap.live_text.as_str()
+                    } else {
+                        lantern::SAMPLE_TEXT
+                    },
+                    status: if preview_polishing { "Polishing..." } else { "Listening" },
                 };
                 self.lantern.set_demo_mode(true);
+                self.lantern.set_polishing(preview_polishing, &self.dictate_ui.live_clean_stream);
                 let t = ctx.input(|i| i.time);
                 let animated = lantern::animations_enabled();
                 self.lantern.update(&card, t, 0.09, animated);
@@ -15621,6 +15688,8 @@ impl DraftrApp {
                 {
                     lantern::Action::Cancel | lantern::Action::Finish => {
                         self.theme_preview_lantern = false;
+                        self.theme_preview_polish_started = None;
+                        self.lantern.set_polishing(false, "");
                         self.lantern.clear();
                         ctx.request_repaint();
                     }
@@ -15628,6 +15697,7 @@ impl DraftrApp {
                     _ => {}
                 }
             } else {
+                self.lantern.set_polishing(false, "");
                 self.lantern.clear();
             }
             return;
@@ -15668,6 +15738,7 @@ impl DraftrApp {
         let work = lantern::work_area_size(ctx, snap.anchor);
 
         if recovery {
+            self.lantern.set_polishing(false, "");
             let rec_card = lantern::RecoveryCard {
                 generation: snap.generation,
                 items: &stack_items,
@@ -15731,13 +15802,19 @@ impl DraftrApp {
             ctx.request_repaint_after(self.lantern.repaint_delay(false));
             self.handle_recovery_stack_action_with_ctx(Some(ctx), action);
         } else {
+            let polishing_now = self.dictate_ui.polishing_active;
+            self.lantern.set_polishing(polishing_now, &self.dictate_ui.live_clean_stream);
             let card = lantern::Card {
                 generation: snap.generation,
                 recording,
                 recovery: show_reply_card,
                 caption,
-                text: assistant_answer.as_deref().unwrap_or_default(),
-                status,
+                text: if polishing_now && !snap.live_text.is_empty() {
+                    snap.live_text.as_str()
+                } else {
+                    assistant_answer.as_deref().unwrap_or_default()
+                },
+                status: if polishing_now { "Polishing..." } else { status },
                 show_lab_action: !self.settings.dictation_only,
                 speaking: assistant_answer.is_some() && self.core.tts_speaking(),
             };
@@ -15980,13 +16057,22 @@ impl eframe::App for DraftrApp {
             return;
         }
         if self.demo_lantern {
+            let demo_polishing = self.demo_polishing;
             let card = lantern::Card {
                 generation: 1,
-                recording: true,
+                recording: !demo_polishing,
                 recovery: false,
-                caption: "Release hotkey to finish",
-                text: "",
-                status: "Listening",
+                caption: if demo_polishing {
+                    "Local AI · pasting instantly when ready"
+                } else {
+                    "Release hotkey to finish"
+                },
+                text: if demo_polishing {
+                    "Um we should actually clean up the uh theme list and paste fast."
+                } else {
+                    ""
+                },
+                status: if demo_polishing { "Polishing..." } else { "Listening" },
                 show_lab_action: !self.settings.dictation_only,
                 speaking: false,
             };
@@ -15998,10 +16084,18 @@ impl eframe::App for DraftrApp {
             self.lantern.set_theme_palette(
                 self.settings.theme.is_textured().then(|| self.settings.theme.palette()),
             );
+            self.lantern.set_polishing(
+                demo_polishing,
+                if demo_polishing { "We should clean up the" } else { "" },
+            );
             self.lantern.update(&card, t, 0.092, true);
             self.lantern
                 .use_regular_recording_design(&card, self.settings.lantern_dodge);
-            let _ = self.lantern.draw_recording_card_demo(ctx, &card, t);
+            if demo_polishing {
+                let _ = self.lantern.draw(ctx, &card, t, true);
+            } else {
+                let _ = self.lantern.draw_recording_card_demo(ctx, &card, t);
+            }
             self.screenshot_step(ctx);
             return;
         }
@@ -16174,6 +16268,9 @@ impl eframe::App for DraftrApp {
         self.apply_settings(ctx);
         self.tick_levels();
         self.tray_step(ctx);
+        if self.dictate_ui.polishing_active {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
 
         let p = self.settings.theme.palette();
         if self.theme_preview_active {
@@ -16186,22 +16283,22 @@ impl eframe::App for DraftrApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         ui.label(
-                            egui::RichText::new("Theme preview (isolated sandbox):")
+                            egui::RichText::new("Signature preview (isolated sandbox):")
                                 .size(12.0)
                                 .strong()
                                 .color(p.muted),
                         );
-                        for (label, theme) in [
-                            ("Now · Atelier obsidian", ThemeId::AtelierObsidian),
-                            ("1 · Midnight beacon", ThemeId::MidnightBeacon),
-                            ("2 · Gilded harbor", ThemeId::GildedHarbor),
-                            ("3 · Woodcut parchment", ThemeId::WoodcutParchment),
-                        ] {
+                        for theme in ThemeId::CURATED {
                             let active = self.settings.theme == theme;
-                            if ui.selectable_label(active, label).clicked() {
+                            if ui.selectable_label(active, theme.label()).clicked() {
                                 self.settings.theme = theme;
+                                if theme == ThemeId::PrismTrip {
+                                    self.settings.lantern_style =
+                                        crate::lantern_style::LanternStyle::LiquidPrism;
+                                    self.lantern.set_style(self.settings.lantern_style);
+                                }
                             }
                         }
                         let lantern_lbl = if self.theme_preview_lantern {
@@ -16211,6 +16308,11 @@ impl eframe::App for DraftrApp {
                         };
                         if ui.button(lantern_lbl).clicked() {
                             self.theme_preview_lantern = !self.theme_preview_lantern;
+                        }
+                        if ui.button("Test Matrix Clean").clicked() {
+                            self.page = Page::Dictate;
+                            self.theme_preview_polish_started = Some(Instant::now());
+                            ctx.request_repaint();
                         }
                     });
                 });
@@ -18315,10 +18417,12 @@ mod close_policy_tests {
             },
             snap_hands_free: false,
             demo_recording: false,
+            demo_polishing: false,
             demo_lantern: false,
             lantern_preview: None,
             theme_preview_active: false,
             theme_preview_lantern: false,
+            theme_preview_polish_started: None,
             demo_score_tooltip: false,
             lantern: crate::lantern::State::default(),
             lantern_animation: false,

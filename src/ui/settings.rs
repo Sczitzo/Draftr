@@ -219,9 +219,9 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
-        title: "Color scheme (27 Shader Jewels)",
+        title: "Color scheme (10 Signature Jewels)",
         location: "Appearance · Color scheme",
-        keywords: "appearance theme color scheme palette dark light textured grain sculpted contour shuffle shader jewel warm charcoal paper midnight sage high contrast espresso nordic plum ocean obsidian mist blossom classic blueprint cad slate graphite desk vellum graph atelier cobalt spruce archival linen press limestone studio beacon gilded harbor woodcut parchment",
+        keywords: "appearance theme color scheme palette dark light textured grain sculpted contour shuffle shader jewel atelier obsidian midnight beacon kanagawa wave rose pine mocha velvet catppuccin prism trip psychedelic liquid light flexoki paper woodcut parchment rose dawn high contrast",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.theme",
@@ -248,7 +248,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::Appearance,
         title: "Lantern style & animation",
         location: "Appearance · Lantern",
-        keywords: "lantern animation lissajous chladni spirograph lorenz phyllotaxis fourier ring waveform orb",
+        keywords: "lantern animation lissajous chladni spirograph lorenz phyllotaxis fourier liquid prism kaleidoscope psychedelic ring waveform orb",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.lantern",
@@ -7031,7 +7031,7 @@ fn render_voice_drilldown(
 // ---------------------------------------------------------------------------
 
 fn filtered_themes(filter: crate::ui::ThemeFilter) -> Vec<ThemeId> {
-    ThemeId::ALL
+    ThemeId::CURATED
         .iter()
         .copied()
         .filter(|t| {
@@ -7088,16 +7088,17 @@ fn render_appearance(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Color scheme card (Symbol-first Compact Deck + 18 Shader Jewels)
-    let all_themes = ThemeId::ALL;
+    // Color scheme card (Curated 10 Signature Shader Jewels)
+    let all_themes = ThemeId::CURATED;
     let total = all_themes.len();
-    let cur_idx = all_themes
-        .iter()
-        .position(|&t| t == view.settings.theme)
-        .unwrap_or(0);
+    let cur_pos = all_themes.iter().position(|&t| t == view.settings.theme);
+    let cur_idx = cur_pos.unwrap_or(0);
     let pool = filtered_themes(state.theme_filter);
     let pool_idx = pool.iter().position(|&t| t == view.settings.theme);
-    let theme_badge = format!("{} · {}/{}", view.settings.theme.label(), cur_idx + 1, total);
+    let theme_badge = match cur_pos {
+        Some(i) => format!("{} · {}/{}", view.settings.theme.label(), i + 1, total),
+        None => format!("{} · Legacy", view.settings.theme.label()),
+    };
     let theme_sc = ui.scope(|ui| {
         widgets::frame_titled_help(
             ui,
@@ -7132,16 +7133,7 @@ fn render_appearance(
                 // Slim Active Compact Deck bar
                 let cur_pal = view.settings.theme.palette();
                 let mode_tag = if cur_pal.dark { "Dark" } else { "Light" };
-                let grid_tag = if view.settings.theme.is_sculpted() {
-                    " · Sculpted contour"
-                } else if view.settings.theme.is_textured() {
-                    " · Textured studio"
-                } else if view.settings.theme.grid_style().is_some() {
-                    " · Blueprint grid"
-                } else {
-                    ""
-                };
-                let meta_line = format!("{mode_tag} · {}/{total}{grid_tag}", cur_idx + 1);
+                let meta_line = format!("{mode_tag} · {}", view.settings.theme.subtitle());
 
                 Frame::default()
                     .fill(p.bg)
@@ -7344,15 +7336,7 @@ fn render_appearance(
                                         StrokeKind::Outside,
                                     );
                                 }
-                                let tip = if theme.is_sculpted() {
-                                    format!("{}\n{mode} · Sculpted contour", theme.label())
-                                } else if theme.is_textured() {
-                                    format!("{}\n{mode} · Textured studio", theme.label())
-                                } else if theme.grid_style().is_some() {
-                                    format!("{}\n{mode} · Blueprint grid", theme.label())
-                                } else {
-                                    format!("{}\n{mode}", theme.label())
-                                };
+                                let tip = format!("{}\n{mode} · {}", theme.label(), theme.subtitle());
                                 if resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(tip)
@@ -12960,9 +12944,9 @@ mod tests {
         let badge_text = texts
             .iter()
             .map(|(t, _)| t.as_str())
-            .find(|t| t.contains("Classic Voice Ring · 1/7"))
-            .expect("Header pill must show 'Classic Voice Ring · 1/7'");
-        assert!(badge_text.contains("1/7"));
+            .find(|t| t.contains("Classic Voice Ring · 1/8"))
+            .expect("Header pill must show 'Classic Voice Ring · 1/8'");
+        assert!(badge_text.contains("1/8"));
 
         let style_label_rect = texts
             .iter()
@@ -13022,10 +13006,10 @@ mod tests {
             )
         };
 
-        // 1. Clicking Prev from ClassicRing (1/7) wraps to Fourier (7/7), then Next wraps back to ClassicRing (1/7).
+        // 1. Clicking Prev from ClassicRing (1/8) wraps to LiquidPrism (8/8), then Next wraps back to ClassicRing (1/8).
         let (acts, _, _, _) = click_at(&mut ui_state, &mut settings, 1.1, prev_rect.center());
-        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::Fourier))));
-        assert_eq!(settings.lantern_style, LanternStyle::Fourier);
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::LiquidPrism))));
+        assert_eq!(settings.lantern_style, LanternStyle::LiquidPrism);
 
         let (acts, _, _, _) = click_at(&mut ui_state, &mut settings, 1.2, next_rect.center());
         assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::ClassicRing))));
@@ -14696,14 +14680,14 @@ mod tests {
 
     #[test]
     fn appearance_compact_deck_filters_shuffles_expands_6x3_jewels_and_meets_wcag() {
-        assert_eq!(filtered_themes(crate::ui::ThemeFilter::All).len(), 27);
-        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Dark).len(), 17);
-        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Light).len(), 10);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::All).len(), 10);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Dark).len(), 7);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Light).len(), 3);
         let textured_pool = filtered_themes(crate::ui::ThemeFilter::Textured);
         assert_eq!(textured_pool.len(), 9);
-        assert_eq!(textured_pool.iter().filter(|t| t.palette().dark).count(), 5);
-        assert_eq!(textured_pool.iter().filter(|t| !t.palette().dark).count(), 4);
-        assert_eq!(theme_filter_button_label(crate::ui::ThemeFilter::All), "All themes (27)");
+        assert_eq!(textured_pool.iter().filter(|t| t.palette().dark).count(), 6);
+        assert_eq!(textured_pool.iter().filter(|t| !t.palette().dark).count(), 3);
+        assert_eq!(theme_filter_button_label(crate::ui::ThemeFilter::All), "All themes (10)");
         assert_eq!(theme_filter_pool_label(crate::ui::ThemeFilter::Textured), "9 textured");
 
         let dark_pool = filtered_themes(crate::ui::ThemeFilter::Dark);
@@ -14741,14 +14725,14 @@ mod tests {
             .filter_map(|(_, n)| n.label())
             .collect();
         for expected in [
-            "All themes (27)",
-            "Dark themes (17)",
-            "Light themes (10)",
+            "All themes (10)",
+            "Dark themes (7)",
+            "Light themes (3)",
             "Textured themes (9)",
             "Previous color scheme",
             "Next color scheme",
             "Shuffle color scheme",
-            "Show all 27 Shader Jewels",
+            "Show all 10 Shader Jewels",
         ] {
             assert!(
                 btn_labels.contains(&expected),
@@ -14756,8 +14740,8 @@ mod tests {
             );
         }
         assert!(
-            !btn_labels.iter().any(|l| l.starts_with("Blossom")),
-            "Collapsed Compact Deck must not render all 27 jewel buttons yet"
+            !btn_labels.iter().any(|l| l.starts_with("Rose dawn")),
+            "Collapsed Compact Deck must not render all 10 jewel buttons yet"
         );
 
         state.theme_deck_expanded = true;
@@ -14773,7 +14757,7 @@ mod tests {
             },
         );
         let upd_exp = out_expanded.platform_output.accesskit_update.expect("accesskit update");
-        let jewel_count = ThemeId::ALL
+        let jewel_count = ThemeId::CURATED
             .iter()
             .filter(|th| {
                 upd_exp
@@ -14782,9 +14766,9 @@ mod tests {
                     .any(|(_, n)| n.label().is_some_and(|l| l.starts_with(th.label())))
             })
             .count();
-        assert_eq!(jewel_count, 27, "Expanded Compact Deck must expose all 27 Shader Jewels");
+        assert_eq!(jewel_count, 10, "Expanded Compact Deck must expose all 10 curated Shader Jewels");
 
-        for q in ["textured", "spruce", "linen", "limestone", "beacon", "harbor", "woodcut", "sculpted"] {
+        for q in ["textured", "kanagawa", "rose", "mocha", "prism", "psychedelic", "flexoki", "woodcut", "beacon"] {
             let hits = search_settings_entries(q, false);
             assert!(
                 hits.iter().any(|e| e.section == SettingsSection::Appearance && e.target_key == "appearance.theme"),
@@ -14962,7 +14946,7 @@ mod tests {
 
     #[test]
     fn f12_s4_settings_search_covers_all_24_themes_and_distinct_integration_targets() {
-        for theme in ThemeId::ALL {
+        for theme in ThemeId::CURATED {
             let q = theme.label().to_lowercase();
             let hits = search_settings_entries(&q, false);
             assert!(

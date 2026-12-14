@@ -33,6 +33,7 @@ mod lantern_anim;
 mod lantern_style;
 mod local_llm;
 mod mark;
+mod matrix_polish;
 mod mcp;
 mod mechanics;
 mod media_duck;
@@ -229,6 +230,11 @@ fn main() -> eframe::Result<()> {
                 opts.demo_lantern = true;
             }
             "--theme" => opts.theme = args.next().and_then(|v| ThemeId::from_key(&v)),
+            "--lantern-style" => {
+                opts.lantern_style = args
+                    .next()
+                    .and_then(|v| crate::lantern_style::LanternStyle::from_id(&v));
+            }
             "--layout" => opts.layout = args.next().and_then(|v| LayoutId::from_key(&v)),
             "--page" => {
                 if let Some(v) = args.next() {
@@ -242,6 +248,7 @@ fn main() -> eframe::Result<()> {
             "--settings-section" => opts.settings_section = args.next(),
             "--dictation-only" => opts.dictation_only = Some(true),
             "--demo-recording" => opts.demo_recording = true,
+            "--demo-polishing" => opts.demo_polishing = true,
             "--demo-score-tooltip" => opts.demo_score_tooltip = true,
             other => {
                 if let Some(clean) = sanitize_deeplink_uri(other) {
@@ -330,7 +337,13 @@ fn main() -> eframe::Result<()> {
     } else if opts.theme_preview.is_some() && layout != LayoutId::Compact {
         [1080.0, 760.0]
     } else if opts.demo_lantern {
-        if opts.theme.unwrap_or(settings.theme).is_textured() {
+        if opts.demo_polishing {
+            if opts.theme.unwrap_or(settings.theme).is_textured() {
+                [lantern::WIDTH + 64.0, 260.0]
+            } else {
+                [lantern::WIDTH, 220.0]
+            }
+        } else if opts.theme.unwrap_or(settings.theme).is_textured() {
             [lantern::RECORDING_CARD_WIDTH + 64.0, lantern::RECORDING_CARD_HEIGHT + 64.0]
         } else {
             [lantern::RECORDING_CARD_WIDTH, lantern::RECORDING_CARD_HEIGHT]
@@ -352,7 +365,7 @@ fn main() -> eframe::Result<()> {
 
     let effective_theme = opts.theme.unwrap_or_else(|| {
         if opts.theme_preview.is_some() {
-            ThemeId::MidnightBeacon
+            ThemeId::PrismTrip
         } else {
             settings.theme
         }
@@ -361,7 +374,7 @@ fn main() -> eframe::Result<()> {
         .with_title(if opts.lantern_preview.is_some() {
             "Draftr - Lantern Comparison"
         } else if opts.theme_preview.is_some() {
-            "Draftr - Midnight & Gold Theme Preview"
+            "Draftr - Signature Themes & Matrix Clean Preview"
         } else if opts.hardware_trial.is_some() {
             "Draftr Trial"
         } else {

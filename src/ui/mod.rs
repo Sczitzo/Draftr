@@ -658,6 +658,8 @@ pub struct DictateUiState {
     pub hands_free: bool,
     pub file_picker_open: bool,
     pub active_drawer: HomeDrawer,
+    pub polishing_active: bool,
+    pub live_clean_stream: String,
 }
 
 #[derive(Clone, Debug)]
