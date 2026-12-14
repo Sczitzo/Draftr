@@ -73,6 +73,21 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.22.0",
+        date: "December 2026",
+        summary: "Resolve natural spoken corrections for names and times, edit a copy from History without losing your draft, and keep incomplete imports marked clearly.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Natural corrections and lighter updates",
+                detail: "Dictate, Clean & Paste now resolves conversational name and schedule corrections (such as “Actually, that’s Sarah at 4 PM”) and keeps interrupted file imports labeled Incomplete. Normal in-app updates reuse your local English speech model.",
+            },
+            ReleaseHighlight {
+                title: "Edit a copy without losing your draft",
+                detail: "Open History or Recent and choose Edit a copy to revise an older dictation in Writing. Return to your previous draft anytime with Undo kept separate.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.21.0",
         date: "December 2026",
         summary: "Finish or discard a recording, recover text when delivery fails and keep Scratchpad dictation in the note where you started.",
@@ -732,7 +747,7 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
@@ -779,7 +794,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Show themes",
             target: HighlightTarget::Feature("settings.theme_deck"),
         },
-        ("1.18.0", 1) => HighlightSpotlight {
+        ("1.22.0", 0) | ("1.18.0", 1) => HighlightSpotlight {
             visual: HighlightVisual::AppUpdates,
             cta_label: "Show updates",
             target: HighlightTarget::Feature("settings.updates"),
@@ -799,7 +814,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Open Tasks",
             target: HighlightTarget::Feature("tasks.add"),
         },
-        ("1.17.1" | "1.17.0", 2) => HighlightSpotlight {
+        ("1.22.0", 1) | ("1.17.1" | "1.17.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::InsightsAndPrivateAskScreen,
             cta_label: "Open History",
             target: HighlightTarget::Feature("insights.history"),

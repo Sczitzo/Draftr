@@ -9,7 +9,7 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) · [Official website](https://sczitzo.github.io/Draftr/) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
-**Current release** [v1.21.0](https://github.com/Sczitzo/draftr/releases/tag/v1.21.0) · **732 MB** download · **818 MB** extracted, including offline English speech recognition
+**Current release** [v1.22.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.0) · **729 MB** download · **818 MB** extracted, including offline English speech recognition
 
 ![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
@@ -39,17 +39,17 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 ### Windows download
 
-Download the Windows ZIP from [v1.21.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
+Download the Windows ZIP from [v1.22.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
 
-| Inside the v1.21.0 Windows ZIP | Extracted size |
+| Inside the v1.22.0 Windows ZIP | Extracted size |
 | --- | ---: |
 | English speech model | 731.4 MB |
-| Desktop app (`Draftr.exe`) | 26.4 MB |
-| Command-line app (`draftr-cli.exe`) | 3.6 MB |
+| Desktop app (`Draftr.exe`) | 26.5 MB |
+| Command-line app (`draftr-cli.exe`) | 3.7 MB |
 | Speech runtime, setup files and documentation | 56.8 MB |
-| **Total for all 25 files** | **818.2 MB** |
+| **Total for all 25 files** | **818.3 MB** |
 
-The desktop app needs the model and runtime alongside it. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0)
+The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~30 MB) and reuse your local English speech model. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.0)
 
 > [!NOTE]
 > **Earlier Windows verification for v1.18.0 only (December 10, 2026).** Microsoft removed the Defender detection for the submitted v1.18.0 executable. A separate offline scan of the published ZIP and all 23 extracted files found no threats. Draftr was not run for this check.

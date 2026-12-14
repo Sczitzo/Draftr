@@ -24335,6 +24335,9 @@ mod close_policy_tests {
         let latest = crate::release_notes::current();
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.updates", "insights.history"]);
+        let v1210 = crate::tour::release_tour_steps("1.21.0").unwrap();
+        assert_eq!(v1210.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.dictation_keys", "scratchpad.dictate"]);
         let steps = crate::tour::release_tour_steps("1.20.2").unwrap();
         assert_eq!(steps.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -24513,7 +24516,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "scratchpad.dictate")));
+            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "insights.history")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -24716,11 +24719,11 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::General);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::System);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "settings.dictation_keys"
+            "settings.updates"
         );
 
         // The release walkthrough instruction card must
@@ -24796,10 +24799,10 @@ mod close_policy_tests {
             "spotlight scrim (idx {scrim_i}) must paint BEFORE walkthrough instruction card (idx {title_i})"
         );
 
-        assert!(app.tour_registry.rect_of("settings.dictation_keys").is_some());
+        assert!(app.tour_registry.rect_of("settings.updates").is_some());
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
-        assert_eq!(app.page, super::Page::Scratchpad);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "scratchpad.dictate");
+        assert_eq!(app.page, super::Page::Insights);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "insights.history");
 
         let library = app.tour_state.start_release_tour("1.20.2").unwrap();
         app.apply_tour_nav(library);

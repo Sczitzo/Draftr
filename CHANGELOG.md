@@ -4,6 +4,26 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.22.0] - 2026-12-13
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.0) · 729 MB ZIP · 818 MB extracted
+
+### Added
+
+- Edit a copy of any older dictation from History or Recent in Writing, and return to your previous draft with Undo kept separate.
+- Mark interrupted audio-file imports as Incomplete across Meetings, Scratchpad, History, copies, exports, and cited answers, with grouped speaker pickers and verified speaker rename undo.
+
+### Changed
+
+- Resolve natural conversational spoken corrections (such as “Actually, that’s Sarah at 4 PM” or “Actually, that’s Sarah and that’s Thursday at 5”) during AI-cleaned dictation while preserving negations, questions, and numeric IDs.
+- Clarify first-minute practice vs. dictation elsewhere on Home, explain what stays local vs. what needs setup in Settings, and note in App updates that normal in-app updates reuse your local English speech model.
+- Hide the non-functional Install button for the bundled Parakeet model when missing and direct users to the full Windows ZIP instead.
+
+### Fixed
+
+- Speed up verified local cleanup on the tested Qwen2.5 1.5B setup, protect corrected recipients and repeated spoken digits, and keep Quiet Mode active through final delivery.
+- Enforce WCAG AA contrast across all 24 themes and improve keyboard navigation and Windows UI Automation labels.
+
 ## [1.21.0] - 2026-12-12
 
 [Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0) · 732 MB ZIP · 818 MB extracted
