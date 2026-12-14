@@ -286,14 +286,15 @@ impl ThemeId {
     }
 
     pub fn next(self) -> Self {
-        let i = Self::CURATED.iter().position(|t| *t == self).unwrap_or(0);
-        Self::CURATED[(i + 1) % Self::CURATED.len()]
+        match Self::CURATED.iter().position(|t| *t == self) {
+            Some(i) => Self::CURATED[(i + 1) % Self::CURATED.len()],
+            None => Self::CURATED[0],
+        }
     }
 
     pub fn palette(self) -> Palette {
         let grid = self.grid_style();
         let textured = self.is_textured();
-        let sculpted = self.is_sculpted();
         let motif = self.motif();
         match self {
             ThemeId::ClassicBlueprint => Palette {
@@ -314,7 +315,6 @@ impl ThemeId {
                 blue: hex(0x74b9ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::BlueprintPaper => Palette {
@@ -335,7 +335,6 @@ impl ThemeId {
                 blue: hex(0x1d5cd6),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::CadSlate => Palette {
@@ -356,7 +355,6 @@ impl ThemeId {
                 blue: hex(0x60b5ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::CadPaper => Palette {
@@ -377,7 +375,6 @@ impl ThemeId {
                 blue: hex(0x0369a1),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::GraphiteDesk => Palette {
@@ -398,7 +395,6 @@ impl ThemeId {
                 blue: hex(0x6ea8fe),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::VellumGraph => Palette {
@@ -419,7 +415,6 @@ impl ThemeId {
                 blue: hex(0x1d5e96),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             // Values taken from the original app.css (:root) — see MECHANICS.md.
@@ -441,7 +436,6 @@ impl ThemeId {
                 blue: hex(0x5b8cff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Paper => Palette {
@@ -462,7 +456,6 @@ impl ThemeId {
                 blue: hex(0x3a6ee8),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Midnight => Palette {
@@ -483,7 +476,6 @@ impl ThemeId {
                 blue: hex(0x5b8cff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Sage => Palette {
@@ -504,7 +496,6 @@ impl ThemeId {
                 blue: hex(0x6aa0ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::HighContrast => Palette {
@@ -525,7 +516,6 @@ impl ThemeId {
                 blue: hex(0x5b8cff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Espresso => Palette {
@@ -546,7 +536,6 @@ impl ThemeId {
                 blue: hex(0x7aa8ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Nordic => Palette {
@@ -567,7 +556,6 @@ impl ThemeId {
                 blue: hex(0x78b0ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Plum => Palette {
@@ -588,7 +576,6 @@ impl ThemeId {
                 blue: hex(0x86b3ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Ocean => Palette {
@@ -609,7 +596,6 @@ impl ThemeId {
                 blue: hex(0x73b6ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Obsidian => Palette {
@@ -630,7 +616,6 @@ impl ThemeId {
                 blue: hex(0x6ea4ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Mist => Palette {
@@ -651,7 +636,6 @@ impl ThemeId {
                 blue: hex(0x2557c2),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::Blossom => Palette {
@@ -672,7 +656,6 @@ impl ThemeId {
                 blue: hex(0x325ec4),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::AtelierObsidian => Palette {
@@ -693,7 +676,6 @@ impl ThemeId {
                 blue: hex(0x6ea8fe),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::AtelierCobalt => Palette {
@@ -714,7 +696,6 @@ impl ThemeId {
                 blue: hex(0x74b9ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::AtelierSpruce => Palette {
@@ -735,7 +716,6 @@ impl ThemeId {
                 blue: hex(0x6db2ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::ArchivalVellum => Palette {
@@ -756,7 +736,6 @@ impl ThemeId {
                 blue: hex(0x1a568d),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::LinenPress => Palette {
@@ -777,7 +756,6 @@ impl ThemeId {
                 blue: hex(0x1b568c),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::LimestoneStudio => Palette {
@@ -798,7 +776,6 @@ impl ThemeId {
                 blue: hex(0x19548a),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::MidnightBeacon => Palette {
@@ -819,7 +796,6 @@ impl ThemeId {
                 blue: hex(0x6eb3ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::WoodcutParchment => Palette {
@@ -840,7 +816,6 @@ impl ThemeId {
                 blue: hex(0x1b548a),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::KanagawaWave => Palette {
@@ -861,7 +836,6 @@ impl ThemeId {
                 blue: hex(0x7fb4ca),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::RosePine => Palette {
@@ -882,7 +856,6 @@ impl ThemeId {
                 blue: hex(0x9ccfd8),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::MochaVelvet => Palette {
@@ -903,7 +876,6 @@ impl ThemeId {
                 blue: hex(0x89b4fa),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::PrismTrip => Palette {
@@ -924,7 +896,6 @@ impl ThemeId {
                 blue: hex(0x47e5ff),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::FlexokiPaper => Palette {
@@ -945,7 +916,6 @@ impl ThemeId {
                 blue: hex(0x1a569c),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
             ThemeId::RoseDawn => Palette {
@@ -966,7 +936,6 @@ impl ThemeId {
                 blue: hex(0x235b78),
                 grid,
                 textured,
-                sculpted,
                 motif,
             },
         }
@@ -1064,8 +1033,6 @@ pub struct Palette {
     pub blue: Color32,
     pub grid: Option<(Color32, u8, u8)>,
     pub textured: bool,
-    #[allow(dead_code)]
-    pub sculpted: bool,
     pub motif: CanvasMotif,
 }
 
@@ -1949,7 +1916,6 @@ mod tests {
         for t in ThemeId::ALL {
             let p = t.palette();
             assert_eq!(p.textured, t.is_textured());
-            assert_eq!(p.sculpted, t.is_sculpted());
             assert_eq!(p.motif, t.motif());
             if t.is_textured() {
                 assert!(t.grid_style().is_some(), "{}: textured theme must define drafting grid", t.label());
@@ -1993,5 +1959,8 @@ mod tests {
         );
         assert_eq!(ThemeId::from_key("gilded-harbor"), Some(ThemeId::WoodcutParchment));
         assert!(!ThemeId::AtelierObsidian.is_sculpted());
+        // Legacy saved theme next() lands on CURATED[0] (AtelierObsidian) instead of skipping it.
+        assert_eq!(ThemeId::ClassicBlueprint.next(), ThemeId::AtelierObsidian);
+        assert_eq!(ThemeId::AtelierObsidian.next(), ThemeId::MidnightBeacon);
     }
 }

@@ -10,11 +10,9 @@ const CIPHER_GLYPHS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789/+#*";
 const FILLER_WORDS: &[&str] = &["um", "uh", "er", "ah", "hmm", "erm", "uhh", "umm"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)]
 pub enum PolishVisualPhase {
     Listening,
     Polishing,
-    Settled,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -232,17 +230,6 @@ pub fn paint_polishing_icon(
             ];
             painter.add(egui::Shape::convex_polygon(vertical, amber, Stroke::NONE));
             painter.add(egui::Shape::convex_polygon(horizontal, amber, Stroke::NONE));
-        }
-        PolishVisualPhase::Settled => {
-            let halo = Color32::from_rgba_unmultiplied(green.r(), green.g(), green.b(), 42);
-            painter.circle_filled(center, r, halo);
-            painter.circle_stroke(center, r, Stroke::new(1.2_f32, green));
-            let p0 = pos2(center.x - r * 0.44, center.y + r * 0.04);
-            let p1 = pos2(center.x - r * 0.10, center.y + r * 0.38);
-            let p2 = pos2(center.x + r * 0.48, center.y - r * 0.34);
-            let st = Stroke::new((r * 0.24).clamp(1.4, 2.4), green);
-            painter.line_segment([p0, p1], st);
-            painter.line_segment([p1, p2], st);
         }
     }
 }

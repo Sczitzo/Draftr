@@ -4198,10 +4198,6 @@ fn handle_dictation_start(
                                 Some(crate::transforms::load_transforms()),
                             )
                         };
-                        let dict_has_rules = dict_store
-                            .entries
-                            .iter()
-                            .any(|e| !e.wrong.trim().is_empty());
                         let auto_recipe_active = !to_workspace
                             && !s.dictation_only
                             && app_name.as_deref().is_some_and(|app| {
@@ -4221,7 +4217,6 @@ fn handle_dictation_start(
                         );
                         let run_chunks = preclean_chunk_eligible(
                             &s,
-                            dict_has_rules,
                             auto_recipe_active,
                             policy.style_prompt_block.is_some(),
                         );
@@ -4988,6 +4983,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     {
                         let mut state = core.shared.lock().unwrap();
                         state.live_text.clear();
+                        state.live_note.clear();
                         state.live_clean_stream.clear();
                         state.captured_in_app = false;
                         state.captured_in_app_kind = InAppDictationKind::None;
@@ -5030,6 +5026,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     {
                         let mut state = core.shared.lock().unwrap();
                         state.live_text.clear();
+                        state.live_note.clear();
                         state.live_clean_stream.clear();
                         state.captured_in_app = false;
                         state.captured_in_app_kind = InAppDictationKind::None;
@@ -6622,7 +6619,11 @@ fn clean_dictation_streaming(
             return Err("Local AI cleanup canceled.".into());
         }
         let mut think_filter = cleanup::ThinkStreamFilter::default();
+        let cancel_cb = cancel_flag.clone();
         let mut on_chunk = |delta: &str| {
+            if cancel_cb.load(Ordering::Acquire) {
+                return;
+            }
             let visible = think_filter.push(delta);
             if !visible.is_empty() {
                 append_live_clean_stream_for_gen(&core_cb, gen, &visible);
@@ -6743,6 +6744,7 @@ fn try_clear_working_phase(core: &Core) {
     let mut sh = core.shared.lock().unwrap();
     if sh.phase == Phase::Working && !sh.captured_in_app {
         sh.live_text.clear();
+        sh.live_note.clear();
         sh.live_clean_stream.clear();
         sh.phase = Phase::Idle;
         sh.started = None;
@@ -7023,7 +7025,6 @@ fn resolve_writing_policy(
 
 fn preclean_chunk_eligible(
     s: &Settings,
-    _dict_has_rules: bool,
     auto_recipe_active: bool,
     has_style_prompt_block: bool,
 ) -> bool {
@@ -7036,7 +7037,6 @@ fn preclean_chunk_eligible(
 fn should_wait_for_preclean(
     s: &Settings,
     prepared_check: &crate::formatting::PreparedDictation,
-    _dict_has_rules: bool,
     preclean_eligible: bool,
     committed_count: usize,
     raw: &str,
@@ -8814,8 +8814,20 @@ fn append_live_clean_stream_for_gen(core: &Core, gen: u64, delta: &str) {
         return;
     }
     let mut sh = core.shared.lock().unwrap();
-    if sh.rec_gen == gen {
+    if sh.rec_gen == gen && sh.phase == Phase::Working && sh.live_note == "Formatting" {
         sh.live_clean_stream.push_str(delta);
+        drop(sh);
+        core.repaint();
+    }
+}
+
+fn finish_live_polishing_for_gen(core: &Core, gen: u64) {
+    let mut sh = core.shared.lock().unwrap();
+    if sh.rec_gen == gen {
+        if sh.live_note == "Formatting" {
+            sh.live_note.clear();
+        }
+        sh.live_clean_stream.clear();
         drop(sh);
         core.repaint();
     }
@@ -8993,7 +9005,6 @@ fn process_dictation_into_delivery(
     );
 
     let mut precleaned_result = None;
-    let dict_has_rules = dict_store.entries.iter().any(|e| !e.wrong.trim().is_empty());
     let current_dict_fp = dict_rule_fingerprint(&dict_store.entries);
     let (raw_after_dict, _, dict_count) = crate::dictionary::apply_replacements(&raw, &dict_store.entries);
     let prepared_check =
@@ -9001,7 +9012,6 @@ fn process_dictation_into_delivery(
     if should_wait_for_preclean(
         &s,
         &prepared_check,
-        dict_has_rules,
         transcript.preclean_eligible,
         transcript.committed_count,
         &raw_after_dict,
@@ -9140,6 +9150,7 @@ fn process_dictation_into_delivery(
         },
     );
 
+    finish_live_polishing_for_gen(core, gen);
     record_pipeline_side_effects(core, &outcome);
 
     let (allow_ctrl_v, restore_clipboard) = build_queued_delivery_settings_flags(&s);
@@ -15134,9 +15145,9 @@ mod tests {
         // 4. `should_wait_for_preclean` returns false when auto_recipe or style_prompt_block is active
         //    (preventing wasted up-to-15s waits and discarded tail LLM calls).
         let prep = crate::formatting::prepare_dictation("Hello world.", "");
-        assert!(should_wait_for_preclean(&settings, &prep, false, true, 1, "Hello world.", false, false));
-        assert!(!should_wait_for_preclean(&settings, &prep, false, true, 1, "Hello world.", true, false));
-        assert!(!should_wait_for_preclean(&settings, &prep, false, true, 1, "Hello world.", false, true));
+        assert!(should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, false));
+        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", true, false));
+        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, true));
 
         // 5. `is_already_clean_short` honors dictionary-merged `effective_vocab`.
         let dict_entries = vec![DictionaryEntry {
@@ -15210,10 +15221,9 @@ mod tests {
 
         // 7. preclean_chunk_eligible stays active with dictionary rules (applied per-chunk),
         // while blocking wasted worker chunks when an auto recipe or custom style prompt is active.
-        assert!(preclean_chunk_eligible(&settings, false, false, false));
-        assert!(preclean_chunk_eligible(&settings, true, false, false));
-        assert!(!preclean_chunk_eligible(&settings, false, true, false));
-        assert!(!preclean_chunk_eligible(&settings, false, false, true));
+        assert!(preclean_chunk_eligible(&settings, false, false));
+        assert!(!preclean_chunk_eligible(&settings, true, false));
+        assert!(!preclean_chunk_eligible(&settings, false, true));
 
         // 8. Dictionary-saved filler word `"um"` survives live preclean tail & fallback assembly when settings.vocab is empty.
         let um_entries = vec![DictionaryEntry {
@@ -15792,7 +15802,7 @@ mod tests {
             }],
             ..Settings::default()
         };
-        assert!(!preclean_chunk_eligible(&s_plain, false, false, false));
+        assert!(!preclean_chunk_eligible(&s_plain, false, false));
 
         let mut tf_store = crate::transforms::TransformStore::default();
         tf_store.recipes[0].auto_apply_apps.push("Slack.exe".into());
@@ -15801,7 +15811,7 @@ mod tests {
             crate::style_profile::StyleLevel::Formal;
 
         let prep = crate::formatting::prepare_dictation("Hello world.", "");
-        assert!(!should_wait_for_preclean(&s_plain, &prep, false, true, 1, "Hello world.", false, false));
+        assert!(!should_wait_for_preclean(&s_plain, &prep, true, 1, "Hello world.", false, false));
 
         let dict = vec![crate::dictionary::DictionaryEntry {
             id: 1,
@@ -16419,7 +16429,7 @@ mod tests {
                 ..DictionaryEntry::default()
             },
         ];
-        assert!(preclean_chunk_eligible(&settings, true, false, false));
+        assert!(preclean_chunk_eligible(&settings, false, false));
 
         // 1. In-chunk dictionary replacement: precleaned chunk is reused with accurate dictionary count.
         let committed = vec![CommittedPiece {

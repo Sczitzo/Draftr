@@ -787,6 +787,7 @@ pub struct DraftrApp {
     theme_preview_active: bool,
     theme_preview_lantern: bool,
     theme_preview_polish_started: Option<Instant>,
+    pre_prism_lantern_style: Option<crate::lantern_style::LanternStyle>,
     demo_score_tooltip: bool,
     lantern: lantern::State,
     lantern_animation: bool,
@@ -1472,6 +1473,7 @@ impl DraftrApp {
             theme_preview_active: opts.theme_preview.is_some(),
             theme_preview_lantern: false,
             theme_preview_polish_started: None,
+            pre_prism_lantern_style: None,
             demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern_state,
             lantern_animation: lantern::animations_enabled(),
@@ -6502,10 +6504,26 @@ impl DraftrApp {
                     }
                 }
                 UiAction::SetTheme(t) => {
+                    let prev_theme = self.settings.theme;
                     self.settings.theme = t;
-                    if t == ThemeId::PrismTrip {
-                        self.settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
-                        self.lantern.set_style(self.settings.lantern_style);
+                    if t == ThemeId::PrismTrip && prev_theme != ThemeId::PrismTrip {
+                        if self.settings.lantern_style
+                            != crate::lantern_style::LanternStyle::LiquidPrism
+                        {
+                            self.pre_prism_lantern_style = Some(self.settings.lantern_style);
+                            self.settings.lantern_style =
+                                crate::lantern_style::LanternStyle::LiquidPrism;
+                            self.lantern.set_style(self.settings.lantern_style);
+                        }
+                    } else if t != ThemeId::PrismTrip
+                        && prev_theme == ThemeId::PrismTrip
+                        && self.settings.lantern_style
+                            == crate::lantern_style::LanternStyle::LiquidPrism
+                    {
+                        if let Some(restored) = self.pre_prism_lantern_style.take() {
+                            self.settings.lantern_style = restored;
+                            self.lantern.set_style(restored);
+                        }
                     }
                 }
                 UiAction::SetLayout(l) => self.settings.layout = l,
@@ -6515,6 +6533,7 @@ impl DraftrApp {
                     self.settings_ui.zoom_draft = None;
                 }
                 UiAction::SetLanternStyle(style) => {
+                    self.pre_prism_lantern_style = None;
                     self.settings.lantern_style = style;
                     self.lantern.set_style(style);
                 }
@@ -10557,7 +10576,10 @@ impl DraftrApp {
                 }
             }
         }
-        if t { self.settings.theme = self.settings.theme.next(); }
+        if t {
+            let next_theme = self.settings.theme.next();
+            self.handle_actions(ctx, vec![UiAction::SetTheme(next_theme)]);
+        }
         if l {
             self.settings.layout = self.settings.layout.next();
             self.settings_ui.compact_nav_open = false;
@@ -14938,7 +14960,7 @@ impl DraftrApp {
                 }
             }
         }
-        for t in ThemeId::ALL {
+        for t in ThemeId::CURATED {
             cmds.push(("Theme", t.label().into(), PCmd::Theme(t)));
         }
         if !dict_only {
@@ -15092,7 +15114,9 @@ impl DraftrApp {
                 PCmd::SettingsSection(sec) => {
                     self.handle_actions(ctx, vec![UiAction::OpenSettingsSection(sec)]);
                 }
-                PCmd::Theme(t) => self.settings.theme = t,
+                PCmd::Theme(t) => {
+                    self.handle_actions(ctx, vec![UiAction::SetTheme(t)]);
+                }
                 PCmd::Layout(l) => self.settings.layout = l,
                 PCmd::ToggleSidebar => self.toggle_sidebar(ctx),
                 PCmd::ToggleCleanup => self.settings.cleanup = !self.settings.cleanup,
@@ -16272,8 +16296,8 @@ impl eframe::App for DraftrApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
-        let p = self.settings.theme.palette();
         if self.theme_preview_active {
+            let p = self.settings.theme.palette();
             egui::TopBottomPanel::top("midnight_gold_preview_strip")
                 .frame(
                     egui::Frame::new()
@@ -16293,12 +16317,7 @@ impl eframe::App for DraftrApp {
                         for theme in ThemeId::CURATED {
                             let active = self.settings.theme == theme;
                             if ui.selectable_label(active, theme.label()).clicked() {
-                                self.settings.theme = theme;
-                                if theme == ThemeId::PrismTrip {
-                                    self.settings.lantern_style =
-                                        crate::lantern_style::LanternStyle::LiquidPrism;
-                                    self.lantern.set_style(self.settings.lantern_style);
-                                }
+                                self.handle_actions(ctx, vec![UiAction::SetTheme(theme)]);
                             }
                         }
                         let lantern_lbl = if self.theme_preview_lantern {
@@ -18423,6 +18442,7 @@ mod close_policy_tests {
             theme_preview_active: false,
             theme_preview_lantern: false,
             theme_preview_polish_started: None,
+            pre_prism_lantern_style: None,
             demo_score_tooltip: false,
             lantern: crate::lantern::State::default(),
             lantern_animation: false,
@@ -29863,6 +29883,53 @@ mod close_policy_tests {
                 > std::time::Duration::ZERO,
             "Settled frame after ghost focus must not keep repainting"
         );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn prism_trip_lantern_pairing_is_reversible_and_command_palette_matches_curated_themes() {
+        use super::Page;
+        use crate::lantern_style::LanternStyle;
+        use crate::theme::ThemeId;
+        use crate::ui::UiAction;
+        use eframe::egui;
+
+        let path = test_profile("prism-trip-reversible-lantern");
+        let mut app = make_test_app_on_page(&path, Page::Dictate);
+        app.settings.theme = ThemeId::AtelierObsidian;
+        app.settings.lantern_style = LanternStyle::Fourier;
+        let ctx = egui::Context::default();
+
+        // Command palette lists strictly the 10 curated signature themes.
+        let theme_cmds: Vec<_> = app
+            .build_palette_commands()
+            .into_iter()
+            .filter(|(cat, _, _)| *cat == "Theme")
+            .collect();
+        assert_eq!(theme_cmds.len(), ThemeId::CURATED.len());
+
+        // Switching to PrismTrip saves Fourier and switches Lantern to LiquidPrism.
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::PrismTrip)]);
+        assert_eq!(app.settings.theme, ThemeId::PrismTrip);
+        assert_eq!(app.settings.lantern_style, LanternStyle::LiquidPrism);
+
+        // Switching away from PrismTrip restores Fourier automatically.
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::KanagawaWave)]);
+        assert_eq!(app.settings.theme, ThemeId::KanagawaWave);
+        assert_eq!(app.settings.lantern_style, LanternStyle::Fourier);
+
+        // Explicit SetLanternStyle(LiquidPrism) while on PrismTrip is respected when leaving.
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::PrismTrip)]);
+        app.handle_actions(&ctx, vec![UiAction::SetLanternStyle(LanternStyle::LiquidPrism)]);
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::FlexokiPaper)]);
+        assert_eq!(app.settings.lantern_style, LanternStyle::LiquidPrism);
+
+        // Explicit non-LiquidPrism choice while on PrismTrip is kept when leaving.
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::PrismTrip)]);
+        app.handle_actions(&ctx, vec![UiAction::SetLanternStyle(LanternStyle::Spirograph)]);
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::RosePine)]);
+        assert_eq!(app.settings.lantern_style, LanternStyle::Spirograph);
 
         remove_test_profile(&path);
     }

@@ -1174,6 +1174,181 @@ fn prism_liquid_light_mesh(ctx: &egui::Context, rect: Rect) -> Shape {
     Shape::mesh(mesh)
 }
 
+/// Cached seamless 84x46 GPU tile for `CanvasMotif::SeigaihaWaves` (0% CPU tessellation per frame).
+fn seigaiha_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, major: Color32) -> Shape {
+    const W: usize = 84;
+    const H: usize = 46;
+    let key = Id::new(("draftr_seigaiha_tile_v1", minor.to_array(), major.to_array()));
+    let tex = if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        tex
+    } else {
+        let centers: &[(f32, f32)] = &[
+            (0.0, 23.0),
+            (84.0, 23.0),
+            (42.0, 0.0),
+            (42.0, 46.0),
+            (0.0, 69.0),
+            (84.0, 69.0),
+            (42.0, 92.0),
+        ];
+        let rings: &[(f32, Color32, f32)] = &[
+            (40.3, major, 0.95),
+            (29.4, minor, 0.80),
+            (18.5, minor, 0.80),
+        ];
+        let mut pixels = Vec::with_capacity(W * H);
+        for y in 0..H {
+            let py = y as f32 + 0.5;
+            for x in 0..W {
+                let px = x as f32 + 0.5;
+                let mut best_a = 0.0_f32;
+                let mut best_c = minor;
+                for &(cx, cy) in centers {
+                    if py > cy + 1.0 {
+                        continue;
+                    }
+                    let d = (px - cx).hypot(py - cy);
+                    for &(r, col, half_w) in rings {
+                        let cov = (1.0 - ((d - r).abs() / half_w)).clamp(0.0, 1.0);
+                        if cov > best_a {
+                            best_a = cov;
+                            best_c = col;
+                        }
+                    }
+                }
+                if best_a <= 0.01 {
+                    pixels.push(Color32::TRANSPARENT);
+                } else {
+                    pixels.push(Color32::from_rgba_unmultiplied(
+                        best_c.r(),
+                        best_c.g(),
+                        best_c.b(),
+                        (best_a * 255.0).round() as u8,
+                    ));
+                }
+            }
+        }
+        let img = ColorImage { size: [W, H], pixels };
+        let opts = TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            mipmap_mode: None,
+        };
+        let tex = ctx.load_texture("seigaiha_tile", img, opts);
+        ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+        tex
+    };
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(rect.width() / W as f32, rect.height() / H as f32),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    Shape::mesh(mesh)
+}
+
+/// Cached seamless 96x96 GPU dot-matrix tile for `CanvasMotif::HarmonicConstellation`.
+fn constellation_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, major: Color32) -> Shape {
+    const N: usize = 96;
+    let key = Id::new(("draftr_constellation_tile_v1", minor.to_array(), major.to_array()));
+    let tex = if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        tex
+    } else {
+        let mut pixels = vec![Color32::TRANSPARENT; N * N];
+        for gy in (0..N).step_by(24) {
+            for gx in (0..N).step_by(24) {
+                let is_node = gx == 0 && gy == 0;
+                let rad = if is_node { 1.7_f32 } else { 1.0_f32 };
+                let col = if is_node { major } else { minor };
+                let cx = gx as f32 + 12.0;
+                let cy = gy as f32 + 12.0;
+                for dy in -2..=2_i32 {
+                    for dx in -2..=2_i32 {
+                        let px = (cx as i32 + dx).rem_euclid(N as i32) as usize;
+                        let py = (cy as i32 + dy).rem_euclid(N as i32) as usize;
+                        let dist = (dx as f32).hypot(dy as f32);
+                        let cov = (rad + 0.5 - dist).clamp(0.0, 1.0);
+                        if cov > 0.02 {
+                            pixels[py * N + px] = Color32::from_rgba_unmultiplied(
+                                col.r(),
+                                col.g(),
+                                col.b(),
+                                (cov * 255.0).round() as u8,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let img = ColorImage { size: [N, N], pixels };
+        let opts = TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            mipmap_mode: None,
+        };
+        let tex = ctx.load_texture("constellation_tile", img, opts);
+        ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+        tex
+    };
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(rect.width() / N as f32, rect.height() / N as f32),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    Shape::mesh(mesh)
+}
+
+/// Cached seamless 40x40 GPU micro-dot tile for `CanvasMotif::InkyVellumDots`.
+fn vellum_dots_tile_mesh(ctx: &egui::Context, rect: Rect, dot_col: Color32) -> Shape {
+    const N: usize = 40;
+    let key = Id::new(("draftr_vellum_dots_tile_v1", dot_col.to_array()));
+    let tex = if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        tex
+    } else {
+        let mut pixels = vec![Color32::TRANSPARENT; N * N];
+        for &cy in &[10_i32, 30] {
+            for &cx in &[10_i32, 30] {
+                for dy in -2..=2_i32 {
+                    for dx in -2..=2_i32 {
+                        let px = (cx + dx) as usize;
+                        let py = (cy + dy) as usize;
+                        let dist = (dx as f32).hypot(dy as f32);
+                        let cov = (1.35 - dist).clamp(0.0, 1.0);
+                        if cov > 0.02 {
+                            pixels[py * N + px] = Color32::from_rgba_unmultiplied(
+                                dot_col.r(),
+                                dot_col.g(),
+                                dot_col.b(),
+                                (cov * 255.0).round() as u8,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let img = ColorImage { size: [N, N], pixels };
+        let opts = TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            mipmap_mode: None,
+        };
+        let tex = ctx.load_texture("vellum_dots_tile", img, opts);
+        ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+        tex
+    };
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(rect.width() / N as f32, rect.height() / N as f32),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    Shape::mesh(mesh)
+}
+
 fn prism_iridescent_top_rim(rect: Rect) -> Vec<Shape> {
     let inset = 12.0_f32;
     let span = (rect.width() - inset * 2.0).max(0.0);
@@ -1254,32 +1429,8 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
             return;
         }
         crate::theme::CanvasMotif::SeigaihaWaves => {
-            // Authentic Japanese woodblock concentric Seigaiha wave scallops in sRGB ronin gold
-            let mut shapes = Vec::new();
-            let r_outer = 42.0_f32;
-            let dx = r_outer * 2.0;
-            let dy = r_outer * 0.54;
-            let mut row = 0usize;
-            let mut cy = rect.top() + r_outer * 0.8;
-            while cy < rect.bottom() + r_outer {
-                let shift = if row % 2 == 1 { r_outer } else { 0.0 };
-                let mut cx = rect.left() - r_outer + shift;
-                while cx < rect.right() + r_outer {
-                    for (ri, &frac) in [0.96_f32, 0.70, 0.44].iter().enumerate() {
-                        let rr = r_outer * frac;
-                        let st = if ri == 0 { major_st } else { minor_st };
-                        let mut pts = Vec::with_capacity(13);
-                        for k in 0..=12 {
-                            let a = std::f32::consts::PI * (1.0 + k as f32 / 12.0);
-                            pts.push(pos2(cx + a.cos() * rr, cy + a.sin() * rr));
-                        }
-                        shapes.push(Shape::line(pts, st));
-                    }
-                    cx += dx;
-                }
-                cy += dy;
-                row += 1;
-            }
+            // Authentic Japanese woodblock concentric Seigaiha wave scallops (cached GPU tile)
+            let mut shapes = vec![seigaiha_tile_mesh(painter.ctx(), rect, minor_col, major_col)];
             if p.textured {
                 shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
             }
@@ -1317,24 +1468,13 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
             return;
         }
         crate::theme::CanvasMotif::HarmonicConstellation => {
-            // Precision 24px dot-matrix + subtle golden-ratio orbital arcs (Mocha Velvet)
-            let mut shapes = Vec::new();
-            let step = 24.0_f32;
-            let mut y = (rect.top() / step).ceil() * step;
-            while y < rect.bottom() {
-                let mut x = (rect.left() / step).ceil() * step;
-                while x < rect.right() {
-                    let is_node = (((x / (step * 4.0)).round() * (step * 4.0) - x).abs() < 0.5)
-                        && (((y / (step * 4.0)).round() * (step * 4.0) - y).abs() < 0.5);
-                    shapes.push(Shape::circle_filled(
-                        pos2(x, y),
-                        if is_node { 1.6 } else { 0.9 },
-                        if is_node { major_col } else { minor_col },
-                    ));
-                    x += step;
-                }
-                y += step;
-            }
+            // Precision 24px dot-matrix GPU tile + subtle golden-ratio orbital arcs (Mocha Velvet)
+            let mut shapes = vec![constellation_tile_mesh(
+                painter.ctx(),
+                rect,
+                minor_col,
+                major_col,
+            )];
             let orb_c = pos2(rect.right() - 28.0, rect.top() + 28.0);
             for &r in &[96.0_f32, 168.0, 260.0] {
                 shapes.push(Shape::circle_stroke(orb_c, r, minor_st));
@@ -1346,18 +1486,8 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
             return;
         }
         crate::theme::CanvasMotif::InkyVellumDots => {
-            // Steph Ango / Flexoki inspired fountain-pen micro-dot vellum + left architect margin rule
-            let mut shapes = Vec::new();
-            let step = 20.0_f32;
-            let mut y = (rect.top() / step).ceil() * step;
-            while y < rect.bottom() {
-                let mut x = (rect.left() / step).ceil() * step;
-                while x < rect.right() {
-                    shapes.push(Shape::circle_filled(pos2(x, y), 0.95, major_col));
-                    x += step;
-                }
-                y += step;
-            }
+            // Steph Ango / Flexoki inspired fountain-pen micro-dot GPU tile + left architect margin rule
+            let mut shapes = vec![vellum_dots_tile_mesh(painter.ctx(), rect, major_col)];
             let rule_col = blend(p.bg, p.rec, 0.14);
             let mx = rect.left() + 22.0;
             if rect.width() > 96.0 {
@@ -6447,6 +6577,13 @@ mod tests {
                 _ => 0,
             }
         }
+        fn count_meshes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Mesh(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_meshes).sum(),
+                _ => 0,
+            }
+        }
         let ctx = egui::Context::default();
         for theme in ThemeId::CURATED {
             let p = theme.palette();
@@ -6459,8 +6596,9 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let full = ui.max_rect();
                         paint_canvas_grid(ui.painter(), full, &p);
-                        // Also verify zero panic on empty and tiny rects.
+                        // Also verify zero panic/hang on empty, non-finite, and tiny rects.
                         paint_canvas_grid(ui.painter(), Rect::NOTHING, &p);
+                        paint_canvas_grid(ui.painter(), Rect::EVERYTHING, &p);
                         paint_canvas_grid(ui.painter(), Rect::from_min_size(Pos2::ZERO, vec2(24.0, 18.0)), &p);
                     });
                 },
@@ -6469,7 +6607,6 @@ mod tests {
                 p.motif,
                 crate::theme::CanvasMotif::BeaconFresnel
                     | crate::theme::CanvasMotif::WoodcutPress
-                    | crate::theme::CanvasMotif::SeigaihaWaves
                     | crate::theme::CanvasMotif::CymaticIsobars
                     | crate::theme::CanvasMotif::LiquidLightShow
             ) {
@@ -6477,6 +6614,18 @@ mod tests {
                 assert!(
                     path_count >= 4,
                     "{}: expected >= 4 generative contour/wave polylines, got {path_count}",
+                    theme.label()
+                );
+            } else if matches!(
+                p.motif,
+                crate::theme::CanvasMotif::SeigaihaWaves
+                    | crate::theme::CanvasMotif::HarmonicConstellation
+                    | crate::theme::CanvasMotif::InkyVellumDots
+            ) {
+                let mesh_count: usize = out.shapes.iter().map(|cs| count_meshes(&cs.shape)).sum();
+                assert!(
+                    mesh_count >= 2,
+                    "{}: expected cached GPU motif + grain tile meshes (>= 2), got {mesh_count}",
                     theme.label()
                 );
             }

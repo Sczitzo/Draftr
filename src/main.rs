@@ -339,9 +339,9 @@ fn main() -> eframe::Result<()> {
     } else if opts.demo_lantern {
         if opts.demo_polishing {
             if opts.theme.unwrap_or(settings.theme).is_textured() {
-                [lantern::WIDTH + 64.0, 260.0]
+                [lantern::WIDTH + 64.0, 276.0]
             } else {
-                [lantern::WIDTH, 220.0]
+                [lantern::WIDTH, 236.0]
             }
         } else if opts.theme.unwrap_or(settings.theme).is_textured() {
             [lantern::RECORDING_CARD_WIDTH + 64.0, lantern::RECORDING_CARD_HEIGHT + 64.0]
