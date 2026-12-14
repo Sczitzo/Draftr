@@ -440,6 +440,9 @@ impl InstallManager {
             },
             "speech" => match find_speech_entry(id) {
                 Some(entry) if !entry.filename.is_empty() => entry.name.to_owned(),
+                Some(entry) if entry.id == PARAKEET_ID => {
+                    return json!({"ok": false, "message": "Parakeet is included in the full offline Windows ZIP release. Extract the full ZIP or install a Whisper model instead."})
+                }
                 _ => {
                     return json!({"ok": false, "message": "That speech model cannot be downloaded."})
                 }

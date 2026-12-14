@@ -9595,6 +9595,239 @@ mod offline_flow {
     }
 
     #[test]
+    #[ignore = "requires local Parakeet runtime and long WAV via DRAFTR_TEST_LONG_WAV in a disposable APPDATA profile"]
+    fn real_long_wav_import_cancel_saves_incomplete_meeting_for_reopen() {
+        let appdata = std::env::var("APPDATA").expect("APPDATA must be set");
+        assert!(
+            appdata.to_ascii_lowercase().contains("qa-profiles"),
+            "Refusing to run outside disposable qa-profiles directory: {appdata}"
+        );
+        let long_wav = std::path::PathBuf::from(
+            std::env::var("DRAFTR_TEST_LONG_WAV").expect("DRAFTR_TEST_LONG_WAV must be set"),
+        );
+        assert!(long_wav.is_file(), "Long WAV fixture missing: {}", long_wav.display());
+
+        let settings = Settings {
+            cleanup: false,
+            sounds: false,
+            ..Settings::default()
+        };
+        let runtime_dir = storage::effective_transcribe_dir(&settings.transcribe_dir);
+        let model_path = storage::effective_speech_model(&settings.speech_model);
+        let model = speech::DllEngine::load(&runtime_dir, &model_path, 4)
+            .expect("Local Parakeet DllEngine must load for real long-WAV cancel test");
+
+        // Construct a non-preview Core directly without spawning controller/MediaDuck/clipboard hooks.
+        let (tx, _rx) = mpsc::channel();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let core = Arc::new(Core {
+            shared: Mutex::new(Shared {
+                phase: Phase::Idle,
+                started: None,
+                engine: EngineState::Ready("Parakeet".into()),
+                status: String::new(),
+                last_target: None,
+                live_text: String::new(),
+                live_note: String::new(),
+                outcome: None,
+                rec_gen: 0,
+                recording_mode: RecordingMode::Dictation,
+                hands_free: false,
+                recording_error: String::new(),
+                shortcut_error: String::new(),
+                paste_waiting: false,
+                active_draft: None,
+                captured_draft: None,
+                captured_in_app: false,
+                captured_in_app_kind: InAppDictationKind::None,
+                captured_cleanup: false,
+            }),
+            settings: Mutex::new(settings),
+            level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_level: Arc::new(AtomicU32::new(0)),
+            meeting_system_level: Arc::new(AtomicU32::new(0)),
+            meeting_mic_muted: Arc::new(AtomicBool::new(false)),
+            engine: Mutex::new(Some(Speech::Dll(model))),
+            meeting: Mutex::new(MeetingState::default()),
+            meetings_io: Mutex::new(()),
+            #[cfg(test)]
+            test_meetings_path: Mutex::new(None),
+            draft_io: Mutex::new(()),
+            dictionary_io: Mutex::new(()),
+            transforms_io: Mutex::new(()),
+            file_import: Mutex::new(FileImportState::default()),
+            live_cache: (Mutex::new(LiveCache::default()), Condvar::new()),
+            preview: false,
+            capture_paused: AtomicBool::new(false),
+            captured_registered_hotkey: Mutex::new(None),
+            draft_delivery_pending: AtomicBool::new(false),
+            benchmark_active: AtomicBool::new(false),
+            engine_loading: AtomicBool::new(false),
+            in_app_dictation_target: AtomicU8::new(0),
+            pending_speech_language: Mutex::new(None),
+            media_duck: crate::media_duck::MediaDuck::disabled(),
+            tts: crate::tts::TtsSpeaker::disabled(),
+            live: crate::gemini_live::LiveManager::disabled(),
+            assistant_cancel: Mutex::new(None),
+            command_cancel: Mutex::new(None),
+            transform_cancel: Mutex::new(None),
+            vibe_index: Mutex::new(Arc::new(crate::vibe_code::WorkspaceCodeIndex::default())),
+            vibe_indexing: AtomicBool::new(false),
+            vibe_index_dirty: AtomicBool::new(false),
+            toolbox_index: Mutex::new(Arc::new(crate::toolbox::ToolboxIndex::default())),
+            toolbox_indexing: AtomicBool::new(false),
+            toolbox_index_dirty: AtomicBool::new(false),
+            settings_read_only: AtomicBool::new(false),
+            transform_state: Mutex::new(TransformRunState::default()),
+            meeting_qa_state: Mutex::new(MeetingQaState::default()),
+            meeting_qa_cancel: Mutex::new(None),
+            stacked_queue: Arc::new(OrderedDeliveryQueue::new()),
+            controller_working: AtomicBool::new(false),
+            #[cfg(windows)]
+            controller_capture: Mutex::new(None),
+            tx,
+            ui_tx,
+            ctx: Mutex::new(None),
+        });
+
+        struct CoreCleanupGuard(Arc<Core>);
+        impl Drop for CoreCleanupGuard {
+            fn drop(&mut self) {
+                self.0.cancel_file_import();
+                let wait = Instant::now() + Duration::from_secs(10);
+                while self.0.file_import_active() && Instant::now() < wait {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                self.0.shutdown_speech();
+            }
+        }
+        let _cleanup = CoreCleanupGuard(Arc::clone(&core));
+
+        core.start_file_import(long_wav)
+            .expect("start_file_import must start on long WAV");
+
+        let partial_deadline = Instant::now() + Duration::from_secs(30);
+        let mut saw_partial = false;
+        while Instant::now() < partial_deadline {
+            let snap = core.file_import_snapshot();
+            if !snap.transcript.trim().is_empty() && snap.progress > 0.0 {
+                saw_partial = true;
+                break;
+            }
+            if !snap.active {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_partial, "Expected live partial transcript chunk before mid-stream cancel");
+
+        core.cancel_file_import();
+        let stop_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < stop_deadline {
+            if !core.file_import_snapshot().active {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let final_snap = core.file_import_snapshot();
+        assert!(!final_snap.active, "File import must finish stopping after cancel");
+        assert!(final_snap.incomplete, "Canceled mid-stream import must set incomplete=true");
+        assert!(
+            !final_snap.transcript.trim().is_empty(),
+            "Canceled mid-stream import must retain partial transcript"
+        );
+        let hist = storage::load_history();
+        assert!(
+            hist.first()
+                .is_some_and(|e| e.outcome == "audio file (partial)" && e.kind == "file_import"),
+            "Canceled import must record 'audio file (partial)' in History; got: {:?}",
+            hist.first().map(|e| (&e.outcome, &e.kind))
+        );
+
+        let saved_id = core
+            .save_transcript_as_meeting(&final_snap)
+            .expect("save_transcript_as_meeting must persist partial meeting");
+        let remote_id = saved_id.saturating_add(1);
+        core.mutate_meeting_notes(|notes| {
+            if let Some(n) = notes.iter_mut().find(|n| n.id == saved_id) {
+                n.summary = "Partial summary generated from canceled long audio import.".into();
+                n.action_items = vec!["Review remaining audio after cancel".into()];
+            }
+            notes.push(crate::meeting::MeetingNote {
+                id: remote_id,
+                ts: "2026-12-13 15:30".into(),
+                title: "Remote Speaker Sync".into(),
+                duration_secs: 95,
+                transcript: "Microphone: Let's ship Tuesday.\nSpeaker 1: Confirmed for Tuesday afternoon.".into(),
+                incomplete: false,
+                segments: vec![
+                    crate::meeting::TranscriptSegment {
+                        speaker: crate::meeting::Speaker::Microphone,
+                        speaker_id: None,
+                        start_ms: 0,
+                        end_ms: 3_000,
+                        text: "Let's ship Tuesday.".into(),
+                    },
+                    crate::meeting::TranscriptSegment {
+                        speaker: crate::meeting::Speaker::SystemAudio,
+                        speaker_id: Some(1),
+                        start_ms: 4_000,
+                        end_ms: 8_000,
+                        text: "Confirmed for Tuesday afternoon.".into(),
+                    },
+                ],
+                summary: "Team aligned to ship Tuesday afternoon.".into(),
+                action_items: vec!["Verify speaker names before sharing".into()],
+                ..Default::default()
+            });
+            true
+        })
+        .expect("mutate_meeting_notes must persist summary and remote-speaker fixture");
+
+        // Verify offline cited answer + review notice across reopened disk notes.
+        let disk_notes = crate::meeting::load_meetings();
+        let partial_note = disk_notes
+            .iter()
+            .find(|n| n.id == saved_id)
+            .expect("saved partial note must exist on disk");
+        assert!(partial_note.incomplete);
+        assert!(disk_notes.iter().any(|n| n.id == remote_id));
+        let first_word = partial_note
+            .transcript
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .find(|w| w.len() >= 4 && w.chars().all(|c| c.is_ascii_alphabetic()))
+            .expect("partial transcript must contain at least one 4+ letter word");
+        let passages = crate::meeting_qa::retrieve_passages(&disk_notes, first_word, 4);
+        assert!(
+            passages.iter().any(|p| p.incomplete),
+            "Retrieved passages for partial meeting query {first_word:?} must preserve incomplete flag"
+        );
+        let fallback_ans = crate::meeting_qa::extractive_fallback_answer(first_word, &passages);
+        assert!(
+            fallback_ans.to_ascii_lowercase().contains("incomplete"),
+            "Offline cited answer must disclose incomplete transcript: {fallback_ans}"
+        );
+        let remote_passages = crate::meeting_qa::retrieve_passages(&disk_notes, "Tuesday", 4);
+        assert!(
+            remote_passages.iter().any(|p| p.unreviewed_speakers),
+            "Retrieved passages for remote speaker note must flag unreviewed_speakers"
+        );
+        let remote_notice = crate::meeting_qa::qa_review_notice(&remote_passages)
+            .expect("Remote speaker Q&A must produce review notice");
+        assert!(
+            remote_notice.to_ascii_lowercase().contains("speaker"),
+            "Remote speaker review notice must warn about speakers: {remote_notice}"
+        );
+        println!(
+            "M3_REAL_CANCEL_OK saved_id={} partial_chars={} progress={:.3} hist_outcome={}",
+            saved_id,
+            final_snap.transcript.chars().count(),
+            final_snap.progress,
+            hist[0].outcome
+        );
+    }
+
+    #[test]
     fn commit_cut_finds_quiet_pauses_trailing_silence_and_max_chunk_fallback() {
         let sr = speech::SAMPLE_RATE;
         // 1. Mid-speech 200 ms quiet pause (even at an unaligned offset) -> cuts strictly inside pause.

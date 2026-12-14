@@ -6038,6 +6038,18 @@ fn render_voice_drilldown(
                                                 saved_rec,
                                                 "Not benchmarked yet — click Benchmark to measure word accuracy & speed",
                                             );
+                                        } else if entry.filename.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Included in the full offline Windows ZIP release — extract the full ZIP or install a Whisper model below.",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
                                         }
                                     },
                                     |ui| {
@@ -6089,6 +6101,13 @@ fn render_voice_drilldown(
                                                     ));
                                                 }
                                             }
+                                        } else if entry.filename.is_empty() {
+                                            widgets::badge(
+                                                ui,
+                                                p,
+                                                "In full ZIP",
+                                                Some(p.amber),
+                                            );
                                         } else if track_focus(widgets::secondary_btn(
                                             ui,
                                             p,
@@ -8480,7 +8499,7 @@ fn render_system_updates_card(
         let (status_title, status_sub, is_err) = match &view.update_status.phase {
             UpdatePhase::Idle => (
                 "Signed updates via GitHub Releases".to_owned(),
-                "Checking for updates needs internet access. Installed speech models work offline.".to_owned(),
+                "Checking needs internet access. Updates reuse your installed speech models offline instead of downloading them again.".to_owned(),
                 false,
             ),
             UpdatePhase::Checking => (
@@ -15422,6 +15441,178 @@ mod tests {
                 .iter()
                 .any(|(t, _)| t.contains("No microphone detected")),
             "Detected microphones must hide the No microphone detected hint"
+        );
+    }
+
+    #[test]
+    fn pareto_missing_parakeet_hides_broken_install_and_updates_disclose_model_reuse() {
+        use crate::models::{InstallManager, PARAKEET_ID, SPEECH_CATALOG};
+
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings::default();
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: false,
+            ..Default::default()
+        };
+        let view = UiView {
+            model_status: &model_status,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 1,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+
+        assert!(
+            joined.contains("In full ZIP"),
+            "Missing Parakeet row must show 'In full ZIP' badge instead of a dead Install button; got:\n{joined}"
+        );
+        let downloadable_whisper_count = SPEECH_CATALOG
+            .iter()
+            .filter(|e| !e.filename.is_empty())
+            .count();
+        let install_rects: Vec<egui::Rect> = texts
+            .iter()
+            .filter(|(t, _)| t == "Install")
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(
+            install_rects.len(),
+            downloadable_whisper_count,
+            "Only downloadable Whisper models should render an Install button (got {} vs {})",
+            install_rects.len(),
+            downloadable_whisper_count
+        );
+
+        // Clicking the Parakeet card area must never emit InstallSpeechModel(PARAKEET_ID).
+        let parakeet_y = texts
+            .iter()
+            .find(|(t, _)| t.contains("Parakeet"))
+            .map(|(_, r)| r.center())
+            .expect("Parakeet row must render");
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        Event::PointerMoved(parakeet_y),
+                        Event::PointerButton {
+                            pos: parakeet_y,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, UiAction::InstallSpeechModel(id) if id == PARAKEET_ID)),
+            "Parakeet must never emit InstallSpeechModel when not downloadable: {actions:?}"
+        );
+
+        // Defensive InstallManager fallback message also explains where Parakeet lives.
+        let mgr = std::sync::Arc::new(InstallManager::new());
+        let resp = mgr.start("speech", PARAKEET_ID, String::new(), false);
+        assert_eq!(resp["ok"], false);
+        let msg = resp["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("full offline Windows ZIP"),
+            "Defensive Parakeet install rejection must mention full offline Windows ZIP; got: {msg:?}"
+        );
+
+        // System -> App updates idle subtitle discloses speech model reuse (R01) across Desk and Compact 480x760.
+        for size in [vec2(900.0, 900.0), vec2(480.0, 760.0)] {
+            let mut sys_actions = Vec::new();
+            let sys_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_system_updates_card(ui, &p, &view, &mut sys_actions);
+                    });
+                },
+            );
+            let mut sys_texts = Vec::new();
+            sys_out
+                .shapes
+                .iter()
+                .for_each(|c| collect_modal_texts(&c.shape, &mut sys_texts));
+            let sys_joined: String = sys_texts
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                sys_joined.contains("reuse your installed speech models"),
+                "App updates idle subtitle must disclose speech model reuse at {size:?}; got:\n{sys_joined}"
+            );
+        }
+
+        // Also verify missing Parakeet modal renders cleanly at Compact 480x760 without a dead Install button.
+        let compact_screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0));
+        let mut compact_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            compact_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(compact_screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut compact_texts = Vec::new();
+        compact_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut compact_texts));
+        let compact_joined: String = compact_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            compact_joined.contains("In full ZIP"),
+            "Compact 480x760 missing Parakeet row must show 'In full ZIP'; got:\n{compact_joined}"
         );
     }
 }
