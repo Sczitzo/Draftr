@@ -9,7 +9,7 @@ Follow this 7-step workflow for every owner-approved Draftr release so GitHub, t
 
 ## 1. Test & Hardware Gates
 - Run `cargo test --locked -- --test-threads=4`, `cargo clippy --locked --all-targets`, `cargo build --release --locked`, and `py tools/check_mechanics.py` (pass `--executable <path>` whenever a custom `CARGO_TARGET_DIR` is used; `package.bat` builds into `target\release`).
-- Verify new UI controls across all 24 themes and `480×760` Compact layout, plus isolated live-mic checks when speech or capture changes.
+- Verify new UI controls across all 10 curated themes (and legacy saved palettes) and `480×760` Compact layout, plus isolated live-mic checks when speech or capture changes.
 
 ## 2. Version Bump
 - Update `Cargo.toml`, `Cargo.lock`, `src/release_notes.rs` (prepend `RELEASES[0]` with custom visuals), `src/tour.rs`, and `src/app.rs`.
