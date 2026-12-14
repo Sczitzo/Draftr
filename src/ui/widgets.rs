@@ -1102,6 +1102,63 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
     let major_col = blend(p.bg, base, f32::from(major_w) / 255.0);
     let minor_st = Stroke::new(0.75_f32, minor_col);
     let major_st = Stroke::new(1.0_f32, major_col);
+    if p.sculpted {
+        let mut shapes = Vec::new();
+        let w = rect.width();
+        let h = rect.height();
+        let step = (w / 28.0).clamp(10.0, 28.0);
+        let amp = (h * 0.032).clamp(3.0, 22.0);
+        let bands: &[(f32, f32, f32, bool)] = &[
+            (0.56, 0.0, 1.0, false),
+            (0.69, 1.15, 0.88, true),
+            (0.80, 2.25, 0.78, false),
+            (0.90, 3.10, 0.65, true),
+        ];
+        for &(y_frac, phase, scale, is_major) in bands {
+            let base_y = rect.top() + h * y_frac;
+            let mut pts = Vec::new();
+            let mut x = rect.left();
+            loop {
+                let u = ((x - rect.left()) / w.max(1.0)) * std::f32::consts::TAU;
+                let dy = (u * 1.15 + phase).sin() * amp * scale
+                    + (u * 2.35 - phase * 0.6).cos() * (amp * 0.42 * scale);
+                pts.push(pos2(x, base_y + dy));
+                if x >= rect.right() {
+                    break;
+                }
+                x = (x + step).min(rect.right());
+            }
+            shapes.push(Shape::line(pts, if is_major { major_st } else { minor_st }));
+        }
+        // Subtle woodcut beacon rays from top-center origin (clipped strictly to rect).
+        let origin = pos2(rect.center().x, rect.top() + h * 0.08);
+        let ray_len = w.hypot(h) * 0.42;
+        for deg in [-156.0_f32, -132.0, -90.0, -48.0, -24.0] {
+            let rad = deg.to_radians();
+            let end = pos2(origin.x + rad.cos() * ray_len, origin.y - rad.sin() * ray_len);
+            shapes.push(Shape::line_segment([origin, end], minor_st));
+        }
+        // Corner `+` registration ticks when the surface is large enough.
+        if w >= 72.0 && h >= 44.0 {
+            let tick_col = blend(p.bg, base, (f32::from(major_w) * 1.85).min(54.0) / 255.0);
+            let tick_st = Stroke::new(1.0_f32, tick_col);
+            let pad = 14.0_f32;
+            for corner in [
+                pos2(rect.left() + pad, rect.top() + pad),
+                pos2(rect.right() - pad, rect.top() + pad),
+                pos2(rect.left() + pad, rect.bottom() - pad),
+                pos2(rect.right() - pad, rect.bottom() - pad),
+            ] {
+                shapes.push(Shape::line_segment([pos2(corner.x - 3.5, corner.y), pos2(corner.x + 3.5, corner.y)], tick_st));
+                shapes.push(Shape::line_segment([pos2(corner.x, corner.y - 3.5), pos2(corner.x, corner.y + 3.5)], tick_st));
+            }
+        }
+        if p.textured {
+            shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
+        }
+        painter.with_clip_rect(rect).extend(shapes);
+        return;
+    }
     let mut shapes = Vec::new();
     let mut major_xs = Vec::new();
     let mut major_ys = Vec::new();
@@ -3021,6 +3078,20 @@ pub fn paint_shader_jewel(
         vec2((card.width() - pad_x * 2.0) * 0.86, line_h),
     );
     clipped.rect_filled(line, CornerRadius::same(1), tp.muted.gamma_multiply(0.50));
+    if theme.is_sculpted() {
+        let y_mid = card.bottom() - pad_y * 0.9;
+        let x0 = card.left() + pad_x;
+        let x4 = (card.right() - pad_x - 4.0).max(x0 + 4.0);
+        let span = x4 - x0;
+        let wave = vec![
+            pos2(x0, y_mid + 1.0),
+            pos2(x0 + span * 0.25, y_mid - 1.2),
+            pos2(x0 + span * 0.50, y_mid + 0.8),
+            pos2(x0 + span * 0.75, y_mid - 1.0),
+            pos2(x4, y_mid + 0.4),
+        ];
+        clipped.add(Shape::line(wave, Stroke::new(1.0_f32, tp.accent.gamma_multiply(0.60))));
+    }
     if theme.is_textured() {
         clipped.circle_filled(
             pos2(card.right() - pad_x, card.bottom() - pad_y * 0.85),
@@ -6053,6 +6124,46 @@ mod tests {
                     theme.label()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sculpted_themes_paint_contour_ridges_instead_of_orthogonal_grid() {
+        fn count_paths(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Path(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_paths).sum(),
+                _ => 0,
+            }
+        }
+        let ctx = egui::Context::default();
+        for theme in [
+            ThemeId::MidnightBeacon,
+            ThemeId::GildedHarbor,
+            ThemeId::WoodcutParchment,
+        ] {
+            let p = theme.palette();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let full = ui.max_rect();
+                        paint_canvas_grid(ui.painter(), full, &p);
+                        // Also verify zero panic on empty and tiny rects.
+                        paint_canvas_grid(ui.painter(), Rect::NOTHING, &p);
+                        paint_canvas_grid(ui.painter(), Rect::from_min_size(Pos2::ZERO, vec2(24.0, 18.0)), &p);
+                    });
+                },
+            );
+            let path_count: usize = out.shapes.iter().map(|cs| count_paths(&cs.shape)).sum();
+            assert!(
+                path_count >= 4,
+                "{}: expected >= 4 sculpted contour polylines, got {path_count}",
+                theme.label()
+            );
         }
     }
 }

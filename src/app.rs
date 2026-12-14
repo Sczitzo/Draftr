@@ -264,6 +264,7 @@ pub struct LaunchOptions {
     pub ui_check: Option<PathBuf>,
     pub hardware_trial: Option<PathBuf>,
     pub lantern_preview: Option<PathBuf>,
+    pub theme_preview: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub theme: Option<ThemeId>,
     pub layout: Option<LayoutId>,
@@ -284,11 +285,15 @@ pub struct LaunchOptions {
 
 impl LaunchOptions {
     pub fn is_preview(&self) -> bool {
-        self.screenshot.is_some() || self.ui_check.is_some() || self.lantern_preview.is_some()
+        self.screenshot.is_some()
+            || self.ui_check.is_some()
+            || self.lantern_preview.is_some()
+            || self.theme_preview.is_some()
     }
 
     pub fn preview_profile(&self) -> Option<PathBuf> {
         self.lantern_preview.clone()
+            .or_else(|| self.theme_preview.clone())
             .or_else(|| self.ui_check.clone())
             .or_else(|| self.screenshot.as_ref().map(|file| file.with_extension("profile")))
     }
@@ -776,6 +781,8 @@ pub struct DraftrApp {
     demo_recording: bool,
     demo_lantern: bool,
     lantern_preview: Option<lantern_preview::LanternPreview>,
+    theme_preview_active: bool,
+    theme_preview_lantern: bool,
     demo_score_tooltip: bool,
     lantern: lantern::State,
     lantern_animation: bool,
@@ -802,6 +809,11 @@ impl DraftrApp {
         let preview = opts.is_preview();
         if opts.screenshot.is_some() {
             settings.theme = ThemeId::AtelierObsidian;
+            settings.layout = LayoutId::Sidebar;
+            settings.checklist_dismissed = true;
+        }
+        if opts.theme_preview.is_some() {
+            settings.theme = ThemeId::MidnightBeacon;
             settings.layout = LayoutId::Sidebar;
             settings.checklist_dismissed = true;
         }
@@ -1434,6 +1446,8 @@ impl DraftrApp {
             demo_recording: preview && opts.demo_recording,
             demo_lantern: preview && opts.demo_lantern,
             lantern_preview: opts.lantern_preview.map(|_| lantern_preview::LanternPreview::default()),
+            theme_preview_active: opts.theme_preview.is_some(),
+            theme_preview_lantern: false,
             demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern_state,
             lantern_animation: lantern::animations_enabled(),
@@ -15583,6 +15597,41 @@ impl DraftrApp {
             })
             .flatten();
         let show_reply_card = recovery || assistant_answer.is_some();
+        if self.theme_preview_active {
+            if self.theme_preview_lantern {
+                let card = lantern::Card {
+                    generation: 1,
+                    recording: true,
+                    recovery: false,
+                    show_lab_action: false,
+                    speaking: false,
+                    caption: "Theme preview · Lantern",
+                    text: lantern::SAMPLE_TEXT,
+                    status: "Listening",
+                };
+                self.lantern.set_demo_mode(true);
+                let t = ctx.input(|i| i.time);
+                let animated = lantern::animations_enabled();
+                self.lantern.update(&card, t, 0.09, animated);
+                self.lantern
+                    .use_regular_recording_design(&card, self.settings.lantern_dodge);
+                match self
+                    .lantern
+                    .show_recording_viewport(ctx, &card, self.hwnd, t, animated)
+                {
+                    lantern::Action::Cancel | lantern::Action::Finish => {
+                        self.theme_preview_lantern = false;
+                        self.lantern.clear();
+                        ctx.request_repaint();
+                    }
+                    lantern::Action::SetLanternDodge(value) => self.settings.lantern_dodge = value,
+                    _ => {}
+                }
+            } else {
+                self.lantern.clear();
+            }
+            return;
+        }
         if self.preview()
             || !self.settings.floating_card
             || (self.snap.phase == Phase::Idle && !has_retained_outcome)
@@ -16126,6 +16175,46 @@ impl eframe::App for DraftrApp {
         self.tick_levels();
         self.tray_step(ctx);
 
+        let p = self.settings.theme.palette();
+        if self.theme_preview_active {
+            egui::TopBottomPanel::top("midnight_gold_preview_strip")
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.nav)
+                        .stroke(egui::Stroke::new(1.0_f32, p.line_soft()))
+                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                        ui.label(
+                            egui::RichText::new("Theme preview (isolated sandbox):")
+                                .size(12.0)
+                                .strong()
+                                .color(p.muted),
+                        );
+                        for (label, theme) in [
+                            ("Now · Atelier obsidian", ThemeId::AtelierObsidian),
+                            ("1 · Midnight beacon", ThemeId::MidnightBeacon),
+                            ("2 · Gilded harbor", ThemeId::GildedHarbor),
+                            ("3 · Woodcut parchment", ThemeId::WoodcutParchment),
+                        ] {
+                            let active = self.settings.theme == theme;
+                            if ui.selectable_label(active, label).clicked() {
+                                self.settings.theme = theme;
+                            }
+                        }
+                        let lantern_lbl = if self.theme_preview_lantern {
+                            "Hide Lantern"
+                        } else {
+                            "Show Lantern"
+                        };
+                        if ui.button(lantern_lbl).clicked() {
+                            self.theme_preview_lantern = !self.theme_preview_lantern;
+                        }
+                    });
+                });
+        }
         let p = self.settings.theme.palette();
         self.render_scratchpad_transform_confirmation(ctx, &p);
         self.settings_ui.models_refreshing = self.models_refreshing;
@@ -18228,6 +18317,8 @@ mod close_policy_tests {
             demo_recording: false,
             demo_lantern: false,
             lantern_preview: None,
+            theme_preview_active: false,
+            theme_preview_lantern: false,
             demo_score_tooltip: false,
             lantern: crate::lantern::State::default(),
             lantern_animation: false,

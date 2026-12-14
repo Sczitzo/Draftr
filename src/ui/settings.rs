@@ -219,9 +219,9 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
-        title: "Color scheme (24 Shader Jewels)",
+        title: "Color scheme (27 Shader Jewels)",
         location: "Appearance · Color scheme",
-        keywords: "appearance theme color scheme palette dark light textured grain shuffle shader jewel warm charcoal paper midnight sage high contrast espresso nordic plum ocean obsidian mist blossom classic blueprint cad slate graphite desk vellum graph atelier cobalt spruce archival linen press limestone studio",
+        keywords: "appearance theme color scheme palette dark light textured grain sculpted contour shuffle shader jewel warm charcoal paper midnight sage high contrast espresso nordic plum ocean obsidian mist blossom classic blueprint cad slate graphite desk vellum graph atelier cobalt spruce archival linen press limestone studio beacon gilded harbor woodcut parchment",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.theme",
@@ -7046,6 +7046,26 @@ fn filtered_themes(filter: crate::ui::ThemeFilter) -> Vec<ThemeId> {
         .collect()
 }
 
+fn theme_filter_button_label(flt: crate::ui::ThemeFilter) -> String {
+    let n = filtered_themes(flt).len();
+    match flt {
+        crate::ui::ThemeFilter::All => format!("All themes ({n})"),
+        crate::ui::ThemeFilter::Dark => format!("Dark themes ({n})"),
+        crate::ui::ThemeFilter::Light => format!("Light themes ({n})"),
+        crate::ui::ThemeFilter::Textured => format!("Textured themes ({n})"),
+    }
+}
+
+fn theme_filter_pool_label(flt: crate::ui::ThemeFilter) -> String {
+    let n = filtered_themes(flt).len();
+    match flt {
+        crate::ui::ThemeFilter::All => format!("{n} themes"),
+        crate::ui::ThemeFilter::Dark => format!("{n} dark"),
+        crate::ui::ThemeFilter::Light => format!("{n} light"),
+        crate::ui::ThemeFilter::Textured => format!("{n} textured"),
+    }
+}
+
 fn next_shuffled_theme(current: ThemeId, pool: &[ThemeId], seed: usize) -> ThemeId {
     if pool.is_empty() {
         return current;
@@ -7090,24 +7110,20 @@ fn render_appearance(
                 // Filter symbol row: All (HalfCircle) / Dark (Moon) / Light (Sun) / Textured (Sparkle)
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    for (flt, icon, label) in [
-                        (crate::ui::ThemeFilter::All, widgets::Icon::HalfCircle, "All themes (24)"),
-                        (crate::ui::ThemeFilter::Dark, widgets::Icon::Moon, "Dark themes (15)"),
-                        (crate::ui::ThemeFilter::Light, widgets::Icon::Sun, "Light themes (9)"),
-                        (crate::ui::ThemeFilter::Textured, widgets::Icon::Sparkle, "Textured themes (6)"),
+                    for (flt, icon) in [
+                        (crate::ui::ThemeFilter::All, widgets::Icon::HalfCircle),
+                        (crate::ui::ThemeFilter::Dark, widgets::Icon::Moon),
+                        (crate::ui::ThemeFilter::Light, widgets::Icon::Sun),
+                        (crate::ui::ThemeFilter::Textured, widgets::Icon::Sparkle),
                     ] {
+                        let label = theme_filter_button_label(flt);
                         let sel = state.theme_filter == flt;
-                        if widgets::icon_toggle_btn(ui, p, icon, label, sel, vec2(28.0, 28.0)).clicked() {
+                        if widgets::icon_toggle_btn(ui, p, icon, &label, sel, vec2(28.0, 28.0)).clicked() {
                             state.theme_filter = flt;
                         }
                     }
                     ui.add_space(4.0);
-                    let pool_lbl = match state.theme_filter {
-                        crate::ui::ThemeFilter::All => "24 themes",
-                        crate::ui::ThemeFilter::Dark => "15 dark",
-                        crate::ui::ThemeFilter::Light => "9 light",
-                        crate::ui::ThemeFilter::Textured => "6 textured",
-                    };
+                    let pool_lbl = theme_filter_pool_label(state.theme_filter);
                     ui.label(RichText::new(pool_lbl).size(11.5).color(p.muted));
                 });
 
@@ -7116,7 +7132,9 @@ fn render_appearance(
                 // Slim Active Compact Deck bar
                 let cur_pal = view.settings.theme.palette();
                 let mode_tag = if cur_pal.dark { "Dark" } else { "Light" };
-                let grid_tag = if view.settings.theme.is_textured() {
+                let grid_tag = if view.settings.theme.is_sculpted() {
+                    " · Sculpted contour"
+                } else if view.settings.theme.is_textured() {
                     " · Textured studio"
                 } else if view.settings.theme.grid_style().is_some() {
                     " · Blueprint grid"
@@ -7192,15 +7210,15 @@ fn render_appearance(
                                 actions.push(UiAction::SetTheme(picked));
                             }
                             let grid_lbl = if deck_expanded {
-                                "Hide all 24 Shader Jewels"
+                                format!("Hide all {total} Shader Jewels")
                             } else {
-                                "Show all 24 Shader Jewels"
+                                format!("Show all {total} Shader Jewels")
                             };
                             if widgets::icon_toggle_btn(
                                 ui,
                                 p,
                                 widgets::Icon::Grid,
-                                grid_lbl,
+                                &grid_lbl,
                                 deck_expanded,
                                 vec2(28.0, 28.0),
                             )
@@ -7326,7 +7344,9 @@ fn render_appearance(
                                         StrokeKind::Outside,
                                     );
                                 }
-                                let tip = if theme.is_textured() {
+                                let tip = if theme.is_sculpted() {
+                                    format!("{}\n{mode} · Sculpted contour", theme.label())
+                                } else if theme.is_textured() {
                                     format!("{}\n{mode} · Textured studio", theme.label())
                                 } else if theme.grid_style().is_some() {
                                     format!("{}\n{mode} · Blueprint grid", theme.label())
@@ -14676,13 +14696,15 @@ mod tests {
 
     #[test]
     fn appearance_compact_deck_filters_shuffles_expands_6x3_jewels_and_meets_wcag() {
-        assert_eq!(filtered_themes(crate::ui::ThemeFilter::All).len(), 24);
-        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Dark).len(), 15);
-        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Light).len(), 9);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::All).len(), 27);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Dark).len(), 17);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Light).len(), 10);
         let textured_pool = filtered_themes(crate::ui::ThemeFilter::Textured);
-        assert_eq!(textured_pool.len(), 6);
-        assert_eq!(textured_pool.iter().filter(|t| t.palette().dark).count(), 3);
-        assert_eq!(textured_pool.iter().filter(|t| !t.palette().dark).count(), 3);
+        assert_eq!(textured_pool.len(), 9);
+        assert_eq!(textured_pool.iter().filter(|t| t.palette().dark).count(), 5);
+        assert_eq!(textured_pool.iter().filter(|t| !t.palette().dark).count(), 4);
+        assert_eq!(theme_filter_button_label(crate::ui::ThemeFilter::All), "All themes (27)");
+        assert_eq!(theme_filter_pool_label(crate::ui::ThemeFilter::Textured), "9 textured");
 
         let dark_pool = filtered_themes(crate::ui::ThemeFilter::Dark);
         let picked = next_shuffled_theme(dark_pool[0], &dark_pool, 0);
@@ -14719,14 +14741,14 @@ mod tests {
             .filter_map(|(_, n)| n.label())
             .collect();
         for expected in [
-            "All themes (24)",
-            "Dark themes (15)",
-            "Light themes (9)",
-            "Textured themes (6)",
+            "All themes (27)",
+            "Dark themes (17)",
+            "Light themes (10)",
+            "Textured themes (9)",
             "Previous color scheme",
             "Next color scheme",
             "Shuffle color scheme",
-            "Show all 24 Shader Jewels",
+            "Show all 27 Shader Jewels",
         ] {
             assert!(
                 btn_labels.contains(&expected),
@@ -14735,7 +14757,7 @@ mod tests {
         }
         assert!(
             !btn_labels.iter().any(|l| l.starts_with("Blossom")),
-            "Collapsed Compact Deck must not render all 24 jewel buttons yet"
+            "Collapsed Compact Deck must not render all 27 jewel buttons yet"
         );
 
         state.theme_deck_expanded = true;
@@ -14760,9 +14782,9 @@ mod tests {
                     .any(|(_, n)| n.label().is_some_and(|l| l.starts_with(th.label())))
             })
             .count();
-        assert_eq!(jewel_count, 24, "Expanded 6x4 Compact Deck must expose all 24 Shader Jewels");
+        assert_eq!(jewel_count, 27, "Expanded Compact Deck must expose all 27 Shader Jewels");
 
-        for q in ["textured", "spruce", "linen", "limestone"] {
+        for q in ["textured", "spruce", "linen", "limestone", "beacon", "harbor", "woodcut", "sculpted"] {
             let hits = search_settings_entries(q, false);
             assert!(
                 hits.iter().any(|e| e.section == SettingsSection::Appearance && e.target_key == "appearance.theme"),
