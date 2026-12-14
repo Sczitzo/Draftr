@@ -2302,7 +2302,15 @@ fn prewarm_local_ai_with(
     }
 }
 
-fn prewarm_local_ai(settings: &Settings) {
+fn prewarm_local_ai(
+    settings: &Settings,
+    warm_system_prompt: Option<String>,
+    cancel: Option<&Arc<AtomicBool>>,
+) {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return;
+    }
+    let cancel_owned = cancel.cloned();
     prewarm_local_ai_with(
         settings,
         uses_builtin_local_ai(settings),
@@ -2310,8 +2318,24 @@ fn prewarm_local_ai(settings: &Settings) {
             crate::local_llm::is_installed(&s.local_ai_model_id)
                 .then(|| s.local_ai_model_id.clone())
         },
-        |target_id, idle_secs| {
-            let _ = crate::local_llm::supervisor().ensure_ready(target_id, idle_secs);
+        move |target_id, idle_secs| {
+            let Ok(ep) = crate::local_llm::supervisor().ensure_ready_cancelable(
+                target_id,
+                idle_secs,
+                cancel_owned.as_deref(),
+            ) else {
+                return;
+            };
+            if let Some(ref sys) = warm_system_prompt {
+                if !ep.cpu_fallback
+                    && !cancel_owned
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+                    && crate::local_llm::supervisor().try_claim_kv_warm(&ep.base_url)
+                {
+                    cleanup::warm_builtin_system_prompt(&ep, sys, cancel_owned.as_ref());
+                }
+            }
         },
         |url, model| cleanup::prepare_local_model(url, model),
     );
@@ -2351,7 +2375,8 @@ fn preclean_worker(
     }
     // Verify the local model and pre-warm the active local AI backend while the user speaks so
     // Finish pays 0 ms cold load (and never warms Ollama when Built-in AI is active).
-    prewarm_local_ai(&settings);
+    let warm_sys = cleanup::system_prompt_with_tone(settings.style, &effective_vocab, tone);
+    prewarm_local_ai(&settings, Some(warm_sys), Some(&cancel));
     if !run_chunks || !settings.live_preview {
         return;
     }
@@ -4513,7 +4538,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 .spawn(move || live_preview(c, tap, gen, quiet, None));
                             let _ = std::thread::Builder::new()
                                 .name("command-warm".into())
-                                .spawn(move || prewarm_local_ai(&s));
+                                .spawn(move || prewarm_local_ai(&s, None, None));
                         }
                     }
                     Err(e) => {

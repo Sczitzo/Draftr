@@ -1639,6 +1639,29 @@ pub fn local_openai_compat_chat(
     extract_openai_compat_chat_text(&body).map_err(|e| scrub_secret(&e, &endpoint.api_key))
 }
 
+/// Populates `llama-server.exe`'s prompt KV prefix cache for `system` on initial GPU startup.
+pub(crate) fn warm_builtin_system_prompt(
+    ep: &crate::local_llm::LocalLlmEndpoint,
+    system: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+) {
+    if ep.cpu_fallback || is_cancelled(cancel) {
+        return;
+    }
+    let timeout = Duration::from_secs(4);
+    let _ = local_openai_compat_stream(
+        ep,
+        system,
+        "<transcript>OK.</transcript>",
+        timeout,
+        1,
+        None,
+        timeout,
+        cancel,
+        None,
+    );
+}
+
 /// Streaming SSE OpenAI-compatible `POST /v1/chat/completions` call against a managed loopback
 /// `llama-server.exe` `LocalLlmEndpoint`, reusing `ThinkStreamFilter`, `AtomicBool` cancel,
 /// shared deadline, and JSON Schema `response_format`.

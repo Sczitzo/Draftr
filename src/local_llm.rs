@@ -271,6 +271,14 @@ fn supports_prompt_lookup(exe: &Path) -> bool {
             "ce4cc5f87a58d23e029d7c87a1043a325acf7fd918b4c3cedfe9340878bffb36")
 }
 
+fn model_supports_prompt_lookup(model_path: &Path) -> bool {
+    ["qwen2.5-1.5b", "qwen3-4b"].into_iter().any(|id| {
+        find_catalog_entry(id).is_some_and(|model| {
+            model_path.file_name() == Some(std::ffi::OsStr::new(model.filename))
+        })
+    })
+}
+
 fn build_llama_server_args(
     model_path: &Path,
     port: u16,
@@ -299,9 +307,7 @@ fn build_llama_server_args(
         "1".into(),
         "--no-webui".into(),
     ];
-    if lookup_supported && !cpu_fallback && find_catalog_entry("qwen2.5-1.5b")
-        .is_some_and(|model| model_path.file_name() == Some(std::ffi::OsStr::new(model.filename)))
-    {
+    if lookup_supported && !cpu_fallback && model_supports_prompt_lookup(model_path) {
         args.extend([
             "--spec-type", "ngram-simple",
             "--spec-ngram-simple-size-n", "4",
@@ -542,6 +548,7 @@ impl RunningChild {
 
 struct SupervisorState {
     running: Option<RunningChild>,
+    kv_warmed_base_url: Option<String>,
     idle_unload_secs: u64,
     last_error: Option<String>,
     active_cancel: Option<Arc<AtomicBool>>,
@@ -567,6 +574,7 @@ impl LocalLlmSupervisor {
             lifecycle_lock: Mutex::new(()),
             state: Arc::new(Mutex::new(SupervisorState {
                 running: None,
+                kv_warmed_base_url: None,
                 idle_unload_secs: DEFAULT_IDLE_UNLOAD_SECS,
                 last_error: None,
                 active_cancel: None,
@@ -674,6 +682,7 @@ impl LocalLlmSupervisor {
                         let mut st = lock_unpoisoned(&state);
                         if let Some(ref mut proc) = st.running {
                             if !proc.is_alive() {
+                                st.kv_warmed_base_url = None;
                                 st.running.take()
                             } else {
                                 let inflight_now = in_flight.load(Ordering::Acquire);
@@ -685,6 +694,7 @@ impl LocalLlmSupervisor {
                                     st.idle_unload_secs,
                                     fullscreen_busy,
                                 ) {
+                                    st.kv_warmed_base_url = None;
                                     st.running.take()
                                 } else {
                                     None
@@ -797,6 +807,7 @@ impl LocalLlmSupervisor {
                     });
                 }
                 stale_child = st.running.take();
+                st.kv_warmed_base_url = None;
             } else {
                 stale_child = None;
             }
@@ -891,6 +902,7 @@ impl LocalLlmSupervisor {
                     _in_flight: Some(guard),
                 };
                 st.last_error = None;
+                st.kv_warmed_base_url = None;
                 st.running = Some(running);
                 Ok(endpoint)
             }
@@ -936,6 +948,7 @@ impl LocalLlmSupervisor {
             } else {
                 false
             };
+            st.kv_warmed_base_url = None;
             (st.running.take(), canceled)
         };
         let had_child = child.is_some();
@@ -970,6 +983,7 @@ impl LocalLlmSupervisor {
             if let Some(cancel) = st.active_cancel.take() {
                 cancel.store(true, Ordering::Release);
             }
+            st.kv_warmed_base_url = None;
             st.running.take()
         };
         if let Some(proc) = child {
@@ -999,6 +1013,7 @@ impl LocalLlmSupervisor {
             if let Some(cancel) = st.active_cancel.take() {
                 cancel.store(true, Ordering::Release);
             }
+            st.kv_warmed_base_url = None;
             st.running.take()
         };
         if let Some(proc) = child {
@@ -1018,11 +1033,32 @@ impl LocalLlmSupervisor {
         self.watchdog_started.store(false, Ordering::Release);
     }
 
+    /// Claims the one-time system-prompt KV-cache pre-warm for the currently running GPU child at
+    /// `base_url` only when the caller is the sole active request (`in_flight == 1`).
+    pub(crate) fn try_claim_kv_warm(&self, base_url: &str) -> bool {
+        if self.in_flight.load(Ordering::Acquire) != 1 {
+            return false;
+        }
+        let mut st = lock_unpoisoned(&self.state);
+        if self.in_flight.load(Ordering::Acquire) != 1 {
+            return false;
+        }
+        let matches_gpu_running = st.running.as_ref().is_some_and(|r| {
+            !r.cpu_fallback && format!("http://127.0.0.1:{}", r.port) == base_url
+        });
+        if !matches_gpu_running || st.kv_warmed_base_url.as_deref() == Some(base_url) {
+            return false;
+        }
+        st.kv_warmed_base_url = Some(base_url.to_owned());
+        true
+    }
+
     /// Non-blocking snapshot of the local LLM supervisor state for UI and diagnostics.
     pub(crate) fn status(&self) -> LocalLlmStatus {
         let mut st = lock_unpoisoned(&self.state);
         if let Some(ref mut proc) = st.running {
             if !proc.is_alive() {
+                st.kv_warmed_base_url = None;
                 if let Some(dead) = st.running.take() {
                     dead.terminate();
                 }
@@ -1176,7 +1212,7 @@ fn spawn_and_wait_ready(
     let api_key = generate_api_key()?;
     let args = build_llama_server_args(
         gguf, port, &api_key, cpu_fallback,
-        !cpu_fallback && entry.id == "qwen2.5-1.5b" && supports_prompt_lookup(exe),
+        !cpu_fallback && matches!(entry.id, "qwen2.5-1.5b" | "qwen3-4b") && supports_prompt_lookup(exe),
     );
 
     let mut cmd = Command::new(exe);
@@ -1455,6 +1491,100 @@ mod tests {
             let ordinary = build_llama_server_args(path, 51234, "test", fallback, supported);
             assert!(ordinary.iter().all(|flag| !flag.starts_with("--spec")));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn all_catalog_models_enable_prompt_lookup_on_vulkan_and_claim_kv_warm_once_per_spawn() {
+        for id in ["qwen2.5-1.5b", "qwen3-4b"] {
+            let entry = find_catalog_entry(id).unwrap();
+            let model = Path::new(entry.filename);
+            let gpu_args = build_llama_server_args(model, 51234, "test", false, true);
+            assert!(
+                gpu_args.windows(2).any(|p| p == ["--spec-type", "ngram-simple"]),
+                "expected --spec-type ngram-simple for {}",
+                entry.id
+            );
+            assert!(gpu_args.windows(2).any(|p| p == ["--spec-ngram-simple-size-n", "4"]));
+            assert!(gpu_args.windows(2).any(|p| p == ["--spec-ngram-simple-size-m", "12"]));
+
+            let cpu_args = build_llama_server_args(model, 51234, "test", true, true);
+            assert!(cpu_args.iter().all(|flag| !flag.starts_with("--spec")));
+        }
+        let untested_7b = find_catalog_entry("qwen2.5-7b").unwrap();
+        let args_7b = build_llama_server_args(Path::new(untested_7b.filename), 51234, "test", false, true);
+        assert!(args_7b.iter().all(|flag| !flag.starts_with("--spec")));
+        let other = build_llama_server_args(Path::new("other.gguf"), 51234, "test", false, true);
+        assert!(other.iter().all(|flag| !flag.starts_with("--spec")));
+
+        let sup = LocalLlmSupervisor::new();
+        let (child1, job1) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: child1,
+                _job: job1,
+                _vram_lease: None,
+                model_id: "qwen3-4b".into(),
+                port: 50011,
+                api_key: "k1".into(),
+                disable_thinking: true,
+                cpu_fallback: false,
+            });
+        }
+        // Without an active InFlightGuard (in_flight == 0) or with contention (in_flight == 2), skip KV warm.
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50011"));
+        let guard1 = sup.acquire_in_flight();
+        {
+            let _guard2 = sup.acquire_in_flight();
+            assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50011"));
+        }
+        assert!(sup.try_claim_kv_warm("http://127.0.0.1:50011"));
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50011"));
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:59999"));
+        drop(guard1);
+
+        // CPU fallback child must never claim GPU KV pre-warm.
+        sup.unload_now();
+        let (child_cpu, job_cpu) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: child_cpu,
+                _job: job_cpu,
+                _vram_lease: None,
+                model_id: "qwen3-4b".into(),
+                port: 50013,
+                api_key: "k_cpu".into(),
+                disable_thinking: true,
+                cpu_fallback: true,
+            });
+        }
+        let guard_cpu = sup.acquire_in_flight();
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50013"));
+        drop(guard_cpu);
+
+        // Fresh GPU child after unload gets one new KV warm claim.
+        sup.unload_now();
+        let (child2, job2) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: child2,
+                _job: job2,
+                _vram_lease: None,
+                model_id: "qwen3-4b".into(),
+                port: 50012,
+                api_key: "k2".into(),
+                disable_thinking: true,
+                cpu_fallback: false,
+            });
+        }
+        let guard2 = sup.acquire_in_flight();
+        assert!(sup.try_claim_kv_warm("http://127.0.0.1:50012"));
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50012"));
+        drop(guard2);
+        sup.shutdown_blocking();
     }
 
     #[test]
