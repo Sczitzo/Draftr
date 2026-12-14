@@ -24557,7 +24557,7 @@ mod close_policy_tests {
         let latest = crate::release_notes::current();
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
-            ["settings.updates", "insights.history"]);
+            ["settings.theme_deck", "settings.dictation_keys", "settings.updates"]);
         let v1221 = crate::tour::release_tour_steps("1.22.1").unwrap();
         assert_eq!(v1221.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.updates", "insights.history"]);
@@ -24669,6 +24669,7 @@ mod close_policy_tests {
         let click_pos = |texts: &[(Pos2, String)], label: &str| -> Pos2 {
             texts
                 .iter()
+                .rev()
                 .find(|(_, t)| t == label)
                 .map(|(pos, _)| egui::pos2(pos.x + 12.0, pos.y + 6.0))
                 .unwrap_or_else(|| panic!("missing CTA {label:?}"))
@@ -24735,16 +24736,37 @@ mod close_policy_tests {
         let s1_spot = crate::release_notes::spotlight_for(entry.version, 1);
         assert!(texts_s1.iter().any(|(_, t)| t.contains(entry.highlights[1].title)));
         assert!(texts_s1.iter().any(|(_, t)| t == s1_spot.cta_label));
-        assert!(texts_s1.iter().any(|(_, t)| t == "Walk me through it"));
 
-        // Jump via Slide 1 CTA dismisses & navigates to its target page
-        let jump_pos = click_pos(&texts_s1, s1_spot.cta_label);
+        // Advance to final slide (slide 2 for v1.23.0), assert "Walk me through it", and jump via its CTA.
+        let next_pos = click_pos(&texts_s1, "Next");
+        let _ = click_at(&mut app, next_pos);
+        assert_eq!(app.whats_new_slide, 2);
+
+        let mut texts_s2 = Vec::new();
+        let out_s2 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = app.render_shell(ctx, &p);
+            },
+        );
+        for c in &out_s2.shapes {
+            gather_texts(&c.shape, &mut texts_s2);
+        }
+        let s2_spot = crate::release_notes::spotlight_for(entry.version, 2);
+        assert!(texts_s2.iter().any(|(_, t)| t.contains(entry.highlights[2].title)));
+        assert!(texts_s2.iter().any(|(_, t)| t == s2_spot.cta_label));
+        assert!(texts_s2.iter().any(|(_, t)| t == "Walk me through it"));
+
+        let jump_pos = click_pos(&texts_s2, s2_spot.cta_label);
         let jump_actions = click_at(&mut app, jump_pos);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "insights.history")));
+            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.updates")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -24961,11 +24983,11 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::System);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::Appearance);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "settings.updates"
+            "settings.theme_deck"
         );
 
         // The release walkthrough instruction card must
@@ -25041,10 +25063,15 @@ mod close_policy_tests {
             "spotlight scrim (idx {scrim_i}) must paint BEFORE walkthrough instruction card (idx {title_i})"
         );
 
-        assert!(app.tour_registry.rect_of("settings.updates").is_some());
+        assert!(app.tour_registry.rect_of("settings.theme_deck").is_some());
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
-        assert_eq!(app.page, super::Page::Insights);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "insights.history");
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::General);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.dictation_keys");
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::System);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.updates");
 
         let library = app.tour_state.start_release_tour("1.20.2").unwrap();
         app.apply_tour_nav(library);

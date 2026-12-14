@@ -4,9 +4,19 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.22.2] - 2026-12-13
+## [1.23.0] - 2026-12-13
 
-[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.2) · 729 MB ZIP · 818 MB extracted
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.0) · 729 MB ZIP · 819 MB extracted
+
+### Added
+
+- Curated **10 WCAG AA-verified signature themes** in **Settings → Appearance** and `Ctrl+K` (`Atelier obsidian`, `Midnight beacon`, `Kanagawa wave`, `Rosé pine`, `Mocha velvet`, `Prism trip`, `Flexoki paper`, `Woodcut parchment`, `Rosé dawn`, and `High contrast`) with GPU-cached generative canvas textures and full backward compatibility for existing saved palettes.
+- Psychedelic **`Prism trip`** theme with a cached 1967 liquid-light GPU oil projection, iridescent card rims, and automatic reversible pairing with the new **`Kaleidoscope Liquid Light`** Lantern visualizer (`8` Lantern styles total).
+- Live surgical **Matrix-cipher polishing** animation and vector **Amber Spark** status icon on both the Floating Lantern and Home transcript card while local AI finishes—keeping untouched words steady and pasting immediately with zero artificial delay.
+
+### Changed
+
+- Dictionary word-swap rules now pre-clean sentence-by-sentence while you speak (with cross-chunk boundary parity fallback) and stream the final cleanup tail live, eliminating long end-of-dictation waits when custom Dictionary rules are enabled.
 
 ### Fixed
 

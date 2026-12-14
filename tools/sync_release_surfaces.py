@@ -24,7 +24,7 @@ _RUST_STR_RE = r'"((?:[^"\\]|\\.)*)"'
 # Deterministic full-window + Lantern captures actively referenced in README.md (Classic blueprint).
 # Hand-recorded GIFs, crops, historical proof assets, and unreferenced PNGs are excluded.
 README_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("appearance.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "settings", "--settings-section", "appearance")),
+    ("appearance.png", ("--screenshot", "{out}", "--theme", "atelier-obsidian", "--layout", "sidebar", "--page", "settings", "--settings-section", "appearance")),
     ("command-mode.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "settings", "--settings-section", "general")),
     ("dictation.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "home", "--demo-recording")),
     ("dictionary.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "dictionary")),
@@ -94,9 +94,11 @@ def parse_cargo_version(main_root: pathlib.Path) -> str:
 
 def parse_theme_count(main_root: pathlib.Path) -> int:
     theme_rs = (main_root / "src" / "theme.rs").read_text(encoding="utf-8")
-    match = re.search(r"pub const ALL:\s*\[ThemeId;\s*(\d+)\]", theme_rs)
+    match = re.search(r"pub const CURATED:\s*\[ThemeId;\s*(\d+)\]", theme_rs)
     if not match:
-        raise ValueError("Could not find ThemeId::ALL count in src/theme.rs")
+        match = re.search(r"pub const ALL:\s*\[ThemeId;\s*(\d+)\]", theme_rs)
+    if not match:
+        raise ValueError("Could not find ThemeId::CURATED or ThemeId::ALL count in src/theme.rs")
     return int(match.group(1))
 
 

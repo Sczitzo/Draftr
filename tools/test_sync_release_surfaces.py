@@ -412,6 +412,18 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             self.assertIn("prompt-lab.png", by_file, name)
             self.assertIn("--demo-score-tooltip", by_file["prompt-lab.png"], name)
 
+    def test_parse_theme_count_prefers_curated_over_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, _, _ = build_valid_fixture(pathlib.Path(tmp))
+            (main_root / "src" / "theme.rs").write_text(
+                "impl ThemeId {\n"
+                "    pub const CURATED: [ThemeId; 10] = [];\n"
+                "    pub const ALL: [ThemeId; 32] = [];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(srs.parse_theme_count(main_root), 10)
+
 
 if __name__ == "__main__":
     unittest.main()

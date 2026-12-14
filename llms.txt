@@ -1,11 +1,11 @@
 # Draftr
 
-> Draftr v1.22.2 is a free, MIT-licensed Windows 10 and 11 (x64) app for offline voice typing, file transcription and meeting notes without a bot. It uses a native Rust interface and a bundled English Parakeet 0.6B speech model on the CPU. English dictation needs no account, dedicated GPU or cloud service.
+> Draftr v1.23.0 is a free, MIT-licensed Windows 10 and 11 (x64) app for offline voice typing, file transcription and meeting notes without a bot. It uses a native Rust interface and a bundled English Parakeet 0.6B speech model on the CPU. English dictation needs no account, dedicated GPU or cloud service.
 
 ## Windows download
 
-- [Draftr v1.22.2 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.2) — Download Draftr-v1.22.2-windows-x64.zip (729 MB). Extract all 25 files (818 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together. Normal in-app updates download only the updated executables (~30 MB) and reuse the local English speech model.
-- The extracted folder includes the 731.4 MB speech model, 26.3 MB desktop app, 3.7 MB command-line tool and 56.8 MB of supporting files. Optional AI cleanup models add about 2.0–6.6 GB each.
+- [Draftr v1.23.0 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.0) — Download Draftr-v1.23.0-windows-x64.zip (729 MB). Extract all 25 files (819 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together. Normal in-app updates download only the updated executables (~30 MB) and reuse the local English speech model.
+- The extracted folder includes the 731.4 MB speech model, 26.8 MB desktop app, 3.7 MB command-line tool and 56.8 MB of supporting files. Optional AI cleanup models add about 2.0–6.6 GB each.
 - [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) — The Microsoft Defender review and separate offline scan from December 10 apply only to v1.18.0. The v1.15.0 warning remains in place.
 
 ## Windows 11 benchmarks
@@ -22,7 +22,7 @@
 - [Voice typing and Lantern](https://github.com/Sczitzo/Draftr#voice-typing--lantern) — Hold Right Ctrl to speak. Supported text fields can show words live. Other compatible fields receive text on release. Choose Finish or Discard on Home or the Lantern, resolve natural spoken self-corrections with AI cleanup on, edit a copy of older dictations from History with separate Undo, drag the six dots to move the red Lantern or turn on Classic dodge, and check Kept/Recovery if delivery is uncertain.
 - [Transcribe a file offline](https://sczitzo.github.io/Draftr/guides/transcribe-mp3-offline.html) — Open WAV, MP3, M4A, MP4, FLAC, WMA or AAC files and save text to Scratchpad. Interrupted imports are clearly labeled Incomplete. Optional multilingual Whisper models require a separate download.
 - [Transcribe a meeting without a bot](https://sczitzo.github.io/Draftr/guides/transcribe-meeting-without-bot.html) — Record microphone and computer audio locally. Write in Live Notepad and review My Notes, grouped speaker labels with undoable renames, and the transcript afterward. The [meeting demo](https://github.com/Sczitzo/Draftr#meeting-notes) uses manually corrected speaker turns.
-- [Feature tour](https://github.com/Sczitzo/Draftr#feature-tour) — Prompt Lab, Rewrite text, Command Mode, Ask Screen, Dictionary, snippets, writing preferences, Insights, History, Scratchpad, Tasks, and 24 WCAG AA-verified themes across 3 layouts.
+- [Feature tour](https://github.com/Sczitzo/Draftr#feature-tour) — Prompt Lab, Rewrite text, Command Mode, Ask Screen, Dictionary, snippets, writing preferences, Insights, History, Scratchpad, Tasks, and 10 WCAG AA-verified themes (including Prism Trip with the Kaleidoscope Liquid Light Lantern) across 3 layouts.
 - [Automation examples](https://github.com/Sczitzo/Draftr/blob/main/examples/README.md) — PowerShell examples for draftr-cli.exe and the local Draftr.exe mcp server, which defaults to read-only access.
 
 ## Privacy and updates
