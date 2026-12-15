@@ -1,6 +1,10 @@
 use image::imageops::FilterType;
 use image::{codecs::png::PngEncoder, ImageEncoder};
-use std::{env, fs::File, path::PathBuf};
+use std::{
+    env, fs,
+    fs::File,
+    path::{Path, PathBuf},
+};
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/draftr-icon.png");
@@ -12,6 +16,9 @@ fn main() {
         .expect("open assets/draftr-icon-small.png")
         .to_rgba8();
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        stage_live_input_payload(&output);
+    }
     let logo_rgba = image::imageops::resize(&hero_src, 128, 128, FilterType::Triangle);
     let logo = File::create(output.join("draftr.png")).expect("create dashboard logo");
     PngEncoder::new(logo)
@@ -26,6 +33,38 @@ fn main() {
     #[cfg(windows)]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_windows_icon(&hero_src, &small_src, &output);
+    }
+}
+
+fn stage_live_input_payload(output: &Path) {
+    const ENV: &str = "DRAFTR_LIVE_INPUT_PAYLOAD_DIR";
+    println!("cargo:rerun-if-env-changed={ENV}");
+    let payload_dir = env::var_os(ENV).map(PathBuf::from);
+    if let Some(directory) = &payload_dir {
+        assert!(directory.is_absolute(), "{ENV} must be an absolute path");
+    }
+    for name in [
+        "draftr-live-input-setup.exe",
+        "draftr_live_input_service.dll",
+    ] {
+        let destination = output.join(name);
+        if let Some(directory) = &payload_dir {
+            let source = directory.join(name);
+            println!("cargo:rerun-if-changed={}", source.display());
+            let bytes = fs::read(&source).unwrap_or_else(|error| {
+                panic!("read live input payload {}: {error}", source.display())
+            });
+            assert!(
+                bytes.starts_with(b"MZ"),
+                "invalid Windows payload: {}",
+                source.display()
+            );
+            fs::write(destination, bytes)
+                .expect("stage live input payload for the signed executable");
+        } else {
+            // Unpackaged development builds use adjacent test binaries if supplied.
+            fs::write(destination, []).expect("clear optional live input payload");
+        }
     }
 }
 

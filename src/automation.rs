@@ -13,7 +13,9 @@
 
 use crate::cleanup;
 use crate::dictionary::{self, DictSource};
-use crate::insights::{self, FixesOverride, MeetingStats};
+use crate::insights::{
+    self, measure_local_model_storage_in_dirs, FixesOverride, InsightsComputeOptions, MeetingStats,
+};
 use crate::meeting::{self, MeetingNote};
 use crate::meeting_qa;
 use crate::scratchpad::{self, FolderStore, ScratchpadStore};
@@ -27,10 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// Named session-local Win32 mutex guarding all mutating writes to `%APPDATA%\Draftr`.
-pub const DATA_WRITE_LOCK_NAME: &str = "Local\\DraftrDataWriteLock";
-/// Timeout waiting to acquire `Local\DraftrDataWriteLock`.
-pub const DATA_WRITE_LOCK_TIMEOUT_MS: u32 = 3_000;
+/// Shared cross-process write lock guarding all mutating writes to `%APPDATA%\Draftr`.
+pub use crate::storage::DataWriteLock;
 /// Registered Win32 window message name broadcast to running Draftr windows after any write.
 pub const DATA_CHANGED_MESSAGE_NAME: &str = "DraftrDataChanged";
 
@@ -38,6 +38,9 @@ const DEFAULT_LIST_LIMIT: usize = 20;
 const MAX_LIST_LIMIT: usize = 100;
 const LOCAL_AI_AUTOMATION_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCAL_AI_MAX_TOKENS: u32 = 600;
+const LOCAL_AI_TRANSFORM_MAX_TOKENS: u32 = 2048;
+const MAX_TRANSFORM_INPUT_BYTES: usize = 64_000;
+const MAX_MEETING_TRANSCRIPT_CHARS: usize = 256_000;
 
 static PENDING_DEEPLINK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -132,123 +135,6 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// RAII guard holding the cross-process `DraftrDataWriteLock` (Win32 mutex / Unix `flock`).
-pub struct DataWriteLock {
-    #[cfg(windows)]
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    #[cfg(unix)]
-    _in_proc: std::sync::MutexGuard<'static, ()>,
-    #[cfg(unix)]
-    _file: std::fs::File,
-    #[cfg(not(any(windows, unix)))]
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-impl DataWriteLock {
-    /// Acquire cross-process write lock with a 3-second timeout.
-    pub fn acquire() -> Result<Self, String> {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::Foundation::{
-                CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-            };
-            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-
-            let name = to_wide_null(DATA_WRITE_LOCK_NAME);
-            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-            if handle.is_null() {
-                return Err("Could not open Draftr cross-process data write lock.".into());
-            }
-            let wait = unsafe { WaitForSingleObject(handle, DATA_WRITE_LOCK_TIMEOUT_MS) };
-            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-                Ok(Self { handle })
-            } else {
-                unsafe {
-                    CloseHandle(handle);
-                }
-                if wait == WAIT_TIMEOUT {
-                    Err(
-                        "Timed out waiting 3s for Draftr data write lock (Local\\DraftrDataWriteLock). Please retry."
-                            .into(),
-                    )
-                } else {
-                    Err(format!(
-                        "Failed to acquire Draftr data write lock (WaitForSingleObject status {wait})."
-                    ))
-                }
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-            let in_proc = LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let lock_path = storage::data_dir().join(".write.lock");
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)
-                .map_err(|e| format!("Could not open Draftr cross-process data write lock: {e}"))?;
-            let fd = file.as_raw_fd();
-            let deadline = std::time::Instant::now()
-                + Duration::from_millis(u64::from(DATA_WRITE_LOCK_TIMEOUT_MS));
-            loop {
-                let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-                if rc == 0 {
-                    return Ok(Self {
-                        _in_proc: in_proc,
-                        _file: file,
-                    });
-                }
-                let err = std::io::Error::last_os_error();
-                let raw = err.raw_os_error();
-                if raw == Some(libc::EINTR) {
-                    continue;
-                }
-                if raw != Some(libc::EWOULDBLOCK) && raw != Some(libc::EAGAIN) {
-                    return Err(format!("Failed to acquire Draftr data write lock: {err}"));
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err(
-                        "Timed out waiting 3s for Draftr data write lock (.write.lock). Please retry."
-                            .into(),
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
-        #[cfg(not(any(windows, unix)))]
-        {
-            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-            let guard = LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            Ok(Self { _guard: guard })
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for DataWriteLock {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::ReleaseMutex;
-        if !self.handle.is_null() {
-            unsafe {
-                ReleaseMutex(self.handle);
-                CloseHandle(self.handle);
-            }
-            self.handle = std::ptr::null_mut();
-        }
-    }
-}
-
 /// Returns the registered Win32 message ID for `"DraftrDataChanged"` (`0` on non-Windows).
 pub fn data_changed_window_message() -> u32 {
     #[cfg(windows)]
@@ -270,32 +156,19 @@ pub fn data_changed_window_message() -> u32 {
 pub fn notify_draftr_data_changed() {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowTextW, PostMessageW,
-        };
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
         let msg = data_changed_window_message();
         if msg == 0 {
             return;
         }
-
-        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let msg_id = lparam as u32;
-            let mut title = [0u16; 64];
-            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-            if len > 0 {
-                let text = String::from_utf16_lossy(&title[..len as usize]);
-                if text == "Draftr" || text == "Draftr Trial" {
-                    let _ = PostMessageW(hwnd, msg_id, 0, 0);
-                }
+        crate::storage::for_each_verified_draftr_gui_window(|hwnd| {
+            unsafe {
+                let _ = PostMessageW(hwnd as HWND, msg, 0, 0);
             }
-            1
-        }
-
-        unsafe {
-            EnumWindows(Some(enum_proc), msg as LPARAM);
-        }
+            true
+        });
     }
 }
 
@@ -308,14 +181,8 @@ fn ensure_dir(dir: &Path) -> Result<(), ToolError> {
         .map_err(|e| ToolError::Execution(format!("Could not create Draftr data directory: {e}")))
 }
 
-fn load_settings_in(dir: &Path) -> Settings {
-    let path = dir.join("settings.json");
-    match std::fs::read_to_string(&path) {
-        Ok(raw) if !raw.trim().is_empty() => {
-            serde_json::from_str::<Settings>(&raw).unwrap_or_default()
-        }
-        _ => Settings::default(),
-    }
+fn load_settings_in(dir: &Path) -> Result<Settings, ToolError> {
+    storage::load_settings_from_strict(&dir.join("settings.json")).map_err(ToolError::Execution)
 }
 
 fn save_settings_in(dir: &Path, settings: &Settings) -> Result<(), ToolError> {
@@ -326,24 +193,13 @@ fn save_settings_in(dir: &Path, settings: &Settings) -> Result<(), ToolError> {
         .map_err(|e| ToolError::Execution(format!("Failed to save settings.json: {e}")))
 }
 
-fn read_jsonl_file(path: &Path) -> Vec<HistoryEntry> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    bytes
-        .split(|b| *b == b'\n')
-        .filter_map(|row| serde_json::from_slice::<HistoryEntry>(row).ok())
-        .collect()
+fn load_history_in(dir: &Path) -> Result<Vec<HistoryEntry>, ToolError> {
+    let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
+    Ok(storage::load_history_from(dir))
 }
 
-fn load_history_in(dir: &Path) -> Vec<HistoryEntry> {
-    let mut rows = read_jsonl_file(&dir.join("history.1.jsonl"));
-    rows.extend(read_jsonl_file(&dir.join("history.jsonl")));
-    rows
-}
-
-fn load_meetings_in(dir: &Path) -> Vec<MeetingNote> {
-    meeting::load_meetings_from(&dir.join("meetings.json"))
+fn load_meetings_in(dir: &Path) -> Result<Vec<MeetingNote>, ToolError> {
+    meeting::load_meetings_from_strict(&dir.join("meetings.json")).map_err(ToolError::Execution)
 }
 
 fn save_meetings_in(dir: &Path, notes: &[MeetingNote]) -> Result<(), ToolError> {
@@ -352,12 +208,13 @@ fn save_meetings_in(dir: &Path, notes: &[MeetingNote]) -> Result<(), ToolError> 
         .map_err(|e| ToolError::Execution(format!("Failed to save meetings.json: {e}")))
 }
 
-fn load_folders_in(dir: &Path) -> FolderStore {
-    scratchpad::load_folders_from(&dir.join("folders.json"))
+fn load_folders_in(dir: &Path) -> Result<FolderStore, ToolError> {
+    scratchpad::load_folders_from_strict(&dir.join("folders.json")).map_err(ToolError::Execution)
 }
 
-fn load_scratchpad_in(dir: &Path) -> ScratchpadStore {
-    scratchpad::load_scratchpad_from(&dir.join("scratchpad.json"))
+fn load_scratchpad_in(dir: &Path) -> Result<ScratchpadStore, ToolError> {
+    scratchpad::load_scratchpad_from_strict(&dir.join("scratchpad.json"))
+        .map_err(ToolError::Execution)
 }
 
 fn save_scratchpad_in(dir: &Path, store: &ScratchpadStore) -> Result<(), ToolError> {
@@ -366,8 +223,8 @@ fn save_scratchpad_in(dir: &Path, store: &ScratchpadStore) -> Result<(), ToolErr
         .map_err(|e| ToolError::Execution(format!("Failed to save scratchpad.json: {e}")))
 }
 
-fn load_tasks_in(dir: &Path) -> TaskStore {
-    tasks::load_tasks_from(&dir.join("tasks.json"))
+fn load_tasks_in(dir: &Path) -> Result<TaskStore, ToolError> {
+    tasks::load_tasks_from_strict(&dir.join("tasks.json")).map_err(ToolError::Execution)
 }
 
 fn save_tasks_in(dir: &Path, store: &TaskStore) -> Result<(), ToolError> {
@@ -376,12 +233,8 @@ fn save_tasks_in(dir: &Path, store: &TaskStore) -> Result<(), ToolError> {
         .map_err(|e| ToolError::Execution(format!("Failed to save tasks.json: {e}")))
 }
 
-fn load_dictionary_in(dir: &Path) -> dictionary::DictionaryStore {
-    let path = dir.join("dictionary.json");
-    match std::fs::read_to_string(&path) {
-        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
-        _ => dictionary::DictionaryStore::default(),
-    }
+fn load_dictionary_in(dir: &Path) -> Result<dictionary::DictionaryStore, ToolError> {
+    dictionary::load_from_strict(&dir.join("dictionary.json")).map_err(ToolError::Execution)
 }
 
 fn save_dictionary_in(dir: &Path, store: &dictionary::DictionaryStore) -> Result<(), ToolError> {
@@ -390,14 +243,15 @@ fn save_dictionary_in(dir: &Path, store: &dictionary::DictionaryStore) -> Result
         .map_err(|e| ToolError::Execution(format!("Failed to save dictionary.json: {e}")))
 }
 
-fn load_transforms_in(dir: &Path) -> transforms::TransformStore {
-    transforms::load_transforms_from(&dir.join("transforms.json"))
+fn load_transforms_in(dir: &Path) -> Result<transforms::TransformStore, ToolError> {
+    transforms::load_transforms_from_strict(&dir.join("transforms.json"))
+        .map_err(ToolError::Execution)
 }
 
 fn require_writes_allowed(ctx: &AutomationContext) -> Result<(), ToolError> {
     let allowed = match ctx.allow_writes_override {
         Some(v) => v,
-        None => load_settings_in(&ctx.data_dir).mcp_allow_writes,
+        None => load_settings_in(&ctx.data_dir)?.mcp_allow_writes,
     };
     if allowed {
         Ok(())
@@ -414,44 +268,77 @@ fn maybe_notify_gui(ctx: &AutomationContext) {
     }
 }
 
-fn effective_ollama_url(settings: &Settings) -> &str {
-    if matches!(settings.local_ai_backend, LocalAiBackend::BuiltIn) {
-        ""
-    } else {
-        settings.ollama_url.as_str()
+fn try_local_ai_chat_with_limit(
+    ctx: &AutomationContext,
+    settings: &Settings,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<Option<String>, String> {
+    // Protect the 8 GB GPU: when the Draftr GUI is already running, never spawn a duplicate
+    // Built-in `llama-server.exe` from the separate `Draftr.exe mcp` process.
+    let mut effective_settings = settings.clone();
+    if ctx.caller_source == "mcp" && storage::is_gui_single_instance_running() {
+        match effective_settings.local_ai_backend {
+            LocalAiBackend::BuiltIn => {
+                return Err(
+                    "Built-in local AI is reserved for the running Draftr window to protect GPU VRAM — using instant offline mode.".into(),
+                );
+            }
+            LocalAiBackend::Auto => {
+                effective_settings.local_ai_backend = LocalAiBackend::Ollama;
+            }
+            LocalAiBackend::Ollama => {}
+        }
+    }
+    let resolved = cleanup::resolve_local_endpoint_for_settings(&effective_settings, None);
+    match resolved {
+        cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => Err(reason),
+        #[allow(unreachable_patterns)]
+        _ => {
+            let raw = cleanup::run_resolved_local_chat(
+                &resolved,
+                system,
+                user,
+                LOCAL_AI_AUTOMATION_TIMEOUT,
+                max_tokens,
+                None,
+                true,
+                None,
+                None,
+            )?;
+            let cleaned = raw.trim().to_owned();
+            if cleaned.is_empty() {
+                Err("the model returned an empty response".into())
+            } else {
+                Ok(Some(cleaned))
+            }
+        }
     }
 }
 
-fn try_local_ai_chat(settings: &Settings, system: &str, user: &str) -> Option<String> {
-    let prefer_builtin = !matches!(settings.local_ai_backend, LocalAiBackend::Ollama);
-    let model_id = if prefer_builtin {
-        settings.local_ai_model_id.as_str()
-    } else {
-        settings.local_model.as_str()
-    };
-    let resolved = cleanup::resolve_local_endpoint(
-        prefer_builtin,
-        effective_ollama_url(settings),
-        model_id,
-        settings.local_ai_idle_unload_secs,
-    );
-    match resolved {
-        cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. } => None,
-        _ => cleanup::run_resolved_local_chat(
-            &resolved,
-            system,
-            user,
-            LOCAL_AI_AUTOMATION_TIMEOUT,
-            LOCAL_AI_MAX_TOKENS,
-            None,
-            false,
-            None,
-            None,
-        )
+fn try_local_ai_chat(
+    ctx: &AutomationContext,
+    settings: &Settings,
+    system: &str,
+    user: &str,
+) -> Option<String> {
+    try_local_ai_chat_with_limit(ctx, settings, system, user, LOCAL_AI_MAX_TOKENS)
         .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty()),
+        .flatten()
+}
+
+fn merge_automation_vocab(base_vocab: &str, entries: &[dictionary::DictionaryEntry]) -> String {
+    let mut words = storage::vocab_words(base_vocab);
+    let mut seen: std::collections::HashSet<String> =
+        words.iter().map(|w| w.to_lowercase()).collect();
+    for e in entries {
+        let right = e.right.trim();
+        if !right.is_empty() && seen.insert(right.to_lowercase()) {
+            words.push(right.to_owned());
+        }
     }
+    words.join(", ")
 }
 
 // ---------------------------------------------------------------------------
@@ -527,7 +414,7 @@ pub fn mcp_tools_list() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "status": {"type": "string", "enum": ["open", "done", "all"]},
-                    "source": {"type": "string", "enum": ["all", "manual", "meeting", "scratch"]},
+                    "source": {"type": "string", "enum": ["all", "manual", "meeting", "meetings", "scratch", "scratchpad"]},
                     "query": {"type": "string"}
                 }
             }
@@ -597,7 +484,7 @@ pub fn mcp_tools_list() -> Vec<Value> {
                     "trigger": {"type": "string"},
                     "expansion": {"type": "string"},
                     "category": {"type": "string"},
-                    "format": {"type": "string", "enum": ["plain", "markdown", "rich_html"]},
+                    "format": {"type": "string", "enum": ["plain", "markdown"]},
                     "recipe_id": {"type": "string"},
                     "text": {"type": "string"}
                 },
@@ -701,15 +588,52 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 fn resolve_folder_id(folders: &FolderStore, folder_query: &str) -> String {
     let q = folder_query.trim();
+    let q_lower = q.to_lowercase();
     if let Some(f) = folders
         .folders
         .iter()
-        .find(|f| f.id.eq_ignore_ascii_case(q) || f.name.eq_ignore_ascii_case(q))
+        .find(|f| f.id.eq_ignore_ascii_case(q) || f.name.trim().to_lowercase() == q_lower)
     {
         f.id.clone()
     } else {
         q.to_owned()
     }
+}
+
+fn resolve_folder_id_for_scope(
+    folders: &FolderStore,
+    folder_query: &str,
+    scope: scratchpad::FolderScope,
+) -> Result<String, ToolError> {
+    let q = folder_query.trim();
+    if q.is_empty() || q == scratchpad::PINNED_FOLDER_SENTINEL {
+        return Err(ToolError::InvalidParams(format!(
+            "Invalid folder_id '{q}'."
+        )));
+    }
+    let q_lower = q.to_lowercase();
+    if let Some(f) = folders
+        .folders
+        .iter()
+        .find(|f| {
+            f.scope.matches(scope)
+                && (f.id.eq_ignore_ascii_case(q) || f.name.trim().to_lowercase() == q_lower)
+        })
+    {
+        return Ok(f.id.clone());
+    }
+    if folders
+        .folders
+        .iter()
+        .any(|f| f.id.eq_ignore_ascii_case(q) || f.name.trim().to_lowercase() == q_lower)
+    {
+        return Err(ToolError::InvalidParams(format!(
+            "Folder '{q}' is not available in Scratchpad."
+        )));
+    }
+    Err(ToolError::InvalidParams(format!(
+        "Folder '{q}' not found."
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -720,28 +644,36 @@ fn tool_search_dictations(ctx: &AutomationContext, args: &Value) -> Result<Value
     let query = opt_str(args, "query")?.unwrap_or("").trim();
     let app_filter = opt_str(args, "app")?.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let days = opt_u64(args, "days")?;
-    let limit = opt_u64(args, "limit")?
+    if days == Some(0) {
+        return Err(ToolError::InvalidParams(
+            "Parameter 'days' must be at least 1.".into(),
+        ));
+    }
+    let raw_limit = opt_u64(args, "limit")?;
+    if raw_limit == Some(0) {
+        return Err(ToolError::InvalidParams(
+            "Parameter 'limit' must be at least 1.".into(),
+        ));
+    }
+    let limit = raw_limit
         .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT))
         .unwrap_or(DEFAULT_LIST_LIMIT);
 
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens = storage::query_tokens(query);
 
     let now_unix = storage::now_unix();
-    let cutoff_unix = days
-        .filter(|&d| d > 0)
-        .map(|d| now_unix.saturating_sub(d.saturating_mul(86_400)));
+    let cutoff_unix = days.map(|d| now_unix.saturating_sub(d.saturating_mul(86_400)));
 
-    let history = load_history_in(&ctx.data_dir);
+    let history = load_history_in(&ctx.data_dir)?;
     let mut matches: Vec<&HistoryEntry> = history
         .iter()
         .rev()
         .filter(|entry| {
+            if entry.is_non_dictation() {
+                return false;
+            }
             if let Some(cutoff) = cutoff_unix {
-                if entry.unix > 0 && entry.unix < cutoff {
+                if entry.unix == 0 || entry.unix < cutoff {
                     return false;
                 }
             }
@@ -803,8 +735,8 @@ fn tool_search_dictations(ctx: &AutomationContext, args: &Value) -> Result<Value
 
 fn tool_get_last_dictation(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
     let want_raw = opt_bool(args, "raw", false)?;
-    let history = load_history_in(&ctx.data_dir);
-    let Some(last) = history.last() else {
+    let history = load_history_in(&ctx.data_dir)?;
+    let Some(last) = history.iter().rev().find(|e| !e.is_non_dictation()) else {
         return Ok(json!({
             "found": false,
             "entry": Value::Null,
@@ -845,19 +777,21 @@ fn tool_get_last_dictation(ctx: &AutomationContext, args: &Value) -> Result<Valu
 fn tool_list_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
     let folder_param = opt_str(args, "folder")?.map(str::trim).filter(|s| !s.is_empty());
     let query = opt_str(args, "query")?.unwrap_or("").trim();
-    let limit = opt_u64(args, "limit")?
+    let raw_limit = opt_u64(args, "limit")?;
+    if raw_limit == Some(0) {
+        return Err(ToolError::InvalidParams(
+            "Parameter 'limit' must be at least 1.".into(),
+        ));
+    }
+    let limit = raw_limit
         .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT))
         .unwrap_or(DEFAULT_LIST_LIMIT);
 
-    let folders = load_folders_in(&ctx.data_dir);
+    let folders = load_folders_in(&ctx.data_dir)?;
     let resolved_folder = folder_param.map(|f| resolve_folder_id(&folders, f));
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens = storage::query_tokens(query);
 
-    let meetings = load_meetings_in(&ctx.data_dir);
+    let meetings = load_meetings_in(&ctx.data_dir)?;
     let mut filtered: Vec<&MeetingNote> = meetings
         .iter()
         .filter(|m| {
@@ -916,6 +850,7 @@ fn tool_list_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, To
                 "folder_id": m.folder_id,
                 "folder_name": folder_name,
                 "template_id": m.template_id,
+                "incomplete": m.incomplete,
                 "summary_snippet": truncate_chars(&m.summary, 220),
                 "action_items_count": m.action_items.len(),
                 "open_action_items_count": open_actions,
@@ -938,9 +873,9 @@ fn tool_get_meeting(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
     let id = req_u64(args, "id")?;
     let include_transcript = opt_bool(args, "include_transcript", false)?;
 
-    let meetings = load_meetings_in(&ctx.data_dir);
-    let folders = load_folders_in(&ctx.data_dir);
-    let task_store = load_tasks_in(&ctx.data_dir);
+    let meetings = load_meetings_in(&ctx.data_dir)?;
+    let folders = load_folders_in(&ctx.data_dir)?;
+    let task_store = load_tasks_in(&ctx.data_dir)?;
 
     let note = meetings
         .iter()
@@ -981,6 +916,7 @@ fn tool_get_meeting(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
         "folder_id": note.folder_id,
         "folder_name": folder_name,
         "template_id": note.template_id,
+        "incomplete": note.incomplete,
         "summary": note.summary,
         "my_notes": note.my_notes,
         "action_items": action_items,
@@ -1000,8 +936,24 @@ fn tool_get_meeting(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
         } else {
             note.transcript.clone()
         };
+        let total_chars = formatted_transcript.chars().count();
+        let (capped_transcript, was_truncated) = if total_chars > MAX_MEETING_TRANSCRIPT_CHARS {
+            (
+                formatted_transcript
+                    .chars()
+                    .take(MAX_MEETING_TRANSCRIPT_CHARS)
+                    .collect::<String>(),
+                true,
+            )
+        } else {
+            (formatted_transcript, false)
+        };
         if let Some(map) = obj.as_object_mut() {
-            map.insert("transcript".into(), Value::String(formatted_transcript));
+            map.insert("transcript".into(), Value::String(capped_transcript));
+            if was_truncated {
+                map.insert("transcript_truncated".into(), Value::Bool(true));
+                map.insert("total_transcript_chars".into(), json!(total_chars));
+            }
         }
     }
 
@@ -1016,7 +968,7 @@ fn tool_ask_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
     let question = req_str(args, "question")?.trim();
     let meeting_id = opt_u64(args, "id")?;
 
-    let meetings = load_meetings_in(&ctx.data_dir);
+    let meetings = load_meetings_in(&ctx.data_dir)?;
     let scoped: Vec<MeetingNote> = if let Some(id) = meeting_id {
         let note = meetings
             .into_iter()
@@ -1034,9 +986,9 @@ fn tool_ask_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             "extractive",
         )
     } else if ctx.allow_local_llm {
-        let settings = load_settings_in(&ctx.data_dir);
+        let settings = load_settings_in(&ctx.data_dir)?;
         let qa = meeting_qa::build_qa_prompt(question, &passages);
-        if let Some(synth) = try_local_ai_chat(&settings, &qa.system, &qa.user) {
+        if let Some(synth) = try_local_ai_chat(ctx, &settings, &qa.system, &qa.user) {
             (synth, "local_llm")
         } else {
             (
@@ -1061,6 +1013,18 @@ fn tool_ask_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         })
         .collect();
 
+    let review_notice = meeting_qa::qa_review_notice(&passages).or_else(|| {
+        if passages.is_empty() && scoped.len() == 1 {
+            let note = &scoped[0];
+            meeting_qa::review_notice_for_flags(
+                note.incomplete,
+                meeting_qa::note_has_unreviewed_remote_speakers(note),
+            )
+        } else {
+            None
+        }
+    });
+
     let passage_rows: Vec<Value> = passages
         .iter()
         .map(|p| {
@@ -1072,6 +1036,8 @@ fn tool_ask_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
                 "speaker": p.speaker,
                 "score": p.score,
                 "text": p.text,
+                "incomplete": p.incomplete,
+                "unreviewed_speakers": p.unreviewed_speakers,
             })
         })
         .collect();
@@ -1081,6 +1047,7 @@ fn tool_ask_meetings(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         "scope_meeting_id": meeting_id,
         "mode": mode,
         "answer": answer,
+        "review_notice": review_notice,
         "citations": citations,
         "passages": passage_rows,
     }))
@@ -1109,19 +1076,15 @@ fn tool_list_tasks(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
         )));
     }
 
-    let task_store = load_tasks_in(&ctx.data_dir);
-    let scratch = load_scratchpad_in(&ctx.data_dir);
-    let meetings = load_meetings_in(&ctx.data_dir);
+    let task_store = load_tasks_in(&ctx.data_dir)?;
+    let scratch = load_scratchpad_in(&ctx.data_dir)?;
+    let meetings = load_meetings_in(&ctx.data_dir)?;
 
     let all_tasks = tasks::aggregate_tasks(&task_store, &scratch.notes, &meetings);
     let open_count = tasks::count_open_tasks(&all_tasks);
     let total_count = all_tasks.len();
 
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens = storage::query_tokens(query);
 
     let filtered: Vec<&tasks::UnifiedTask> = all_tasks
         .iter()
@@ -1208,7 +1171,8 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
             let priority = parse_priority(opt_str(args, "priority")?)?;
             let due_date = opt_str(args, "due_date")?.map(ToOwned::to_owned);
 
-            let mut store = load_tasks_in(&ctx.data_dir);
+            let mut store = tasks::load_tasks_from_strict(&ctx.data_dir.join("tasks.json"))
+                .map_err(ToolError::Execution)?;
             let added = store
                 .add_task(text, priority, due_date, now_unix)
                 .map_err(ToolError::InvalidParams)?
@@ -1230,9 +1194,9 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
                 task_key.to_owned()
             };
 
-            let mut store = load_tasks_in(&ctx.data_dir);
-            let mut scratch = load_scratchpad_in(&ctx.data_dir);
-            let mut meetings = load_meetings_in(&ctx.data_dir);
+            let mut store = load_tasks_in(&ctx.data_dir)?;
+            let mut scratch = load_scratchpad_in(&ctx.data_dir)?;
+            let mut meetings = load_meetings_in(&ctx.data_dir)?;
 
             let new_done = tasks::toggle_task_by_key(
                 &normalized_key,
@@ -1280,9 +1244,9 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
                 .filter(|s| !s.is_empty());
             let query = opt_str(args, "query")?.unwrap_or("").trim();
 
-            let folders = load_folders_in(&ctx.data_dir);
+            let folders = load_folders_in(&ctx.data_dir)?;
             let resolved_folder = folder_param.map(|f| resolve_folder_id(&folders, f));
-            let store = load_scratchpad_in(&ctx.data_dir);
+            let store = load_scratchpad_in(&ctx.data_dir)?;
             let notes = store.sorted_notes(resolved_folder.as_deref(), query);
 
             let rows: Vec<Value> = notes
@@ -1303,6 +1267,7 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
                         "source": n.source,
                         "created_unix": n.created_unix,
                         "updated_unix": n.updated_unix,
+                        "incomplete": n.incomplete,
                         "preview": truncate_chars(&n.body, 180),
                         "checklist_count": checklist.len(),
                     })
@@ -1317,8 +1282,8 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
         }
         "get" => {
             let id = req_u64(args, "id")?;
-            let store = load_scratchpad_in(&ctx.data_dir);
-            let folders = load_folders_in(&ctx.data_dir);
+            let store = load_scratchpad_in(&ctx.data_dir)?;
+            let folders = load_folders_in(&ctx.data_dir)?;
             let note = store
                 .get(id)
                 .ok_or_else(|| ToolError::Execution(format!("Scratchpad note #{id} not found.")))?;
@@ -1332,6 +1297,7 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
                 "action": "get",
                 "id": note.id,
                 "title": note.title,
+                "incomplete": note.incomplete,
                 "body": note.body,
                 "folder_id": note.folder_id,
                 "folder_name": folder_name,
@@ -1356,13 +1322,24 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
                 .filter(|s| !s.is_empty());
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
-            let folders = load_folders_in(&ctx.data_dir);
-            let folder_id = folder_param.map(|f| resolve_folder_id(&folders, f));
+            let folders = scratchpad::load_folders_from_strict(&ctx.data_dir.join("folders.json"))
+                .map_err(ToolError::Execution)?;
+            let folder_id = match folder_param {
+                Some(f) => Some(resolve_folder_id_for_scope(
+                    &folders,
+                    f,
+                    scratchpad::FolderScope::Scratchpad,
+                )?),
+                None => None,
+            };
             let now_unix = storage::now_unix();
 
-            let mut store = load_scratchpad_in(&ctx.data_dir);
+            let mut store =
+                scratchpad::load_scratchpad_from_strict(&ctx.data_dir.join("scratchpad.json"))
+                    .map_err(ToolError::Execution)?;
             let note = store
-                .create_note(title, body, folder_id, &ctx.caller_source, now_unix)
+                .try_create_note(title, body, folder_id, &ctx.caller_source, now_unix)
+                .map_err(ToolError::InvalidParams)?
                 .clone();
             save_scratchpad_in(&ctx.data_dir, &store)?;
             maybe_notify_gui(ctx);
@@ -1385,36 +1362,145 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
 
 fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
     let days = opt_u64(args, "days")?;
+    if days == Some(0) {
+        return Err(ToolError::InvalidParams(
+            "Parameter 'days' must be at least 1.".into(),
+        ));
+    }
     let include_profile = opt_bool(args, "include_profile", false)?;
 
     let (now_when, now_unix) = storage::now_stamp();
-    let all_history = load_history_in(&ctx.data_dir);
-    let cutoff_unix = days
-        .filter(|&d| d > 0)
-        .map(|d| now_unix.saturating_sub(d.saturating_mul(86_400)));
+    let all_history = load_history_in(&ctx.data_dir)?;
+    let window_days = days.map(|d| d.min(u64::from(u32::MAX)) as u32);
 
-    let scoped_history: Vec<HistoryEntry> = match cutoff_unix {
-        Some(cutoff) => all_history
-            .into_iter()
-            .filter(|e| e.unix == 0 || e.unix >= cutoff)
-            .collect(),
-        None => all_history,
-    };
-
-    let meetings = load_meetings_in(&ctx.data_dir);
-    let dict = load_dictionary_in(&ctx.data_dir);
+    let settings = load_settings_in(&ctx.data_dir)?;
+    let meetings = load_meetings_in(&ctx.data_dir)?;
+    let dict = load_dictionary_in(&ctx.data_dir)?;
     let total_dict_hits: u64 = dict.entries.iter().map(|e| u64::from(e.hits)).sum();
     let fixes_override = FixesOverride {
         per_entry: Vec::new(),
         total_dictionary_hits: total_dict_hits,
     };
 
-    let snap = insights::compute_insights(
-        &scoped_history,
-        MeetingStats::from_notes(&meetings),
+    let is_live_data_dir = storage::normalized_paths_equal(&ctx.data_dir, &storage::data_dir());
+    let local_root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Draftr");
+    let speech_dir = ctx.data_dir.join("models").join("speech");
+    let llm_dir = if is_live_data_dir && !cfg!(target_os = "macos") {
+        local_root.join("models").join("llm")
+    } else {
+        ctx.data_dir.join("models").join("llm")
+    };
+    let whisper_rt = ctx.data_dir.join("runtimes").join("whisper-cpp");
+    let llama_rt = if is_live_data_dir && !cfg!(target_os = "macos") {
+        local_root.join("runtimes").join("llama-cpp")
+    } else {
+        ctx.data_dir.join("runtimes").join("llama-cpp")
+    };
+    let active_speech_label = match settings.speech_engine {
+        storage::SpeechChoice::WhisperCli => {
+            let file = Path::new(&settings.whisper_model)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if file.is_empty() {
+                "Whisper".into()
+            } else {
+                file.to_owned()
+            }
+        }
+        storage::SpeechChoice::Transcribe => "Parakeet Unified English 0.6B".into(),
+        storage::SpeechChoice::AppleSpeech => "Apple SpeechAnalyzer".into(),
+        storage::SpeechChoice::Qwen3Asr => "Qwen3-ASR 0.6B".into(),
+        storage::SpeechChoice::Auto => {
+            if !settings.whisper_model.trim().is_empty()
+                && Path::new(settings.whisper_model.trim()).is_file()
+            {
+                Path::new(settings.whisper_model.trim())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Whisper")
+                    .to_owned()
+            } else if cfg!(target_os = "macos") {
+                "Apple SpeechAnalyzer".into()
+            } else {
+                "Parakeet Unified English 0.6B".into()
+            }
+        }
+    };
+    let active_local_ai_label = match settings.local_ai_backend {
+        LocalAiBackend::Ollama => {
+            let m = settings.local_model.trim();
+            (!m.is_empty()).then(|| m.to_owned())
+        }
+        LocalAiBackend::BuiltIn | LocalAiBackend::Auto => {
+            let id = settings.local_ai_model_id.trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        }
+    };
+    let parakeet_file = if is_live_data_dir {
+        Some(storage::effective_speech_model(&settings.speech_model))
+    } else {
+        None
+    };
+    let mut speech_paths: Vec<&Path> = vec![speech_dir.as_path()];
+    if let Some(ref pf) = parakeet_file {
+        if pf.is_file() {
+            speech_paths.push(pf.as_path());
+        }
+    }
+    let mut model_storage = measure_local_model_storage_in_dirs(
+        &speech_paths,
+        &[llm_dir.as_path()],
+        &[whisper_rt.as_path(), llama_rt.as_path()],
+        active_speech_label,
+        active_local_ai_label,
+    );
+    if is_live_data_dir {
+        let transcribe_dir = storage::effective_transcribe_dir(&settings.transcribe_dir);
+        if transcribe_dir != whisper_rt && transcribe_dir != llama_rt {
+            let mut extra_rt = 0u64;
+            if let Ok(entries) = std::fs::read_dir(&transcribe_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name == "transcribe.dll"
+                        || (name.starts_with("ggml") && name.ends_with(".dll"))
+                    {
+                        if let Ok(meta) = entry.metadata() {
+                            if meta.is_file() {
+                                extra_rt = extra_rt.saturating_add(meta.len());
+                            }
+                        }
+                    }
+                }
+            }
+            model_storage.runtime_bytes = model_storage.runtime_bytes.saturating_add(extra_rt);
+            model_storage.total_bytes = model_storage
+                .speech_bytes
+                .saturating_add(model_storage.local_ai_bytes)
+                .saturating_add(model_storage.runtime_bytes);
+        }
+    }
+
+    let snap = insights::compute_insights_with_options(
+        &all_history,
+        MeetingStats::from_notes_now_in_window(&meetings, &now_when, now_unix, window_days),
         Some(&fixes_override),
         &now_when,
         now_unix,
+        InsightsComputeOptions {
+            category_filter: None,
+            window_days,
+            dictionary: &dict.entries,
+            snippets: &settings.snippets,
+            dismissed_vocab: &settings.vocab_dismissed,
+            known_vocab: &settings.vocab,
+            suggestions: &dict.suggestions,
+            model_storage,
+            include_vocabulary: true,
+        },
     );
 
     let active_heatmap_days: Vec<Value> = snap
@@ -1443,6 +1529,7 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         "current_streak_days": snap.current_streak_days,
         "longest_streak_days": snap.longest_streak_days,
         "active_days_last_30": snap.active_days_last_30,
+        "active_days_in_window": snap.active_days_in_window,
         "total_apps_used": snap.total_apps_used,
         "words_corrected": snap.words_corrected,
         "dictionary_fixes": snap.dictionary_fixes,
@@ -1450,6 +1537,13 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         "meeting_minutes": (snap.meeting_minutes * 10.0).round() / 10.0,
         "app_categories": snap.app_categories,
         "active_heatmap_days": active_heatmap_days,
+        "avg_processing_secs": snap.deltas.avg_processing_secs,
+        "clean_rate_pct": snap.deltas.clean_rate_pct,
+        "enabled_snippets_count": snap.enabled_snippets_count,
+        "model_storage": snap.model_storage,
+        "daily_30d": snap.daily_30d,
+        "deltas": snap.deltas,
+        "vocabulary": snap.vocabulary,
     });
 
     if include_profile {
@@ -1458,10 +1552,13 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             .iter()
             .map(|e| (e.wrong.clone(), e.right.clone(), e.hits))
             .collect();
-        let profile = voice_profile::compute_voice_profile(&scoped_history, &dict_pairs);
+        let profile =
+            voice_profile::compute_voice_profile_at(&all_history, &dict_pairs, &now_when, now_unix);
         let cache =
             voice_profile::load_cache_from(&ctx.data_dir.join("voice-profile-cache.json"));
-        let cached_narrative = if cache.narrative.trim().is_empty() {
+        let archetype_matches =
+            cache.archetype_id.is_empty() || cache.archetype_id == profile.archetype.id();
+        let cached_narrative = if cache.narrative.trim().is_empty() || !archetype_matches {
             Value::Null
         } else {
             Value::String(cache.narrative)
@@ -1500,7 +1597,7 @@ fn parse_snippet_format(raw: Option<&str>) -> Result<SnippetFormat, ToolError> {
         Some("markdown") | Some("md") => Ok(SnippetFormat::Markdown),
         Some("rich_html") | Some("rich-html") | Some("html") => Ok(SnippetFormat::RichHtml),
         Some(other) => Err(ToolError::InvalidParams(format!(
-            "Invalid snippet format '{other}' (expected plain, markdown, or rich_html)."
+            "Invalid snippet format '{other}' (expected plain or markdown)."
         ))),
     }
 }
@@ -1509,7 +1606,7 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
     let action = req_str(args, "action")?.trim().to_ascii_lowercase();
     match action.as_str() {
         "list_dict" => {
-            let store = load_dictionary_in(&ctx.data_dir);
+            let store = load_dictionary_in(&ctx.data_dir)?;
             Ok(json!({
                 "action": "list_dict",
                 "count": store.entries.len(),
@@ -1524,12 +1621,32 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             let case_sensitive = opt_bool(args, "case_sensitive", false)?;
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
-            let mut store = load_dictionary_in(&ctx.data_dir);
+            let settings_path = ctx.data_dir.join("settings.json");
+            let settings_existed = settings_path.exists();
+            let mut store = dictionary::load_from_strict(&ctx.data_dir.join("dictionary.json"))
+                .map_err(ToolError::Execution)?;
+            let mut settings = storage::load_settings_from_strict(&settings_path)
+                .map_err(ToolError::Execution)?;
+            if !settings_existed {
+                settings.pending_first_gui_launch = true;
+            }
+            if !store.migrated_vocab {
+                dictionary::migrate_from_vocab_csv(&mut store, &settings.vocab);
+            }
             let id = store
                 .add_entry(wrong, right, case_sensitive, DictSource::Manual)
                 .map_err(ToolError::InvalidParams)?;
             let entry = store.entries.iter().find(|e| e.id == id).cloned();
             save_dictionary_in(&ctx.data_dir, &store)?;
+            settings.vocab = store.to_vocab_csv_clamped(crate::storage::MAX_VOCAB_BYTES);
+            if !settings
+                .checklist_completed
+                .iter()
+                .any(|item| item == "dict_or_snippet")
+            {
+                settings.checklist_completed.push("dict_or_snippet".into());
+            }
+            save_settings_in(&ctx.data_dir, &settings)?;
             maybe_notify_gui(ctx);
 
             Ok(json!({
@@ -1539,7 +1656,7 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             }))
         }
         "list_snippets" => {
-            let settings = load_settings_in(&ctx.data_dir);
+            let settings = load_settings_in(&ctx.data_dir)?;
             Ok(json!({
                 "action": "list_snippets",
                 "count": settings.snippets.len(),
@@ -1550,33 +1667,38 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             require_writes_allowed(ctx)?;
             let trigger = req_str(args, "trigger")?;
             let expansion = req_str(args, "expansion")?;
-            let category = opt_str(args, "category")?.unwrap_or("").trim().to_owned();
+            let category = opt_str(args, "category")?.unwrap_or("");
             let format = parse_snippet_format(opt_str(args, "format")?)?;
 
-            let mut snippet = snippets::validate_snippet(trigger, expansion)
+            let _ = snippets::validate_snippet(trigger, expansion)
                 .map_err(ToolError::InvalidParams)?;
-            snippet.category = category;
-            snippet.format = format;
+            let _ = snippets::validate_snippet_category(category)
+                .map_err(ToolError::InvalidParams)?;
 
             let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
-            let mut settings = load_settings_in(&ctx.data_dir);
-            if settings
-                .snippets
+            let settings_path = ctx.data_dir.join("settings.json");
+            let settings_existed = settings_path.exists();
+            let mut settings = storage::load_settings_from_strict(&settings_path)
+                .map_err(ToolError::Execution)?;
+            if !settings_existed {
+                settings.pending_first_gui_launch = true;
+            }
+            snippets::add_snippet(
+                &mut settings.snippets,
+                trigger,
+                expansion,
+                category,
+                format,
+            )
+            .map_err(ToolError::Execution)?;
+            let snippet = settings.snippets.last().cloned();
+            if !settings
+                .checklist_completed
                 .iter()
-                .any(|existing| snippets::triggers_equal(&existing.trigger, &snippet.trigger))
+                .any(|item| item == "dict_or_snippet")
             {
-                return Err(ToolError::Execution(format!(
-                    "A snippet with trigger '{}' already exists.",
-                    snippet.trigger
-                )));
+                settings.checklist_completed.push("dict_or_snippet".into());
             }
-            if settings.snippets.len() >= snippets::MAX_SNIPPETS {
-                return Err(ToolError::Execution(format!(
-                    "You can save up to {} snippets.",
-                    snippets::MAX_SNIPPETS
-                )));
-            }
-            settings.snippets.push(snippet.clone());
             save_settings_in(&ctx.data_dir, &settings)?;
             maybe_notify_gui(ctx);
 
@@ -1586,7 +1708,7 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             }))
         }
         "list_transforms" => {
-            let store = load_transforms_in(&ctx.data_dir);
+            let store = load_transforms_in(&ctx.data_dir)?;
             let rows: Vec<Value> = store
                 .recipes
                 .iter()
@@ -1620,8 +1742,13 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                     )
                 })?;
             let text = req_str(args, "text")?;
+            if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+                return Err(ToolError::InvalidParams(format!(
+                    "Parameter 'text' exceeds the {MAX_TRANSFORM_INPUT_BYTES}-byte limit."
+                )));
+            }
 
-            let store = load_transforms_in(&ctx.data_dir);
+            let store = load_transforms_in(&ctx.data_dir)?;
             let recipe = store
                 .recipes
                 .iter()
@@ -1632,20 +1759,38 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                     ToolError::Execution(format!("Transform recipe '{recipe_ref}' not found."))
                 })?;
 
-            let settings = load_settings_in(&ctx.data_dir);
+            let settings = load_settings_in(&ctx.data_dir)?;
+            let dict = load_dictionary_in(&ctx.data_dir)?;
+            let effective_vocab = merge_automation_vocab(&settings.vocab, &dict.entries);
             let result = if ctx.allow_local_llm {
                 let (sys, usr) = transforms::build_transform_prompt(recipe, text);
-                if let Some(output) = try_local_ai_chat(&settings, &sys, &usr) {
-                    transforms::TransformResult {
+                match try_local_ai_chat_with_limit(
+                    ctx,
+                    &settings,
+                    &sys,
+                    &usr,
+                    LOCAL_AI_TRANSFORM_MAX_TOKENS,
+                ) {
+                    Ok(Some(output)) => transforms::TransformResult {
                         output,
                         tier: TransformTier::Tier1Llm,
                         note: None,
+                    },
+                    Ok(None) => transforms::run_tier0_fallback(recipe, text, &effective_vocab),
+                    Err(reason) => {
+                        let mut fallback =
+                            transforms::run_tier0_fallback(recipe, text, &effective_vocab);
+                        let outcome = if fallback.output == text {
+                            "left text unchanged."
+                        } else {
+                            "fell back to basic formatting."
+                        };
+                        fallback.note = Some(format!("Local AI failed ({reason}) — {outcome}"));
+                        fallback
                     }
-                } else {
-                    transforms::run_tier0_fallback(recipe, text, &settings.vocab)
                 }
             } else {
-                transforms::run_tier0_fallback(recipe, text, &settings.vocab)
+                transforms::run_tier0_fallback(recipe, text, &effective_vocab)
             };
 
             Ok(json!({
@@ -1865,6 +2010,7 @@ mod tests {
             id: 42,
             ts: "2026-12-01 09:30".into(),
             title: "GPU Architecture Sync".into(),
+            incomplete: true,
             duration_secs: 600,
             folder_id: Some(eng_id.clone()),
             summary: "Agreed on 180s idle GPU unload and Friday release.".into(),
@@ -1923,6 +2069,8 @@ mod tests {
 
         // 4. get_meeting with and without transcript
         let m_short = execute_tool(&ctx, "get_meeting", &json!({"id": 42})).unwrap();
+        assert_eq!(m_list["meetings"][0]["incomplete"], true);
+        assert_eq!(m_short["incomplete"], true);
         assert!(m_short.get("transcript").is_none());
         assert_eq!(m_short["action_items"][0]["task_key"], "meeting:42:0");
         let m_full = execute_tool(
@@ -1933,7 +2081,7 @@ mod tests {
         .unwrap();
         assert!(m_full["transcript"].as_str().unwrap().contains("[02:05] You:"));
 
-        // 5. ask_meetings returns BM25 extractive fallback with [MM:SS] citations
+        // 5. ask_meetings returns BM25 extractive fallback with [MM:SS] citations and review disclosure
         let qa = execute_tool(
             &ctx,
             "ask_meetings",
@@ -1943,6 +2091,12 @@ mod tests {
         assert_eq!(qa["mode"], "extractive");
         assert!(qa["answer"].as_str().unwrap().contains("[02:05]"));
         assert!(!qa["citations"].as_array().unwrap().is_empty());
+        assert_eq!(qa["passages"][0]["incomplete"], true);
+        assert_eq!(qa["passages"][0]["unreviewed_speakers"], true);
+        let notice = qa["review_notice"].as_str().expect("review_notice present");
+        assert!(notice.contains("incomplete transcript"));
+        assert!(notice.contains("unreviewed remote speaker"));
+        assert!(qa["answer"].as_str().unwrap().contains(notice));
 
         // 6 & 7 & 8. scratchpad add + list + get, tasks add + list + toggle across all 3 sources
         let added_note = execute_tool(
@@ -2034,12 +2188,66 @@ mod tests {
             &json!({
                 "action": "run_transform",
                 "recipe_id": "make-concise",
-                "text": "um basically we should actually ship this today"
+                "text": "Um, we might ship this today if QA signs off."
             }),
         )
         .unwrap();
-        assert_eq!(t_run["output"], "We should ship this today.");
+        assert_eq!(t_run["output"], "We might ship this today if QA signs off.");
         assert_eq!(t_run["tier"], "tier0_fallback");
+
+        // Oversized input must be rejected cleanly.
+        let huge = "a".repeat(MAX_TRANSFORM_INPUT_BYTES + 1);
+        let too_big = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({
+                "action": "run_transform",
+                "recipe_id": "make-concise",
+                "text": huge
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(too_big, ToolError::InvalidParams(_)));
+
+        // When allow_local_llm is enabled and the local model fails, surface an honest error note.
+        let mut llm_settings = Settings::default();
+        llm_settings.local_ai_backend = crate::storage::LocalAiBackend::Ollama;
+        llm_settings.ollama_url = "http://127.0.0.1:1".into();
+        llm_settings.local_model = "qwen2.5:7b".into();
+        save_settings_in(&dir, &llm_settings).unwrap();
+        let llm_ctx = AutomationContext {
+            allow_local_llm: true,
+            ..ctx.clone()
+        };
+        let failed_llm = execute_tool(
+            &llm_ctx,
+            "manage_personalization",
+            &json!({
+                "action": "run_transform",
+                "recipe_id": "make-concise",
+                "text": "Um, ship it today."
+            }),
+        )
+        .unwrap();
+        assert_eq!(failed_llm["tier"], "tier0_fallback");
+        assert!(failed_llm["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("Local AI failed") && n.contains("fell back to basic formatting")));
+
+        let unchanged_llm = execute_tool(
+            &llm_ctx,
+            "manage_personalization",
+            &json!({
+                "action": "run_transform",
+                "recipe_id": "fix-grammar",
+                "text": "Keep this text identical."
+            }),
+        )
+        .unwrap();
+        assert_eq!(unchanged_llm["output"], "Keep this text identical.");
+        assert!(unchanged_llm["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("Local AI failed") && n.contains("left text unchanged.")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2068,23 +2276,14 @@ mod tests {
     }
 
     #[test]
-    fn builtin_local_backend_suppresses_ollama_url_and_add_snippet_enforces_cap() {
-        let mut settings = Settings {
-            ollama_url: "http://127.0.0.1:11434".into(),
-            local_ai_backend: LocalAiBackend::BuiltIn,
+    fn add_snippet_enforces_cap() {
+        let dir = temp_data_dir("snippet-cap");
+        let seeded = Settings {
+            snippets: (0..snippets::MAX_SNIPPETS)
+                .map(|i| snippets::validate_snippet(&format!("trig{i}"), "body").unwrap())
+                .collect(),
             ..Default::default()
         };
-        assert_eq!(effective_ollama_url(&settings), "");
-        settings.local_ai_backend = LocalAiBackend::Auto;
-        assert_eq!(effective_ollama_url(&settings), "http://127.0.0.1:11434");
-        settings.local_ai_backend = LocalAiBackend::Ollama;
-        assert_eq!(effective_ollama_url(&settings), "http://127.0.0.1:11434");
-
-        let dir = temp_data_dir("snippet-cap");
-        let mut seeded = Settings::default();
-        seeded.snippets = (0..snippets::MAX_SNIPPETS)
-            .map(|i| snippets::validate_snippet(&format!("trig{i}"), "body").unwrap())
-            .collect();
         save_settings_in(&dir, &seeded).unwrap();
 
         let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
@@ -2108,5 +2307,487 @@ mod tests {
         drop(lock);
         let lock2 = DataWriteLock::acquire().expect("second lock acquire after drop");
         drop(lock2);
+    }
+
+    #[test]
+    fn get_insights_days_window_uses_windowed_meetings_deltas_and_intact_streak() {
+        let dir = temp_data_dir("insights-window-parity");
+        let (now_when, now_unix) = storage::now_stamp();
+        let today_days = now_unix / 86_400;
+        let fmt_day = |offset_days: u64| -> (String, u64) {
+            let ux = now_unix.saturating_sub(offset_days * 86_400);
+            let st_date = insights::entry_local_date(&HistoryEntry {
+                when: String::new(),
+                unix: ux,
+                ..Default::default()
+            })
+            .unwrap_or_else(|| now_when.split(' ').next().unwrap().to_owned());
+            (format!("{st_date} 10:00"), ux)
+        };
+
+        let mut entries = Vec::new();
+        // 10 consecutive days so streak == 10, spanning 7d and prior 7d for valid delta
+        for d in 0..10u64 {
+            let (when, ux) = fmt_day(d);
+            entries.push(HistoryEntry {
+                when,
+                unix: ux,
+                raw: "one two three".into(),
+                cleaned: "One two three.".into(),
+                seconds: 2.0,
+                app_name: "Cursor".into(),
+                ..Default::default()
+            });
+        }
+        let history_path = dir.join("history.1.jsonl");
+        let mut raw_hist = String::new();
+        for e in &entries {
+            raw_hist.push_str(&serde_json::to_string(e).unwrap());
+            raw_hist.push('\n');
+        }
+        std::fs::write(&history_path, raw_hist).unwrap();
+
+        let (m_recent_when, _) = fmt_day(1);
+        let (m_old_when, _) = fmt_day(12);
+        let meetings = vec![
+            MeetingNote {
+                id: 1,
+                ts: m_recent_when,
+                duration_secs: 600,
+                ..Default::default()
+            },
+            MeetingNote {
+                id: 2,
+                ts: m_old_when,
+                duration_secs: 1800,
+                ..Default::default()
+            },
+        ];
+        std::fs::write(dir.join("meetings.json"), serde_json::to_vec(&meetings).unwrap()).unwrap();
+
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(false));
+        let ins = execute_tool(&ctx, "get_insights", &json!({"days": 7})).unwrap();
+        assert_eq!(ins["meeting_count"], 1, "expected only 7d meeting count");
+        assert_eq!(ins["deltas"]["window_days"], 7);
+        assert!(ins["deltas"]["words_pct"].is_number(), "expected prior-7d delta");
+        assert!(
+            ins["current_streak_days"].as_u64().unwrap_or(0) >= 9,
+            "expected full streak preserved across 7d window, got {}",
+            ins["current_streak_days"]
+        );
+        let _ = today_days;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manage_personalization_corrupt_json_fails_closed_without_wipe() {
+        let dir = temp_data_dir("corrupt-fail-closed");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        // 1. Corrupt settings.json fails add_snippet without wiping or quarantining.
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, "{broken settings").unwrap();
+        let err = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_snippet", "trigger": "sig", "expansion": "Best, Cam"}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ToolError::Execution(_)),
+            "expected Execution error on corrupt settings.json, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            "{broken settings"
+        );
+
+        // 2. Corrupt settings.json with valid dictionary.json fails add_dict without mutating either file.
+        let mut dict_store = dictionary::DictionaryStore::default();
+        dict_store
+            .add_entry("teh", "the", false, DictSource::Manual)
+            .unwrap();
+        save_dictionary_in(&dir, &dict_store).unwrap();
+        let err_dict_settings = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "wisper", "right": "Whisper"}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_dict_settings, ToolError::Execution(_)),
+            "expected Execution error on corrupt settings.json in add_dict, got {err_dict_settings:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            "{broken settings"
+        );
+        let intact_dict = dictionary::load_from_strict(&dir.join("dictionary.json")).unwrap();
+        assert_eq!(intact_dict.entries.len(), 1);
+        assert_eq!(intact_dict.entries[0].right, "the");
+
+        // 3. Corrupt dictionary.json with valid settings.json fails add_dict without wiping or quarantining.
+        let mut valid_settings = Settings::default();
+        valid_settings.snippets.push(
+            snippets::validate_snippet("keep", "Keep this snippet").unwrap(),
+        );
+        save_settings_in(&dir, &valid_settings).unwrap();
+        let dict_path = dir.join("dictionary.json");
+        std::fs::write(&dict_path, "{broken dictionary").unwrap();
+        let err_dict = execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "wisper", "right": "Whisper"}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_dict, ToolError::Execution(_)),
+            "expected Execution error on corrupt dictionary.json, got {err_dict:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dict_path).unwrap(),
+            "{broken dictionary"
+        );
+        let reloaded_settings = storage::load_settings_from_strict(&settings_path).unwrap();
+        assert_eq!(reloaded_settings.snippets.len(), 1);
+        assert_eq!(reloaded_settings.snippets[0].trigger, "keep");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manage_personalization_add_dict_and_add_snippet_mark_checklist_dict_or_snippet() {
+        let dir_dict = temp_data_dir("checklist-dict");
+        let ctx_dict = AutomationContext::for_dir(dir_dict.clone(), Some(true));
+        execute_tool(
+            &ctx_dict,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "draftrr", "right": "Draftr"}),
+        )
+        .unwrap();
+        execute_tool(
+            &ctx_dict,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "githb", "right": "GitHub"}),
+        )
+        .unwrap();
+        let s_dict = storage::load_settings_from_strict(&dir_dict.join("settings.json")).unwrap();
+        assert_eq!(
+            s_dict
+                .checklist_completed
+                .iter()
+                .filter(|k| k.as_str() == "dict_or_snippet")
+                .count(),
+            1
+        );
+
+        let dir_snip = temp_data_dir("checklist-snip");
+        let ctx_snip = AutomationContext::for_dir(dir_snip.clone(), Some(true));
+        // Invalid snippet category with control char or > 64 chars must be rejected.
+        let bad_cat = execute_tool(
+            &ctx_snip,
+            "manage_personalization",
+            &json!({
+                "action": "add_snippet",
+                "trigger": "badcat",
+                "expansion": "body",
+                "category": "Bad\nCat"
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(bad_cat, ToolError::InvalidParams(_)));
+
+        execute_tool(
+            &ctx_snip,
+            "manage_personalization",
+            &json!({
+                "action": "add_snippet",
+                "trigger": "my sig",
+                "expansion": "Best, Cam",
+                "category": "  Email  ",
+                "format": "rich_html"
+            }),
+        )
+        .unwrap();
+        let s_snip = storage::load_settings_from_strict(&dir_snip.join("settings.json")).unwrap();
+        assert_eq!(
+            s_snip
+                .checklist_completed
+                .iter()
+                .filter(|k| k.as_str() == "dict_or_snippet")
+                .count(),
+            1
+        );
+        assert_eq!(s_snip.snippets.len(), 1);
+        assert_eq!(s_snip.snippets[0].category, "Email");
+        assert_eq!(s_snip.snippets[0].format, SnippetFormat::RichHtml);
+
+        let _ = std::fs::remove_dir_all(&dir_dict);
+        let _ = std::fs::remove_dir_all(&dir_snip);
+    }
+
+    #[test]
+    fn manage_personalization_add_dict_respects_migrated_vocab() {
+        let dir = temp_data_dir("respect-migrated-vocab");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        // Seed already-migrated empty dictionary + stale settings.vocab: deleted legacy terms must NOT return.
+        let seeded_dict = dictionary::DictionaryStore {
+            migrated_vocab: true,
+            ..Default::default()
+        };
+        save_dictionary_in(&dir, &seeded_dict).unwrap();
+        let seeded_settings = Settings {
+            vocab: "DeletedLegacyWord, AnotherDeleted".into(),
+            ..Default::default()
+        };
+        save_settings_in(&dir, &seeded_settings).unwrap();
+
+        execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_dict", "right": "FreshTerm"}),
+        )
+        .unwrap();
+
+        let reloaded_dict = dictionary::load_from_strict(&dir.join("dictionary.json")).unwrap();
+        assert_eq!(reloaded_dict.entries.len(), 1);
+        assert_eq!(reloaded_dict.entries[0].right, "FreshTerm");
+        assert!(reloaded_dict.migrated_vocab);
+        let reloaded_settings = storage::load_settings_from_strict(&dir.join("settings.json")).unwrap();
+        assert_eq!(reloaded_settings.vocab, "FreshTerm");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn automation_strict_writes_and_folder_scope_validation_for_scratchpad_and_tasks() {
+        let dir = temp_data_dir("strict-scratch-tasks");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        // 1. Corrupt tasks.json fails closed without overwriting file
+        let tasks_path = dir.join("tasks.json");
+        std::fs::write(&tasks_path, "{corrupt tasks").unwrap();
+        let err = execute_tool(
+            &ctx,
+            "manage_task",
+            &json!({"action": "add", "text": "Should fail"}),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolError::Execution(_)));
+        assert_eq!(std::fs::read_to_string(&tasks_path).unwrap(), "{corrupt tasks");
+        let _ = std::fs::remove_file(&tasks_path);
+
+        // 2. Corrupt scratchpad.json fails closed without overwriting file
+        let scratch_path = dir.join("scratchpad.json");
+        std::fs::write(&scratch_path, "{corrupt scratchpad").unwrap();
+        let err_s = execute_tool(
+            &ctx,
+            "scratchpad",
+            &json!({"action": "add", "title": "Hi", "body": "Body"}),
+        )
+        .unwrap_err();
+        assert!(matches!(err_s, ToolError::Execution(_)));
+        assert_eq!(
+            std::fs::read_to_string(&scratch_path).unwrap(),
+            "{corrupt scratchpad"
+        );
+        let _ = std::fs::remove_file(&scratch_path);
+
+        // 3. Scratchpad add rejects "__pinned__", nonexistent folder, and Meetings-only folder
+        let mut folders = FolderStore::default();
+        let m_only = folders
+            .create_folder("Standups", scratchpad::FolderScope::Meetings, 0)
+            .unwrap()
+            .id
+            .clone();
+        let s_only = folders
+            .create_folder("Ideas", scratchpad::FolderScope::Scratchpad, 1)
+            .unwrap()
+            .id
+            .clone();
+        scratchpad::save_folders_to(&dir.join("folders.json"), &folders).unwrap();
+
+        for bad_folder in ["__pinned__", "nonexistent-folder", m_only.as_str()] {
+            let err_f = execute_tool(
+                &ctx,
+                "scratchpad",
+                &json!({"action": "add", "title": "Note", "body": "Text", "folder_id": bad_folder}),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err_f, ToolError::InvalidParams(_)),
+                "expected InvalidParams for folder '{bad_folder}', got {err_f:?}"
+            );
+        }
+
+        // Valid Scratchpad-scoped folder succeeds by name or ID
+        let ok = execute_tool(
+            &ctx,
+            "scratchpad",
+            &json!({"action": "add", "title": "Note", "body": "Text", "folder_id": "Ideas"}),
+        )
+        .unwrap();
+        assert_eq!(ok["note"]["folder_id"], s_only);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_slice2_corrupt_json_fails_closed_and_outbound_meeting_cap() {
+        let dir = std::env::temp_dir().join(format!("draftr-f13-s2-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        // 1. Corrupt non-empty JSON stores must return ToolError::Execution instead of empty lists.
+        std::fs::write(dir.join("tasks.json"), "{not valid json").unwrap();
+        assert!(
+            matches!(
+                execute_tool(&ctx, "list_tasks", &json!({})),
+                Err(ToolError::Execution(_))
+            ),
+            "corrupt tasks.json must fail closed"
+        );
+        std::fs::remove_file(dir.join("tasks.json")).unwrap();
+
+        std::fs::write(dir.join("scratchpad.json"), "{broken").unwrap();
+        assert!(
+            matches!(
+                execute_tool(&ctx, "scratchpad", &json!({"action": "list"})),
+                Err(ToolError::Execution(_))
+            ),
+            "corrupt scratchpad.json must fail closed"
+        );
+        std::fs::remove_file(dir.join("scratchpad.json")).unwrap();
+
+        std::fs::write(dir.join("meetings.json"), "{broken").unwrap();
+        assert!(
+            matches!(
+                execute_tool(&ctx, "list_meetings", &json!({})),
+                Err(ToolError::Execution(_))
+            ),
+            "corrupt meetings.json must fail closed"
+        );
+
+        // 2. Oversized meeting transcript must be capped with truncation metadata.
+        let huge = "word ".repeat(70_000); // 350_000 chars > 256_000 cap
+        let note = MeetingNote {
+            id: 77,
+            ts: "2026-12-09 10:00".into(),
+            title: "Huge Meeting".into(),
+            transcript: huge.clone(),
+            ..Default::default()
+        };
+        meeting::save_meetings_to(&dir.join("meetings.json"), &[note]).unwrap();
+        let res = execute_tool(
+            &ctx,
+            "get_meeting",
+            &json!({"id": 77, "include_transcript": true}),
+        )
+        .unwrap();
+        assert_eq!(res["transcript_truncated"], json!(true));
+        assert!(
+            res["transcript"].as_str().unwrap().chars().count() <= 256_000,
+            "get_meeting transcript must be capped at 256_000 chars"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_slice3_non_dictation_filtering_zero_params_and_fresh_mode_picker() {
+        let dir = std::env::temp_dir().join(format!("draftr-f13-s3-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+
+        let now = storage::now_unix();
+        let rows = [
+            HistoryEntry {
+                when: "2026-12-09 08:59".into(),
+                unix: 0,
+                raw: "legacy undated".into(),
+                cleaned: "Legacy undated.".into(),
+                kind: String::new(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                when: "2026-12-09 09:00".into(),
+                unix: now,
+                raw: "real dictation".into(),
+                cleaned: "Real dictation.".into(),
+                kind: String::new(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                when: "2026-12-09 09:02".into(),
+                unix: now + 1,
+                raw: "command".into(),
+                cleaned: "Command output".into(),
+                kind: "command".into(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                when: "2026-12-09 09:03".into(),
+                unix: now + 2,
+                raw: "file import".into(),
+                cleaned: "File transcript".into(),
+                kind: "file_import".into(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                when: "2026-12-09 09:04".into(),
+                unix: now + 3,
+                raw: "mic test".into(),
+                cleaned: "Mic test".into(),
+                kind: "voice_test".into(),
+                ..Default::default()
+            },
+        ];
+        let jsonl: String = rows
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("history.jsonl"), format!("{jsonl}\n")).unwrap();
+
+        // 1. search_dictations excludes command/file_import/voice_test and excludes unix==0 when days is set.
+        let search = execute_tool(&ctx, "search_dictations", &json!({"days": 7})).unwrap();
+        assert_eq!(search["total_matches"], json!(1));
+        assert_eq!(search["entries"][0]["text"], json!("Real dictation."));
+
+        // 2. get_last_dictation skips non-dictation rows (never returns voice_test).
+        let last = execute_tool(&ctx, "get_last_dictation", &json!({})).unwrap();
+        assert_eq!(last["text"], json!("Real dictation."));
+
+        // 3. days == 0 and limit == 0 fail with ToolError::InvalidParams.
+        assert!(matches!(
+            execute_tool(&ctx, "search_dictations", &json!({"days": 0})),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            execute_tool(&ctx, "search_dictations", &json!({"limit": 0})),
+            Err(ToolError::InvalidParams(_))
+        ));
+
+        // 4. mcp_tools_list() must not advertise removed rich_html.
+        let schema_str = serde_json::to_string(&mcp_tools_list()).unwrap();
+        assert!(!schema_str.contains("rich_html"));
+
+        // 5. add_dict on fresh profile (no settings.json) must preserve is_fresh_install == true for first GUI launch.
+        execute_tool(
+            &ctx,
+            "manage_personalization",
+            &json!({"action": "add_dict", "wrong": "draftr", "right": "Draftr"}),
+        )
+        .unwrap();
+        let outcome = storage::load_settings_with_outcome_from(&dir.join("settings.json"));
+        assert!(
+            outcome.is_fresh_install,
+            "fresh CLI/MCP add_dict must not suppress first-run Mode Picker on initial GUI launch"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

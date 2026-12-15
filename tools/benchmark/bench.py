@@ -328,6 +328,8 @@ class _Win32Api:
         user32.MapVirtualKeyW.restype = wintypes.UINT
         user32.SetForegroundWindow.argtypes = [wintypes.HWND]
         user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
         user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
         user32.GetAncestor.restype = wintypes.HWND
 
@@ -1419,7 +1421,7 @@ def _fmt_latency(med: float | None, lo: float | None, hi: float | None) -> str:
 def _fmt_ram(value: float | None) -> str:
     if value is None:
         return "N/A"
-    return f"{value:.1f} MB"
+    return f"{value:.1f} MiB"
 
 
 def _format_caveat_comparison(apps: list[str], run_meta: dict) -> str:
@@ -1461,7 +1463,7 @@ def render_markdown_report(results: dict, prompts_doc: dict) -> str:
         out_dev = run_meta.get("out_device") or "default output"
         lines.append(
             f"> **Mode & Acoustic Caveat:** {comp_desc}; "
-            f"synthesized TTS audio (Windows SAPI Microsoft Zira) routed via `{out_dev}`. "
+            f"synthesized TTS audio (Windows SAPI) routed via `{out_dev}`. "
             f"Differences reflect both speech/LLM pipeline choices (raw local transcription vs cloud LLM rewrite) "
             f"and synthesized speech timing."
         )
@@ -1662,7 +1664,7 @@ def render_html_report(results: dict, prompts_doc: dict) -> str:
     if audio_source == "synthesized_tts":
         caveat_text = (
             f"{comp_desc}; "
-            f"synthesized TTS audio (Windows SAPI Microsoft Zira) routed via {out_dev}."
+            f"synthesized TTS audio (Windows SAPI) routed via {out_dev}."
         )
     else:
         caveat_text = (
@@ -2245,7 +2247,8 @@ class BenchmarkApp:
         self.last_logged_ram_app: str | None = None
         self.last_short_tap_warn: str | None = None
         self._auto_driver_error: str | None = None
-        self._auto_exit_code = 0
+        # Closing the window early must not report a complete benchmark.
+        self._auto_exit_code = 1
 
         self.root = tk.Tk()
         self.root.title("Draftr vs Wispr Flow — Benchmark Stopwatch")
@@ -2603,6 +2606,13 @@ class BenchmarkApp:
                 else 0.015
             )
 
+    def _has_capture_focus(self) -> bool:
+        # Tk can remember the focused widget while a different app is in front.
+        _WIN32.ensure()
+        hwnd = _WIN32.user32.GetAncestor(wintypes.HWND(self.root.winfo_id()), GA_ROOT)
+        return bool(hwnd and hwnd == _WIN32.user32.GetForegroundWindow()
+                    and self.root.focus_get() is self.capture_box)
+
     def _ensure_capture_focus(self) -> bool:
         if self.auto_config is not None:
             try:
@@ -2617,7 +2627,7 @@ class BenchmarkApp:
             pass
         self.capture_box.focus_set()
         self.root.update_idletasks()
-        return self.root.focus_get() is self.capture_box
+        return self._has_capture_focus()
 
     def _on_arm(self) -> None:
         if not self._ensure_capture_focus():
@@ -3005,6 +3015,8 @@ class BenchmarkApp:
         pressed_sent = False
 
         try:
+            if not self._has_capture_focus():
+                raise RuntimeError("The capture box lost focus before the shortcut")
             if manual_hotkey:
                 while not self._stop_event.is_set():
                     st = self.machine.snapshot()["state"]
@@ -3072,6 +3084,10 @@ class BenchmarkApp:
     def _auto_advance(self) -> None:
         if self.auto_config is None or self._stop_event.is_set():
             return
+        index = self.pending_trial_index
+        if index is None or self.results["trials"][index]["status"] != "completed":
+            self._on_close()
+            return
         if self.cursor + 1 < len(self.schedule):
             self.cursor += 1
             self._sync_ui_to_cursor()
@@ -3082,6 +3098,7 @@ class BenchmarkApp:
         md_path = Path(str(self.auto_config.get("report_path") or DEFAULT_REPORT_PATH))
         html_path = Path(str(self.auto_config.get("html_path") or DEFAULT_HTML_REPORT_PATH))
         write_reports(self.results, self.prompts_doc, md_path=md_path, html_path=html_path)
+        self._auto_exit_code = 0
         self._set_banner(f"AUTO complete — Wrote {md_path} and {html_path}", "ok")
         self.root.after(200, self._on_close)
 
@@ -3107,6 +3124,51 @@ class BenchmarkApp:
 
 class BenchmarkSelfTests(unittest.TestCase):
     """Headless unit tests for scoring, summarization, report rendering, settings, and hotkey machine."""
+
+    def test_lost_focus_blocks_shortcut_and_playback(self) -> None:
+        from unittest.mock import Mock, patch
+
+        app = BenchmarkApp.__new__(BenchmarkApp)
+        app.auto_config = {"audio_dir": DEFAULT_AUDIO_DIR}
+        app.root = Mock()
+        with patch.object(app, "_has_capture_focus", return_value=False), \
+                patch(__name__ + ".press_hotkey") as press, \
+                patch(__name__ + ".play_wav_to_device") as play:
+            app._auto_drive_audio_and_keys({"prompt": {"id": "warmup"}}, "right_ctrl")
+            press.assert_not_called()
+            play.assert_not_called()
+            self.assertIn("lost focus", app._auto_driver_error)
+
+    def test_auto_stops_after_failed_capture(self) -> None:
+        from unittest.mock import Mock
+
+        app = BenchmarkApp.__new__(BenchmarkApp)
+        app.auto_config = {}
+        app._stop_event = threading.Event()
+        app.root = Mock()
+        app.pending_trial_index = 0
+        app.results = {"trials": [{"status": "timeout"}]}
+        app._auto_advance()
+        self.assertTrue(app._stop_event.is_set())
+        app.root.after.assert_not_called()
+
+    def test_capture_focus_requires_windows_foreground(self) -> None:
+        from unittest.mock import Mock, patch
+
+        app = BenchmarkApp.__new__(BenchmarkApp)
+        app.auto_config = {}
+        app.root = Mock()
+        app.root.winfo_id.return_value = 12
+        app.capture_box = Mock()
+        app.root.focus_get.return_value = app.capture_box
+        with patch(__name__ + "._WIN32") as api:
+            api.user32.GetAncestor.return_value = 42
+            api.user32.GetForegroundWindow.return_value = 99
+            self.assertFalse(app._ensure_capture_focus())
+            api.user32.GetForegroundWindow.return_value = 42
+            self.assertTrue(app._ensure_capture_focus())
+            app.root.focus_get.return_value = None
+            self.assertFalse(app._ensure_capture_focus())
 
     @staticmethod
     def _sample_prompts_doc() -> dict:
@@ -3370,7 +3432,7 @@ class BenchmarkSelfTests(unittest.TestCase):
             ],
         }
         md = render_markdown_report(results, prompts_doc)
-        self.assertIn("synthesized TTS audio (Windows SAPI Microsoft Zira)", md)
+        self.assertIn("synthesized TTS audio (Windows SAPI)", md)
         self.assertIn("SteelSeries Sonar - Microphone", md)
 
         doc = render_html_report(results, prompts_doc)
@@ -3447,7 +3509,7 @@ class BenchmarkSelfTests(unittest.TestCase):
         md = render_markdown_report(results, prompts_doc)
         self.assertIn(APP_LABELS["superwhisper"], md)
         self.assertIn("620 ms (620–620)", md)
-        self.assertIn("320.0 MB -> 540.0 MB", md)
+        self.assertIn("320.0 MiB -> 540.0 MiB", md)
 
         doc = render_html_report(results, prompts_doc)
         self.assertIn("Superwhisper", doc)
@@ -3582,7 +3644,10 @@ def run_auto_benchmark(
     }
     app = BenchmarkApp(prompts_path=prompts_path, results_path=results_path, auto_config=auto_config)
     app.run()
-    print(f"Automated run complete. Reports: {report_path} and {html_path}")
+    if app._auto_exit_code:
+        print("Benchmark stopped early. Check focus and saved trials before restarting.", file=sys.stderr)
+    else:
+        print(f"Automated run complete. Reports: {report_path} and {html_path}")
     return int(app._auto_exit_code)
 
 

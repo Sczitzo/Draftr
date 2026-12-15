@@ -6,12 +6,20 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
+
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
+}
+
+fn default_assistant_lantern_seconds() -> u8 {
+    2
 }
 
 fn default_true() -> bool {
@@ -287,6 +295,18 @@ impl Hotkey {
         }
     }
 
+    pub const fn id(self) -> &'static str {
+        match self {
+            Hotkey::RightCtrl => "ctrl_r",
+            Hotkey::RightShift => "shift_r",
+            Hotkey::RightAlt => "alt_r",
+            Hotkey::Pause => "pause",
+            Hotkey::ScrollLock => "scroll_lock",
+            Hotkey::RightCommand => "cmd_r",
+            Hotkey::FnKey => "fn_key",
+            Hotkey::LeftCtrl => "ctrl_l",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Hotkey::RightCtrl => "Right Ctrl",
@@ -311,15 +331,6 @@ impl Hotkey {
 pub enum Style {
     Tighten,
     Clean,
-}
-
-impl Style {
-    pub fn label(self) -> &'static str {
-        match self {
-            Style::Tighten => "Tighten & format",
-            Style::Clean => "Keep wording",
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -379,10 +390,6 @@ impl PromptProvider {
         }
     }
 
-    pub fn model<'a>(self, local: &'a str, claude: &'a str) -> &'a str {
-        match self { Self::Local => local, Self::Anthropic => claude, Self::OpenAi => "gpt-5-mini", Self::Gemini => "gemini-3.5-flash-lite" }
-    }
-
     pub fn model_for_settings<'a>(self, local: &'a str, settings: &'a Settings) -> &'a str {
         match self {
             Self::Local => local,
@@ -401,6 +408,46 @@ impl PromptTarget {
             PromptTarget::General => "General AI",
         }
     }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ZonosVoiceStyle {
+    #[default]
+    Natural,
+    Upbeat,
+    Calm,
+}
+
+impl ZonosVoiceStyle {
+    pub const ALL: [Self; 3] = [Self::Natural, Self::Upbeat, Self::Calm];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Natural => "Natural",
+            Self::Upbeat => "Upbeat",
+            Self::Calm => "Calm",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Natural => "Balanced, expressive delivery using the voice's natural cadence.",
+            Self::Upbeat => "Brighter, livelier energy and slightly faster pace.",
+            Self::Calm => "Softer, steadier tone for relaxed answers.",
+        }
+    }
+}
+
+pub fn default_zonos_speed() -> f32 {
+    1.0
+}
+
+pub fn clamp_zonos_speed(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 1.0;
+    }
+    ((v.clamp(0.75, 1.40) * 20.0).round() / 20.0).clamp(0.75, 1.40)
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -433,6 +480,8 @@ pub struct Settings {
     pub hotkey: Hotkey,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registered_hotkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_hotkey: Option<String>,
     pub command_hotkey: Option<Hotkey>,
     #[serde(default)]
     pub assistant_hotkey: Option<Hotkey>,
@@ -445,13 +494,27 @@ pub struct Settings {
     #[serde(default)]
     pub assistant_live_voice: String,
     #[serde(default)]
+    pub assistant_live_voice_hint: String,
+    #[serde(default)]
     pub assistant_local_model: String,
     #[serde(default)]
     pub assistant_capture_full_screen: bool,
+    #[serde(default = "default_assistant_lantern_seconds")]
+    pub assistant_lantern_seconds: u8,
     #[serde(default = "default_true")]
     pub assistant_speak_reply: bool,
     #[serde(default)]
     pub assistant_use_elevenlabs: bool,
+    #[serde(default)]
+    pub assistant_use_zonos: bool,
+    #[serde(default)]
+    pub assistant_zonos_url: String,
+    #[serde(default)]
+    pub assistant_zonos_voice: String,
+    #[serde(default)]
+    pub assistant_zonos_style: ZonosVoiceStyle,
+    #[serde(default = "default_zonos_speed")]
+    pub assistant_zonos_speed: f32,
     #[serde(default)]
     pub assistant_windows_voice: String,
     #[serde(default)]
@@ -462,7 +525,9 @@ pub struct Settings {
     pub destination: Destination,
     pub sounds: bool,
     pub floating_card: bool,
-    /// Show words on the card while you speak (the original's `live_preview`, default on).
+    /// Move aside and return like 1.18. Off means drag only.
+    pub lantern_dodge: bool,
+    /// Show partial words in the Dictate workspace while speaking.
     pub live_preview: bool,
     pub restore_clipboard: bool,
     pub quiet_mode: bool,
@@ -546,7 +611,9 @@ pub struct Settings {
     #[serde(default = "default_sound_pack")]
     pub sound_pack: String,
     #[serde(default)]
-    pub lantern_style: crate::lantern_anim::LanternStyle,
+    pub lantern_style: crate::lantern_style::LanternStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_prism_lantern_style: Option<crate::lantern_style::LanternStyle>,
     #[serde(default)]
     pub dictation_only: bool,
     #[serde(default)]
@@ -555,6 +622,18 @@ pub struct Settings {
     pub start_minimized_to_tray: bool,
     #[serde(default)]
     pub last_seen_version: String,
+    #[serde(default)]
+    pub lab_recent_folders: Vec<String>,
+    #[serde(default = "default_true")]
+    pub toolbox_enabled: bool,
+    #[serde(default)]
+    pub toolbox_file_path: String,
+    /// Set when CLI/MCP creates `settings.json` before the user has ever launched the Draftr GUI,
+    /// so the first GUI launch still presents the Mode Picker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_first_gui_launch: bool,
+    #[serde(flatten)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Settings {
@@ -577,6 +656,13 @@ impl Settings {
         !self.dictation_only && self.vibe_coding_enabled
     }
 
+    /// Effective Toolbox setting, disabled in Dictation Only mode or when no file path is configured.
+    pub fn effective_toolbox(&self) -> bool {
+        !self.dictation_only
+            && self.toolbox_enabled
+            && !self.toolbox_file_path.trim().is_empty()
+    }
+
     /// Effective Command Mode hotkey, suppressed in Dictation Only mode while keeping the saved choice.
     pub fn effective_command_hotkey(&self) -> Option<Hotkey> {
         if self.dictation_only {
@@ -593,6 +679,16 @@ impl Settings {
         } else {
             self.assistant_hotkey
         }
+    }
+
+    /// Canonical identifier for the primary Dictate & Paste hotkey (`registered_hotkey` or `hotkey`).
+    pub fn primary_hotkey_id(&self) -> String {
+        self.registered_hotkey
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.hotkey.id().to_owned())
     }
 }
 
@@ -615,24 +711,50 @@ pub fn bundled_speech_model() -> Option<PathBuf> {
     f.is_file().then_some(f)
 }
 
+/// Returns `true` for UNC network shares (`\\server\share`, `//server/share`, `\/...`, `/\...`,
+/// `\\?\UNC\...`) and raw device paths (`\\.\...`) so local-only readers never trigger SMB probes.
+pub fn is_disallowed_network_or_device_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('/', "\\");
+    if let Some(rest) = norm.strip_prefix(r"\\") {
+        if let Some(after_q) = rest.strip_prefix(r"?\") {
+            if after_q.len() >= 4 && after_q[..4].eq_ignore_ascii_case("unc\\") {
+                return true;
+            }
+            let bytes = after_q.as_bytes();
+            return !(bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\');
+        }
+        return true;
+    }
+    false
+}
+
 /// The runtime folder to use: a folder the person chose (with transcribe.dll), else the
 /// packaged copy, else the original app's install. A saved setting that just names the
 /// original's install (the old default) doesn't override the packaged copy.
 pub fn effective_transcribe_dir(configured: &str) -> PathBuf {
-    let c = PathBuf::from(configured);
-    let chosen = !configured.is_empty() && !same_path(&c, &PathBuf::from(installed_transcribe_dir()));
-    if chosen && c.join("transcribe.dll").is_file() {
-        return c;
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && !is_disallowed_network_or_device_path(trimmed) {
+        let c = PathBuf::from(trimmed);
+        let chosen = !same_path(&c, &PathBuf::from(installed_transcribe_dir()));
+        if chosen && c.join("transcribe.dll").is_file() {
+            return c;
+        }
     }
     bundled_transcribe_dir().unwrap_or_else(|| PathBuf::from(installed_transcribe_dir()))
 }
 
 /// The model file to use: one the person chose, else the packaged copy, else the cache.
 pub fn effective_speech_model(configured: &str) -> PathBuf {
-    let c = PathBuf::from(configured);
-    let chosen = !configured.is_empty() && !same_path(&c, &PathBuf::from(cached_speech_model()));
-    if chosen && c.is_file() {
-        return c;
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && !is_disallowed_network_or_device_path(trimmed) {
+        let c = PathBuf::from(trimmed);
+        let chosen = !same_path(&c, &PathBuf::from(cached_speech_model()));
+        if chosen && c.is_file() {
+            return c;
+        }
     }
     bundled_speech_model().unwrap_or_else(|| PathBuf::from(cached_speech_model()))
 }
@@ -686,16 +808,24 @@ impl Default for Settings {
                 Hotkey::RightCtrl
             },
             registered_hotkey: None,
+            clean_hotkey: None,
             command_hotkey: None,
             assistant_hotkey: None,
             assistant_provider: PromptProvider::Local,
             assistant_live_mode: false,
             assistant_live_model: String::new(),
             assistant_live_voice: String::new(),
+            assistant_live_voice_hint: String::new(),
             assistant_local_model: String::new(),
             assistant_capture_full_screen: false,
+            assistant_lantern_seconds: default_assistant_lantern_seconds(),
             assistant_speak_reply: true,
             assistant_use_elevenlabs: false,
+            assistant_use_zonos: false,
+            assistant_zonos_url: String::new(),
+            assistant_zonos_voice: String::new(),
+            assistant_zonos_style: ZonosVoiceStyle::Natural,
+            assistant_zonos_speed: default_zonos_speed(),
             assistant_windows_voice: String::new(),
             assistant_elevenlabs_voice: String::new(),
             assistant_elevenlabs_voice_name: String::new(),
@@ -703,6 +833,7 @@ impl Default for Settings {
             destination: Destination::LastApp,
             sounds: true,
             floating_card: true,
+            lantern_dodge: false,
             live_preview: true,
             restore_clipboard: true,
             quiet_mode: false,
@@ -735,7 +866,7 @@ impl Default for Settings {
             prompt_target: PromptTarget::Auto,
             auto_check_updates: true,
             learn: true,
-            theme: ThemeId::ClassicBlueprint,
+            theme: ThemeId::AtelierObsidian,
             layout: LayoutId::Sidebar,
             zoom: 1.0,
             sidebar_collapsed: false,
@@ -756,11 +887,17 @@ impl Default for Settings {
             stacked_messages: false,
             creator_mode: false,
             sound_pack: default_sound_pack(),
-            lantern_style: crate::lantern_anim::LanternStyle::default(),
+            lantern_style: crate::lantern_style::LanternStyle::default(),
+            pre_prism_lantern_style: None,
             dictation_only: false,
             mode_chosen: false,
             start_minimized_to_tray: false,
             last_seen_version: String::new(),
+            lab_recent_folders: Vec::new(),
+            toolbox_enabled: true,
+            toolbox_file_path: String::new(),
+            pending_first_gui_launch: false,
+            extra_fields: serde_json::Map::new(),
         }
     }
 }
@@ -805,72 +942,135 @@ fn quarantine_corrupt_file(path: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
+fn load_json_with_quarantine_ex<T>(
+    path: &Path,
+    label: &str,
+    parse: impl FnOnce(&str) -> Result<T, serde_json::Error>,
+    default: impl FnOnce() -> T,
+) -> (T, Option<String>, bool) {
+    let mut raw = None;
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                raw = Some(s);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (default(), None, false);
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+            }
+        }
+    }
+    let Some(raw) = raw else {
+        let e = last_err.expect("read error");
+        return (
+            default(),
+            Some(format!(
+                "Could not read {label} ({e}). Using defaults in read-only mode so your saved file is not overwritten."
+            )),
+            true,
+        );
+    };
+    if raw.trim().is_empty() {
+        return (default(), None, false);
+    }
+    match parse(&raw) {
+        Ok(value) => (value, None, false),
+        Err(parse_err) => {
+            let (warning, read_only) = match quarantine_corrupt_file(path) {
+                Ok(backup) => {
+                    let backup_name = backup
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| backup.display().to_string());
+                    (
+                        format!(
+                            "Your saved {label} file was unreadable ({parse_err}) and was moved to {backup_name}. Using defaults."
+                        ),
+                        false,
+                    )
+                }
+                Err(rename_err) => (
+                    format!(
+                        "Your saved {label} file was unreadable ({parse_err}) and could not be quarantined ({rename_err}). Using defaults in read-only mode."
+                    ),
+                    true,
+                ),
+            };
+            (default(), Some(warning), read_only)
+        }
+    }
+}
+
 pub(crate) fn load_json_with_quarantine<T>(
     path: &Path,
     label: &str,
     parse: impl FnOnce(&str) -> Result<T, serde_json::Error>,
     default: impl FnOnce() -> T,
 ) -> (T, Option<String>) {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (default(), None),
-        Err(e) => {
-            return (
-                default(),
-                Some(format!("Could not read {label} ({e}). Using defaults.")),
-            )
-        }
-    };
-    if raw.trim().is_empty() {
-        return (default(), None);
-    }
-    match parse(&raw) {
-        Ok(value) => (value, None),
-        Err(parse_err) => {
-            let warning = match quarantine_corrupt_file(path) {
-                Ok(backup) => {
-                    let backup_name = backup
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| backup.display().to_string());
-                    format!(
-                        "Your saved {label} file was unreadable ({parse_err}) and was moved to {backup_name}. Using defaults."
-                    )
-                }
-                Err(rename_err) => format!(
-                    "Your saved {label} file was unreadable ({parse_err}) and could not be quarantined ({rename_err}). Using defaults."
-                ),
-            };
-            (default(), Some(warning))
-        }
-    }
+    let (v, warn, _) = load_json_with_quarantine_ex(path, label, parse, default);
+    (v, warn)
 }
 
-fn load_settings_from(path: &Path) -> (Settings, Option<String>) {
-    load_json_with_quarantine(
+#[derive(Debug)]
+pub struct SettingsLoadOutcome {
+    pub settings: Settings,
+    pub warning: Option<String>,
+    pub is_fresh_install: bool,
+    pub read_only_on_disk: bool,
+}
+
+pub(crate) fn load_settings_with_outcome_from(path: &Path) -> SettingsLoadOutcome {
+    let missing_on_disk =
+        std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let (settings, warning, read_only_on_disk) = load_json_with_quarantine_ex(
         path,
         "settings",
         |s| serde_json::from_str::<Settings>(s),
         Settings::default,
-    )
+    );
+    let is_fresh_install = missing_on_disk || settings.pending_first_gui_launch;
+    SettingsLoadOutcome {
+        settings,
+        warning,
+        is_fresh_install,
+        read_only_on_disk,
+    }
 }
 
+fn load_settings_from(path: &Path) -> (Settings, Option<String>) {
+    let out = load_settings_with_outcome_from(path);
+    (out.settings, out.warning)
+}
+
+#[cfg(test)]
 fn load_settings_with_freshness_from(path: &Path) -> (Settings, Option<String>, bool) {
-    let is_fresh_install =
-        std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    let (settings, warning) = load_settings_from(path);
-    (settings, warning, is_fresh_install)
+    let out = load_settings_with_outcome_from(path);
+    (out.settings, out.warning, out.is_fresh_install)
 }
 
 static SETTINGS_WARNING: Mutex<Option<String>> = Mutex::new(None);
+static SETTINGS_READ_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub fn load_settings_with_freshness() -> (Settings, bool) {
-    let (settings, warning, is_fresh_install) =
-        load_settings_with_freshness_from(&data_dir().join("settings.json"));
-    if let Some(msg) = warning {
+    let out = load_settings_with_outcome_from(&data_dir().join("settings.json"));
+    if let Some(msg) = out.warning {
         *SETTINGS_WARNING.lock().unwrap() = Some(msg);
     }
-    (settings, is_fresh_install)
+    SETTINGS_READ_ONLY.store(out.read_only_on_disk, std::sync::atomic::Ordering::Release);
+    (out.settings, out.is_fresh_install)
+}
+
+#[allow(dead_code)]
+pub fn take_settings_read_only() -> bool {
+    SETTINGS_READ_ONLY.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub fn load_settings_with_warning() -> (Settings, Option<String>) {
@@ -889,8 +1089,379 @@ pub fn load_settings() -> Settings {
     settings
 }
 
+#[allow(dead_code)]
 pub fn save_settings_checked(s: &Settings) -> std::io::Result<()> {
     write_settings(&data_dir().join("settings.json"), s)
+}
+
+pub fn load_settings_from_strict(path: &Path) -> Result<Settings, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) => return Err(format!("Could not read settings: {e}")),
+    };
+    serde_json::from_str::<Settings>(&raw)
+        .map_err(|e| format!("Could not parse settings.json: {e}"))
+}
+
+fn load_settings_for_rmw(path: &Path) -> Result<Settings, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) => return Err(format!("Could not read settings: {e}")),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Settings::default());
+    }
+    serde_json::from_str::<Settings>(&raw)
+        .map_err(|e| format!("Could not parse settings.json: {e}"))
+}
+
+pub fn mutate_settings_locked_at(
+    path: &Path,
+    mutate: impl FnOnce(&mut Settings),
+) -> Result<Settings, String> {
+    let _write_lock = DataWriteLock::acquire()?;
+    let mut settings = load_settings_for_rmw(path)?;
+    mutate(&mut settings);
+    write_settings(path, &settings).map_err(|e| format!("Could not save settings: {e}"))?;
+    Ok(settings)
+}
+
+#[allow(dead_code)]
+pub fn mutate_settings_locked(
+    mutate: impl FnOnce(&mut Settings),
+) -> Result<Settings, String> {
+    mutate_settings_locked_at(&data_dir().join("settings.json"), mutate)
+}
+
+pub const DATA_WRITE_LOCK_NAME: &str = "Local\\DraftrDataWriteLock";
+pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\DraftrSingleInstance";
+const LOCK_TIMEOUT_MS: u32 = 3_000;
+
+#[cfg(windows)]
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Strips Windows `\\?\` / `\\?\UNC\` extended-length path prefixes for uniform comparison.
+pub(crate) fn strip_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Window property marker set by the live (non-preview) Draftr GUI window in `win_ipc::install`.
+#[cfg(windows)]
+pub(crate) const GUI_IPC_WINDOW_PROP: &str = "DraftrGuiIpc";
+
+/// Compares two filesystem paths normalized for Windows case-insensitivity, slash direction,
+/// trailing separators, and `\\?\` extended-length prefixes.
+pub(crate) fn normalized_paths_equal(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let raw = resolved.to_string_lossy();
+        let stripped = strip_verbatim_prefix(&raw);
+        let unified = stripped.replace('/', "\\");
+        unified.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// Verifies whether `candidate_exe` is a live Draftr executable sitting in the same installation
+/// directory as `own_exe` (matching `Draftr.exe` or an in-flight `Draftr.exe.old*` update image).
+#[cfg(any(windows, test))]
+pub(crate) fn is_verified_sibling_draftr_exe(own_exe: &Path, candidate_exe: &Path) -> bool {
+    let split_dir_name = |p: &Path| -> Option<(String, String)> {
+        let s = strip_verbatim_prefix(&p.to_string_lossy()).replace('/', "\\");
+        let trimmed = s.trim_end_matches('\\');
+        let (dir, name) = trimmed.rsplit_once('\\')?;
+        if dir.is_empty() || name.is_empty() {
+            return None;
+        }
+        Some((dir.to_owned(), name.to_owned()))
+    };
+    let (Some((own_dir, _)), Some((cand_dir, fname))) =
+        (split_dir_name(own_exe), split_dir_name(candidate_exe))
+    else {
+        return false;
+    };
+    if !own_dir.eq_ignore_ascii_case(&cand_dir) {
+        return false;
+    }
+    let lower = fname.to_ascii_lowercase();
+    lower == "draftr.exe"
+        || lower == "draftr.exe.old"
+        || lower
+            .strip_prefix("draftr.exe.old.")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
+/// Enumerates live (non-preview) Draftr GUI top-level windows verified by:
+/// 1. Window title (`"Draftr"` or `"Draftr Trial"`),
+/// 2. Live GUI IPC marker property (`DraftrGuiIpc == 1`, absent on `--ui-check`/`--screenshot`),
+/// 3. Owning process image path (`QueryFullProcessImageNameW`) matching `Draftr.exe` in the same
+///    install directory as `current_exe()` and `pid != current_process_id`.
+///
+/// Calls `on_hwnd(hwnd as isize)`. Return `false` from `on_hwnd` to stop enumeration early.
+#[cfg(windows)]
+pub(crate) fn for_each_verified_draftr_gui_window<F: FnMut(isize) -> bool>(on_hwnd: F) {
+    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetPropW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    let Ok(own_exe) = std::env::current_exe() else {
+        return;
+    };
+    let prop_w = to_wide_null(GUI_IPC_WINDOW_PROP);
+
+    struct State<'a, F: FnMut(isize) -> bool> {
+        own_pid: u32,
+        own_exe: &'a Path,
+        prop_ptr: *const u16,
+        on_hwnd: F,
+    }
+
+    unsafe extern "system" fn enum_proc<F: FnMut(isize) -> bool>(
+        hwnd: HWND,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let state = unsafe { &mut *(lparam as *mut State<'_, F>) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == 0 || pid == state.own_pid {
+            return 1;
+        }
+        let marker = unsafe { GetPropW(hwnd, state.prop_ptr) };
+        if (marker as usize) != 1 {
+            return 1;
+        }
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if !(6..=64).contains(&len) {
+            return 1;
+        }
+        let mut title_buf = [0u16; 64];
+        let copied = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        if copied <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..(copied as usize).min(title_buf.len())]);
+        if title != "Draftr" && title != "Draftr Trial" {
+            return 1;
+        }
+        let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc.is_null() {
+            return 1;
+        }
+        let mut path_buf = [0u16; 1024];
+        let mut path_len = path_buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(proc, 0, path_buf.as_mut_ptr(), &mut path_len) };
+        unsafe { CloseHandle(proc) };
+        if ok == 0 || path_len == 0 {
+            return 1;
+        }
+        let full = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+        if !is_verified_sibling_draftr_exe(state.own_exe, Path::new(&full)) {
+            return 1;
+        }
+        if (state.on_hwnd)(hwnd as isize) { 1 } else { 0 }
+    }
+
+    let mut state = State {
+        own_pid: std::process::id(),
+        own_exe: &own_exe,
+        prop_ptr: prop_w.as_ptr(),
+        on_hwnd,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc::<F>),
+            (&mut state as *mut State<'_, F>) as LPARAM,
+        );
+    }
+}
+
+/// Returns `true` when the named Win32 mutex currently exists in this session.
+#[cfg(windows)]
+pub(crate) fn is_named_mutex_held(name: &str) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let wide = to_wide_null(name);
+    let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr()) };
+    if h.is_null() {
+        false
+    } else {
+        unsafe { CloseHandle(h) };
+        true
+    }
+}
+
+/// Returns `true` when the primary Draftr GUI single-instance mutex (`Local\DraftrSingleInstance`)
+/// is currently held by a running Draftr window.
+#[cfg(windows)]
+pub(crate) fn is_gui_single_instance_running() -> bool {
+    is_named_mutex_held(SINGLE_INSTANCE_MUTEX_NAME)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_gui_single_instance_running() -> bool {
+    false
+}
+
+/// RAII guard holding the cross-process `Local\DraftrDataWriteLock` mutex (Win32 mutex / Unix `flock`).
+pub struct DataWriteLock {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    _file: Option<std::fs::File>,
+    #[cfg(unix)]
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+    #[cfg(not(any(windows, unix)))]
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(not(windows))]
+thread_local! {
+    static NON_WIN_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl DataWriteLock {
+    /// Acquire `Local\DraftrDataWriteLock` with a 3-second timeout.
+    pub fn acquire() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            };
+            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+            let name = to_wide_null(DATA_WRITE_LOCK_NAME);
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err("Could not open Draftr cross-process data write lock.".into());
+            }
+            let wait = unsafe { WaitForSingleObject(handle, LOCK_TIMEOUT_MS) };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                Ok(Self { handle })
+            } else {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                if wait == WAIT_TIMEOUT {
+                    Err(
+                        "Timed out waiting 3s for Draftr data write lock (Local\\DraftrDataWriteLock). Please retry."
+                            .into(),
+                    )
+                } else {
+                    Err(format!(
+                        "Failed to acquire Draftr data write lock (WaitForSingleObject status {wait})."
+                    ))
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let depth = NON_WIN_LOCK_DEPTH.with(|d| d.get());
+            if depth > 0 {
+                NON_WIN_LOCK_DEPTH.with(|d| d.set(depth.saturating_add(1)));
+                return Ok(Self {
+                    _file: None,
+                    _guard: None,
+                });
+            }
+            let guard = LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let dir = data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let lock_path = dir.join(".write.lock");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| format!("Could not open Draftr cross-process data write lock: {e}"))?;
+            let fd = file.as_raw_fd();
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(u64::from(LOCK_TIMEOUT_MS));
+            loop {
+                let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    NON_WIN_LOCK_DEPTH.with(|d| d.set(depth.saturating_add(1)));
+                    return Ok(Self {
+                        _file: Some(file),
+                        _guard: Some(guard),
+                    });
+                }
+                let err = std::io::Error::last_os_error();
+                let raw = err.raw_os_error();
+                if raw == Some(libc::EINTR) {
+                    continue;
+                }
+                if raw != Some(libc::EWOULDBLOCK) && raw != Some(libc::EAGAIN) {
+                    return Err(format!("Failed to acquire Draftr data write lock: {err}"));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(
+                        "Timed out waiting 3s for Draftr data write lock (.write.lock). Please retry."
+                            .into(),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let depth = NON_WIN_LOCK_DEPTH.with(|d| d.get());
+            let guard = if depth == 0 {
+                Some(
+                    LOCK.get_or_init(|| Mutex::new(()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                )
+            } else {
+                None
+            };
+            NON_WIN_LOCK_DEPTH.with(|d| d.set(depth.saturating_add(1)));
+            Ok(Self { _guard: guard })
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for DataWriteLock {
+    fn drop(&mut self) {
+        NON_WIN_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DataWriteLock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+        if !self.handle.is_null() {
+            unsafe {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
 }
 
 fn write_settings(path: &Path, settings: &Settings) -> std::io::Result<()> {
@@ -965,9 +1536,16 @@ impl HistoryEntry {
             &self.cleaned
         }
     }
+
+    /// Returns true for rows that are not live dictation sessions (voice commands,
+    /// imported audio files, and Home Voice test sandbox trials).
+    pub fn is_non_dictation(&self) -> bool {
+        matches!(self.kind.as_str(), "command" | "file_import" | "voice_test")
+            || self.outcome.eq_ignore_ascii_case("voice test")
+    }
 }
 
-fn load_history_from(dir: &Path) -> Vec<HistoryEntry> {
+pub(crate) fn load_history_from(dir: &Path) -> Vec<HistoryEntry> {
     let mut rows = read_history_rows(&dir.join("history.1.jsonl"));
     rows.extend(read_history_rows(&dir.join("history.jsonl")));
     rows
@@ -1014,16 +1592,6 @@ pub fn record_api_attempt() -> std::io::Result<()> {
     record_api_attempt_at(&data_dir().join("api-attempts.txt"), month)
 }
 
-fn unpriced_api_attempts_from(path: &Path, month: &str) -> usize {
-    std::fs::read_to_string(path).map_or(0, |text| text.lines().filter(|line| *line == month).count())
-}
-
-pub fn unpriced_api_attempts() -> usize {
-    let (date, _) = now_stamp();
-    let Some(month) = date.get(..7) else { return 0 };
-    unpriced_api_attempts_from(&data_dir().join("api-attempts.txt"), month)
-}
-
 fn read_history_rows(path: &Path) -> Vec<HistoryEntry> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
@@ -1040,6 +1608,9 @@ pub fn vocab_words(vocab: &str) -> Vec<String> {
         .map(|w| w.to_string())
         .collect()
 }
+
+/// Maximum serialized CSV length persisted in `settings.vocab`.
+pub const MAX_VOCAB_BYTES: usize = 16_000;
 
 /// Lowercase stop-words excluded from automatic vocabulary suggestions (matched case-insensitively).
 const SUGGEST_STOP: &[&str] = &[
@@ -1060,7 +1631,11 @@ const SUGGEST_STOP: &[&str] = &[
     "october", "november", "december",
 ];
 
-fn is_shouting_entry(text: &str) -> bool {
+pub(crate) fn is_suggest_stop(lower: &str) -> bool {
+    SUGGEST_STOP.contains(&lower)
+}
+
+pub(crate) fn is_shouting_entry(text: &str) -> bool {
     let mut alpha = 0usize;
     let mut upper = 0usize;
     let mut words = 0usize;
@@ -1098,7 +1673,7 @@ pub fn suggest_vocab(history: &[HistoryEntry], vocab: &str, dismissed: &[String]
     let mut counts: std::collections::HashMap<String, std::collections::HashMap<String, usize>> =
         std::collections::HashMap::new();
     for e in history {
-        if e.kind == "command" {
+        if e.is_non_dictation() {
             continue;
         }
         let text = e.text();
@@ -1204,11 +1779,19 @@ fn history_writer() -> &'static mpsc::Sender<HistoryJob> {
                 for job in rx {
                     match job {
                         HistoryJob::UpdateOutcome { path, entry, outcome } => {
-                            if let Err(err) = replace_history_outcome(&path, &entry, &outcome) {
+                            let is_default_history = path == data_dir().join("history.jsonl");
+                            let res = if is_default_history {
+                                DataWriteLock::acquire()
+                                    .map_err(std::io::Error::other)
+                                    .and_then(|_lock| replace_history_outcome(&path, &entry, &outcome))
+                            } else {
+                                replace_history_outcome(&path, &entry, &outcome)
+                            };
+                            if let Err(err) = res {
                                 let msg = format!("Could not update history outcome: {err}");
                                 eprintln!("{msg}");
                                 *last_history_error_cell().lock().unwrap() = Some(msg.clone());
-                                if path == data_dir().join("history.jsonl") {
+                                if is_default_history {
                                     crate::diagnostics::error(&msg);
                                 }
                             }
@@ -1234,11 +1817,13 @@ pub fn flush_history_updates() {
 
 pub fn append_history(e: &HistoryEntry) -> std::io::Result<()> {
     flush_history_updates();
+    let _lock = DataWriteLock::acquire().map_err(std::io::Error::other)?;
     append_history_row(&data_dir().join("history.jsonl"), e)
 }
 
 pub fn update_latest_history_outcome(entry: &HistoryEntry, outcome: &str) -> std::io::Result<()> {
     flush_history_updates();
+    let _lock = DataWriteLock::acquire().map_err(std::io::Error::other)?;
     replace_history_outcome(&data_dir().join("history.jsonl"), entry, outcome)
 }
 
@@ -1309,13 +1894,17 @@ fn rotate_history_if_needed(
             .map(|s| format!("{}.1.jsonl", s.to_string_lossy()))
             .unwrap_or_else(|| "history.1.jsonl".into());
         let archive_path = path.with_file_name(archive_name);
-        let mut combined = std::fs::read(&archive_path).unwrap_or_default();
+        let mut combined = match std::fs::read(&archive_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         if !combined.is_empty() && !combined.ends_with(b"\n") {
             combined.push(b'\n');
         }
         combined.extend_from_slice(rotated_prefix);
         let bounded_archive = trim_jsonl_tail(&combined, max_bytes.min(usize::MAX as u64) as usize);
-        let _ = atomic_write(&archive_path, bounded_archive);
+        atomic_write(&archive_path, bounded_archive)?;
     }
 
     atomic_write(path, kept_tail)?;
@@ -1405,6 +1994,13 @@ fn record_app_icon_in(
 
 static APP_ICONS_PREVIEW: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static APP_ICONS_REV: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic revision counter bumped whenever `app-icons.json` changes in memory.
+pub fn app_icons_revision() -> u64 {
+    APP_ICONS_REV.load(Ordering::Acquire)
+}
 
 /// Disables reading or writing `%APPDATA%\Draftr\app-icons.json` in preview/UI-check runs.
 pub fn set_app_icons_preview_mode(preview: bool) {
@@ -1433,6 +2029,17 @@ pub fn record_app_icon(app_name: &str, icon_b64: &str) {
     if key.is_empty() || icon_b64.is_empty() {
         return;
     }
+    {
+        let guard = app_icons_cell().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.get(&key) {
+            if prev == icon_b64 || is_sharp_app_icon(prev) || !is_sharp_app_icon(icon_b64) {
+                return;
+            }
+        }
+    }
+    let Ok(_lock) = DataWriteLock::acquire() else {
+        return;
+    };
     let mut guard = app_icons_cell().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(prev) = guard.get(&key) {
         if prev == icon_b64 || is_sharp_app_icon(prev) || !is_sharp_app_icon(icon_b64) {
@@ -1442,6 +2049,7 @@ pub fn record_app_icon(app_name: &str, icon_b64: &str) {
     let mut map = (**guard).clone();
     if record_app_icon_in(&data_dir(), &mut map, app_name, icon_b64) {
         *guard = Arc::new(map);
+        APP_ICONS_REV.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1483,6 +2091,78 @@ mod history_tests {
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
+
+    #[test]
+    fn rotate_history_aborts_without_truncating_when_archive_write_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-rotate-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history.jsonl");
+        let archive_blocker = dir.join("history.1.jsonl");
+        // Occupy archive path with a directory so atomic_write(&archive_path, ..) fails.
+        std::fs::create_dir(&archive_blocker).unwrap();
+
+        let mut original = Vec::new();
+        for i in 0..8 {
+            let row = HistoryEntry {
+                raw: format!("Dictation row {i} with enough bytes to exceed rotation limit"),
+                ..Default::default()
+            };
+            original.extend(serde_json::to_vec(&row).unwrap());
+            original.push(b'\n');
+        }
+        std::fs::write(&file, &original).unwrap();
+
+        let res = rotate_history_if_needed(&file, 150, 80);
+        assert!(
+            res.is_err(),
+            "rotation must fail instead of silently swallowing archive write errors"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            original,
+            "history.jsonl must remain intact when archive write fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_history_in_removes_voice_profile_cache_and_app_icons() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-clear-history-in-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let files = [
+            dir.join("history.jsonl"),
+            dir.join("history.1.jsonl"),
+            dir.join(APP_ICONS_FILE),
+            dir.join(crate::voice_profile::CACHE_FILENAME),
+        ];
+        for f in &files {
+            std::fs::write(f, b"{\"sample\":true}\n").unwrap();
+            assert!(f.exists());
+        }
+
+        clear_history_in(&dir).unwrap();
+        for f in &files {
+            assert!(
+                !f.exists(),
+                "clear_history_in must remove {}",
+                f.display()
+            );
+        }
+
+        // Calling again on an already-clean directory succeeds idempotently.
+        clear_history_in(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn remove_history_file(path: &Path) -> std::io::Result<()> {
@@ -1493,16 +2173,39 @@ fn remove_history_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
+pub(crate) fn clear_history_in(dir: &Path) -> std::io::Result<()> {
+    let mut first_err: Option<std::io::Error> = None;
+    for name in [
+        "history.jsonl",
+        "history.1.jsonl",
+        APP_ICONS_FILE,
+        crate::voice_profile::CACHE_FILENAME,
+    ] {
+        if let Err(err) = remove_history_file(&dir.join(name)) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 pub fn clear_history() -> std::io::Result<()> {
     flush_history_updates();
+    let _lock = DataWriteLock::acquire().map_err(std::io::Error::other)?;
     let dir = data_dir();
-    remove_history_file(&dir.join("history.jsonl"))?;
-    remove_history_file(&dir.join("history.1.jsonl"))?;
-    remove_history_file(&dir.join(APP_ICONS_FILE))?;
-    if !cfg!(test) && !APP_ICONS_PREVIEW.load(Ordering::Acquire) {
+    let res = clear_history_in(&dir);
+    if !cfg!(test)
+        && !APP_ICONS_PREVIEW.load(Ordering::Acquire)
+        && !dir.join(APP_ICONS_FILE).exists()
+    {
         *app_icons_cell().lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(HashMap::new());
+        APP_ICONS_REV.fetch_add(1, Ordering::AcqRel);
     }
-    Ok(())
+    res
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1575,6 +2278,46 @@ pub fn now_stamp() -> (String, u64) {
     {
         (format!("t+{unix}"), unix)
     }
+}
+
+/// Current local calendar date as `(year, month, day)`.
+pub fn local_today_ymd() -> (i32, u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut t = unsafe { std::mem::zeroed() };
+        unsafe { GetLocalTime(&mut t) };
+        (i32::from(t.wYear), u32::from(t.wMonth), u32::from(t.wDay))
+    }
+    #[cfg(not(windows))]
+    {
+        crate::insights::civil_from_days((now_unix() / 86_400) as i64)
+    }
+}
+
+/// Format a Unix timestamp in local time (`"YYYY-MM-DD HH:MM"`).
+pub fn format_local_unix_stamp(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "Saved snapshot".to_owned();
+    }
+    let (now_when, now_u) = now_stamp();
+    let offset = crate::insights::local_offset_secs_from(&now_when, now_u);
+    let adjusted = (unix_secs as i64).saturating_add(offset);
+    let days = adjusted.div_euclid(86_400);
+    let rem = adjusted.rem_euclid(86_400) as u64;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let (y, m, d) = crate::insights::civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
+/// Split a search query into non-empty lowercase tokens.
+pub(crate) fn query_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1753,6 +2496,7 @@ mod tests {
         assert_eq!(legacy.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(legacy.hotkey, Hotkey::Pause);
         assert!(!legacy.cleanup);
+        assert_eq!(legacy.clean_hotkey, None);
         assert_eq!(legacy.assistant_hotkey, None);
         assert_eq!(legacy.assistant_provider, PromptProvider::Local);
         assert!(!legacy.assistant_live_mode);
@@ -1760,24 +2504,64 @@ mod tests {
         assert!(legacy.assistant_live_voice.is_empty());
         assert!(legacy.assistant_local_model.is_empty());
         assert!(!legacy.assistant_capture_full_screen);
+        assert_eq!(legacy.assistant_lantern_seconds, 2);
+        let mut edited = legacy.clone();
+        edited.assistant_lantern_seconds = 4;
+        let saved = serde_json::to_string(&edited).unwrap();
+        let restored: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.assistant_lantern_seconds, 4);
         assert!(legacy.assistant_speak_reply);
         assert!(!legacy.assistant_use_elevenlabs);
+        assert!(!legacy.assistant_use_zonos);
+        assert!(legacy.assistant_zonos_url.is_empty());
+        assert!(legacy.assistant_zonos_voice.is_empty());
+        assert_eq!(legacy.assistant_zonos_style, ZonosVoiceStyle::Natural);
+        assert_eq!(legacy.assistant_zonos_speed, 1.0);
         assert!(legacy.assistant_windows_voice.is_empty());
         assert!(legacy.assistant_elevenlabs_voice.is_empty());
         assert!(legacy.assistant_elevenlabs_voice_name.is_empty());
 
+        // Speed clamping handles non-finite, out-of-range, and 0.05 step rounding.
+        assert_eq!(clamp_zonos_speed(f32::NAN), 1.0);
+        assert_eq!(clamp_zonos_speed(f32::INFINITY), 1.0);
+        assert_eq!(clamp_zonos_speed(0.20), 0.75);
+        assert_eq!(clamp_zonos_speed(2.50), 1.40);
+        assert_eq!(clamp_zonos_speed(1.13), 1.15);
+
         // Assistant voice fields round-trip cleanly when saved.
-        let mut custom_voice_settings = Settings::default();
-        custom_voice_settings.assistant_windows_voice = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_EN-US_ZIRA_11.0".into();
-        custom_voice_settings.assistant_elevenlabs_voice = "EXAVITQu4vr4xnSDxMaL".into();
-        custom_voice_settings.assistant_elevenlabs_voice_name = "Sarah".into();
+        let custom_voice_settings = Settings {
+            assistant_windows_voice: "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_EN-US_ZIRA_11.0".into(),
+            assistant_elevenlabs_voice: "EXAVITQu4vr4xnSDxMaL".into(),
+            assistant_elevenlabs_voice_name: "Sarah".into(),
+            assistant_use_zonos: true,
+            assistant_zonos_url: "http://127.0.0.1:1929".into(),
+            assistant_zonos_voice: "Savannah_en-American_F_1".into(),
+            assistant_zonos_style: ZonosVoiceStyle::Upbeat,
+            assistant_zonos_speed: 1.15,
+            ..Settings::default()
+        };
         let serialized = serde_json::to_string(&custom_voice_settings).unwrap();
+        assert!(!serialized.contains("\"clean_hotkey\""), "None clean_hotkey should be omitted");
         std::fs::write(&settings_path, serialized).unwrap();
         let (reloaded, reloaded_warn) = load_settings_from(&settings_path);
         assert!(reloaded_warn.is_none());
+        assert_eq!(reloaded.clean_hotkey, None);
+
+        let with_clean = Settings {
+            clean_hotkey: Some("ctrl+shift+f8".into()),
+            ..Settings::default()
+        };
+        let with_clean_json = serde_json::to_string(&with_clean).unwrap();
+        let roundtrip_clean: Settings = serde_json::from_str(&with_clean_json).unwrap();
+        assert_eq!(roundtrip_clean.clean_hotkey.as_deref(), Some("ctrl+shift+f8"));
         assert_eq!(reloaded.assistant_windows_voice, custom_voice_settings.assistant_windows_voice);
         assert_eq!(reloaded.assistant_elevenlabs_voice, "EXAVITQu4vr4xnSDxMaL");
         assert_eq!(reloaded.assistant_elevenlabs_voice_name, "Sarah");
+        assert!(reloaded.assistant_use_zonos);
+        assert_eq!(reloaded.assistant_zonos_url, "http://127.0.0.1:1929");
+        assert_eq!(reloaded.assistant_zonos_voice, "Savannah_en-American_F_1");
+        assert_eq!(reloaded.assistant_zonos_style, ZonosVoiceStyle::Upbeat);
+        assert_eq!(reloaded.assistant_zonos_speed, 1.15);
 
         // Corrupt non-empty settings.json is quarantined to settings.json.corrupt.<ts>, and is_fresh_install == false.
         std::fs::write(&settings_path, "{broken settings json").unwrap();
@@ -1878,7 +2662,7 @@ mod tests {
         record_api_attempt_at(&attempts_path, "2026-11").unwrap();
         let after = std::fs::read_to_string(&attempts_path).unwrap();
         assert!(!after.contains("2026-10"));
-        assert_eq!(unpriced_api_attempts_from(&attempts_path, "2026-11"), 2);
+        assert_eq!(after.lines().filter(|line| *line == "2026-11").count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1942,6 +2726,8 @@ mod tests {
         assert!(legacy_settings.call_auto_detect);
         assert!(legacy_settings.vibe_coding_enabled);
         assert!(legacy_settings.vibe_coding_roots.is_empty());
+        assert!(legacy_settings.toolbox_enabled);
+        assert!(legacy_settings.toolbox_file_path.is_empty());
         assert!(legacy_settings.auto_learn_edits);
         assert!(!legacy_settings.mcp_allow_writes);
         assert!(!legacy_settings.deeplink_registered);
@@ -1954,7 +2740,7 @@ mod tests {
         assert_eq!(legacy_settings.sound_pack, "default");
         assert_eq!(
             legacy_settings.lantern_style,
-            crate::lantern_anim::LanternStyle::WordPlotter
+            crate::lantern_style::LanternStyle::ClassicRing
         );
 
         // Explicit overrides for true-default fields must take effect.
@@ -1968,6 +2754,8 @@ mod tests {
                 "call_auto_detect": false,
                 "vibe_coding_enabled": false,
                 "vibe_coding_roots": ["G:\\Apps\\Listen"],
+                "toolbox_enabled": false,
+                "toolbox_file_path": "C:\\Users\\alice\\AppData\\Roaming\\Draftr\\toolbox.md",
                 "auto_learn_edits": false,
                 "mcp_allow_writes": true,
                 "deeplink_registered": true,
@@ -1990,6 +2778,11 @@ mod tests {
         assert!(!overrides.call_auto_detect);
         assert!(!overrides.vibe_coding_enabled);
         assert_eq!(overrides.vibe_coding_roots, vec!["G:\\Apps\\Listen"]);
+        assert!(!overrides.toolbox_enabled);
+        assert_eq!(
+            overrides.toolbox_file_path,
+            "C:\\Users\\alice\\AppData\\Roaming\\Draftr\\toolbox.md"
+        );
         assert!(!overrides.auto_learn_edits);
         assert!(overrides.mcp_allow_writes);
         assert!(overrides.deeplink_registered);
@@ -2002,7 +2795,7 @@ mod tests {
         assert_eq!(overrides.sound_pack, "studio");
         assert_eq!(
             overrides.lantern_style,
-            crate::lantern_anim::LanternStyle::Lorenz
+            crate::lantern_style::LanternStyle::Lorenz
         );
     }
 
@@ -2083,10 +2876,12 @@ mod tests {
         assert!(validate_gemini_model("gpt-5").is_err());
         assert!(validate_gemini_model("gemini-").is_err());
 
-        let mut s = Settings::default();
-        s.claude_model = "claude-sonnet-5-5".into();
-        s.openai_model = "gpt-5".into();
-        s.gemini_model = "gemini-3.8-flash".into();
+        let s = Settings {
+            claude_model: "claude-sonnet-5-5".into(),
+            openai_model: "gpt-5".into(),
+            gemini_model: "gemini-3.8-flash".into(),
+            ..Default::default()
+        };
         assert_eq!(
             PromptProvider::Local.model_for_settings("qwen3.5:4b", &s),
             "qwen3.5:4b"
@@ -2112,12 +2907,15 @@ mod tests {
         s.destination = Destination::Workspace;
         s.call_auto_detect = true;
         s.vibe_coding_enabled = true;
+        s.toolbox_enabled = true;
+        s.toolbox_file_path = r"C:\dev\toolbox.md".into();
         s.command_hotkey = Some(Hotkey::RightShift);
         s.assistant_hotkey = Some(Hotkey::Pause);
 
         assert_eq!(s.effective_destination(), Destination::Workspace);
         assert!(s.effective_call_auto_detect());
         assert!(s.effective_vibe_coding());
+        assert!(s.effective_toolbox());
         assert_eq!(s.effective_command_hotkey(), Some(Hotkey::RightShift));
         assert_eq!(s.effective_assistant_hotkey(), Some(Hotkey::Pause));
 
@@ -2125,6 +2923,7 @@ mod tests {
         assert_eq!(s.effective_destination(), Destination::LastApp);
         assert!(!s.effective_call_auto_detect());
         assert!(!s.effective_vibe_coding());
+        assert!(!s.effective_toolbox());
         assert_eq!(s.effective_command_hotkey(), None);
         assert_eq!(s.effective_assistant_hotkey(), None);
         // Saved fields stay intact for lossless switching back to Full Workspace.
@@ -2165,5 +2964,184 @@ mod tests {
         assert_eq!(found, Some(exe_b));
         assert_eq!(find_exe_in_dirs("missing-bin", &[dir_a, dir_c]), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_settings_from_strict_errors_on_corrupt_json_without_quarantining() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-strict-settings-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Missing file returns defaults cleanly.
+        let missing = load_settings_from_strict(&path).expect("missing file should default");
+        assert_eq!(missing.schema_version, CURRENT_SCHEMA_VERSION);
+
+        // Valid JSON returns parsed Settings.
+        let custom = Settings {
+            quiet_mode: true,
+            ..Default::default()
+        };
+        write_settings(&path, &custom).unwrap();
+        let loaded = load_settings_from_strict(&path).expect("valid JSON should parse");
+        assert!(loaded.quiet_mode);
+
+        // Corrupt JSON returns Err and leaves the file untouched (no quarantine, no overwrite).
+        std::fs::write(&path, "{corrupt settings").unwrap();
+        let err = load_settings_from_strict(&path).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(path.exists(), "corrupt file must remain in place");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{corrupt settings");
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(quarantined.is_empty(), "strict loader must not quarantine");
+
+        // Empty existing file also errors instead of defaulting.
+        std::fs::write(&path, "").unwrap();
+        assert!(load_settings_from_strict(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_load_outcome_and_locked_rmw_preserve_disk_and_block_unc_speech_overrides() {
+        let dir = std::env::temp_dir().join(format!("draftr-f12-s1-storage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Non-NotFound read error (directory sitting at settings.json) sets read_only_on_disk = true.
+        let blocked_dir = dir.join("blocked");
+        std::fs::create_dir_all(blocked_dir.join("settings.json")).unwrap();
+        let blocked = load_settings_with_outcome_from(&blocked_dir.join("settings.json"));
+        assert!(blocked.read_only_on_disk, "unreadable settings.json must arm read-only guard");
+        assert!(blocked.warning.is_some());
+
+        // 2. Quarantined corrupt JSON moves file aside and stays writable (read_only_on_disk = false).
+        let corrupt_dir = dir.join("corrupt");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        let corrupt_path = corrupt_dir.join("settings.json");
+        std::fs::write(&corrupt_path, "{broken json").unwrap();
+        let quarantined = load_settings_with_outcome_from(&corrupt_path);
+        assert!(
+            !quarantined.read_only_on_disk,
+            "successfully quarantined corrupt settings.json must stay writable"
+        );
+        assert!(quarantined.warning.is_some());
+
+        // 3. 0-byte settings.json is writable and mutate_settings_locked_at succeeds while corrupt JSON fails closed.
+        let rmw_dir = dir.join("rmw");
+        std::fs::create_dir_all(&rmw_dir).unwrap();
+        let rmw_path = rmw_dir.join("settings.json");
+        std::fs::write(&rmw_path, "").unwrap();
+        let empty_out = load_settings_with_outcome_from(&rmw_path);
+        assert!(!empty_out.read_only_on_disk);
+        let updated = mutate_settings_locked_at(&rmw_path, |s| {
+            s.quiet_mode = true;
+        })
+        .expect("0-byte settings.json must succeed under locked RMW");
+        assert!(updated.quiet_mode);
+
+        std::fs::write(&rmw_path, "{corrupt").unwrap();
+        assert!(
+            mutate_settings_locked_at(&rmw_path, |s| s.quiet_mode = false).is_err(),
+            "corrupt settings.json must fail closed under locked RMW"
+        );
+
+        // 4. UNC/device overrides on transcribe_dir and speech_model are ignored.
+        for bad in [
+            r"\\attacker\share\transcribe",
+            "//attacker/share/model.gguf",
+            r"\\?\UNC\attacker\share\model.gguf",
+            r"\\.\PhysicalDrive0",
+        ] {
+            let td = effective_transcribe_dir(bad);
+            assert!(
+                !is_disallowed_network_or_device_path(&td.to_string_lossy()),
+                "effective_transcribe_dir leaked UNC/device path: {td:?}"
+            );
+            let sm = effective_speech_model(bad);
+            assert!(
+                !is_disallowed_network_or_device_path(&sm.to_string_lossy()),
+                "effective_speech_model leaked UNC/device path: {sm:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_write_lock_acquires_and_releases_cleanly() {
+        let lock = DataWriteLock::acquire().expect("first DataWriteLock acquire");
+        drop(lock);
+        let handle = std::thread::spawn(|| {
+            let thread_lock = DataWriteLock::acquire().expect("cross-thread acquire after drop");
+            drop(thread_lock);
+        });
+        handle.join().expect("lock worker thread should finish cleanly");
+        let reacquired = DataWriteLock::acquire().expect("re-acquire after worker thread");
+        drop(reacquired);
+    }
+
+    #[test]
+    fn f13_slice1_verified_sibling_exe_matching() {
+        let own = Path::new(r"G:\Apps\Draftr\draftr-cli.exe");
+        assert!(is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe")));
+        assert!(is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe.old")));
+        assert!(is_verified_sibling_draftr_exe(own, Path::new(r"\\?\G:\Apps\Draftr\draftr.exe.old.12345.1")));
+        assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"C:\Temp\Draftr.exe")));
+        assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\explorer.exe")));
+        assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe.evil.exe")));
+        assert!(!is_verified_sibling_draftr_exe(own, Path::new(r"G:\Apps\Draftr\Draftr.exe.old.evil.exe")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f13_review_single_instance_mutex_name_and_detection() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        assert_eq!(SINGLE_INSTANCE_MUTEX_NAME, "Local\\DraftrSingleInstance");
+        let unique = format!("Local\\DraftrTestMutexProbe_{}", std::process::id());
+        assert!(!is_named_mutex_held(&unique));
+        let wide = to_wide_null(&unique);
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        assert!(!h.is_null(), "CreateMutexW should succeed");
+        assert!(is_named_mutex_held(&unique));
+        unsafe { CloseHandle(h) };
+        assert!(!is_named_mutex_held(&unique));
+    }
+
+    #[test]
+    fn f13_slice2_unknown_json_fields_preserved_across_stores() {
+        let s_raw = r#"{"schema_version":1,"future_v2_flag":true,"future_nested":{"k":42}}"#;
+        let s: Settings = serde_json::from_str(s_raw).unwrap();
+        let s_out: serde_json::Value = serde_json::to_value(&s).unwrap();
+        assert_eq!(s_out["future_v2_flag"], serde_json::json!(true));
+        assert_eq!(s_out["future_nested"]["k"], serde_json::json!(42));
+
+        let d: crate::dictionary::DictionaryStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&d).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let f: crate::scratchpad::FolderStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&f).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let sp: crate::scratchpad::ScratchpadStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&sp).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let t: crate::tasks::TaskStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&t).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let m: crate::meeting::MeetingNote = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&m).unwrap()["future_v2_flag"], serde_json::json!(true));
+
+        let tr: crate::transforms::TransformStore = serde_json::from_str(s_raw).unwrap();
+        assert_eq!(serde_json::to_value(&tr).unwrap()["future_v2_flag"], serde_json::json!(true));
     }
 }

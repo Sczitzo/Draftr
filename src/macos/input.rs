@@ -302,7 +302,52 @@ fn usage_check(value: &str, parsed: Binding) -> Assessment {
     ("clear", "")
 }
 
-pub fn check_hotkey(_core: &Core, choice: &str) -> Assessment {
+pub fn is_escape_down() -> bool {
+    key_state(K_VK_MAC_ESCAPE)
+}
+
+fn apply_hotkey_slot_to_settings(
+    target: &mut crate::storage::Settings,
+    slot: crate::settings_bridge::HotkeySlot,
+    choice: &str,
+    parsed: Binding,
+) -> bool {
+    use crate::settings_bridge::HotkeySlot;
+    match (slot, parsed) {
+        (HotkeySlot::PlainDictation, Binding::Legacy(key)) => {
+            target.hotkey = key;
+            target.registered_hotkey = None;
+            true
+        }
+        (
+            HotkeySlot::PlainDictation,
+            Binding::Registered { .. } | Binding::MouseButton(_),
+        ) => {
+            target.registered_hotkey = Some(choice.into());
+            true
+        }
+        (HotkeySlot::CleanDictation, _) => {
+            target.clean_hotkey = Some(choice.into());
+            true
+        }
+        (HotkeySlot::CommandMode, Binding::Legacy(key)) => {
+            target.command_hotkey = Some(key);
+            true
+        }
+        (HotkeySlot::ScreenAssistant, Binding::Legacy(key)) => {
+            target.assistant_hotkey = Some(key);
+            true
+        }
+        (_, _) => false,
+    }
+}
+
+pub fn check_hotkey_for_slot(
+    core: &Core,
+    slot: crate::settings_bridge::HotkeySlot,
+    choice: &str,
+) -> Assessment {
+    use crate::settings_bridge::HotkeySlot;
     let Some(parsed) = binding(choice) else {
         return (
             "blocked",
@@ -312,54 +357,98 @@ pub fn check_hotkey(_core: &Core, choice: &str) -> Assessment {
     if matches!(parsed, Binding::Controller(_)) {
         return ("blocked", "Controller bindings are only supported on Windows.");
     }
+    if matches!(slot, HotkeySlot::CommandMode | HotkeySlot::ScreenAssistant)
+        && !matches!(parsed, Binding::Legacy(_))
+    {
+        return ("blocked", "Choose one of the single-key presets for this slot.");
+    }
     if let Binding::Registered { key, .. } = parsed {
         if vk_to_mac_keycode(key).is_none() {
             return ("blocked", "That key is not supported on macOS.");
         }
     }
+    let settings = core.settings.lock().unwrap().clone();
+    if let Some(other) = crate::settings_bridge::hotkey_conflict_role(choice, &settings, slot) {
+        return match other {
+            "Dictate & Paste" => ("blocked", "Already used by Dictate & Paste."),
+            "Dictate, Clean & Paste" => ("blocked", "Already used by Dictate, Clean & Paste."),
+            "Command Mode" => ("blocked", "Already used by Command Mode."),
+            "Screen Assistant" => ("blocked", "Already used by Screen Assistant."),
+            _ => ("blocked", "Already used by another shortcut."),
+        };
+    }
     usage_check(choice, parsed)
 }
 
-pub fn save_hotkey(core: &Core, choice: &str, warning_acknowledged: bool) -> bool {
+pub fn save_hotkey_for_slot(
+    core: &Core,
+    slot: crate::settings_bridge::HotkeySlot,
+    choice: &str,
+    warning_acknowledged: bool,
+) -> bool {
     let _guard = HOTKEY_CONTROL
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap();
-    let check = check_hotkey(core, choice);
+    if core.phase() != Phase::Idle {
+        return false;
+    }
+    let check = check_hotkey_for_slot(core, slot, choice);
     if check.0 == "blocked" || (check.0 == "warning" && !warning_acknowledged) {
         return false;
     }
     let Some(parsed) = binding(choice) else {
         return false;
     };
-    let mut settings = core.settings.lock().unwrap();
-    let mut proposed = settings.clone();
-    match parsed {
-        Binding::Legacy(key) => {
-            proposed.hotkey = key;
-            proposed.registered_hotkey = None;
-            if proposed.command_hotkey == Some(key) {
-                proposed.command_hotkey = None;
-            }
-            if proposed.assistant_hotkey == Some(key) {
-                proposed.assistant_hotkey = None;
-            }
-        }
-        Binding::Registered { .. } | Binding::MouseButton(_) | Binding::Controller(_) => {
-            proposed.registered_hotkey = Some(choice.into());
-            if proposed.command_hotkey.map(crate::settings_bridge::hotkey_id) == Some(choice) {
-                proposed.command_hotkey = None;
-            }
-            if proposed.assistant_hotkey.map(crate::settings_bridge::hotkey_id) == Some(choice) {
-                proposed.assistant_hotkey = None;
-            }
-        }
-    }
-    if !core.preview && storage::save_settings_checked(&proposed).is_err() {
+    let mut proposed = core.settings.lock().unwrap().clone();
+    if crate::settings_bridge::hotkey_conflict_role(choice, &proposed, slot).is_some() {
         return false;
     }
-    *settings = proposed;
+    if !apply_hotkey_slot_to_settings(&mut proposed, slot, choice, parsed) {
+        return false;
+    }
+    if !core.preview && !core.settings_read_only.load(Ordering::Acquire) {
+        let mut ok = false;
+        let res = storage::mutate_settings_locked(|disk| {
+            if crate::settings_bridge::hotkey_conflict_role(choice, disk, slot).is_none() {
+                ok = apply_hotkey_slot_to_settings(disk, slot, choice, parsed);
+            }
+        });
+        match res {
+            Ok(persisted) if ok => {
+                *core.settings.lock().unwrap() = persisted;
+                core.set_shortcut_error("");
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    *core.settings.lock().unwrap() = proposed;
     core.set_shortcut_error("");
+    true
+}
+
+pub fn clear_clean_hotkey(core: &Core) -> bool {
+    let _guard = HOTKEY_CONTROL
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap();
+    if core.phase() != Phase::Idle {
+        return false;
+    }
+    if !core.preview && !core.settings_read_only.load(Ordering::Acquire) {
+        let res = storage::mutate_settings_locked(|disk| {
+            disk.clean_hotkey = None;
+        });
+        return match res {
+            Ok(persisted) => {
+                *core.settings.lock().unwrap() = persisted;
+                true
+            }
+            Err(_) => false,
+        };
+    }
+    core.settings.lock().unwrap().clean_hotkey = None;
     true
 }
 
@@ -594,7 +683,7 @@ fn step_secondary(
             }
         }
         St::Locked { since } => {
-            if phase == Phase::Idle && since.elapsed().as_secs_f32() > 0.6 {
+            if phase != Phase::Recording && since.elapsed().as_secs_f32() > 0.6 {
                 St::Idle
             } else if esc_down {
                 core.send(Cmd::Cancel);
@@ -626,6 +715,163 @@ fn step_secondary(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacDictationBind {
+    Legacy(Hotkey),
+    Registered(u32, u16),
+    Mouse(i64),
+}
+
+fn resolve_mac_dictation_bind(choice: Option<&str>, fallback: Option<Hotkey>) -> Option<MacDictationBind> {
+    match choice.and_then(binding) {
+        Some(Binding::Legacy(hk)) => Some(MacDictationBind::Legacy(hk)),
+        Some(Binding::Registered { modifiers, key }) => {
+            vk_to_mac_keycode(key).map(|kc| MacDictationBind::Registered(modifiers, kc))
+        }
+        Some(Binding::MouseButton(vk)) => mouse_button_number(vk).map(MacDictationBind::Mouse),
+        Some(Binding::Controller(_)) => None,
+        None => fallback.map(MacDictationBind::Legacy),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_dictation(
+    st: St,
+    trigger_down: bool,
+    is_down: bool,
+    edge: bool,
+    is_legacy: bool,
+    other_key_down: bool,
+    esc_now: bool,
+    other_busy: bool,
+    stacked_messages: bool,
+    phase: Phase,
+    core: &Core,
+    make_start: impl Fn(Option<Target>, bool) -> Cmd,
+) -> St {
+    match st {
+        St::Idle => {
+            if edge && !other_busy {
+                match phase {
+                    Phase::Idle => St::Pressed {
+                        at: Instant::now(),
+                        trigger_up: (!trigger_down).then(Instant::now),
+                        announced: false,
+                        target: capture_target(),
+                        chord_used: false,
+                    },
+                    Phase::Recording => St::Finishing,
+                    Phase::Working => {
+                        if stacked_messages && core.can_accept_stacked_start() {
+                            let target = capture_target();
+                            if !target.is_some_and(Target::is_ours) {
+                                St::Pressed {
+                                    at: Instant::now(),
+                                    trigger_up: (!trigger_down).then(Instant::now),
+                                    announced: false,
+                                    target,
+                                    chord_used: false,
+                                }
+                            } else {
+                                St::WaitRelease
+                            }
+                        } else {
+                            St::WaitRelease
+                        }
+                    }
+                }
+            } else {
+                if !other_busy && phase == Phase::Recording && esc_now {
+                    core.send(Cmd::Cancel);
+                }
+                St::Idle
+            }
+        }
+        St::Pressed {
+            at,
+            mut trigger_up,
+            mut announced,
+            target,
+            mut chord_used,
+        } => {
+            if trigger_down {
+                trigger_up = None;
+            } else if trigger_up.is_none() {
+                trigger_up = Some(Instant::now());
+            }
+            if is_legacy && other_key_down {
+                chord_used = true;
+            }
+            let held = trigger_up
+                .unwrap_or_else(Instant::now)
+                .duration_since(at)
+                .as_secs_f32();
+            if chord_used || esc_now {
+                if announced {
+                    core.send(Cmd::Cancel);
+                }
+                St::WaitRelease
+            } else if !is_down {
+                if locks_recording(held) {
+                    if !announced {
+                        core.send(make_start(target, true));
+                    } else {
+                        core.send(Cmd::MarkHandsFree);
+                    }
+                    St::Locked {
+                        since: Instant::now(),
+                    }
+                } else {
+                    core.send(Cmd::Finish);
+                    St::Idle
+                }
+            } else {
+                if trigger_up.is_none() && !announced && starts_recording(held) {
+                    core.send(make_start(target, false));
+                    announced = true;
+                }
+                St::Pressed {
+                    at,
+                    trigger_up,
+                    announced,
+                    target,
+                    chord_used,
+                }
+            }
+        }
+        St::Locked { since } => {
+            if phase != Phase::Recording && since.elapsed().as_secs_f32() > 0.6 {
+                St::Idle
+            } else if esc_now {
+                core.send(Cmd::Cancel);
+                St::Idle
+            } else if edge {
+                St::Finishing
+            } else {
+                St::Locked { since }
+            }
+        }
+        St::Finishing => {
+            if esc_now {
+                core.send(Cmd::Cancel);
+                St::WaitRelease
+            } else if is_down {
+                St::Finishing
+            } else {
+                core.send(Cmd::Finish);
+                St::Idle
+            }
+        }
+        St::WaitRelease => {
+            if is_down {
+                St::WaitRelease
+            } else {
+                St::Idle
+            }
+        }
+    }
+}
+
 pub fn spawn_hotkey_thread(core: Arc<Core>) {
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.set(()).is_err() {
@@ -639,6 +885,8 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
         .spawn(move || {
             let mut st = St::WaitRelease;
             let mut was_down = false;
+            let mut clean_st = St::WaitRelease;
+            let mut clean_was_down = false;
             let mut cmd_st = St::WaitRelease;
             let mut cmd_was_down = false;
             let mut asst_st = St::WaitRelease;
@@ -646,38 +894,55 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
             let mut esc_was_down = false;
 
             let mut active_mouse_down: Option<i64> = None;
-            let mut active_reg_down = false;
+            let mut active_plain_reg_down = false;
+            let mut active_clean_reg_down = false;
             let mut latest_flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED) };
 
             loop {
                 std::thread::sleep(Duration::from_millis(8));
 
-                let (legacy_hot, registered_chord, mouse_btn, cmd_hot, asst_hot) = {
+                let (plain_bind, clean_bind, cmd_hot, asst_hot, stacked_messages) = {
                     let s = core.settings.lock().unwrap();
                     let cmd_hot = resolve_command_hotkey(
                         s.command_hotkey,
                         s.hotkey,
                         s.registered_hotkey.as_deref(),
+                        s.clean_hotkey.as_deref(),
                     );
                     let asst_hot = resolve_assistant_hotkey(
                         s.assistant_hotkey,
                         s.command_hotkey,
                         s.hotkey,
                         s.registered_hotkey.as_deref(),
+                        s.clean_hotkey.as_deref(),
                     );
-                    match s.registered_hotkey.as_deref().and_then(binding) {
-                        Some(Binding::Registered { modifiers, key }) => {
-                            (None, vk_to_mac_keycode(key).map(|kc| (modifiers, kc)), None, cmd_hot, asst_hot)
-                        }
-                        Some(Binding::MouseButton(vk)) => {
-                            (None, None, mouse_button_number(vk), cmd_hot, asst_hot)
-                        }
-                        _ => (Some(s.hotkey), None, None, cmd_hot, asst_hot),
-                    }
+                    let plain_bind =
+                        resolve_mac_dictation_bind(s.registered_hotkey.as_deref(), Some(s.hotkey));
+                    let clean_bind =
+                        resolve_mac_dictation_bind(s.clean_hotkey.as_deref(), None);
+                    (plain_bind, clean_bind, cmd_hot, asst_hot, s.stacked_messages)
+                };
+
+                let plain_reg = match plain_bind {
+                    Some(MacDictationBind::Registered(m, kc)) => Some((m, kc)),
+                    _ => None,
+                };
+                let clean_reg = match clean_bind {
+                    Some(MacDictationBind::Registered(m, kc)) => Some((m, kc)),
+                    _ => None,
+                };
+                let plain_mouse = match plain_bind {
+                    Some(MacDictationBind::Mouse(b)) => Some(b),
+                    _ => None,
+                };
+                let clean_mouse = match clean_bind {
+                    Some(MacDictationBind::Mouse(b)) => Some(b),
+                    _ => None,
                 };
 
                 let mut other_key_down = false;
-                let mut reg_edge = false;
+                let mut plain_reg_edge = false;
+                let mut clean_reg_edge = false;
                 while let Ok(sig) = rx.try_recv() {
                     match sig {
                         TapSignal::Flags { flags, .. } => {
@@ -686,35 +951,44 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
                         TapSignal::Key { down, keycode, flags } => {
                             latest_flags = flags;
                             if down && keycode != K_VK_MAC_ESCAPE {
-                                if let Some((_, reg_kc)) = registered_chord {
-                                    if keycode != reg_kc {
-                                        other_key_down = true;
-                                    }
-                                } else {
+                                let matches_plain = plain_reg.is_some_and(|(_, kc)| kc == keycode);
+                                let matches_clean = clean_reg.is_some_and(|(_, kc)| kc == keycode);
+                                if !matches_plain && !matches_clean {
                                     other_key_down = true;
                                 }
                             }
-                            if let Some((mods, reg_kc)) = registered_chord {
+                            let relevant = flags
+                                & (K_CG_EVENT_FLAG_MASK_SHIFT
+                                    | K_CG_EVENT_FLAG_MASK_CONTROL
+                                    | K_CG_EVENT_FLAG_MASK_ALTERNATE
+                                    | K_CG_EVENT_FLAG_MASK_COMMAND);
+                            if let Some((mods, reg_kc)) = plain_reg {
                                 if keycode == reg_kc {
                                     if down {
-                                        let req = mac_modifier_mask(mods);
-                                        let relevant = flags
-                                            & (K_CG_EVENT_FLAG_MASK_SHIFT
-                                                | K_CG_EVENT_FLAG_MASK_CONTROL
-                                                | K_CG_EVENT_FLAG_MASK_ALTERNATE
-                                                | K_CG_EVENT_FLAG_MASK_COMMAND);
-                                        if relevant == req && !active_reg_down {
-                                            active_reg_down = true;
-                                            reg_edge = true;
+                                        if relevant == mac_modifier_mask(mods) && !active_plain_reg_down {
+                                            active_plain_reg_down = true;
+                                            plain_reg_edge = true;
                                         }
                                     } else {
-                                        active_reg_down = false;
+                                        active_plain_reg_down = false;
+                                    }
+                                }
+                            }
+                            if let Some((mods, reg_kc)) = clean_reg {
+                                if keycode == reg_kc {
+                                    if down {
+                                        if relevant == mac_modifier_mask(mods) && !active_clean_reg_down {
+                                            active_clean_reg_down = true;
+                                            clean_reg_edge = true;
+                                        }
+                                    } else {
+                                        active_clean_reg_down = false;
                                     }
                                 }
                             }
                         }
                         TapSignal::Mouse { down, button } => {
-                            if Some(button) == mouse_btn {
+                            if Some(button) == plain_mouse || Some(button) == clean_mouse {
                                 active_mouse_down = down.then_some(button);
                             }
                         }
@@ -735,11 +1009,15 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
 
                 if core.capture_paused.load(Ordering::Acquire) {
                     st = St::WaitRelease;
+                    clean_st = St::WaitRelease;
                     cmd_st = St::WaitRelease;
                     asst_st = St::WaitRelease;
                     was_down = true;
+                    clean_was_down = true;
                     cmd_was_down = true;
                     asst_was_down = true;
+                    active_plain_reg_down = false;
+                    active_clean_reg_down = false;
                     esc_was_down = key_state(K_VK_MAC_ESCAPE);
                     continue;
                 }
@@ -749,8 +1027,12 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
                 esc_was_down = esc_now;
 
                 let phase = core.phase();
-                if phase != Phase::Recording && esc_edge && core.tts_speaking() {
-                    core.stop_tts();
+                if phase != Phase::Recording && esc_edge {
+                    if core.assistant_active() {
+                        core.cancel_assistant_stream();
+                    } else if core.tts_speaking() {
+                        core.stop_tts();
+                    }
                 }
 
                 if phase == Phase::Recording {
@@ -758,28 +1040,47 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
                     if started.is_some_and(|t| exceeds_recording_limit(t.elapsed().as_secs_f32())) {
                         core.send(Cmd::Finish);
                         st = St::Idle;
+                        clean_st = St::Idle;
                         cmd_st = St::Idle;
                         asst_st = St::Idle;
                         continue;
                     }
                 }
 
-                let (trigger_down, is_down, edge) = if let Some((mods, _reg_kc)) = registered_chord {
-                    let req = mac_modifier_mask(mods);
-                    let mods_held = (latest_flags & req) != 0;
-                    (active_reg_down, active_reg_down || mods_held, reg_edge)
-                } else if let Some(btn) = mouse_btn {
-                    let down = active_mouse_down == Some(btn);
-                    let e = down && !was_down;
-                    (down, down, e)
-                } else if let Some(hk) = legacy_hot {
-                    let down = is_hotkey_down(hk, latest_flags);
-                    let e = down && !was_down;
-                    (down, down, e)
-                } else {
-                    (false, false, false)
+                let sample_dictation = |bind: Option<MacDictationBind>,
+                                        reg_down: bool,
+                                        reg_edge: bool,
+                                        prev_down: &mut bool|
+                 -> (bool, bool, bool) {
+                    let (t_down, down, edge) = match bind {
+                        Some(MacDictationBind::Registered(mods, _)) => {
+                            let req = mac_modifier_mask(mods);
+                            let mods_held = (latest_flags & req) != 0;
+                            (reg_down, reg_down || mods_held, reg_edge)
+                        }
+                        Some(MacDictationBind::Mouse(btn)) => {
+                            let d = active_mouse_down == Some(btn);
+                            let e = d && !*prev_down;
+                            (d, d, e)
+                        }
+                        Some(MacDictationBind::Legacy(hk)) => {
+                            let d = is_hotkey_down(hk, latest_flags);
+                            let e = d && !*prev_down;
+                            (d, d, e)
+                        }
+                        None => (false, false, false),
+                    };
+                    *prev_down = down;
+                    (t_down, down, edge)
                 };
-                was_down = is_down;
+
+                let (trigger_down, is_down, edge) =
+                    sample_dictation(plain_bind, active_plain_reg_down, plain_reg_edge, &mut was_down);
+                let (clean_trigger_down, clean_is_down, clean_edge) =
+                    sample_dictation(clean_bind, active_clean_reg_down, clean_reg_edge, &mut clean_was_down);
+                if clean_bind.is_none() {
+                    clean_st = St::Idle;
+                }
 
                 let cmd_down = cmd_hot.is_some_and(|h| is_hotkey_down(h, latest_flags));
                 let cmd_edge = cmd_down && !cmd_was_down;
@@ -795,122 +1096,43 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
                     asst_st = St::Idle;
                 }
 
+                let clean_busy = !matches!(clean_st, St::Idle);
                 let cmd_busy = !matches!(cmd_st, St::Idle);
                 let asst_busy = !matches!(asst_st, St::Idle);
-                let secondary_busy = cmd_busy || asst_busy;
+                st = step_dictation(
+                    st,
+                    trigger_down,
+                    is_down,
+                    edge,
+                    matches!(plain_bind, Some(MacDictationBind::Legacy(_))),
+                    other_key_down,
+                    esc_now,
+                    clean_busy || cmd_busy || asst_busy,
+                    stacked_messages,
+                    phase,
+                    &core,
+                    |target, hands_free| Cmd::StartPlain { target, hands_free },
+                );
 
-                st = match st {
-                    St::Idle => {
-                        if edge && !secondary_busy {
-                            match phase {
-                                Phase::Idle => St::Pressed {
-                                    at: Instant::now(),
-                                    trigger_up: (!trigger_down).then(Instant::now),
-                                    announced: false,
-                                    target: capture_target(),
-                                    chord_used: false,
-                                },
-                                Phase::Recording => St::Finishing,
-                                Phase::Working => St::WaitRelease,
-                            }
-                        } else {
-                            if !secondary_busy && phase == Phase::Recording && esc_now {
-                                core.send(Cmd::Cancel);
-                            }
-                            St::Idle
-                        }
-                    }
-                    St::Pressed {
-                        at,
-                        mut trigger_up,
-                        mut announced,
-                        target,
-                        mut chord_used,
-                    } => {
-                        if trigger_down {
-                            trigger_up = None;
-                        } else if trigger_up.is_none() {
-                            trigger_up = Some(Instant::now());
-                        }
-                        if registered_chord.is_none() && mouse_btn.is_none() && other_key_down {
-                            chord_used = true;
-                        }
-                        let held = trigger_up
-                            .unwrap_or_else(Instant::now)
-                            .duration_since(at)
-                            .as_secs_f32();
-                        if chord_used || esc_now {
-                            if announced {
-                                core.send(Cmd::Cancel);
-                            }
-                            St::WaitRelease
-                        } else if !is_down {
-                            if locks_recording(held) {
-                                if !announced {
-                                    core.send(Cmd::Start {
-                                        target,
-                                        hands_free: true,
-                                    });
-                                } else {
-                                    core.send(Cmd::MarkHandsFree);
-                                }
-                                St::Locked {
-                                    since: Instant::now(),
-                                }
-                            } else {
-                                core.send(Cmd::Finish);
-                                St::Idle
-                            }
-                        } else {
-                            if trigger_up.is_none() && !announced && starts_recording(held) {
-                                core.send(Cmd::Start {
-                                    target,
-                                    hands_free: false,
-                                });
-                                announced = true;
-                            }
-                            St::Pressed {
-                                at,
-                                trigger_up,
-                                announced,
-                                target,
-                                chord_used,
-                            }
-                        }
-                    }
-                    St::Locked { since } => {
-                        if phase == Phase::Idle && since.elapsed().as_secs_f32() > 0.6 {
-                            St::Idle
-                        } else if esc_now {
-                            core.send(Cmd::Cancel);
-                            St::Idle
-                        } else if edge {
-                            St::Finishing
-                        } else {
-                            St::Locked { since }
-                        }
-                    }
-                    St::Finishing => {
-                        if esc_now {
-                            core.send(Cmd::Cancel);
-                            St::WaitRelease
-                        } else if is_down {
-                            St::Finishing
-                        } else {
-                            core.send(Cmd::Finish);
-                            St::Idle
-                        }
-                    }
-                    St::WaitRelease => {
-                        if is_down {
-                            St::WaitRelease
-                        } else {
-                            St::Idle
-                        }
-                    }
-                };
+                let plain_busy = !matches!(st, St::Idle);
+                if clean_bind.is_some() {
+                    clean_st = step_dictation(
+                        clean_st,
+                        clean_trigger_down,
+                        clean_is_down,
+                        clean_edge,
+                        matches!(clean_bind, Some(MacDictationBind::Legacy(_))),
+                        other_key_down,
+                        esc_now,
+                        plain_busy || cmd_busy || asst_busy,
+                        stacked_messages,
+                        phase,
+                        &core,
+                        |target, hands_free| Cmd::StartClean { target, hands_free },
+                    );
+                }
 
-                let dictate_busy = !matches!(st, St::Idle);
+                let dictate_busy = !matches!(st, St::Idle) || !matches!(clean_st, St::Idle);
                 if cmd_hot.is_some() {
                     cmd_st = step_secondary(
                         cmd_st,

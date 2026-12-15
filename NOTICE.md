@@ -9,6 +9,11 @@ Third-party Rust TLS & WebSocket transport:
 - tungstenite v0.30.0 (https://github.com/snapview/tungstenite-rs, MIT OR Apache-2.0 License)
 - rustls v0.23.46 (https://github.com/rustls/rustls, Apache-2.0 OR ISC OR MIT License)
 
+Windows tray icon:
+- tray-icon v0.27.0 (https://github.com/tauri-apps/tray-icon/tree/tray-icon-v0.27.0, MIT OR Apache-2.0 License)
+- muda v0.22.0 (https://github.com/tauri-apps/muda, MIT OR Apache-2.0 License)
+- keyboard-types v0.8.3 (https://github.com/rust-windowing/keyboard-types, MIT OR Apache-2.0 License)
+
 Embedded brand font (`assets/fonts/Sora-SemiBold.ttf`, converted to static SemiBold from Google Fonts):
 - Sora (https://github.com/sora-xor/sora-font, commit `7f9a9c5d0ccd1c099cfac420aa27133df1c5fdc4`, SIL Open Font License 1.1)
 
@@ -21,6 +26,10 @@ Optional on-demand built-in local AI GGUF model catalog (downloaded only if requ
 - Qwen2.5-7B-Instruct-Q4_K_M.gguf (https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF, upstream https://huggingface.co/Qwen/Qwen2.5-7B-Instruct, Apache-2.0 License)
 - Qwen_Qwen3.5-2B-Q4_K_M.gguf (https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF, upstream https://huggingface.co/Qwen/Qwen3.5-2B, Apache-2.0 License)
 - granite-4.0-h-micro-Q4_K_M.gguf (https://huggingface.co/ibm-granite/granite-4.0-h-micro-GGUF, upstream https://huggingface.co/ibm-granite/granite-4.0-h-micro, Apache-2.0 License)
+
+Optional on-demand local Zonos speech engine (launched strictly on demand as an isolated child process from `%LOCALAPPDATA%\Draftr\runtimes\zonos3\` or `~/Library/Application Support/Draftr/runtimes/zonos3/` and `%APPDATA%\Draftr\models\zonos3\` or `~/Library/Application Support/Draftr/models/zonos3/`):
+- ZONOS3-Mini (https://github.com/Zyphra/ZONOS3-Mini, commit `aaa1a9887046592759f950d60931141ff759a5ed`, MIT License)
+- ZONOS3-Mini GGUF weights (https://huggingface.co/Zyphra/ZONOS3-Mini, revision `2921b8821772b0bd10a04456863d21abf9d2f283`, MIT License)
 
 macOS platform dependencies (`aarch64-apple-darwin`, MIT / Apache-2.0):
 - libc v0.2.191 (https://github.com/rust-lang/libc, MIT OR Apache-2.0 License)

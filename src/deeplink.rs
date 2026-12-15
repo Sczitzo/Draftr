@@ -20,8 +20,6 @@ pub enum DeepLinkTarget {
     TourStart,
     TourMicQuiz,
     TourSpotlight(String),
-    DictateStart,
-    DictateStop,
 }
 
 const ALLOWED_PAGES: &[&str] = &[
@@ -32,9 +30,12 @@ const ALLOWED_PAGES: &[&str] = &[
     "scratchpad",
     "tasks",
     "insights",
+    "profile",
     "history",
     "transforms",
     "dictionary",
+    "dict",
+    "snippets",
     "style",
     "settings",
     "help",
@@ -82,8 +83,9 @@ fn is_safe_spotlight_target(segment: &str) -> bool {
 /// - `draftr://tour/start`
 /// - `draftr://tour/mic-quiz`
 /// - `draftr://tour/spotlight/<target_id>`
-/// - `draftr://dictate/start`
-/// - `draftr://dictate/stop`
+///
+/// Note: `draftr://dictate/*` is intentionally rejected so external links can never activate the
+/// microphone without direct user action.
 ///
 /// Rejects control characters, whitespace, percent-encoding, backslashes, query/fragment
 /// suffixes, path traversal (`..`), URIs exceeding 512 bytes, or unknown schemes/hosts.
@@ -168,11 +170,10 @@ pub fn parse_deeplink(raw: &str) -> Result<DeepLinkTarget, String> {
                 Err("Invalid tour spotlight target ID.".into())
             }
         }
-        ("dictate", [action]) => match action.to_ascii_lowercase().as_str() {
-            "start" => Ok(DeepLinkTarget::DictateStart),
-            "stop" => Ok(DeepLinkTarget::DictateStop),
-            _ => Err(format!("Unknown dictate action '{action}'.")),
-        },
+        ("dictate", _) => Err(
+            "Dictation control via draftr:// deep links is disabled for microphone safety; use your Draftr shortcut instead."
+                .into(),
+        ),
         _ => Err("Unsupported Draftr deep link destination.".into()),
     }
 }
@@ -247,12 +248,65 @@ pub fn unregister_protocol() -> Result<(), String> {
     }
 }
 
+/// HKCU `draftr://` registration status relative to the running executable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProtocolRegistrationState {
+    #[default]
+    NotRegistered,
+    RegisteredCurrentExe,
+    RegisteredOtherExe,
+}
+
+fn extract_exe_from_shell_command(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(&rest[..end])
+    } else {
+        trimmed.split_whitespace().next()
+    }
+}
+
+/// Checks whether `HKEY_CURRENT_USER\Software\Classes\draftr` is absent, points to `expected_exe`,
+/// or points to a different executable path.
+pub fn protocol_registration_state(expected_exe: &Path) -> ProtocolRegistrationState {
+    #[cfg(windows)]
+    {
+        match win::registered_command_hkcu() {
+            None => ProtocolRegistrationState::NotRegistered,
+            Some(cmd) => {
+                if !cmd.contains("--deeplink") {
+                    return ProtocolRegistrationState::RegisteredOtherExe;
+                }
+                match extract_exe_from_shell_command(&cmd) {
+                    Some(reg_exe)
+                        if crate::storage::normalized_paths_equal(
+                            Path::new(reg_exe),
+                            expected_exe,
+                        ) =>
+                    {
+                        ProtocolRegistrationState::RegisteredCurrentExe
+                    }
+                    _ => ProtocolRegistrationState::RegisteredOtherExe,
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected_exe;
+        ProtocolRegistrationState::NotRegistered
+    }
+}
+
 /// Returns `true` when `HKEY_CURRENT_USER\Software\Classes\draftr` is registered with a
 /// `--deeplink` command handler.
+#[allow(dead_code)]
 pub fn is_protocol_registered() -> bool {
     #[cfg(windows)]
     {
-        win::is_protocol_registered_hkcu()
+        win::registered_command_hkcu()
+            .is_some_and(|cmd| !cmd.trim().is_empty() && cmd.contains("--deeplink"))
     }
     #[cfg(not(windows))]
     {
@@ -323,11 +377,9 @@ mod win {
         REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, EVENT_MODIFY_STATE,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenEventW, SetEvent, EVENT_MODIFY_STATE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
         SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_COPYDATA,
     };
 
@@ -344,9 +396,7 @@ mod win {
         }
     }
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    use crate::storage::to_wide_null as wide;
 
     fn create_hkcu_key(subkey: &str) -> Result<RegKeyGuard, String> {
         let subkey_w = wide(subkey);
@@ -452,101 +502,35 @@ mod win {
         }
     }
 
-    pub(super) fn is_protocol_registered_hkcu() -> bool {
+    pub(super) fn registered_command_hkcu() -> Option<String> {
         let base_w = wide(BASE_SUBKEY);
         let mut base_key: HKEY = null_mut();
         if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, base_w.as_ptr(), 0, KEY_READ, &mut base_key) }
             != ERROR_SUCCESS
         {
-            return false;
+            return None;
         }
         let _base_guard = RegKeyGuard(base_key);
-        if query_sz_value(base_key, Some("URL Protocol")).is_none() {
-            return false;
-        }
+        query_sz_value(base_key, Some("URL Protocol"))?;
 
         let cmd_w = wide(CMD_SUBKEY);
         let mut cmd_key: HKEY = null_mut();
         if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, cmd_w.as_ptr(), 0, KEY_READ, &mut cmd_key) }
             != ERROR_SUCCESS
         {
-            return false;
+            return None;
         }
         let _cmd_guard = RegKeyGuard(cmd_key);
-        query_sz_value(cmd_key, None)
-            .is_some_and(|cmd| !cmd.trim().is_empty() && cmd.contains("--deeplink"))
-    }
-
-    fn process_exe_stem(pid: u32) -> Option<String> {
-        unsafe {
-            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if proc.is_null() {
-                return None;
-            }
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
-            CloseHandle(proc);
-            if ok == 0 || len == 0 {
-                return None;
-            }
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            std::path::Path::new(&full)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-        }
+        query_sz_value(cmd_key, None).filter(|cmd| !cmd.trim().is_empty())
     }
 
     fn find_running_draftr_window() -> Option<HWND> {
-        struct Search {
-            own_pid: u32,
-            own_stem: Option<String>,
-            found: HWND,
-        }
-
-        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
-            let state = unsafe { &mut *(lparam as *mut Search) };
-            let mut pid = 0u32;
-            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-            if pid == 0 || pid == state.own_pid {
-                return 1;
-            }
-            let len = unsafe { GetWindowTextLengthW(hwnd) };
-            if !(6..=64).contains(&len) {
-                return 1;
-            }
-            let mut buf = [0u16; 64];
-            let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-            if copied <= 0 {
-                return 1;
-            }
-            let title = String::from_utf16_lossy(&buf[..(copied as usize).min(buf.len())]);
-            if title != "Draftr" {
-                return 1;
-            }
-            let matches_exe = process_exe_stem(pid).is_some_and(|stem| {
-                stem == "draftr" || state.own_stem.as_deref() == Some(stem.as_str())
-            });
-            if matches_exe {
-                state.found = hwnd;
-                return 0;
-            }
-            1
-        }
-
-        let own_stem = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()));
-        let mut search = Search {
-            own_pid: std::process::id(),
-            own_stem,
-            found: null_mut(),
-        };
-        unsafe {
-            let _ = EnumWindows(Some(enum_proc), (&mut search as *mut Search) as LPARAM);
-        }
-        (!search.found.is_null()).then_some(search.found)
+        let mut found: HWND = null_mut();
+        crate::storage::for_each_verified_draftr_gui_window(|hwnd| {
+            found = hwnd as HWND;
+            false
+        });
+        (!found.is_null()).then_some(found)
     }
 
     pub(super) fn send_copydata_to_running_instance(
@@ -572,8 +556,8 @@ mod win {
                 &mut result,
             )
         };
-        if sent == 0 {
-            return Err("Running Draftr instance did not respond to deep link.".into());
+        if sent == 0 || result != 1 {
+            return Err("Running Draftr instance rejected or did not accept the deep link.".into());
         }
         // Also signal the show-window event so a tray-parked Draftr window restores cleanly.
         let show_name = wide("Local\\DraftrShowWindow");
@@ -607,6 +591,18 @@ mod tests {
             Ok(DeepLinkTarget::Page("scratchpad".into()))
         );
         assert_eq!(
+            parse_deeplink("draftr://page/snippets"),
+            Ok(DeepLinkTarget::Page("snippets".into()))
+        );
+        assert_eq!(
+            parse_deeplink("draftr://page/dict"),
+            Ok(DeepLinkTarget::Page("dict".into()))
+        );
+        assert_eq!(
+            parse_deeplink("draftr://settings/snippets"),
+            Ok(DeepLinkTarget::Settings("snippets".into()))
+        );
+        assert_eq!(
             parse_deeplink("draftr://settings/voice-ai"),
             Ok(DeepLinkTarget::Settings("voice-ai".into()))
         );
@@ -637,14 +633,6 @@ mod tests {
         assert_eq!(
             parse_deeplink("draftr://tour/spotlight/dictate.puck"),
             Ok(DeepLinkTarget::TourSpotlight("dictate.puck".into()))
-        );
-        assert_eq!(
-            parse_deeplink("draftr://dictate/start"),
-            Ok(DeepLinkTarget::DictateStart)
-        );
-        assert_eq!(
-            parse_deeplink("draftr://dictate/stop"),
-            Ok(DeepLinkTarget::DictateStop)
         );
     }
 
@@ -718,5 +706,19 @@ mod tests {
         assert!(format_protocol_command(Path::new("")).is_err());
         assert!(format_protocol_command(Path::new("C:\\Bad\"Path\\draftr.exe")).is_err());
         assert!(format_protocol_command(Path::new("C:\\Bad\nPath\\draftr.exe")).is_err());
+    }
+
+    #[test]
+    fn parse_deeplink_allows_profile_page() {
+        assert_eq!(
+            parse_deeplink("draftr://page/profile"),
+            Ok(DeepLinkTarget::Page("profile".into()))
+        );
+    }
+
+    #[test]
+    fn f13_slice1_rejects_dictate_deeplinks() {
+        assert!(parse_deeplink("draftr://dictate/start").is_err());
+        assert!(parse_deeplink("draftr://dictate/stop").is_err());
     }
 }

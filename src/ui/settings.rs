@@ -2,28 +2,56 @@
 //! and interactive Hotkey Picker modal.
 
 use crate::app::Page;
-use crate::app_tone::TonePreset;
 use crate::automation;
-use crate::lantern_anim::{LanternStyle, VoicePalette};
+use crate::lantern_anim::VoicePalette;
+use crate::lantern_style::LanternStyle;
 use crate::local_llm::{self, LOCAL_LLM_CATALOG};
 use crate::models::{
     self, APPLE_SPEECH_ID, CLEANUP_CATALOG, PARAKEET_ID, QWEN3_ASR_ID, SPEECH_CATALOG,
 };
 use crate::storage::{
-    Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice, Style,
-    CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
+    Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice,
+    ZonosVoiceStyle, CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
 };
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
-use crate::ui::widgets;
-use crate::ui::{HotkeyModalState, SettingsSection, SettingsUiState, UiAction, UiView};
+use crate::ui::personalize;
+use crate::ui::widgets::{self, grouped_pref_row};
+use crate::ui::{
+    AssistantTtsBackend, HotkeyModalState, SettingsSection, SettingsUiState, UiAction, UiView,
+};
 use crate::winput;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Event, FontFamily, FontId, Frame, Id,
-    Key, Layout, Margin, Modifiers, Order, ProgressBar, RichText, Sense, Slider, Stroke,
+    Key, Layout, Margin, Modifiers, Order, ProgressBar, Rect, RichText, Sense, Slider, Stroke,
     StrokeKind, TextEdit, Ui,
 };
 
 const WORKBENCH_TWO_COL_MIN_W: f32 = 740.0;
+
+fn workbench_two_col(
+    ui: &mut Ui,
+    avail_w: f32,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+    left: impl FnOnce(&mut Ui, &mut SettingsUiState, &mut Vec<UiAction>),
+    right: impl FnOnce(&mut Ui, &mut SettingsUiState, &mut Vec<UiAction>),
+) {
+    let gap = 14.0_f32;
+    let col_w = ((avail_w - gap) * 0.5).max(260.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(col_w);
+            ui.set_max_width(col_w);
+            left(ui, state, actions);
+        });
+        ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(col_w);
+            ui.set_max_width(col_w);
+            right(ui, state, actions);
+        });
+    });
+}
 const DEFAULT_MIC_LABEL: &str = "Use Windows default microphone";
 const SOUND_PACK_OPTIONS: &[(&str, &str)] = &[
     ("default", "Default"),
@@ -43,6 +71,1004 @@ const CLI_EXAMPLE_COMMANDS: &[(&str, &str)] = &[
     ("Export Insights & Voice Profile", "draftr-cli insights --profile --json"),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingsSearchTarget {
+    Tab,
+    ScreenAssistant,
+    VoiceModal { kind: u8, ai_tab: Option<u8> },
+    FineTune,
+    WritingSamples,
+    McpPreview,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SettingsSearchEntry {
+    section: SettingsSection,
+    title: &'static str,
+    location: &'static str,
+    keywords: &'static str,
+    dictation_only_ok: bool,
+    target: SettingsSearchTarget,
+    target_key: &'static str,
+}
+
+const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Dictation & clean hotkeys",
+        location: "General · Dictation",
+        keywords: "general hotkey dictation clean paste mouse button right ctrl controller",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "general.dictation",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Microphone",
+        location: "General · Dictation",
+        keywords: "mic input device audio recording sound default",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "general.microphone",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Command Mode & dictation delivery",
+        location: "General · Dictation",
+        keywords: "command mode hotkey right alt after dictation destination workspace last app",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "general.dictation",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "App mode, startup & behavior",
+        location: "General · Behavior",
+        keywords: "app mode dictation only full workspace start minimized tray quiet whisper mode media pause resume audio playback music duck stacked messages preview floating card lantern classic dodge drag only sound cues sound pack chime clipboard auto learn edits",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "general.behavior",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Screen Assistant · Capture, AI & Voice",
+        location: "General > Screen Assistant",
+        keywords: "screen assistant ask screen privacy screenshot lantern hide reply after seconds timer capture scope vision gemini live zonos elevenlabs windows voice tts speak voice speed tone audio active window monitor",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::ScreenAssistant,
+        target_key: "screen_assistant.tts",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Voice recognition models & benchmarks",
+        location: "Voice & AI > Speech models",
+        keywords: "voice recognition speech engine language parakeet whisper local cpu download accuracy benchmark offline on device internet",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::VoiceModal { kind: 1, ai_tab: None },
+        target_key: "voice_ai.speech_models",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "AI cleanup, GPU memory & rewording",
+        location: "Voice & AI",
+        keywords: "in-app dictate ai cleanup gpu memory vram unload idle rewording keep words tighten",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "voice_ai.ai_models",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "AI writing models, Ollama & benchmarks",
+        location: "Voice & AI > AI models",
+        keywords: "ai writing model built-in local llm llama server qwen ollama benchmark vram",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::VoiceModal { kind: 2, ai_tab: Some(0) },
+        target_key: "voice_ai.ai_models",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Download more AI models",
+        location: "Voice & AI > AI models",
+        keywords: "download more install ai model gguf qwen builtin ollama",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::VoiceModal { kind: 2, ai_tab: Some(1) },
+        target_key: "voice_ai.ai_models",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Writing preferences & dictation tone",
+        location: "Voice & AI · Writing preferences",
+        keywords: "writing preferences tone style dictation tone very casual casual neutral formal excited polished technical compare presets",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "voice_ai.writing_tone",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Fine-tune formatting switches",
+        location: "Voice & AI > Fine-tune",
+        keywords: "fine-tune lowercase first letter drop final period keep contractions filler words auto cleanup level",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::FineTune,
+        target_key: "voice_ai.fine_tune",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Writing samples",
+        location: "Voice & AI > Writing samples",
+        keywords: "writing samples saved samples formatting rules context personal work email code",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::WritingSamples,
+        target_key: "voice_ai.writing_samples",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "App exceptions",
+        location: "Voice & AI · App exceptions",
+        keywords: "app exceptions auto-match by app app tone",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "voice_ai.app_exceptions",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::VoiceAi,
+        title: "Dictionary & voice snippets",
+        location: "Voice & AI",
+        keywords: "dictionary voice snippets expansion triggers",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "voice_ai.dictionary",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Color scheme (10 Signature Jewels)",
+        location: "Appearance · Color scheme",
+        keywords: "appearance theme color scheme palette dark light textured grain sculpted contour shuffle shader jewel atelier obsidian midnight beacon kanagawa wave rose pine mocha velvet catppuccin prism trip psychedelic liquid light flexoki paper woodcut parchment rose dawn high contrast",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "appearance.theme",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Window layout",
+        location: "Appearance · Layout",
+        keywords: "layout desk writer sidebar compact",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "appearance.layout",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Display, zoom & privacy",
+        location: "Appearance · Display & Privacy",
+        keywords: "zoom text size screen share exclude capture sidebar collapsed",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "appearance.privacy",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
+        title: "Lantern style & animation",
+        location: "Appearance · Lantern",
+        keywords: "lantern animation lissajous chladni spirograph lorenz phyllotaxis fourier liquid prism kaleidoscope psychedelic ring waveform orb",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "appearance.lantern",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::PromptLab,
+        title: "Allow paid cloud APIs",
+        location: "Prompt Lab · Paid cloud APIs",
+        keywords: "cloud ai permission provider api key cost privacy internet online anthropic openai gemini elevenlabs",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "prompt_lab.cloud",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::PromptLab,
+        title: "Prompt targets & cloud AI providers",
+        location: "Prompt Lab",
+        keywords: "prompt lab target auto coding general writing checking provider claude openai gemini local api key",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "prompt_lab.main",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::System,
+        title: "Clear dictation history",
+        location: "System · Saved files & maintenance",
+        keywords: "delete remove erase clear history privacy saved dictation voice profile",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "system.history",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::System,
+        title: "Updates, shortcuts & diagnostics",
+        location: "System",
+        keywords: "system shortcuts keyboard codex live dictation windows input saved files clear drafts logs diagnostics version update updates update library what's new highlights replay walkthrough release github auto report bug feedback comment leave a comment crash",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "system.main",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Local MCP server & write tools",
+        location: "Integrations · MCP",
+        keywords: "integrations mcp model context protocol claude desktop cursor antigravity vscode handshake write tools",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.mcp",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "MCP JSON config preview",
+        location: "Integrations > JSON preview",
+        keywords: "mcp json config preview snippet",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::McpPreview,
+        target_key: "integrations.mcp",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Local CLI (draftr-cli)",
+        location: "Integrations · CLI",
+        keywords: "cli command line draftr-cli json meetings tasks",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.tools",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Deep Links (draftr://)",
+        location: "Integrations · Deep Links",
+        keywords: "deep links protocol hkcu draftr url scheme",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.deeplinks",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Call Auto-Detect",
+        location: "Integrations · Calls",
+        keywords: "call auto detect zoom teams meet discord slack wasapi",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.calls",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "Vibe Coding workspace",
+        location: "Integrations · Vibe Coding",
+        keywords: "vibe coding workspace symbols @file repo folder code",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.vibe",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Integrations,
+        title: "My Tools (Toolbox)",
+        location: "Integrations · Toolbox",
+        keywords: "toolbox my tools plugins skills slash commands markdown json",
+        dictation_only_ok: false,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.toolbox",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::General,
+        title: "Auto-learn dictionary edits",
+        location: "General · Behavior",
+        keywords: "auto learn auto-learn dictionary edits spelling corrections suggestions",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "integrations.autolearn",
+    },
+];
+
+fn normalize_settings_search_tokens(query_lower: &str) -> Vec<String> {
+    let mut tokens = crate::ui::query_tokens(query_lower);
+    // Restrict spelling aliases to navigation. A match never applies a setting.
+    for token in &mut tokens {
+        let canonical = match token.as_str() {
+            "microhpone" | "microfone" | "microphne" | "microponhe" => "microphone",
+            "ofline" | "offine" => "offline",
+            "histroy" | "histry" => "history",
+            "cluod" | "colud" => "cloud",
+            _ => continue,
+        };
+        *token = canonical.into();
+    }
+    tokens
+}
+
+fn search_settings_entries(query_lower: &str, dictation_only: bool) -> Vec<SettingsSearchEntry> {
+    let tokens = normalize_settings_search_tokens(query_lower);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    SETTINGS_SEARCH_INDEX
+        .iter()
+        .copied()
+        .filter(|entry| {
+            if dictation_only && !entry.dictation_only_ok {
+                return false;
+            }
+            let title_l = entry.title.to_ascii_lowercase();
+            let loc_l = entry.location.to_ascii_lowercase();
+            tokens.iter().all(|tok| {
+                title_l.contains(tok) || loc_l.contains(tok) || entry.keywords.contains(tok)
+            })
+        })
+        .collect()
+}
+
+fn empty_search_hint(query: &str, dictation_only: bool) -> (String, bool) {
+    if dictation_only {
+        let query_lower = query.trim().to_lowercase();
+        let full_hits = search_settings_entries(&query_lower, false);
+        if !full_hits.is_empty() {
+            let tokens = normalize_settings_search_tokens(&query_lower);
+            let is_cloud_query = tokens.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "cloud" | "openai" | "gemini" | "claude" | "anthropic" | "elevenlabs"
+                )
+            });
+            let msg = if is_cloud_query
+                && full_hits
+                    .iter()
+                    .any(|e| e.section == SettingsSection::PromptLab)
+            {
+                "Cloud settings are in Full Workspace under Prompt Lab. Switch App mode in General · Behavior."
+                    .to_owned()
+            } else {
+                let first = &full_hits[0];
+                format!(
+                    "{} ({}) is available in Full Workspace. Switch App mode in General · Behavior.",
+                    first.title, first.location
+                )
+            };
+            return (msg, true);
+        }
+    }
+    (
+        "Try a different search term or clear the filter.".to_owned(),
+        false,
+    )
+}
+
+fn apply_settings_search_jump(
+    ctx: &egui::Context,
+    state: &mut SettingsUiState,
+    entry: &SettingsSearchEntry,
+) {
+    state.section = entry.section;
+    state.compact_nav_open = false;
+    state.compact_search_open = false;
+    state.filter.clear();
+    state.screen_assistant_open = false;
+    state.voice_modal = 0;
+
+    match entry.target {
+        SettingsSearchTarget::Tab => {}
+        SettingsSearchTarget::ScreenAssistant => {
+            state.screen_assistant_open = true;
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::new("screen_assistant_opener_id"),
+                    Id::new(crate::ui::SETTINGS_SEARCH_ID),
+                );
+            });
+        }
+        SettingsSearchTarget::VoiceModal { kind, ai_tab } => {
+            state.voice_modal = kind;
+            if let Some(tab) = ai_tab {
+                state.voice_ai_tab = tab;
+            }
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::new("voice_modal_opener_id"),
+                    Id::new(crate::ui::SETTINGS_SEARCH_ID),
+                );
+            });
+        }
+        SettingsSearchTarget::FineTune => {
+            state.style_ui.fine_tune_open = true;
+        }
+        SettingsSearchTarget::WritingSamples => {
+            state.style_ui.samples_open = true;
+        }
+        SettingsSearchTarget::McpPreview => {
+            ctx.data_mut(|d| d.insert_temp(Id::new("settings_mcp_json_preview_open"), true));
+        }
+    }
+
+    state.search_highlight_key = Some(entry.target_key.to_owned());
+    state.search_highlight_until = ctx.input(|i| i.time) + 2.2;
+    state.search_scroll_to_key = Some(entry.target_key.to_owned());
+}
+
+fn maybe_highlight_search_target(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut SettingsUiState,
+    key: &str,
+    rect: egui::Rect,
+) {
+    if state.search_scroll_to_key.as_deref() == Some(key) {
+        ui.scroll_to_rect(rect.expand(12.0), Some(Align::Center));
+        state.search_scroll_to_key = None;
+    }
+    if state.search_highlight_key.as_deref() == Some(key) {
+        let now = ui.input(|i| i.time);
+        if state.search_highlight_until == 0.0 || now <= state.search_highlight_until {
+            ui.painter().rect_stroke(
+                rect.expand(2.0),
+                CornerRadius::same(12),
+                Stroke::new(2.0_f32, p.accent),
+                StrokeKind::Outside,
+            );
+            ui.ctx().request_repaint();
+        } else {
+            state.search_highlight_key = None;
+        }
+    }
+}
+
+fn is_compact_settings_chrome(view: &UiView<'_>, avail_w: f32) -> bool {
+    view.settings.layout == LayoutId::Compact || avail_w < 520.0
+}
+
+fn settings_section_summary(sec: SettingsSection, view: &UiView<'_>) -> String {
+    match sec {
+        SettingsSection::General => {
+            if view.hotkey_display.is_empty() {
+                "Right Ctrl".to_owned()
+            } else {
+                view.hotkey_display.to_owned()
+            }
+        }
+        SettingsSection::VoiceAi => {
+            let speech_val = active_speech_short_label(view);
+            let cleanup_val = if !view.settings.cleanup {
+                "Off".to_owned()
+            } else {
+                resolve_active_ai_summary(view).strip_label
+            };
+            format!("{speech_val} · {cleanup_val}")
+        }
+        SettingsSection::Appearance => view.settings.theme.label().to_owned(),
+        SettingsSection::PromptLab => view.settings.prompt_engine.label().to_owned(),
+        SettingsSection::System => format!("v{}", crate::updater::CURRENT_VERSION),
+        SettingsSection::Integrations => {
+            if view.settings.mcp_allow_writes {
+                "MCP Read/Write".to_owned()
+            } else {
+                "MCP Read-only".to_owned()
+            }
+        }
+    }
+}
+
+fn active_drilldown_header(
+    view: &UiView<'_>,
+    state: &SettingsUiState,
+) -> Option<(&'static str, &'static str)> {
+    if state.section == SettingsSection::General
+        && state.screen_assistant_open
+        && !view.settings.dictation_only
+    {
+        Some(("General", "Screen Assistant"))
+    } else if state.section == SettingsSection::VoiceAi && state.voice_modal == 1 {
+        Some(("Voice & AI", "Voice recognition model"))
+    } else if state.section == SettingsSection::VoiceAi && state.voice_modal == 2 {
+        Some(("Voice & AI", "AI writing model & benchmarks"))
+    } else {
+        None
+    }
+}
+
+fn restore_settings_focus(ctx: &egui::Context, state: &mut SettingsUiState, id: Id) {
+    if id == Id::new(crate::ui::SETTINGS_SEARCH_ID) {
+        state.compact_search_open = true;
+    }
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+fn close_active_drilldown(
+    ctx: &egui::Context,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let was_any_open = state.screen_assistant_open || state.voice_modal != 0;
+    if state.screen_assistant_open {
+        state.screen_assistant_open = false;
+        let opener = ctx.data_mut(|d| {
+            d.insert_temp(Id::new("screen_assistant_was_open"), false);
+            d.insert_temp(Id::new("screen_assistant_focus_pending"), false);
+            let id = d
+                .get_temp::<Id>(Id::new("screen_assistant_opener_id"))
+                .or_else(|| d.get_temp::<Id>(Id::new(crate::ui::SCREEN_ASSISTANT_OPEN_BTN_ID)));
+            d.remove::<Id>(Id::new("screen_assistant_opener_id"));
+            id
+        });
+        if let Some(id) = opener {
+            restore_settings_focus(ctx, state, id);
+        }
+    }
+    if state.voice_modal != 0 {
+        let prev_kind = state.voice_modal;
+        state.voice_modal = 0;
+        let fallback_key = if prev_kind == 1 {
+            Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID)
+        } else {
+            Id::new(crate::ui::AI_MODEL_CHANGE_BTN_ID)
+        };
+        let opener = ctx.data_mut(|d| {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            let id = d
+                .get_temp::<Id>(Id::new("voice_modal_opener_id"))
+                .or_else(|| d.get_temp::<Id>(fallback_key));
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+            id
+        });
+        if let Some(id) = opener {
+            restore_settings_focus(ctx, state, id);
+        }
+    }
+    if was_any_open && state.voice_preview_active.is_some() {
+        actions.push(UiAction::StopVoicePreview);
+    }
+}
+
+fn clear_drilldown_temp_state(ctx: &egui::Context, clear_voice: bool, clear_assistant: bool) {
+    ctx.data_mut(|d| {
+        if clear_voice {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+        }
+        if clear_assistant {
+            d.insert_temp(Id::new("screen_assistant_was_open"), false);
+            d.insert_temp(Id::new("screen_assistant_focus_pending"), false);
+            d.remove::<Id>(Id::new("screen_assistant_opener_id"));
+        }
+    });
+}
+
+fn switch_settings_section(
+    ctx: &egui::Context,
+    state: &mut SettingsUiState,
+    next: SettingsSection,
+    actions: &mut Vec<UiAction>,
+) {
+    if state.section != next {
+        state.voice_preview_error = None;
+        if state.voice_preview_active.is_some() {
+            actions.push(UiAction::StopVoicePreview);
+        }
+    }
+    state.section = next;
+    state.screen_assistant_open = false;
+    state.voice_modal = 0;
+    state.compact_nav_open = false;
+    state.confirm_clear_drafts = false;
+    state.confirm_clear_logs = false;
+    state.confirm_clear_history = false;
+    clear_drilldown_temp_state(ctx, true, true);
+}
+
+fn render_compact_top_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    visible_sections: &[SettingsSection],
+    query: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    let avail_w = ui.available_width().max(220.0);
+    let drill = active_drilldown_header(view, state);
+
+    Frame::default()
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(4))
+        .show(ui, |ui| {
+            let inner_w = (avail_w - 10.0).max(200.0);
+            ui.set_width(inner_w);
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, 36.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some((parent_lbl, title_lbl)) = drill {
+                        let back_w = 104.0_f32;
+                        let is_sa_drill = state.section == SettingsSection::General
+                            && state.screen_assistant_open
+                            && !view.settings.dictation_only;
+                        let (back_r, back_resp) = if is_sa_drill {
+                            ui.push_id(crate::ui::SCREEN_ASSISTANT_BACK_BTN_ID, |ui| {
+                                ui.allocate_exact_size(vec2(back_w, 34.0), Sense::click())
+                            })
+                            .inner
+                        } else {
+                            ui.allocate_exact_size(vec2(back_w, 34.0), Sense::click())
+                        };
+                        if is_sa_drill {
+                            let needs_focus = ui.ctx().data(|d| {
+                                !d.get_temp::<bool>(Id::new("screen_assistant_was_open"))
+                                    .unwrap_or(false)
+                                    || d.get_temp::<bool>(Id::new("screen_assistant_focus_pending"))
+                                        .unwrap_or(false)
+                            });
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    Id::new(crate::ui::SCREEN_ASSISTANT_BACK_BTN_ID),
+                                    back_resp.id,
+                                );
+                                if needs_focus {
+                                    d.insert_temp(Id::new("screen_assistant_was_open"), true);
+                                    d.insert_temp(Id::new("screen_assistant_focus_pending"), false);
+                                }
+                            });
+                            if needs_focus {
+                                back_resp.request_focus();
+                            }
+                        }
+                        back_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Back to {parent_lbl}"),
+                            )
+                        });
+                        let fill = if back_resp.hovered() {
+                            p.surface2
+                        } else {
+                            p.surface
+                        };
+                        ui.painter().rect_filled(back_r, CornerRadius::same(7), fill);
+                        ui.painter().rect_stroke(
+                            back_r,
+                            CornerRadius::same(7),
+                            Stroke::new(1.0_f32, if back_resp.hovered() { p.accent } else { p.line_soft() }),
+                            StrokeKind::Inside,
+                        );
+                        let ico_r = Rect::from_min_size(pos2(back_r.left() + 8.0, back_r.center().y - 7.0), vec2(14.0, 14.0));
+                        widgets::draw_icon(ui.painter(), ico_r, widgets::Icon::ArrowLeft, p.fg);
+                        let p_gal = widgets::layout_clipped_legend(
+                            ui.painter(),
+                            parent_lbl,
+                            FontId::new(12.5, FontFamily::Name("semibold".into())),
+                            p.fg,
+                            back_w - 28.0,
+                        );
+                        ui.painter().galley(
+                            pos2(back_r.left() + 26.0, back_r.center().y - p_gal.size().y * 0.5),
+                            p_gal,
+                            p.fg,
+                        );
+                        if back_resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                back_r.expand(1.5),
+                                CornerRadius::same(8),
+                                Stroke::new(2.0_f32, p.accent),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        if back_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            close_active_drilldown(ui.ctx(), state, actions);
+                        }
+
+                        let title_w = (inner_w - back_w - 10.0).max(80.0);
+                        let t_gal = widgets::layout_clipped_legend(
+                            ui.painter(),
+                            title_lbl,
+                            FontId::new(13.0, FontFamily::Name("semibold".into())),
+                            p.muted,
+                            title_w,
+                        );
+                        let (t_r, _) = ui.allocate_exact_size(vec2(title_w, 34.0), Sense::hover());
+                        ui.painter().galley(
+                            pos2(t_r.left() + 2.0, t_r.center().y - t_gal.size().y * 0.5),
+                            t_gal,
+                            p.muted,
+                        );
+                    } else {
+                        let search_btn_w = 36.0_f32;
+                        let drop_w = (inner_w - search_btn_w - 6.0).max(140.0);
+                        let (drop_r, drop_resp) =
+                            ui.allocate_exact_size(vec2(drop_w, 34.0), Sense::click());
+                        drop_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Settings section: {}", state.section.label()),
+                            )
+                        });
+                        let fill = if state.compact_nav_open || drop_resp.hovered() {
+                            p.surface2
+                        } else {
+                            p.surface
+                        };
+                        let stroke = if state.compact_nav_open || drop_resp.hovered() {
+                            Stroke::new(1.0_f32, p.accent)
+                        } else {
+                            Stroke::new(1.0_f32, p.line_soft())
+                        };
+                        ui.painter().rect_filled(drop_r, CornerRadius::same(7), fill);
+                        ui.painter().rect_stroke(drop_r, CornerRadius::same(7), stroke, StrokeKind::Inside);
+
+                        let menu_r = Rect::from_min_size(
+                            pos2(drop_r.left() + 10.0, drop_r.center().y - 7.0),
+                            vec2(14.0, 14.0),
+                        );
+                        widgets::draw_icon(ui.painter(), menu_r, widgets::Icon::Menu, p.fg);
+
+                        let sec_gal = widgets::layout_clipped_legend(
+                            ui.painter(),
+                            state.section.label(),
+                            FontId::new(13.5, FontFamily::Name("semibold".into())),
+                            p.fg,
+                            (drop_w - 58.0).max(60.0),
+                        );
+                        ui.painter().galley(
+                            pos2(drop_r.left() + 32.0, drop_r.center().y - sec_gal.size().y * 0.5),
+                            sec_gal,
+                            p.fg,
+                        );
+
+                        let chev_r = Rect::from_min_size(
+                            pos2(drop_r.right() - 22.0, drop_r.center().y - 7.0),
+                            vec2(14.0, 14.0),
+                        );
+                        let chev_icon = if state.compact_nav_open {
+                            widgets::Icon::ChevronUp
+                        } else {
+                            widgets::Icon::ChevronDown
+                        };
+                        widgets::draw_icon(ui.painter(), chev_r, chev_icon, p.muted);
+                        if drop_resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                drop_r.expand(1.5),
+                                CornerRadius::same(8),
+                                Stroke::new(2.0_f32, p.accent),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        if drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            state.compact_nav_open = !state.compact_nav_open;
+                        }
+
+                        let search_selected = state.compact_search_open || !query.is_empty();
+                        if widgets::icon_toggle_btn(
+                            ui,
+                            p,
+                            widgets::Icon::Search,
+                            "Search settings",
+                            search_selected,
+                            vec2(search_btn_w, 34.0),
+                        )
+                        .clicked()
+                        {
+                            state.compact_search_open = !state.compact_search_open;
+                            if !state.compact_search_open {
+                                state.filter.clear();
+                            }
+                        }
+                    }
+                },
+            );
+        });
+
+    if drill.is_none() && state.compact_nav_open {
+        if !ui.ctx().memory(|m| m.any_popup_open())
+            && ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            state.compact_nav_open = false;
+            return;
+        }
+        ui.add_space(6.0);
+        Frame::default()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0_f32, p.line))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                let list_w = (avail_w - 14.0).max(180.0);
+                ui.set_width(list_w);
+                for (idx, &sec) in visible_sections.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(2.0);
+                    }
+                    let selected = state.section == sec;
+                    let summary = settings_section_summary(sec, view);
+                    let (row_r, row_resp) =
+                        ui.allocate_exact_size(vec2(list_w, 34.0), Sense::click());
+                    row_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("{}: {summary}", sec.label()),
+                        )
+                    });
+                    let row_fill = if selected {
+                        blend(p.surface, p.accent, if p.dark { 0.2 } else { 0.12 })
+                    } else if row_resp.hovered() {
+                        p.surface2
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(row_r, CornerRadius::same(7), row_fill);
+                    if selected {
+                        ui.painter().rect_stroke(
+                            row_r,
+                            CornerRadius::same(7),
+                            Stroke::new(1.0_f32, p.accent.gamma_multiply(0.6)),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    let sum_gal = widgets::layout_clipped_legend(
+                        ui.painter(),
+                        &summary,
+                        FontId::proportional(11.5),
+                        if selected { p.fg } else { p.muted },
+                        (list_w * 0.52).max(60.0),
+                    );
+                    let sum_w = sum_gal.size().x;
+                    let lbl_gal = widgets::layout_clipped_legend(
+                        ui.painter(),
+                        sec.label(),
+                        FontId::new(13.0, FontFamily::Name("semibold".into())),
+                        p.fg,
+                        (list_w - sum_w - 28.0).max(60.0),
+                    );
+                    ui.painter().galley(
+                        pos2(row_r.left() + 10.0, row_r.center().y - lbl_gal.size().y * 0.5),
+                        lbl_gal,
+                        p.fg,
+                    );
+                    ui.painter().galley(
+                        pos2(row_r.right() - 10.0 - sum_w, row_r.center().y - sum_gal.size().y * 0.5),
+                        sum_gal,
+                        if selected { p.fg } else { p.muted },
+                    );
+                    if row_resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            row_r.expand(1.5),
+                            CornerRadius::same(8),
+                            Stroke::new(2.0_f32, p.accent),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    if row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        switch_settings_section(ui.ctx(), state, sec, actions);
+                    }
+                }
+            });
+    }
+}
+
+fn render_search_jump_results(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut SettingsUiState,
+    matches: &[SettingsSearchEntry],
+    enter_submitted: bool,
+    dictation_only: bool,
+) {
+    let avail_w = ui.available_width().max(200.0);
+    if matches.is_empty() {
+        let (hint_msg, offer_mode_link) = empty_search_hint(&state.filter, dictation_only);
+        widgets::frame_titled(ui, p, "No matching settings", None, false, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(10.0);
+                ui.add(
+                    egui::Label::new(RichText::new(&hint_msg).size(13.0).color(p.muted)).wrap(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if offer_mode_link
+                        && widgets::secondary_btn(ui, p, "Go to App mode", true).clicked()
+                    {
+                        if let Some(entry) = SETTINGS_SEARCH_INDEX
+                            .iter()
+                            .find(|e| e.target_key == "general.behavior")
+                        {
+                            apply_settings_search_jump(ui.ctx(), state, entry);
+                        }
+                    }
+                    if widgets::secondary_btn(ui, p, "Clear filter", true).clicked() {
+                        state.filter.clear();
+                        state.compact_search_open = false;
+                    }
+                });
+                ui.add_space(8.0);
+            });
+        });
+        return;
+    }
+
+    if enter_submitted {
+        apply_settings_search_jump(ui.ctx(), state, &matches[0]);
+        return;
+    }
+
+    Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(6))
+        .show(ui, |ui| {
+            let inner_w = (avail_w - 14.0).max(180.0);
+            ui.set_width(inner_w);
+            for (idx, entry) in matches.iter().take(7).enumerate() {
+                if idx > 0 {
+                    ui.add_space(2.0);
+                }
+                let (row_r, row_resp) =
+                    ui.allocate_exact_size(vec2(inner_w, 34.0), Sense::click());
+                row_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("{} ({})", entry.title, entry.location),
+                    )
+                });
+                let row_fill = if row_resp.hovered() {
+                    p.surface2
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(row_r, CornerRadius::same(7), row_fill);
+
+                let loc_gal = widgets::layout_clipped_legend(
+                    ui.painter(),
+                    entry.location,
+                    FontId::proportional(11.5),
+                    p.muted,
+                    (inner_w * 0.44).max(70.0),
+                );
+                let loc_w = loc_gal.size().x;
+                let title_gal = widgets::layout_clipped_legend(
+                    ui.painter(),
+                    entry.title,
+                    FontId::new(12.8, FontFamily::Name("semibold".into())),
+                    p.fg,
+                    (inner_w - loc_w - 38.0).max(70.0),
+                );
+                ui.painter().galley(
+                    pos2(row_r.left() + 10.0, row_r.center().y - title_gal.size().y * 0.5),
+                    title_gal,
+                    p.fg,
+                );
+                ui.painter().galley(
+                    pos2(row_r.right() - 26.0 - loc_w, row_r.center().y - loc_gal.size().y * 0.5),
+                    loc_gal,
+                    p.muted,
+                );
+                let chev_r = Rect::from_min_size(
+                    pos2(row_r.right() - 20.0, row_r.center().y - 6.0),
+                    vec2(12.0, 12.0),
+                );
+                widgets::draw_icon(ui.painter(), chev_r, widgets::Icon::ChevronRight, p.muted);
+                if row_resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        row_r.expand(1.5),
+                        CornerRadius::same(8),
+                        Stroke::new(2.0_f32, p.accent),
+                        StrokeKind::Outside,
+                    );
+                }
+                if row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    apply_settings_search_jump(ui.ctx(), state, entry);
+                }
+            }
+        });
+}
+
 /// Render the Power Workbench Settings screen with border-inline titled cards.
 pub fn render_settings(
     ui: &mut Ui,
@@ -55,133 +1081,173 @@ pub fn render_settings(
     if !visible_sections.contains(&state.section) {
         state.section = visible_sections[0];
     }
-    let query = state.filter.trim().to_ascii_lowercase();
-    let matching: Vec<SettingsSection> = visible_sections
-        .iter()
-        .copied()
-        .filter(|&sec| section_matches(sec, &query))
-        .collect();
-
-    if !query.is_empty() && !matching.is_empty() && !matching.contains(&state.section) {
-        state.section = matching[0];
+    if state.section != SettingsSection::General || view.settings.dictation_only {
+        state.screen_assistant_open = false;
+        clear_drilldown_temp_state(ui.ctx(), false, true);
+    }
+    if state.section != SettingsSection::VoiceAi {
+        state.voice_modal = 0;
+        clear_drilldown_temp_state(ui.ctx(), true, false);
+        state.style_ui.exception_app_input.clear();
+        state.style_ui.exception_error = None;
     }
 
+    let query = state.filter.trim().to_lowercase();
+    let search_matches = search_settings_entries(&query, view.settings.dictation_only);
     let avail_w = ui.available_width().max(220.0);
+    let compact_chrome = is_compact_settings_chrome(view, avail_w);
 
-    // Row 1: Settings title + search filter (skip duplicate heading in Compact top bar)
-    if avail_w >= 520.0 {
-        ui.horizontal(|ui| {
-            widgets::page_title(ui, p, "Settings");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::search_box(
+    if compact_chrome {
+        let hdr = ui.vertical(|ui| {
+            render_compact_top_bar(ui, p, view, state, visible_sections, &query, actions);
+        });
+        view.tour_registry.track("settings.header", &hdr.response);
+        ui.add_space(8.0);
+        if state.compact_search_open || !query.is_empty() {
+            let enter_submitted = widgets::search_box(
+                ui,
+                p,
+                &mut state.filter,
+                "Search settings…",
+                Some(crate::ui::SETTINGS_SEARCH_ID),
+                "Clear filter",
+                Some(avail_w),
+            );
+            ui.add_space(6.0);
+            if !query.is_empty() {
+                render_search_jump_results(
+                    ui,
+                    p,
+                    state,
+                    &search_matches,
+                    enter_submitted,
+                    view.settings.dictation_only,
+                );
+                ui.add_space(8.0);
+                if search_matches.is_empty() {
+                    return;
+                }
+            }
+        }
+    } else {
+        state.compact_nav_open = false;
+        // Row 1: Settings title + search filter (explicit slot without Frame in right_to_left)
+        let mut enter_submitted = false;
+        let search_w = 248.0_f32;
+        let left_w = (avail_w - search_w - 8.0).max(120.0);
+        let hdr = ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(left_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_width(left_w);
+                widgets::page_title(ui, p, "Settings");
+            });
+            ui.allocate_ui_with_layout(vec2(search_w, 34.0), Layout::top_down(Align::Min), |ui| {
+                enter_submitted = widgets::search_box(
                     ui,
                     p,
                     &mut state.filter,
                     "Filter settings…",
-                    None,
+                    Some(crate::ui::SETTINGS_SEARCH_ID),
                     "Clear filter",
-                    Some(236.0),
+                    Some(search_w),
                 );
             });
         });
-    } else {
-        if view.settings.layout != crate::theme::LayoutId::Compact {
-            widgets::page_title(ui, p, "Settings");
-            ui.add_space(6.0);
-        }
-        widgets::search_box(
-            ui,
-            p,
-            &mut state.filter,
-            "Filter settings…",
-            None,
-            "Clear filter",
-            Some(avail_w),
-        );
-    }
+        view.tour_registry.track("settings.header", &hdr.response);
 
-    ui.add_space(10.0);
-
-    // Row 2: 7-tab switcher (horizontal hardware rocker on >= 620px, framed grid on narrower/Compact)
-    Frame::default()
-        .fill(p.bg)
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(4))
-        .show(ui, |ui| {
-            let inner_w = (avail_w - 10.0).max(200.0);
-            ui.set_width(inner_w);
-            let gap = 4.0_f32;
-            let cols = if avail_w >= 620.0 {
-                visible_sections.len()
-            } else if view.settings.dictation_only {
-                2
-            } else {
-                3
-            };
-            for (r_idx, row) in visible_sections.chunks(cols).enumerate() {
-                if r_idx > 0 {
-                    ui.add_space(gap);
-                }
-                let row_cols = row.len().max(1) as f32;
-                let col_w = ((inner_w - gap * (row_cols - 1.0)) / row_cols).floor().max(64.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for &sec in row {
-                        let is_match = query.is_empty() || matching.contains(&sec);
-                        let is_active = state.section == sec && !matching.is_empty();
-                        if render_workbench_tab(
-                            ui,
-                            p,
-                            sec,
-                            col_w,
-                            is_active,
-                            is_match,
-                            !query.is_empty(),
-                        ) {
-                            if state.section != sec {
-                                state.voice_preview_error = None;
-                                if state.voice_preview_active.is_some() {
-                                    actions.push(UiAction::StopVoicePreview);
-                                }
-                            }
-                            state.section = sec;
-                        }
-                    }
-                });
+        if !query.is_empty() {
+            ui.add_space(8.0);
+            render_search_jump_results(
+                ui,
+                p,
+                state,
+                &search_matches,
+                enter_submitted,
+                view.settings.dictation_only,
+            );
+            if search_matches.is_empty() {
+                ui.add_space(16.0);
+                return;
             }
-        });
+        }
 
-    ui.add_space(10.0);
+        ui.add_space(10.0);
 
-    // Row 3: Clickable 4-chip Active Setup Strip
-    render_setup_strip(ui, p, view, state, avail_w);
+        // Row 2: Tab switcher (hardware rocker)
+        Frame::default()
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0_f32, p.line_soft()))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(4))
+            .show(ui, |ui| {
+                let inner_w = (avail_w - 10.0).max(200.0);
+                ui.set_width(inner_w);
+                let gap = 4.0_f32;
+                let cols = if avail_w >= 620.0 {
+                    visible_sections.len()
+                } else if view.settings.dictation_only {
+                    2
+                } else {
+                    3
+                };
+                for (r_idx, row) in visible_sections.chunks(cols).enumerate() {
+                    if r_idx > 0 {
+                        ui.add_space(gap);
+                    }
+                    let row_cols = row.len().max(1) as f32;
+                    let col_w = ((inner_w - gap * (row_cols - 1.0)) / row_cols).floor().max(64.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &sec in row {
+                            let is_active = state.section == sec;
+                            if render_workbench_tab(ui, p, sec, col_w, is_active) {
+                                switch_settings_section(ui.ctx(), state, sec, actions);
+                            }
+                        }
+                    });
+                }
+            });
 
-    ui.add_space(10.0);
+        ui.add_space(10.0);
 
-    if state.section != SettingsSection::VoiceAi && state.voice_modal != 0 {
-        state.voice_modal = 0;
-        state.tone_error = None;
-        state.tone_app_input.clear();
-    } else if view.settings.dictation_only && state.voice_modal == 3 {
-        state.voice_modal = 0;
-        state.tone_error = None;
-        state.tone_app_input.clear();
+        // Row 3: Clickable 4-chip Active Setup Strip
+        render_setup_strip(ui, p, view, state, actions, avail_w);
+
+        ui.add_space(10.0);
     }
 
-    render_section_content(ui, p, view, state, &query, &matching, actions);
+    render_section_content(ui, p, view, state, actions);
     ui.add_space(16.0);
 }
 
-fn section_matches(section: SettingsSection, query_lower: &str) -> bool {
-    if query_lower.is_empty() {
+pub(crate) fn writing_settings_visible(
+    section: SettingsSection,
+    voice_modal: u8,
+    dictation_only: bool,
+    query_lower: &str,
+) -> bool {
+    section == SettingsSection::VoiceAi
+        && voice_modal == 0
+        && !dictation_only
+        && (query_lower.trim().is_empty()
+            || !search_settings_entries(query_lower, dictation_only).is_empty())
+}
+
+#[cfg(test)]
+fn section_matches(section: SettingsSection, query_lower: &str, dictation_only: bool) -> bool {
+    let tokens = crate::ui::query_tokens(query_lower);
+    if tokens.is_empty() {
         return true;
     }
-    let label = section.label().to_ascii_lowercase();
-    let keywords = section.keywords().to_ascii_lowercase();
-    query_lower
-        .split_whitespace()
-        .all(|tok| label.contains(tok) || keywords.contains(tok))
+    let label = section.label().to_lowercase();
+    let keywords = section.keywords().to_lowercase();
+    let writing_keywords = if section == SettingsSection::VoiceAi && !dictation_only {
+        "writing preferences tone & style style dictation tone compare your own text explore five ai rewrites generate all five presets fine-tune lowercase first letter lowercase start drop final period drop trailing period keep contractions filler words auto cleanup level app exceptions auto-match by app app tone casual polished technical very casual excited writing samples saved samples formatting rules context personal work email code"
+    } else {
+        ""
+    };
+    tokens
+        .iter()
+        .all(|tok| label.contains(tok) || keywords.contains(tok) || writing_keywords.contains(tok))
 }
 
 fn render_workbench_tab(
@@ -190,26 +1256,28 @@ fn render_workbench_tab(
     section: SettingsSection,
     width: f32,
     active: bool,
-    matches_filter: bool,
-    filtering: bool,
 ) -> bool {
     let desired = vec2(width, 32.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            active,
+            section.label(),
+        )
+    });
     let painter = ui.painter();
 
     let fill = if active {
         p.surface
     } else if resp.hovered() {
         p.surface2
-    } else if filtering && matches_filter {
-        blend(p.bg, p.accent, 0.10)
     } else {
         Color32::TRANSPARENT
     };
     let stroke = if active {
         Stroke::new(1.0_f32, p.line_soft())
-    } else if filtering && matches_filter {
-        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.5))
     } else {
         Stroke::NONE
     };
@@ -226,15 +1294,7 @@ fn render_workbench_tab(
         );
     }
 
-    let text_col = if active {
-        p.fg
-    } else if !matches_filter {
-        p.faint.gamma_multiply(0.65)
-    } else if resp.hovered() {
-        p.fg
-    } else {
-        p.muted
-    };
+    let text_col = if active || resp.hovered() { p.fg } else { p.muted };
 
     let font_size = if width < 94.0 { 11.6 } else { 13.0 };
     let max_text_w = (width - 10.0).max(32.0);
@@ -251,9 +1311,6 @@ fn render_workbench_tab(
         text_col,
     );
 
-    if filtering && matches_filter && !active {
-        painter.circle_filled(pos2(rect.right() - 9.0, rect.center().y), 2.5, p.accent);
-    }
     if resp.has_focus() {
         painter.rect_stroke(
             rect.expand(1.5),
@@ -312,6 +1369,7 @@ fn render_setup_strip(
     p: &Palette,
     view: &UiView<'_>,
     state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
     avail_w: f32,
 ) {
     let hotkey_val = if view.hotkey_display.is_empty() {
@@ -320,26 +1378,12 @@ fn render_setup_strip(
         view.hotkey_display
     };
     let speech_val = active_speech_short_label(view);
+    let ai_summary;
     let cleanup_val = if !view.settings.cleanup {
         "Off"
-    } else if view.local_llm_status.runtime_installed {
-        if let Some(entry) =
-            local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
-        {
-            entry.name
-        } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn) {
-            "Built-in AI (not installed)"
-        } else if view.settings.local_model.trim().is_empty() {
-            "Ollama default"
-        } else {
-            view.settings.local_model.as_str()
-        }
-    } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn) {
-        "Built-in AI (not installed)"
-    } else if view.settings.local_model.trim().is_empty() {
-        "Ollama default"
     } else {
-        view.settings.local_model.as_str()
+        ai_summary = resolve_active_ai_summary(view);
+        ai_summary.strip_label.as_str()
     };
     let theme_val = view.settings.theme.label();
 
@@ -364,6 +1408,13 @@ fn render_setup_strip(
                 let is_cur_sec = state.section == target;
                 // Reserve 8px below the 46px card box for 11pt segoeui.ttf descenders on the bottom-border title.
                 let (slot_rect, resp) = ui.allocate_exact_size(vec2(chip_w, 54.0), Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("{k}: {v}"),
+                    )
+                });
                 let painter = ui.painter();
                 let card_rect = egui::emath::GuiRounding::round_to_pixels(
                     egui::Rect::from_min_size(slot_rect.min, vec2(chip_w, 46.0)),
@@ -449,13 +1500,13 @@ fn render_setup_strip(
                 }
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let resp = if k == "Hotkey" {
-                    resp.on_hover_text(format!("Dictation hotkey: {v}"))
+                    resp.on_hover_text(format!("Dictate & Paste hotkey: {v}"))
                 } else {
                     resp
                 };
                 if resp.clicked() {
                     state.filter.clear();
-                    state.section = target;
+                    switch_settings_section(ui.ctx(), state, target, actions);
                 }
             }
         });
@@ -467,29 +1518,8 @@ fn render_section_content(
     p: &Palette,
     view: &UiView<'_>,
     state: &mut SettingsUiState,
-    query: &str,
-    matching: &[SettingsSection],
     actions: &mut Vec<UiAction>,
 ) {
-    if !query.is_empty() && matching.is_empty() {
-        widgets::frame_titled(ui, p, "No matching settings", None, false, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new("Try a different search term or clear the filter.")
-                        .size(13.0)
-                        .color(p.muted),
-                );
-                ui.add_space(10.0);
-                if widgets::secondary_btn(ui, p, "Clear filter", true).clicked() {
-                    state.filter.clear();
-                }
-                ui.add_space(12.0);
-            });
-        });
-        return;
-    }
-
     match state.section {
         SettingsSection::General => render_general(ui, p, view, state, actions),
         SettingsSection::VoiceAi => render_voice_ai(ui, p, view, state, actions),
@@ -501,16 +1531,69 @@ fn render_section_content(
 }
 
 fn resolve_draftr_exe_path() -> std::path::PathBuf {
+    if std::env::args_os().any(|a| a == "--screenshot" || a == "--ui-check") {
+        return std::path::PathBuf::from(r"%LOCALAPPDATA%\Draftr\Draftr.exe");
+    }
     std::env::current_exe()
         .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Program Files\Draftr\Draftr.exe"))
 }
 
 fn resolve_cli_exe_path() -> String {
     let cli_name = if cfg!(windows) { "draftr-cli.exe" } else { "draftr-cli" };
+    if std::env::args_os().any(|a| a == "--screenshot" || a == "--ui-check") {
+        return format!(r"%LOCALAPPDATA%\Draftr\{cli_name}");
+    }
     if let Some(dir) = crate::storage::exe_dir() {
         return dir.join(cli_name).to_string_lossy().into_owned();
     }
     format!(r"C:\Program Files\Draftr\{cli_name}")
+}
+
+fn render_integrations_left_col(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let mcp_sc = ui.scope(|ui| {
+        render_integrations_mcp_card(ui, p, view, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.mcp", mcp_sc.response.rect);
+    ui.add_space(12.0);
+    let cli_sc = ui.scope(|ui| {
+        render_integrations_cli_card(ui, p, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.tools", cli_sc.response.rect);
+}
+
+fn render_integrations_right_col(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let dl_sc = ui.scope(|ui| {
+        render_integrations_deeplink_card(ui, p, view, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.deeplinks", dl_sc.response.rect);
+    ui.add_space(12.0);
+    let cd_sc = ui.scope(|ui| {
+        render_integrations_call_detect_card(ui, p, view, actions);
+    });
+    view.tour_registry.track("settings.calls", &cd_sc.response);
+    maybe_highlight_search_target(ui, p, state, "integrations.calls", cd_sc.response.rect);
+    ui.add_space(12.0);
+    let vibe_sc = ui.scope(|ui| {
+        render_integrations_vibe_coding_card(ui, p, view, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.vibe", vibe_sc.response.rect);
+    ui.add_space(12.0);
+    let tb_sc = ui.scope(|ui| {
+        render_integrations_toolbox_card(ui, p, view, state, actions);
+    });
+    maybe_highlight_search_target(ui, p, state, "integrations.toolbox", tb_sc.response.rect);
 }
 
 fn render_integrations(
@@ -522,37 +1605,18 @@ fn render_integrations(
 ) {
     let avail_w = ui.available_width();
     if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_integrations_mcp_card(ui, p, view, state, actions);
-                ui.add_space(12.0);
-                render_integrations_cli_card(ui, p, actions);
-            });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_integrations_deeplink_card(ui, p, view, actions);
-                ui.add_space(12.0);
-                render_integrations_call_detect_card(ui, p, view, actions);
-                ui.add_space(12.0);
-                render_integrations_vibe_coding_card(ui, p, view, state, actions);
-            });
-        });
+        workbench_two_col(
+            ui,
+            avail_w,
+            state,
+            actions,
+            |ui, state, actions| render_integrations_left_col(ui, p, view, state, actions),
+            |ui, state, actions| render_integrations_right_col(ui, p, view, state, actions),
+        );
     } else {
-        render_integrations_mcp_card(ui, p, view, state, actions);
+        render_integrations_left_col(ui, p, view, state, actions);
         ui.add_space(12.0);
-        render_integrations_cli_card(ui, p, actions);
-        ui.add_space(12.0);
-        render_integrations_deeplink_card(ui, p, view, actions);
-        ui.add_space(12.0);
-        render_integrations_call_detect_card(ui, p, view, actions);
-        ui.add_space(12.0);
-        render_integrations_vibe_coding_card(ui, p, view, state, actions);
+        render_integrations_right_col(ui, p, view, state, actions);
     }
 }
 
@@ -588,7 +1652,7 @@ fn render_integrations_mcp_card(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     for &(client_id, client_label) in MCP_CLIENT_BUTTONS {
-                        let is_selected = state.mcp_client_tab == client_id;
+                        let is_selected = state.mcp_client_copied.as_deref() == Some(client_id);
                         let fill = if is_selected {
                             blend(p.surface, p.accent, 0.18)
                         } else {
@@ -630,25 +1694,16 @@ fn render_integrations_mcp_card(
                 ui.horizontal(|ui| {
                     let (chev_r, chev_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                     let chev_col = if chev_resp.hovered() { p.accent } else { p.muted };
-                    if preview_open {
-                        widgets::draw_icon(
-                            ui.painter(),
-                            chev_r.shrink(4.0),
-                            widgets::Icon::ChevronDown,
-                            chev_col,
-                        );
-                    } else {
-                        let c = chev_r.center();
-                        let st = Stroke::new(1.5_f32, chev_col);
-                        ui.painter().add(egui::Shape::line(
-                            vec![
-                                pos2(c.x - 2.0, c.y - 4.0),
-                                pos2(c.x + 2.5, c.y),
-                                pos2(c.x - 2.0, c.y + 4.0),
-                            ],
-                            st,
-                        ));
-                    }
+                    widgets::draw_icon(
+                        ui.painter(),
+                        chev_r.shrink(4.0),
+                        if preview_open {
+                            widgets::Icon::ChevronDown
+                        } else {
+                            widgets::Icon::ChevronRight
+                        },
+                        chev_col,
+                    );
                     let lbl_text = if preview_open {
                         "Hide JSON config preview"
                     } else {
@@ -731,7 +1786,14 @@ fn render_integrations_mcp_card(
                 ui.add_space(10.0);
 
                 ui.horizontal_wrapped(|ui| {
-                    if widgets::secondary_btn(ui, p, "Test MCP Handshake", true).clicked() {
+                    let test_lbl = if state.mcp_test_running {
+                        "Testing MCP…"
+                    } else {
+                        "Test MCP Handshake"
+                    };
+                    let test = widgets::secondary_btn(ui, p, test_lbl, !state.mcp_test_running);
+                    view.tour_registry.track("settings.mcp_test", &test);
+                    if test.clicked() {
                         actions.push(UiAction::TestMcpHandshake);
                     }
                     if let Some(status) = &state.mcp_test_status {
@@ -776,12 +1838,23 @@ fn render_integrations_mcp_card(
     view.tour_registry.track("settings.integrations", &scope.response);
 }
 
-fn render_integrations_cli_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
-    widgets::frame_titled_help(
+fn render_integrations_cli_card(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let (cli_badge, cli_tint) = match state.cli_binary_present {
+        Some(true) => ("Installed", Some(p.green)),
+        Some(false) => ("Not found", Some(p.amber)),
+        None => ("CLI", None),
+    };
+    widgets::frame_titled_badge_help(
         ui,
         p,
         "Local CLI (draftr-cli.exe)",
-        None,
+        cli_badge,
+        cli_tint,
         Some("Script your local Draftr data directly from PowerShell or terminal pipelines with JSON output."),
         false,
         |ui| {
@@ -874,13 +1947,21 @@ fn render_integrations_deeplink_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let registered = view.deeplink_os_registered;
-    let (status_lbl, status_tint) = if registered {
-        ("Registered (HKCU)", Some(p.green))
+    use crate::deeplink::ProtocolRegistrationState;
+    let reg_state = if view.deeplink_os_registered
+        && state.deeplink_reg_state == ProtocolRegistrationState::NotRegistered
+    {
+        ProtocolRegistrationState::RegisteredCurrentExe
     } else {
-        ("Not registered", None)
+        state.deeplink_reg_state
+    };
+    let (status_lbl, status_tint) = match reg_state {
+        ProtocolRegistrationState::RegisteredCurrentExe => ("Registered (HKCU)", Some(p.green)),
+        ProtocolRegistrationState::RegisteredOtherExe => ("Other exe (HKCU)", Some(p.amber)),
+        ProtocolRegistrationState::NotRegistered => ("Not registered", None),
     };
     widgets::frame_titled_badge_help(
         ui,
@@ -892,16 +1973,31 @@ fn render_integrations_deeplink_card(
         false,
         |ui| {
             ui.horizontal_wrapped(|ui| {
-                if registered {
-                    if widgets::secondary_btn(ui, p, "Unregister draftr:// protocol", true)
-                        .clicked()
-                    {
-                        actions.push(UiAction::SetDeeplinkRegistered(false));
+                match reg_state {
+                    ProtocolRegistrationState::RegisteredCurrentExe => {
+                        if widgets::secondary_btn(ui, p, "Unregister draftr:// protocol", true)
+                            .clicked()
+                        {
+                            actions.push(UiAction::SetDeeplinkRegistered(false));
+                        }
                     }
-                } else if widgets::primary_btn(ui, p, "Register draftr:// protocol", true)
-                    .clicked()
-                {
-                    actions.push(UiAction::SetDeeplinkRegistered(true));
+                    ProtocolRegistrationState::RegisteredOtherExe => {
+                        if widgets::secondary_btn(ui, p, "Re-register draftr:// protocol", true)
+                            .clicked()
+                        {
+                            actions.push(UiAction::SetDeeplinkRegistered(true));
+                        }
+                        if widgets::ghost_btn(ui, p, "Unregister", true).clicked() {
+                            actions.push(UiAction::SetDeeplinkRegistered(false));
+                        }
+                    }
+                    ProtocolRegistrationState::NotRegistered => {
+                        if widgets::secondary_btn(ui, p, "Register draftr:// protocol", true)
+                            .clicked()
+                        {
+                            actions.push(UiAction::SetDeeplinkRegistered(true));
+                        }
+                    }
                 }
             });
 
@@ -914,16 +2010,16 @@ fn render_integrations_deeplink_card(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 if widgets::secondary_btn(ui, p, "draftr://page/insights", true)
-                    .on_hover_text("Jump straight to Insights & Voice Profile")
+                    .on_hover_text("Validate and dispatch draftr://page/insights")
                     .clicked()
                 {
-                    actions.push(UiAction::GoPage(Page::Insights));
+                    actions.push(UiAction::TestDeeplink("draftr://page/insights".into()));
                 }
                 if widgets::secondary_btn(ui, p, "draftr://tour/start", true)
-                    .on_hover_text("Launch the 2-minute Spotlight Tour")
+                    .on_hover_text("Validate and dispatch draftr://tour/start")
                     .clicked()
                 {
-                    actions.push(UiAction::TourStart);
+                    actions.push(UiAction::TestDeeplink("draftr://tour/start".into()));
                 }
             });
         },
@@ -968,7 +2064,9 @@ fn render_integrations_vibe_coding_card(
     actions: &mut Vec<UiAction>,
 ) {
     let stats = view.vibe_stats;
-    let stats_badge = if stats.files_count > 0 || stats.symbols_count > 0 {
+    let stats_badge = if !view.settings.vibe_coding_enabled {
+        "Disabled".to_owned()
+    } else if stats.files_count > 0 || stats.symbols_count > 0 {
         format!("{} files · {} symbols", stats.files_count, stats.symbols_count)
     } else if view.settings.vibe_coding_roots.is_empty() {
         "No folders".to_owned()
@@ -1004,7 +2102,7 @@ fn render_integrations_vibe_coding_card(
 
             let mut submit_root = false;
             ui.horizontal_wrapped(|ui| {
-                let input_w = (ui.available_width() - 108.0).clamp(140.0, 320.0);
+                let input_w = (ui.available_width() - 188.0).clamp(130.0, 300.0);
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.vibe_root_input)
                         .hint_text(r"e.g. C:\dev\my-project")
@@ -1013,7 +2111,10 @@ fn render_integrations_vibe_coding_card(
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit_root = true;
                 }
-                if widgets::primary_btn(ui, p, "Add folder", true).clicked() {
+                if widgets::secondary_btn(ui, p, "Browse…", true).clicked() {
+                    actions.push(UiAction::BrowseVibeCodingRoot);
+                }
+                if widgets::secondary_btn(ui, p, "Add folder", true).clicked() {
                     submit_root = true;
                 }
             });
@@ -1075,6 +2176,114 @@ fn render_integrations_vibe_coding_card(
                 }
                 if stats.truncated {
                     widgets::badge(ui, p, "Index capped at 10,000 files", Some(p.amber));
+                }
+            });
+        },
+    );
+}
+
+fn render_integrations_toolbox_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let stats = &state.toolbox_stats;
+    let has_path = !view.settings.toolbox_file_path.trim().is_empty();
+    let (badge_text, badge_tint) = if !view.settings.toolbox_enabled {
+        ("Disabled".to_owned(), None)
+    } else if stats.error.is_some() {
+        ("File error".to_owned(), Some(p.rec))
+    } else if stats.commands_count > 0 {
+        (format!("{} commands", stats.commands_count), Some(p.green))
+    } else if stats.chars_count > 0 {
+        ("Loaded".to_owned(), Some(p.accent))
+    } else if has_path {
+        ("Ready".to_owned(), None)
+    } else {
+        ("No file".to_owned(), None)
+    };
+
+    widgets::frame_titled_badge_help(
+        ui,
+        p,
+        "My Tools & Commands (Toolbox)",
+        &badge_text,
+        badge_tint,
+        Some("Point Draftr at one Markdown/text cheat sheet of your plugins, skills, and commands. Always included in Prompt Lab alongside any project folder, and rewrites spoken commands in coding apps (0 MB VRAM)."),
+        false,
+        |ui| {
+            let mut enabled = view.settings.toolbox_enabled;
+            if setting_toggle_row(
+                ui,
+                p,
+                "Use Toolbox in Prompt Lab & Cleanup",
+                Some(
+                    "Adds matching plugin/skill instructions to Prompt Lab and expands spoken commands like \"slash grill me\" or \"slash plan\".",
+                ),
+                &mut enabled,
+            ) {
+                actions.push(UiAction::SetToolboxEnabled(enabled));
+            }
+
+            ui.add_space(8.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+
+            section_overline(ui, p, "Toolbox file (.md or .txt)");
+            ui.add_space(6.0);
+
+            let mut submit_path = false;
+            ui.horizontal_wrapped(|ui| {
+                let input_w = (ui.available_width() - 88.0).clamp(120.0, 320.0);
+                let resp = ui.add(
+                    TextEdit::singleline(&mut state.toolbox_path_input)
+                        .hint_text(r"e.g. C:\dev\toolbox.md")
+                        .desired_width(input_w),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit_path = true;
+                }
+                if widgets::secondary_btn(ui, p, "Save", true).clicked() {
+                    submit_path = true;
+                }
+            });
+            if submit_path {
+                actions.push(UiAction::SetToolboxFilePath(state.toolbox_path_input.clone()));
+            }
+
+            if let Some(err) = state
+                .toolbox_path_error
+                .as_deref()
+                .or(stats.error.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.rec)).wrap());
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if widgets::secondary_btn(ui, p, "Browse…", true).clicked() {
+                    actions.push(UiAction::BrowseToolboxFile);
+                }
+                if widgets::secondary_btn(ui, p, "Create starter", true)
+                    .on_hover_text("Create %APPDATA%\\Draftr\\toolbox.md if missing and load it")
+                    .clicked()
+                {
+                    actions.push(UiAction::CreateStarterToolboxFile);
+                }
+                if widgets::secondary_btn(ui, p, "Reload", has_path).clicked() {
+                    actions.push(UiAction::RefreshToolboxIndex);
+                }
+                let can_clear = has_path || !state.toolbox_path_input.trim().is_empty();
+                if widgets::ghost_btn(ui, p, "Clear", can_clear).clicked() {
+                    actions.push(UiAction::ClearToolboxFilePath);
+                }
+                if stats.truncated {
+                    widgets::badge(ui, p, "File capped at 32 KiB", Some(p.amber));
                 }
             });
         },
@@ -1252,19 +2461,24 @@ fn compact_readout_pill(ui: &mut Ui, p: &Palette, text: &str, previewing: bool) 
     };
     let border = if previewing { p.accent } else { p.line_soft() };
     let fg = if previewing { p.accent } else { p.fg };
-    Frame::default()
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.set_min_height(18.0);
-            ui.label(
-                RichText::new(text)
-                    .font(FontId::monospace(11.5))
-                    .color(fg),
-            );
-        });
+    let galley = ui
+        .fonts(|f| f.layout_no_wrap(text.to_owned(), FontId::monospace(11.5), fg));
+    let desired = vec2(galley.size().x + 16.0, (galley.size().y + 4.0).max(22.0));
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(7),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let text_pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
+    }
 }
 
 fn compact_reset_btn(ui: &mut Ui, p: &Palette, enabled: bool) -> egui::Response {
@@ -1341,6 +2555,128 @@ fn render_zoom_preview_strip(ui: &mut Ui, p: &Palette, preview: f32, applied_zoo
 // Section 1: General
 // ---------------------------------------------------------------------------
 
+fn render_desktop_breadcrumb(
+    ui: &mut Ui,
+    p: &Palette,
+    parent_lbl: &str,
+    title_lbl: &str,
+    back_id_salt: Option<&str>,
+    request_back_focus: bool,
+) -> bool {
+    let mut back_clicked = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let back_w = (parent_lbl.len() as f32 * 7.2 + 72.0).clamp(112.0, 180.0);
+        let (back_r, back_resp) = if let Some(salt) = back_id_salt {
+            ui.push_id(salt, |ui| {
+                ui.allocate_exact_size(vec2(back_w, 30.0), Sense::click())
+            })
+            .inner
+        } else {
+            ui.allocate_exact_size(vec2(back_w, 30.0), Sense::click())
+        };
+        if let Some(salt) = back_id_salt {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(Id::new(salt), back_resp.id));
+        }
+        if request_back_focus {
+            back_resp.request_focus();
+        }
+        let label = format!("Back to {parent_lbl}");
+        back_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
+        });
+        let hovered = back_resp.hovered();
+        let fill = if hovered { p.surface2 } else { p.surface };
+        let stroke = Stroke::new(1.0_f32, if hovered { p.accent } else { p.line });
+        ui.painter().rect_filled(back_r, CornerRadius::same(7), fill);
+        ui.painter().rect_stroke(back_r, CornerRadius::same(7), stroke, StrokeKind::Inside);
+        let ico_r = Rect::from_min_size(
+            pos2(back_r.left() + 9.0, back_r.center().y - 6.5),
+            vec2(13.0, 13.0),
+        );
+        widgets::draw_icon(ui.painter(), ico_r, widgets::Icon::ArrowLeft, p.fg);
+        let gal = widgets::layout_clipped_legend(
+            ui.painter(),
+            &label,
+            FontId::new(12.5, FontFamily::Name("semibold".into())),
+            p.fg,
+            back_w - 30.0,
+        );
+        ui.painter().galley(
+            pos2(back_r.left() + 26.0, back_r.center().y - gal.size().y * 0.5),
+            gal,
+            p.fg,
+        );
+        if back_resp.has_focus() {
+            ui.painter().rect_stroke(
+                back_r.expand(1.5),
+                CornerRadius::same(8),
+                Stroke::new(2.0_f32, p.accent),
+                StrokeKind::Outside,
+            );
+        }
+        if back_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            back_clicked = true;
+        }
+
+        ui.label(RichText::new(title_lbl).size(15.5).strong().color(p.fg));
+    });
+    ui.add_space(6.0);
+    widgets::hline_soft(ui, p);
+    ui.add_space(10.0);
+    back_clicked
+}
+
+fn render_screen_assistant_summary_card(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+) {
+    let hk = view.settings.assistant_hotkey.map_or("Off (not set)", Hotkey::label);
+    let scope = if view.settings.assistant_capture_full_screen {
+        "Full monitor"
+    } else {
+        "Active window"
+    };
+    let engine = if view.settings.assistant_provider == PromptProvider::Gemini
+        && view.settings.assistant_live_mode
+    {
+        "Gemini Live".to_owned()
+    } else {
+        view.settings.assistant_provider.label().to_owned()
+    };
+    let summary = format!("{hk} · {scope} · {engine}");
+    let sc = ui.scope(|ui| {
+        widgets::frame_titled(ui, p, "Screen Assistant", None, false, |ui| {
+            setting_status_row(
+                ui,
+                p,
+                "Configure vision, engine & voice",
+                &summary,
+                Some("Check what will be captured and which service will receive it."),
+                |ui| {
+                    let btn = widgets::secondary_btn(ui, p, "Configure", true);
+                    let btn_id = btn.id;
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(Id::new(crate::ui::SCREEN_ASSISTANT_OPEN_BTN_ID), btn_id);
+                    });
+                    if btn
+                        .on_hover_text("Open Screen Assistant hotkey, capture scope, AI engine, and voice controls")
+                        .clicked()
+                    {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(Id::new("screen_assistant_opener_id"), btn_id));
+                        state.screen_assistant_open = true;
+                    }
+                },
+            );
+        });
+    });
+    maybe_highlight_search_target(ui, p, state, "screen_assistant.tts", sc.response.rect);
+}
+
 fn render_general(
     ui: &mut Ui,
     p: &Palette,
@@ -1349,34 +2685,127 @@ fn render_general(
     actions: &mut Vec<UiAction>,
 ) {
     let avail_w = ui.available_width();
+    let was_open_key = Id::new("screen_assistant_was_open");
+    let focus_pending_key = Id::new("screen_assistant_focus_pending");
+    if !view.settings.dictation_only && state.screen_assistant_open {
+        let (was_open, focus_pending) = ui.ctx().data(|d| {
+            (
+                d.get_temp::<bool>(was_open_key).unwrap_or(false),
+                d.get_temp::<bool>(focus_pending_key).unwrap_or(false),
+            )
+        });
+        let compact = is_compact_settings_chrome(view, avail_w);
+        let request_back_focus = !was_open || focus_pending;
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(was_open_key, true);
+            if compact && !was_open {
+                d.insert_temp(focus_pending_key, true);
+            } else if !compact && request_back_focus {
+                d.insert_temp(focus_pending_key, false);
+            }
+        });
+        if compact && !was_open {
+            ui.ctx().request_repaint();
+        }
+        let mut esc_closed = false;
+        if !ui.ctx().memory(|m| m.any_popup_open())
+            && ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            esc_closed = true;
+        }
+        if esc_closed {
+            close_active_drilldown(ui.ctx(), state, actions);
+            return;
+        }
+        if !compact
+            && render_desktop_breadcrumb(
+                ui,
+                p,
+                "General",
+                "Screen Assistant",
+                Some(crate::ui::SCREEN_ASSISTANT_BACK_BTN_ID),
+                request_back_focus,
+            )
+        {
+            close_active_drilldown(ui.ctx(), state, actions);
+            return;
+        }
+        let sa_scope = ui.scope(|ui| {
+            render_general_screen_assistant_card(ui, p, view, state, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "screen_assistant.tts", sa_scope.response.rect);
+        return;
+    }
+
+    let was_open = ui.ctx().data(|d| d.get_temp::<bool>(was_open_key).unwrap_or(false));
+    if was_open {
+        let opener = ui.ctx().data_mut(|d| {
+            d.insert_temp(was_open_key, false);
+            d.insert_temp(focus_pending_key, false);
+            let id = d
+                .get_temp::<Id>(Id::new("screen_assistant_opener_id"))
+                .or_else(|| d.get_temp::<Id>(Id::new(crate::ui::SCREEN_ASSISTANT_OPEN_BTN_ID)));
+            d.remove::<Id>(Id::new("screen_assistant_opener_id"));
+            id
+        });
+        if let Some(id) = opener {
+            restore_settings_focus(ui.ctx(), state, id);
+        }
+    }
+
     if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_general_dictation_card(ui, p, view, actions);
+        workbench_two_col(
+            ui,
+            avail_w,
+            state,
+            actions,
+            |ui, state, actions| {
+                let dict_sc = ui.scope(|ui| {
+                    render_general_dictation_card(ui, p, view, state, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "general.dictation", dict_sc.response.rect);
                 if !view.settings.dictation_only {
                     ui.add_space(12.0);
-                    render_general_screen_assistant_card(ui, p, view, state, actions);
+                    render_screen_assistant_summary_card(ui, p, view, state);
                 }
-            });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_general_behavior_card(ui, p, view, actions);
-            });
-        });
+            },
+            |ui, state, actions| {
+                let beh_sc = ui.scope(|ui| {
+                    render_general_behavior_card(ui, p, view, state, actions);
+                });
+                maybe_highlight_search_target(ui, p, state, "general.behavior", beh_sc.response.rect);
+            },
+        );
     } else {
-        render_general_dictation_card(ui, p, view, actions);
+        let dict_sc = ui.scope(|ui| {
+            render_general_dictation_card(ui, p, view, state, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "general.dictation", dict_sc.response.rect);
         ui.add_space(12.0);
-        render_general_behavior_card(ui, p, view, actions);
+        let beh_sc = ui.scope(|ui| {
+            render_general_behavior_card(ui, p, view, state, actions);
+        });
+        maybe_highlight_search_target(ui, p, state, "general.behavior", beh_sc.response.rect);
         if !view.settings.dictation_only {
             ui.add_space(12.0);
-            render_general_screen_assistant_card(ui, p, view, state, actions);
+            render_screen_assistant_summary_card(ui, p, view, state);
         }
+    }
+}
+
+pub(crate) fn secondary_hotkey_conflict_label(
+    hk: Hotkey,
+    settings: &crate::storage::Settings,
+    slot: crate::settings_bridge::HotkeySlot,
+) -> Option<&'static str> {
+    let id = crate::settings_bridge::hotkey_id(hk);
+    match crate::settings_bridge::hotkey_conflict_role(id, settings, slot) {
+        Some("Dictate & Paste") => Some("dictation key"),
+        Some("Dictate, Clean & Paste") => Some("clean dictation key"),
+        Some("Command Mode") => Some("command key"),
+        Some("Screen Assistant") => Some("assistant key"),
+        Some(_) => Some("in use"),
+        None => None,
     }
 }
 
@@ -1388,7 +2817,7 @@ fn render_secondary_hotkey_combo(
 ) -> Option<Option<Hotkey>> {
     let selected_text = current.map_or("Off (not set)", Hotkey::label);
     let mut changed = false;
-    widgets::bounded_combo(ui, id_salt, selected_text, Some(selected_text), 175.0, |ui| {
+    widgets::bounded_combo(ui, id_salt, selected_text, None, 175.0, |ui| {
         if ui.selectable_value(&mut current, None, "Off (not set)").changed() {
             changed = true;
         }
@@ -1412,14 +2841,16 @@ fn render_general_dictation_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Dictation", None, false, |ui| {
+        let keys_top = ui.cursor().min;
         setting_row(
             ui,
             p,
-            "Dictation hotkey",
-            Some("Hold to talk or tap to lock hands-free dictation."),
+            "Dictate & Paste hotkey",
+            Some("Hold to talk or tap to lock hands-free. Local speech only — skips AI cleanup."),
             |ui| {
                 let label = if view.hotkey_display.is_empty() {
                     "Right Ctrl"
@@ -1427,20 +2858,63 @@ fn render_general_dictation_card(
                     view.hotkey_display
                 };
                 let max_w = ui.available_width().max(120.0);
-                if widgets::shortcut_well(
+                let well_resp = widgets::shortcut_well(
                     ui,
                     p,
                     label,
                     widgets::KeycapStyle::STANDARD,
                     Some(max_w),
                 )
-                .on_hover_text(format!("Click to change dictation hotkey ({label})"))
-                .clicked()
-                {
+                .on_hover_text(format!("Click to change Dictate & Paste hotkey ({label})"));
+                if well_resp.clicked() {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(Id::new("hotkey_modal_opener_id"), well_resp.id));
                     actions.push(UiAction::OpenHotkeyPicker);
                 }
             },
         );
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        setting_row(
+            ui,
+            p,
+            "Dictate, Clean & Paste hotkey",
+            Some("Hold to talk or tap to lock hands-free. Always runs local AI cleanup."),
+            |ui| {
+                let clean_raw = view
+                    .settings
+                    .clean_hotkey
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let label = clean_raw.map_or_else(|| "Not set".to_owned(), winput::hotkey_label);
+                let tip = if clean_raw.is_some() {
+                    format!("Click to change Dictate, Clean & Paste hotkey ({label})")
+                } else {
+                    "Click to set Dictate, Clean & Paste hotkey".to_owned()
+                };
+                let max_w = ui.available_width().max(120.0);
+                let clean_well_resp = widgets::shortcut_well(
+                    ui,
+                    p,
+                    &label,
+                    widgets::KeycapStyle::STANDARD,
+                    Some(max_w),
+                )
+                .on_hover_text(tip);
+                if clean_well_resp.clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(Id::new("hotkey_modal_opener_id"), clean_well_resp.id);
+                    });
+                    actions.push(UiAction::OpenCleanHotkeyPicker);
+                }
+            },
+        );
+        view.tour_registry.track_rect("settings.dictation_keys", ui,
+            egui::Rect::from_min_max(keys_top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
 
         if !view.settings.dictation_only {
             ui.add_space(8.0);
@@ -1458,30 +2932,54 @@ fn render_general_dictation_card(
                         "settings_command_hotkey",
                         view.settings.command_hotkey,
                         |hk| {
-                            if view.settings.assistant_hotkey == Some(hk) {
-                                Some("assistant key")
-                            } else if crate::settings_bridge::validate_command_hotkey_choice(
-                                Some(hk),
+                            secondary_hotkey_conflict_label(
+                                hk,
                                 view.settings,
+                                crate::settings_bridge::HotkeySlot::CommandMode,
                             )
-                            .is_err()
-                            {
-                                Some("dictation key")
-                            } else {
-                                None
-                            }
                         },
                     ) {
                         actions.push(UiAction::SetCommandHotkey(next_hk));
                     }
                 },
             );
+            let ctrl_c_bound = view
+                .settings
+                .registered_hotkey
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"))
+                || view
+                    .settings
+                    .clean_hotkey
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"));
+            if ctrl_c_bound && view.settings.command_hotkey.is_some() {
+                ui.add_space(6.0);
+                let fill = blend(p.surface, p.amber, 0.14);
+                let txt = Palette::ensure_text_aa(p.amber, fill, p.fg);
+                Frame::default()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, p.amber.gamma_multiply(0.6)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "Command Mode is paused while Ctrl+C is assigned to a dictation hotkey.",
+                            )
+                            .size(12.0)
+                            .color(txt),
+                        );
+                    });
+            }
         }
 
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
+        let mic_top = ui.cursor().min;
         let mic_help = if view.settings.dictation_only {
             "Input device used for dictation."
         } else {
@@ -1500,34 +2998,62 @@ fn render_general_dictation_card(
                     selected.clone()
                 };
                 let mut changed = false;
-                widgets::bounded_combo(
-                    ui,
-                    "settings_microphone",
-                    &current_label,
-                    Some(&current_label),
-                    185.0,
-                    |ui| {
-                        if ui
-                            .selectable_value(&mut selected, String::new(), DEFAULT_MIC_LABEL)
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        for mic in view.mics {
-                            if mic.is_empty() {
-                                continue;
-                            }
-                            if ui.selectable_value(&mut selected, mic.clone(), mic).changed() {
+                let avail_w = ui.available_width();
+                let refresh_w = 72.0_f32;
+                let gap = 6.0_f32;
+                let combo_w = (avail_w - refresh_w - gap).clamp(120.0, 220.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    widgets::bounded_combo(
+                        ui,
+                        "settings_microphone",
+                        &current_label,
+                        Some(&current_label),
+                        combo_w,
+                        |ui| {
+                            if ui
+                                .selectable_value(&mut selected, String::new(), DEFAULT_MIC_LABEL)
+                                .changed()
+                            {
                                 changed = true;
                             }
-                        }
-                    },
-                );
+                            for mic in view.mics {
+                                if mic.is_empty() {
+                                    continue;
+                                }
+                                if ui.selectable_value(&mut selected, mic.clone(), mic).changed() {
+                                    changed = true;
+                                }
+                            }
+                        },
+                    );
+                    if widgets::secondary_btn(ui, p, "Refresh", true)
+                        .on_hover_text("Re-scan connected Windows audio input devices")
+                        .clicked()
+                    {
+                        actions.push(UiAction::RefreshMics);
+                    }
+                });
                 if changed {
                     actions.push(UiAction::SetMicrophone(selected));
                 }
             },
         );
+        if view.mics.is_empty() {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "No microphone detected. Plug in a mic or check Windows sound settings, then choose Refresh.",
+                    )
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.amber, p.surface, p.fg)),
+                )
+                .wrap(),
+            );
+        }
+        let mic_rect = egui::Rect::from_min_max(mic_top, pos2(ui.max_rect().right(), ui.cursor().top()));
+        maybe_highlight_search_target(ui, p, state, "general.microphone", mic_rect);
 
         if !view.settings.dictation_only {
             ui.add_space(8.0);
@@ -1551,7 +3077,7 @@ fn render_general_dictation_card(
                         "settings_destination",
                         &mut dest,
                         _sel_lbl,
-                        185.0,
+                        220.0,
                         &opts,
                     ) {
                         actions.push(UiAction::SetDestination(dest));
@@ -1566,6 +3092,7 @@ fn render_general_behavior_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Behavior", None, false, |ui| {
@@ -1619,7 +3146,7 @@ fn render_general_behavior_card(
             ui,
             p,
             "Live preview",
-            Some("Show partial words on the indicator while speaking."),
+            Some("Show partial words in the Dictate workspace while speaking."),
             &mut live_preview,
         ) {
             actions.push(UiAction::SetLivePreview(live_preview));
@@ -1628,15 +3155,35 @@ fn render_general_behavior_card(
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
 
-        if setting_toggle_row(
-            ui,
-            p,
-            "Floating card",
-            Some("Display the Lantern status card near the cursor."),
-            &mut floating_card,
-        ) {
-            actions.push(UiAction::SetFloatingCard(floating_card));
-        }
+        let floating_row = ui.scope(|ui| {
+            if setting_toggle_row(
+                ui,
+                p,
+                "Floating card",
+                Some("Show the Lantern while recording. Drag the six dots to move it."),
+                &mut floating_card,
+            ) {
+                actions.push(UiAction::SetFloatingCard(floating_card));
+            }
+        });
+        view.tour_registry.track("settings.floating_card", &floating_row.response);
+        ui.add_space(6.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(6.0);
+
+        let dodge_row = ui.scope(|ui| {
+            let mut dodge = view.settings.lantern_dodge;
+            if setting_toggle_row(
+                ui,
+                p,
+                "Classic dodge",
+                Some("Let the Lantern move aside and return. Turn off for drag only."),
+                &mut dodge,
+            ) {
+                actions.push(UiAction::SetLanternDodge(dodge));
+            }
+        });
+        view.tour_registry.track("settings.lantern_dodge", &dodge_row.response);
         ui.add_space(6.0);
         widgets::hline_soft(ui, p);
         ui.add_space(6.0);
@@ -1781,16 +3328,61 @@ fn render_general_behavior_card(
         ui.add_space(6.0);
 
         let mut auto_learn = view.settings.auto_learn_edits;
-        if setting_toggle_row(
-            ui,
-            p,
-            "Auto-learn dictionary edits",
-            Some("Read-only post-paste check proposes recurring word corrections for your Dictionary (skips password fields)."),
-            &mut auto_learn,
-        ) {
-            actions.push(UiAction::SetAutoLearnEdits(auto_learn));
-        }
+        let auto_sc = ui.scope(|ui| {
+            if setting_toggle_row(
+                ui,
+                p,
+                "Auto-learn dictionary edits",
+                Some("Read-only post-paste check proposes recurring word corrections for your Dictionary (skips password fields)."),
+                &mut auto_learn,
+            ) {
+                actions.push(UiAction::SetAutoLearnEdits(auto_learn));
+            }
+        });
+        maybe_highlight_search_target(ui, p, state, "integrations.autolearn", auto_sc.response.rect);
     });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveModelDropdownState<'a> {
+    selected_preset: Option<&'a str>,
+    display_label: &'static str,
+    show_custom_input: bool,
+}
+
+fn resolve_live_model_dropdown(saved: &str, custom_open: bool) -> LiveModelDropdownState<'static> {
+    let trimmed = saved.trim();
+    if !custom_open {
+        if trimmed.is_empty() {
+            return LiveModelDropdownState {
+                selected_preset: Some(crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL),
+                display_label: crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL,
+                show_custom_input: false,
+            };
+        }
+        if let Some(&(id, label)) = crate::gemini_live::GEMINI_LIVE_MODEL_PRESETS
+            .iter()
+            .find(|&&(id, _)| id == trimmed)
+        {
+            return LiveModelDropdownState {
+                selected_preset: Some(id),
+                display_label: label,
+                show_custom_input: false,
+            };
+        }
+    }
+    LiveModelDropdownState {
+        selected_preset: None,
+        display_label: "Custom…",
+        show_custom_input: true,
+    }
+}
+
+struct LiveVoiceOption {
+    id: String,
+    label: String,
+    subtitle: Option<String>,
+    display_text: String,
 }
 
 fn render_general_screen_assistant_card(
@@ -1801,6 +3393,7 @@ fn render_general_screen_assistant_card(
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Screen Assistant", None, false, |ui| {
+        let err_color = Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg);
         setting_row(
             ui,
             p,
@@ -1812,18 +3405,11 @@ fn render_general_screen_assistant_card(
                     "settings_assistant_hotkey",
                     view.settings.assistant_hotkey,
                     |hk| {
-                        if view.settings.command_hotkey == Some(hk) {
-                            Some("command key")
-                        } else if crate::settings_bridge::validate_assistant_hotkey_choice(
-                            Some(hk),
+                        secondary_hotkey_conflict_label(
+                            hk,
                             view.settings,
+                            crate::settings_bridge::HotkeySlot::ScreenAssistant,
                         )
-                        .is_err()
-                        {
-                            Some("dictation key")
-                        } else {
-                            None
-                        }
                     },
                 ) {
                     actions.push(UiAction::SetAssistantHotkey(next_hk));
@@ -1854,6 +3440,28 @@ fn render_general_screen_assistant_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
+        let delay_row = ui.scope(|ui| {
+            setting_row(
+                ui,
+                p,
+                "Hide reply after",
+                Some("The Lantern closes after speech ends. Text-only replies start the timer immediately."),
+                |ui| {
+                    let mut seconds = view.settings.assistant_lantern_seconds.clamp(1, 5);
+                    let options = [(1, "1 second"), (2, "2 seconds"), (3, "3 seconds"),
+                        (4, "4 seconds"), (5, "5 seconds")];
+                    let label = options[usize::from(seconds - 1)].1;
+                    if widgets::styled_combo(ui, "assistant_lantern_seconds", &mut seconds, label, 140.0, &options) {
+                        actions.push(UiAction::SetAssistantLanternSeconds(seconds));
+                    }
+                },
+            );
+        });
+        view.tour_registry.track("settings.reply_delay", &delay_row.response);
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
         let is_live = view.settings.assistant_provider == PromptProvider::Gemini
             && view.settings.assistant_live_mode;
         let engine_opts: [((PromptProvider, bool), &str); 5] = [
@@ -1868,10 +3476,16 @@ fn render_general_screen_assistant_card(
             .iter()
             .find_map(|&(key, label)| (key == selected_engine).then_some(label))
             .unwrap_or("Local model (Ollama vision)");
-        setting_row(
+        let capture_notice = if view.settings.assistant_provider == PromptProvider::Local {
+            "Requires an Ollama vision model. Voice output has separate settings."
+        } else {
+            super::assistant_capture_disclosure(is_live)
+        };
+        setting_status_row(
             ui,
             p,
             "Assistant engine",
+            capture_notice,
             Some("Choose Gemini Live for instant spoken replies with live transcript (press Esc to stop), or streaming text + TTS."),
             |ui| {
                 if widgets::styled_combo(
@@ -1879,7 +3493,7 @@ fn render_general_screen_assistant_card(
                     "settings_assistant_engine",
                     &mut selected_engine,
                     engine_lbl,
-                    195.0,
+                    245.0,
                     &engine_opts,
                 ) {
                     actions.push(UiAction::SetAssistantEngine {
@@ -1897,6 +3511,7 @@ fn render_general_screen_assistant_card(
                 p,
                 "settings_assistant_local_model",
                 "Local vision model (e.g. gemma3:4b)",
+                "Use default Ollama model",
                 &view.settings.assistant_local_model,
                 view.models,
                 |m| actions.push(UiAction::SetAssistantLocalModel(m)),
@@ -1926,11 +3541,69 @@ fn render_general_screen_assistant_card(
 
             if is_live {
                 ui.add_space(6.0);
+                let saved_voice = view.settings.assistant_live_voice.trim();
+                let mut catalog: Vec<LiveVoiceOption> = crate::gemini_live::GEMINI_LIVE_VOICES
+                    .iter()
+                    .map(|&(id, label)| {
+                        let sub = label
+                            .split_once('(')
+                            .and_then(|(_, rest)| rest.strip_suffix(')'))
+                            .map(str::to_owned);
+                        LiveVoiceOption {
+                            id: id.to_owned(),
+                            label: id.to_owned(),
+                            subtitle: sub,
+                            display_text: label.to_owned(),
+                        }
+                    })
+                    .collect();
+                for v in &state.gemini_live_voices {
+                    let already = catalog.iter().any(|item| {
+                        if crate::gemini_live::is_opaque_voice_id(&v.id) {
+                            item.id == v.id
+                        } else {
+                            item.id.eq_ignore_ascii_case(&v.id)
+                        }
+                    });
+                    if already {
+                        continue;
+                    }
+                    let display_text = if v.display_name != v.id {
+                        format!("{} ({})", v.display_name, v.id)
+                    } else if let Some(sub) = v.subtitle.as_deref() {
+                        format!("{} ({sub})", v.display_name)
+                    } else {
+                        v.id.clone()
+                    };
+                    catalog.push(LiveVoiceOption {
+                        id: v.id.clone(),
+                        label: v.display_name.clone(),
+                        subtitle: v.subtitle.clone().or_else(|| Some("online".to_owned())),
+                        display_text,
+                    });
+                }
+                if crate::gemini_live::is_valid_voice_id_syntax(saved_voice)
+                    && !catalog.iter().any(|item| {
+                        if crate::gemini_live::is_opaque_voice_id(saved_voice) {
+                            item.id == saved_voice
+                        } else {
+                            item.id.eq_ignore_ascii_case(saved_voice)
+                        }
+                    })
+                {
+                    catalog.push(LiveVoiceOption {
+                        id: saved_voice.to_owned(),
+                        label: saved_voice.to_owned(),
+                        subtitle: Some("custom".to_owned()),
+                        display_text: format!("{saved_voice} (custom)"),
+                    });
+                }
+
                 setting_row(
                     ui,
                     p,
                     "Live voice",
-                    Some("Built-in Gemini voice used for Screen Assistant replies."),
+                    Some("Built-in studio voices or fetched/custom Google voice IDs for Screen Assistant replies."),
                     |ui| {
                         let selected_voice = crate::gemini_live::effective_live_voice(
                             &view.settings.assistant_live_voice,
@@ -1944,31 +3617,31 @@ fn render_general_screen_assistant_card(
                         } else {
                             None
                         };
-                        let items: Vec<widgets::VoicePickerItem<'_>> =
-                            crate::gemini_live::GEMINI_LIVE_VOICES
-                                .iter()
-                                .map(|&(id, label)| {
-                                    let sub = label
-                                        .split_once('(')
-                                        .and_then(|(_, rest)| rest.strip_suffix(')'));
-                                    widgets::VoicePickerItem {
-                                        id,
-                                        label: id,
-                                        subtitle: sub,
-                                        preview_key: format!("live:{id}"),
-                                        preview_enabled,
-                                        preview_disabled_reason: disabled_reason,
-                                    }
-                                })
-                                .collect();
-                        let selected_idx = items
+                        let items: Vec<widgets::VoicePickerItem<'_>> = catalog
                             .iter()
-                            .position(|it| it.id == selected_voice)
+                            .map(|opt| widgets::VoicePickerItem {
+                                id: &opt.id,
+                                label: &opt.label,
+                                subtitle: opt.subtitle.as_deref(),
+                                preview_key: format!("live:{}", opt.id),
+                                preview_enabled,
+                                preview_disabled_reason: disabled_reason,
+                            })
+                            .collect();
+                        let selected_idx = catalog
+                            .iter()
+                            .position(|it| {
+                                if crate::gemini_live::is_opaque_voice_id(selected_voice) {
+                                    it.id == selected_voice
+                                } else {
+                                    it.id.eq_ignore_ascii_case(selected_voice)
+                                }
+                            })
                             .unwrap_or(0);
-                        let voice_lbl = crate::gemini_live::GEMINI_LIVE_VOICES
+                        let voice_lbl = catalog
                             .get(selected_idx)
-                            .map(|&(_, label)| label)
-                            .unwrap_or("Aoede (Warm, natural)");
+                            .map(|opt| opt.display_text.as_str())
+                            .unwrap_or("Aoede (Breezy)");
                         match widgets::voice_picker_combo(
                             ui,
                             p,
@@ -1979,7 +3652,7 @@ fn render_general_screen_assistant_card(
                             &items,
                             state.voice_preview_active.as_deref(),
                             state.voice_preview_loading,
-                            None,
+                            Some(&mut state.gemini_live_voice_filter),
                         ) {
                             Some(widgets::VoicePickerEvent::Selected(idx)) => {
                                 if let Some(it) = items.get(idx) {
@@ -2004,43 +3677,241 @@ fn render_general_screen_assistant_card(
                 );
                 if let Some(err) = state.voice_preview_error.as_deref() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(12.0).color(p.rec));
+                    ui.label(RichText::new(err).size(12.0).color(err_color));
                 }
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    let fetch_lbl = if state.gemini_live_voices_loading {
+                        "Loading voices…"
+                    } else {
+                        "Fetch online voices"
+                    };
+                    if widgets::secondary_btn(ui, p, fetch_lbl, !state.gemini_live_voices_loading)
+                        .clicked()
+                    {
+                        actions.push(UiAction::RefreshGeminiLiveVoices);
+                    }
+                    let custom_lbl = if state.gemini_live_custom_voice_open {
+                        "Hide custom ID"
+                    } else {
+                        "Custom ID…"
+                    };
+                    if widgets::secondary_btn(ui, p, custom_lbl, true).clicked() {
+                        state.gemini_live_custom_voice_open =
+                            !state.gemini_live_custom_voice_open;
+                        if !state.gemini_live_custom_voice_open {
+                            state.gemini_live_custom_voice_error = None;
+                        } else if state.gemini_live_custom_voice_input.is_empty()
+                            && !saved_voice.is_empty()
+                        {
+                            state.gemini_live_custom_voice_input = saved_voice.to_owned();
+                        }
+                    }
+                    if state.gemini_live_voices_loaded && !state.gemini_live_voices.is_empty() {
+                        widgets::badge(
+                            ui,
+                            p,
+                            &format!("{} online voices", state.gemini_live_voices.len()),
+                            Some(p.accent),
+                        );
+                    }
+                    let is_saved_builtin = saved_voice.is_empty()
+                        || !crate::gemini_live::is_valid_voice_id_syntax(saved_voice)
+                        || crate::gemini_live::GEMINI_LIVE_VOICES
+                            .iter()
+                            .any(|(id, _)| id.eq_ignore_ascii_case(saved_voice));
+                    if !is_saved_builtin {
+                        let verified_online = state.gemini_live_voice_verification.as_ref().is_some_and(
+                            |(id, status)| {
+                                id == saved_voice
+                                    && *status
+                                        == crate::gemini_live::LiveVoiceVerification::VerifiedOnline
+                            },
+                        );
+                        if verified_online {
+                            widgets::badge(ui, p, "Verified online", Some(p.green));
+                        } else {
+                            widgets::badge(ui, p, "Custom · unverified", Some(p.amber));
+                        }
+                    }
+                });
+                if let Some(err) = state.gemini_live_voices_error.as_deref() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("{err} Using built-in voices."))
+                            .size(11.5)
+                            .color(p.amber),
+                    );
+                }
+
+                if state.gemini_live_custom_voice_open
+                    || state.gemini_live_custom_voice_error.is_some()
+                {
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Custom voice ID",
+                        Some("Enter a Google voice_... ID or studio voice name."),
+                        |ui| {
+                            let voice_edit_id = egui::Id::new("settings_assistant_live_custom_voice");
+                            let avail_w = ui.available_width();
+                            let apply_w = 64.0_f32;
+                            let gap = 6.0_f32;
+                            let input_w = (avail_w - apply_w - gap).clamp(80.0, 175.0);
+                            let mut submitted = false;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let resp = ui.add(
+                                    TextEdit::singleline(&mut state.gemini_live_custom_voice_input)
+                                        .id(voice_edit_id)
+                                        .margin(Margin::symmetric(10, 7))
+                                        .hint_text("e.g. voice_abc123")
+                                        .desired_width(input_w),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submitted = true;
+                                }
+                                if widgets::secondary_btn(ui, p, "Apply", true).clicked() {
+                                    submitted = true;
+                                }
+                            });
+                            if submitted {
+                                actions.push(UiAction::SetAssistantLiveVoice(
+                                    state.gemini_live_custom_voice_input.clone(),
+                                ));
+                            }
+                        },
+                    );
+                    if let Some(err) = state.gemini_live_custom_voice_error.as_deref() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(12.0).color(err_color));
+                    }
+                }
+
                 ui.add_space(6.0);
+                let live_id = egui::Id::new("settings_assistant_live_model");
+                let was_focused_id = live_id.with("was_focused");
+                let live_focused = ui.ctx().memory(|m| m.has_focus(live_id));
+                let live_had_focus = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(was_focused_id))
+                    .unwrap_or(false);
+                let dropdown = resolve_live_model_dropdown(
+                    &view.settings.assistant_live_model,
+                    state.assistant_live_model_custom_open || live_focused || live_had_focus,
+                );
+                const LIVE_CUSTOM_SENTINEL: &str = "__custom__";
                 setting_row(
                     ui,
                     p,
                     "Live model",
-                    Some("Leave blank for Gemini's default native-audio model."),
+                    Some("Gemini model used for Screen Assistant live voice calls."),
                     |ui| {
-                        let live_id = egui::Id::new("settings_assistant_live_model");
-                        let focused = ui.ctx().memory(|m| m.has_focus(live_id));
-                        if !focused
-                            && state.assistant_live_model_error.is_none()
-                            && state.assistant_live_model_input
-                                != view.settings.assistant_live_model
-                        {
-                            state.assistant_live_model_input =
-                                view.settings.assistant_live_model.clone();
-                        }
-                        let input_w = 190.0_f32.min(ui.available_width().max(100.0));
-                        let resp = ui.add(
-                            TextEdit::singleline(&mut state.assistant_live_model_input)
-                                .id(live_id)
-                                .margin(Margin::symmetric(10, 7))
-                                .hint_text(crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL)
-                                .desired_width(input_w),
+                        let mut selected = dropdown
+                            .selected_preset
+                            .unwrap_or(LIVE_CUSTOM_SENTINEL)
+                            .to_owned();
+                        let mut picked: Option<String> = None;
+                        widgets::bounded_combo(
+                            ui,
+                            "settings_assistant_live_model_combo",
+                            dropdown.display_label,
+                            Some(dropdown.display_label),
+                            210.0,
+                            |ui| {
+                                for &(model_id, preset_lbl) in
+                                    &crate::gemini_live::GEMINI_LIVE_MODEL_PRESETS
+                                {
+                                    if ui
+                                        .selectable_value(
+                                            &mut selected,
+                                            model_id.to_owned(),
+                                            preset_lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        picked = Some(model_id.to_owned());
+                                    }
+                                }
+                                if ui
+                                    .selectable_value(
+                                        &mut selected,
+                                        LIVE_CUSTOM_SENTINEL.to_owned(),
+                                        "Custom…",
+                                    )
+                                    .changed()
+                                {
+                                    picked = Some(LIVE_CUSTOM_SENTINEL.to_owned());
+                                }
+                            },
                         );
-                        if resp.changed() {
-                            actions.push(UiAction::SetAssistantLiveModel(
-                                state.assistant_live_model_input.clone(),
-                            ));
+                        if let Some(val) = picked {
+                            if val == LIVE_CUSTOM_SENTINEL {
+                                state.assistant_live_model_custom_open = true;
+                                if state.assistant_live_model_error.is_none() {
+                                    state.assistant_live_model_input =
+                                        view.settings.assistant_live_model.clone();
+                                }
+                            } else {
+                                state.assistant_live_model_custom_open = false;
+                                state.assistant_live_model_input = val.clone();
+                                actions.push(UiAction::SetAssistantLiveModel(val));
+                                actions.push(UiAction::FlushAssistantLiveModel);
+                            }
                         }
                     },
                 );
+
+                if dropdown.show_custom_input {
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Custom live model",
+                        Some("Enter an exact Gemini Live model ID (blank uses gemini-4-live)."),
+                        |ui| {
+                            if !live_focused
+                                && !live_had_focus
+                                && state.assistant_live_model_error.is_none()
+                                && state.assistant_live_model_input
+                                    != view.settings.assistant_live_model
+                            {
+                                state.assistant_live_model_input =
+                                    view.settings.assistant_live_model.clone();
+                            }
+                            let input_w = 190.0_f32.min(ui.available_width().max(100.0));
+                            let resp = ui.add(
+                                TextEdit::singleline(&mut state.assistant_live_model_input)
+                                    .id(live_id)
+                                    .margin(Margin::symmetric(10, 7))
+                                    .hint_text(crate::gemini_live::DEFAULT_GEMINI_LIVE_MODEL)
+                                    .desired_width(input_w),
+                            );
+                            if resp.has_focus() || resp.changed() {
+                                state.assistant_live_model_custom_open = true;
+                            }
+                            if resp.changed() {
+                                actions.push(UiAction::SetAssistantLiveModel(
+                                    state.assistant_live_model_input.clone(),
+                                ));
+                            }
+                            if resp.lost_focus() {
+                                actions.push(UiAction::FlushAssistantLiveModel);
+                            }
+                            let still_focused = resp.has_focus();
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(was_focused_id, still_focused));
+                        },
+                    );
+                }
                 if let Some(err) = state.assistant_live_model_error.as_deref() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(12.0).color(p.rec));
+                    ui.label(RichText::new(err).size(12.0).color(err_color));
                 }
             }
         }
@@ -2049,7 +3920,69 @@ fn render_general_screen_assistant_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        if !is_live {
+        if is_live {
+            let mut backend = if view.settings.assistant_use_zonos {
+                AssistantTtsBackend::Zonos
+            } else if view.settings.assistant_use_elevenlabs {
+                AssistantTtsBackend::ElevenLabs
+            } else {
+                AssistantTtsBackend::Windows
+            };
+            let opts = [
+                (AssistantTtsBackend::Windows, "Windows voice (free)"),
+                (AssistantTtsBackend::Zonos, "Zonos (local · on-demand)"),
+                (AssistantTtsBackend::ElevenLabs, "ElevenLabs (API)"),
+            ];
+            let lbl = match backend {
+                AssistantTtsBackend::Windows => "Windows voice (free)",
+                AssistantTtsBackend::Zonos => "Zonos (local · on-demand)",
+                AssistantTtsBackend::ElevenLabs => "ElevenLabs (API)",
+            };
+            setting_row(
+                ui,
+                p,
+                "Fallback spoken voice",
+                Some("Used if Gemini Live falls back to text replies. Switch to Windows voice (free) to avoid ElevenLabs voice charges."),
+                |ui| {
+                    if widgets::styled_combo(
+                        ui,
+                        "settings_assistant_live_fallback_tts",
+                        &mut backend,
+                        lbl,
+                        175.0,
+                        &opts,
+                    ) {
+                        actions.push(UiAction::SetAssistantTtsBackend(backend));
+                    }
+                },
+            );
+            if view.settings.assistant_speak_reply
+                && view.settings.assistant_use_elevenlabs
+                && !view.settings.assistant_use_zonos
+            {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    widgets::badge(ui, p, "ElevenLabs fallback active", Some(p.amber));
+                    if widgets::secondary_btn(ui, p, "Use Windows voice", true).clicked() {
+                        actions.push(UiAction::SetAssistantTtsBackend(
+                            AssistantTtsBackend::Windows,
+                        ));
+                    }
+                });
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "If Live fails, ElevenLabs may receive the reply and charge for voice.",
+                        )
+                        .size(11.5)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+        } else {
             let mut speak = view.settings.assistant_speak_reply;
             if setting_toggle_row(
                 ui,
@@ -2067,31 +4000,420 @@ fn render_general_screen_assistant_card(
                     ui,
                     p,
                     "Spoken voice",
-                    Some("Built-in Windows voice is free and offline; ElevenLabs uses your API key."),
+                    Some("Built-in Windows voice is free and instant; Zonos runs locally on demand; ElevenLabs uses your API key."),
                     |ui| {
-                        let mut use_11 = view.settings.assistant_use_elevenlabs;
-                        let opts = [
-                            (false, "Windows voice (free)"),
-                            (true, "ElevenLabs (API)"),
-                        ];
-                        let lbl = if use_11 {
-                            "ElevenLabs (API)"
+                        let mut backend = if view.settings.assistant_use_zonos {
+                            AssistantTtsBackend::Zonos
+                        } else if view.settings.assistant_use_elevenlabs {
+                            AssistantTtsBackend::ElevenLabs
                         } else {
-                            "Windows voice (free)"
+                            AssistantTtsBackend::Windows
+                        };
+                        let opts = [
+                            (AssistantTtsBackend::Windows, "Windows voice (free)"),
+                            (AssistantTtsBackend::Zonos, "Zonos (local · on-demand)"),
+                            (AssistantTtsBackend::ElevenLabs, "ElevenLabs (API)"),
+                        ];
+                        let lbl = match backend {
+                            AssistantTtsBackend::Windows => "Windows voice (free)",
+                            AssistantTtsBackend::Zonos => "Zonos (local · on-demand)",
+                            AssistantTtsBackend::ElevenLabs => "ElevenLabs (API)",
                         };
                         if widgets::styled_combo(
                             ui,
                             "settings_assistant_tts",
-                            &mut use_11,
+                            &mut backend,
                             lbl,
                             175.0,
                             &opts,
                         ) {
-                            actions.push(UiAction::SetAssistantUseElevenLabs(use_11));
+                            actions.push(UiAction::SetAssistantTtsBackend(backend));
                         }
                     },
                 );
-                if view.settings.assistant_use_elevenlabs {
+                if view.settings.assistant_use_zonos {
+                    ui.add_space(4.0);
+                    let custom_url = view.settings.assistant_zonos_url.trim();
+                    let is_managed = custom_url.is_empty();
+                    let zst = &state.zonos_supervisor_status;
+                    let zonos_preview_active =
+                        state.voice_preview_active.as_deref() == Some("zonos:stock");
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if is_managed {
+                            if zst.running {
+                                if zst.cpu_fallback {
+                                    widgets::badge(ui, p, "Active (CPU fallback)", Some(p.amber));
+                                } else {
+                                    widgets::badge(
+                                        ui,
+                                        p,
+                                        "Active (GPU · ~1.6 GB VRAM)",
+                                        Some(p.green),
+                                    );
+                                }
+                                if widgets::secondary_btn(ui, p, "Unload now", true).clicked() {
+                                    actions.push(UiAction::UnloadZonosNow);
+                                }
+                            } else if zst.runtime_installed && zst.models_installed {
+                                widgets::badge(
+                                    ui,
+                                    p,
+                                    "Ready · on-demand (0 MB VRAM)",
+                                    Some(p.accent),
+                                );
+                            } else {
+                                widgets::badge(
+                                    ui,
+                                    p,
+                                    "Local Zonos files not found",
+                                    Some(p.amber),
+                                );
+                                if widgets::secondary_btn(ui, p, "Refresh", true).clicked() {
+                                    actions.push(UiAction::RefreshZonosStatus);
+                                }
+                            }
+
+                            let can_preview =
+                                zst.running || (zst.runtime_installed && zst.models_installed);
+                            if zonos_preview_active {
+                                let lbl = if state.voice_preview_loading {
+                                    "Starting…"
+                                } else {
+                                    "Stop"
+                                };
+                                if widgets::secondary_btn(ui, p, lbl, true).clicked() {
+                                    actions.push(UiAction::StopVoicePreview);
+                                }
+                            } else if widgets::secondary_btn(ui, p, "Preview", can_preview).clicked()
+                            {
+                                actions.push(UiAction::PreviewZonosVoice);
+                            }
+                        } else {
+                            if state.zonos_checking {
+                                widgets::badge(ui, p, "Checking Zonos…", None);
+                            } else if let Some(st) = state.zonos_status.as_ref() {
+                                if st.reachable {
+                                    widgets::badge(ui, p, &st.detail, Some(p.green));
+                                } else {
+                                    widgets::badge(
+                                        ui,
+                                        p,
+                                        "Unavailable — text kept",
+                                        Some(p.amber),
+                                    );
+                                }
+                            } else {
+                                widgets::badge(ui, p, "Custom server not checked", None);
+                            }
+                            let check_lbl = if state.zonos_checking {
+                                "Checking…"
+                            } else {
+                                "Check"
+                            };
+                            if widgets::secondary_btn(ui, p, check_lbl, !state.zonos_checking)
+                                .clicked()
+                            {
+                                actions.push(UiAction::RefreshZonosStatus);
+                            }
+                            if zonos_preview_active {
+                                let lbl = if state.voice_preview_loading {
+                                    "Loading…"
+                                } else {
+                                    "Stop"
+                                };
+                                if widgets::secondary_btn(ui, p, lbl, true).clicked() {
+                                    actions.push(UiAction::StopVoicePreview);
+                                }
+                            } else if widgets::secondary_btn(ui, p, "Preview", true).clicked() {
+                                actions.push(UiAction::PreviewZonosVoice);
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    let voice_choices: Vec<(String, String)> = if !is_managed {
+                        if let Some(st) = state.zonos_status.as_ref().filter(|s| !s.speakers.is_empty()) {
+                            st.speakers
+                                .iter()
+                                .map(|sp| {
+                                    (
+                                        sp.id.clone(),
+                                        crate::zonos::format_zonos_voice_label(&sp.label),
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            state
+                                .zonos_local_voices
+                                .iter()
+                                .map(|v| (v.key.clone(), v.label.clone()))
+                                .collect()
+                        }
+                    } else {
+                        state
+                            .zonos_local_voices
+                            .iter()
+                            .map(|v| (v.key.clone(), v.label.clone()))
+                            .collect()
+                    };
+                    let selected_voice_key = view.settings.assistant_zonos_voice.trim();
+                    let found_voice_lbl = voice_choices
+                        .iter()
+                        .find(|(k, _)| k == selected_voice_key)
+                        .map(|(_, lbl)| lbl.clone());
+                    let voice_missing = !selected_voice_key.is_empty()
+                        && found_voice_lbl.is_none()
+                        && (!voice_choices.is_empty() || (is_managed && zst.models_installed));
+                    let missing_voice_name =
+                        crate::zonos::format_zonos_voice_label(selected_voice_key);
+                    let selected_voice_lbl = if selected_voice_key.is_empty() {
+                        "Default (American Female)".to_owned()
+                    } else if let Some(lbl) = found_voice_lbl {
+                        lbl
+                    } else if voice_missing {
+                        format!("{missing_voice_name} (missing — using default)")
+                    } else {
+                        missing_voice_name.clone()
+                    };
+                    setting_row(
+                        ui,
+                        p,
+                        "Voice",
+                        Some("Choose from local English stock voices in your Zonos voices folder."),
+                        |ui| {
+                            let mut next_voice: Option<String> = None;
+                            let w = ui.available_width().clamp(110.0, 210.0);
+                            widgets::bounded_combo(
+                                ui,
+                                "settings_zonos_voice",
+                                &selected_voice_lbl,
+                                Some(&selected_voice_lbl),
+                                w,
+                                |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            selected_voice_key.is_empty(),
+                                            "Default (American Female)",
+                                        )
+                                        .clicked()
+                                    {
+                                        next_voice = Some(String::new());
+                                    }
+                                    for (key, label) in &voice_choices {
+                                        if ui
+                                            .selectable_label(
+                                                selected_voice_key == key.as_str(),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            next_voice = Some(key.clone());
+                                        }
+                                    }
+                                },
+                            );
+                            if let Some(v) = next_voice {
+                                actions.push(UiAction::SetAssistantZonosVoice(v));
+                            }
+                        },
+                    );
+                    if voice_missing {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Saved voice \"{missing_voice_name}\" was not found — replies will use the default voice."
+                            ))
+                            .size(11.5)
+                            .color(p.amber),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Voice tone",
+                        Some("Natural and Upbeat preserve the speaker's natural cadence; Calm softens energy."),
+                        |ui| {
+                            let labels = [
+                                ZonosVoiceStyle::Natural.label(),
+                                ZonosVoiceStyle::Upbeat.label(),
+                                ZonosVoiceStyle::Calm.label(),
+                            ];
+                            let tooltips = [
+                                ZonosVoiceStyle::Natural.tooltip(),
+                                ZonosVoiceStyle::Upbeat.tooltip(),
+                                ZonosVoiceStyle::Calm.tooltip(),
+                            ];
+                            let idx = ZonosVoiceStyle::ALL
+                                .iter()
+                                .position(|s| *s == view.settings.assistant_zonos_style)
+                                .unwrap_or(0);
+                            let seg = widgets::segmented(
+                                ui,
+                                p,
+                                "settings_zonos_style",
+                                &labels,
+                                Some(&tooltips),
+                                idx,
+                                false,
+                                true,
+                            );
+                            if let Some(clicked) = seg.clicked {
+                                if let Some(style) = ZonosVoiceStyle::ALL.get(clicked).copied() {
+                                    actions.push(UiAction::SetAssistantZonosStyle(style));
+                                }
+                            }
+                        },
+                    );
+
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Speaking speed",
+                        Some("Adjusts Zonos pacing from 0.75x (slower) to 1.40x (faster)."),
+                        |ui| {
+                            let applied_spd =
+                                crate::storage::clamp_zonos_speed(view.settings.assistant_zonos_speed);
+                            let mut spd = state.zonos_speed_draft.unwrap_or(applied_spd);
+                            let previewing = state.zonos_speed_draft.is_some();
+                            let can_reset =
+                                (spd - 1.0).abs() > 1e-4 || (applied_spd - 1.0).abs() > 1e-4;
+                            let pill = format!("{spd:.2}x");
+                            compact_slider_scope(ui, p, |ui| {
+                                if compact_reset_btn(ui, p, can_reset).clicked() {
+                                    state.zonos_speed_draft = None;
+                                    actions.push(UiAction::SetAssistantZonosSpeed(1.0));
+                                }
+                                let slider = Slider::new(&mut spd, 0.75..=1.40)
+                                    .step_by(0.05)
+                                    .show_value(false)
+                                    .trailing_fill(true);
+                                let resp = ui.add(slider);
+                                if let Some(committed) = slider_commit_on_release(
+                                    ui,
+                                    &resp,
+                                    spd,
+                                    &mut state.zonos_speed_draft,
+                                    applied_spd,
+                                    |a, b| (a - b).abs() > 1e-4,
+                                ) {
+                                    actions.push(UiAction::SetAssistantZonosSpeed(committed));
+                                }
+                                compact_readout_pill(ui, p, &pill, previewing);
+                            });
+                        },
+                    );
+
+                    ui.add_space(4.0);
+                    if is_managed {
+                        if !zst.runtime_installed || !zst.models_installed {
+                            ui.label(
+                                RichText::new(
+                                    "Local Zonos voice files aren't installed yet. Use Refresh after installing them, or point to a custom local server below.",
+                                )
+                                .size(11.5)
+                                .color(p.muted),
+                            );
+                            ui.add_space(2.0);
+                            if widgets::disclosure_btn(
+                                ui,
+                                p,
+                                "Manual setup paths",
+                                state.zonos_paths_open,
+                                11.5,
+                                false,
+                                p.muted,
+                            )
+                            .clicked()
+                            {
+                                state.zonos_paths_open = !state.zonos_paths_open;
+                            }
+                            if state.zonos_paths_open {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Runtime: %LOCALAPPDATA%\\Draftr\\runtimes\\zonos3\\zonos3-server.exe\nModels: %APPDATA%\\Draftr\\models\\zonos3",
+                                    )
+                                    .size(11.0)
+                                    .color(p.muted),
+                                );
+                            }
+                        } else {
+                            let secs = zst.idle_unload_secs.max(30);
+                            let idle_lbl = if secs.is_multiple_of(60) {
+                                format!("{} min", secs / 60)
+                            } else {
+                                format!("{secs} s")
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Uses {selected_voice_lbl} on demand and unloads after {idle_lbl} idle or when a fullscreen game starts."
+                                ))
+                                .size(11.5)
+                                .color(p.muted),
+                            );
+                        }
+                        if let Some(err) = zst
+                            .last_error
+                            .as_deref()
+                            .filter(|err| state.voice_preview_error.as_deref() != Some(*err))
+                        {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(err).size(12.0).color(err_color));
+                        }
+                    } else if let Some(st) = state.zonos_status.as_ref().filter(|s| !s.reachable) {
+                        ui.label(
+                            RichText::new(format!("{} — replies stay visible as text.", st.detail))
+                                .size(11.5)
+                                .color(p.muted),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Custom local server",
+                        Some("Leave blank for built-in on-demand launch, or enter http://127.0.0.1:<port>."),
+                        |ui| {
+                            let zonos_url_id = egui::Id::new("settings_assistant_zonos_url");
+                            let focused = ui.ctx().memory(|m| m.has_focus(zonos_url_id));
+                            if !focused
+                                && state.zonos_url_error.is_none()
+                                && state.zonos_url_input != view.settings.assistant_zonos_url
+                            {
+                                state.zonos_url_input = view.settings.assistant_zonos_url.clone();
+                            }
+                            let url_w = ui.available_width().clamp(80.0, 195.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut state.zonos_url_input)
+                                    .id(zonos_url_id)
+                                    .desired_width(url_w)
+                                    .hint_text("Auto-managed")
+                                    .font(egui::TextStyle::Body),
+                            );
+                            if resp.changed() {
+                                state.zonos_url_error = None;
+                            }
+                            let enter_pressed =
+                                resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            if resp.lost_focus() || enter_pressed {
+                                actions.push(UiAction::SetAssistantZonosUrl(
+                                    state.zonos_url_input.clone(),
+                                ));
+                            }
+                        },
+                    );
+                    if let Some(err) = state.zonos_url_error.as_deref() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(12.0).color(err_color));
+                    }
+                } else if view.settings.assistant_use_elevenlabs {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -2130,7 +4452,7 @@ fn render_general_screen_assistant_card(
                     });
                     if let Some(err) = state.elevenlabs_voices_error.as_deref() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(err).size(12.0).color(p.rec));
+                        ui.label(RichText::new(err).size(12.0).color(err_color));
                     }
 
                     ui.add_space(8.0);
@@ -2322,7 +4644,7 @@ fn render_general_screen_assistant_card(
                 }
                 if let Some(err) = state.voice_preview_error.as_deref() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(12.0).color(p.rec));
+                    ui.label(RichText::new(err).size(12.0).color(err_color));
                 }
             }
         }
@@ -2333,94 +4655,143 @@ fn render_general_screen_assistant_card(
 // Section 2: Voice & AI (Wispr Flow-inspired grouped rows + focused modals + Style cards)
 // ---------------------------------------------------------------------------
 
-struct ActiveAiSummary {
+pub(super) struct ActiveAiSummary {
     selected_builtin: bool,
     using_builtin: bool,
-    backend_tag: &'static str,
-    model_label: String,
-    status_label: String,
+    pub(super) missing_selected: bool,
+    pub(super) backend_tag: &'static str,
+    pub(super) model_label: String,
+    pub(super) status_label: String,
+    pub(super) strip_label: String,
     ollama_offline_warning: bool,
 }
 
 fn resolved_builtin_model_id<'a>(view: &'a UiView<'_>) -> &'a str {
-    if let Some(entry) =
-        local_llm::active_builtin_model_entry(view.settings, view.installed_local_llm_ids)
-    {
-        return entry.id;
-    }
-    let st = view.local_llm_status;
-    if st.running {
-        if let Some(id) = st.model_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            return id;
-        }
-    }
-    view.settings.local_ai_model_id.as_str()
+    // Never silently switch to another Built-in model when settings.local_ai_model_id is missing.
+    view.settings.local_ai_model_id.trim()
 }
 
-fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
+pub(super) fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
     let st = view.local_llm_status;
-    let builtin_ready = st.runtime_installed && !view.installed_local_llm_ids.is_empty();
+    let model_id = resolved_builtin_model_id(view);
+    let is_selected_installed = st.runtime_installed
+        && !model_id.is_empty()
+        && view.installed_local_llm_ids.contains(model_id);
+    let any_builtin_installed = st.runtime_installed && !view.installed_local_llm_ids.is_empty();
+    let ollama_ready = view.ollama_available
+        && !view.settings.local_model.trim().is_empty()
+        && find_installed_ollama_model(view.models, &view.settings.local_model).is_some();
     let selected_builtin = match view.settings.local_ai_backend {
         LocalAiBackend::BuiltIn => true,
-        LocalAiBackend::Auto => builtin_ready || (!view.ollama_available && view.models.is_empty()),
+        LocalAiBackend::Auto => {
+            is_selected_installed
+                || (!ollama_ready && (any_builtin_installed || (!view.ollama_available && view.models.is_empty())))
+        }
         LocalAiBackend::Ollama => false,
     };
     if selected_builtin {
-        let model_id = resolved_builtin_model_id(view);
         let entry = local_llm::find_catalog_entry(model_id);
-        let matches_running = st.running && st.model_id.as_deref() == Some(model_id);
-        let model_label = if builtin_ready || matches_running {
-            entry.map_or_else(|| model_id.to_owned(), |e| e.name.to_owned())
+        let matches_running =
+            is_selected_installed && st.running && st.model_id.as_deref() == Some(model_id);
+        let missing_selected = !is_selected_installed
+            && (any_builtin_installed || st.runtime_installed || model_id != "qwen2.5-1.5b");
+        let model_label = if is_selected_installed || missing_selected {
+            entry.map_or_else(
+                || {
+                    if model_id.is_empty() {
+                        "No Built-in model selected".to_owned()
+                    } else {
+                        model_id.to_owned()
+                    }
+                },
+                |e| e.name.to_owned(),
+            )
         } else {
             "Not installed yet".to_owned()
         };
-        let status_label = if matches_running && st.cpu_fallback {
+        let status_label = if missing_selected {
+            if model_id.is_empty() {
+                "no Built-in model selected — pick a model in Change".to_owned()
+            } else if !st.runtime_installed {
+                "Built-in runtime missing — install in Change".to_owned()
+            } else {
+                "selected model not installed — install or pick another".to_owned()
+            }
+        } else if matches_running && st.cpu_fallback {
             "CPU mode (0 MB VRAM)".to_owned()
         } else if matches_running {
             let mb = entry.map_or(1550, |e| e.est_vram_mb);
             format!("loaded (~{mb} MB VRAM)")
-        } else if builtin_ready {
+        } else if is_selected_installed {
             "0 MB GPU idle".to_owned()
         } else {
             "needs 1-click install".to_owned()
         };
+        let strip_label = if is_selected_installed {
+            model_label.clone()
+        } else if missing_selected {
+            format!("{model_label} (missing)")
+        } else if matches!(view.settings.local_ai_backend, LocalAiBackend::BuiltIn)
+            || view.settings.local_model.trim().is_empty()
+        {
+            "Built-in AI (not installed)".to_owned()
+        } else {
+            view.settings.local_model.clone()
+        };
         ActiveAiSummary {
             selected_builtin: true,
-            using_builtin: true,
+            using_builtin: is_selected_installed,
+            missing_selected,
             backend_tag: "Built-in",
             model_label,
             status_label,
+            strip_label,
             ollama_offline_warning: false,
         }
     } else {
         let configured = view.settings.local_model.trim();
         let matched = !configured.is_empty()
             && find_installed_ollama_model(view.models, configured).is_some();
+        let missing_selected = configured.is_empty() || (view.ollama_available && !matched);
         let model_label = if configured.is_empty() {
             "No Ollama model selected".to_owned()
         } else {
             configured.to_owned()
         };
         let (status_label, warn) = if !view.ollama_available {
-            ("Ollama offline".to_owned(), view.settings.cleanup)
+            let lbl = if configured.is_empty() || view.models.is_empty() {
+                "Ollama unavailable".to_owned()
+            } else if matched {
+                "Ollama unavailable (cached on disk)".to_owned()
+            } else {
+                "Ollama unavailable (selected model not on disk)".to_owned()
+            };
+            (lbl, view.settings.cleanup || view.settings.clean_hotkey.is_some())
         } else if view.models.is_empty() {
-            ("Ollama online, no models pulled".to_owned(), false)
+            ("No models installed".to_owned(), false)
         } else if configured.is_empty() {
-            ("pick an installed model in Change".to_owned(), false)
+            ("no model selected — pick an installed model".to_owned(), false)
         } else if !matched {
             (
-                "not pulled in Ollama — pick an installed model".to_owned(),
+                "selected model missing in Ollama — pick or download a model".to_owned(),
                 false,
             )
         } else {
             ("ready on Ollama".to_owned(), false)
         };
+        let strip_label = if configured.is_empty() {
+            "Ollama default".to_owned()
+        } else {
+            configured.to_owned()
+        };
         ActiveAiSummary {
             selected_builtin: false,
             using_builtin: false,
+            missing_selected,
             backend_tag: "Ollama",
             model_label,
             status_label,
+            strip_label,
             ollama_offline_warning: warn,
         }
     }
@@ -2633,51 +5004,6 @@ fn benchmark_banner_title(ms: &crate::ui::ModelStatusSnapshot) -> String {
     }
 }
 
-fn recent_apps_without_rule(view: &UiView<'_>) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in view.history.iter().rev() {
-        let app = entry.app_name.trim();
-        if app.is_empty() {
-            continue;
-        }
-        let has_rule = view
-            .settings
-            .app_tone_rules
-            .iter()
-            .any(|r| crate::app_tone::same_app_rule(&r.app, app));
-        let already = out
-            .iter()
-            .any(|s: &String| crate::app_tone::same_app_rule(s, app));
-        if !has_rule && !already {
-            out.push(app.to_owned());
-            if out.len() >= 4 {
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn tone_example(tone: TonePreset) -> &'static str {
-    match tone {
-        TonePreset::Default => "Ready to ship as soon as the final check passes.",
-        TonePreset::Casual => "hey, let me know when you're ready to ship",
-        TonePreset::Polished => {
-            "Please let me know once you are ready to proceed with the release."
-        }
-        TonePreset::Technical => "Ready to merge once cargo test and clippy pass cleanly.",
-    }
-}
-
-fn style_card_desc(tone: TonePreset) -> &'static str {
-    match tone {
-        TonePreset::Default => "Balanced natural capitalization and punctuation",
-        TonePreset::Casual => "Relaxed phrasing and lighter punctuation for chat",
-        TonePreset::Polished => "Complete sentences and crisp formatting for email or docs",
-        TonePreset::Technical => "Preserves file paths, flags, commands, and identifiers",
-    }
-}
-
 fn grouped_sheet_card(ui: &mut Ui, p: &Palette, add_contents: impl FnOnce(&mut Ui)) {
     Frame::default()
         .fill(p.surface)
@@ -2690,61 +5016,156 @@ fn grouped_sheet_card(ui: &mut Ui, p: &Palette, add_contents: impl FnOnce(&mut U
         });
 }
 
-fn grouped_pref_row(
-    ui: &mut Ui,
-    p: &Palette,
-    title: &str,
-    subtitle: Option<&str>,
-    help: Option<&str>,
-    subtitle_color: Color32,
-    right: impl FnOnce(&mut Ui),
-) {
-    ui.add_space(8.0);
-    let sub = subtitle.map(str::trim).filter(|s| !s.is_empty());
-    let narrow = ui.available_width() < 540.0;
-    if narrow {
-        ui.vertical(|ui| {
-            widgets::label_with_help(ui, p, title, 13.5, true, help);
-            if let Some(sub) = sub {
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(subtitle_color)).wrap());
-            }
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                right(ui);
-            });
-        });
-    } else {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
-            let left_w = (ui.available_width() - 270.0).max(220.0);
-            let min_h = 28.0_f32;
-            let layout = if sub.is_some() {
-                Layout::top_down(Align::Min)
-            } else {
-                Layout::left_to_right(Align::Center)
-            };
-            ui.allocate_ui_with_layout(vec2(left_w, if sub.is_some() { 0.0 } else { min_h }), layout, |ui| {
-                ui.set_width(left_w);
-                ui.set_max_width(left_w);
-                widgets::label_with_help(ui, p, title, 13.5, true, help);
-                if let Some(sub) = sub {
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(sub).size(12.0).color(subtitle_color))
-                            .wrap(),
-                    );
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), right);
-        });
-    }
-    ui.add_space(8.0);
-}
-
 fn is_ai_install_kind(kind: &str) -> bool {
     matches!(kind, "cleanup" | "local_llm")
+}
+
+fn install_target_display_name(ms: &crate::ui::ModelStatusSnapshot) -> &str {
+    if ms.install_kind == "local_llm" {
+        local_llm::find_catalog_entry(&ms.install_target_id)
+            .map_or(ms.install_target_id.as_str(), |e| e.name)
+    } else if ms.install_kind == "cleanup" {
+        models::find_cleanup_entry(&ms.install_target_id)
+            .map_or(ms.install_target_id.as_str(), |e| e.name)
+    } else {
+        models::find_speech_entry(&ms.install_target_id)
+            .map_or(ms.install_target_id.as_str(), |e| e.name)
+    }
+}
+
+fn compact_cancel_colors(p: &Palette) -> (Color32, Color32, Stroke) {
+    let fill = blend(p.surface, p.rec, if p.dark { 0.16 } else { 0.08 });
+    let fg = Palette::ensure_text_aa(p.rec, fill, p.fg);
+    let stroke = Stroke::new(1.0_f32, p.rec.gamma_multiply(0.6));
+    (fg, fill, stroke)
+}
+
+fn compact_cancel_btn(ui: &mut Ui, p: &Palette, enabled: bool) -> egui::Response {
+    let (fg, fill, stroke) = compact_cancel_colors(p);
+    let btn = egui::Button::new(RichText::new("Cancel").size(11.5).color(fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(vec2(0.0, 24.0));
+    ui.add_enabled(enabled, btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_inline_progress_bar(ui: &mut Ui, p: &Palette, progress: f32, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), p.surface2);
+    let ratio = progress.clamp(0.0, 1.0);
+    let fill_w = (rect.width() * ratio).max(if ratio > 0.0 { 4.0 } else { 2.0 });
+    let fill_rect = egui::Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+    painter.rect_filled(fill_rect, CornerRadius::same(3), p.accent);
+}
+
+fn render_inline_progress(ui: &mut Ui, p: &Palette, progress: f32, stage: &str) {
+    let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+        let bar_w = (ui.available_width() - 40.0).clamp(64.0, 220.0);
+        paint_inline_progress_bar(ui, p, progress, bar_w);
+        ui.label(
+            RichText::new(format!("{pct}%"))
+                .font(FontId::monospace(11.5))
+                .color(p.fg),
+        );
+    });
+    if !stage.is_empty() {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(stage).size(11.5).color(p.muted)).wrap());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_fallback_progress(
+    ui: &mut Ui,
+    p: &Palette,
+    active: bool,
+    title: &str,
+    progress: f32,
+    stage: &str,
+    error: Option<&str>,
+    cancel_action: UiAction,
+    actions: &mut Vec<UiAction>,
+    track_focus: &dyn Fn(egui::Response) -> egui::Response,
+) {
+    if active {
+        ui.add_space(4.0);
+        Frame::default()
+            .fill(blend(p.surface, p.accent, if p.dark { 0.12 } else { 0.05 }))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let left_w = (ui.available_width() - 68.0).max(100.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title).size(12.0).strong().color(p.fg),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if track_focus(compact_cancel_btn(ui, p, true)).clicked() {
+                            actions.push(cancel_action);
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                render_inline_progress(ui, p, progress, stage);
+            });
+        ui.add_space(4.0);
+    }
+    if let Some(err) = error.filter(|s| !s.is_empty()) {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(err).size(11.5).color(p.rec)).wrap());
+        ui.add_space(4.0);
+    }
+}
+
+fn modal2_install_target_visible(
+    view: &UiView<'_>,
+    ms: &crate::ui::ModelStatusSnapshot,
+    voice_ai_tab: u8,
+) -> bool {
+    if voice_ai_tab != 1 {
+        return false;
+    }
+    match ms.install_kind.as_str() {
+        "local_llm" => LOCAL_LLM_CATALOG.iter().any(|e| {
+            e.id == ms.install_target_id && !view.installed_local_llm_ids.contains(e.id)
+        }),
+        "cleanup" => CLEANUP_CATALOG.iter().any(|e| {
+            e.id == ms.install_target_id && find_installed_ollama_model(view.models, e.id).is_none()
+        }),
+        _ => false,
+    }
+}
+
+fn modal2_benchmark_target_visible(
+    view: &UiView<'_>,
+    ms: &crate::ui::ModelStatusSnapshot,
+    voice_ai_tab: u8,
+) -> bool {
+    if voice_ai_tab != 0 {
+        return false;
+    }
+    match ms.benchmark_target_kind.as_str() {
+        "builtin" => LOCAL_LLM_CATALOG.iter().any(|e| {
+            e.id == ms.benchmark_target_id && view.installed_local_llm_ids.contains(e.id)
+        }),
+        "ollama" => view.models.iter().any(|m| m == &ms.benchmark_target_id),
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2803,16 +5224,7 @@ fn render_install_progress_banner(
     ai_scope: bool,
 ) {
     let in_scope = is_ai_install_kind(&ms.install_kind) == ai_scope;
-    let target_name = if ms.install_kind == "local_llm" {
-        local_llm::find_catalog_entry(&ms.install_target_id)
-            .map_or(ms.install_target_id.as_str(), |e| e.name)
-    } else if ms.install_kind == "cleanup" {
-        models::find_cleanup_entry(&ms.install_target_id)
-            .map_or(ms.install_target_id.as_str(), |e| e.name)
-    } else {
-        models::find_speech_entry(&ms.install_target_id)
-            .map_or(ms.install_target_id.as_str(), |e| e.name)
-    };
+    let target_name = install_target_display_name(ms);
     render_progress_banner(
         ui,
         p,
@@ -2843,10 +5255,10 @@ fn render_ollama_offline_callout(
             let noun = if count == 1 { "model" } else { "models" };
             let msg = if count > 0 {
                 format!(
-                    "Ollama isn't responding on 127.0.0.1:11434 ({count} {noun} detected on disk). Start Ollama or switch to Built-in AI."
+                    "Ollama unavailable on 127.0.0.1:11434 ({count} {noun} cached on disk, not ready). Start Ollama or switch to Built-in AI."
                 )
             } else {
-                "Ollama isn't running on 127.0.0.1:11434. Start Ollama to run or download Ollama models.".to_owned()
+                "Ollama unavailable on 127.0.0.1:11434. Start Ollama to run or download Ollama models.".to_owned()
             };
             ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(p.fg)).wrap());
             ui.add_space(6.0);
@@ -2865,6 +5277,32 @@ fn render_ollama_offline_callout(
         });
 }
 
+fn render_writing_settings(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let prefs_scope = ui.scope(|ui| {
+        ui.label(RichText::new("Writing preferences").size(16.0).strong().color(p.fg));
+        ui.add_space(8.0);
+        personalize::render_style_tone_and_preferences(
+            ui,
+            p,
+            view,
+            &mut state.style_ui,
+            actions,
+        );
+    });
+    let rect = prefs_scope.response.rect;
+    let target = "settings.writing_preferences";
+    if view.tour_registry.requested_reveal() == Some(target) && ui.clip_rect().contains_rect(rect) {
+        view.tour_registry.clear_reveal();
+    }
+    view.tour_registry.track_rect(target, ui, rect);
+}
+
 fn render_voice_ai(
     ui: &mut Ui,
     p: &Palette,
@@ -2875,6 +5313,18 @@ fn render_voice_ai(
     let ai = resolve_active_ai_summary(view);
     let ms = view.model_status;
     let st = view.local_llm_status;
+    let prev_modal_key = Id::new("voice_modal_prev_kind");
+    let prev_modal = ui
+        .ctx()
+        .data(|d| d.get_temp::<u8>(prev_modal_key).unwrap_or(0));
+    let change_speech_id = ui
+        .ctx()
+        .data(|d| d.get_temp::<Id>(Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID)))
+        .unwrap_or_else(|| ui.make_persistent_id("voice_rec_change_fallback"));
+    let change_ai_id = ui
+        .ctx()
+        .data(|d| d.get_temp::<Id>(Id::new(crate::ui::AI_MODEL_CHANGE_BTN_ID)))
+        .unwrap_or_else(|| ui.make_persistent_id("ai_model_change_fallback"));
 
     let avail_w = ui.available_width();
     let col_w = avail_w.min(680.0);
@@ -2888,12 +5338,39 @@ fn render_voice_ai(
             ui.set_width(col_w);
             ui.set_max_width(col_w);
 
+            if state.voice_modal != 0 {
+                let opener_id = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<Id>(Id::new("voice_modal_opener_id")))
+                    .unwrap_or(if state.voice_modal == 1 {
+                        change_speech_id
+                    } else {
+                        change_ai_id
+                    });
+                render_voice_drilldown(ui, p, view, state, actions, prev_modal, opener_id);
+                return;
+            } else if prev_modal != 0 {
+                let fallback = if prev_modal == 1 {
+                    change_speech_id
+                } else {
+                    change_ai_id
+                };
+                let opener_id = ui.ctx().data_mut(|d| {
+                    d.insert_temp(prev_modal_key, 0u8);
+                    let id = d.get_temp::<Id>(Id::new("voice_modal_opener_id"));
+                    d.remove::<Id>(Id::new("voice_modal_opener_id"));
+                    id
+                }).unwrap_or(fallback);
+                restore_settings_focus(ui.ctx(), state, opener_id);
+            }
+
             // ===============================================================
-            // Section 1: Voice & AI (Calm grouped rows + Change sheets)
+            // Section 1: Voice & AI (Calm grouped rows + In-page drill-downs)
             // ===============================================================
             ui.label(RichText::new("Voice & AI").size(16.0).strong().color(p.fg));
             ui.add_space(8.0);
 
+            let main_sc = ui.scope(|ui| {
             grouped_sheet_card(ui, p, |ui| {
                 // Row 1: Voice recognition
                 let speech_name = active_speech_short_label(view);
@@ -2905,7 +5382,12 @@ fn render_voice_ai(
                 } else {
                     ""
                 };
-                let speech_sub = format!("{speech_name}{speech_rec}");
+                let speech_status = match &view.snap.engine {
+                    crate::engine::EngineState::Ready(_) => "Ready on this PC",
+                    crate::engine::EngineState::Loading => "Loading on this PC",
+                    crate::engine::EngineState::Unavailable(_) => "Unavailable · check setup",
+                };
+                let speech_sub = format!("{speech_status} · {speech_name}{speech_rec}");
                 let speech_help = if view.settings.dictation_only {
                     "Turns your voice into text locally on your device."
                 } else {
@@ -2919,7 +5401,13 @@ fn render_voice_ai(
                     Some(speech_help),
                     p.muted,
                     |ui| {
-                        if widgets::secondary_btn(ui, p, "Change", true).clicked() {
+                        let btn = widgets::secondary_btn(ui, p, "Change", true);
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID), btn.id);
+                        });
+                        if btn.clicked() {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
                             state.voice_modal = 1;
                         }
                     },
@@ -2941,16 +5429,12 @@ fn render_voice_ai(
 
                 widgets::hline_soft(ui, p);
 
-                // Row 2: AI writing cleanup
-                let cleanup_help = if view.settings.dictation_only {
-                    "Removes filler words and fixes grammar in your dictated text."
-                } else {
-                    "Removes filler words, fixes grammar, and powers Prompt Lab and Meetings."
-                };
+                // Row 2: In-app Dictate AI cleanup
+                let cleanup_help = "Cleans up text dictated inside Draftr. Dictate & Paste hotkey always skips AI cleanup; Dictate, Clean & Paste always runs local AI cleanup.";
                 grouped_pref_row(
                     ui,
                     p,
-                    "AI writing cleanup",
+                    "In-app Dictate AI cleanup",
                     None,
                     Some(cleanup_help),
                     p.muted,
@@ -2966,14 +5450,20 @@ fn render_voice_ai(
 
                 // Row 3: AI model (`settings.local_ai` tour anchor)
                 let builtin_ready = st.runtime_installed && !view.installed_local_llm_ids.is_empty();
-                let builtin_missing = ai.selected_builtin && !builtin_ready;
+                let builtin_missing = ai.selected_builtin && !ai.using_builtin;
 
                 let model_summary = if ai.ollama_offline_warning {
                     let count = view.models.len();
                     let noun = if count == 1 { "model" } else { "models" };
-                    format!(
-                        "Ollama is offline — {count} {noun} saved on disk. Start Ollama or use Built-in AI"
-                    )
+                    if count > 0 {
+                        format!(
+                            "Ollama unavailable — {count} {noun} cached on disk (not ready). Start Ollama or use Built-in AI"
+                        )
+                    } else {
+                        "Ollama unavailable — start Ollama or use Built-in AI".to_owned()
+                    }
+                } else if ai.selected_builtin && ai.missing_selected {
+                    format!("Built-in {} missing — {}", ai.model_label, ai.status_label)
                 } else if builtin_missing {
                     "Built-in AI not installed — Recommended Qwen 2.5 1.5B (0 MB GPU idle)"
                         .to_owned()
@@ -3016,7 +5506,7 @@ fn render_voice_ai(
                 let ai_subtitle = if view.settings.cleanup {
                     model_summary
                 } else {
-                    format!("Dictation cleanup off — {model_summary}")
+                    format!("In-app cleanup off — {model_summary}")
                 };
 
                 let ai_row_scope = ui.scope(|ui| {
@@ -3026,28 +5516,56 @@ fn render_voice_ai(
                         "AI model",
                         Some(&ai_subtitle),
                         Some("Runs locally on your device. Built-in AI automatically frees GPU VRAM when idle or gaming."),
-                        if ai.ollama_offline_warning {
+                        if ai.ollama_offline_warning || ai.missing_selected {
                             p.amber
                         } else {
                             p.muted
                         },
                         |ui| {
-                            if widgets::secondary_btn(ui, p, "Change", true).clicked() {
-                                state.voice_modal = 2;
-                            }
-                            if !ai.selected_builtin && !view.ollama_available && builtin_ready {
-                                if widgets::primary_btn(ui, p, "Use Built-in", true).clicked() {
-                                    actions.push(UiAction::SetLocalAiBackend(
-                                        LocalAiBackend::BuiltIn,
-                                    ));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if !ai.selected_builtin && !view.ollama_available && builtin_ready {
+                                    if widgets::primary_btn(ui, p, "Use Built-in", true).clicked() {
+                                        actions.push(UiAction::SetLocalAiBackend(
+                                            LocalAiBackend::BuiltIn,
+                                        ));
+                                    }
+                                } else if builtin_missing
+                                    && !ms.install_active
+                                    && !ms.benchmark_active
+                                    && widgets::primary_btn(ui, p, "Install Built-in", true).clicked()
+                                {
+                                    let target_id = if ai.missing_selected
+                                        && local_llm::find_catalog_entry(resolved_builtin_model_id(view))
+                                            .is_some()
+                                    {
+                                        resolved_builtin_model_id(view).to_owned()
+                                    } else {
+                                        "qwen2.5-1.5b".into()
+                                    };
+                                    actions.push(UiAction::InstallLocalLlm(target_id));
                                 }
-                            } else if builtin_missing
-                                && !ms.install_active
-                                && !ms.benchmark_active
-                                && widgets::primary_btn(ui, p, "Install Built-in", true).clicked()
-                            {
-                                actions.push(UiAction::InstallLocalLlm("qwen2.5-1.5b".into()));
-                            }
+                                let btn = widgets::secondary_btn(ui, p, "Change", true);
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(Id::new(crate::ui::AI_MODEL_CHANGE_BTN_ID), btn.id);
+                                });
+                                if btn.clicked() {
+                                    ui.ctx()
+                                        .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
+                                    state.voice_modal = 2;
+                                }
+                                if widgets::icon_action_btn(
+                                    ui,
+                                    p,
+                                    widgets::Icon::Refresh,
+                                    "Refresh local models",
+                                    !state.models_refreshing,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::RefreshModels);
+                                }
+                            });
                         },
                     );
                     if let Some(err) = st.last_error.as_deref().filter(|s| !s.is_empty()) {
@@ -3074,32 +5592,18 @@ fn render_voice_ai(
                 view.tour_registry
                     .track("settings.local_ai", &ai_row_scope.response);
 
-                // Row 4: Writing mode (only applies when dictation cleanup is on)
-                if view.settings.cleanup {
-                    widgets::hline_soft(ui, p);
-                    grouped_pref_row(
-                        ui,
-                        p,
-                        "Writing mode",
-                        None,
-                        Some("Tighten smooths phrasing; Keep wording preserves your exact words."),
-                        p.muted,
-                        |ui| {
-                            for (s, lbl) in [
-                                (Style::Clean, "Keep wording"),
-                                (Style::Tighten, "Tighten"),
-                            ] {
-                                let active = view.settings.style == s;
-                                if pill_toggle_btn(ui, p, lbl, active).clicked() && !active {
-                                    actions.push(UiAction::SetStyle(s));
-                                }
-                            }
-                        },
-                    );
-                }
+                // Row 4: AI rewording (visible in both Full Workspace and Dictation Only)
+                widgets::hline_soft(ui, p);
+                personalize::render_ai_rewording_row(
+                    ui,
+                    p,
+                    view,
+                    "settings_voice_ai_rewording",
+                    actions,
+                );
 
-                // Row 5: GPU memory stays visible whenever Built-in AI is selected or loaded in VRAM
-                if ai.using_builtin || st.running {
+                // Row 5: GPU memory stays visible whenever Built-in AI is installed & selected or loaded in VRAM
+                if (ai.using_builtin && builtin_ready) || st.running {
                     widgets::hline_soft(ui, p);
                     grouped_pref_row(
                         ui,
@@ -3148,247 +5652,81 @@ fn render_voice_ai(
                     );
                 }
             });
+            });
+            maybe_highlight_search_target(ui, p, state, "voice_ai.ai_models", main_sc.response.rect);
 
             if !view.settings.dictation_only {
-                ui.add_space(22.0);
-
-                // ===============================================================
-                // Section 2: Style (Wispr Flow App Tabs + Clickable Style Cards)
-                // ===============================================================
-                let render_auto_toggle = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
-                    let mut auto_tone = view.settings.auto_app_tone;
-                    if widgets::pill_toggle(ui, p, &mut auto_tone).changed() {
-                        actions.push(UiAction::SetAutoAppTone(auto_tone));
-                    }
-                    ui.label(
-                        RichText::new("Auto-match by app")
-                            .size(12.5)
-                            .color(p.muted),
-                    );
-                };
-                let style_help = Some("Choose how your writing sounds in each app.");
-                if ui.available_width() < 540.0 {
-                    widgets::label_with_help(ui, p, "Style", 16.0, true, style_help);
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                        render_auto_toggle(ui, actions);
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2((ui.available_width() - 220.0).max(200.0), 28.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                widgets::label_with_help(ui, p, "Style", 16.0, true, style_help);
-                            },
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            render_auto_toggle(ui, actions);
-                        });
-                    });
-                }
-                ui.add_space(10.0);
-
-                let rules = &view.settings.app_tone_rules;
-                let mut active_tab = state.voice_style_tab.min(rules.len().saturating_sub(1));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for (idx, rule) in rules.iter().enumerate() {
-                        let truncated = rule.app.chars().count() > 24;
-                        let tab_lbl = if truncated {
-                            format!("{}...", rule.app.chars().take(21).collect::<String>())
-                        } else {
-                            rule.app.clone()
-                        };
-                        let mut resp = pill_toggle_btn(ui, p, &tab_lbl, active_tab == idx);
-                        if truncated {
-                            resp = resp.on_hover_text(&rule.app);
-                        }
-                        if resp.clicked() {
-                            state.voice_style_tab = idx;
-                            active_tab = idx;
-                        }
-                    }
-                    if widgets::secondary_btn(ui, p, "+ Add app", true).clicked() {
-                        state.tone_error = None;
-                        state.tone_app_input.clear();
-                        state.voice_modal = 3;
-                    }
-                    if !rules.is_empty() && widgets::ghost_btn(ui, p, "Remove app", true).clicked() {
-                        actions.push(UiAction::DeleteAppToneRule(active_tab));
-                    }
+                ui.add_space(18.0);
+                let wr_sc = ui.scope(|ui| {
+                    render_writing_settings(ui, p, view, state, actions);
                 });
-                ui.add_space(10.0);
-
-                if let Some(active_rule) = rules.get(active_tab) {
-                    let card_cols = if ui.available_width() >= 520.0 { 2 } else { 1 };
-                    let gap = 10.0_f32;
-                    let card_w = if card_cols == 2 {
-                        ((ui.available_width() - gap) * 0.5).floor().max(220.0)
-                    } else {
-                        ui.available_width()
-                    };
-
-                    let render_style_card =
-                        |ui: &mut Ui, preset: TonePreset, actions: &mut Vec<UiAction>| {
-                            let selected = active_rule.tone == preset;
-                            let fill = if selected {
-                                blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.05 })
-                            } else {
-                                p.surface
-                            };
-                            let border = if selected {
-                                Stroke::new(1.5_f32, p.accent)
-                            } else {
-                                Stroke::new(1.0_f32, p.line_soft())
-                            };
-                            let resp = Frame::default()
-                                .fill(fill)
-                                .stroke(border)
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(12, 10))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(preset.label())
-                                                .size(14.0)
-                                                .strong()
-                                                .color(p.fg),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if selected {
-                                                paint_checkmark(ui, p.accent);
-                                            }
-                                        });
-                                    });
-                                    ui.add_space(3.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(style_card_desc(preset))
-                                                .size(12.0)
-                                                .color(p.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                    ui.add_space(8.0);
-                                    Frame::default()
-                                        .fill(blend(p.bg, p.surface, 0.45))
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(9, 7))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(tone_example(preset))
-                                                        .size(12.0)
-                                                        .italics()
-                                                        .color(p.fg),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                });
-                            let click_resp = ui
-                                .interact(
-                                    resp.response.rect,
-                                    ui.id().with(("settings_style_card", preset.id())),
-                                    Sense::click(),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if click_resp.has_focus() {
-                                ui.painter().rect_stroke(
-                                    resp.response.rect.expand(1.5),
-                                    CornerRadius::same(11),
-                                    Stroke::new(2.0_f32, p.accent),
-                                    egui::StrokeKind::Outside,
-                                );
-                            }
-                            if click_resp.clicked() && !selected {
-                                actions.push(UiAction::UpdateAppToneRule {
-                                    index: active_tab,
-                                    tone: preset,
-                                });
-                            }
-                        };
-
-                    if card_cols == 2 {
-                        for chunk in TonePreset::ALL.chunks(2) {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for &preset in chunk {
-                                    ui.allocate_ui_with_layout(
-                                        vec2(card_w, 0.0),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            ui.set_width(card_w);
-                                            render_style_card(ui, preset, actions);
-                                        },
-                                    );
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                    } else {
-                        for &preset in &TonePreset::ALL {
-                            render_style_card(ui, preset, actions);
-                            ui.add_space(8.0);
-                        }
-                    }
-                } else {
-                    grouped_sheet_card(ui, p, |ui| {
-                        grouped_pref_row(
-                            ui,
-                            p,
-                            "No custom app rules yet",
-                            None,
-                            Some("Built-in app matching applies when Auto-match is on, or add apps like Slack, VS Code, or Outlook."),
-                            p.muted,
-                            |ui| {
-                                if widgets::secondary_btn(ui, p, "+ Add first app", true).clicked() {
-                                    state.tone_error = None;
-                                    state.tone_app_input.clear();
-                                    state.voice_modal = 3;
-                                }
-                            },
-                        );
-                    });
+                maybe_highlight_search_target(ui, p, state, "voice_ai.writing_tone", wr_sc.response.rect);
+                if let Some(ft_r) = ui.ctx().data(|d| d.get_temp::<Rect>(Id::new("style_fine_tune_rect"))) {
+                    maybe_highlight_search_target(ui, p, state, "voice_ai.fine_tune", ft_r);
                 }
+                if let Some(ws_r) = ui.ctx().data(|d| d.get_temp::<Rect>(Id::new("style_writing_samples_rect"))) {
+                    maybe_highlight_search_target(ui, p, state, "voice_ai.writing_samples", ws_r);
+                }
+
+                ui.add_space(18.0);
+
+                // ===============================================================
+                // Section 2: App exceptions (custom app tone overrides)
+                // ===============================================================
+                let ex_sc = ui.scope(|ui| {
+                    personalize::render_app_exceptions_card(
+                        ui,
+                        p,
+                        view,
+                        &mut state.style_ui,
+                        actions,
+                    );
+                });
+                maybe_highlight_search_target(ui, p, state, "voice_ai.app_exceptions", ex_sc.response.rect);
             }
 
             ui.add_space(14.0);
+            let dict_sc = ui.scope(|ui| {
+                render_dictionary_link(ui, p, view, actions);
+            });
+            maybe_highlight_search_target(ui, p, state, "voice_ai.dictionary", dict_sc.response.rect);
+        });
+    });
+}
 
-            // ===============================================================
-            // Section 3: Dictionary & voice snippets
-            // ===============================================================
-            let word_count = view.dictionary.entries.len();
-            let snip_count = view.settings.snippets.len();
-            let word_lbl = if word_count == 1 { "word" } else { "words" };
-            let snip_lbl = if snip_count == 1 { "snippet" } else { "snippets" };
-            let dict_desc = format!("{word_count} custom {word_lbl} · {snip_count} voice {snip_lbl}");
-            grouped_sheet_card(ui, p, |ui| {
-                grouped_pref_row(
+fn render_dictionary_link(ui: &mut Ui, p: &Palette, view: &UiView<'_>, actions: &mut Vec<UiAction>) {
+    let word_count = view.dictionary.entries.len();
+    let snip_count = view.settings.snippets.len();
+    let word_label = if word_count == 1 { "word" } else { "words" };
+    let snip_label = if snip_count == 1 { "snippet" } else { "snippets" };
+    let detail = format!("{word_count} custom {word_label} · {snip_count} voice {snip_label}");
+    grouped_sheet_card(ui, p, |ui| {
+        ui.horizontal(|ui| {
+            let left_w = (ui.available_width() - 88.0).max(120.0);
+            ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
+                widgets::label_with_help(
                     ui,
                     p,
                     "Dictionary & voice snippets",
-                    Some(&dict_desc),
+                    13.5,
+                    true,
                     Some("Add custom names, spellings, and spoken snippet shortcuts."),
-                    p.muted,
-                    |ui| {
-                        if widgets::secondary_btn(ui, p, "Open", true).clicked() {
-                            actions.push(UiAction::GoPage(Page::Dictionary));
-                        }
-                    },
                 );
+                ui.add(egui::Label::new(RichText::new(detail).size(11.8).color(p.muted)).wrap());
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let open = widgets::secondary_btn(ui, p, "Open", true);
+                open.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Open Dictionary & voice snippets")
+                });
+                if open.clicked() {
+                    actions.push(UiAction::GoPage(Page::Dictionary));
+                }
             });
         });
     });
-
-    if state.voice_modal != 0 {
-        render_voice_modals(ui.ctx(), p, view, state, actions);
-    }
 }
 
 fn builtin_rec_tag(id: &str) -> Option<&'static str> {
@@ -3463,6 +5801,7 @@ fn render_download_model_row(
     name: &str,
     rec_tag: Option<&str>,
     meta: &str,
+    extra_left: impl FnOnce(&mut Ui),
     right: impl FnOnce(&mut Ui),
 ) {
     let render_left = |ui: &mut Ui| {
@@ -3470,12 +5809,14 @@ fn render_download_model_row(
             ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
             ui.spacing_mut().interact_size.y = 20.0;
             widgets::badge(ui, p, badge_text, Some(badge_color));
+            widgets::badge(ui, p, "Downloadable", None);
             ui.label(RichText::new(name).size(13.0).strong().color(p.fg));
             if let Some(r) = rec_tag {
                 ui.label(RichText::new(r).size(11.5).strong().color(p.fg));
             }
         });
         ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(p.muted)).wrap());
+        extra_left(ui);
     };
     if ui.available_width() < 320.0 {
         ui.vertical(|ui| {
@@ -3499,69 +5840,81 @@ fn render_download_model_row(
     ui.add_space(4.0);
 }
 
-fn render_voice_modals(
-    ctx: &egui::Context,
+fn render_voice_drilldown(
+    ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
+    prev_modal: u8,
+    opener_id: Id,
 ) {
-    let screen = ctx.screen_rect();
-    egui::Area::new(Id::new("voice_modal_scrim"))
-        .order(Order::Middle)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(135));
-            if resp.clicked() {
-                state.voice_modal = 0;
-                state.tone_error = None;
-                state.tone_app_input.clear();
-            }
+    let ctx = ui.ctx().clone();
+    if !ctx.memory(|m| m.any_popup_open())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        state.voice_modal = 0;
+        if state.voice_preview_active.is_some() {
+            actions.push(UiAction::StopVoicePreview);
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
         });
+        restore_settings_focus(&ctx, state, opener_id);
+        return;
+    }
 
     let modal_kind = state.voice_modal;
-    let max_w = match modal_kind {
-        1 => 600.0_f32,
-        2 => 640.0_f32,
-        _ => 420.0_f32,
+    let focus_ids_key = Id::new(("voice_modal_focus_ids", modal_kind));
+    let focus_ids = std::cell::RefCell::new(Vec::<Id>::new());
+    let track_focus = |r: egui::Response| -> egui::Response {
+        if r.enabled() {
+            focus_ids.borrow_mut().push(r.id);
+        }
+        r
     };
-    let modal_w = (screen.width() - 72.0).clamp(260.0, max_w);
-    let modal_scroll_h = (screen.height() - 140.0).clamp(180.0, 820.0);
     let title = match modal_kind {
         1 => "Voice recognition model",
-        2 => "AI writing model & benchmarks",
-        _ => "Add an app style rule",
+        _ => "AI writing model & benchmarks",
     };
+    if !is_compact_settings_chrome(view, ui.available_width())
+        && render_desktop_breadcrumb(ui, p, "Voice & AI", title, None, false)
+    {
+        state.voice_modal = 0;
+        if state.voice_preview_active.is_some() {
+            actions.push(UiAction::StopVoicePreview);
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+        });
+        restore_settings_focus(&ctx, state, opener_id);
+        return;
+    }
+
     let ms = view.model_status;
     let ai = resolve_active_ai_summary(view);
 
-    egui::Window::new(title)
-        .id(Id::new(("voice_picker_modal", modal_kind)))
-        .order(Order::Foreground)
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .default_height(modal_scroll_h + 72.0)
-        .max_height((screen.height() - 32.0).max(240.0))
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .frame(
-            Frame::default()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0_f32, p.line))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(18, 16)),
-        )
-        .show(ctx, |ui| {
-            ui.set_width(modal_w);
+    let card_resp = Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(16.0).strong().color(p.fg));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::secondary_btn(ui, p, "Done", true).clicked() {
+                    let done_resp = track_focus(widgets::secondary_btn(ui, p, "Done", true));
+                    if prev_modal != modal_kind {
+                        done_resp.request_focus();
+                    }
+                    if done_resp.clicked() {
                         state.voice_modal = 0;
-                        state.tone_error = None;
-                        state.tone_app_input.clear();
+                        if state.voice_preview_active.is_some() {
+                            actions.push(UiAction::StopVoicePreview);
+                        }
                     }
                 });
             });
@@ -3570,16 +5923,13 @@ fn render_voice_modals(
             ui.add_space(10.0);
 
             match modal_kind {
-                // Modal 1: Speech Recognition Model Picker + Per-Model Speech Benchmarks
+                // Drill-down 1: Speech Recognition Model Picker + Per-Model Speech Benchmarks
                 1 => {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("voice_modal_scroll", 1u8))
-                        .max_height(modal_scroll_h)
-                        .show(ui, |ui| {
+                    ui.scope(|ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "Turns your voice into text locally on CPU. Benchmark any installed model for word accuracy and speed.",
+                                        "Installed speech models work offline on this PC. Downloads need internet access. Benchmark a model to check accuracy and speed.",
                                     )
                                     .size(12.0)
                                     .color(p.muted),
@@ -3689,6 +6039,42 @@ fn render_voice_modals(
                                                 saved_rec,
                                                 "Not benchmarked yet — click Benchmark to measure word accuracy & speed",
                                             );
+                                        } else if entry.id == PARAKEET_ID {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Included in the full offline Windows ZIP release — extract the full ZIP or install a Whisper model below.",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        } else if entry.id == APPLE_SPEECH_ID {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Built into macOS 26+ when bundled via scripts/build-mac.sh.",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        } else if entry.id == QWEN3_ASR_ID {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Optional Apple Silicon runtime — install draftr-qwen3-asr-server and model files to enable.",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
                                         }
                                     },
                                     |ui| {
@@ -3704,12 +6090,12 @@ fn render_voice_modals(
                                                 ui.horizontal(|ui| {
                                                     render_active_tag(ui, p);
                                                 });
-                                            } else if widgets::secondary_btn(
+                                            } else if track_focus(widgets::secondary_btn(
                                                 ui,
                                                 p,
                                                 "Use",
                                                 !action_busy,
-                                            )
+                                            ))
                                             .clicked()
                                             {
                                                 actions.push(UiAction::SelectSpeechModel(
@@ -3729,7 +6115,7 @@ fn render_voice_modals(
                                                 } else {
                                                     "Benchmark"
                                                 };
-                                                if widgets::ghost_btn(ui, p, bench_lbl, !action_busy)
+                                                if track_focus(widgets::ghost_btn(ui, p, bench_lbl, !action_busy))
                                                     .on_hover_text(
                                                         "Synthesizes offline speech clips and scores word accuracy & speed for this model",
                                                     )
@@ -3740,12 +6126,33 @@ fn render_voice_modals(
                                                     ));
                                                 }
                                             }
-                                        } else if widgets::secondary_btn(
+                                        } else if entry.id == PARAKEET_ID {
+                                            widgets::badge(
+                                                ui,
+                                                p,
+                                                "In full ZIP",
+                                                Some(p.amber),
+                                            );
+                                        } else if entry.id == APPLE_SPEECH_ID {
+                                            widgets::badge(
+                                                ui,
+                                                p,
+                                                "macOS 26+",
+                                                Some(p.muted),
+                                            );
+                                        } else if entry.id == QWEN3_ASR_ID {
+                                            widgets::badge(
+                                                ui,
+                                                p,
+                                                "Manual setup",
+                                                Some(p.muted),
+                                            );
+                                        } else if track_focus(widgets::secondary_btn(
                                             ui,
                                             p,
                                             "Install",
                                             !action_busy,
-                                        )
+                                        ))
                                         .clicked()
                                         {
                                             actions.push(UiAction::InstallSpeechModel(
@@ -3774,14 +6181,23 @@ fn render_voice_modals(
                                         .find(|&&(code, _)| code == lang_sel)
                                         .map_or(lang_sel, |&(_, lbl)| lbl);
                                     let w = 160.0_f32.min(ui.available_width().max(80.0));
-                                    if widgets::styled_combo(
+                                    let mut changed = false;
+                                    let combo = widgets::bounded_combo(
                                         ui,
                                         "settings_speech_language",
-                                        &mut lang_sel,
                                         lang_label,
+                                        Some(lang_label),
                                         w,
-                                        crate::storage::SPEECH_LANGUAGE_OPTIONS,
-                                    ) {
+                                        |ui| {
+                                            for &(val, label) in crate::storage::SPEECH_LANGUAGE_OPTIONS {
+                                                if ui.selectable_value(&mut lang_sel, val, label).changed() {
+                                                    changed = true;
+                                                }
+                                            }
+                                        },
+                                    );
+                                    track_focus(combo.response);
+                                    if changed {
                                         actions.push(UiAction::SetSpeechLanguage(
                                             lang_sel.to_owned(),
                                         ));
@@ -3810,14 +6226,24 @@ fn render_voice_modals(
                                         (SpeechChoice::Transcribe, SpeechChoice::Transcribe.label()),
                                         (SpeechChoice::WhisperCli, SpeechChoice::WhisperCli.label()),
                                     ];
-                                    if widgets::styled_combo(
+                                    let w = ui.available_width().clamp(80.0, 160.0);
+                                    let mut changed = false;
+                                    let combo = widgets::bounded_combo(
                                         ui,
                                         "settings_speech_engine",
-                                        &mut choice,
                                         choice_label,
-                                        160.0,
-                                        &opts,
-                                    ) {
+                                        Some(choice_label),
+                                        w,
+                                        |ui| {
+                                            for &(val, label) in &opts {
+                                                if ui.selectable_value(&mut choice, val, label).changed() {
+                                                    changed = true;
+                                                }
+                                            }
+                                        },
+                                    );
+                                    track_focus(combo.response);
+                                    if changed {
                                         actions.push(UiAction::SetSpeechEngine(choice));
                                     }
                                 },
@@ -3825,12 +6251,9 @@ fn render_voice_modals(
                         });
                 }
 
-                // Modal 2: AI Writing Models, Grouped Routing, Per-Model Benchmarks & Downloads
-                2 => {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("voice_modal_scroll", 2u8))
-                        .max_height(modal_scroll_h)
-                        .show(ui, |ui| {
+                // Drill-down 2: AI Writing Models, Grouped Routing, Per-Model Benchmarks & Downloads
+                _ => {
+                    ui.scope(|ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
@@ -3850,29 +6273,67 @@ fn render_voice_modals(
                                 && !ms.install_active
                                 && !ms.benchmark_active;
 
-                            // Row 1: View tabs (left) + Batch benchmark / Refresh (right)
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                for (tab_idx, lbl) in [(0u8, "Installed"), (1u8, "Download more")] {
-                                    if pill_toggle_btn(ui, p, lbl, state.voice_ai_tab == tab_idx)
-                                        .clicked()
-                                    {
-                                        state.voice_ai_tab = tab_idx;
-                                    }
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // Row 1: View tabs (left) + Batch benchmark / Refresh (right when wide, wrapped cleanly when narrow)
+                            if ui.available_width() >= 440.0 {
+                                ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                    if widgets::ghost_btn(ui, p, "Refresh", true).clicked() {
-                                        actions.push(UiAction::RefreshModels);
+                                    for (tab_idx, lbl) in [(0u8, "Installed"), (1u8, "Download more")] {
+                                        if track_focus(pill_toggle_btn(ui, p, lbl, state.voice_ai_tab == tab_idx))
+                                            .clicked()
+                                        {
+                                            state.voice_ai_tab = tab_idx;
+                                        }
                                     }
-                                    if widgets::secondary_btn(ui, p, "Benchmark all", can_bench_all)
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                        if track_focus(widgets::icon_action_btn(
+                                            ui,
+                                            p,
+                                            widgets::Icon::Refresh,
+                                            "Refresh local models",
+                                            !state.models_refreshing,
+                                        ))
+                                        .clicked()
+                                        {
+                                            actions.push(UiAction::RefreshModels);
+                                        }
+                                        if track_focus(widgets::secondary_btn(ui, p, "Benchmark all", can_bench_all))
+                                            .on_hover_text("Run dictation cleanup benchmark on every available local model")
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::StartBenchmark);
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    for (tab_idx, lbl) in [(0u8, "Installed"), (1u8, "Download more")] {
+                                        if track_focus(pill_toggle_btn(ui, p, lbl, state.voice_ai_tab == tab_idx))
+                                            .clicked()
+                                        {
+                                            state.voice_ai_tab = tab_idx;
+                                        }
+                                    }
+                                    if track_focus(widgets::secondary_btn(ui, p, "Benchmark all", can_bench_all))
                                         .on_hover_text("Run dictation cleanup benchmark on every available local model")
                                         .clicked()
                                     {
                                         actions.push(UiAction::StartBenchmark);
                                     }
+                                    if track_focus(widgets::icon_action_btn(
+                                        ui,
+                                        p,
+                                        widgets::Icon::Refresh,
+                                        "Refresh local models",
+                                        !state.models_refreshing,
+                                    ))
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::RefreshModels);
+                                    }
                                 });
-                            });
+                            }
 
                             ui.add_space(6.0);
 
@@ -3898,7 +6359,7 @@ fn render_voice_modals(
                                             (LocalAiBackend::Ollama, "Ollama"),
                                         ] {
                                             let sel = view.settings.local_ai_backend == backend;
-                                            if pill_toggle_btn(ui, p, lbl, sel).clicked() && !sel {
+                                            if track_focus(pill_toggle_btn(ui, p, lbl, sel)).clicked() && !sel {
                                                 actions.push(UiAction::SetLocalAiBackend(backend));
                                             }
                                         }
@@ -3917,20 +6378,56 @@ fn render_voice_modals(
                                 ui.add_space(8.0);
                                 render_ollama_offline_callout(ui, p, view, actions);
                             }
-                            render_install_progress_banner(ui, p, ms, actions, true);
+                            let install_in_ai = is_ai_install_kind(&ms.install_kind);
+                            let install_target_visible =
+                                modal2_install_target_visible(view, ms, state.voice_ai_tab);
+                            let install_fallback_active =
+                                ms.install_active && install_in_ai && !install_target_visible;
+                            let install_fallback_err = ms
+                                .install_error
+                                .as_deref()
+                                .filter(|s| !s.is_empty() && install_in_ai && !install_target_visible);
+                            if install_fallback_active || install_fallback_err.is_some() {
+                                let inst_title =
+                                    format!("Installing {}", install_target_display_name(ms));
+                                render_compact_fallback_progress(
+                                    ui,
+                                    p,
+                                    install_fallback_active,
+                                    &inst_title,
+                                    ms.install_progress,
+                                    &ms.install_stage,
+                                    install_fallback_err,
+                                    UiAction::CancelModelInstall,
+                                    actions,
+                                    &track_focus,
+                                );
+                            }
+
                             let ai_bench_scope = ms.benchmark_target_kind != "speech";
-                            let ai_bench_title = benchmark_banner_title(ms);
-                            render_progress_banner(
-                                ui,
-                                p,
-                                ms.benchmark_active && ai_bench_scope,
-                                &ai_bench_title,
-                                ms.benchmark_progress,
-                                &ms.benchmark_stage,
-                                ms.benchmark_error.as_deref().filter(|_| ai_bench_scope),
-                                UiAction::CancelBenchmark,
-                                actions,
-                            );
+                            let bench_target_visible =
+                                modal2_benchmark_target_visible(view, ms, state.voice_ai_tab);
+                            let bench_fallback_active =
+                                ms.benchmark_active && ai_bench_scope && !bench_target_visible;
+                            let bench_fallback_err = ms
+                                .benchmark_error
+                                .as_deref()
+                                .filter(|s| !s.is_empty() && ai_bench_scope && !bench_target_visible);
+                            if bench_fallback_active || bench_fallback_err.is_some() {
+                                let ai_bench_title = benchmark_banner_title(ms);
+                                render_compact_fallback_progress(
+                                    ui,
+                                    p,
+                                    bench_fallback_active,
+                                    &ai_bench_title,
+                                    ms.benchmark_progress,
+                                    &ms.benchmark_stage,
+                                    bench_fallback_err,
+                                    UiAction::CancelBenchmark,
+                                    actions,
+                                    &track_focus,
+                                );
+                            }
                             ui.add_space(8.0);
 
                             let action_busy = ms.install_active || ms.benchmark_active;
@@ -3938,6 +6435,37 @@ fn render_voice_modals(
                                 let top_key = best_benchmarked_writing(view);
                                 let resolved_builtin = resolved_builtin_model_id(view);
                                 let mut any_installed = false;
+
+                                if ai.missing_selected {
+                                    let missing_msg = if ai.selected_builtin {
+                                        format!(
+                                            "Selected Built-in model “{}” is not installed. Pick an installed model below or download it in Download more.",
+                                            ai.model_label
+                                        )
+                                    } else if view.models.is_empty() {
+                                        "No Ollama model is installed yet. Download a model in Download more or switch to Built-in AI.".to_owned()
+                                    } else {
+                                        format!(
+                                            "Selected Ollama model “{}” is not installed in Ollama. Pick an installed model below or download it in Download more.",
+                                            ai.model_label
+                                        )
+                                    };
+                                    Frame::default()
+                                        .fill(blend(p.surface, p.amber, 0.12))
+                                        .stroke(Stroke::new(1.0_f32, blend(p.surface, p.amber, 0.55)))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(missing_msg).size(12.0).color(p.fg),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    ui.add_space(8.0);
+                                }
 
                                 let installed_builtins: Vec<_> = LOCAL_LLM_CATALOG
                                     .iter()
@@ -3983,6 +6511,12 @@ fn render_voice_modals(
                                                         "Built-in",
                                                         Some(p.green),
                                                     );
+                                                    widgets::badge(
+                                                        ui,
+                                                        p,
+                                                        "Ready",
+                                                        Some(p.green),
+                                                    );
                                                     if is_top {
                                                         ui.label(
                                                             RichText::new("Top benchmarked")
@@ -4014,24 +6548,53 @@ fn render_voice_modals(
                                                     .wrap(),
                                                 );
                                                 ui.add_space(4.0);
-                                                render_benchmark_score_strip(
-                                                    ui,
-                                                    p,
-                                                    saved_rec,
-                                                    "Not benchmarked yet — click Benchmark to test dictation cleanup",
-                                                );
+                                                if benching_this {
+                                                    render_inline_progress(
+                                                        ui,
+                                                        p,
+                                                        ms.benchmark_progress,
+                                                        &ms.benchmark_stage,
+                                                    );
+                                                } else {
+                                                    render_benchmark_score_strip(
+                                                        ui,
+                                                        p,
+                                                        saved_rec,
+                                                        "Not benchmarked yet — click Benchmark to test dictation cleanup",
+                                                    );
+                                                    if !ms.benchmark_active
+                                                        && ms.benchmark_target_kind == "builtin"
+                                                        && ms.benchmark_target_id == entry.id
+                                                    {
+                                                        if let Some(err) = ms
+                                                            .benchmark_error
+                                                            .as_deref()
+                                                            .filter(|s| !s.is_empty())
+                                                        {
+                                                            ui.add_space(3.0);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(err)
+                                                                        .size(11.5)
+                                                                        .color(p.rec),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
                                             },
                                             |ui| {
                                                 if active {
                                                     ui.horizontal(|ui| {
                                                         render_active_tag(ui, p);
                                                     });
-                                                } else if widgets::secondary_btn(
+                                                } else if track_focus(widgets::secondary_btn(
                                                     ui,
                                                     p,
                                                     "Use",
                                                     !action_busy,
-                                                )
+                                                ))
                                                 .clicked()
                                                 {
                                                     actions.push(UiAction::ActivateAiModel {
@@ -4040,24 +6603,23 @@ fn render_voice_modals(
                                                     });
                                                 }
                                                 if benching_this {
-                                                    widgets::badge(
-                                                        ui,
-                                                        p,
-                                                        "Testing...",
-                                                        Some(p.accent),
-                                                    );
+                                                    if track_focus(compact_cancel_btn(ui, p, true))
+                                                        .clicked()
+                                                    {
+                                                        actions.push(UiAction::CancelBenchmark);
+                                                    }
                                                 } else {
                                                     let bench_lbl = if saved_rec.is_some() {
                                                         "Re-test"
                                                     } else {
                                                         "Benchmark"
                                                     };
-                                                    if widgets::ghost_btn(
+                                                    if track_focus(widgets::ghost_btn(
                                                         ui,
                                                         p,
                                                         bench_lbl,
                                                         !action_busy,
-                                                    )
+                                                    ))
                                                     .on_hover_text(
                                                         "Run 12-case dictation cleanup benchmark on this Built-in model",
                                                     )
@@ -4075,18 +6637,23 @@ fn render_voice_modals(
                                     }
                                 }
 
-                                if !view.models.is_empty() {
+                                if !view.models.is_empty()
+                                    || (view.ollama_available
+                                        && view.settings.local_ai_backend == LocalAiBackend::Ollama)
+                                {
                                     if any_installed {
                                         ui.add_space(6.0);
                                     }
-                                    any_installed = true;
+                                    if !view.models.is_empty() {
+                                        any_installed = true;
+                                    }
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
                                         section_overline(ui, p, "Ollama models");
                                         widgets::badge(
                                             ui,
                                             p,
-                                            if view.ollama_available { "Online" } else { "Offline" },
+                                            if view.ollama_available { "Online" } else { "Ollama unavailable" },
                                             Some(if view.ollama_available {
                                                 p.green
                                             } else {
@@ -4094,11 +6661,20 @@ fn render_voice_modals(
                                             }),
                                         );
                                     });
+                                    if view.models.is_empty() && any_installed {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new("No models installed")
+                                                .size(12.0)
+                                                .color(p.muted),
+                                        );
+                                    }
                                     ui.add_space(4.0);
                                 }
 
                                 for m in view.models {
-                                    let active = !ai.using_builtin
+                                    let active = !ai.selected_builtin
+                                        && view.ollama_available
                                         && (view.settings.local_model == *m
                                             || find_installed_ollama_model(
                                                 std::slice::from_ref(m),
@@ -4130,9 +6706,9 @@ fn render_voice_modals(
                                                     ui,
                                                     p,
                                                     if view.ollama_available {
-                                                        "Ollama"
+                                                        "Ollama · Ready"
                                                     } else {
-                                                        "Ollama (offline)"
+                                                        "Ollama unavailable"
                                                     },
                                                     if view.ollama_available {
                                                         Some(p.accent)
@@ -4157,24 +6733,58 @@ fn render_voice_modals(
                                                 }
                                             });
                                             ui.add_space(4.0);
-                                            render_benchmark_score_strip(
-                                                ui,
-                                                p,
-                                                saved_rec,
-                                                "Not benchmarked yet — click Benchmark to test dictation cleanup",
-                                            );
+                                            if benching_this {
+                                                render_inline_progress(
+                                                    ui,
+                                                    p,
+                                                    ms.benchmark_progress,
+                                                    &ms.benchmark_stage,
+                                                );
+                                            } else {
+                                                let empty_hint = if view.ollama_available {
+                                                    "Not benchmarked yet — click Benchmark to test dictation cleanup"
+                                                } else {
+                                                    "Cached on disk — Ollama unavailable until started"
+                                                };
+                                                render_benchmark_score_strip(
+                                                    ui,
+                                                    p,
+                                                    saved_rec,
+                                                    empty_hint,
+                                                );
+                                                if !ms.benchmark_active
+                                                    && ms.benchmark_target_kind == "ollama"
+                                                    && ms.benchmark_target_id == *m
+                                                {
+                                                    if let Some(err) = ms
+                                                        .benchmark_error
+                                                        .as_deref()
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        ui.add_space(3.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(err)
+                                                                    .size(11.5)
+                                                                    .color(p.rec),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                }
+                                            }
                                         },
                                         |ui| {
                                             if active {
                                                 ui.horizontal(|ui| {
                                                     render_active_tag(ui, p);
                                                 });
-                                            } else if widgets::secondary_btn(
+                                            } else if track_focus(widgets::secondary_btn(
                                                 ui,
                                                 p,
                                                 "Use",
                                                 !action_busy,
-                                            )
+                                            ))
                                             .clicked()
                                             {
                                                 actions.push(UiAction::ActivateAiModel {
@@ -4183,12 +6793,11 @@ fn render_voice_modals(
                                                 });
                                             }
                                             if benching_this {
-                                                widgets::badge(
-                                                    ui,
-                                                    p,
-                                                    "Testing...",
-                                                    Some(p.accent),
-                                                );
+                                                if track_focus(compact_cancel_btn(ui, p, true))
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::CancelBenchmark);
+                                                }
                                             } else {
                                                 let bench_lbl = if saved_rec.is_some() {
                                                     "Re-test"
@@ -4197,12 +6806,12 @@ fn render_voice_modals(
                                                 };
                                                 let can_bench_one =
                                                     view.ollama_available && !action_busy;
-                                                let mut btn = widgets::ghost_btn(
+                                                let mut btn = track_focus(widgets::ghost_btn(
                                                     ui,
                                                     p,
                                                     bench_lbl,
                                                     can_bench_one,
-                                                );
+                                                ));
                                                 btn = if !view.ollama_available {
                                                     btn.on_hover_text(
                                                         "Start Ollama to benchmark this model",
@@ -4223,6 +6832,19 @@ fn render_voice_modals(
                                 }
 
                                 if !any_installed {
+                                    let (empty_title, empty_body) = if !view.ollama_available
+                                        && view.settings.local_ai_backend == LocalAiBackend::Ollama
+                                    {
+                                        (
+                                            "Ollama unavailable",
+                                            "Start Ollama on 127.0.0.1:11434 to check installed models, or switch to Built-in AI.",
+                                        )
+                                    } else {
+                                        (
+                                            "No models installed",
+                                            "Install the recommended Built-in model (0 MB VRAM idle) or switch to Download more.",
+                                        )
+                                    };
                                     Frame::default()
                                         .fill(p.bg)
                                         .stroke(Stroke::new(1.0_f32, p.line_soft()))
@@ -4231,7 +6853,7 @@ fn render_voice_modals(
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.label(
-                                                RichText::new("No local AI models installed yet")
+                                                RichText::new(empty_title)
                                                     .size(13.5)
                                                     .strong()
                                                     .color(p.fg),
@@ -4239,21 +6861,19 @@ fn render_voice_modals(
                                             ui.add_space(4.0);
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(
-                                                        "Install the recommended Built-in model (0 MB VRAM idle) or switch to Download more.",
-                                                    )
-                                                    .size(12.0)
-                                                    .color(p.muted),
+                                                    RichText::new(empty_body)
+                                                        .size(12.0)
+                                                        .color(p.muted),
                                                 )
                                                 .wrap(),
                                             );
                                             ui.add_space(8.0);
-                                            if widgets::primary_btn(
+                                            if track_focus(widgets::primary_btn(
                                                 ui,
                                                 p,
                                                 "Install Qwen 2.5 1.5B (Recommended)",
                                                 !action_busy,
-                                            )
+                                            ))
                                             .clicked()
                                             {
                                                 actions.push(UiAction::InstallLocalLlm(
@@ -4286,18 +6906,47 @@ fn render_voice_modals(
                                         &meta,
                                         |ui| {
                                             if installing_this {
-                                                widgets::badge(
+                                                ui.add_space(4.0);
+                                                render_inline_progress(
                                                     ui,
                                                     p,
-                                                    "Installing...",
-                                                    Some(p.amber),
+                                                    ms.install_progress,
+                                                    &ms.install_stage,
                                                 );
-                                            } else if widgets::secondary_btn(
+                                            } else if !ms.install_active
+                                                && ms.install_kind == "local_llm"
+                                                && ms.install_target_id == entry.id
+                                            {
+                                                if let Some(err) = ms
+                                                    .install_error
+                                                    .as_deref()
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    ui.add_space(3.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(err)
+                                                                .size(11.5)
+                                                                .color(p.rec),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            }
+                                        },
+                                        |ui| {
+                                            if installing_this {
+                                                if track_focus(compact_cancel_btn(ui, p, true))
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::CancelModelInstall);
+                                                }
+                                            } else if track_focus(widgets::secondary_btn(
                                                 ui,
                                                 p,
                                                 "Install",
                                                 !action_busy,
-                                            )
+                                            ))
                                             .clicked()
                                             {
                                                 actions.push(UiAction::InstallLocalLlm(
@@ -4329,20 +6978,49 @@ fn render_voice_modals(
                                         &meta,
                                         |ui| {
                                             if downloading_this {
-                                                widgets::badge(
+                                                ui.add_space(4.0);
+                                                render_inline_progress(
                                                     ui,
                                                     p,
-                                                    "Downloading...",
-                                                    Some(p.amber),
+                                                    ms.install_progress,
+                                                    &ms.install_stage,
                                                 );
+                                            } else if !ms.install_active
+                                                && ms.install_kind == "cleanup"
+                                                && ms.install_target_id == entry.id
+                                            {
+                                                if let Some(err) = ms
+                                                    .install_error
+                                                    .as_deref()
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    ui.add_space(3.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(err)
+                                                                .size(11.5)
+                                                                .color(p.rec),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            }
+                                        },
+                                        |ui| {
+                                            if downloading_this {
+                                                if track_focus(compact_cancel_btn(ui, p, true))
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::CancelModelInstall);
+                                                }
                                             } else {
                                                 let can_dl = view.ollama_available && !action_busy;
-                                                let mut btn = widgets::secondary_btn(
+                                                let mut btn = track_focus(widgets::secondary_btn(
                                                     ui,
                                                     p,
                                                     "Download",
                                                     can_dl,
-                                                );
+                                                ));
                                                 if !view.ollama_available {
                                                     btn = btn.on_hover_text(
                                                         "Start Ollama to download models",
@@ -4370,99 +7048,85 @@ fn render_voice_modals(
                         });
                 }
 
-                // Modal 3: Add App Style Rule
-                _ => {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("voice_modal_scroll", 3u8))
-                        .max_height(modal_scroll_h)
-                        .show(ui, |ui| {
-                            let recent = recent_apps_without_rule(view);
-                            if !recent.is_empty() {
-                                ui.label(RichText::new("Recent apps").size(12.0).color(p.muted));
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                    for app_name in &recent {
-                                        if pill_toggle_btn(
-                                            ui,
-                                            p,
-                                            app_name,
-                                            state.tone_app_input.eq_ignore_ascii_case(app_name),
-                                        )
-                                        .clicked()
-                                        {
-                                            state.tone_app_input = app_name.clone();
-                                        }
-                                    }
-                                });
-                                ui.add_space(10.0);
-                            }
-
-                            ui.label(RichText::new("App name").size(12.5).strong().color(p.fg));
-                            ui.add_space(4.0);
-                            let resp = ui.add(
-                                TextEdit::singleline(&mut state.tone_app_input)
-                                    .hint_text("Discord, Slack, Outlook, Chrome...")
-                                    .desired_width(ui.available_width()),
-                            );
-                            let enter_submit = resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(Key::Enter))
-                                && !state.tone_app_input.trim().is_empty();
-                            ui.add_space(10.0);
-
-                            ui.label(
-                                RichText::new("Starting style").size(12.5).strong().color(p.fg),
-                            );
-                            ui.add_space(4.0);
-                            let tone_opts = TonePreset::ALL.map(|t| (t, t.label()));
-                            let sel_lbl = state.tone_preset_input.label();
-                            widgets::styled_combo(
-                                ui,
-                                "settings_tone_preset_add",
-                                &mut state.tone_preset_input,
-                                sel_lbl,
-                                180.0,
-                                &tone_opts,
-                            );
-                            if let Some(err) = state.tone_error.as_deref().filter(|s| !s.is_empty())
-                            {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(err).size(12.0).color(p.rec));
-                            }
-                            ui.add_space(12.0);
-                            let mut submit = enter_submit;
-                            ui.horizontal(|ui| {
-                                if widgets::primary_btn(
-                                    ui,
-                                    p,
-                                    "Add app",
-                                    !state.tone_app_input.trim().is_empty(),
-                                )
-                                .clicked()
-                                {
-                                    submit = true;
-                                }
-                                if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
-                                    state.voice_modal = 0;
-                                    state.tone_error = None;
-                                    state.tone_app_input.clear();
-                                }
-                            });
-                            if submit {
-                                actions.push(UiAction::AddAppToneRule {
-                                    app: state.tone_app_input.clone(),
-                                    tone: state.tone_preset_input,
-                                });
-                            }
-                        });
-                }
             }
         });
+
+    let target_key = if modal_kind == 1 {
+        "voice_ai.speech_models"
+    } else {
+        "voice_ai.ai_models"
+    };
+    maybe_highlight_search_target(ui, p, state, target_key, card_resp.response.rect);
+
+    let ids_vec = focus_ids.into_inner();
+    ctx.data_mut(|d| {
+        d.insert_temp(focus_ids_key, ids_vec);
+        if state.voice_modal == 0 {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
+            d.remove::<Id>(Id::new("voice_modal_opener_id"));
+        } else {
+            d.insert_temp(Id::new("voice_modal_prev_kind"), modal_kind);
+        }
+    });
+    if state.voice_modal == 0 {
+        restore_settings_focus(&ctx, state, opener_id);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Section 3: Appearance
 // ---------------------------------------------------------------------------
+
+fn filtered_themes(filter: crate::ui::ThemeFilter) -> Vec<ThemeId> {
+    ThemeId::CURATED
+        .iter()
+        .copied()
+        .filter(|t| {
+            let is_dark = t.palette().dark;
+            match filter {
+                crate::ui::ThemeFilter::All => true,
+                crate::ui::ThemeFilter::Dark => is_dark,
+                crate::ui::ThemeFilter::Light => !is_dark,
+                crate::ui::ThemeFilter::Textured => t.is_textured(),
+            }
+        })
+        .collect()
+}
+
+fn theme_filter_button_label(flt: crate::ui::ThemeFilter) -> String {
+    let n = filtered_themes(flt).len();
+    match flt {
+        crate::ui::ThemeFilter::All => format!("All themes ({n})"),
+        crate::ui::ThemeFilter::Dark => format!("Dark themes ({n})"),
+        crate::ui::ThemeFilter::Light => format!("Light themes ({n})"),
+        crate::ui::ThemeFilter::Textured => format!("Textured themes ({n})"),
+    }
+}
+
+fn theme_filter_pool_label(flt: crate::ui::ThemeFilter) -> String {
+    let n = filtered_themes(flt).len();
+    match flt {
+        crate::ui::ThemeFilter::All => format!("{n} themes"),
+        crate::ui::ThemeFilter::Dark => format!("{n} dark"),
+        crate::ui::ThemeFilter::Light => format!("{n} light"),
+        crate::ui::ThemeFilter::Textured => format!("{n} textured"),
+    }
+}
+
+fn next_shuffled_theme(current: ThemeId, pool: &[ThemeId], seed: usize) -> ThemeId {
+    if pool.is_empty() {
+        return current;
+    }
+    if pool.len() == 1 {
+        return pool[0];
+    }
+    if let Some(cur_pos) = pool.iter().position(|&t| t == current) {
+        let step = 1 + (seed % (pool.len() - 1));
+        pool[(cur_pos + step) % pool.len()]
+    } else {
+        pool[seed % pool.len()]
+    }
+}
 
 fn render_appearance(
     ui: &mut Ui,
@@ -4471,78 +7135,272 @@ fn render_appearance(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Color scheme card
-    let themes = ThemeId::ALL;
-    let total = themes.len();
-    let cur_idx = themes
-        .iter()
-        .position(|&t| t == view.settings.theme)
-        .unwrap_or(0);
-    let theme_badge = format!("{} · {}/{}", view.settings.theme.label(), cur_idx + 1, total);
-    widgets::frame_titled_help(
-        ui,
-        p,
-        "Color scheme",
-        Some(&theme_badge),
-        Some("Pick any WCAG AA palette. Previews update instantly across Draftr."),
-        false,
-        |ui| {
-            // Right-aligned quick prev/next cycler
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let next_btn = egui::Button::new(RichText::new("›").size(15.0).color(p.fg))
-                        .fill(p.surface2)
-                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(30.0, 30.0));
-                    if ui
-                        .add(next_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Next color scheme")
-                        .clicked()
-                    {
-                        actions.push(UiAction::SetTheme(themes[(cur_idx + 1) % total]));
+    // Color scheme card (Curated 10 Signature Shader Jewels)
+    let all_themes = ThemeId::CURATED;
+    let total = all_themes.len();
+    let cur_pos = all_themes.iter().position(|&t| t == view.settings.theme);
+    let cur_idx = cur_pos.unwrap_or(0);
+    let pool = filtered_themes(state.theme_filter);
+    let pool_idx = pool.iter().position(|&t| t == view.settings.theme);
+    let theme_badge = match cur_pos {
+        Some(i) => format!("{} · {}/{}", view.settings.theme.label(), i + 1, total),
+        None => format!("{} · Legacy", view.settings.theme.label()),
+    };
+    let theme_sc = ui.scope(|ui| {
+        widgets::frame_titled_help(
+            ui,
+            p,
+            "Color scheme",
+            Some(&theme_badge),
+            Some("Theme swatches preview each palette's canvas, card surface, and accent tone live."),
+            false,
+            |ui| {
+                // Filter symbol row: All (HalfCircle) / Dark (Moon) / Light (Sun) / Textured (Sparkle)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (flt, icon) in [
+                        (crate::ui::ThemeFilter::All, widgets::Icon::HalfCircle),
+                        (crate::ui::ThemeFilter::Dark, widgets::Icon::Moon),
+                        (crate::ui::ThemeFilter::Light, widgets::Icon::Sun),
+                        (crate::ui::ThemeFilter::Textured, widgets::Icon::Sparkle),
+                    ] {
+                        let label = theme_filter_button_label(flt);
+                        let sel = state.theme_filter == flt;
+                        if widgets::icon_toggle_btn(ui, p, icon, &label, sel, vec2(28.0, 28.0)).clicked() {
+                            state.theme_filter = flt;
+                        }
                     }
-
-                    let prev_btn = egui::Button::new(RichText::new("‹").size(15.0).color(p.fg))
-                        .fill(p.surface2)
-                        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(30.0, 30.0));
-                    if ui
-                        .add(prev_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Previous color scheme")
-                        .clicked()
-                    {
-                        actions.push(UiAction::SetTheme(themes[(cur_idx + total - 1) % total]));
-                    }
+                    ui.add_space(4.0);
+                    let pool_lbl = theme_filter_pool_label(state.theme_filter);
+                    ui.label(RichText::new(pool_lbl).size(11.5).color(p.muted));
                 });
-            });
 
-        ui.add_space(10.0);
+                ui.add_space(8.0);
 
-        // Compact 6x2 grid (3x4 on narrow < 560px)
-        let avail = ui.available_width();
-        let cols: usize = if avail >= 560.0 { 6 } else { 3 };
-        let gap = 8.0;
-        let tile_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-            .floor()
-            .max(76.0);
+                // Slim Active Compact Deck bar
+                let cur_pal = view.settings.theme.palette();
+                let mode_tag = if cur_pal.dark { "Dark" } else { "Light" };
+                let meta_line = format!("{mode_tag} · {}", view.settings.theme.subtitle());
 
-        for row in themes.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &theme in row {
-                    let selected = theme == view.settings.theme;
-                    if widgets::theme_tile_3band(ui, p, theme, selected, tile_w).clicked() {
-                        actions.push(UiAction::SetTheme(theme));
+                Frame::default()
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        let inner_w = ui.available_width().max(180.0);
+                        ui.set_width(inner_w);
+                        let btns_w = 4.0 * 30.0 + 3.0 * 6.0;
+                        let stack_deck_actions = inner_w < 260.0;
+                        let mut toggle_deck_expanded = false;
+                        let deck_expanded = state.theme_deck_expanded;
+                        let mut render_deck_actions = |ui: &mut Ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if widgets::icon_action_btn(
+                                ui,
+                                p,
+                                widgets::Icon::ChevronLeft,
+                                "Previous color scheme",
+                                !pool.is_empty(),
+                            )
+                            .clicked()
+                            {
+                                let next_t = match pool_idx {
+                                    Some(i) => pool[(i + pool.len() - 1) % pool.len()],
+                                    None => pool[pool.len() - 1],
+                                };
+                                actions.push(UiAction::SetTheme(next_t));
+                            }
+                            if widgets::icon_action_btn(
+                                ui,
+                                p,
+                                widgets::Icon::ChevronRight,
+                                "Next color scheme",
+                                !pool.is_empty(),
+                            )
+                            .clicked()
+                            {
+                                let next_t = match pool_idx {
+                                    Some(i) => pool[(i + 1) % pool.len()],
+                                    None => pool[0],
+                                };
+                                actions.push(UiAction::SetTheme(next_t));
+                            }
+                            if widgets::icon_action_btn(
+                                ui,
+                                p,
+                                widgets::Icon::Shuffle,
+                                "Shuffle color scheme",
+                                pool.len() > 1,
+                            )
+                            .clicked()
+                            {
+                                let seed_key = Id::new("theme_shuffle_seq");
+                                let seq = ui.ctx().data_mut(|d| {
+                                    let n = d.get_temp::<usize>(seed_key).unwrap_or(0);
+                                    d.insert_temp(seed_key, n.wrapping_add(1));
+                                    n
+                                });
+                                let picked = next_shuffled_theme(
+                                    view.settings.theme,
+                                    &pool,
+                                    seq.wrapping_add(cur_idx * 5 + 3),
+                                );
+                                actions.push(UiAction::SetTheme(picked));
+                            }
+                            let grid_lbl = if deck_expanded {
+                                format!("Hide all {total} Shader Jewels")
+                            } else {
+                                format!("Show all {total} Shader Jewels")
+                            };
+                            if widgets::icon_toggle_btn(
+                                ui,
+                                p,
+                                widgets::Icon::Grid,
+                                &grid_lbl,
+                                deck_expanded,
+                                vec2(28.0, 28.0),
+                            )
+                            .clicked()
+                            {
+                                toggle_deck_expanded = true;
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (j_rect, j_resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
+                            j_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    format!("{} · Toggle all Shader Jewels", view.settings.theme.label()),
+                                )
+                            });
+                            widgets::paint_shader_jewel(
+                                ui.painter(),
+                                j_rect,
+                                view.settings.theme,
+                                true,
+                                j_resp.hovered(),
+                                p,
+                            );
+                            if j_resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    j_rect.expand(2.0),
+                                    CornerRadius::same(9),
+                                    Stroke::new(2.0_f32, p.accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            if j_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("{} · Toggle all Shader Jewels", view.settings.theme.label()))
+                                .clicked()
+                            {
+                                state.theme_deck_expanded = !state.theme_deck_expanded;
+                            }
+
+                            let info_w = if stack_deck_actions {
+                                (inner_w - 42.0 - 10.0).max(80.0)
+                            } else {
+                                (inner_w - 42.0 - btns_w - 18.0).max(60.0)
+                            };
+                            ui.allocate_ui_with_layout(
+                                vec2(info_w, 42.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(view.settings.theme.label())
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(meta_line).size(11.5).color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+
+                            if !stack_deck_actions {
+                                render_deck_actions(ui);
+                            }
+                        });
+                        if stack_deck_actions {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                render_deck_actions(ui);
+                            });
+                        }
+                        if toggle_deck_expanded {
+                            state.theme_deck_expanded = !state.theme_deck_expanded;
+                        }
+                    });
+
+                // Expandable responsive pure-icon Shader Jewel drawer
+                if state.theme_deck_expanded {
+                    ui.add_space(10.0);
+                    let avail = ui.available_width();
+                    let gap = 6.0_f32;
+                    let cols = ((avail + gap) / (38.0 + gap)).floor().clamp(3.0, 6.0) as usize;
+                    let tile_size = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
+                        .floor()
+                        .clamp(38.0, 56.0);
+                    for row in pool.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for &theme in row {
+                                let selected = theme == view.settings.theme;
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(tile_size, tile_size), Sense::click());
+                                let mode = if theme.palette().dark { "Dark" } else { "Light" };
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        format!("{} ({mode})", theme.label()),
+                                    )
+                                });
+                                widgets::paint_shader_jewel(
+                                    ui.painter(),
+                                    rect,
+                                    theme,
+                                    selected,
+                                    resp.hovered(),
+                                    p,
+                                );
+                                if resp.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        rect.expand(2.0),
+                                        CornerRadius::same(9),
+                                        Stroke::new(2.0_f32, p.accent),
+                                        StrokeKind::Outside,
+                                    );
+                                }
+                                let tip = format!("{}\n{mode} · {}", theme.label(), theme.subtitle());
+                                if resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SetTheme(theme));
+                                }
+                            }
+                        });
+                        ui.add_space(gap);
                     }
                 }
-            });
-            ui.add_space(gap);
-        }
+            },
+        );
     });
+    view.tour_registry.track("settings.theme_deck", &theme_sc.response);
+    maybe_highlight_search_target(ui, p, state, "appearance.theme", theme_sc.response.rect);
 
     ui.add_space(12.0);
 
@@ -4552,6 +7410,7 @@ fn render_appearance(
     } else {
         view.settings.layout.label()
     };
+    let layout_sc = ui.scope(|ui| {
     widgets::frame_titled(
         ui,
         p,
@@ -4598,10 +7457,13 @@ fn render_appearance(
             }
         }
     });
+    });
+    maybe_highlight_search_target(ui, p, state, "appearance.layout", layout_sc.response.rect);
 
     ui.add_space(12.0);
 
     // Text size / Zoom + Screen-share privacy, Creator Mode & Sidebar default
+    let priv_sc = ui.scope(|ui| {
     widgets::frame_titled(ui, p, "Display & Privacy", None, false, |ui| {
         let applied_zoom = view.settings.zoom.clamp(0.85, 1.60);
         setting_row(
@@ -4650,26 +7512,11 @@ fn render_appearance(
         if setting_toggle_row(
             ui,
             p,
-            "Hide Draftr & Lantern in screen shares (WDA_EXCLUDEFROMCAPTURE)",
-            Some("Excludes the main window and floating Lantern pill from OBS, Zoom, Teams, and Meet screen captures."),
+            "Hide Draftr & Lantern in screen shares",
+            Some("Excludes the main window and floating Lantern card from OBS, Zoom, Teams, and Meet screen captures."),
             &mut exclude,
         ) {
             actions.push(UiAction::SetExcludeFromCapture(exclude));
-        }
-
-        ui.add_space(8.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
-        let mut creator_mode = view.settings.creator_mode;
-        if setting_toggle_row(
-            ui,
-            p,
-            "Creator Mode",
-            Some("Presentation-friendly defaults for live demos, streams, and walkthrough recordings."),
-            &mut creator_mode,
-        ) {
-            actions.push(UiAction::SetCreatorMode(creator_mode));
         }
 
         if !view.settings.dictation_only {
@@ -4685,20 +7532,29 @@ fn render_appearance(
                 Some("Keep the left navigation rail in compact icon mode to maximize canvas width (toggle anytime with Ctrl+B)."),
                 &mut sidebar_collapsed,
             ) {
-                actions.push(UiAction::ToggleSidebarCollapsed);
+                actions.push(UiAction::SetSidebarCollapsed(sidebar_collapsed));
             }
         }
     });
+    });
+    maybe_highlight_search_target(ui, p, state, "appearance.privacy", priv_sc.response.rect);
 
     ui.add_space(12.0);
 
     // Lantern voice animation picker with live preview
     let cur_style = view.settings.lantern_style;
+    let style_badge = format!(
+        "{} · {}/{}",
+        cur_style.label(),
+        cur_style.index() + 1,
+        LanternStyle::ALL.len()
+    );
+    let lantern_sc = ui.scope(|ui| {
     widgets::frame_titled(
         ui,
         p,
         "Lantern voice animation",
-        Some(cur_style.label()),
+        Some(&style_badge),
         false,
         |ui| {
             let animated = crate::lantern::animations_enabled();
@@ -4710,8 +7566,7 @@ fn render_appearance(
             };
             state.lantern_preview_t = now_t;
 
-            // Synthetic speaking cadence + rotating sample keywords so the live preview
-            // demonstrates fast draw, ~2.0s viewing hold, and slow fade-out right in Settings.
+            // Simulate speech and pauses without opening the microphone.
             let cycle = now_t % 3.4;
             let energy = if cycle < 2.1 {
                 let syl = 0.5 + 0.5 * ((now_t * 13.5).sin() as f32);
@@ -4719,17 +7574,18 @@ fn render_appearance(
             } else {
                 0.0
             };
-            let sample_words = ["rocket", "coffee", "house", "star"];
-            let kw_idx = ((now_t / 3.4).floor() as usize) % sample_words.len();
             state
                 .lantern_preview
-                .step(cur_style, sample_words[kw_idx], energy, dt, animated);
-            if animated {
+                .step(cur_style, energy, dt, animated);
+            if animated && crate::ui::main_window_visible(ui.ctx()) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             }
 
             let mut selected = cur_style;
             let mut style_changed = false;
+            let mut click_step: isize = 0;
+            let mut preview_rect = egui::Rect::NOTHING;
+            let mut picker_rect = egui::Rect::NOTHING;
             let opts: Vec<(LanternStyle, &str)> = LanternStyle::ALL
                 .into_iter()
                 .map(|st| (st, st.label()))
@@ -4737,7 +7593,54 @@ fn render_appearance(
             let pal = VoicePalette::from_theme(p);
             let avail = ui.available_width();
 
-            let mut draw_controls = |ui: &mut Ui, selected: &mut LanternStyle, width: f32| {
+            let draw_preview = |ui: &mut Ui,
+                                state: &mut SettingsUiState,
+                                selected: LanternStyle,
+                                click_step: &mut isize,
+                                preview_rect: &mut egui::Rect| {
+                let id = ui.make_persistent_id("settings_lantern_preview_btn");
+                let (_, rect) = ui.allocate_space(vec2(84.0, 84.0));
+                let resp = ui.interact(rect, id, Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        "Next voice style",
+                    )
+                });
+                state.lantern_preview.draw(
+                    ui.painter(),
+                    rect.center(),
+                    84.0,
+                    selected,
+                    energy,
+                    now_t as f32,
+                    animated,
+                    &pal,
+                );
+                if resp.hovered() || resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        rect.shrink(2.0),
+                        CornerRadius::same(18),
+                        Stroke::new(1.2_f32, p.accent),
+                        StrokeKind::Inside,
+                    );
+                }
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click or scroll to cycle voice styles")
+                    .clicked()
+                {
+                    *click_step += 1;
+                }
+                *preview_rect = rect;
+            };
+
+            let mut draw_controls = |ui: &mut Ui,
+                                     selected: &mut LanternStyle,
+                                     width: f32,
+                                     click_step: &mut isize,
+                                     picker_rect: &mut egui::Rect| {
                 ui.label(
                     RichText::new("Voice indicator style")
                         .size(13.0)
@@ -4745,16 +7648,53 @@ fn render_appearance(
                         .color(p.fg),
                 );
                 ui.add_space(4.0);
-                if widgets::styled_combo(
-                    ui,
-                    "settings_lantern_style",
-                    selected,
-                    selected.label(),
-                    width.min(280.0).max(170.0),
-                    &opts,
-                ) {
-                    style_changed = true;
-                }
+                let row_resp = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let btn_h = ui.spacing().interact_size.y.max(28.0);
+                    let btn_size = vec2(30.0, btn_h);
+                    let arrows_w = btn_size.x * 2.0 + 6.0 * 2.0;
+                    let combo_w = (width - arrows_w).clamp(80.0, 280.0);
+                    let tip = format!("{} — scroll to cycle", selected.label());
+                    widgets::bounded_combo(
+                        ui,
+                        "settings_lantern_style",
+                        selected.label(),
+                        Some(&tip),
+                        combo_w,
+                        |ui| {
+                            for &(val, label) in &opts {
+                                if ui.selectable_value(selected, val, label).changed() {
+                                    style_changed = true;
+                                }
+                            }
+                        },
+                    );
+                    if lantern_stepper_btn(
+                        ui,
+                        p,
+                        "lantern_style_prev",
+                        false,
+                        btn_size,
+                        "Previous voice style",
+                    )
+                    .clicked()
+                    {
+                        *click_step -= 1;
+                    }
+                    if lantern_stepper_btn(
+                        ui,
+                        p,
+                        "lantern_style_next",
+                        true,
+                        btn_size,
+                        "Next voice style",
+                    )
+                    .clicked()
+                    {
+                        *click_step += 1;
+                    }
+                });
+                *picker_rect = row_resp.response.rect;
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
@@ -4769,47 +7709,199 @@ fn render_appearance(
             if avail >= 400.0 {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
-                    let (preview_rect, _) = ui.allocate_exact_size(vec2(84.0, 84.0), egui::Sense::hover());
-                    state.lantern_preview.draw(
-                        ui.painter(),
-                        preview_rect.center(),
-                        84.0,
-                        selected,
-                        energy,
-                        now_t as f32,
-                        animated,
-                        &pal,
-                    );
+                    draw_preview(ui, state, selected, &mut click_step, &mut preview_rect);
                     let rest_w = (ui.available_width()).max(170.0);
                     ui.vertical(|ui| {
                         ui.set_width(rest_w);
-                        draw_controls(ui, &mut selected, rest_w);
+                        draw_controls(ui, &mut selected, rest_w, &mut click_step, &mut picker_rect);
                     });
                 });
             } else {
                 ui.vertical(|ui| {
-                    let (preview_rect, _) = ui.allocate_exact_size(vec2(84.0, 84.0), egui::Sense::hover());
-                    state.lantern_preview.draw(
-                        ui.painter(),
-                        preview_rect.center(),
-                        84.0,
-                        selected,
-                        energy,
-                        now_t as f32,
-                        animated,
-                        &pal,
-                    );
+                    draw_preview(ui, state, selected, &mut click_step, &mut preview_rect);
                     ui.add_space(8.0);
-                    draw_controls(ui, &mut selected, avail);
+                    draw_controls(ui, &mut selected, avail, &mut click_step, &mut picker_rect);
                 });
+            }
+
+            let in_zone =
+                ui.rect_contains_pointer(preview_rect) || ui.rect_contains_pointer(picker_rect);
+            let popup_open = ui.memory(|m| m.any_popup_open());
+            let (wheel_events, raw_scroll_y, smooth_scroll_y) = ui.input(|i| {
+                let events: Vec<(egui::MouseWheelUnit, egui::Vec2, Modifiers)> = i
+                    .events
+                    .iter()
+                    .filter_map(|ev| match ev {
+                        Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                        } => Some((*unit, *delta, *modifiers)),
+                        _ => None,
+                    })
+                    .collect();
+                (events, i.raw_scroll_delta.y, i.smooth_scroll_delta.y)
+            });
+            let (wheel_step, consume_scroll) = process_lantern_wheel(
+                in_zone,
+                popup_open,
+                now_t,
+                &wheel_events,
+                raw_scroll_y,
+                smooth_scroll_y,
+                &mut state.lantern_scroll_accum,
+                &mut state.lantern_page_scroll_until,
+                &mut state.lantern_wheel_suppress_until,
+            );
+            if consume_scroll {
+                ui.ctx().input_mut(|i| {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                });
+            }
+
+            let total_step = click_step + wheel_step;
+            if total_step != 0 {
+                selected = selected.step(total_step);
+                style_changed = true;
             }
 
             if style_changed {
                 state.lantern_preview.reset();
                 actions.push(UiAction::SetLanternStyle(selected));
+                ui.ctx().request_repaint();
             }
         },
     );
+    });
+    maybe_highlight_search_target(ui, p, state, "appearance.lantern", lantern_sc.response.rect);
+}
+
+fn lantern_stepper_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    next: bool,
+    size: egui::Vec2,
+    tooltip: &str,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let (_, rect) = ui.allocate_space(size);
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+    });
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered() || resp.has_focus();
+        let active = resp.is_pointer_button_down_on();
+        let fill = if active {
+            blend(p.surface2, p.accent, 0.20)
+        } else if hovered {
+            blend(p.surface2, p.fg, 0.06)
+        } else {
+            p.surface2
+        };
+        let stroke_col = if hovered { p.accent } else { p.line_soft() };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            fill,
+            Stroke::new(1.0_f32, stroke_col),
+            StrokeKind::Inside,
+        );
+        widgets::draw_icon(
+            ui.painter(),
+            rect.shrink(5.0),
+            if next {
+                widgets::Icon::ChevronRight
+            } else {
+                widgets::Icon::ChevronLeft
+            },
+            p.fg,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_lantern_wheel(
+    in_zone: bool,
+    popup_open: bool,
+    now_t: f64,
+    wheel_events: &[(egui::MouseWheelUnit, egui::Vec2, Modifiers)],
+    raw_scroll_y: f32,
+    smooth_scroll_y: f32,
+    scroll_accum: &mut f32,
+    page_scroll_until: &mut f64,
+    suppress_until: &mut f64,
+) -> (isize, bool) {
+    const GUARD_SECS: f64 = 0.25;
+    const POINT_THRESHOLD: f32 = 24.0;
+
+    if popup_open {
+        *scroll_accum = 0.0;
+        return (0, false);
+    }
+
+    if !in_zone {
+        if raw_scroll_y.abs() > 0.01 {
+            *suppress_until = 0.0;
+            *page_scroll_until = now_t + GUARD_SECS;
+            *scroll_accum = 0.0;
+            return (0, false);
+        }
+        if now_t < *suppress_until {
+            *scroll_accum = 0.0;
+            return (0, true);
+        }
+        if smooth_scroll_y.abs() > 0.5 {
+            *page_scroll_until = now_t + GUARD_SECS;
+        }
+        *scroll_accum = 0.0;
+        return (0, false);
+    }
+
+    if now_t < *page_scroll_until {
+        if raw_scroll_y.abs() > 0.01 || smooth_scroll_y.abs() > 0.5 {
+            *page_scroll_until = now_t + GUARD_SECS;
+        }
+        *scroll_accum = 0.0;
+        return (0, false);
+    }
+
+    let mut step: isize = 0;
+    for &(unit, delta, mods) in wheel_events {
+        if mods.ctrl || mods.mac_cmd || mods.command {
+            continue;
+        }
+        match unit {
+            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                if delta.y < 0.0 {
+                    step += 1;
+                } else if delta.y > 0.0 {
+                    step -= 1;
+                }
+                *scroll_accum = 0.0;
+            }
+            egui::MouseWheelUnit::Point => {
+                *scroll_accum += delta.y;
+                while *scroll_accum <= -POINT_THRESHOLD {
+                    step += 1;
+                    *scroll_accum += POINT_THRESHOLD;
+                }
+                while *scroll_accum >= POINT_THRESHOLD {
+                    step -= 1;
+                    *scroll_accum -= POINT_THRESHOLD;
+                }
+            }
+        }
+    }
+
+    if step != 0 {
+        *suppress_until = now_t + GUARD_SECS;
+    }
+
+    (step, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -4823,26 +7915,24 @@ fn render_prompt_lab(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let avail_w = ui.available_width();
-    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                render_prompt_lab_targets_card(ui, p, view, actions);
-            });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                render_prompt_lab_cloud_card(ui, p, view, state, actions);
-            });
-        });
-    } else {
-        render_prompt_lab_targets_card(ui, p, view, actions);
-        ui.add_space(12.0);
-        render_prompt_lab_cloud_card(ui, p, view, state, actions);
-    }
+    let sc = ui.scope(|ui| {
+        let avail_w = ui.available_width();
+        if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+            workbench_two_col(
+                ui,
+                avail_w,
+                state,
+                actions,
+                |ui, _state, actions| render_prompt_lab_targets_card(ui, p, view, actions),
+                |ui, state, actions| render_prompt_lab_cloud_card(ui, p, view, state, actions),
+            );
+        } else {
+            render_prompt_lab_targets_card(ui, p, view, actions);
+            ui.add_space(12.0);
+            render_prompt_lab_cloud_card(ui, p, view, state, actions);
+        }
+    });
+    maybe_highlight_search_target(ui, p, state, "prompt_lab.main", sc.response.rect);
 }
 
 fn render_prompt_lab_targets_card(
@@ -4887,10 +7977,15 @@ fn render_prompt_lab_targets_card(
             .map(|&prov| (prov, prov.label()))
             .collect();
 
-        setting_row(
+        setting_status_row(
             ui,
             p,
             "Writing AI",
+            if view.settings.prompt_engine == PromptProvider::Local {
+                "Requires a local model."
+            } else {
+                "Sends text to this provider. Charges may apply."
+            },
             Some("Provider that drafts and rewrites prompts in Prompt Lab."),
             |ui| {
                 let mut prov = view.settings.prompt_engine;
@@ -4910,11 +8005,17 @@ fn render_prompt_lab_targets_card(
 
         if view.settings.prompt_engine == PromptProvider::Local {
             ui.add_space(6.0);
+            let default_lbl = if crate::engine::uses_builtin_local_ai(view.settings) {
+                "Use active Built-in local AI"
+            } else {
+                "Use default Ollama model"
+            };
             render_provider_local_model_row(
                 ui,
                 p,
                 "settings_engine_local_model",
                 "Local model for writing",
+                default_lbl,
                 &view.settings.engine_local_model,
                 view.models,
                 |m| actions.push(UiAction::SetEngineLocalModel(m)),
@@ -4949,10 +8050,15 @@ fn render_prompt_lab_targets_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        setting_row(
+        setting_status_row(
             ui,
             p,
             "Checking AI",
+            if view.settings.prompt_judge == PromptProvider::Local {
+                "Requires a local model."
+            } else {
+                "Sends text to this provider. Charges may apply."
+            },
             Some("Provider that scores drafts and highlights gaps."),
             |ui| {
                 let mut prov = view.settings.prompt_judge;
@@ -4972,11 +8078,17 @@ fn render_prompt_lab_targets_card(
 
         if view.settings.prompt_judge == PromptProvider::Local {
             ui.add_space(6.0);
+            let default_lbl = if crate::engine::uses_builtin_local_ai(view.settings) {
+                "Use active Built-in local AI"
+            } else {
+                "Use default Ollama model"
+            };
             render_provider_local_model_row(
                 ui,
                 p,
                 "settings_judge_local_model",
                 "Local model for checking",
+                default_lbl,
                 &view.settings.judge_local_model,
                 view.models,
                 |m| actions.push(UiAction::SetJudgeLocalModel(m)),
@@ -5051,8 +8163,14 @@ fn render_provider_cloud_model_row(
                     actions.push(UiAction::SetClaudeModel(selected));
                     actions.push(UiAction::FlushClaudeModel);
                 }
-                PromptProvider::OpenAi => actions.push(UiAction::SetOpenAiModel(selected)),
-                PromptProvider::Gemini => actions.push(UiAction::SetGeminiModel(selected)),
+                PromptProvider::OpenAi => {
+                    actions.push(UiAction::SetOpenAiModel(selected));
+                    actions.push(UiAction::FlushOpenAiModel);
+                }
+                PromptProvider::Gemini => {
+                    actions.push(UiAction::SetGeminiModel(selected));
+                    actions.push(UiAction::FlushGeminiModel);
+                }
                 PromptProvider::Local => {}
             }
         }
@@ -5127,8 +8245,14 @@ fn render_cloud_model_selector(
                         actions.push(UiAction::SetClaudeModel(val));
                         actions.push(UiAction::FlushClaudeModel);
                     }
-                    PromptProvider::OpenAi => actions.push(UiAction::SetOpenAiModel(val)),
-                    PromptProvider::Gemini => actions.push(UiAction::SetGeminiModel(val)),
+                    PromptProvider::OpenAi => {
+                        actions.push(UiAction::SetOpenAiModel(val));
+                        actions.push(UiAction::FlushOpenAiModel);
+                    }
+                    PromptProvider::Gemini => {
+                        actions.push(UiAction::SetGeminiModel(val));
+                        actions.push(UiAction::FlushGeminiModel);
+                    }
                     PromptProvider::Local => {}
                 }
             }
@@ -5175,8 +8299,13 @@ fn render_cloud_model_selector(
                         PromptProvider::Local => {}
                     }
                 }
-                if resp.lost_focus() && provider == PromptProvider::Anthropic {
-                    actions.push(UiAction::FlushClaudeModel);
+                if resp.lost_focus() {
+                    match provider {
+                        PromptProvider::Anthropic => actions.push(UiAction::FlushClaudeModel),
+                        PromptProvider::OpenAi => actions.push(UiAction::FlushOpenAiModel),
+                        PromptProvider::Gemini => actions.push(UiAction::FlushGeminiModel),
+                        PromptProvider::Local => {}
+                    }
                 }
                 let still_focused = resp.has_focus();
                 ui.ctx()
@@ -5198,16 +8327,28 @@ fn render_prompt_lab_cloud_card(
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Paid cloud APIs", None, false, |ui| {
+        let cloud_top = ui.cursor().min;
         let mut cloud = view.settings.cloud_enabled;
         if setting_toggle_row(
             ui,
             p,
             "Allow paid cloud APIs",
-            Some("Allow Anthropic, OpenAI, and Gemini cloud requests when selected in Prompt Lab or Screen Assistant."),
+            Some("Allow Anthropic, OpenAI, Gemini, and ElevenLabs cloud requests when selected in Prompt Lab, Screen Assistant / spoken voice, or cloud cleanup."),
             &mut cloud,
         ) {
             actions.push(UiAction::SetCloudEnabled(cloud));
         }
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new("Applies to Anthropic, OpenAI, Gemini, and ElevenLabs when selected in Prompt Lab, Screen Assistant / spoken voice, or cloud cleanup.")
+                    .size(11.5)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
+        let cloud_rect = egui::Rect::from_min_max(cloud_top, pos2(ui.max_rect().right(), ui.cursor().top()));
+        maybe_highlight_search_target(ui, p, state, "prompt_lab.cloud", cloud_rect);
         if !cloud
             && (view.settings.prompt_engine != PromptProvider::Local
                 || view.settings.prompt_judge != PromptProvider::Local)
@@ -5307,6 +8448,7 @@ fn render_provider_local_model_row(
     p: &Palette,
     id: &str,
     label: &str,
+    default_label: &str,
     current: &str,
     models: &[String],
     mut on_change: impl FnMut(String),
@@ -5314,14 +8456,14 @@ fn render_provider_local_model_row(
     setting_row(ui, p, label, None, |ui| {
         let mut selected = current.to_owned();
         let display = if selected.is_empty() {
-            "Use default Ollama model".to_owned()
+            default_label.to_owned()
         } else {
             selected.clone()
         };
         let mut changed = false;
-        widgets::bounded_combo(ui, id, &display, Some(&display), 190.0, |ui| {
+        widgets::bounded_combo(ui, id, &display, Some(&display), 230.0, |ui| {
             if ui
-                .selectable_value(&mut selected, String::new(), "Use default Ollama model")
+                .selectable_value(&mut selected, String::new(), default_label)
                 .changed()
             {
                 changed = true;
@@ -5359,36 +8501,40 @@ fn render_system(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let avail_w = ui.available_width();
-    if avail_w >= WORKBENCH_TWO_COL_MIN_W {
-        let gap = 14.0_f32;
-        let col_w = ((avail_w - gap) * 0.5).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_system_updates_card(ui, p, view, actions);
-                ui.add_space(12.0);
-                render_system_maintenance_card(ui, p, state, actions);
-            });
-            ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(col_w);
-                ui.set_max_width(col_w);
-                render_system_shortcuts_card(ui, p, view);
-                ui.add_space(12.0);
-                render_system_diagnostics_card(ui, p, state, actions);
-            });
-        });
-    } else {
-        render_system_updates_card(ui, p, view, actions);
-        ui.add_space(12.0);
-        render_system_shortcuts_card(ui, p, view);
-        ui.add_space(12.0);
-        render_system_maintenance_card(ui, p, state, actions);
-        ui.add_space(12.0);
-        render_system_diagnostics_card(ui, p, state, actions);
-    }
+    let sc = ui.scope(|ui| {
+        let avail_w = ui.available_width();
+        if avail_w >= WORKBENCH_TWO_COL_MIN_W {
+            workbench_two_col(
+                ui,
+                avail_w,
+                state,
+                actions,
+                |ui, state, actions| {
+                    render_system_updates_card(ui, p, view, actions);
+                    ui.add_space(12.0);
+                    render_system_maintenance_card(ui, p, view, state, actions);
+                },
+                |ui, state, actions| {
+                    render_system_shortcuts_card(ui, p, view);
+                    #[cfg(windows)]
+                    render_codex_live_setup(ui, p, view, actions);
+                    ui.add_space(12.0);
+                    render_system_diagnostics_card(ui, p, view.settings.dictation_only, state, actions);
+                },
+            );
+        } else {
+            render_system_updates_card(ui, p, view, actions);
+            ui.add_space(12.0);
+            render_system_shortcuts_card(ui, p, view);
+            #[cfg(windows)]
+            render_codex_live_setup(ui, p, view, actions);
+            ui.add_space(12.0);
+            render_system_maintenance_card(ui, p, view, state, actions);
+            ui.add_space(12.0);
+            render_system_diagnostics_card(ui, p, view.settings.dictation_only, state, actions);
+        }
+    });
+    maybe_highlight_search_target(ui, p, state, "system.main", sc.response.rect);
 }
 
 fn render_system_updates_card(
@@ -5404,7 +8550,7 @@ fn render_system_updates_card(
         let (status_title, status_sub, is_err) = match &view.update_status.phase {
             UpdatePhase::Idle => (
                 "Signed updates via GitHub Releases".to_owned(),
-                String::new(),
+                "Checking needs internet access. Updates reuse your installed speech models offline instead of downloading them again.".to_owned(),
                 false,
             ),
             UpdatePhase::Checking => (
@@ -5444,18 +8590,35 @@ fn render_system_updates_card(
             }
             UpdatePhase::ReadyToApply { update, .. } => (
                 format!("Ready to install Draftr v{}", update.version),
-                "Verified and staged. Waiting for active work to finish before restarting.".to_owned(),
+                view.update_status
+                    .restart_block_reason
+                    .map(|reason| format!("Verified and staged. Waiting to restart: {reason}"))
+                    .unwrap_or_else(|| {
+                        "Verified and staged. Waiting for active work to finish before restarting."
+                            .to_owned()
+                    }),
                 false,
             ),
             UpdatePhase::Error(err) => ("Update failed".to_owned(), err.clone(), true),
         };
 
+        let update_top = ui.cursor().min;
+        let update_help = if cfg!(target_os = "macos") {
+            "Checks GitHub Releases for newer macOS versions."
+        } else {
+            "Checks verify an Ed25519 signature and SHA-256 hash before replacing Draftr."
+        };
+        let update_cta = if cfg!(target_os = "macos") {
+            "Open Releases"
+        } else {
+            "Update & restart"
+        };
         setting_status_row(
             ui,
             p,
             &status_title,
             &status_sub,
-            Some("Checks verify an Ed25519 signature and SHA-256 hash before replacing Draftr."),
+            Some(update_help),
             |ui| match &view.update_status.phase {
                 UpdatePhase::Checking => {
                     widgets::secondary_btn(ui, p, "Checking…", false);
@@ -5463,7 +8626,7 @@ fn render_system_updates_card(
                 UpdatePhase::Available(_) => {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if widgets::primary_btn(ui, p, "Update & restart", true).clicked() {
+                        if widgets::primary_btn(ui, p, update_cta, true).clicked() {
                             actions.push(UiAction::InstallAppUpdate);
                         }
                         if widgets::ghost_btn(ui, p, "Recheck", true).clicked() {
@@ -5498,6 +8661,8 @@ fn render_system_updates_card(
                 }
             },
         );
+        view.tour_registry.track_rect("settings.updates", ui,
+            egui::Rect::from_min_max(update_top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
         if is_err {
             ui.add_space(2.0);
             ui.label(
@@ -5524,6 +8689,13 @@ fn render_system_updates_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
+        let library = widgets::secondary_btn(ui, p, "Update library", true)
+            .on_hover_text("Replay highlights and guided tours from earlier versions.");
+        view.tour_registry.track("settings.update_library", &library);
+        if library.clicked() {
+            actions.push(UiAction::OpenUpdateLibrary);
+        }
+        ui.add_space(8.0);
         let mut auto_check = view.settings.auto_check_updates;
         if setting_toggle_row(
             ui,
@@ -5538,34 +8710,54 @@ fn render_system_updates_card(
 }
 
 fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
-    widgets::frame_titled(ui, p, "Keyboard shortcuts", None, false, |ui| {
+    let card = ui.scope(|ui| widgets::frame_titled(ui, p, "Keyboard shortcuts", None, false, |ui| {
         let dictation_key = if view.hotkey_display.is_empty() {
             "Right Ctrl"
         } else {
             view.hotkey_display
         };
+        let clean_key = view
+            .settings
+            .clean_hotkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(winput::hotkey_label);
         let cmd_key = view
             .settings
             .command_hotkey
             .map_or("Off", Hotkey::label);
+        let asst_key = view
+            .settings
+            .assistant_hotkey
+            .map_or("Off", Hotkey::label);
 
-        let rows: Vec<(&str, &str)> = if view.settings.dictation_only {
+        let mut rows: Vec<(String, &'static str)> = if view.settings.dictation_only {
             vec![
-                (dictation_key, "Start or finish dictation"),
-                ("Esc", "Cancel active recording"),
-                ("Ctrl+1 to Ctrl+3", "Switch between pages"),
-                ("Ctrl+K", "Open command palette"),
+                (dictation_key.to_owned(), "Start or finish dictation"),
+                ("Esc".to_owned(), "Cancel active recording"),
+                ("Ctrl+1 to Ctrl+3".to_owned(), "Switch between pages"),
+                ("Ctrl+F".to_owned(), "Focus search"),
+                ("Ctrl+K".to_owned(), "Open command palette"),
             ]
         } else {
             vec![
-                (dictation_key, "Start or finish dictation"),
-                (cmd_key, "Command Mode (edit highlighted text)"),
-                ("Esc", "Cancel active recording"),
-                ("Ctrl+1 to Ctrl+5", "Switch between pages"),
-                ("Ctrl+K", "Open command palette"),
-                ("Ctrl+Enter", "Paste active Prompt Lab draft"),
+                (dictation_key.to_owned(), "Start or finish dictation"),
+                (cmd_key.to_owned(), "Command Mode (edit highlighted text)"),
+                (asst_key.to_owned(), "Screen Assistant (capture & ask once)"),
+                ("Esc".to_owned(), "Cancel active recording"),
+                ("Ctrl+1 to Ctrl+5".to_owned(), "Dictate, Prompt Lab, Meetings, Scratchpad, My Tasks"),
+                ("Ctrl+6 / Ctrl+7".to_owned(), "Insights / Rewrite text"),
+                ("Ctrl+8 / Ctrl+9".to_owned(), "Dictionary & Snippets / Writing preferences"),
+                ("Ctrl+F".to_owned(), "Focus search"),
+                ("Ctrl+K".to_owned(), "Open command palette"),
+                ("Ctrl+Enter".to_owned(), "Check or refine active Prompt Lab draft"),
+                ("Ctrl+Shift+Enter".to_owned(), "Paste active Prompt Lab draft"),
             ]
         };
+        if let Some(clean_lbl) = clean_key {
+            rows.insert(1, (clean_lbl, "Dictate, Clean & Paste (local AI)"));
+        }
 
         for (idx, (key_lbl, desc)) in rows.iter().enumerate() {
             if idx > 0 {
@@ -5577,35 +8769,139 @@ fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
                 ui.add(egui::Label::new(RichText::new(*desc).size(13.0).color(p.muted)).wrap());
             });
         }
+    }));
+    view.tour_registry.track("settings.system_shortcuts", &card.response);
+}
+
+#[cfg(windows)]
+fn render_codex_live_setup(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    use crate::live_editor::SetupStatus;
+
+    let status = crate::live_editor::setup_status();
+    ui.add_space(12.0);
+    let configured = [
+        view.settings.registered_hotkey.as_deref(),
+        view.settings.clean_hotkey.as_deref(),
+    ].into_iter().flatten().any(|key| {
+        crate::winput::registered_keyboard_shortcut(key).is_some()
     });
+    let idle = view.snap.phase == crate::engine::Phase::Idle && view.stacked_in_flight == 0;
+    let setup = ui.scope(|ui| widgets::frame_titled(ui, p, "Live dictation in text fields", None, false, |ui| {
+        match status {
+            SetupStatus::Busy => {
+                ui.label("Waiting for Windows input setup.");
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            }
+            SetupStatus::Ready { installed, failed } => {
+                let (button, instructions) = if installed {
+                    ("Remove setup", "Choose Draftr Live Dictation with Windows + Space, then use either dictation shortcut in a supported text field.")
+                } else if !configured {
+                    ("Set up", "Choose a keyboard combination for either dictation shortcut first.")
+                } else {
+                    ("Set up", "Shows words as you speak in supported text fields. Your cleanup shortcut also revises the text there.")
+                };
+                setting_row(ui, p, instructions, None, |ui| {
+                    if widgets::secondary_btn(ui, p, button, idle && (configured || installed)).clicked() {
+                        actions.push(UiAction::RequestCodexLiveSetup(!installed));
+                    }
+                });
+                if failed {
+                    ui.label("Windows input setup didn’t finish. You can try again.");
+                }
+            }
+            SetupStatus::Unavailable => {
+                ui.label("Windows setup files are missing. Use the complete Draftr Windows download to enable live typing.");
+            }
+        }
+    }));
+    view.tour_registry.track("settings.live_setup", &setup.response);
+    if status == SetupStatus::Unavailable {
+        view.tour_registry.register("settings.setup_missing", setup.response.rect);
+    } else if matches!(status, SetupStatus::Ready { installed: false, .. }) && !configured {
+        view.tour_registry.register("settings.needs_keys", setup.response.rect);
+    }
 }
 
 fn render_system_maintenance_card(
     ui: &mut Ui,
     p: &Palette,
+    view: &UiView<'_>,
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(ui, p, "Saved files & maintenance", None, false, |ui| {
-        setting_row(
+        if !view.settings.dictation_only {
+            setting_row(
+                ui,
+                p,
+                "Clear drafts & recovery",
+                Some("Removes current and archived drafts and all recovery text, including temporary items in Kept."),
+                |ui| {
+                    if state.confirm_clear_drafts {
+                        if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                            state.confirm_clear_drafts = false;
+                        }
+                        if widgets::danger_btn(ui, p, "Confirm clear", true).clicked() {
+                            state.confirm_clear_drafts = false;
+                            actions.push(UiAction::ClearDrafts);
+                        }
+                    } else if widgets::secondary_btn(ui, p, "Clear drafts & recovery", true)
+                        .clicked()
+                    {
+                        state.confirm_clear_drafts = true;
+                    }
+                },
+            );
+
+            ui.add_space(8.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+        }
+
+        let history_busy = view.snap.phase != crate::engine::Phase::Idle
+            || view.stacked_in_flight > 0
+            || view.file_import.active;
+        let can_clear_history = !view.history.is_empty() && !history_busy;
+        if !can_clear_history {
+            state.confirm_clear_history = false;
+        }
+        let history_top = ui.cursor().min;
+        setting_status_row(
             ui,
             p,
-            "Clear drafts & recovery",
-            Some("Removes saved Prompt Lab drafts, archived drafts, and recovery snapshots."),
+            "Clear dictation history",
+            "Removes all history entries and cached Voice Profile stats.",
+            Some("This also clears cached app icons. Saved drafts and notes stay in place."),
             |ui| {
-                if state.confirm_clear_drafts {
+                if state.confirm_clear_history {
                     if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
-                        state.confirm_clear_drafts = false;
+                        state.confirm_clear_history = false;
                     }
-                    if widgets::danger_btn(ui, p, "Confirm clear", true).clicked() {
-                        state.confirm_clear_drafts = false;
-                        actions.push(UiAction::ClearDrafts);
+                    if widgets::danger_btn(ui, p, "Confirm clear history", can_clear_history)
+                        .clicked()
+                    {
+                        state.confirm_clear_history = false;
+                        actions.push(UiAction::ClearHistory);
                     }
-                } else if widgets::secondary_btn(ui, p, "Clear drafts & recovery", true).clicked() {
-                    state.confirm_clear_drafts = true;
+                } else if widgets::secondary_btn(
+                    ui,
+                    p,
+                    "Clear dictation history",
+                    can_clear_history,
+                )
+                .clicked()
+                {
+                    state.confirm_clear_history = true;
                 }
             },
         );
+        let history_rect = egui::Rect::from_min_max(history_top, pos2(ui.max_rect().right(), ui.cursor().top()));
+        maybe_highlight_search_target(ui, p, state, "system.history", history_rect);
 
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
@@ -5636,6 +8932,7 @@ fn render_system_maintenance_card(
 fn render_system_diagnostics_card(
     ui: &mut Ui,
     p: &Palette,
+    dictation_only: bool,
     state: &SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
@@ -5676,6 +8973,9 @@ fn render_system_diagnostics_card(
             if widgets::secondary_btn(ui, p, "Copy diagnostics", true).clicked() {
                 actions.push(UiAction::CopyDiagnosticsReport);
             }
+            if !dictation_only && widgets::secondary_btn(ui, p, "Leave a comment", true).clicked() {
+                actions.push(UiAction::FocusHelpFeedback);
+            }
             if widgets::secondary_btn(ui, p, "Report a bug", true).clicked() {
                 actions.push(UiAction::OpenBugReport);
             }
@@ -5710,8 +9010,21 @@ pub fn render_hotkey_modal(
     actions: &mut Vec<UiAction>,
 ) {
     if !state.open {
+        let was_open = ctx.data(|d| d.get_temp::<bool>(Id::new("hotkey_modal_was_open")).unwrap_or(false));
+        if was_open {
+            let opener = ctx.data_mut(|d| {
+                d.insert_temp(Id::new("hotkey_modal_was_open"), false);
+                let id = d.get_temp::<Id>(Id::new("hotkey_modal_opener_id"));
+                d.remove::<Id>(Id::new("hotkey_modal_opener_id"));
+                id
+            });
+            if let Some(id) = opener {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
         return;
     }
+    ctx.data_mut(|d| d.insert_temp(Id::new("hotkey_modal_was_open"), true));
 
     // Live keyboard combo capture while listening
     let mut esc_pressed = false;
@@ -5762,12 +9075,20 @@ pub fn render_hotkey_modal(
             }
         });
 
-    let modal_w = (screen.width() - 48.0).clamp(320.0, 440.0);
-    egui::Window::new("Change dictation hotkey")
+    let modal_w = (screen.width() - 64.0).clamp(236.0, 440.0);
+    let modal_max_h = (screen.height() - 24.0).max(240.0);
+    let modal_scroll_h = (screen.height() - 280.0).clamp(76.0, 320.0);
+    let modal_title = match state.target {
+        crate::settings_bridge::HotkeySlot::CleanDictation => "Change Dictate, Clean & Paste hotkey",
+        _ => "Change Dictate & Paste hotkey",
+    };
+    egui::Window::new(modal_title)
         .id(Id::new("hotkey_picker_modal"))
         .order(Order::Foreground)
         .collapsible(false)
         .resizable(false)
+        .default_height((screen.height() - 48.0).clamp(260.0, 560.0))
+        .max_height(modal_max_h)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .frame(
             Frame::default()
@@ -5777,6 +9098,7 @@ pub fn render_hotkey_modal(
                 .inner_margin(Margin::symmetric(18, 16)),
         )
         .show(ctx, |ui| {
+            ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
             ui.set_width(modal_w);
 
             ui.label(
@@ -5849,25 +9171,40 @@ pub fn render_hotkey_modal(
                     "clear" => p.green,
                     _ => p.muted,
                 };
+                let banner_fill = blend(p.surface, warn_col, 0.14);
+                let banner_fg = Palette::ensure_text_aa(warn_col, banner_fill, p.fg);
                 Frame::default()
-                    .fill(blend(p.surface, warn_col, 0.14))
+                    .fill(banner_fill)
                     .stroke(Stroke::new(1.0_f32, warn_col.gamma_multiply(0.6)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(&state.warning_message).size(12.5).color(warn_col));
+                        ui.label(RichText::new(&state.warning_message).size(12.5).color(banner_fg));
+                        if state.warning_level == "warning" {
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut state.warning_acknowledged,
+                                RichText::new("I understand — override this shortcut anyway")
+                                    .size(12.0)
+                                    .color(p.fg),
+                            );
+                        }
                     });
             }
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical()
+                .id_salt("hotkey_modal_scroll")
+                .max_height(modal_scroll_h)
+                .show(ui, |ui| {
             section_overline(ui, p, "Quick presets");
             ui.add_space(6.0);
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 for &hk in Hotkey::platform_all() {
-                    let id = hotkey_preset_id(hk);
+                    let id = crate::settings_bridge::hotkey_id(hk);
                     let selected = state.captured_value == id;
                     let fill = if selected {
                         blend(p.surface, p.accent, 0.2)
@@ -5957,15 +9294,22 @@ pub fn render_hotkey_modal(
                     actions.push(UiAction::HotkeyModalBeginController);
                 }
             });
+            });
 
             ui.add_space(12.0);
             widgets::hline(ui, p);
             ui.add_space(10.0);
 
             ui.horizontal(|ui| {
+                if state.target == crate::settings_bridge::HotkeySlot::CleanDictation && state.can_clear {
+                    if widgets::danger_btn(ui, p, "Clear shortcut", true).clicked() {
+                        actions.push(UiAction::HotkeyModalClear);
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_apply =
-                        !state.captured_value.is_empty() && state.warning_level != "blocked";
+                    let can_apply = !state.captured_value.is_empty()
+                        && state.warning_level != "blocked"
+                        && (state.warning_level != "warning" || state.warning_acknowledged);
                     if widgets::primary_btn(ui, p, "Use hotkey", can_apply).clicked() {
                         actions.push(UiAction::HotkeyModalApply(state.captured_value.clone()));
                     }
@@ -5976,10 +9320,6 @@ pub fn render_hotkey_modal(
                 });
             });
         });
-}
-
-fn hotkey_preset_id(hotkey: Hotkey) -> &'static str {
-    crate::settings_bridge::hotkey_id(hotkey)
 }
 
 fn egui_key_to_hotkey_value(key: Key, modifiers: Modifiers) -> Option<String> {
@@ -6120,8 +9460,91 @@ pub(crate) fn is_ollama_model_installed(models: &[String], id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_tone::TonePreset;
     use crate::storage::Settings;
-    use crate::ui::ModelStatusSnapshot;
+    use crate::ui::{ModelStatusSnapshot, StyleUiState, ToneComparisonUiState, ToneRuleSource};
+
+    #[test]
+    fn tone_comparison_input_generates_only_for_valid_text_and_can_cancel() {
+        fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, label)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "brand", "serif"] {
+            fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts.clone());
+        let palette = ThemeId::CadSlate.palette();
+        let settings = Settings::default();
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let frame = |state: &mut StyleUiState, events| {
+            let mut actions = Vec::new();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            personalize::render_style_tone_and_preferences(
+                                ui,
+                                &palette,
+                                &view,
+                                state,
+                                &mut actions,
+                            );
+                        });
+                    });
+                },
+            );
+            (output, actions)
+        };
+        let click = |state: &mut StyleUiState, label| {
+            let (output, _) = frame(state, Vec::new());
+            let point = output.shapes.iter().find_map(|shape| text_position(&shape.shape, label))
+                .expect("comparison button must be visible");
+            let mouse_button = |pressed| Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = frame(state, vec![Event::PointerMoved(point), mouse_button(true)]);
+            frame(state, vec![mouse_button(false)]).1
+        };
+        let mut state = StyleUiState {
+            tone_comparison: ToneComparisonUiState {
+                open: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(click(&mut state, "Generate all five").is_empty());
+        assert!(matches!(&click(&mut state, "Use test sample")[..], [UiAction::CancelToneComparison]));
+        let source = state.tone_comparison.source.clone();
+        assert!(!source.is_empty());
+        assert!(matches!(&click(&mut state, "Generate all five")[..],
+            [UiAction::StartToneComparison { source: value }] if value == &source));
+        state.tone_comparison.running = true;
+        state.tone_comparison.rows[0] = Some(Err("Preview failed".into()));
+        assert!(matches!(&click(&mut state, "Cancel")[..], [UiAction::CancelToneComparison]));
+        assert_eq!(state.tone_comparison.source, source);
+        assert!(!state.tone_comparison.running && state.tone_comparison.rows.iter().all(Option::is_none));
+    }
 
     #[test]
     fn ollama_model_installed_matches_exact_and_latest_tag() {
@@ -6144,7 +9567,7 @@ mod tests {
         for fam in ["semibold", "humanist", "serif"] {
             fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::WarmCharcoal.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
@@ -6155,74 +9578,10 @@ mod tests {
             local_model: "qwen3.5:4b".into(),
             ..Settings::default()
         };
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let view = UiView {
-            page: crate::app::Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
             models: &models,
             ollama_available: true,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &crate::ui::test_stores().dictionary,
-            folders: &crate::ui::test_stores().folders,
-            scratchpad: &crate::ui::test_stores().scratchpad,
-            tasks_store: &crate::ui::test_stores().tasks_store,
-            unified_tasks: &crate::ui::test_stores().unified_tasks,
-            transforms: &crate::ui::test_stores().transforms,
-            transform_run: &crate::ui::test_stores().transform_run,
-            style_profile: &crate::ui::test_stores().style_profile,
-            insights_report: &crate::ui::test_stores().insights_report,
-            voice_profile: &crate::ui::test_stores().voice_profile,
-            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
-            meeting_templates: &crate::ui::test_stores().meeting_templates,
-            meeting_skills: &crate::ui::test_stores().meeting_skills,
-            meeting_qa: &crate::ui::test_stores().meeting_qa,
-            local_llm_status: &crate::ui::test_stores().local_llm_status,
-            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
-            vibe_stats: &crate::ui::test_stores().vibe_stats,
-            active_call: None,
-            tour_registry: &crate::ui::test_stores().tour_registry,
-            checklist: &crate::ui::test_stores().checklist,
-            mic_quiz: &crate::ui::test_stores().mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
         };
 
         let mut ui_state = SettingsUiState {
@@ -6339,7 +9698,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::WarmCharcoal.palette();
         let settings = crate::storage::Settings {
@@ -6348,74 +9707,10 @@ mod tests {
             cloud_enabled: true,
             ..Default::default()
         };
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let view = UiView {
-            page: crate::app::Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
             ollama_available: true,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
             elevenlabs_key_present: true,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &crate::ui::test_stores().dictionary,
-            folders: &crate::ui::test_stores().folders,
-            scratchpad: &crate::ui::test_stores().scratchpad,
-            tasks_store: &crate::ui::test_stores().tasks_store,
-            unified_tasks: &crate::ui::test_stores().unified_tasks,
-            transforms: &crate::ui::test_stores().transforms,
-            transform_run: &crate::ui::test_stores().transform_run,
-            style_profile: &crate::ui::test_stores().style_profile,
-            insights_report: &crate::ui::test_stores().insights_report,
-            voice_profile: &crate::ui::test_stores().voice_profile,
-            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
-            meeting_templates: &crate::ui::test_stores().meeting_templates,
-            meeting_skills: &crate::ui::test_stores().meeting_skills,
-            meeting_qa: &crate::ui::test_stores().meeting_qa,
-            local_llm_status: &crate::ui::test_stores().local_llm_status,
-            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
-            vibe_stats: &crate::ui::test_stores().vibe_stats,
-            active_call: None,
-            tour_registry: &crate::ui::test_stores().tour_registry,
-            checklist: &crate::ui::test_stores().checklist,
-            mic_quiz: &crate::ui::test_stores().mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
         };
         fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
             match shape {
@@ -6425,7 +9720,54 @@ mod tests {
             }
         }
         let mut ui_state = SettingsUiState::default();
-        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
+        for theme in ThemeId::ALL {
+            let mut state = SettingsUiState { screen_assistant_open: true, ..Default::default() };
+            let rendered = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_general(ui, &theme.palette(), &view, &mut state, &mut Vec::new());
+                    });
+                },
+            );
+            let mut labels = Vec::new();
+            for item in &rendered.shapes {
+                collect(&item.shape, &mut labels);
+            }
+            assert!(labels.iter().any(|s| s == "Hide reply after"), "{theme:?}");
+            assert!(labels.iter().any(|s| s == "2 seconds"), "{theme:?}");
+        }
+        // Summary card shows Screen Assistant & Configure when collapsed; drill-down shows full controls.
+        for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
+            ui_state.screen_assistant_open = false;
+            let mut sum_actions = Vec::new();
+            let sum_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general(ui, &p, &view, &mut ui_state, &mut sum_actions);
+                        });
+                    });
+                },
+            );
+            let mut sum_texts = Vec::new();
+            for c in &sum_out.shapes {
+                collect(&c.shape, &mut sum_texts);
+            }
+            let sum_joined = sum_texts.join("\n");
+            assert!(sum_joined.contains("Screen Assistant"));
+            assert!(sum_joined.contains("Configure"));
+            assert!(sum_joined.contains("Active window"));
+            assert!(sum_joined.contains(settings.assistant_provider.label()));
+
+            ui_state.screen_assistant_open = true;
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -6446,6 +9788,7 @@ mod tests {
             }
             let joined = texts.join("\n");
             assert!(joined.contains("Screen Assistant"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Hide reply after"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Capture scope"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Assistant engine"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("ELEVENLABS_API_KEY ready"), "w={w} h={h} got:\n{joined}");
@@ -6461,7 +9804,7 @@ mod tests {
             settings: &win_settings,
             ..view
         };
-        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
+        for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -6486,6 +9829,250 @@ mod tests {
             assert!(joined.contains("Preview"), "w={w} h={h} got:\n{joined}");
         }
 
+        // Also verify Zonos (local on-demand) renders cleanly in Desktop & Compact across stopped/ready/running/external states.
+        let zonos_settings = Settings {
+            assistant_use_elevenlabs: false,
+            assistant_use_zonos: true,
+            assistant_zonos_voice: "Savannah_en-American_F_1".into(),
+            assistant_zonos_style: ZonosVoiceStyle::Upbeat,
+            assistant_zonos_speed: 1.15,
+            ..settings.clone()
+        };
+        let zonos_view = UiView {
+            settings: &zonos_settings,
+            ..view
+        };
+        let mut zonos_state = SettingsUiState {
+            screen_assistant_open: true,
+            zonos_supervisor_status: crate::zonos::ZonosSupervisorStatus {
+                runtime_installed: true,
+                models_installed: true,
+                running: false,
+                cpu_fallback: false,
+                in_flight: 0,
+                idle_unload_secs: 180,
+                voice_label: None,
+                last_error: None,
+            },
+            zonos_local_voices: vec![
+                crate::zonos::ZonosVoiceOption {
+                    key: "AmericanFemale".into(),
+                    label: "American Female".into(),
+                },
+                crate::zonos::ZonosVoiceOption {
+                    key: "Savannah_en-American_F_1".into(),
+                    label: "Savannah (American · F)".into(),
+                },
+            ],
+            ..SettingsUiState::default()
+        };
+        for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general(ui, &p, &zonos_view, &mut zonos_state, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                collect(&c.shape, &mut texts);
+            }
+            let joined = texts.join("\n");
+            assert!(joined.contains("Zonos (local · on-demand)"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Ready · on-demand (0 MB VRAM)"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Voice"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Savannah (American · F)"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Voice tone"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Upbeat"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Speaking speed"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("1.15x"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Custom local server"), "w={w} h={h} got:\n{joined}");
+        }
+
+        zonos_state.zonos_supervisor_status.running = true;
+        let mut zonos_running_actions = Vec::new();
+        let out_running = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(
+                            ui,
+                            &p,
+                            &zonos_view,
+                            &mut zonos_state,
+                            &mut zonos_running_actions,
+                        );
+                    });
+                });
+            },
+        );
+        let mut running_texts = Vec::new();
+        for c in &out_running.shapes {
+            collect(&c.shape, &mut running_texts);
+        }
+        let joined_running = running_texts.join("\n");
+        assert!(joined_running.contains("Active (GPU · ~1.6 GB VRAM)"), "got:\n{joined_running}");
+        assert!(joined_running.contains("Unload now"), "got:\n{joined_running}");
+
+        // Verify missing-files badge and custom external loopback URL status badge render clearly.
+        zonos_state.zonos_supervisor_status.running = false;
+        zonos_state.zonos_supervisor_status.runtime_installed = false;
+        let mut missing_actions = Vec::new();
+        let out_missing = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(ui, &p, &zonos_view, &mut zonos_state, &mut missing_actions);
+                    });
+                });
+            },
+        );
+        let mut missing_texts = Vec::new();
+        for c in &out_missing.shapes {
+            collect(&c.shape, &mut missing_texts);
+        }
+        let joined_missing = missing_texts.join("\n");
+        assert!(joined_missing.contains("Local Zonos files not found"), "got:\n{joined_missing}");
+        assert!(joined_missing.contains("Refresh"), "got:\n{joined_missing}");
+        assert!(
+            !joined_missing.contains("%LOCALAPPDATA%"),
+            "missing-files state should hide raw env-var paths until expanded, got:\n{joined_missing}"
+        );
+        assert!(
+            joined_missing.contains("Manual setup paths"),
+            "missing-files state should offer expandable Manual setup paths disclosure, got:\n{joined_missing}"
+        );
+        zonos_state.zonos_paths_open = true;
+        let mut expanded_actions = Vec::new();
+        let out_expanded = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(ui, &p, &zonos_view, &mut zonos_state, &mut expanded_actions);
+                    });
+                });
+            },
+        );
+        let mut expanded_texts = Vec::new();
+        for c in &out_expanded.shapes {
+            collect(&c.shape, &mut expanded_texts);
+        }
+        let joined_expanded = expanded_texts.join("\n");
+        assert!(
+            joined_expanded.contains("%LOCALAPPDATA%"),
+            "expanding Manual setup paths must reveal exact install paths, got:\n{joined_expanded}"
+        );
+
+        let mut ext_settings = zonos_settings.clone();
+        ext_settings.assistant_zonos_url = "http://127.0.0.1:1929".into();
+        let ext_view = UiView {
+            settings: &ext_settings,
+            ..view
+        };
+        zonos_state.zonos_url_input = "http://127.0.0.1:1929".into();
+        zonos_state.zonos_status = Some(crate::tts::ZonosStatus {
+            reachable: false,
+            detail: "connection closed while probing Zonos on custom loopback port 1929 before receiving headers".into(),
+            ..Default::default()
+        });
+        let mut ext_actions = Vec::new();
+        let out_ext = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(ui, &p, &ext_view, &mut zonos_state, &mut ext_actions);
+                    });
+                });
+            },
+        );
+        let mut ext_texts = Vec::new();
+        for c in &out_ext.shapes {
+            collect(&c.shape, &mut ext_texts);
+        }
+        let joined_ext = ext_texts.join("\n");
+        assert!(joined_ext.contains("Unavailable — text kept"), "got:\n{joined_ext}");
+        assert!(joined_ext.contains("Check"), "got:\n{joined_ext}");
+        assert!(SettingsSection::General.keywords().contains("zonos"));
+        assert!(SettingsSection::General.keywords().contains("speed"));
+        assert!(SettingsSection::General.keywords().contains("tone"));
+
+        // Verify a missing saved Zonos voice surfaces a fallback indicator instead of silently hiding the mismatch.
+        let missing_voice_settings = Settings {
+            assistant_zonos_voice: "DeletedSpeaker_en-American_F_1".into(),
+            ..zonos_settings.clone()
+        };
+        let missing_voice_view = UiView {
+            settings: &missing_voice_settings,
+            ..view
+        };
+        let mut missing_voice_state = SettingsUiState {
+            screen_assistant_open: true,
+            zonos_supervisor_status: crate::zonos::ZonosSupervisorStatus {
+                runtime_installed: true,
+                models_installed: true,
+                ..Default::default()
+            },
+            zonos_local_voices: zonos_state.zonos_local_voices.clone(),
+            ..SettingsUiState::default()
+        };
+        let mut mv_actions = Vec::new();
+        let out_mv = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(450.0, 1950.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general(
+                            ui,
+                            &p,
+                            &missing_voice_view,
+                            &mut missing_voice_state,
+                            &mut mv_actions,
+                        );
+                    });
+                });
+            },
+        );
+        let mut mv_texts = Vec::new();
+        for c in &out_mv.shapes {
+            collect(&c.shape, &mut mv_texts);
+        }
+        let joined_mv = mv_texts.join("\n");
+        assert!(
+            joined_mv.contains("(missing — using default)"),
+            "got:\n{joined_mv}"
+        );
+        assert!(
+            joined_mv.contains("replies will use the default voice"),
+            "got:\n{joined_mv}"
+        );
+
         // Also verify Gemini Live view shows Live model row, Live voice + Preview, and hides Spoken voice row.
         let mut live_settings = settings.clone();
         live_settings.assistant_provider = PromptProvider::Gemini;
@@ -6495,7 +10082,7 @@ mod tests {
             api_keys_present: (false, false, true),
             ..view
         };
-        for (w, h) in [(900.0, 1200.0), (450.0, 1600.0)] {
+        for (w, h) in [(900.0, 1200.0), (450.0, 1950.0)] {
             let mut actions = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -6515,6 +10102,7 @@ mod tests {
                 collect(&c.shape, &mut texts);
             }
             let joined = texts.join("\n");
+            assert!(joined.contains("live microphone audio"));
             assert!(joined.contains("Gemini Live (Instant voice)"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Live voice"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Live model"), "w={w} h={h} got:\n{joined}");
@@ -6537,18 +10125,62 @@ mod tests {
             "hkcu",
             "vibe coding",
             "call auto detect",
+            "toolbox",
+            "plugins",
+            "skills",
+            "commands",
         ] {
             assert!(
-                section_matches(SettingsSection::Integrations, query),
+                section_matches(SettingsSection::Integrations, query, false),
                 "SettingsSection::Integrations must match search query {query:?}"
             );
         }
-        assert!(section_matches(SettingsSection::VoiceAi, "llama server"));
-        assert!(section_matches(SettingsSection::VoiceAi, "vram unload"));
-        assert!(section_matches(SettingsSection::General, "mouse button"));
-        assert!(section_matches(SettingsSection::General, "stacked messages"));
-        assert!(section_matches(SettingsSection::Appearance, "screen share"));
-        assert!(section_matches(SettingsSection::Appearance, "creator mode"));
+        assert!(section_matches(SettingsSection::VoiceAi, "llama server", false));
+        assert!(section_matches(SettingsSection::VoiceAi, "vram unload", false));
+        for query in ["ai rewording", "keep words", "tighten"] {
+            assert!(section_matches(SettingsSection::VoiceAi, query, false), "{query} full");
+            assert!(section_matches(SettingsSection::VoiceAi, query, true), "{query} dictation_only");
+        }
+        for hidden_query in [
+            "writing preferences",
+            "tone & style",
+            "style",
+            "dictation tone",
+            "compare your own text",
+            "explore five ai rewrites",
+            "generate all five",
+            "presets",
+            "fine-tune",
+            "lowercase first letter",
+            "drop final period",
+            "keep contractions",
+            "filler words",
+            "auto cleanup level",
+            "app exceptions",
+            "auto-match by app",
+            "app tone",
+            "casual",
+            "polished",
+            "technical",
+            "very casual",
+            "excited",
+            "writing samples",
+            "saved samples",
+            "formatting",
+        ] {
+            assert!(
+                section_matches(SettingsSection::VoiceAi, hidden_query, false),
+                "{hidden_query} must match in Full Workspace"
+            );
+            assert!(
+                !section_matches(SettingsSection::VoiceAi, hidden_query, true),
+                "{hidden_query} must NOT match in Dictation Only"
+            );
+        }
+        assert!(section_matches(SettingsSection::General, "mouse button", false));
+        assert!(section_matches(SettingsSection::General, "stacked messages", false));
+        assert!(section_matches(SettingsSection::Appearance, "screen share", false));
+        assert!(!section_matches(SettingsSection::Appearance, "creator mode", false));
     }
 
     #[test]
@@ -6565,7 +10197,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::Obsidian.palette();
         crate::theme::apply(&ctx, &p, 1.0);
@@ -6574,76 +10206,10 @@ mod tests {
             vibe_coding_roots: vec![r"C:\dev\draftr".into()],
             ..Default::default()
         };
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let tour_registry = crate::tour::TourRegistry::new();
-        let stores = crate::ui::test_stores();
         let view = UiView {
-            page: crate::app::Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
-            ollama_available: false,
-            mics: &[],
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
             tour_registry: &tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
         };
 
         fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
@@ -6684,10 +10250,29 @@ mod tests {
             out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
             let joined = texts.join("\n");
             assert!(joined.contains("Voice recognition"));
-            assert!(joined.contains("AI writing cleanup"));
+            assert!(joined.contains("In-app Dictate AI cleanup"));
             assert!(joined.contains("AI model"));
-            assert!(joined.contains("Writing mode"));
-            assert!(joined.contains("Style"));
+            assert!(joined.contains("AI rewording"));
+            assert!(!joined.contains("Writing mode"));
+            assert!(joined.contains("App exceptions"));
+            assert!(
+                tour_registry.rect_of("settings.writing_preferences").is_some(),
+                "Voice & AI must register settings.writing_preferences TourRegistry anchor at {w}x{h}"
+            );
+            assert!(
+                tour_registry.rect_of("style.cards").is_some(),
+                "Voice & AI must register style.cards TourRegistry anchor at {w}x{h}"
+            );
+            let tone_rect = tour_registry.rect_of("settings.dictation_tone").expect("dictation tone module");
+            assert!(tone_rect.width() <= w, "dictation tone must fit available width");
+            assert!(tone_rect.height() > 180.0, "Proof sheet and level control must render at {w}: {tone_rect:?}");
+            if w >= 600.0 {
+                for tone in ["Very casual", "Casual", "Neutral", "Formal", "Excited"] {
+                    assert!(texts.iter().any(|item| item == tone), "missing tone {tone}");
+                }
+            } else {
+                assert!(texts.iter().any(|item| item == "Neutral"), "missing active tone Neutral at {w}");
+            }
 
             ui_state.voice_modal = 2;
             ui_state.voice_ai_tab = 1;
@@ -6761,6 +10346,8 @@ mod tests {
             assert!(joined.contains("Call Auto-Detect"));
             assert!(joined.contains("Vibe Coding (@file & variables)"));
             assert!(joined.contains("Re-index workspaces"));
+            assert!(joined.contains("My Tools & Commands (Toolbox)"));
+            assert!(joined.contains("Create starter"));
         }
 
         // 3. Hotkey modal renders mouse-button quick bindings with non-consuming advisory
@@ -6799,11 +10386,8 @@ mod tests {
 
     #[test]
     fn zoom_slider_is_compact_previews_during_drag_and_commits_on_release() {
-        use crate::engine::{EngineState, FileImportSnapshot, Phase};
-        use crate::storage::{HistoryEntry, Settings};
+        use crate::storage::Settings;
         use crate::theme::{LayoutId, ThemeId};
-        use crate::updater::UpdateSnapshot;
-        use std::collections::VecDeque;
 
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -6823,36 +10407,14 @@ mod tests {
                 .cloned()
                 .unwrap_or_default(),
         );
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::ClassicBlueprint.palette();
-        let mut settings = Settings::default();
-        settings.layout = LayoutId::Sidebar;
-        settings.zoom = 1.0;
-
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
+        let mut settings = Settings {
+            layout: LayoutId::Sidebar,
+            zoom: 1.0,
+            ..Settings::default()
         };
-        let levels = VecDeque::new();
-        let history: Vec<HistoryEntry> = Vec::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let favorites = Vec::new();
-        let vocab_suggestions = Vec::new();
-        let models = Vec::new();
-        let mics = Vec::new();
-        let model_status = crate::ui::ModelStatusSnapshot::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = crate::ui::test_stores();
 
         let mut ui_state = SettingsUiState {
             section: SettingsSection::Appearance,
@@ -6900,58 +10462,7 @@ mod tests {
                                     settings: &Settings,
                                     events: Vec<Event>,
                                     actions: &mut Vec<UiAction>| {
-            let view = UiView {
-                page: crate::app::Page::Settings,
-                settings,
-                snap: &snap,
-                levels: &levels,
-                history: &history,
-                history_stats: &history_stats,
-                favorites: &favorites,
-                vocab_suggestions: &vocab_suggestions,
-                models: &models,
-                ollama_available: false,
-                mics: &mics,
-                model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
-                hotkey_display: "Right Ctrl",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
-                time_secs: 0.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
-                tour_registry: &stores.tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
-            };
+            let view = crate::ui::make_test_view(crate::app::Page::Settings, settings);
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 1600.0))),
@@ -7114,7 +10625,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
@@ -7135,7 +10646,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        render_system_diagnostics_card(ui, &p, &state, &mut actions);
+                        render_system_diagnostics_card(ui, &p, false, &state, &mut actions);
                     });
                 },
             );
@@ -7178,7 +10689,7 @@ mod tests {
         for fam in ["semibold", "humanist", "serif"] {
             fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::CadSlate.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
@@ -7192,20 +10703,6 @@ mod tests {
             }],
             ..Settings::default()
         };
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
         let model_status = ModelStatusSnapshot {
             active_speech_id: PARAKEET_ID.into(),
             parakeet_installed: true,
@@ -7219,61 +10716,19 @@ mod tests {
             benchmark_progress: 0.5,
             ..Default::default()
         };
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
         let stores = crate::ui::test_stores();
+        let mut builtin_status = stores.local_llm_status.clone();
+        builtin_status.runtime_installed = true;
+        let mut builtin_installed_ids = stores.installed_local_llm_ids.clone();
+        builtin_installed_ids.insert("qwen2.5-1.5b".into());
         let tour_registry = crate::tour::TourRegistry::new();
         let view = UiView {
-            page: crate::app::Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
             ollama_available: true,
-            mics: &[],
             model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &stores.local_llm_status,
-            installed_local_llm_ids: &stores.installed_local_llm_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_installed_ids,
             tour_registry: &tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
         };
 
         let mut ui_state = SettingsUiState {
@@ -7283,7 +10738,7 @@ mod tests {
         let mut actions = Vec::new();
         let out = ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 2200.0))),
                 ..Default::default()
             },
             |ctx| {
@@ -7305,29 +10760,36 @@ mod tests {
         }
         let mut texts = Vec::new();
         out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut texts));
-        assert!(texts.iter().any(|(t, _)| t == "GPU memory"));
-        assert!(texts.iter().any(|(t, _)| t.contains("Installing Qwen 2.5 1.5B")));
-        assert!(texts.iter().any(|(t, _)| t.contains("Benchmarking local AI writing models")));
+        let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("GPU memory"));
+        assert!(joined.contains("Installing Qwen 2.5 1.5B"));
+        assert!(joined.contains("Benchmarking local AI writing models"));
+        assert!(joined.contains("App exceptions"));
+        assert!(joined.contains("Auto-match by app"));
+        assert!(joined.contains("Slack"));
+        assert!(joined.contains("Work context · Neutral"));
+        assert!(texts.iter().any(|(t, _)| t == "Neutral"));
 
-        let casual_pos = texts
-            .iter()
-            .find(|(t, _)| t == "Casual")
-            .map(|(_, r)| r.center())
-            .expect("Casual style card must render");
+        // Removing the Slack exception emits DeleteAppToneRule(0).
+        let remove_rect = ctx
+            .read_response(Id::new(("app_tone_remove", 0usize)))
+            .map(|r| r.rect)
+            .expect("App exception remove button must exist");
+        let remove_pos = remove_rect.center();
         for events in [
             vec![
-                Event::PointerMoved(casual_pos),
+                Event::PointerMoved(remove_pos),
                 Event::PointerButton {
-                    pos: casual_pos,
+                    pos: remove_pos,
                     button: egui::PointerButton::Primary,
                     pressed: true,
                     modifiers: Modifiers::NONE,
                 },
             ],
             vec![
-                Event::PointerMoved(casual_pos),
+                Event::PointerMoved(remove_pos),
                 Event::PointerButton {
-                    pos: casual_pos,
+                    pos: remove_pos,
                     button: egui::PointerButton::Primary,
                     pressed: false,
                     modifiers: Modifiers::NONE,
@@ -7337,7 +10799,70 @@ mod tests {
             actions.clear();
             let _ = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 2200.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::DeleteAppToneRule(0))),
+            "Clicking remove icon must emit DeleteAppToneRule(0), got {actions:?}"
+        );
+
+        // Adding a rule inline emits AddAppToneRule with ToneRuleSource::Style.
+        ui_state.style_ui.exception_app_input = "Notion".into();
+        let add_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 2200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                });
+            },
+        );
+        let mut add_texts = Vec::new();
+        add_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut add_texts));
+        let add_pos = add_texts
+            .iter()
+            .find(|(t, _)| t == "Add")
+            .map(|(_, r)| r.center())
+            .expect("Add button must render in App exceptions");
+        for events in [
+            vec![
+                Event::PointerMoved(add_pos),
+                Event::PointerButton {
+                    pos: add_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![
+                Event::PointerMoved(add_pos),
+                Event::PointerButton {
+                    pos: add_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 2200.0))),
                     events,
                     ..Default::default()
                 },
@@ -7353,16 +10878,18 @@ mod tests {
         assert!(
             actions.iter().any(|a| matches!(
                 a,
-                UiAction::UpdateAppToneRule {
-                    index: 0,
-                    tone: TonePreset::Casual
-                }
+                UiAction::AddAppToneRule {
+                    app,
+                    tone: TonePreset::Default,
+                    source: ToneRuleSource::Style,
+                } if app == "Notion"
             )),
-            "Clicking Casual style card must emit UpdateAppToneRule, got {actions:?}"
+            "Clicking Add must emit AddAppToneRule with ToneRuleSource::Style, got {actions:?}"
         );
+        ui_state.style_ui.exception_app_input.clear();
 
-        // Verify all 3 modals fit inside 480x760 Compact as well as wide viewports.
-        for modal in [1u8, 2, 3] {
+        // Verify modals 1 and 2 fit inside 480x760 Compact as well as wide viewports.
+        for modal in [1u8, 2] {
             ui_state.voice_modal = modal;
             for (w, h) in [(900.0_f32, 1200.0_f32), (480.0_f32, 760.0_f32)] {
                 let mut modal_out = egui::FullOutput::default();
@@ -7387,7 +10914,7 @@ mod tests {
                     "Modal {modal} must render visible Done button at {w}x{h}"
                 );
                 for (lbl, rect) in &m_texts {
-                    if lbl == "Done" || lbl == "Voice recognition model" || lbl == "AI writing model & benchmarks" || lbl == "Add an app style rule" {
+                    if lbl == "Done" || lbl == "Voice recognition model" || lbl == "AI writing model & benchmarks" {
                         assert!(
                             rect.left() >= -1.0
                                 && rect.top() >= -1.0
@@ -7397,8 +10924,269 @@ mod tests {
                         );
                     }
                 }
+                if modal == 2 {
+                    assert_no_overlap(&m_texts, "Installed", "Download more", &format!("Modal 2 {w}x{h}"));
+                    assert_no_overlap(&m_texts, "Download more", "Benchmark all", &format!("Modal 2 {w}x{h}"));
+                    for btn_lbl in ["Installed", "Download more", "Benchmark all"] {
+                        let (_, brect) = m_texts
+                            .iter()
+                            .find(|(t, _)| t == btn_lbl)
+                            .unwrap_or_else(|| panic!("Modal 2 missing '{btn_lbl}' at {w}x{h}"));
+                        assert!(
+                            brect.left() >= -1.0 && brect.right() <= w + 1.0,
+                            "Modal 2 '{btn_lbl}' clipped horizontally at {w}x{h}: {brect:?}"
+                        );
+                    }
+                }
             }
         }
+
+        // Fresh install without Built-in AI installed or running hides "GPU memory".
+        let fresh_stores = crate::ui::test_stores();
+        let mut fresh_view = UiView {
+            local_llm_status: &fresh_stores.local_llm_status,
+            installed_local_llm_ids: &fresh_stores.installed_local_llm_ids,
+            ..view
+        };
+        let _ = &mut fresh_view;
+        let mut fresh_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        let fresh_ctx = egui::Context::default();
+        fresh_ctx.set_fonts(fonts.clone());
+        crate::theme::apply(&fresh_ctx, &p, 1.0);
+        let fresh_out = fresh_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1120.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_ai(ui, &p, &fresh_view, &mut fresh_state, &mut actions);
+                    });
+                });
+            },
+        );
+        let mut fresh_texts = Vec::new();
+        fresh_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut fresh_texts));
+        let fresh_joined: String = fresh_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            !fresh_joined.contains("GPU memory"),
+            "GPU memory must stay hidden on fresh install when Built-in AI is neither installed nor running"
+        );
+        assert!(
+            !fresh_joined.contains("Prompt Lab and Meetings"),
+            "AI writing cleanup help text must not claim it powers Prompt Lab and Meetings"
+        );
+
+        // Voice modal keyboard containment: focuses Done on open, wraps Tab / Shift+Tab inside modal,
+        // and restores focus to triggering Change button on Esc.
+        let kb_ctx = egui::Context::default();
+        kb_ctx.set_fonts(fonts);
+        crate::theme::apply(&kb_ctx, &p, 1.0);
+        let mut kb_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        let run_kb_voice = |ctx: &egui::Context, state: &mut SettingsUiState, events: Vec<Event>| {
+            let mut kb_actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, state, &mut kb_actions);
+                    });
+                },
+            );
+            (out, kb_actions)
+        };
+        let (init_out, _) = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        let mut init_texts = Vec::new();
+        init_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut init_texts));
+        let change_pos = init_texts
+            .iter()
+            .find(|(t, _)| t == "Change")
+            .map(|(_, r)| r.center())
+            .expect("Voice recognition Change button must render");
+        for pressed in [true, false] {
+            run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![
+                    Event::PointerMoved(change_pos),
+                    Event::PointerButton {
+                        pos: change_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(kb_state.voice_modal, 1, "Clicking Change must open Modal 1");
+        let opener_id = kb_ctx
+            .data(|d| d.get_temp::<Id>(Id::new("voice_modal_opener_id")))
+            .expect("Opener Change button ID must be recorded");
+        // Settle initial focus on Done.
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        let modal_ids: Vec<Id> = kb_ctx.data(|d| {
+            d.get_temp(Id::new(("voice_modal_focus_ids", 1u8)))
+                .unwrap_or_default()
+        });
+        assert!(modal_ids.len() >= 3, "Modal 1 should record interactive widgets: {modal_ids:?}");
+        let done_id = modal_ids[0];
+        assert!(
+            kb_ctx.data(|d| d.get_temp::<egui::LayerId>(Id::new("voice_modal_layer_id"))).is_none(),
+            "In-page drill-down must not register a floating voice_modal_layer_id"
+        );
+        assert_eq!(kb_ctx.memory(|m| m.focused()), Some(done_id), "Drill-down open must focus Done");
+
+        // Tab advances across drill-down controls inside the page.
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let _ = run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+            let cur = kb_ctx
+                .memory(|m| m.focused())
+                .expect("Tab inside drill-down must keep a widget focused");
+            visited.insert(cur);
+        }
+        assert!(
+            visited.len() >= 2,
+            "Tab inside drill-down must advance across controls, only visited {visited:?}"
+        );
+
+        // Esc closes drill-down and restores focus to the triggering Change button.
+        let _ = run_kb_voice(
+            &kb_ctx,
+            &mut kb_state,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(kb_state.voice_modal, 0, "Esc must close Voice drill-down");
+        assert_eq!(
+            kb_ctx.memory(|m| m.focused()),
+            Some(opener_id),
+            "Esc close must restore focus to triggering Change button"
+        );
+
+        // Re-opening Modal 1 and clicking Done also restores focus to the triggering Change button.
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        for pressed in [true, false] {
+            run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![
+                    Event::PointerMoved(change_pos),
+                    Event::PointerButton {
+                        pos: change_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(kb_state.voice_modal, 1);
+        let (reopen_out, _) = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        let mut reopen_texts = Vec::new();
+        reopen_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut reopen_texts));
+        let done_pos = reopen_texts
+            .iter()
+            .find(|(t, _)| t == "Done")
+            .map(|(_, r)| r.center())
+            .expect("Done button must render in drill-down 1");
+        for pressed in [true, false] {
+            run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![
+                    Event::PointerMoved(done_pos),
+                    Event::PointerButton {
+                        pos: done_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(kb_state.voice_modal, 0, "Clicking Done must close Voice drill-down");
+        assert_eq!(
+            kb_ctx.memory(|m| m.focused()),
+            Some(opener_id),
+            "Done close must restore focus to triggering Change button"
+        );
+
+        // Open drill-down 1 and open its Speech engine / language popup; Esc must close popup without closing drill-down 1.
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        for pressed in [true, false] {
+            run_kb_voice(
+                &kb_ctx,
+                &mut kb_state,
+                vec![
+                    Event::PointerMoved(change_pos),
+                    Event::PointerButton {
+                        pos: change_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let _ = run_kb_voice(&kb_ctx, &mut kb_state, Vec::new());
+        kb_ctx.memory_mut(|m| m.open_popup(egui::Id::new("voice_modal_test_popup")));
+        assert!(kb_ctx.memory(|m| m.any_popup_open()));
+        let _ = run_kb_voice(
+            &kb_ctx,
+            &mut kb_state,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            kb_state.voice_modal, 1,
+            "First Esc with an open ComboBox popup must leave Modal 1 open"
+        );
+        kb_ctx.memory_mut(|m| m.close_popup());
+        let _ = run_kb_voice(
+            &kb_ctx,
+            &mut kb_state,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(kb_state.voice_modal, 0, "Second Esc after popup closes must dismiss Modal 1");
 
         fn assert_no_overlap(texts: &[(String, egui::Rect)], a: &str, b: &str, ctx_lbl: &str) {
             let Some((_, ra)) = texts.iter().find(|(t, _)| t.contains(a)) else {
@@ -7585,10 +11373,87 @@ mod tests {
             );
         }
 
-        // Switching section clears orphaned voice_modal and tone_app_input.
+        // Dictation only mode hides "App exceptions" and keeps "AI rewording" editable in both cleanup ON and OFF states.
+        for cleanup_on in [true, false] {
+            let dict_only_settings = Settings {
+                dictation_only: true,
+                cleanup: cleanup_on,
+                style: crate::storage::Style::Clean,
+                ..Settings::default()
+            };
+            let view_dict_only = UiView {
+                settings: &dict_only_settings,
+                ..view_fresh
+            };
+            let dict_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view_dict_only, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+            let mut d_texts = Vec::new();
+            dict_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut d_texts));
+            let d_joined: String = d_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(!d_joined.contains("App exceptions"), "Dictation only must hide App exceptions");
+            assert!(d_joined.contains("AI rewording"), "Dictation only must render AI rewording");
+            assert!(d_joined.contains("Keep words") && d_joined.contains("Tighten"));
+            if !cleanup_on {
+                let tighten_pos = d_texts
+                    .iter()
+                    .find(|(t, _)| t == "Tighten")
+                    .map(|(_, r)| r.center())
+                    .expect("Tighten option must stay editable when cleanup is off");
+                for events in [
+                    vec![
+                        Event::PointerMoved(tighten_pos),
+                        Event::PointerButton {
+                            pos: tighten_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    vec![
+                        Event::PointerMoved(tighten_pos),
+                        Event::PointerButton {
+                            pos: tighten_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                ] {
+                    actions.clear();
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                render_voice_ai(ui, &p, &view_dict_only, &mut ui_state, &mut actions);
+                            });
+                        },
+                    );
+                }
+                assert!(
+                    actions.iter().any(|a| matches!(a, UiAction::SetStyle(crate::storage::Style::Tighten))),
+                    "Clicking Tighten when cleanup=false must emit SetStyle(Tighten)"
+                );
+            }
+        }
+
+        // Switching section clears orphaned voice_modal and exception_app_input/exception_error.
         ui_state.section = SettingsSection::General;
         ui_state.voice_modal = 2;
-        ui_state.tone_app_input = "Slack".into();
+        ui_state.style_ui.exception_app_input = "Slack".into();
+        ui_state.style_ui.exception_error = Some("Previous error".into());
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
@@ -7601,17 +11466,15 @@ mod tests {
             },
         );
         assert_eq!(ui_state.voice_modal, 0, "Leaving VoiceAi section must reset voice_modal");
-        assert!(ui_state.tone_app_input.is_empty());
+        assert!(ui_state.style_ui.exception_app_input.is_empty());
+        assert!(ui_state.style_ui.exception_error.is_none());
     }
 
     #[test]
     fn settings_general_long_microphone_name_never_overflows_across_layouts() {
-        use crate::engine::{EngineState, FileImportSnapshot, Phase};
         use crate::models::PARAKEET_ID;
         use crate::storage::{LocalAiBackend, Settings};
         use crate::theme::{LayoutId, ThemeId};
-        use crate::updater::UpdateSnapshot;
-        use std::collections::VecDeque;
 
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -7625,34 +11488,17 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::CadSlate.palette();
         crate::theme::apply(&ctx, &p, 1.0);
         let long_mic = "SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)";
         let long_model = "qwen2.5-coder-32b-instruct-extremely-long-quant-tag:q4_K_M".to_owned();
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
         let model_status = ModelStatusSnapshot {
             active_speech_id: PARAKEET_ID.into(),
             parakeet_installed: true,
             ..Default::default()
         };
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = crate::ui::test_stores();
         let tour_registry = crate::tour::TourRegistry::new();
         let mics = vec![long_mic.to_owned()];
         let models = vec![long_model.clone()];
@@ -7703,56 +11549,13 @@ mod tests {
                 ..Settings::default()
             };
             let view = UiView {
-                page: crate::app::Page::Settings,
-                settings: &settings,
-                snap: &snap,
-                levels: &levels,
-                history: &[],
-                history_stats: &history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
                 models: &models,
                 ollama_available: true,
                 mics: &mics,
                 model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
                 hotkey_display: "Ctrl + Left Arrow",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
-                time_secs: 0.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
                 tour_registry: &tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
+                ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
             };
             let mut ui_state = SettingsUiState {
                 section,
@@ -7867,7 +11670,7 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
@@ -8038,15 +11841,13 @@ mod tests {
 
     #[test]
     fn model_modals_per_model_benchmarks_and_cloud_presets_render_cleanly() {
-        use crate::engine::{EngineState, FileImportSnapshot, Phase};
         use crate::models::{
             benchmark_key_builtin, benchmark_key_speech, BenchmarkRecord, SavedBenchmarks,
             PARAKEET_ID,
         };
         use crate::storage::{LocalAiBackend, PromptProvider, Settings};
         use crate::theme::{LayoutId, ThemeId};
-        use crate::updater::UpdateSnapshot;
-        use std::collections::{BTreeMap, HashSet, VecDeque};
+        use std::collections::{BTreeMap, HashSet};
 
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -8060,26 +11861,10 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let stores = crate::ui::test_stores();
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
 
         let test_speech_id = if cfg!(target_os = "macos") {
             APPLE_SPEECH_ID
@@ -8147,56 +11932,13 @@ mod tests {
         };
 
         let view = UiView {
-            page: Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
             models: &ollama_models,
             ollama_available: true,
-            mics: &[],
             model_status: &model_status,
-            update_status: &update_status,
             api_keys_present: (true, true, true),
-            elevenlabs_key_present: false,
-            hotkey_display: "Right Ctrl",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
             local_llm_status: &running_status,
             installed_local_llm_ids: &builtin_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
-            tour_registry: &stores.tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
         };
 
         fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
@@ -8362,6 +12104,7 @@ mod tests {
         assert!(pl_joined.contains("Gemini"));
         assert!(pl_joined.contains("Cloud model for writing"));
         assert!(pl_joined.contains("Cloud model for checking"));
+        assert_eq!(pl_joined.matches("Charges may apply").count(), 2);
         assert!(!pl_joined.contains("when selected above"));
         assert!(!pl_joined.contains("Custom model ID"));
     }
@@ -8378,28 +12121,9 @@ mod tests {
         for fam in ["semibold", "humanist", "serif"] {
             fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
         let p = ThemeId::ClassicBlueprint.palette();
         crate::theme::apply(&ctx, &p, 1.0);
-
-        let stores = crate::ui::test_stores();
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
 
         fn walk_shapes(
             shape: &egui::epaint::Shape,
@@ -8421,82 +12145,9 @@ mod tests {
                 _ => {}
             }
         }
-
-        fn make_test_view<'a>(
-            settings: &'a Settings,
-            snap: &'a crate::app::Snap,
-            levels: &'a std::collections::VecDeque<f32>,
-            history_stats: &'a crate::ui::HistoryStatsView,
-            model_status: &'a ModelStatusSnapshot,
-            update_status: &'a crate::updater::UpdateSnapshot,
-            file_import: &'a crate::engine::FileImportSnapshot,
-            stores: &'a crate::ui::TestUiStores,
-        ) -> UiView<'a> {
-            UiView {
-                page: Page::Settings,
-                settings,
-                snap,
-                levels,
-                history: &[],
-                history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
-                models: &[],
-                ollama_available: false,
-                mics: &[],
-                model_status,
-                update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
-                hotkey_display: "Right Ctrl",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import,
-                toast: None,
-                time_secs: 0.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
-                tour_registry: &stores.tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
-            }
-        }
         macro_rules! make_view {
             ($settings:expr) => {
-                make_test_view(
-                    $settings,
-                    &snap,
-                    &levels,
-                    &history_stats,
-                    &model_status,
-                    &update_status,
-                    &file_import,
-                    stores,
-                )
+                crate::ui::make_test_view(Page::Settings, $settings)
             };
         }
 
@@ -8569,17 +12220,66 @@ mod tests {
                     assert!(!joined.contains(forbidden), "{label} ({sec:?}): forbidden glyph {forbidden}");
                 }
 
-                // Rocker shows only the 4 Dictation Only tabs (Prompt Lab & Integrations tabs absent)
-                for tab_lbl in ["General", "Voice & AI", "Appearance", "System"] {
+                // Desktop rocker shows only the 4 Dictation Only tabs; Compact shows dropdown items when opened
+                if content_w >= 520.0 {
+                    for tab_lbl in ["General", "Voice & AI", "Appearance", "System"] {
+                        assert!(
+                            texts.iter().any(|(t, _)| t == tab_lbl),
+                            "{label} ({sec:?}): missing tab '{tab_lbl}'"
+                        );
+                    }
                     assert!(
-                        texts.iter().any(|(t, _)| t == tab_lbl),
-                        "{label} ({sec:?}): missing tab '{tab_lbl}'"
+                        texts.iter().all(|(t, _)| t != "Prompt Lab" && t != "Integrations"),
+                        "{label} ({sec:?}): hidden section tab leaked into rocker"
+                    );
+                } else {
+                    assert!(
+                        texts.iter().any(|(t, _)| t == sec.label()),
+                        "{label} ({sec:?}): missing active compact section '{}'",
+                        sec.label()
+                    );
+                    let mut nav_state = SettingsUiState {
+                        section: sec,
+                        compact_nav_open: true,
+                        ..Default::default()
+                    };
+                    let mut nav_actions = Vec::new();
+                    let nav_out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(win_w, 2000.0))),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(Frame::default().inner_margin(Margin::ZERO))
+                                .show(ctx, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(content_w, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(content_w);
+                                            render_settings(ui, &p, &view, &mut nav_state, &mut nav_actions);
+                                        },
+                                    );
+                                });
+                        },
+                    );
+                    let mut nav_rects = Vec::new();
+                    let mut nav_texts = Vec::new();
+                    for c in &nav_out.shapes {
+                        walk_shapes(&c.shape, &mut nav_rects, &mut nav_texts);
+                    }
+                    for tab_lbl in ["General", "Voice & AI", "Appearance", "System"] {
+                        assert!(
+                            nav_texts.iter().any(|(t, _)| t == tab_lbl),
+                            "{label} ({sec:?}): compact dropdown missing '{tab_lbl}'"
+                        );
+                    }
+                    assert!(
+                        nav_texts.iter().all(|(t, _)| t != "Prompt Lab" && t != "Integrations"),
+                        "{label} ({sec:?}): hidden section leaked into compact dropdown"
                     );
                 }
-                assert!(
-                    texts.iter().all(|(t, _)| t != "Prompt Lab" && t != "Integrations"),
-                    "{label} ({sec:?}): hidden section tab leaked into rocker"
-                );
 
                 match sec {
                     SettingsSection::General => {
@@ -8593,9 +12293,11 @@ mod tests {
                     }
                     SettingsSection::VoiceAi => {
                         assert!(joined.contains("Voice recognition"));
-                        assert!(joined.contains("AI writing cleanup"));
+                        assert!(joined.contains("In-app Dictate AI cleanup"));
                         assert!(joined.contains("AI model"));
                         assert!(joined.contains("Dictionary & voice snippets"));
+                        assert!(!joined.contains("Dictation tone"));
+                        assert!(!joined.contains("Writing preferences"));
                         assert!(!joined.contains("Auto-match by app"));
                     }
                     SettingsSection::Appearance => {
@@ -8788,12 +12490,9 @@ mod tests {
 
     #[test]
     fn setup_strip_titles_sit_centered_on_bottom_notched_border_without_overlap() {
-        use crate::engine::{EngineState, FileImportSnapshot, Phase};
         use crate::models::PARAKEET_ID;
         use crate::storage::{LocalAiBackend, Settings};
         use crate::theme::{LayoutId, ThemeId};
-        use crate::updater::UpdateSnapshot;
-        use std::collections::VecDeque;
 
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -8807,32 +12506,15 @@ mod tests {
                 .families
                 .insert(egui::FontFamily::Name(fam.into()), prop.clone());
         }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
 
         let p = ThemeId::CadSlate.palette();
         crate::theme::apply(&ctx, &p, 1.0);
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
         let model_status = ModelStatusSnapshot {
             active_speech_id: PARAKEET_ID.into(),
             parakeet_installed: true,
             ..Default::default()
         };
-        let update_status = UpdateSnapshot::default();
-        let file_import = FileImportSnapshot::default();
-        let stores = crate::ui::test_stores();
 
         #[derive(Clone, Copy, Debug)]
         struct NotchedBorder {
@@ -8888,7 +12570,7 @@ mod tests {
 
         for (label, layout, content_w, expect_two_rows) in [
             ("Desk 860px (4-col)", LayoutId::Desk, 860.0_f32, false),
-            ("Compact 448px (2x2)", LayoutId::Compact, 448.0_f32, true),
+            ("Desk 540px (2x2)", LayoutId::Desk, 540.0_f32, true),
         ] {
             let settings = Settings {
                 theme: ThemeId::CadSlate,
@@ -8898,56 +12580,9 @@ mod tests {
                 ..Settings::default()
             };
             let view = UiView {
-                page: crate::app::Page::Settings,
-                settings: &settings,
-                snap: &snap,
-                levels: &levels,
-                history: &[],
-                history_stats: &history_stats,
-                favorites: &[],
-                vocab_suggestions: &[],
-                models: &[],
-                ollama_available: false,
-                mics: &[],
                 model_status: &model_status,
-                update_status: &update_status,
-                api_keys_present: (false, false, false),
-                elevenlabs_key_present: false,
                 hotkey_display: "Ctrl + Left Arrow",
-                hotkey_parts: &[],
-                demo_recording: false,
-                demo_score_tooltip: false,
-                retained: &[],
-                clipboard_recovery: false,
-                assistant_reply: None,
-                assistant_speaking: false,
-                meeting_active: false,
-                file_import: &file_import,
-                toast: None,
-                time_secs: 0.0,
-                dictionary: &stores.dictionary,
-                folders: &stores.folders,
-                scratchpad: &stores.scratchpad,
-                tasks_store: &stores.tasks_store,
-                unified_tasks: &stores.unified_tasks,
-                transforms: &stores.transforms,
-                transform_run: &stores.transform_run,
-                style_profile: &stores.style_profile,
-                insights_report: &stores.insights_report,
-                voice_profile: &stores.voice_profile,
-                voice_profile_cache: &stores.voice_profile_cache,
-                meeting_templates: &stores.meeting_templates,
-                meeting_skills: &stores.meeting_skills,
-                meeting_qa: &stores.meeting_qa,
-                local_llm_status: &stores.local_llm_status,
-                installed_local_llm_ids: &stores.installed_local_llm_ids,
-                vibe_stats: &stores.vibe_stats,
-                active_call: None,
-                tour_registry: &stores.tour_registry,
-                checklist: &stores.checklist,
-                mic_quiz: &stores.mic_quiz,
-                stacked_in_flight: 0,
-                deeplink_os_registered: false,
+                ..crate::ui::make_test_view(crate::app::Page::Settings, &settings)
             };
             let mut ui_state = SettingsUiState::default();
             let mut actions = Vec::new();
@@ -9105,10 +12740,11 @@ mod tests {
                             ..Default::default()
                         },
                         |ctx| {
+                            let mut f_actions = Vec::new();
                             egui::CentralPanel::default()
                                 .frame(Frame::default().inner_margin(Margin::ZERO))
                                 .show(ctx, |ui| {
-                                    render_setup_strip(ui, &p, &view, &mut f_state, content_w);
+                                    render_setup_strip(ui, &p, &view, &mut f_state, &mut f_actions, content_w);
                                 });
                         },
                     );
@@ -9141,9 +12777,676 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_speech_modal_renders_backends_and_emits_use_action_in_compact_and_desk() {
+    fn process_lantern_wheel_handles_notches_touchpad_guard_and_popups() {
+        let mut accum = 0.0_f32;
+        let mut page_until = 0.0_f64;
+        let mut suppress_until = 0.0_f64;
+        let line_down = vec![(egui::MouseWheelUnit::Line, vec2(0.0, -1.0), Modifiers::NONE)];
+        let line_up = vec![(egui::MouseWheelUnit::Line, vec2(0.0, 1.0), Modifiers::NONE)];
+
+        // 1. Notched wheel down/up inside zone steps immediately and pauses parent scroll.
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            1.0,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (1, true));
+        assert!((suppress_until - 1.25).abs() < 1e-6);
+
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            1.05,
+            &line_up,
+            40.0,
+            40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (-1, true));
+
+        // 2. Leaving the zone right after a step eats leftover smoothing tail, then a fresh
+        // outside raw scroll cancels suppression and arms the page-scroll guard.
+        let (step, consume) = process_lantern_wheel(
+            false,
+            false,
+            1.10,
+            &[],
+            0.0,
+            12.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, true));
+
+        let (step, consume) = process_lantern_wheel(
+            false,
+            false,
+            1.15,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, false));
+        assert!((page_until - 1.40).abs() < 1e-6);
+
+        // 3. Rolling into the zone during active page-scroll guard does NOT flip and does NOT
+        // block page scroll, and keeps extending the guard while scrolling continues.
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            1.30,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, false));
+        assert!((page_until - 1.55).abs() < 1e-6);
+
+        // Once quiet for >= 0.25s, wheel cycling responds immediately again.
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            1.60,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (1, true));
+
+        // 4. Touchpad Point events accumulate until the 24pt threshold and ignore Ctrl+Scroll.
+        let point_half = vec![(egui::MouseWheelUnit::Point, vec2(0.0, -14.0), Modifiers::NONE)];
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            2.0,
+            &point_half,
+            -14.0,
+            -14.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, true));
+        assert!((accum - (-14.0)).abs() < 1e-5);
+
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            2.02,
+            &point_half,
+            -14.0,
+            -14.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (1, true));
+        assert!((accum - (-4.0)).abs() < 1e-5);
+
+        let ctrl_scroll = vec![(egui::MouseWheelUnit::Line, vec2(0.0, -1.0), Modifiers::CTRL)];
+        let (step, consume) = process_lantern_wheel(
+            true,
+            false,
+            2.1,
+            &ctrl_scroll,
+            0.0,
+            0.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, true));
+
+        // 5. Open popup suppresses wheel cycling and clears point accumulator.
+        let (step, consume) = process_lantern_wheel(
+            true,
+            true,
+            2.2,
+            &line_down,
+            -40.0,
+            -40.0,
+            &mut accum,
+            &mut page_until,
+            &mut suppress_until,
+        );
+        assert_eq!((step, consume), (0, false));
+        assert_eq!(accum, 0.0);
+    }
+
+    #[test]
+    fn appearance_lantern_arrows_preview_click_and_wheel_cycling() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts.clone());
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+
+        let mut settings = crate::storage::Settings::default();
+        let tour_registry = crate::tour::TourRegistry::new();
+
+        fn collect_shapes(
+            shape: &egui::epaint::Shape,
+            texts: &mut Vec<(String, egui::Rect)>,
+            rects: &mut Vec<egui::Rect>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(t) => texts.push((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::epaint::Shape::Rect(r) => rects.push(r.rect),
+                egui::epaint::Shape::Vec(v) => v
+                    .iter()
+                    .for_each(|s| collect_shapes(s, texts, rects)),
+                _ => {}
+            }
+        }
+
+        let run_frame = |ui_state: &mut SettingsUiState,
+                         s: &mut crate::storage::Settings,
+                         screen_size: egui::Vec2,
+                         time: f64,
+                         events: Vec<Event>| {
+            let mut actions = Vec::new();
+            let mut scroll_y = 0.0_f32;
+            let view = UiView {
+                tour_registry: &tour_registry,
+                ..crate::ui::make_test_view(crate::app::Page::Settings, s)
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), screen_size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let sa = egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_appearance(ui, &p, &view, ui_state, &mut actions);
+                            ui.add_space(800.0);
+                        });
+                        scroll_y = sa.state.offset.y;
+                    });
+                },
+            );
+            for act in &actions {
+                if let UiAction::SetLanternStyle(st) = act {
+                    s.lantern_style = *st;
+                }
+            }
+            let mut texts = Vec::new();
+            let mut rects = Vec::new();
+            out.shapes
+                .iter()
+                .for_each(|c| collect_shapes(&c.shape, &mut texts, &mut rects));
+            (actions, scroll_y, texts, rects)
+        };
+
+        let mut ui_state = SettingsUiState::default();
+        let desktop = vec2(780.0, 1400.0);
+
+        // Warm-up frames at wide layout to locate controls.
+        let (_, _, texts, rects) = run_frame(&mut ui_state, &mut settings, desktop, 1.0, vec![]);
+        let badge_text = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .find(|t| t.contains("Classic Voice Ring · 1/8"))
+            .expect("Header pill must show 'Classic Voice Ring · 1/8'");
+        assert!(badge_text.contains("1/8"));
+
+        let style_label_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Voice indicator style")
+            .map(|(_, r)| *r)
+            .expect("Voice indicator style label must render");
+        let combo_text_rect = texts
+            .iter()
+            .find(|(t, r)| t == "Classic Voice Ring" && r.top() > style_label_rect.top())
+            .map(|(_, r)| *r)
+            .expect("Lantern dropdown text must render");
+
+        let mut stepper_rects: Vec<egui::Rect> = rects
+            .iter()
+            .copied()
+            .filter(|r| (r.width() - 30.0).abs() < 0.5 && r.top() > style_label_rect.top())
+            .collect();
+        stepper_rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        stepper_rects.dedup_by(|a, b| (a.left() - b.left()).abs() < 0.5 && (a.top() - b.top()).abs() < 0.5);
+        assert_eq!(stepper_rects.len(), 2, "Expected Prev and Next stepper rects: {stepper_rects:?}");
+        let prev_rect = stepper_rects[0];
+        let next_rect = stepper_rects[1];
+
+        let preview_rect = egui::Rect::from_center_size(
+            pos2(style_label_rect.left() - 14.0 - 42.0, style_label_rect.top() + 42.0),
+            vec2(84.0, 84.0),
+        );
+
+        let click_at = |ui_state: &mut SettingsUiState,
+                        s: &mut crate::storage::Settings,
+                        t: f64,
+                        pos: egui::Pos2| {
+            let _ = run_frame(ui_state, s, desktop, t, vec![Event::PointerMoved(pos)]);
+            let _ = run_frame(
+                ui_state,
+                s,
+                desktop,
+                t + 0.02,
+                vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            run_frame(
+                ui_state,
+                s,
+                desktop,
+                t + 0.04,
+                vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+        };
+
+        // 1. Clicking Prev from ClassicRing (1/8) wraps to LiquidPrism (8/8), then Next wraps back to ClassicRing (1/8).
+        let (acts, _, _, _) = click_at(&mut ui_state, &mut settings, 1.1, prev_rect.center());
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::LiquidPrism))));
+        assert_eq!(settings.lantern_style, LanternStyle::LiquidPrism);
+
+        let (acts, _, _, _) = click_at(&mut ui_state, &mut settings, 1.2, next_rect.center());
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::ClassicRing))));
+        assert_eq!(settings.lantern_style, LanternStyle::ClassicRing);
+
+        // 2. Clicking the 84x84 preview box advances to Lissajous (2/7).
+        let (acts, _, _, _) = click_at(&mut ui_state, &mut settings, 1.3, preview_rect.center());
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::Lissajous))));
+        assert_eq!(settings.lantern_style, LanternStyle::Lissajous);
+
+        // 3. Hovering picker row and scrolling down advances style AND keeps ScrollArea offset at 0.0.
+        let _ = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            2.0,
+            vec![Event::PointerMoved(combo_text_rect.center())],
+        );
+        let (acts, scroll_y, _, _) = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            2.05,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -1.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::Chladni))));
+        assert_eq!(scroll_y, 0.0, "Hover-scrolling picker must pause parent ScrollArea");
+
+        // 4. Hovering the 84x84 preview box and scrolling up steps back to Lissajous without scrolling page.
+        let _ = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            2.4,
+            vec![Event::PointerMoved(preview_rect.center())],
+        );
+        let (acts, scroll_y, _, _) = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            2.45,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, 1.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(acts.iter().any(|a| matches!(a, UiAction::SetLanternStyle(LanternStyle::Lissajous))));
+        assert_eq!(scroll_y, 0.0, "Hover-scrolling preview must pause parent ScrollArea");
+
+        // 5. Scrolling outside the zone moves the ScrollArea without changing style, and rolling into
+        // the zone within 0.25s does NOT flip the style.
+        let outside_pos = pos2(760.0, 20.0);
+        let _ = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            3.0,
+            vec![Event::PointerMoved(outside_pos)],
+        );
+        let (acts, scroll_y, _, _) = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            3.05,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -2.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(acts.is_empty(), "Scrolling outside Lantern zone must not change style");
+        assert!(scroll_y > 0.0, "Scrolling outside Lantern zone must scroll Appearance page");
+
+        let (acts, _, _, _) = run_frame(
+            &mut ui_state,
+            &mut settings,
+            desktop,
+            3.10,
+            vec![
+                Event::PointerMoved(preview_rect.center()),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, -1.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            acts.is_empty(),
+            "Accidental-scroll guard must prevent flipping style within 0.25s of page scroll"
+        );
+
+        // 6. Compact viewport (480x760 inner width) must keep [ Dropdown ] [ ‹ ] [ › ] inside bounds.
+        let compact = vec2(444.0, 2200.0);
+        let (_, _, c_texts, c_rects) = run_frame(&mut ui_state, &mut settings, compact, 4.0, vec![]);
+        let c_label = c_texts
+            .iter()
+            .find(|(t, _)| t == "Voice indicator style")
+            .map(|(_, r)| *r)
+            .expect("Compact view must render Voice indicator style");
+        let c_steppers: Vec<egui::Rect> = c_rects
+            .iter()
+            .copied()
+            .filter(|r| (r.width() - 30.0).abs() < 0.5 && r.top() > c_label.top())
+            .collect();
+        assert!(!c_steppers.is_empty(), "Compact view must render stepper buttons");
+        for sr in c_steppers {
+            assert!(
+                sr.right() <= compact.x,
+                "Compact stepper button overflowed right edge: {sr:?} vs {}",
+                compact.x
+            );
+        }
+    }
+
+    #[test]
+    fn system_shortcuts_card_includes_ctrl_8_and_ctrl_shift_enter_in_full_workspace() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let p = ThemeId::ClassicBlueprint.palette();
+        let settings = crate::storage::Settings {
+            dictation_only: false,
+            ..Default::default()
+        };
+        let view = crate::ui::make_test_view(crate::app::Page::Settings, &settings);
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_system_shortcuts_card(ui, &p, &view);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
+        let joined = texts.join("\n");
+        assert!(joined.contains("Dictionary & Snippets"), "missing Ctrl+8 description: {joined}");
+        assert!(texts.iter().any(|t| t == "8"), "missing Ctrl+8 keycap: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Shift"), "missing Shift keycap for Ctrl+Shift+Enter: {texts:?}");
+        assert!(joined.contains("Paste active Prompt Lab draft"), "missing paste description: {joined}");
+    }
+
+    #[test]
+    fn live_model_dropdown_resolves_presets_and_custom_values() {
+        assert_eq!(
+            resolve_live_model_dropdown("", false),
+            LiveModelDropdownState {
+                selected_preset: Some("gemini-4-live"),
+                display_label: "gemini-4-live",
+                show_custom_input: false,
+            }
+        );
+        assert_eq!(
+            resolve_live_model_dropdown("gemini-4-live", false),
+            LiveModelDropdownState {
+                selected_preset: Some("gemini-4-live"),
+                display_label: "gemini-4-live",
+                show_custom_input: false,
+            }
+        );
+        assert_eq!(
+            resolve_live_model_dropdown("gemini-3.8-live", false),
+            LiveModelDropdownState {
+                selected_preset: Some("gemini-3.8-live"),
+                display_label: "gemini-3.8-live",
+                show_custom_input: false,
+            }
+        );
+        assert_eq!(
+            resolve_live_model_dropdown("gemini-custom-exp", false),
+            LiveModelDropdownState {
+                selected_preset: None,
+                display_label: "Custom…",
+                show_custom_input: true,
+            }
+        );
+        assert_eq!(
+            resolve_live_model_dropdown("gemini-4-live", true),
+            LiveModelDropdownState {
+                selected_preset: None,
+                display_label: "Custom…",
+                show_custom_input: true,
+            }
+        );
+    }
+
+    #[test]
+    fn screen_assistant_live_settings_renders_dropdown_custom_and_voice_controls() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                _ => {}
+            }
+        }
+
+        // 1. Default preset shows gemini-4-live and hides Custom live model input.
+        let default_settings = crate::storage::Settings {
+            assistant_provider: PromptProvider::Gemini,
+            assistant_live_mode: true,
+            ..Default::default()
+        };
+        let mut state = SettingsUiState::default();
+        let mut actions = Vec::new();
+        let view = crate::ui::make_test_view(crate::app::Page::Settings, &default_settings);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_general_screen_assistant_card(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect_texts(&c.shape, &mut texts));
+        assert!(texts.iter().any(|(t, _)| t == "gemini-4-live"));
+        assert!(texts.iter().any(|(t, _)| t == "Aoede (Breezy)"));
+        assert!(texts.iter().any(|(t, _)| t == "Fetch online voices"));
+        assert!(!texts.iter().any(|(t, _)| t == "Custom live model"));
+
+        // 2. Saved custom model & custom voice populate Custom… + Custom · unverified at Compact width.
+        let custom_settings = crate::storage::Settings {
+            assistant_provider: PromptProvider::Gemini,
+            assistant_live_mode: true,
+            assistant_live_model: "gemini-custom-live-v9".into(),
+            assistant_live_voice: "voice_custom_99".into(),
+            ..Default::default()
+        };
+        let mut custom_state = SettingsUiState::default();
+        let mut custom_actions = Vec::new();
+        let custom_view = crate::ui::make_test_view(crate::app::Page::Settings, &custom_settings);
+        let compact_w = 444.0_f32;
+        let mut out_custom = egui::FullOutput::default();
+        for _ in 0..2 {
+            custom_actions.clear();
+            out_custom = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        vec2(compact_w, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_general_screen_assistant_card(
+                            ui,
+                            &p,
+                            &custom_view,
+                            &mut custom_state,
+                            &mut custom_actions,
+                        );
+                    });
+                },
+            );
+        }
+        let mut custom_texts = Vec::new();
+        out_custom
+            .shapes
+            .iter()
+            .for_each(|c| collect_texts(&c.shape, &mut custom_texts));
+        assert!(custom_texts.iter().any(|(t, _)| t == "Custom…"));
+        assert!(custom_texts.iter().any(|(t, _)| t == "Custom live model"));
+        assert!(custom_texts.iter().any(|(t, _)| t == "gemini-custom-live-v9"));
+        assert!(custom_texts.iter().any(|(t, _)| t == "Custom · unverified"));
+        assert_eq!(custom_state.assistant_live_model_input, "gemini-custom-live-v9");
+
+        // Click "Fetch online voices" and verify UiAction::RefreshGeminiLiveVoices is emitted.
+        let fetch_pos = custom_texts
+            .iter()
+            .find(|(t, _)| t == "Fetch online voices")
+            .map(|(_, r)| r.center())
+            .expect("Fetch online voices button must render");
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        vec2(compact_w, 900.0),
+                    )),
+                    events: vec![
+                        Event::PointerMoved(fetch_pos),
+                        Event::PointerButton {
+                            pos: fetch_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_general_screen_assistant_card(
+                            ui,
+                            &p,
+                            &custom_view,
+                            &mut custom_state,
+                            &mut custom_actions,
+                        );
+                    });
+                },
+            );
+        }
+        assert!(
+            custom_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::RefreshGeminiLiveVoices)),
+            "expected RefreshGeminiLiveVoices action on click"
+        );
+    }
+
+    fn init_modal_test_ctx() -> (egui::Context, Palette) {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let prop = fonts
@@ -9155,24 +13458,2264 @@ mod tests {
             fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
         }
         ctx.set_fonts(fonts);
-        let p = ThemeId::WarmCharcoal.palette();
+        let p = ThemeId::ClassicBlueprint.palette();
+        crate::theme::apply(&ctx, &p, 1.0);
+        (ctx, p)
+    }
+
+    fn collect_modal_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                out.push((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                ));
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_modal_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_modal2_pass(
+        ctx: &egui::Context,
+        p: &Palette,
+        view: &UiView<'_>,
+        ui_state: &mut SettingsUiState,
+        size: egui::Vec2,
+        events: Vec<Event>,
+    ) -> (Vec<(String, egui::Rect)>, Vec<UiAction>) {
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("test_modal2_scroll")
+                        .show(ui, |ui| {
+                            render_voice_ai(ui, p, view, ui_state, &mut actions);
+                        });
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        let modal_texts = texts
+            .iter()
+            .position(|(t, _)| t == "AI writing model & benchmarks")
+            .map(|i| texts.split_off(i))
+            .unwrap_or_else(|| if ui_state.voice_modal == 2 { texts } else { Vec::new() });
+        (modal_texts, actions)
+    }
+
+    fn click_text_target(
+        ctx: &egui::Context,
+        p: &Palette,
+        view: &UiView<'_>,
+        ui_state: &mut SettingsUiState,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) -> Vec<UiAction> {
+        let mut all = Vec::new();
+        for pressed in [true, false] {
+            let (_, mut actions) = run_modal2_pass(
+                ctx,
+                p,
+                view,
+                ui_state,
+                size,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            all.append(&mut actions);
+        }
+        all
+    }
+
+    #[test]
+    fn modal2_benchmark_progress_renders_compact_and_inline_with_target_model() {
+        use std::collections::HashSet;
+        let (ctx, p) = init_modal_test_ctx();
+        let stores = crate::ui::test_stores();
+        let mut builtin_ids = HashSet::new();
+        builtin_ids.insert("qwen2.5-1.5b".to_owned());
+        let builtin_status = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            ..stores.local_llm_status.clone()
+        };
+        let ollama_models = vec![
+            "qwen3.5:4b".to_owned(),
+            "mimo-v2.6:9b-q4_K_M".to_owned(),
+        ];
+        let stage = "Testing mimo-v2.6:9b-q4_K_M (1/1) · sample 3/12…";
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            benchmark_active: true,
+            benchmark_target_kind: "ollama".into(),
+            benchmark_target_id: "mimo-v2.6:9b-q4_K_M".into(),
+            benchmark_progress: 0.25,
+            benchmark_stage: stage.into(),
+            ..Default::default()
+        };
+        let settings = Settings {
+            layout: LayoutId::Sidebar,
+            local_ai_backend: LocalAiBackend::Auto,
+            ..Settings::default()
+        };
+        let view = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &model_status,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+
+        for screen_w in [900.0_f32, 480.0_f32] {
+            let size = vec2(screen_w, if screen_w < 500.0 { 760.0 } else { 800.0 });
+            let mut ui_state = SettingsUiState {
+                section: SettingsSection::VoiceAi,
+                voice_modal: 2,
+                voice_ai_tab: 0,
+                ..Default::default()
+            };
+            let _ = run_modal2_pass(&ctx, &p, &view, &mut ui_state, size, vec![]);
+            let (mut texts, _) = run_modal2_pass(&ctx, &p, &view, &mut ui_state, size, vec![]);
+            if !texts.iter().any(|(t, _)| t.contains("sample 3/12")) {
+                let scroll_pos = pos2(size.x * 0.5, size.y * 0.5);
+                let _ = run_modal2_pass(
+                    &ctx,
+                    &p,
+                    &view,
+                    &mut ui_state,
+                    size,
+                    vec![
+                        Event::PointerMoved(scroll_pos),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -320.0),
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+                texts = run_modal2_pass(&ctx, &p, &view, &mut ui_state, size, vec![]).0;
+            }
+            assert!(!texts.is_empty(), "Modal 2 must render on frame 2 (w={screen_w})");
+            assert!(
+                texts.iter().all(|(_, r)| r.max.x <= screen_w + 1.0),
+                "Overflow on screen_w={screen_w}: {:?}",
+                texts.iter().filter(|(_, r)| r.max.x > screen_w + 1.0).collect::<Vec<_>>()
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t.contains("Benchmarking mimo-v2.6:9b-q4_K_M")),
+                "Top-locked benchmark banner should not appear when target card is visible (w={screen_w})"
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t == "Testing..."),
+                "Old Testing... badge should be replaced by Cancel (w={screen_w})"
+            );
+            assert!(
+                texts.iter().any(|(t, _)| t == "25%"),
+                "Inline percentage 25% must appear (w={screen_w})"
+            );
+            let qwen_y = texts
+                .iter()
+                .find(|(t, _)| t == "qwen3.5:4b")
+                .map(|(_, r)| r.min.y);
+            let mimo_y = texts
+                .iter()
+                .find(|(t, _)| t == "mimo-v2.6:9b-q4_K_M")
+                .map(|(_, r)| r.min.y)
+                .expect("mimo-v2.6:9b-q4_K_M must be rendered");
+            let stage_r = texts
+                .iter()
+                .find(|(t, _)| t.contains("sample 3/12"))
+                .map(|(_, r)| *r)
+                .expect("Inline benchmark stage text must appear");
+            let cancel_r = texts
+                .iter()
+                .find(|(t, _)| t == "Cancel")
+                .map(|(_, r)| *r)
+                .expect("Inline Cancel button must appear");
+            assert!(
+                stage_r.min.y > mimo_y && qwen_y.is_none_or(|qy| stage_r.min.y > qy),
+                "Stage text y={} must be inline below mimo-v2.6 ({mimo_y}) and qwen3.5 ({qwen_y:?})",
+                stage_r.min.y
+            );
+            assert!(
+                (cancel_r.min.y - mimo_y).abs() < 80.0 && qwen_y.is_none_or(|qy| cancel_r.min.y > qy),
+                "Cancel y={} must align with mimo-v2.6 ({mimo_y}) below qwen3.5 ({qwen_y:?})",
+                cancel_r.min.y
+            );
+            let actions = click_text_target(&ctx, &p, &view, &mut ui_state, size, cancel_r.center());
+            assert!(
+                actions.iter().any(|a| matches!(a, UiAction::CancelBenchmark)),
+                "Clicking inline Cancel must emit CancelBenchmark, got {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modal2_download_progress_renders_compact_and_inline_with_target_row() {
+        use std::collections::HashSet;
+        let (ctx, p) = init_modal_test_ctx();
+        let stores = crate::ui::test_stores();
+        let builtin_ids = HashSet::new();
+        let builtin_status = stores.local_llm_status.clone();
+        let ollama_models: Vec<String> = Vec::new();
+        let settings = Settings {
+            layout: LayoutId::Sidebar,
+            local_ai_backend: LocalAiBackend::Auto,
+            ..Settings::default()
+        };
+
+        // Case A: Ollama cleanup download (`qwen3.5:4b`)
+        let cleanup_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            install_active: true,
+            install_kind: "cleanup".into(),
+            install_target_id: "qwen3.5:4b".into(),
+            install_progress: 0.42,
+            install_stage: "Downloading 1.1 / 2.6 GB…".into(),
+            ..Default::default()
+        };
+        let cleanup_view = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &cleanup_status,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        for screen_w in [900.0_f32, 480.0_f32] {
+            let (case_ctx, case_p) = init_modal_test_ctx();
+            let size = vec2(screen_w, if screen_w < 500.0 { 760.0 } else { 800.0 });
+            let mut ui_state = SettingsUiState {
+                section: SettingsSection::VoiceAi,
+                voice_modal: 2,
+                voice_ai_tab: 1,
+                ..Default::default()
+            };
+            let _ = run_modal2_pass(&case_ctx, &case_p, &cleanup_view, &mut ui_state, size, vec![]);
+            let (mut texts, _) =
+                run_modal2_pass(&case_ctx, &case_p, &cleanup_view, &mut ui_state, size, vec![]);
+            for _ in 0..4 {
+                if texts.iter().any(|(t, _)| t == "42%") {
+                    break;
+                }
+                let scroll_pos = pos2(size.x * 0.5, size.y * 0.5);
+                let _ = run_modal2_pass(
+                    &case_ctx,
+                    &case_p,
+                    &cleanup_view,
+                    &mut ui_state,
+                    size,
+                    vec![
+                        Event::PointerMoved(scroll_pos),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -320.0),
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+                texts =
+                    run_modal2_pass(&case_ctx, &case_p, &cleanup_view, &mut ui_state, size, vec![])
+                        .0;
+            }
+            assert!(!texts.is_empty(), "Modal 2 must render on frame 2 (w={screen_w})");
+            assert!(
+                texts.iter().all(|(_, r)| r.max.x <= screen_w + 1.0),
+                "Overflow on screen_w={screen_w}: {:?}",
+                texts.iter().filter(|(_, r)| r.max.x > screen_w + 1.0).collect::<Vec<_>>()
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t.contains("Installing Qwen 3.5 4B")),
+                "Top-locked install banner must not appear when target row is visible (w={screen_w})"
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t == "Downloading..." || t == "Installing..."),
+                "Old static status badge should be replaced by Cancel (w={screen_w})"
+            );
+            assert!(texts.iter().any(|(t, _)| t == "42%"));
+            let earlier_y = texts
+                .iter()
+                .find(|(t, _)| t.contains("Qwen 2.5 1.5B") || t.contains("Qwen 3.5 2B"))
+                .map(|(_, r)| r.min.y)
+                .expect("Earlier catalog row before Qwen 3.5 4B must exist");
+            let target_y = texts
+                .iter()
+                .find(|(t, _)| t == "Qwen 3.5 4B")
+                .map(|(_, r)| r.min.y)
+                .expect("Target row Qwen 3.5 4B must exist");
+            let stage_r = texts
+                .iter()
+                .find(|(t, _)| t.contains("Downloading 1.1 / 2.6 GB"))
+                .map(|(_, r)| *r)
+                .expect("Inline download stage text must appear");
+            let cancel_r = texts
+                .iter()
+                .find(|(t, _)| t == "Cancel")
+                .map(|(_, r)| *r)
+                .expect("Inline Cancel button must appear");
+            assert!(
+                stage_r.min.y > earlier_y && stage_r.min.y > target_y,
+                "Stage text y={} must sit inline below Qwen 3.5 4B ({target_y}) and Qwen 2.5 1.5B ({earlier_y})",
+                stage_r.min.y
+            );
+            assert!(
+                cancel_r.min.y > earlier_y && (cancel_r.min.y - target_y).abs() < 60.0,
+                "Cancel y={} must align with Qwen 3.5 4B ({target_y}) below Qwen 2.5 1.5B ({earlier_y})",
+                cancel_r.min.y
+            );
+            let actions = click_text_target(
+                &case_ctx,
+                &case_p,
+                &cleanup_view,
+                &mut ui_state,
+                size,
+                cancel_r.center(),
+            );
+            assert!(
+                actions.iter().any(|a| matches!(a, UiAction::CancelModelInstall)),
+                "Clicking inline Cancel must emit CancelModelInstall, got {actions:?}"
+            );
+        }
+
+        // Case B: Built-in local_llm download (`qwen3-4b`)
+        let local_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            install_active: true,
+            install_kind: "local_llm".into(),
+            install_target_id: "qwen3-4b".into(),
+            install_progress: 0.65,
+            install_stage: "Downloading 1.6 / 2.5 GB…".into(),
+            ..Default::default()
+        };
+        let local_view = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &local_status,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let size = vec2(900.0, 800.0);
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 2,
+            voice_ai_tab: 1,
+            ..Default::default()
+        };
+        let _ = run_modal2_pass(&ctx, &p, &local_view, &mut ui_state, size, vec![]);
+        let (texts, _) = run_modal2_pass(&ctx, &p, &local_view, &mut ui_state, size, vec![]);
+        assert!(!texts.iter().any(|(t, _)| t.contains("Installing Qwen 3 4B")));
+        assert!(!texts.iter().any(|(t, _)| t == "Installing..."));
+        assert!(texts.iter().any(|(t, _)| t == "65%"));
+        let earlier_y = texts
+            .iter()
+            .find(|(t, _)| t.contains("Qwen 2.5 1.5B"))
+            .map(|(_, r)| r.min.y)
+            .unwrap();
+        let target_y = texts
+            .iter()
+            .find(|(t, _)| t.contains("Qwen 3 4B"))
+            .map(|(_, r)| r.min.y)
+            .unwrap();
+        let stage_r = texts
+            .iter()
+            .find(|(t, _)| t.contains("Downloading 1.6 / 2.5 GB"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        assert!(stage_r.min.y > earlier_y && stage_r.min.y > target_y);
+    }
+
+    #[test]
+    fn modal2_off_tab_and_batch_progress_and_errors_use_compact_fallback() {
+        use std::collections::HashSet;
+        let (ctx, p) = init_modal_test_ctx();
+        let stores = crate::ui::test_stores();
+        let mut builtin_ids = HashSet::new();
+        builtin_ids.insert("qwen2.5-1.5b".to_owned());
+        let builtin_status = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            ..stores.local_llm_status.clone()
+        };
+        let ollama_models = vec!["qwen3.5:4b".to_owned()];
+        let settings = Settings {
+            layout: LayoutId::Sidebar,
+            local_ai_backend: LocalAiBackend::Auto,
+            ..Settings::default()
+        };
+
+        // Subcase A: Install active for qwen3-4b while viewing Installed tab (tab 0) -> compact fallback strip.
+        let off_tab_inst = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            install_active: true,
+            install_kind: "local_llm".into(),
+            install_target_id: "qwen3-4b".into(),
+            install_progress: 0.30,
+            install_stage: "Downloading 0.8 / 2.5 GB…".into(),
+            ..Default::default()
+        };
+        let view_a = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &off_tab_inst,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 2,
+            voice_ai_tab: 0,
+            ..Default::default()
+        };
+        let size = vec2(480.0, 760.0);
+        let _ = run_modal2_pass(&ctx, &p, &view_a, &mut ui_state, size, vec![]);
+        let (texts, _) = run_modal2_pass(&ctx, &p, &view_a, &mut ui_state, size, vec![]);
+        assert!(!texts.is_empty(), "Modal 2 must render on frame 2 (subcase A)");
+        assert!(texts.iter().all(|(_, r)| r.max.x <= 481.0));
+        assert!(texts.iter().any(|(t, _)| t.contains("Installing Qwen 3 4B")));
+        assert!(texts.iter().any(|(t, _)| t == "30%"));
+        let cancel_r = texts.iter().find(|(t, _)| t == "Cancel").map(|(_, r)| *r).unwrap();
+        let actions = click_text_target(&ctx, &p, &view_a, &mut ui_state, size, cancel_r.center());
+        assert!(actions.iter().any(|a| matches!(a, UiAction::CancelModelInstall)));
+
+        // Subcase B: Batch benchmark (all_writing) on Installed tab -> compact fallback strip.
+        let batch_bench = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            benchmark_active: true,
+            benchmark_target_kind: "all_writing".into(),
+            benchmark_target_id: String::new(),
+            benchmark_progress: 0.50,
+            benchmark_stage: "Testing Qwen 2.5 1.5B (1/2) · sample 6/12…".into(),
+            ..Default::default()
+        };
+        let view_b = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &batch_bench,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let _ = run_modal2_pass(&ctx, &p, &view_b, &mut ui_state, size, vec![]);
+        let (texts, _) = run_modal2_pass(&ctx, &p, &view_b, &mut ui_state, size, vec![]);
+        assert!(texts.iter().all(|(_, r)| r.max.x <= 481.0));
+        assert!(texts.iter().any(|(t, _)| t == "Benchmarking local AI writing models"));
+        assert!(texts.iter().any(|(t, _)| t == "50%"));
+        let cancel_r = texts.iter().find(|(t, _)| t == "Cancel").map(|(_, r)| *r).unwrap();
+        let actions = click_text_target(&ctx, &p, &view_b, &mut ui_state, size, cancel_r.center());
+        assert!(actions.iter().any(|a| matches!(a, UiAction::CancelBenchmark)));
+
+        // Subcase C: Install error for visible qwen3-4b appears inline on tab 1 and in fallback on tab 0.
+        let err_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            install_active: false,
+            install_kind: "local_llm".into(),
+            install_target_id: "qwen3-4b".into(),
+            install_error: Some("Network interrupted".into()),
+            ..Default::default()
+        };
+        let view_c = UiView {
+            models: &ollama_models,
+            ollama_available: true,
+            model_status: &err_status,
+            local_llm_status: &builtin_status,
+            installed_local_llm_ids: &builtin_ids,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        ui_state.voice_ai_tab = 1;
+        let _ = run_modal2_pass(&ctx, &p, &view_c, &mut ui_state, vec2(900.0, 800.0), vec![]);
+        let (texts_tab1, _) =
+            run_modal2_pass(&ctx, &p, &view_c, &mut ui_state, vec2(900.0, 800.0), vec![]);
+        let qwen3_y = texts_tab1
+            .iter()
+            .find(|(t, _)| t.contains("Qwen 3 4B"))
+            .map(|(_, r)| r.min.y)
+            .unwrap();
+        let err_y = texts_tab1
+            .iter()
+            .find(|(t, _)| t.contains("Network interrupted"))
+            .map(|(_, r)| r.min.y)
+            .expect("Install error must render on Download more tab");
+        assert!(err_y > qwen3_y, "Error ({err_y}) must render inline below Qwen 3 4B ({qwen3_y})");
+
+        ui_state.voice_ai_tab = 0;
+        let _ = run_modal2_pass(&ctx, &p, &view_c, &mut ui_state, vec2(900.0, 800.0), vec![]);
+        let (texts_tab0, _) =
+            run_modal2_pass(&ctx, &p, &view_c, &mut ui_state, vec2(900.0, 800.0), vec![]);
+        assert!(
+            texts_tab0.iter().any(|(t, _)| t.contains("Network interrupted")),
+            "Off-tab install error must still be visible via fallback"
+        );
+    }
+
+    #[test]
+    fn compact_cancel_btn_meets_wcag_aa_across_all_18_themes() {
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            let (fg, fill, _) = compact_cancel_colors(&p);
+            let ratio = crate::theme::contrast_ratio(fg, fill);
+            assert!(
+                ratio >= 4.5,
+                "{}: compact_cancel_btn contrast = {ratio:.2} (< 4.5)",
+                theme.label()
+            );
+        }
+    }
+
+    #[test]
+    fn general_dictation_renders_plain_and_clean_hotkeys_with_clear_and_conflict_labels() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for fam in ["semibold", "humanist", "serif"] {
+            fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::CadSlate.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
-        let settings = Settings::default();
-        let snap = crate::app::Snap {
-            phase: crate::engine::Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: crate::engine::EngineState::Ready("Apple SpeechAnalyzer · en_US".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
+        fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_t(s, out)),
+                _ => {}
+            }
+        }
+
+        for dictation_only in [false, true] {
+            let settings = Settings {
+                dictation_only,
+                clean_hotkey: None,
+                ..Settings::default()
+            };
+            let view = crate::ui::make_test_view(Page::Settings, &settings);
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general_dictation_card(ui, &p, &view, &mut SettingsUiState::default(), &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut texts));
+            let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(
+                joined.contains("Dictate & Paste hotkey"),
+                "dictation_only={dictation_only}: missing Dictate & Paste hotkey"
+            );
+            assert!(
+                !joined.contains("Dictation hotkey"),
+                "dictation_only={dictation_only}: old 'Dictation hotkey' label should be renamed"
+            );
+            assert!(
+                joined.contains("Dictate, Clean & Paste hotkey"),
+                "dictation_only={dictation_only}: missing Dictate, Clean & Paste hotkey"
+            );
+            let not_set_pos = texts
+                .iter()
+                .find(|(t, _)| t == "Not set")
+                .map(|(_, r)| r.center())
+                .expect("Not set well must render when clean_hotkey is None");
+            for pressed in [true, false] {
+                actions.clear();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                        events: vec![
+                            Event::PointerMoved(not_set_pos),
+                            Event::PointerButton {
+                                pos: not_set_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                render_general_dictation_card(ui, &p, &view, &mut SettingsUiState::default(), &mut actions);
+                            });
+                        });
+                    },
+                );
+            }
+            assert!(
+                actions.iter().any(|a| matches!(a, UiAction::OpenCleanHotkeyPicker)),
+                "Clicking Not set must emit OpenCleanHotkeyPicker, got {actions:?}"
+            );
+        }
+
+        // CleanDictation modal shows Clear shortcut when assigned and disables Apply when blocked.
+        let mut modal_state = HotkeyModalState {
+            open: true,
+            target: crate::settings_bridge::HotkeySlot::CleanDictation,
+            can_clear: true,
+            captured_value: "ctrl+shift+f8".into(),
+            captured_label: "Ctrl + Shift + F8".into(),
+            warning_level: "blocked".into(),
+            warning_message: "Already used as the Dictate & Paste hotkey.".into(),
+            ..Default::default()
         };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
+        let mut modal_actions = Vec::new();
+        let mut modal_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            modal_actions.clear();
+            modal_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| render_hotkey_modal(ctx, &p, &mut modal_state, &mut modal_actions),
+            );
+        }
+        let mut m_texts = Vec::new();
+        modal_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut m_texts));
+        let clear_pos = m_texts
+            .iter()
+            .find(|(t, _)| t == "Clear shortcut")
+            .map(|(_, r)| r.center())
+            .expect("Clear shortcut button must render when CleanDictation is assigned");
+        let apply_pos = m_texts
+            .iter()
+            .find(|(t, _)| t == "Use hotkey")
+            .map(|(_, r)| r.center())
+            .expect("Use hotkey button must render");
+
+        for pos in [apply_pos] {
+            for pressed in [true, false] {
+                modal_actions.clear();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
+                        events: vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| render_hotkey_modal(ctx, &p, &mut modal_state, &mut modal_actions),
+                );
+            }
+            assert!(
+                modal_actions.iter().all(|a| !matches!(a, UiAction::HotkeyModalApply(_))),
+                "Blocked hotkey must disable Use hotkey apply button"
+            );
+        }
+        for pressed in [true, false] {
+            modal_actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
+                    events: vec![
+                        Event::PointerMoved(clear_pos),
+                        Event::PointerButton {
+                            pos: clear_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| render_hotkey_modal(ctx, &p, &mut modal_state, &mut modal_actions),
+            );
+        }
+        assert!(
+            modal_actions.iter().any(|a| matches!(a, UiAction::HotkeyModalClear)),
+            "Clicking Clear shortcut must emit HotkeyModalClear, got {modal_actions:?}"
+        );
+
+        // Command Mode and Screen Assistant conflict helper reports "clean dictation key" for clean_hotkey.
+        let conflict_settings = Settings {
+            clean_hotkey: Some("pause".into()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            secondary_hotkey_conflict_label(Hotkey::Pause, &conflict_settings, crate::settings_bridge::HotkeySlot::CommandMode),
+            Some("clean dictation key")
+        );
+        assert_eq!(
+            secondary_hotkey_conflict_label(Hotkey::Pause, &conflict_settings, crate::settings_bridge::HotkeySlot::ScreenAssistant),
+            Some("clean dictation key")
+        );
+    }
+
+    #[test]
+    fn voice_ai_and_modal2_show_refresh_icon_btn_with_accessible_label_and_model_states() {
+        use std::collections::HashSet;
+        let (ctx, p) = init_modal_test_ctx();
+        ctx.enable_accesskit();
+        let stores = crate::ui::test_stores();
+
+        // 1. Missing selected Built-in model must NOT silently switch to another installed Built-in model.
+        let mut only_15b = HashSet::new();
+        only_15b.insert("qwen2.5-1.5b".to_owned());
+        let builtin_runtime = crate::local_llm::LocalLlmStatus {
+            runtime_installed: true,
+            ..stores.local_llm_status.clone()
+        };
+        let missing_builtin_settings = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::BuiltIn,
+            local_ai_model_id: "qwen3-4b".into(),
+            ..Settings::default()
+        };
+        let view_missing_builtin = UiView {
+            local_llm_status: &builtin_runtime,
+            installed_local_llm_ids: &only_15b,
+            ..crate::ui::make_test_view(Page::Settings, &missing_builtin_settings)
+        };
+        let sum_missing = resolve_active_ai_summary(&view_missing_builtin);
+        assert_eq!(sum_missing.model_label, "Qwen 3 4B (Q4_K_M)");
+        assert!(sum_missing.missing_selected, "missing selected Built-in must be flagged");
+
+        // Auto backend with missing selected Built-in (qwen3-4b) and online valid Ollama model routes to Ollama.
+        let auto_ollama_fallback = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::Auto,
+            local_ai_model_id: "qwen3-4b".into(),
+            local_model: "llama3.2:latest".into(),
+            ..Settings::default()
+        };
+        let online_ollama = vec!["llama3.2:latest".to_owned()];
+        let view_auto_fallback = UiView {
+            models: &online_ollama,
+            ollama_available: true,
+            local_llm_status: &builtin_runtime,
+            installed_local_llm_ids: &only_15b,
+            ..crate::ui::make_test_view(Page::Settings, &auto_ollama_fallback)
+        };
+        let sum_auto = resolve_active_ai_summary(&view_auto_fallback);
+        assert!(!sum_auto.selected_builtin, "Auto must fall back to Ollama when Built-in selection is missing and Ollama model is ready");
+        assert_eq!(sum_auto.backend_tag, "Ollama");
+        assert_eq!(sum_auto.status_label, "ready on Ollama");
+        assert!(!sum_auto.missing_selected);
+
+        // 2. Offline Ollama with disk-cached models -> "Ollama unavailable" (not ready), strictly distinct from online 0-model "No models installed".
+        let disk_models = vec!["qwen3.5:4b".to_owned()];
+        let ollama_settings = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::Ollama,
+            local_model: "qwen3.5:4b".into(),
+            ..Settings::default()
+        };
+        let view_ollama_offline = UiView {
+            models: &disk_models,
+            ollama_available: false,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            ..crate::ui::make_test_view(Page::Settings, &ollama_settings)
+        };
+        let sum_offline = resolve_active_ai_summary(&view_ollama_offline);
+        assert!(
+            sum_offline.status_label.contains("Ollama unavailable"),
+            "Expected 'Ollama unavailable', got {:?}",
+            sum_offline.status_label
+        );
+        assert_ne!(sum_offline.status_label, "No models installed");
+
+        let view_ollama_empty = UiView {
+            models: &[],
+            ollama_available: true,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            ..crate::ui::make_test_view(Page::Settings, &ollama_settings)
+        };
+        let sum_empty = resolve_active_ai_summary(&view_ollama_empty);
+        assert_eq!(sum_empty.status_label, "No models installed");
+
+        // 3. Row 3 & Modal 2 expose "Refresh local models" icon button (AccessKit Button) at wide and 480x760 Compact,
+        //    emit RefreshModels on click, and disable when models_refreshing == true.
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 0,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let row_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_ai(ui, &p, &view_missing_builtin, &mut ui_state, &mut actions);
+                    });
+                });
+            },
+        );
+        let row_update = row_out.platform_output.accesskit_update.expect("accesskit update");
+        let row_refresh_node = row_update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::Button
+                    && node.label() == Some("Refresh local models"))
+                .then_some(node)
+            })
+            .expect("Row 3 must expose 'Refresh local models' icon button");
+        let row_bounds = row_refresh_node.bounds().expect("Row 3 refresh button bounds");
+        let row_refresh_pos = pos2(
+            ((row_bounds.x0 + row_bounds.x1) * 0.5) as f32,
+            ((row_bounds.y0 + row_bounds.y1) * 0.5) as f32,
+        );
+        for pressed in [true, false] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    events: vec![
+                        Event::PointerMoved(row_refresh_pos),
+                        Event::PointerButton {
+                            pos: row_refresh_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_voice_ai(ui, &p, &view_missing_builtin, &mut ui_state, &mut actions);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::RefreshModels)),
+            "Clicking Row 3 Refresh local models must emit UiAction::RefreshModels"
+        );
+
+        // Also verify models_refreshing == true disables the Row 3 Refresh button in AccessKit.
+        ui_state.models_refreshing = true;
+        let disabled_row_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_voice_ai(ui, &p, &view_missing_builtin, &mut ui_state, &mut actions);
+                    });
+                });
+            },
+        );
+        let disabled_row_update = disabled_row_out
+            .platform_output
+            .accesskit_update
+            .expect("disabled row accesskit update");
+        let disabled_row_btn = disabled_row_update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::Button
+                    && node.label() == Some("Refresh local models"))
+                .then_some(node)
+            })
+            .expect("Row 3 Refresh local models must still exist when disabled");
+        assert!(
+            disabled_row_btn.is_disabled(),
+            "Row 3 Refresh local models must be disabled while models_refreshing == true"
+        );
+        ui_state.models_refreshing = false;
+
+        // Modal 2 wide & narrow: Refresh local models accessible label, click, no overlap,
+        // Installed/Ready vs Downloadable, missing Built-in banner without Active on qwen2.5-1.5b.
+        for (w, h) in [(900.0_f32, 800.0_f32), (480.0_f32, 760.0_f32)] {
+            ui_state.voice_modal = 2;
+            ui_state.voice_ai_tab = 0;
+            ui_state.models_refreshing = false;
+            let _ = run_modal2_pass(&ctx, &p, &view_missing_builtin, &mut ui_state, vec2(w, h), vec![]);
+            let (m_texts, _) = run_modal2_pass(&ctx, &p, &view_missing_builtin, &mut ui_state, vec2(w, h), vec![]);
+            let m_joined: String = m_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(!m_texts.is_empty(), "Modal 2 must render shapes at {w}x{h}");
+            assert!(!m_texts.iter().any(|(t, _)| t == "Active"), "Missing selected qwen3-4b must not mark qwen2.5-1.5b Active");
+            assert!(m_joined.contains("Qwen 3 4B (Q4_K_M)"), "Missing selected model must be flagged in Modal 2; got:\n{m_joined}");
+            assert!(m_joined.contains("Ready"), "Installed tab must mark ready models");
+            assert!(!m_texts.iter().any(|(t, _)| t == "Refresh"), "Text 'Refresh' button must be replaced by icon_action_btn");
+            let bench_r = m_texts
+                .iter()
+                .find(|(t, _)| t == "Benchmark all")
+                .map(|(_, r)| *r)
+                .expect("Modal 2 must render Benchmark all");
+
+            let (modal_ctx, _) = init_modal_test_ctx();
+            modal_ctx.enable_accesskit();
+            let mut m2_state = SettingsUiState {
+                section: SettingsSection::VoiceAi,
+                voice_modal: 2,
+                voice_ai_tab: 0,
+                models_refreshing: false,
+                ..Default::default()
+            };
+            let _ = run_modal2_pass(&modal_ctx, &p, &view_missing_builtin, &mut m2_state, vec2(w, h), vec![]);
+            let m_out = modal_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("test_modal2_scroll")
+                            .show(ui, |ui| {
+                                render_voice_ai(ui, &p, &view_missing_builtin, &mut m2_state, &mut actions);
+                            });
+                    });
+                },
+            );
+            let m_update = m_out.platform_output.accesskit_update.expect("Modal 2 accesskit update");
+            let m_refresh_bounds = m_update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    (node.role() == egui::accesskit::Role::Button
+                        && node.label() == Some("Refresh local models"))
+                    .then(|| node.bounds())
+                    .flatten()
+                })
+                .find(|b| (((b.y0 + b.y1) * 0.5) as f32 - bench_r.center().y).abs() < 24.0)
+                .expect("Modal 2 must expose 'Refresh local models' icon button on toolbar row");
+            assert!(
+                m_refresh_bounds.x1 <= f64::from(w) + 1.0,
+                "Modal 2 Refresh local models overflowed width {w}: {m_refresh_bounds:?}"
+            );
+            assert!(
+                bench_r.right() <= m_refresh_bounds.x0 as f32 + 1.0
+                    || m_refresh_bounds.x1 as f32 <= bench_r.left() + 1.0
+                    || bench_r.bottom() <= m_refresh_bounds.y0 as f32 + 1.0,
+                "Modal 2 Benchmark all {bench_r:?} overlapped Refresh local models {m_refresh_bounds:?} at {w}x{h}"
+            );
+            let m_refresh_pos = pos2(
+                ((m_refresh_bounds.x0 + m_refresh_bounds.x1) * 0.5) as f32,
+                ((m_refresh_bounds.y0 + m_refresh_bounds.y1) * 0.5) as f32,
+            );
+            let refresh_actions =
+                click_text_target(&modal_ctx, &p, &view_missing_builtin, &mut m2_state, vec2(w, h), m_refresh_pos);
+            assert!(
+                refresh_actions.iter().any(|a| matches!(a, UiAction::RefreshModels)),
+                "Clicking Modal 2 Refresh local models at {w}x{h} must emit RefreshModels"
+            );
+
+            ui_state.voice_ai_tab = 1;
+            let _ = run_modal2_pass(&ctx, &p, &view_missing_builtin, &mut ui_state, vec2(w, h), vec![]);
+            let (d_texts, _) = run_modal2_pass(&ctx, &p, &view_missing_builtin, &mut ui_state, vec2(w, h), vec![]);
+            let d_joined: String = d_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(d_joined.contains("Downloadable"), "Download more tab must distinguish Downloadable models");
+        }
+
+        // 4. Modal 2 keeps disk-cached Ollama models visible when offline and marks them "Ollama unavailable" (not "No models installed"),
+        //    strictly distinct from online 0-model "No models installed", and flags missing selected Ollama model.
+        ui_state.voice_modal = 2;
+        ui_state.voice_ai_tab = 0;
+        let _ = run_modal2_pass(&ctx, &p, &view_ollama_offline, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let (off_m_texts, _) =
+            run_modal2_pass(&ctx, &p, &view_ollama_offline, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let off_m_joined: String = off_m_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(off_m_joined.contains("qwen3.5:4b"), "Disk-cached Ollama model must stay visible when offline");
+        assert!(off_m_joined.contains("Ollama unavailable"));
+        assert!(!off_m_joined.contains("No models installed"));
+
+        let _ = run_modal2_pass(&ctx, &p, &view_ollama_empty, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let (emp_m_texts, _) =
+            run_modal2_pass(&ctx, &p, &view_ollama_empty, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let emp_m_joined: String = emp_m_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(emp_m_joined.contains("No models installed"));
+        assert!(!emp_m_joined.contains("Ollama unavailable"));
+
+        let missing_ollama_settings = Settings {
+            cleanup: true,
+            local_ai_backend: LocalAiBackend::Ollama,
+            local_model: "llama3:8b".into(),
+            ..Settings::default()
+        };
+        let view_missing_ollama = UiView {
+            models: &disk_models,
+            ollama_available: true,
+            local_llm_status: &stores.local_llm_status,
+            installed_local_llm_ids: &stores.installed_local_llm_ids,
+            ..crate::ui::make_test_view(Page::Settings, &missing_ollama_settings)
+        };
+        let sum_missing_ollama = resolve_active_ai_summary(&view_missing_ollama);
+        assert!(sum_missing_ollama.missing_selected);
+        let _ = run_modal2_pass(&ctx, &p, &view_missing_ollama, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let (miss_o_texts, _) =
+            run_modal2_pass(&ctx, &p, &view_missing_ollama, &mut ui_state, vec2(480.0, 760.0), vec![]);
+        let miss_o_joined: String = miss_o_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(miss_o_joined.contains("llama3:8b"));
+        assert!(!miss_o_texts.iter().any(|(t, _)| t == "Active"));
+
+        // 5. All 18 themes meet WCAG AA contrast on badge & icon_action_btn colors.
+        for theme in ThemeId::ALL {
+            let tp = theme.palette();
+            for tint in [None, Some(tp.green), Some(tp.amber), Some(tp.accent)] {
+                let (fg, fill, _) = widgets::badge_colors(&tp, tint, false);
+                let ratio = crate::theme::contrast_ratio(fg, fill);
+                assert!(ratio >= 4.5, "{}: badge contrast = {ratio:.2}", theme.label());
+            }
+            for (hov, en) in [(false, true), (true, true), (false, false)] {
+                let (fg, fill, _) = widgets::icon_action_btn_colors(&tp, hov, en);
+                let ratio = crate::theme::contrast_ratio(fg, fill);
+                assert!(ratio >= 4.5, "{}: icon_action_btn contrast = {ratio:.2}", theme.label());
+            }
+        }
+    }
+
+    #[test]
+    fn compact_header_replaces_tab_grid_and_setup_strip_with_dropdown_and_search() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = crate::storage::Settings {
+            layout: LayoutId::Compact,
+            ..Default::default()
+        };
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let mut ui_state = SettingsUiState::default();
+        let mut actions = Vec::new();
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        // 4-chip Active Setup Strip bottom-notched titles must NOT appear on Compact main view
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Hotkey") && !texts.iter().any(|(t, _)| t == "Cleanup"),
+            "Compact header must omit stacked 4-chip Active Setup Strip: {texts:?}"
+        );
+        // Compact chrome must place the first General card ("App mode" or "Dictation") high above the fold (y <= 105)
+        let first_card_y = texts
+            .iter()
+            .filter(|(t, _)| t == "App mode" || t == "Dictation")
+            .map(|(_, r)| r.top())
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            first_card_y <= 105.0,
+            "Compact header must keep first card starting <= 105px, got {first_card_y:.1}"
+        );
+
+        // Opening compact_nav_open shows all 6 sections with live summary subtitles
+        ui_state.compact_nav_open = true;
+        let out_nav = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                });
+            },
+        );
+        let mut nav_texts = Vec::new();
+        out_nav.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut nav_texts));
+        for sec_lbl in ["General", "Voice & AI", "Appearance", "Prompt Lab", "System", "Integrations"] {
+            assert!(
+                nav_texts.iter().any(|(t, _)| t == sec_lbl),
+                "Compact nav dropdown missing section {sec_lbl}"
+            );
+        }
+
+        // Inside a drill-down on Compact, top bar switches to <- Parent + Title (no duplicate breadcrumb card)
+        ui_state.compact_nav_open = false;
+        ui_state.screen_assistant_open = true;
+        let out_drill = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut ui_state, &mut actions);
+                });
+            },
+        );
+        let mut drill_texts = Vec::new();
+        out_drill.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut drill_texts));
+        let back_count = drill_texts.iter().filter(|(t, _)| t == "General").count();
+        assert_eq!(back_count, 1, "Compact drill-down top bar must show a single Back button to General: {drill_texts:?}");
+    }
+
+    #[test]
+    fn drilldowns_render_in_page_for_screen_assistant_and_voice_models() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = crate::storage::Settings::default();
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+
+        // 1. General shows Screen Assistant summary card with Configure button (full controls hidden until clicked)
+        let mut state = SettingsUiState::default();
+        let mut actions = Vec::new();
+        let out_closed = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut closed_texts = Vec::new();
+        out_closed.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut closed_texts));
+        assert!(closed_texts.iter().any(|(t, _)| t == "Screen Assistant"));
+        assert!(closed_texts.iter().any(|(t, _)| t == "Configure"));
+        assert!(!closed_texts.iter().any(|(t, _)| t == "Capture scope"));
+
+        // Click Configure -> opens Screen Assistant drill-down inline
+        let cfg_pos = closed_texts
+            .iter()
+            .find(|(t, _)| t == "Configure")
+            .map(|(_, r)| r.center())
+            .expect("Configure button");
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                    events: vec![
+                        Event::PointerMoved(cfg_pos),
+                        Event::PointerButton {
+                            pos: cfg_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_settings(ui, &p, &view, &mut state, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(state.screen_assistant_open, "Configure must open Screen Assistant drill-down");
+        let out_open = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut open_texts = Vec::new();
+        out_open.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut open_texts));
+        assert!(open_texts.iter().any(|(t, _)| t == "Capture scope"));
+        assert!(open_texts.iter().any(|(t, _)| t == "Back to General"));
+
+        // 2. Voice & AI drill-down renders inline (zero floating window/scrim layers)
+        state.screen_assistant_open = false;
+        state.section = SettingsSection::VoiceAi;
+        state.voice_modal = 2;
+        let out_m2 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut m2_texts = Vec::new();
+        out_m2.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut m2_texts));
+        assert!(m2_texts.iter().any(|(t, _)| t == "AI writing model & benchmarks"));
+        assert!(m2_texts.iter().any(|(t, _)| t == "Back to Voice & AI"));
+        assert!(
+            ctx.data(|d| d.get_temp::<egui::LayerId>(Id::new("voice_modal_layer_id"))).is_none(),
+            "In-page drill-down must not spawn a floating voice_modal_layer_id window"
+        );
+    }
+
+    #[test]
+    fn hotkey_modal_has_compact_bounds_modal_layer_and_focus_return_without_breaking_capture() {
+        let (ctx, p) = init_modal_test_ctx();
+        let opener_id = Id::new("test_hotkey_opener_btn");
+        ctx.data_mut(|d| d.insert_temp(Id::new("hotkey_modal_opener_id"), opener_id));
+
+        let mut hk_state = HotkeyModalState {
+            open: true,
+            listening: true,
+            captured_value: "ctrl_r".into(),
+            captured_label: "Right Ctrl".into(),
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui.allocate_response(vec2(80.0, 28.0), Sense::click());
+                    });
+                    render_hotkey_modal(ctx, &p, &mut hk_state, &mut actions);
+                },
+            );
+        }
+        assert!(ctx.memory(|m| m.top_modal_layer().is_some()), "Hotkey modal must set egui modal_layer");
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        for (_, r) in &texts {
+            assert!(r.bottom() <= 756.0 && r.top() >= 4.0, "Hotkey modal content must stay inside 480x760: {r:?}");
+        }
+        assert!(texts.iter().any(|(t, _)| t == "Use hotkey"));
+
+        // Raw key capture still works while listening = true
+        actions.clear();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                events: vec![Event::Key {
+                    key: Key::F9,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                render_hotkey_modal(ctx, &p, &mut hk_state, &mut actions);
+            },
+        );
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::HotkeyModalCaptureKey(_))),
+            "Listening hotkey modal must still capture raw Ctrl+F9: {actions:?}"
+        );
+
+        // Closing restores focus to opener_id
+        hk_state.open = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                render_hotkey_modal(ctx, &p, &mut hk_state, &mut actions);
+            },
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(opener_id));
+    }
+
+    #[test]
+    fn appearance_compact_deck_filters_shuffles_expands_6x3_jewels_and_meets_wcag() {
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::All).len(), 10);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Dark).len(), 7);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Light).len(), 3);
+        let textured_pool = filtered_themes(crate::ui::ThemeFilter::Textured);
+        assert_eq!(textured_pool.len(), 9);
+        assert_eq!(textured_pool.iter().filter(|t| t.palette().dark).count(), 6);
+        assert_eq!(textured_pool.iter().filter(|t| !t.palette().dark).count(), 3);
+        assert_eq!(theme_filter_button_label(crate::ui::ThemeFilter::All), "All themes (10)");
+        assert_eq!(theme_filter_pool_label(crate::ui::ThemeFilter::Textured), "9 textured");
+
+        let dark_pool = filtered_themes(crate::ui::ThemeFilter::Dark);
+        let picked = next_shuffled_theme(dark_pool[0], &dark_pool, 0);
+        assert_ne!(picked, dark_pool[0]);
+        assert!(dark_pool.contains(&picked));
+
+        let (ctx, p) = init_modal_test_ctx();
+        ctx.enable_accesskit();
+        let settings = crate::storage::Settings {
+            layout: LayoutId::Compact,
+            ..Default::default()
+        };
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let mut state = SettingsUiState {
+            section: SettingsSection::Appearance,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out_collapsed = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_appearance(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let upd = out_collapsed.platform_output.accesskit_update.expect("accesskit update");
+        let btn_labels: Vec<&str> = upd
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label())
+            .collect();
+        for expected in [
+            "All themes (10)",
+            "Dark themes (7)",
+            "Light themes (3)",
+            "Textured themes (9)",
+            "Previous color scheme",
+            "Next color scheme",
+            "Shuffle color scheme",
+            "Show all 10 Shader Jewels",
+        ] {
+            assert!(
+                btn_labels.contains(&expected),
+                "Missing symbol button accessible label {expected:?}; got {btn_labels:?}"
+            );
+        }
+        assert!(
+            !btn_labels.iter().any(|l| l.starts_with("Rose dawn")),
+            "Collapsed Compact Deck must not render all 10 jewel buttons yet"
+        );
+
+        state.theme_deck_expanded = true;
+        let out_expanded = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_appearance(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let upd_exp = out_expanded.platform_output.accesskit_update.expect("accesskit update");
+        let jewel_count = ThemeId::CURATED
+            .iter()
+            .filter(|th| {
+                upd_exp
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label().is_some_and(|l| l.starts_with(th.label())))
+            })
+            .count();
+        assert_eq!(jewel_count, 10, "Expanded Compact Deck must expose all 10 curated Shader Jewels");
+
+        for q in ["textured", "kanagawa", "rose", "mocha", "prism", "psychedelic", "flexoki", "woodcut", "beacon"] {
+            let hits = search_settings_entries(q, false);
+            assert!(
+                hits.iter().any(|e| e.section == SettingsSection::Appearance && e.target_key == "appearance.theme"),
+                "Expected Settings Search hit for {q:?} in Appearance; got {hits:?}"
+            );
+        }
+
+        for theme in ThemeId::ALL {
+            let tp = theme.palette();
+            for (sel, hov) in [(false, false), (false, true), (true, false)] {
+                let (fg, fill, _) = widgets::icon_toggle_btn_colors(&tp, sel, hov);
+                let ratio = crate::theme::contrast_ratio(fg, fill);
+                assert!(ratio >= 4.5, "{}: icon_toggle_btn contrast = {ratio:.2}", theme.label());
+            }
+        }
+    }
+
+    #[test]
+    fn settings_search_privacy_jumps_reach_the_named_controls_without_changing_them() {
+        for dictation_only in [false, true] {
+            let settings = Settings { dictation_only, ..Settings::default() };
+            let view = crate::ui::make_test_view(Page::Settings, &settings);
+            for (query, key, section) in [
+                ("microphone", "general.microphone", SettingsSection::General),
+                ("mic", "general.microphone", SettingsSection::General),
+                ("microhpone", "general.microphone", SettingsSection::General),
+                ("ofline", "voice_ai.speech_models", SettingsSection::VoiceAi),
+                ("histroy", "system.history", SettingsSection::System),
+                ("offline", "voice_ai.speech_models", SettingsSection::VoiceAi),
+                ("history", "system.history", SettingsSection::System),
+                ("clear history", "system.history", SettingsSection::System),
+                ("cloud", "prompt_lab.cloud", SettingsSection::PromptLab),
+            ] {
+                let hits = search_settings_entries(query, dictation_only);
+                if dictation_only && query == "cloud" {
+                    assert!(hits.is_empty(), "Cloud controls require Full Workspace");
+                    continue;
+                }
+                assert_eq!(hits.first().map(|hit| hit.target_key), Some(key), "{query}");
+                let (ctx, p) = init_modal_test_ctx();
+                let mut state = SettingsUiState { filter: query.into(), ..Default::default() };
+                let mut actions = Vec::new();
+                let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0));
+                let mut labels = Vec::new();
+                for frame in 0..4 {
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(f64::from(frame) * 0.25),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                egui::ScrollArea::vertical().show(ui, |ui| {
+                                    if frame == 0 {
+                                        render_search_jump_results(
+                                            ui,
+                                            &p,
+                                            &mut state,
+                                            &hits,
+                                            true,
+                                            dictation_only,
+                                        );
+                                    }
+                                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                                });
+                            });
+                        },
+                    );
+                    labels.clear();
+                    for shape in &out.shapes {
+                        collect_modal_texts(&shape.shape, &mut labels);
+                    }
+                }
+                let target = if key == "voice_ai.speech_models" { "Voice recognition model" } else { hits[0].title };
+                assert!(
+                    labels.iter().any(|(label, rect)| label == target && screen.contains_rect(*rect)),
+                    "Jump to {query} missed {target}: {labels:?}"
+                );
+                assert_eq!(state.section, section, "{query}");
+                assert_eq!(state.search_highlight_key.as_deref(), Some(key), "{query}");
+                assert!(state.search_scroll_to_key.is_none(), "No matching row for {query}");
+                assert!(!state.confirm_clear_history && actions.is_empty(), "{query}: {actions:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_search_1click_jump_reaches_tabs_drilldowns_and_collapsed_drawers() {
+        let ctx = egui::Context::default();
+
+        let zonos = search_settings_entries("zonos", false);
+        assert!(
+            zonos.iter().any(|e| e.section == SettingsSection::General && e.target_key == "screen_assistant.tts"),
+            "Expected Zonos match in Screen Assistant: {zonos:?}"
+        );
+        let mut state = SettingsUiState::default();
+        apply_settings_search_jump(&ctx, &mut state, &zonos[0]);
+        assert_eq!(state.section, SettingsSection::General);
+        assert!(state.screen_assistant_open);
+
+        let vram = search_settings_entries("vram", false);
+        assert!(
+            vram.iter().any(|e| e.section == SettingsSection::VoiceAi && e.target_key == "voice_ai.ai_models"),
+            "Expected VRAM match in Voice & AI: {vram:?}"
+        );
+
+        let lc = search_settings_entries("lowercase", false);
+        assert!(!lc.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &lc[0]);
+        assert_eq!(state.section, SettingsSection::VoiceAi);
+        assert_eq!(state.voice_modal, 0);
+        assert!(state.style_ui.fine_tune_open);
+
+        let ws = search_settings_entries("writing samples", false);
+        assert!(!ws.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &ws[0]);
+        assert!(state.style_ui.samples_open);
+
+        let mcp = search_settings_entries("mcp json", false);
+        assert!(!mcp.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &mcp[0]);
+        assert_eq!(state.section, SettingsSection::Integrations);
+        assert!(ctx.data(|d| d.get_temp::<bool>(Id::new("settings_mcp_json_preview_open")).unwrap_or(false)));
+
+        // Dictation Only hides full-workspace-only entries like Integrations, Screen Assistant, and Command Mode
+        assert!(search_settings_entries("mcp json", true).is_empty());
+        assert!(search_settings_entries("zonos", true).is_empty());
+        assert!(search_settings_entries("command mode", true).is_empty());
+        assert!(!search_settings_entries("sound pack", true).is_empty());
+        assert!(!search_settings_entries("speech language", true).is_empty());
+
+        // Writing preferences stays visible when searching other sections, hides when AI drill-down opens
+        assert!(writing_settings_visible(SettingsSection::VoiceAi, 0, false, "theme"));
+        assert!(!writing_settings_visible(SettingsSection::VoiceAi, 2, false, ""));
+
+        // External close (simulating app.shortcuts() Esc) restores focus to screen_assistant_opener_id
+        let (sa_ctx, _) = init_modal_test_ctx();
+        let sa_p = ThemeId::CadSlate.palette();
+        let sa_settings = crate::storage::Settings::default();
+        let sa_view = crate::ui::make_test_view(Page::Settings, &sa_settings);
+        let sa_opener = Id::new("test_sa_opener_btn");
+        sa_ctx.data_mut(|d| d.insert_temp(Id::new("screen_assistant_opener_id"), sa_opener));
+        let mut sa_state = SettingsUiState {
+            section: SettingsSection::General,
+            screen_assistant_open: true,
+            ..Default::default()
+        };
+        let mut sa_actions = Vec::new();
+        let _ = sa_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &sa_p, &sa_view, &mut sa_state, &mut sa_actions);
+                });
+            },
+        );
+        sa_state.screen_assistant_open = false;
+        let _ = sa_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &sa_p, &sa_view, &mut sa_state, &mut sa_actions);
+                });
+            },
+        );
+        assert_eq!(sa_ctx.memory(|m| m.focused()), Some(sa_opener));
+    }
+
+    #[test]
+    fn f12_s4_settings_search_covers_all_24_themes_and_distinct_integration_targets() {
+        for theme in ThemeId::CURATED {
+            let q = theme.label().to_lowercase();
+            let hits = search_settings_entries(&q, false);
+            assert!(
+                hits.iter().any(|e| e.target_key == "appearance.theme"),
+                "theme {:?} must match appearance.theme in SETTINGS_SEARCH_INDEX",
+                theme.label()
+            );
+        }
+        let tb = search_settings_entries("toolbox", false);
+        assert!(
+            tb.iter().any(|e| e.target_key == "integrations.toolbox"),
+            "toolbox search must target integrations.toolbox"
+        );
+        let al = search_settings_entries("auto-learn", false);
+        assert!(
+            al.iter().any(|e| e.target_key == "integrations.autolearn"),
+            "auto-learn search must target integrations.autolearn"
+        );
+        let vibe = search_settings_entries("vibe coding", false);
+        assert!(
+            vibe.iter().any(|e| e.target_key == "integrations.vibe"),
+            "vibe coding search must target integrations.vibe"
+        );
+    }
+
+    #[test]
+    fn f13_slice3_integrations_search_key_split() {
+        let dl = search_settings_entries("deep links", false);
+        assert!(
+            dl.iter().any(|e| e.target_key == "integrations.deeplinks"),
+            "deep links search must target distinct integrations.deeplinks"
+        );
+        let calls = search_settings_entries("zoom", false);
+        assert!(
+            calls.iter().any(|e| e.target_key == "integrations.calls"),
+            "call auto-detect search must target integrations.calls"
+        );
+    }
+
+    #[test]
+    fn desktop_settings_tabs_expose_selectable_widget_info_and_focus_ring() {
+        let (ctx, p) = init_modal_test_ctx();
+        ctx.enable_accesskit();
+        let settings = Settings::default();
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let mut state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let upd = out
+            .platform_output
+            .accesskit_update
+            .expect("desktop Settings must emit accesskit update");
+        for sec in SettingsSection::ALL {
+            let want_toggled = if sec == SettingsSection::VoiceAi {
+                egui::accesskit::Toggled::True
+            } else {
+                egui::accesskit::Toggled::False
+            };
+            let found = upd.nodes.iter().any(|(_, node)| {
+                node.label() == Some(sec.label()) && node.toggled() == Some(want_toggled)
+            });
+            assert!(
+                found,
+                "Desktop Settings tab {:?} must expose SelectableLabel WidgetInfo with toggled={want_toggled:?}",
+                sec.label()
+            );
+        }
+    }
+
+    #[test]
+    fn drilldown_focus_returns_to_real_opener_or_settings_search_and_focuses_screen_assistant_back() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings::default();
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let desktop_screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 760.0));
+
+        // 1. Voice & AI Change buttons persist real widget IDs so fallback focus returns to them.
+        let mut state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let speech_change_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID)))
+            .expect("Voice recognition Change button ID must be persisted");
+        let ai_change_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new(crate::ui::AI_MODEL_CHANGE_BTN_ID)))
+            .expect("AI model Change button ID must be persisted");
+        assert_ne!(speech_change_id, ai_change_id);
+
+        // Programmatic open of Modal 2 (no opener override) -> Esc returns focus to real AI Change btn.
+        state.voice_modal = 2;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        assert_eq!(state.voice_modal, 0);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(ai_change_id),
+            "Closing Voice Modal 2 must return focus to the real AI Change button ID"
+        );
+
+        // 2. Search jump into VoiceModal sets opener to SETTINGS_SEARCH_ID; Esc restores it.
+        let offline_hit = search_settings_entries("offline", false);
+        assert!(!offline_hit.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &offline_hit[0]);
+        assert_eq!(state.voice_modal, 1);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(Id::new(crate::ui::SETTINGS_SEARCH_ID)),
+            "Closing search-jumped Voice drilldown must restore focus to Settings search box"
+        );
+
+        // 3. Search jump into ScreenAssistant focuses Back to General on open and returns to search on Esc.
+        let zonos_hit = search_settings_entries("zonos", false);
+        assert!(!zonos_hit.is_empty());
+        apply_settings_search_jump(&ctx, &mut state, &zonos_hit[0]);
+        assert!(state.screen_assistant_open);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let sa_back_id = ctx
+            .data(|d| d.get_temp::<Id>(Id::new(crate::ui::SCREEN_ASSISTANT_BACK_BTN_ID)))
+            .expect("Screen Assistant Back to General ID must be persisted");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(sa_back_id),
+            "Opening Screen Assistant drilldown must request initial focus on Back to General"
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(desktop_screen),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        assert!(!state.screen_assistant_open);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(Id::new(crate::ui::SETTINGS_SEARCH_ID)),
+            "Closing search-jumped Screen Assistant drilldown must return focus to Settings search box"
+        );
+    }
+
+    #[test]
+    fn gemini_live_exposes_elevenlabs_fallback_off_switch_and_cloud_api_subtitle_names_elevenlabs() {
+        let (ctx, p) = init_modal_test_ctx();
+        ctx.enable_accesskit();
+        let settings = Settings {
+            assistant_provider: PromptProvider::Gemini,
+            assistant_live_mode: true,
+            assistant_use_elevenlabs: true,
+            assistant_use_zonos: false,
+            cloud_enabled: true,
+            ..Settings::default()
+        };
+        let view = crate::ui::make_test_view(Page::Settings, &settings);
+        let mut state = SettingsUiState {
+            section: SettingsSection::General,
+            screen_assistant_open: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 1200.0));
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_general_screen_assistant_card(ui, &p, &view, &mut state, &mut actions);
+                    });
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        assert!(
+            texts.iter().any(|(t, _)| t == "Fallback spoken voice"),
+            "Gemini Live must expose Fallback spoken voice row: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "ElevenLabs fallback active"),
+            "Gemini Live with ElevenLabs enabled must warn about ElevenLabs fallback: {texts:?}"
+        );
+        let use_win_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Use Windows voice")
+            .map(|(_, r)| *r)
+            .expect("Gemini Live with ElevenLabs enabled must show 1-click Use Windows voice button");
+        assert!(
+            use_win_rect.right() <= screen.right(),
+            "Use Windows voice must stay inside 480px Compact width: {use_win_rect:?}"
+        );
+        let use_win_pos = use_win_rect.center();
+
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        Event::PointerMoved(use_win_pos),
+                        Event::PointerButton {
+                            pos: use_win_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_general_screen_assistant_card(
+                                ui,
+                                &p,
+                                &view,
+                                &mut state,
+                                &mut actions,
+                            );
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::SetAssistantTtsBackend(AssistantTtsBackend::Windows)
+            )),
+            "Clicking Use Windows voice must emit SetAssistantTtsBackend(Windows): {actions:?}"
+        );
+
+        // Prompt Lab "Allow paid cloud APIs" help text must name Anthropic, OpenAI, Gemini, and ElevenLabs.
+        let cloud_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_prompt_lab_cloud_card(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut cloud_texts = Vec::new();
+        cloud_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut cloud_texts));
+        let cloud_joined: String = cloud_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let has_complete_cloud_subtitle = cloud_joined.contains("Anthropic")
+            && cloud_joined.contains("OpenAI")
+            && cloud_joined.contains("Gemini")
+            && cloud_joined.contains("ElevenLabs");
+        assert!(
+            has_complete_cloud_subtitle,
+            "Allow paid cloud APIs subtitle must name Anthropic, OpenAI, Gemini, and ElevenLabs; got:\n{cloud_joined}"
+        );
+    }
+
+    #[test]
+    fn dictation_only_empty_search_explains_full_workspace_controls_and_behavior_label() {
+        // Auto-learn dictionary edits location must match the "Behavior" card title.
+        let autolearn_entry = SETTINGS_SEARCH_INDEX
+            .iter()
+            .find(|e| e.target_key == "integrations.autolearn")
+            .expect("autolearn search entry must exist");
+        assert_eq!(autolearn_entry.location, "General · Behavior");
+
+        // Typo aliases ("cluod", "colud") and Full-Workspace-only queries explain Full Workspace mode.
+        for q in [
+            "cluod",
+            "colud",
+            "cloud",
+            "cloud api",
+            "openai",
+            "gemini",
+            "claude",
+            "ask screen",
+            "prompt",
+            "mcp",
+            "integrations",
+            "meetings",
+        ] {
+            assert!(
+                search_settings_entries(q, true).is_empty(),
+                "{q:?} should have no Dictation Only hits"
+            );
+            let (msg, offer_mode) = empty_search_hint(q, true);
+            assert!(
+                offer_mode && msg.contains("Full Workspace"),
+                "Dictation Only empty search for {q:?} must explain Full Workspace; got {msg:?}"
+            );
+        }
+
+        // Unmatched gibberish still falls back to generic hint without offering App mode jump.
+        let (generic_msg, offer_generic) = empty_search_hint("zzzyyyxxx", true);
+        assert!(!offer_generic);
+        assert!(generic_msg.contains("Try a different search term"));
+    }
+
+    #[test]
+    fn microphone_row_renders_refresh_button_and_empty_mic_amber_hint() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings::default();
+        let mut view = crate::ui::make_test_view(Page::Settings, &settings);
+        view.mics = &[];
+        let mut state = SettingsUiState {
+            section: SettingsSection::General,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0));
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_general_dictation_card(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            joined.contains("No microphone detected"),
+            "Empty mic list must show clear amber hint; got:\n{joined}"
+        );
+        let refresh_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Refresh")
+            .map(|(_, r)| r.center())
+            .expect("Microphone row must render Refresh button");
+
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        Event::PointerMoved(refresh_pos),
+                        Event::PointerButton {
+                            pos: refresh_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_general_dictation_card(ui, &p, &view, &mut state, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::RefreshMics)),
+            "Clicking Microphone Refresh must emit UiAction::RefreshMics: {actions:?}"
+        );
+
+        // When at least one mic is present, the empty-mic warning disappears.
+        let mics = ["USB Microphone".to_owned()];
+        let view_with_mic = UiView { mics: &mics, ..view };
+        let out_with_mic = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_general_dictation_card(ui, &p, &view_with_mic, &mut state, &mut actions);
+                });
+            },
+        );
+        let mut texts_with_mic = Vec::new();
+        out_with_mic
+            .shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts_with_mic));
+        assert!(
+            !texts_with_mic
+                .iter()
+                .any(|(t, _)| t.contains("No microphone detected")),
+            "Detected microphones must hide the No microphone detected hint"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn pareto_missing_parakeet_hides_broken_install_and_updates_disclose_model_reuse() {
+        use crate::models::{InstallManager, PARAKEET_ID, SPEECH_CATALOG};
+
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings::default();
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: false,
+            ..Default::default()
+        };
+        let view = UiView {
+            model_status: &model_status,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 1,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+
+        assert!(
+            joined.contains("In full ZIP"),
+            "Missing Parakeet row must show 'In full ZIP' badge instead of a dead Install button; got:\n{joined}"
+        );
+        let downloadable_whisper_count = SPEECH_CATALOG
+            .iter()
+            .filter(|e| !e.filename.is_empty())
+            .count();
+        let install_rects: Vec<egui::Rect> = texts
+            .iter()
+            .filter(|(t, _)| t == "Install")
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(
+            install_rects.len(),
+            downloadable_whisper_count,
+            "Only downloadable Whisper models should render an Install button (got {} vs {})",
+            install_rects.len(),
+            downloadable_whisper_count
+        );
+
+        // Clicking the Parakeet card area must never emit InstallSpeechModel(PARAKEET_ID).
+        let parakeet_y = texts
+            .iter()
+            .find(|(t, _)| t.contains("Parakeet"))
+            .map(|(_, r)| r.center())
+            .expect("Parakeet row must render");
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        Event::PointerMoved(parakeet_y),
+                        Event::PointerButton {
+                            pos: parakeet_y,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, UiAction::InstallSpeechModel(id) if id == PARAKEET_ID)),
+            "Parakeet must never emit InstallSpeechModel when not downloadable: {actions:?}"
+        );
+
+        // Defensive InstallManager fallback message also explains where Parakeet lives.
+        let mgr = std::sync::Arc::new(InstallManager::new());
+        let resp = mgr.start("speech", PARAKEET_ID, String::new(), false);
+        assert_eq!(resp["ok"], false);
+        let msg = resp["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("full offline Windows ZIP"),
+            "Defensive Parakeet install rejection must mention full offline Windows ZIP; got: {msg:?}"
+        );
+
+        // System -> App updates idle subtitle discloses speech model reuse (R01) across Desk and Compact 480x760.
+        for size in [vec2(900.0, 900.0), vec2(480.0, 760.0)] {
+            let mut sys_actions = Vec::new();
+            let sys_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_system_updates_card(ui, &p, &view, &mut sys_actions);
+                    });
+                },
+            );
+            let mut sys_texts = Vec::new();
+            sys_out
+                .shapes
+                .iter()
+                .for_each(|c| collect_modal_texts(&c.shape, &mut sys_texts));
+            let sys_joined: String = sys_texts
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                sys_joined.contains("reuse your installed speech models"),
+                "App updates idle subtitle must disclose speech model reuse at {size:?}; got:\n{sys_joined}"
+            );
+        }
+
+        // Also verify missing Parakeet modal renders cleanly at Compact 480x760 without a dead Install button.
+        let compact_screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0));
+        let mut compact_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            actions.clear();
+            compact_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(compact_screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                    });
+                },
+            );
+        }
+        let mut compact_texts = Vec::new();
+        compact_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut compact_texts));
+        let compact_joined: String = compact_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            compact_joined.contains("In full ZIP"),
+            "Compact 480x760 missing Parakeet row must show 'In full ZIP'; got:\n{compact_joined}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_speech_modal_renders_backends_and_emits_use_action_in_compact_and_desk() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings::default();
         let mut installed_speech = std::collections::HashSet::new();
         installed_speech.insert(APPLE_SPEECH_ID.into());
         installed_speech.insert(QWEN3_ASR_ID.into());
@@ -9182,76 +15725,11 @@ mod tests {
             installed_speech_ids: installed_speech,
             ..Default::default()
         };
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
-        let models = Vec::new();
         let view = UiView {
-            page: Page::Settings,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &models,
-            ollama_available: false,
-            mics: &[],
             model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
             hotkey_display: "Right Option (⌥)",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &crate::ui::test_stores().dictionary,
-            folders: &crate::ui::test_stores().folders,
-            scratchpad: &crate::ui::test_stores().scratchpad,
-            tasks_store: &crate::ui::test_stores().tasks_store,
-            unified_tasks: &crate::ui::test_stores().unified_tasks,
-            transforms: &crate::ui::test_stores().transforms,
-            transform_run: &crate::ui::test_stores().transform_run,
-            style_profile: &crate::ui::test_stores().style_profile,
-            insights_report: &crate::ui::test_stores().insights_report,
-            voice_profile: &crate::ui::test_stores().voice_profile,
-            voice_profile_cache: &crate::ui::test_stores().voice_profile_cache,
-            meeting_templates: &crate::ui::test_stores().meeting_templates,
-            meeting_skills: &crate::ui::test_stores().meeting_skills,
-            meeting_qa: &crate::ui::test_stores().meeting_qa,
-            local_llm_status: &crate::ui::test_stores().local_llm_status,
-            installed_local_llm_ids: &crate::ui::test_stores().installed_local_llm_ids,
-            vibe_stats: &crate::ui::test_stores().vibe_stats,
-            active_call: None,
-            tour_registry: &crate::ui::test_stores().tour_registry,
-            checklist: &crate::ui::test_stores().checklist,
-            mic_quiz: &crate::ui::test_stores().mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
         };
-
-        fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match shape {
-                egui::epaint::Shape::Text(t) => {
-                    out.push((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size())));
-                }
-                egui::epaint::Shape::Vec(v) => {
-                    for s in v {
-                        collect_t(s, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-
         let mut ui_state = SettingsUiState {
             section: SettingsSection::VoiceAi,
             voice_modal: 1,
@@ -9274,7 +15752,10 @@ mod tests {
             );
         }
         let mut compact_texts = Vec::new();
-        compact_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut compact_texts));
+        compact_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut compact_texts));
         assert!(compact_texts.iter().any(|(t, _)| t == "Apple SpeechAnalyzer"));
         assert!(compact_texts.iter().any(|(t, _)| t == "Done"));
 
@@ -9294,7 +15775,10 @@ mod tests {
             );
         }
         let mut desk_texts = Vec::new();
-        desk_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut desk_texts));
+        desk_out
+            .shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut desk_texts));
         assert!(desk_texts.iter().any(|(t, _)| t == "Apple SpeechAnalyzer"));
         assert!(desk_texts.iter().any(|(t, _)| t == "Qwen3-ASR 0.6B"));
         assert!(!desk_texts.iter().any(|(t, _)| t == "Parakeet Unified English 0.6B"));
@@ -9329,7 +15813,9 @@ mod tests {
             );
         }
         assert!(
-            actions.iter().any(|a| matches!(a, UiAction::SelectSpeechModel(id) if id == QWEN3_ASR_ID)),
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::SelectSpeechModel(id) if id == QWEN3_ASR_ID)),
             "Clicking Use on Qwen3-ASR must emit SelectSpeechModel({QWEN3_ASR_ID}), got {actions:?}"
         );
     }

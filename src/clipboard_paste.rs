@@ -15,8 +15,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetAncestor, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW,
-    TranslateMessage, GA_ROOT, HWND_MESSAGE, MSG, WM_CLOSE, WM_DESTROY, WNDCLASSW,
+    GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage,
+    RegisterClassW, TranslateMessage, GA_ROOT, GUITHREADINFO, HWND_MESSAGE, MSG, WM_CLOSE,
+    WM_DESTROY, WNDCLASSW,
 };
 
 const CF_TEXT: u32 = 1;
@@ -32,14 +33,19 @@ const WM_RENDERFORMAT: u32 = 0x0305;
 const WM_RENDERALLFORMATS: u32 = 0x0306;
 const WM_DESTROYCLIPBOARD: u32 = 0x0307;
 const WM_TIMER: u32 = 0x0113;
+const WM_APP_MANUAL_PASTE_GESTURE: u32 = 0x8001;
 const TIMER_MANUAL_RESTORE: usize = 1;
-const MANUAL_RESTORE_SETTLE_MS: u32 = 150;
+const MANUAL_RESTORE_SETTLE_MS: u32 = 300;
+const MANUAL_RESTORE_PRE_RENDERED_SETTLE_MS: u32 = 450;
+const USER_PASTE_GESTURE_WINDOW_US: u64 = 2_000_000;
 const MANUAL_RESTORE_RETRY_MS: u32 = 80;
 const MANUAL_RESTORE_MAX_RETRIES: u8 = 25;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const RECEIPT_TIMEOUT: Duration = Duration::from_millis(1000);
+const PRE_RENDERED_PASTE_SETTLE: Duration = Duration::from_millis(450);
 const NULL_READER_SETTLE: Duration = Duration::from_millis(25);
+const MULTI_FORMAT_SETTLE: Duration = Duration::from_millis(45);
 const CP_ACP: u32 = 0;
 const CP_OEMCP: u32 = 1;
 
@@ -97,7 +103,9 @@ struct ActiveDelivery {
     target_pid: u32,
     focus_pid: u32,
     sent_paste: bool,
+    pre_paste_rendered: bool,
     manual_restore: bool,
+    staged_at_us: u64,
     target_read: bool,
     null_reader_read_at: Option<Instant>,
     render_error: bool,
@@ -146,7 +154,6 @@ static PENDING: Mutex<Option<PendingRecovery>> = Mutex::new(None);
 static OWNER: Mutex<Option<OwnerState>> = Mutex::new(None);
 static PRIVACY_FORMATS: OnceLock<Option<[u32; 3]>> = OnceLock::new();
 static CF_HTML_FORMAT: OnceLock<Option<u32>> = OnceLock::new();
-#[allow(dead_code)]
 static OBSERVER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn cf_html_format() -> Option<u32> {
@@ -192,11 +199,84 @@ EndFragment:{end_fragment:010}\r\n"
     out
 }
 
-fn should_trigger_manual_restore(manual_restore: bool, reader_pid: u32, own_pid: u32) -> bool {
-    manual_restore && (reader_pid == 0 || reader_pid != own_pid)
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_USER_PASTE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWNER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static MANUAL_PRE_RENDERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn monotonic_now_us() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_micros() as u64).saturating_add(1)
+}
+
+pub(super) fn record_user_paste_gesture() {
+    LAST_USER_PASTE_US.store(monotonic_now_us(), std::sync::atomic::Ordering::Release);
+    if MANUAL_PRE_RENDERED.load(std::sync::atomic::Ordering::Acquire) {
+        let hwnd = OWNER_HWND.load(std::sync::atomic::Ordering::Acquire);
+        if hwnd != 0 {
+            unsafe { PostMessageW(hwnd as HWND, WM_APP_MANUAL_PASTE_GESTURE, 0, 0) };
+        }
+    }
+}
+
+fn arm_pre_rendered_manual_restore_if_ready(now_us: u64, last_paste_us: u64) -> bool {
+    if !MANUAL_PRE_RENDERED.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let staged_matches = {
+        let guard = ACTIVE.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|d| d.manual_restore && is_recent_user_paste(last_paste_us, d.staged_at_us, now_us))
+    };
+    if !staged_matches {
+        return false;
+    }
+    let mut mr_guard = MANUAL_RESTORE.lock().unwrap();
+    let Some(mr) = mr_guard.as_mut() else {
+        MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+        return false;
+    };
+    if mr.rendered {
+        MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+        return false;
+    }
+    mr.rendered = true;
+    mr.retries = 0;
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+    true
+}
+
+fn is_recent_user_paste(last_paste_us: u64, staged_at_us: u64, now_us: u64) -> bool {
+    last_paste_us != 0
+        && last_paste_us > staged_at_us
+        && now_us >= last_paste_us
+        && now_us - last_paste_us <= USER_PASTE_GESTURE_WINDOW_US
+}
+
+fn should_trigger_manual_restore(
+    manual_restore: bool,
+    reader_pid: u32,
+    own_pid: u32,
+    reader_matches_foreground: bool,
+    recent_user_paste: bool,
+) -> bool {
+    manual_restore
+        && recent_user_paste
+        && (reader_pid == 0 || (reader_pid != own_pid && reader_matches_foreground))
+}
+
+fn can_inject_paste_clipboard(
+    still_owner: bool,
+    current_seq: u32,
+    active_seq: u32,
+    pre_paste_rendered: bool,
+) -> bool {
+    still_owner && (current_seq == active_seq || pre_paste_rendered)
 }
 
 fn clear_manual_active() {
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
     let mut guard = ACTIVE.lock().unwrap();
     if guard.as_ref().is_some_and(|d| d.manual_restore) {
         *guard = None;
@@ -359,6 +439,45 @@ unsafe extern "system" fn owner_wnd_proc(
                 } else {
                     0
                 };
+                let reader_matches_foreground = if reader_pid != 0 {
+                    let fg = unsafe { GetForegroundWindow() };
+                    if fg.is_null() {
+                        false
+                    } else if reader_root == fg as isize {
+                        true
+                    } else {
+                        let mut fg_pid = 0u32;
+                        let fg_thread = unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
+                        if fg_pid != 0 && reader_pid == fg_pid {
+                            true
+                        } else if fg_thread != 0 {
+                            let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+                            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                            let mut focus_pid = 0u32;
+                            if unsafe { GetGUIThreadInfo(fg_thread, &mut info) } != 0
+                                && !info.hwndFocus.is_null()
+                            {
+                                unsafe { GetWindowThreadProcessId(info.hwndFocus, &mut focus_pid) };
+                            }
+                            if focus_pid == 0 {
+                                let mut fg_info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+                                fg_info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                                if unsafe { GetGUIThreadInfo(0, &mut fg_info) } != 0
+                                    && !fg_info.hwndFocus.is_null()
+                                {
+                                    unsafe {
+                                        GetWindowThreadProcessId(fg_info.hwndFocus, &mut focus_pid)
+                                    };
+                                }
+                            }
+                            focus_pid != 0 && reader_pid == focus_pid
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
                 let ok = if let Some(mem) = alloc_global(&bytes) {
                     let set = unsafe { SetClipboardData(format, mem) };
                     if set.is_null() {
@@ -381,21 +500,33 @@ unsafe extern "system" fn owner_wnd_proc(
                     target_window,
                 );
                 let mut trigger_manual = false;
+                let mut rendered_ok = false;
                 {
                     let mut guard = ACTIVE.lock().unwrap();
                     if let Some(delivery) = guard.as_mut() {
                         if ok {
+                            rendered_ok = true;
                             delivery.sequence = seq;
+                            if !sent_paste && !manual_restore {
+                                delivery.pre_paste_rendered = true;
+                            }
                             if attributed {
                                 delivery.target_read = true;
                                 if reader.is_null() && delivery.null_reader_read_at.is_none() {
                                     delivery.null_reader_read_at = Some(Instant::now());
                                 }
                             }
+                            let recent_user_paste = is_recent_user_paste(
+                                LAST_USER_PASTE_US.load(std::sync::atomic::Ordering::Acquire),
+                                delivery.staged_at_us,
+                                monotonic_now_us(),
+                            );
                             if should_trigger_manual_restore(
                                 delivery.manual_restore,
                                 reader_pid,
                                 std::process::id(),
+                                reader_matches_foreground,
+                                recent_user_paste,
                             ) {
                                 trigger_manual = true;
                             }
@@ -404,15 +535,38 @@ unsafe extern "system" fn owner_wnd_proc(
                         }
                     }
                 }
-                if trigger_manual && manual_restore {
+                if rendered_ok && manual_restore {
                     if let Some(mr) = MANUAL_RESTORE.lock().unwrap().as_mut() {
                         mr.sequence = seq;
-                        mr.rendered = true;
-                        mr.retries = 0;
+                        if trigger_manual {
+                            mr.rendered = true;
+                            mr.retries = 0;
+                        }
                     }
-                    unsafe {
-                        SetTimer(hwnd, TIMER_MANUAL_RESTORE, MANUAL_RESTORE_SETTLE_MS, null());
+                    if trigger_manual {
+                        MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+                        unsafe {
+                            SetTimer(hwnd, TIMER_MANUAL_RESTORE, MANUAL_RESTORE_SETTLE_MS, null());
+                        }
+                    } else {
+                        MANUAL_PRE_RENDERED.store(true, std::sync::atomic::Ordering::Release);
                     }
+                }
+            }
+            0
+        }
+        WM_APP_MANUAL_PASTE_GESTURE => {
+            if arm_pre_rendered_manual_restore_if_ready(
+                monotonic_now_us(),
+                LAST_USER_PASTE_US.load(std::sync::atomic::Ordering::Acquire),
+            ) {
+                unsafe {
+                    SetTimer(
+                        hwnd,
+                        TIMER_MANUAL_RESTORE,
+                        MANUAL_RESTORE_PRE_RENDERED_SETTLE_MS,
+                        null(),
+                    );
                 }
             }
             0
@@ -450,6 +604,7 @@ unsafe extern "system" fn owner_wnd_proc(
         WM_DESTROYCLIPBOARD => {
             if unsafe { GetClipboardOwner() } != hwnd {
                 unsafe { KillTimer(hwnd, TIMER_MANUAL_RESTORE) };
+                MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
                 *MANUAL_RESTORE.lock().unwrap() = None;
                 clear_manual_active();
             }
@@ -458,6 +613,7 @@ unsafe extern "system" fn owner_wnd_proc(
         WM_RENDERALLFORMATS => {
             if let Some(mr) = MANUAL_RESTORE.lock().unwrap().take() {
                 unsafe { KillTimer(hwnd, TIMER_MANUAL_RESTORE) };
+                MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
                 clear_manual_active();
                 if unsafe { OpenClipboard(hwnd) } != 0 {
                     if unsafe { GetClipboardOwner() } == hwnd
@@ -499,6 +655,7 @@ unsafe extern "system" fn owner_wnd_proc(
             0
         }
         WM_DESTROY => {
+            OWNER_HWND.store(0, std::sync::atomic::Ordering::Release);
             unsafe { PostQuitMessage(0) };
             0
         }
@@ -558,6 +715,7 @@ fn ensure_owner() -> Option<HWND> {
         })
         .ok()?;
     let hwnd = rx.recv_timeout(Duration::from_secs(2)).ok().filter(|&h| h != 0)?;
+    OWNER_HWND.store(hwnd, std::sync::atomic::Ordering::Release);
     *guard = Some(OwnerState { hwnd, thread: Some(thread) });
     Some(hwnd as HWND)
 }
@@ -582,11 +740,131 @@ impl Drop for OpenClip {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotError {
+    Protected,
+    Unsupported(&'static str),
+}
+
 fn is_safe_standard_format(fmt: u32) -> bool {
     matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_DIB | CF_UNICODETEXT | CF_HDROP | CF_LOCALE | CF_DIBV5)
 }
 
-fn snapshot_open_clipboard() -> Result<Snapshot, &'static str> {
+fn is_privacy_format_name(format_name: &str) -> bool {
+    format_name.eq_ignore_ascii_case("ExcludeClipboardContentFromMonitorProcessing")
+        || format_name.eq_ignore_ascii_case("Clipboard Viewer Ignore")
+        || format_name.eq_ignore_ascii_case("CanIncludeInClipboardHistory")
+        || format_name.eq_ignore_ascii_case("CanUploadToCloudClipboard")
+}
+
+fn classify_privacy_format(format_name: &str, data: Option<&[u8]>) -> bool {
+    if format_name.eq_ignore_ascii_case("ExcludeClipboardContentFromMonitorProcessing")
+        || format_name.eq_ignore_ascii_case("Clipboard Viewer Ignore")
+    {
+        // Presence alone signals privacy exclusion (even when handle is NULL or 0-byte).
+        return true;
+    }
+    if format_name.eq_ignore_ascii_case("CanIncludeInClipboardHistory")
+        || format_name.eq_ignore_ascii_case("CanUploadToCloudClipboard")
+    {
+        // Per Windows Clipboard spec, DWORD == 0 disables history/cloud; DWORD == 1 explicitly allows.
+        // Missing/unreadable/0-byte data fails closed.
+        return match data {
+            Some(bytes) if bytes.len() >= 4 => {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 1
+            }
+            _ => true,
+        };
+    }
+    false
+}
+
+fn is_foreign_private_clipboard_open(owner: HWND) -> bool {
+    if !owner.is_null() && unsafe { GetClipboardOwner() } == owner {
+        return false;
+    }
+    let mut fmt = 0u32;
+    loop {
+        unsafe { SetLastError(0) };
+        fmt = unsafe { EnumClipboardFormats(fmt) };
+        if fmt == 0 {
+            if unsafe { GetLastError() } != 0 {
+                return true;
+            }
+            break;
+        }
+        if fmt < 0xC000 {
+            continue;
+        }
+        let mut name = [0u16; 256];
+        let len = unsafe { GetClipboardFormatNameW(fmt, name.as_mut_ptr(), name.len() as i32) };
+        if len <= 0 {
+            continue;
+        }
+        let format_name = String::from_utf16_lossy(&name[..len as usize]);
+        if !is_privacy_format_name(&format_name) {
+            continue;
+        }
+        let handle = unsafe { GetClipboardData(fmt) };
+        let private = if handle.is_null() {
+            classify_privacy_format(&format_name, None)
+        } else {
+            let size = unsafe { GlobalSize(handle) };
+            if size == 0 || size > MAX_SNAPSHOT_BYTES {
+                classify_privacy_format(&format_name, None)
+            } else {
+                let ptr = unsafe { GlobalLock(handle) };
+                if ptr.is_null() {
+                    classify_privacy_format(&format_name, None)
+                } else {
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size.min(16)) };
+                    let res = classify_privacy_format(&format_name, Some(bytes));
+                    unsafe { GlobalUnlock(handle) };
+                    res
+                }
+            }
+        };
+        if private {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_utf16_text_from_snapshot(snap: &[(u32, Vec<u8>)]) -> Option<String> {
+    let (_, bytes) = snap.iter().find(|(fmt, _)| *fmt == CF_UNICODETEXT)?;
+    if bytes.len() < 2 {
+        return None;
+    }
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for &pair in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(pair);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    let mut text = String::new();
+    for res in std::char::decode_utf16(units) {
+        let c = res.unwrap_or('\u{FFFD}');
+        if (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            || matches!(c, '\u{2028}' | '\u{2029}')
+        {
+            continue;
+        }
+        if text.len() + c.len_utf8() > 16 * 1024 {
+            break;
+        }
+        text.push(c);
+    }
+    Some(text)
+}
+
+fn snapshot_open_clipboard(owner: HWND) -> Result<Snapshot, SnapshotError> {
+    if is_foreign_private_clipboard_open(owner) {
+        return Err(SnapshotError::Protected);
+    }
     let mut formats = Vec::new();
     let mut fmt = 0u32;
     loop {
@@ -594,7 +872,7 @@ fn snapshot_open_clipboard() -> Result<Snapshot, &'static str> {
         fmt = unsafe { EnumClipboardFormats(fmt) };
         if fmt == 0 {
             if unsafe { GetLastError() } != 0 {
-                return Err("Cannot enumerate clipboard formats.");
+                return Err(SnapshotError::Unsupported("Cannot enumerate clipboard formats."));
             }
             break;
         }
@@ -611,12 +889,12 @@ fn snapshot_open_clipboard() -> Result<Snapshot, &'static str> {
         let is_registered = !is_safe_standard_format(fmt);
         if is_registered {
             if fmt < 0xC000 {
-                return Err("Unsupported non-memory clipboard format.");
+                return Err(SnapshotError::Unsupported("Unsupported non-memory clipboard format."));
             }
             let mut name = [0u16; 256];
             let len = unsafe { GetClipboardFormatNameW(fmt, name.as_mut_ptr(), name.len() as i32) };
             if len == 0 {
-                return Err("Unknown clipboard format.");
+                return Err(SnapshotError::Unsupported("Unknown clipboard format."));
             }
             let format_name = String::from_utf16_lossy(&name[..len as usize]);
             if should_skip_registered_format(&format_name) {
@@ -628,24 +906,24 @@ fn snapshot_open_clipboard() -> Result<Snapshot, &'static str> {
             if is_registered {
                 continue;
             }
-            return Err("Clipboard data unavailable.");
+            return Err(SnapshotError::Unsupported("Clipboard data unavailable."));
         }
         let size = unsafe { GlobalSize(handle) };
         if size == 0 {
             if is_registered {
                 continue;
             }
-            return Err("Clipboard data unavailable.");
+            return Err(SnapshotError::Unsupported("Clipboard data unavailable."));
         }
         if size > MAX_SNAPSHOT_BYTES || total.saturating_add(size) > MAX_SNAPSHOT_BYTES {
-            return Err("Clipboard data exceeds restore limit.");
+            return Err(SnapshotError::Unsupported("Clipboard data exceeds restore limit."));
         }
         let ptr = unsafe { GlobalLock(handle) };
         if ptr.is_null() {
             if is_registered {
                 continue;
             }
-            return Err("Cannot lock clipboard data.");
+            return Err(SnapshotError::Unsupported("Cannot lock clipboard data."));
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
         unsafe { GlobalUnlock(handle) };
@@ -740,6 +1018,7 @@ fn build_active(text: &str, target: Target) -> ActiveDelivery {
     build_active_full(text, None, target, false)
 }
 
+#[cfg(test)]
 fn build_active_with_manual(text: &str, target: Target, manual_restore: bool) -> ActiveDelivery {
     build_active_full(text, None, target, manual_restore)
 }
@@ -776,7 +1055,9 @@ fn build_active_full(
         target_pid: target.pid,
         focus_pid: target.focus_pid,
         sent_paste: false,
+        pre_paste_rendered: false,
         manual_restore,
+        staged_at_us: monotonic_now_us(),
         target_read: false,
         null_reader_read_at: None,
         render_error: false,
@@ -860,6 +1141,7 @@ fn take_manual_restore_if_owned<F>(kill_timer: impl FnOnce(), is_owned_at: F) ->
 where
     F: FnOnce(u32) -> bool,
 {
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
     let mr = MANUAL_RESTORE.lock().unwrap().take()?;
     kill_timer();
     clear_manual_active();
@@ -944,6 +1226,7 @@ fn publish_delayed_clipboard_open(
     active: ActiveDelivery,
     saved: &Option<Snapshot>,
 ) -> Result<u32, ()> {
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
     let locale_bytes = unsafe { GetThreadLocale() }.to_le_bytes().to_vec();
     let mut metadata = vec![(CF_LOCALE, locale_bytes)];
     for fmt in privacy {
@@ -986,6 +1269,7 @@ fn publish_delayed_clipboard_open(
     Ok(seq)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn stage_manual_paste_with<G, A, K, O, S, Q, P>(
     text: &str,
@@ -1002,7 +1286,56 @@ where
     A: FnOnce() -> Option<G>,
     K: FnOnce(),
     O: FnOnce(u32) -> bool,
-    S: FnOnce() -> Result<Snapshot, &'static str>,
+    S: FnOnce() -> Result<Snapshot, SnapshotError>,
+    Q: Fn() -> u32,
+    P: FnOnce(ActiveDelivery, &Option<Snapshot>) -> Result<u32, ()>,
+{
+    let seq_ref = &current_seq;
+    stage_manual_paste_with_html_impl(
+        text,
+        None,
+        start_seq,
+        restore_clipboard,
+        acquire,
+        kill_timer,
+        owned_at,
+        || {
+            let mut pending_guard = PENDING.lock().unwrap();
+            let dummy_owner = 1usize as HWND;
+            reconcile_pending_for_new_paste(
+                &mut pending_guard,
+                dummy_owner,
+                dummy_owner,
+                seq_ref(),
+                active_sequence(),
+            )
+        },
+        snapshot,
+        seq_ref,
+        publish,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_manual_paste_with_html_impl<G, A, K, O, R, S, Q, P>(
+    text: &str,
+    html_fragment: Option<&str>,
+    start_seq: Option<u32>,
+    restore_clipboard: bool,
+    acquire: A,
+    kill_timer: K,
+    owned_at: O,
+    reconcile_pending: R,
+    snapshot: S,
+    current_seq: Q,
+    publish: P,
+) -> bool
+where
+    A: FnOnce() -> Option<G>,
+    K: FnOnce(),
+    O: FnOnce(u32) -> bool,
+    R: FnOnce() -> Option<Snapshot>,
+    S: FnOnce() -> Result<Snapshot, SnapshotError>,
     Q: FnOnce() -> u32,
     P: FnOnce(ActiveDelivery, &Option<Snapshot>) -> Result<u32, ()>,
 {
@@ -1010,16 +1343,18 @@ where
         return false;
     }
     let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
-    if PENDING.lock().unwrap().is_some() {
-        return false;
-    }
     let self_restore_seq = LAST_SELF_RESTORE_SEQ.lock().unwrap().take();
     let Some(_clip) = acquire() else {
         return false;
     };
     let carried = take_manual_restore_if_owned(kill_timer, owned_at);
     let saved = if let Some(prev) = carried {
+        *PENDING.lock().unwrap() = None;
         prev
+    } else if let Some(prev) = reconcile_pending() {
+        prev
+    } else if PENDING.lock().unwrap().is_some() {
+        return false;
     } else {
         if let Some(expected_start) = start_seq {
             let cur_seq = current_seq();
@@ -1041,7 +1376,7 @@ where
         thread: 0,
         focus: 0,
     };
-    let active = build_active_with_manual(text, dummy_target, true);
+    let active = build_active_full(text, html_fragment, dummy_target, true);
     let saved_opt = Some(saved.clone());
     let Ok(seq) = publish(active, &saved_opt) else {
         return false;
@@ -1167,8 +1502,9 @@ fn check_and_clear_stale_pending_locked() -> bool {
 /// Returns `false` (leaving the clipboard untouched) when `restore_clipboard` is `false`,
 /// `PENDING` recovery is active, another copy happened since `start_seq`, or the clipboard
 /// contains an unsnapshottable/oversized format.
-pub(super) fn stage_manual_paste(
+pub(super) fn stage_manual_paste_with_html(
     text: &str,
+    html_fragment: Option<&str>,
     start_seq: Option<u32>,
     restore_clipboard: bool,
 ) -> bool {
@@ -1179,8 +1515,9 @@ pub(super) fn stage_manual_paste(
     let Some(privacy) = privacy_formats() else {
         return false;
     };
-    stage_manual_paste_with(
+    stage_manual_paste_with_html_impl(
         text,
+        html_fragment,
         start_seq,
         restore_clipboard,
         || OpenClip::acquire(owner),
@@ -1190,7 +1527,17 @@ pub(super) fn stage_manual_paste(
         |seq| unsafe {
             GetClipboardOwner() == owner && GetClipboardSequenceNumber() == seq
         },
-        snapshot_open_clipboard,
+        || {
+            let mut pending_guard = PENDING.lock().unwrap();
+            reconcile_pending_for_new_paste(
+                &mut pending_guard,
+                owner,
+                unsafe { GetClipboardOwner() },
+                unsafe { GetClipboardSequenceNumber() },
+                active_sequence(),
+            )
+        },
+        || snapshot_open_clipboard(owner),
         || unsafe { GetClipboardSequenceNumber() },
         |active, saved_opt| publish_delayed_clipboard_open(owner, privacy, active, saved_opt),
     )
@@ -1238,6 +1585,7 @@ fn deliver_with_html(
 
     ready()?;
     let active = build_active_full(text, html_fragment, target, false);
+    let has_html = html_fragment.is_some() && active.html.is_some();
 
     // Phase 1: snapshot existing clipboard and publish delayed text formats + privacy markers.
     let (phase1, had_carried) = {
@@ -1271,11 +1619,11 @@ fn deliver_with_html(
             Some(prev) => Some(prev),
             None => {
                 *ACTIVE.lock().unwrap() = None;
-                match snapshot_open_clipboard() {
+                match snapshot_open_clipboard(owner) {
                     Ok(snap) => Some(snap),
-                    Err(_) if !restore_clipboard => None,
-                    Err(_) => {
-                        // Keep the user's exotic/large clipboard untouched; do not let copy_fallback overwrite it.
+                    Err(SnapshotError::Unsupported(_)) if !restore_clipboard => None,
+                    Err(SnapshotError::Protected | SnapshotError::Unsupported(_)) => {
+                        // Keep the user's protected/exotic/large clipboard untouched; do not let copy_fallback overwrite it.
                         return Err(DeliveryError::NotSentKeepClipboard(
                             "Draftr kept your current clipboard untouched. Copy your text from Draftr.".into(),
                         ));
@@ -1338,8 +1686,27 @@ fn deliver_with_html(
     // Phase 2: re-check focus, mouse/paste keys, and clipboard ownership, then inject Ctrl+V once.
     let can_send = ![0x01, 0x02, 0x04, i32::from(VK_V)].iter().any(|&k| down(k))
         && ready().is_ok()
-        && unsafe { GetClipboardOwner() } == owner
-        && unsafe { GetClipboardSequenceNumber() } == active_sequence();
+        && {
+            let still_owner = unsafe { GetClipboardOwner() } == owner;
+            let cur_seq = unsafe { GetClipboardSequenceNumber() };
+            let (mut active_seq, mut pre_rendered) = {
+                let guard = ACTIVE.lock().unwrap();
+                guard
+                    .as_ref()
+                    .map_or((0, false), |d| (d.sequence, d.pre_paste_rendered))
+            };
+            if still_owner && cur_seq != active_seq && !pre_rendered {
+                // Close any sub-microsecond window where WM_RENDERFORMAT just incremented the
+                // sequence via SetClipboardData and is about to update ACTIVE.
+                std::thread::sleep(Duration::from_millis(2));
+                let guard = ACTIVE.lock().unwrap();
+                if let Some(d) = guard.as_ref() {
+                    active_seq = d.sequence;
+                    pre_rendered = d.pre_paste_rendered;
+                }
+            }
+            can_inject_paste_clipboard(still_owner, cur_seq, active_seq, pre_rendered)
+        };
 
     let sent_count = if can_send {
         if let Some(d) = ACTIVE.lock().unwrap().as_mut() {
@@ -1349,6 +1716,7 @@ fn deliver_with_html(
     } else {
         0
     };
+    let paste_sent_at = Instant::now();
 
     if sent_count == 0 {
         let mut restored_clean = false;
@@ -1409,32 +1777,61 @@ fn deliver_with_html(
 
     // Phase 3: wait for the target app to trigger WM_RENDERFORMAT and finish reading.
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
+    let mut first_read_at: Option<Instant> = None;
+    let mut pre_rendered_sent = false;
     let consumed = loop {
-        let (read, null_read_at, error) = {
+        let (read, null_read_at, error, pre_rendered) = {
             let guard = ACTIVE.lock().unwrap();
-            guard
-                .as_ref()
-                .map_or((false, None, true), |d| (d.target_read, d.null_reader_read_at, d.render_error))
+            guard.as_ref().map_or((false, None, true, false), |d| {
+                (d.target_read, d.null_reader_read_at, d.render_error, d.pre_paste_rendered)
+            })
         };
         if error {
             break false;
+        }
+        if read && first_read_at.is_none() {
+            first_read_at = Some(Instant::now());
         }
         if read && unsafe { GetOpenClipboardWindow() }.is_null() {
             // When the reader used OpenClipboard(NULL) (e.g., arboard/egui-winit), Windows reports
             // GetOpenClipboardWindow() == NULL even while the clipboard is open. Give a short settle
             // window so the receiver finishes reading and closes the clipboard before we restore.
-            if null_read_at.is_none_or(|t| t.elapsed() >= NULL_READER_SETTLE) {
+            let null_settled = null_read_at.is_none_or(|t| t.elapsed() >= NULL_READER_SETTLE);
+            let multi_settled =
+                !has_html || first_read_at.is_some_and(|t| t.elapsed() >= MULTI_FORMAT_SETTLE);
+            if null_settled && multi_settled {
                 break true;
             }
         }
-        if Instant::now() >= deadline {
+        if !read
+            && pre_rendered
+            && sent_count == 4
+            && paste_sent_at.elapsed() >= PRE_RENDERED_PASTE_SETTLE
+            && unsafe { GetOpenClipboardWindow() }.is_null()
+        {
+            // A background listener rendered formats before Ctrl+V, so Windows won't emit another
+            // WM_RENDERFORMAT when the target app pastes. Give the target a short settle window.
+            pre_rendered_sent = true;
+            break false;
+        }
+        let effective_deadline = if has_html {
+            first_read_at.map_or(deadline, |t| deadline.max(t + MULTI_FORMAT_SETTLE))
+        } else {
+            deadline
+        };
+        if Instant::now() >= effective_deadline {
             break false;
         }
         std::thread::sleep(Duration::from_millis(3));
     };
 
     // Phase 4: restore previous clipboard or preserve pending recovery if unconfirmed.
-    if sent_count == 4 && consumed {
+    if sent_count == 4 && (consumed || pre_rendered_sent) {
+        let success_delivery = if consumed {
+            Delivery::Confirmed
+        } else {
+            Delivery::Sent
+        };
         if restore_clipboard {
             if let Some(snap) = saved {
                 let mut restored_ok = false;
@@ -1483,7 +1880,7 @@ fn deliver_with_html(
                     *ACTIVE.lock().unwrap() = None;
                 }
                 if restored_ok || snap.is_empty() {
-                    return Ok(Delivery::Confirmed);
+                    return Ok(success_delivery);
                 }
                 record_pending(Some(snap), recovery_seq);
                 return Err(DeliveryError::Uncertain(
@@ -1491,7 +1888,7 @@ fn deliver_with_html(
                 ));
             }
             *ACTIVE.lock().unwrap() = None;
-            return Ok(Delivery::Confirmed);
+            return Ok(success_delivery);
         } else {
             // restore_clipboard == false: materialize all formats so ACTIVE can be cleared safely.
             let mut cleared = false;
@@ -1505,7 +1902,7 @@ fn deliver_with_html(
             if cleared {
                 *ACTIVE.lock().unwrap() = None;
             }
-            return Ok(Delivery::Confirmed);
+            return Ok(success_delivery);
         }
     }
 
@@ -1541,17 +1938,6 @@ fn deliver_with_html(
     Err(DeliveryError::Uncertain(reason.into()))
 }
 
-pub(crate) fn pending_status() -> serde_json::Value {
-    if has_pending() {
-        serde_json::json!({
-            "pending": true,
-            "message": "Your previous clipboard item is held safely in memory until you restore or discard it."
-        })
-    } else {
-        serde_json::json!({ "pending": false, "message": "" })
-    }
-}
-
 pub(crate) fn has_pending() -> bool {
     let Ok(_tx_guard) = TRANSACTION_LOCK.try_lock() else {
         return PENDING.lock().unwrap().is_some();
@@ -1560,13 +1946,14 @@ pub(crate) fn has_pending() -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn snapshot_for_command_with<G, A, T, W, S, R, Q>(
+fn snapshot_for_command_with<G, A, T, W, S, P, R, Q>(
     restore_clipboard: bool,
     manual_pending: bool,
     acquire: A,
     take_manual: T,
     write_snapshot: W,
     snapshot_clip: S,
+    is_protected: P,
     record_pending_fn: R,
     current_seq: Q,
 ) -> Result<Option<CommandClipboardSnapshot>, String>
@@ -1574,52 +1961,69 @@ where
     A: FnOnce() -> Result<G, String>,
     T: FnOnce() -> Option<Snapshot>,
     W: FnOnce(&[(u32, Vec<u8>)]) -> Result<(), WriteSnapshotError>,
-    S: FnOnce() -> Result<Snapshot, &'static str>,
+    S: FnOnce() -> Result<Snapshot, SnapshotError>,
+    P: FnOnce() -> bool,
     R: FnOnce(Option<Snapshot>, u32),
     Q: Fn() -> u32,
 {
-    if !restore_clipboard && !manual_pending {
-        return Ok(None);
-    }
     let clip = acquire()?;
-    if let Some(prev) = take_manual() {
-        if let Err(err) = write_snapshot(&prev) {
-            let seq_before_close = current_seq();
-            drop(clip);
-            if prev.is_empty() {
-                return Err("Could not restore staged clipboard.".into());
+    if manual_pending {
+        if let Some(prev) = take_manual() {
+            if let Err(err) = write_snapshot(&prev) {
+                let seq_before_close = current_seq();
+                drop(clip);
+                if prev.is_empty() {
+                    return Err("Could not restore staged clipboard.".into());
+                }
+                let seq = if err.emptied {
+                    current_seq()
+                } else {
+                    seq_before_close
+                };
+                record_pending_fn(Some(prev), seq);
+                return Err(
+                    "Could not restore staged clipboard. Resolve clipboard recovery in Draftr.".into(),
+                );
             }
-            let seq = if err.emptied {
-                current_seq()
+            return if restore_clipboard {
+                Ok(Some(CommandClipboardSnapshot { saved: prev }))
             } else {
-                seq_before_close
+                Ok(None)
             };
-            record_pending_fn(Some(prev), seq);
-            return Err(
-                "Could not restore staged clipboard. Resolve clipboard recovery in Draftr.".into(),
-            );
         }
-        return if restore_clipboard {
-            Ok(Some(CommandClipboardSnapshot { saved: prev }))
-        } else {
-            Ok(None)
-        };
     }
     if !restore_clipboard {
+        if is_protected() {
+            return Err(
+                "Draftr kept your current clipboard untouched because it contains protected content."
+                    .into(),
+            );
+        }
         return Ok(None);
     }
     match snapshot_clip() {
         Ok(saved) => Ok(Some(CommandClipboardSnapshot { saved })),
-        Err(_) => Err(
+        Err(SnapshotError::Protected) => Err(
+            "Draftr kept your current clipboard untouched because it contains protected content."
+                .into(),
+        ),
+        Err(SnapshotError::Unsupported(_)) => Err(
             "Draftr kept your current clipboard untouched because it cannot be restored safely."
                 .into(),
         ),
     }
 }
 
+/// Returns `true` when the currently open clipboard carries a foreign privacy marker.
+pub(crate) fn is_foreign_private_clipboard_currently_open() -> bool {
+    let owner = ensure_owner().unwrap_or(std::ptr::null_mut());
+    is_foreign_private_clipboard_open(owner)
+}
+
 /// Snapshot the current Windows clipboard before Command Mode invokes `Ctrl+C`.
-/// Refuses to proceed if a prior paste recovery is pending, or if `restore_clipboard`
-/// is enabled and the clipboard contains an unsnapshottable/oversized format.
+/// Refuses to proceed if a prior paste recovery is pending, if the clipboard carries a
+/// foreign privacy marker, or if `restore_clipboard` is enabled and the clipboard contains
+/// an unsnapshottable/oversized format.
 pub(crate) fn snapshot_for_command(
     restore_clipboard: bool,
 ) -> Result<Option<CommandClipboardSnapshot>, String> {
@@ -1647,10 +2051,94 @@ pub(crate) fn snapshot_for_command(
         },
         || take_manual_restore_open(owner_cell.get().unwrap()),
         write_snapshot_open_clipboard,
-        snapshot_open_clipboard,
+        || snapshot_open_clipboard(owner_cell.get().unwrap()),
+        || is_foreign_private_clipboard_open(owner_cell.get().unwrap()),
         record_pending,
         || unsafe { GetClipboardSequenceNumber() },
     )
+}
+
+pub(super) fn write_clipboard_if_unchanged(
+    text: &str,
+    html_fragment: Option<&str>,
+    expected_start: Option<u32>,
+) -> Option<u32> {
+    if expected_start.is_none() || text.is_empty() || text.contains('\0') {
+        return None;
+    }
+    let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
+    let owner = ensure_owner()?;
+    let _clip = OpenClip::acquire(owner)?;
+    let self_restore_seq = LAST_SELF_RESTORE_SEQ.lock().unwrap().take();
+    let cur_seq = unsafe { GetClipboardSequenceNumber() };
+    let unchanged = Some(cur_seq) == expected_start
+        || self_restore_seq.is_some_and(|s| cur_seq == s);
+    if !unchanged || is_foreign_private_clipboard_open(owner) {
+        return None;
+    }
+    if unsafe { EmptyClipboard() } == 0 {
+        return None;
+    }
+    let mut wide_bytes = Vec::with_capacity((text.len() + 1) * 2);
+    for u in text.encode_utf16().chain(std::iter::once(0)) {
+        wide_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mem = alloc_global(&wide_bytes)?;
+    if unsafe { SetClipboardData(CF_UNICODETEXT, mem) }.is_null() {
+        unsafe { GlobalFree(mem) };
+        return None;
+    }
+    if let Some(frag) = html_fragment.filter(|f| !f.is_empty()) {
+        if let Some(html_fmt) = cf_html_format() {
+            let mut html_bytes = format_cf_html(frag).into_bytes();
+            html_bytes.push(0);
+            if let Some(html_mem) = alloc_global(&html_bytes) {
+                if unsafe { SetClipboardData(html_fmt, html_mem) }.is_null() {
+                    unsafe { GlobalFree(html_mem) };
+                }
+            }
+        }
+    }
+    Some(unsafe { GetClipboardSequenceNumber() })
+}
+
+/// Reads plain `CF_UNICODETEXT` from the clipboard safely under `TRANSACTION_LOCK`
+/// using Draftr's own owner HWND so delayed renders and `MANUAL_RESTORE` never misfire,
+/// returning `None` when a foreign privacy marker protects the clipboard.
+pub(super) fn read_clipboard_text_safely() -> Option<String> {
+    let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
+    let owner = ensure_owner()?;
+    let cur_owner = unsafe { GetClipboardOwner() };
+    if cur_owner == owner {
+        if let Some(mr) = MANUAL_RESTORE.lock().unwrap().as_ref() {
+            return extract_utf16_text_from_snapshot(&mr.saved);
+        }
+        if let Some(pending) = PENDING.lock().unwrap().as_ref() {
+            return extract_utf16_text_from_snapshot(&pending.saved);
+        }
+        if ACTIVE.lock().unwrap().is_some() {
+            return None;
+        }
+    }
+    let _clip = OpenClip::acquire(owner)?;
+    if is_foreign_private_clipboard_open(owner) {
+        return None;
+    }
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+    if handle.is_null() {
+        return None;
+    }
+    let size = unsafe { GlobalSize(handle) };
+    if !(2..=MAX_SNAPSHOT_BYTES).contains(&size) {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(handle) };
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
+    unsafe { GlobalUnlock(handle) };
+    extract_utf16_text_from_snapshot(&[(CF_UNICODETEXT, bytes)])
 }
 
 fn restore_after_command_with<A, G, W, S, O>(
@@ -1862,8 +2350,66 @@ pub(crate) fn prewarm_owner() {
     let _ = ensure_owner();
 }
 
+pub(crate) fn is_autolearn_denylisted_exe(exe_name: &str) -> bool {
+    let base = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "1password"
+            | "bitwarden"
+            | "keepass"
+            | "keepassxc"
+            | "dashlane"
+            | "enpass"
+            | "lastpass"
+            | "nordpass"
+            | "roboform"
+            | "keeperpasswordmanager"
+            | "keeper"
+            | "protonpass"
+            | "credentialuibroker"
+            | "mstsc"
+    )
+}
+
+fn is_pid_autolearn_denylisted(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return true;
+    }
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return true;
+        }
+        let mut path = vec![0u16; 4096];
+        let mut length = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, 0, path.as_mut_ptr(), &mut length) != 0;
+        CloseHandle(proc);
+        if !ok || length == 0 {
+            return true;
+        }
+        let Ok(p) = String::from_utf16(&path[..length as usize]) else {
+            return true;
+        };
+        is_autolearn_denylisted_exe(&p)
+    }
+}
+
 /// Fail-closed check: returns `true` if `pid` is elevated (admin) or cannot be inspected.
-#[allow(dead_code)]
 fn is_target_elevated_or_unreadable(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
@@ -1901,7 +2447,6 @@ fn is_target_elevated_or_unreadable(pid: u32) -> bool {
     }
 }
 
-#[allow(dead_code)]
 fn is_foreground_still_target(target: Target) -> bool {
     if target.window == 0 {
         return false;
@@ -1915,19 +2460,89 @@ fn is_foreground_still_target(target: Target) -> bool {
     thread == target.thread && pid == target.pid
 }
 
-/// Read-only Windows UI Automation text probe on the currently focused element.
-/// Fail-closed: returns `None` if `CurrentIsPassword` is true or errors, or if the
-/// focused element does not belong to `target.pid` / `target.focus_pid`.
-#[allow(dead_code)]
-fn read_focused_uia_text(target: Target) -> Option<String> {
+fn read_uia_runtime_id(
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<Vec<i32>> {
+    use windows::Win32::System::Com::SAFEARRAY;
+
+    #[link(name = "oleaut32")]
+    extern "system" {
+        fn SafeArrayGetLBound(psa: *mut SAFEARRAY, n_dim: u32, pl_lbound: *mut i32) -> i32;
+        fn SafeArrayGetUBound(psa: *mut SAFEARRAY, n_dim: u32, pl_ubound: *mut i32) -> i32;
+        fn SafeArrayAccessData(psa: *mut SAFEARRAY, ppv_data: *mut *mut c_void) -> i32;
+        fn SafeArrayUnaccessData(psa: *mut SAFEARRAY) -> i32;
+        fn SafeArrayDestroy(psa: *mut SAFEARRAY) -> i32;
+    }
+
+    struct SafeArrayGuard(*mut SAFEARRAY);
+    impl Drop for SafeArrayGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = SafeArrayDestroy(self.0);
+                }
+            }
+        }
+    }
+
+    struct SafeArrayAccessGuard(*mut SAFEARRAY);
+    impl Drop for SafeArrayAccessGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = SafeArrayUnaccessData(self.0);
+                }
+            }
+        }
+    }
+
+    let psa = unsafe { elem.GetRuntimeId() }.ok()?;
+    if psa.is_null() {
+        return None;
+    }
+    let _destroy_guard = SafeArrayGuard(psa);
+    unsafe {
+        if (*psa).cDims != 1 || (*psa).cbElements != std::mem::size_of::<i32>() as u32 {
+            return None;
+        }
+        let mut lbound = 0i32;
+        let mut ubound = -1i32;
+        if SafeArrayGetLBound(psa, 1, &mut lbound) < 0
+            || SafeArrayGetUBound(psa, 1, &mut ubound) < 0
+        {
+            return None;
+        }
+        let count = ubound.checked_sub(lbound).and_then(|d| d.checked_add(1))?;
+        if count <= 0 || count > 1024 {
+            return None;
+        }
+        let mut data: *mut c_void = null_mut();
+        if SafeArrayAccessData(psa, &mut data) < 0 || data.is_null() {
+            return None;
+        }
+        let _access_guard = SafeArrayAccessGuard(psa);
+        let slice = std::slice::from_raw_parts(data.cast::<i32>(), count as usize);
+        Some(slice.to_vec())
+    }
+}
+
+enum UiaProbeResult {
+    Text(String),
+    Empty,
+    Abort,
+}
+
+fn open_verified_focused_uia(
+    target: Target,
+) -> Option<(
+    windows::Win32::UI::Accessibility::IUIAutomationElement,
+    Vec<i32>,
+)> {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern,
-        UIA_TextPatternId, UIA_ValuePatternId,
-    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 
     struct ComGuard(bool);
     impl Drop for ComGuard {
@@ -1950,16 +2565,113 @@ fn read_focused_uia_text(target: Target) -> Option<String> {
         return None;
     }
 
-    if let Ok(elem_pid) = unsafe { elem.CurrentProcessId() } {
-        let elem_pid = elem_pid as u32;
-        if elem_pid != 0 && elem_pid != target.pid && elem_pid != target.focus_pid {
-            return None;
+    // Fail closed if CurrentProcessId() errors, is <= 0, belongs to an unrelated process,
+    // or belongs to a denylisted credential/password/remote process.
+    let elem_pid = unsafe { elem.CurrentProcessId() }.ok()?;
+    if elem_pid <= 0 {
+        return None;
+    }
+    let elem_pid = elem_pid as u32;
+    if elem_pid != target.pid && elem_pid != target.focus_pid {
+        return None;
+    }
+    if is_pid_autolearn_denylisted(elem_pid) {
+        return None;
+    }
+
+    let runtime_id = read_uia_runtime_id(&elem)?;
+    Some((elem, runtime_id))
+}
+
+fn probe_focused_uia_runtime_id(target: Target) -> Option<Vec<i32>> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
         }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = ComGuard(hr.is_ok());
+    open_verified_focused_uia(target).map(|(_, runtime_id)| runtime_id)
+}
+
+/// Read-only Windows UI Automation text probe on the currently focused element.
+/// Fail-closed: returns `UiaProbeResult::Abort` if `CurrentIsPassword` is true or errors,
+/// if `CurrentProcessId` fails / mismatches / is denylisted, or if `RuntimeId` mismatches
+/// `expected_runtime_id`.
+fn read_focused_uia_probe(target: Target, expected_runtime_id: &[i32]) -> UiaProbeResult {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+        TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_TextPatternId,
+        UIA_ValuePatternId,
+    };
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = ComGuard(hr.is_ok());
+
+    let Some((elem, runtime_id)) = open_verified_focused_uia(target) else {
+        return UiaProbeResult::Abort;
+    };
+    if runtime_id != expected_runtime_id {
+        return UiaProbeResult::Abort;
     }
 
     const MAX_UIA_VALUE_UTF16: usize = 65_536;
     const MAX_UIA_TEXT_CHARS: usize = 16_384;
+    const TEXT_PATTERN_CARET_CONTEXT_CHARS: i32 = 2048;
 
+    // Anchor IUIAutomationTextPattern reads around GetSelection() rather than DocumentRange().
+    if let Ok(txt_pat) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+    {
+        if let Ok(sel_arr) = unsafe { txt_pat.GetSelection() } {
+            if let Ok(len) = unsafe { sel_arr.Length() } {
+                if len > 0 {
+                    if let Ok(sel) = unsafe { sel_arr.GetElement(0) } {
+                        if let Ok(window_range) = unsafe { sel.Clone() } {
+                            let _ = unsafe {
+                                window_range.MoveEndpointByUnit(
+                                    TextPatternRangeEndpoint_Start,
+                                    TextUnit_Character,
+                                    -TEXT_PATTERN_CARET_CONTEXT_CHARS,
+                                )
+                            };
+                            let _ = unsafe {
+                                window_range.MoveEndpointByUnit(
+                                    TextPatternRangeEndpoint_End,
+                                    TextUnit_Character,
+                                    TEXT_PATTERN_CARET_CONTEXT_CHARS,
+                                )
+                            };
+                            if let Ok(bstr) = unsafe { window_range.GetText(4096) } {
+                                let s = bstr.to_string();
+                                if !s.trim().is_empty() {
+                                    return UiaProbeResult::Text(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fall back cleanly to ValuePattern (respecting length & password guards).
     if let Ok(val_pat) =
         unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
     {
@@ -1973,33 +2685,28 @@ fn read_focused_uia_text(target: Target) -> Option<String> {
                     } else {
                         s
                     };
-                    return Some(bounded);
+                    return UiaProbeResult::Text(bounded);
                 }
             }
         }
     }
 
-    if let Ok(txt_pat) =
-        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
-    {
-        if let Ok(range) = unsafe { txt_pat.DocumentRange() } {
-            if let Ok(bstr) = unsafe { range.GetText(4096) } {
-                let s = bstr.to_string();
-                if !s.trim().is_empty() {
-                    return Some(s);
-                }
-            }
-        }
-    }
-
-    None
+    UiaProbeResult::Empty
 }
 
 /// Extracts a bounded slice from `field_text` aligned around `pasted` so post-paste
 /// edit diffing works cleanly even inside multi-paragraph editors in `O(N)` time.
-#[allow(dead_code)]
+#[cfg(test)]
 fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String> {
-    use std::collections::HashMap;
+    extract_relevant_edit_window_with(pasted, field_text, false)
+}
+
+fn extract_relevant_edit_window_with(
+    pasted: &str,
+    field_text: &str,
+    exact_runtime_id: bool,
+) -> Option<String> {
+    use std::collections::{HashMap, HashSet};
 
     const MAX_PASTED_WORDS: usize = 160;
     const MAX_FIELD_WORDS: usize = 2_000;
@@ -2034,19 +2741,33 @@ fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String
     }
     let field_lower: Vec<String> = field_words.iter().map(|w| normalize_word(w)).collect();
 
+    if pasted_lower.len() < 2 {
+        if exact_runtime_id
+            && field_trim.chars().count() <= 4_000
+            && field_lower.len() <= 2
+        {
+            return Some(field_trim.to_owned());
+        }
+        return None;
+    }
+
+    let pasted_non_stop: HashSet<&str> = pasted_lower
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !crate::formatting::is_english_stopword(w))
+        .collect();
+    if pasted_non_stop.is_empty() {
+        return None;
+    }
+
     if field_trim.chars().count() <= 4_000
         && field_words.len() <= MAX_PASTED_WORDS
         && field_words.len() <= pasted_words.len().saturating_add(6)
     {
-        if pasted_lower.len() <= 1 && field_lower.len() <= 2 {
-            return Some(field_trim.to_owned());
-        }
-        let pasted_set: std::collections::HashSet<&str> =
-            pasted_lower.iter().map(String::as_str).collect();
-        let has_shared = field_lower
+        let has_shared_non_stop = field_lower
             .iter()
-            .any(|fw| !fw.is_empty() && pasted_set.contains(fw.as_str()));
-        return has_shared.then(|| field_trim.to_owned());
+            .any(|fw| !fw.is_empty() && pasted_non_stop.contains(fw.as_str()));
+        return has_shared_non_stop.then(|| field_trim.to_owned());
     }
 
     // O(N) sliding-window multiset overlap to locate the best-matching span without O(N * M^2) scans.
@@ -2121,7 +2842,15 @@ fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String
         })
         .unwrap_or(0);
 
-    let slice = field_words[best_start..(best_start + win_len).min(field_words.len())].join(" ");
+    let end_idx = (best_start + win_len).min(field_words.len());
+    let has_shared_non_stop = field_lower[best_start..end_idx]
+        .iter()
+        .any(|fw| !fw.is_empty() && pasted_non_stop.contains(fw.as_str()));
+    if !has_shared_non_stop {
+        return None;
+    }
+
+    let slice = field_words[best_start..end_idx].join(" ");
     if slice.trim() == pasted_trim || slice.chars().count() > 4_000 {
         return None;
     }
@@ -2130,11 +2859,11 @@ fn extract_relevant_edit_window(pasted: &str, field_text: &str) -> Option<String
 
 /// Opt-in, strictly read-only Windows UI Automation post-paste edit observer.
 ///
-/// After a confirmed paste into an external non-elevated, non-password window, spawns a
-/// short-lived background thread that probes the focused UIA element at `t + 6s` and
-/// `t + 12s`, aborts immediately if focus changes or the control is password/elevated,
-/// and invokes `on_candidates` with any `dictionary::extract_edit_candidates` matches.
-#[allow(dead_code)]
+/// After a confirmed paste into an external non-elevated, non-password window, captures
+/// the focused element's `RuntimeId` at paste time and spawns a short-lived background thread
+/// that probes the focused UIA element at `t + 6s` and `t + 12s`, aborts immediately if focus,
+/// process, password state, or `RuntimeId` changes, and invokes `on_candidates` with any
+/// `dictionary::extract_edit_candidates` matches.
 pub fn spawn_post_paste_edit_observer<F>(
     target: Target,
     pasted_text: String,
@@ -2153,16 +2882,27 @@ pub fn spawn_post_paste_edit_observer<F>(
         return;
     }
 
+    if !is_foreground_still_target(target)
+        || is_target_elevated_or_unreadable(target.pid)
+        || (target.focus_pid != 0
+            && target.focus_pid != target.pid
+            && is_target_elevated_or_unreadable(target.focus_pid))
+        || is_pid_autolearn_denylisted(target.pid)
+        || (target.focus_pid != 0
+            && target.focus_pid != target.pid
+            && is_pid_autolearn_denylisted(target.focus_pid))
+    {
+        return;
+    }
+
+    let Some(initial_runtime_id) = probe_focused_uia_runtime_id(target) else {
+        return;
+    };
+
     let my_gen = OBSERVER_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let _ = std::thread::Builder::new()
         .name("uia-edit-observer".into())
         .spawn(move || {
-            if !is_foreground_still_target(target)
-                || is_target_elevated_or_unreadable(target.pid)
-            {
-                return;
-            }
-
             let wait_until = |deadline: Instant| -> bool {
                 while Instant::now() < deadline {
                     if OBSERVER_GEN.load(Ordering::Acquire) != my_gen
@@ -2181,12 +2921,21 @@ pub fn spawn_post_paste_edit_observer<F>(
             if !wait_until(start + Duration::from_secs(6)) {
                 return;
             }
-            let cands_6s = read_focused_uia_text(target)
-                .and_then(|field| extract_relevant_edit_window(&pasted_text, &field))
-                .map(|win| {
-                    crate::dictionary::extract_edit_candidates(&pasted_text, &win, &existing_entries)
-                })
-                .unwrap_or_default();
+            let cands_6s = match read_focused_uia_probe(target, &initial_runtime_id) {
+                UiaProbeResult::Abort => return,
+                UiaProbeResult::Empty => Vec::new(),
+                UiaProbeResult::Text(field) => {
+                    extract_relevant_edit_window_with(&pasted_text, &field, true)
+                        .map(|win| {
+                            crate::dictionary::extract_edit_candidates(
+                                &pasted_text,
+                                &win,
+                                &existing_entries,
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            };
 
             if !wait_until(start + Duration::from_secs(12)) {
                 if OBSERVER_GEN.load(Ordering::Acquire) == my_gen && !cands_6s.is_empty() {
@@ -2194,12 +2943,26 @@ pub fn spawn_post_paste_edit_observer<F>(
                 }
                 return;
             }
-            let cands_12s = read_focused_uia_text(target)
-                .and_then(|field| extract_relevant_edit_window(&pasted_text, &field))
-                .map(|win| {
-                    crate::dictionary::extract_edit_candidates(&pasted_text, &win, &existing_entries)
-                })
-                .unwrap_or_default();
+            let cands_12s = match read_focused_uia_probe(target, &initial_runtime_id) {
+                UiaProbeResult::Abort => {
+                    if OBSERVER_GEN.load(Ordering::Acquire) == my_gen && !cands_6s.is_empty() {
+                        on_candidates(cands_6s);
+                    }
+                    return;
+                }
+                UiaProbeResult::Empty => Vec::new(),
+                UiaProbeResult::Text(field) => {
+                    extract_relevant_edit_window_with(&pasted_text, &field, true)
+                        .map(|win| {
+                            crate::dictionary::extract_edit_candidates(
+                                &pasted_text,
+                                &win,
+                                &existing_entries,
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            };
 
             let best = if !cands_12s.is_empty() {
                 cands_12s
@@ -2215,15 +2978,15 @@ pub fn spawn_post_paste_edit_observer<F>(
 pub(crate) fn shutdown() {
     {
         let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
+        let owner_hwnd = OWNER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.hwnd as HWND)
+            .filter(|h| !h.is_null());
         if let Some(mr) = MANUAL_RESTORE.lock().unwrap().take() {
             clear_manual_active();
-            if let Some(hwnd) = OWNER
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|s| s.hwnd as HWND)
-                .filter(|h| !h.is_null())
-            {
+            if let Some(hwnd) = owner_hwnd {
                 unsafe { KillTimer(hwnd, TIMER_MANUAL_RESTORE) };
                 if let Some(_clip) = OpenClip::acquire(hwnd) {
                     if unsafe { GetClipboardOwner() } == hwnd
@@ -2234,7 +2997,28 @@ pub(crate) fn shutdown() {
                 }
             }
         }
+        if let Some(item) = PENDING.lock().unwrap().take() {
+            if let Some(hwnd) = owner_hwnd {
+                if let Some(_clip) = OpenClip::acquire(hwnd) {
+                    let current_owner = unsafe { GetClipboardOwner() };
+                    let current_seq = unsafe { GetClipboardSequenceNumber() };
+                    let active_seq = active_sequence();
+                    if is_pending_still_live(
+                        &item,
+                        Some(hwnd),
+                        current_owner,
+                        current_seq,
+                        active_seq,
+                    ) {
+                        let _ = write_snapshot_open_clipboard(&item.saved);
+                        *ACTIVE.lock().unwrap() = None;
+                    }
+                }
+            }
+        }
     }
+    OWNER_HWND.store(0, std::sync::atomic::Ordering::Release);
+    MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
     let state = OWNER.lock().unwrap().take();
     if let Some(mut state) = state {
         if state.hwnd != 0 {
@@ -2516,12 +3300,110 @@ mod tests {
     }
 
     #[test]
-    fn manual_restore_trigger_accepts_null_and_external_readers_and_blocks_self() {
-        assert!(!should_trigger_manual_restore(false, 0, 100));
-        assert!(!should_trigger_manual_restore(false, 200, 100));
-        assert!(!should_trigger_manual_restore(true, 100, 100));
-        assert!(should_trigger_manual_restore(true, 0, 100));
-        assert!(should_trigger_manual_restore(true, 200, 100));
+    fn manual_restore_trigger_guards_background_and_early_readers() {
+        assert!(!should_trigger_manual_restore(false, 0, 100, true, true));
+        assert!(!should_trigger_manual_restore(false, 200, 100, true, true));
+        assert!(!should_trigger_manual_restore(true, 100, 100, true, true));
+        // Passive foreground peeks or OpenClipboard(NULL) without a recent user paste gesture must NOT wipe staged text.
+        assert!(!should_trigger_manual_restore(true, 0, 100, false, false));
+        assert!(!should_trigger_manual_restore(true, 200, 100, true, false));
+        // Background clipboard monitors (non-foreground PID) must not trigger even during a paste gesture.
+        assert!(!should_trigger_manual_restore(true, 200, 100, false, true));
+        // Real foreground reader or OpenClipboard(NULL) reader during a recent user paste gesture triggers restore.
+        assert!(should_trigger_manual_restore(true, 0, 100, false, true));
+        assert!(should_trigger_manual_restore(true, 200, 100, true, true));
+    }
+
+    #[test]
+    fn is_recent_user_paste_requires_post_stage_gesture_within_window() {
+        let staged = 1_000_000u64;
+        assert!(!is_recent_user_paste(0, staged, staged + 500));
+        assert!(!is_recent_user_paste(staged - 10, staged, staged + 500));
+        assert!(!is_recent_user_paste(staged, staged, staged + 500));
+        assert!(is_recent_user_paste(staged + 1, staged, staged + 500));
+        assert!(is_recent_user_paste(
+            staged + 100,
+            staged,
+            staged + 100 + USER_PASTE_GESTURE_WINDOW_US,
+        ));
+        assert!(!is_recent_user_paste(
+            staged + 100,
+            staged,
+            staged + 100 + USER_PASTE_GESTURE_WINDOW_US + 1,
+        ));
+        // Clock monotonicity guard: now_us < last_paste_us must return false instead of panicking.
+        assert!(!is_recent_user_paste(staged + 500, staged, staged + 400));
+    }
+
+    #[test]
+    fn pre_rendered_manual_paste_arms_restore_on_subsequent_user_paste_gesture() {
+        let _serial = TEST_PENDING_SERIAL.lock().unwrap();
+        struct PreRenderReset;
+        impl Drop for PreRenderReset {
+            fn drop(&mut self) {
+                *MANUAL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = PreRenderReset;
+        *MANUAL_RESTORE.lock().unwrap() = None;
+        *ACTIVE.lock().unwrap() = None;
+        MANUAL_PRE_RENDERED.store(false, std::sync::atomic::Ordering::Release);
+
+        let staged_at_us = 1_000_000u64;
+        let mut active = build_active_with_manual("staged text", Target::fixture(), true);
+        active.staged_at_us = staged_at_us;
+        *ACTIVE.lock().unwrap() = Some(active);
+        *MANUAL_RESTORE.lock().unwrap() = Some(ManualRestore {
+            saved: vec![(CF_UNICODETEXT, vec![b'O', 0, b'G', 0, 0, 0])],
+            sequence: 55,
+            rendered: false,
+            retries: 3,
+        });
+
+        // 1. Not pre-rendered -> returns false.
+        assert!(!arm_pre_rendered_manual_restore_if_ready(
+            staged_at_us + 200,
+            staged_at_us + 100
+        ));
+
+        // 2. Pre-rendered, but no post-stage user paste -> returns false and keeps flag armed.
+        MANUAL_PRE_RENDERED.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!arm_pre_rendered_manual_restore_if_ready(
+            staged_at_us + 200,
+            staged_at_us
+        ));
+        assert!(MANUAL_PRE_RENDERED.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!MANUAL_RESTORE.lock().unwrap().as_ref().unwrap().rendered);
+
+        // 3. Pre-rendered + recent post-stage user paste -> arms restore, resets retries, clears flag.
+        assert!(arm_pre_rendered_manual_restore_if_ready(
+            staged_at_us + 500,
+            staged_at_us + 200
+        ));
+        assert!(!MANUAL_PRE_RENDERED.load(std::sync::atomic::Ordering::Acquire));
+        {
+            let mr_guard = MANUAL_RESTORE.lock().unwrap();
+            let mr = mr_guard.as_ref().unwrap();
+            assert!(mr.rendered);
+            assert_eq!(mr.retries, 0);
+        }
+
+        // 4. Second call after already armed -> returns false.
+        assert!(!arm_pre_rendered_manual_restore_if_ready(
+            staged_at_us + 600,
+            staged_at_us + 200
+        ));
+    }
+
+    #[test]
+    fn can_inject_paste_clipboard_allows_pre_paste_rendered_when_still_owner() {
+        assert!(can_inject_paste_clipboard(true, 10, 10, false));
+        assert!(can_inject_paste_clipboard(true, 11, 10, true));
+        assert!(!can_inject_paste_clipboard(true, 11, 10, false));
+        assert!(!can_inject_paste_clipboard(false, 10, 10, false));
+        assert!(!can_inject_paste_clipboard(false, 11, 10, true));
     }
 
     #[test]
@@ -2576,7 +3458,7 @@ mod tests {
             || Some(()),
             || {},
             |_| false,
-            || Err("Clipboard data exceeds restore limit."),
+            || Err(SnapshotError::Unsupported("Clipboard data exceeds restore limit.")),
             || 10,
             |_, _| panic!("must not publish when snapshot fails"),
         ));
@@ -2763,6 +3645,7 @@ mod tests {
                 Ok(())
             },
             || panic!("must not re-snapshot delayed formats"),
+            || false,
             |_, _| panic!("must not record pending on success"),
             || 41,
         )
@@ -2791,6 +3674,7 @@ mod tests {
                 Ok(())
             },
             || panic!("must not snapshot when restore_clipboard == false"),
+            || false,
             |_, _| panic!("must not record pending on success"),
             || 43,
         )
@@ -2825,6 +3709,7 @@ mod tests {
             || take_manual_restore_if_owned(|| {}, |s| s == 50),
             |_| Err(WriteSnapshotError::after_empty("write failed")),
             || panic!("must not re-snapshot"),
+            || false,
             record_pending,
             move || seq_read.load(AtomicOrdering::SeqCst),
         )
@@ -2856,6 +3741,7 @@ mod tests {
             || take_manual_restore_if_owned(|| {}, |s| s == 50),
             |_| Err(WriteSnapshotError::before_empty("Cannot clear clipboard.")),
             || panic!("must not re-snapshot"),
+            || false,
             record_pending,
             move || seq_pre_read.load(AtomicOrdering::SeqCst),
         )
@@ -3190,5 +4076,229 @@ mod tests {
             require_owner: true,
         };
         assert!(is_pending_still_live(&item_pre, Some(owner), owner, 100, 100));
+    }
+
+    #[test]
+    fn foreign_privacy_markers_fail_closed_and_allow_explicit_opt_in() {
+        // Unconditional exclusion markers fail closed even on NULL/0-byte data handles.
+        assert!(classify_privacy_format("ExcludeClipboardContentFromMonitorProcessing", None));
+        assert!(classify_privacy_format("ExcludeClipboardContentFromMonitorProcessing", Some(&[])));
+        assert!(classify_privacy_format("Clipboard Viewer Ignore", None));
+
+        // History / cloud flags only opt in when DWORD == 1; 0 or short/missing data fails closed.
+        let zero = 0u32.to_le_bytes();
+        let one = 1u32.to_le_bytes();
+        assert!(classify_privacy_format("CanIncludeInClipboardHistory", None));
+        assert!(classify_privacy_format("CanIncludeInClipboardHistory", Some(&[1, 0])));
+        assert!(classify_privacy_format("CanIncludeInClipboardHistory", Some(&zero)));
+        assert!(!classify_privacy_format("CanIncludeInClipboardHistory", Some(&one)));
+
+        assert!(classify_privacy_format("CanUploadToCloudClipboard", None));
+        assert!(classify_privacy_format("CanUploadToCloudClipboard", Some(&zero)));
+        assert!(!classify_privacy_format("CanUploadToCloudClipboard", Some(&one)));
+
+        // Non-privacy formats never block reads.
+        assert!(!classify_privacy_format("CF_UNICODETEXT", None));
+    }
+
+    #[test]
+    fn extract_utf16_text_strips_disallowed_controls_and_unicode_line_seps() {
+        let raw = "Hello\x01\x07\x1B\x7F\u{0085}\tWorld\r\nNext\u{2028}Line\u{2029}End\0";
+        let bytes: Vec<u8> = raw
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(
+            extract_utf16_text_from_snapshot(&[(CF_UNICODETEXT, bytes)]).as_deref(),
+            Some("Hello\tWorld\r\nNextLineEnd")
+        );
+    }
+
+    #[test]
+    fn private_clipboard_marker_check_is_case_insensitive() {
+        let zero = 0u32.to_le_bytes();
+        let one = 1u32.to_le_bytes();
+        assert!(classify_privacy_format("excludeclipboardcontentfrommonitorprocessing", None));
+        assert!(classify_privacy_format("CLIPBOARD VIEWER IGNORE", None));
+        assert!(classify_privacy_format("canincludeinclipboardhistory", Some(&zero)));
+        assert!(!classify_privacy_format("canincludeinclipboardhistory", Some(&one)));
+        assert!(classify_privacy_format("CANUPLOADTOCLOUDCLIPBOARD", None));
+        assert!(!classify_privacy_format("CANUPLOADTOCLOUDCLIPBOARD", Some(&one)));
+        assert!(is_privacy_format_name("excludeclipboardcontentfrommonitorprocessing"));
+        assert!(is_privacy_format_name("CLIPBOARD VIEWER IGNORE"));
+        assert!(!is_privacy_format_name("HTML Format"));
+    }
+
+    #[test]
+    fn autolearn_denylist_blocks_password_managers() {
+        for blocked in [
+            "1password.exe",
+            r"C:\Program Files\1Password\app\8\1Password.exe",
+            "Bitwarden.exe",
+            "keepass.exe",
+            "KeePassXC.exe",
+            "dashlane.exe",
+            "enpass.exe",
+            "lastpass.exe",
+            "nordpass.exe",
+            "roboform.exe",
+            "KeeperPasswordManager.exe",
+            "keeper.exe",
+            "ProtonPass.exe",
+            "CredentialUIBroker.exe",
+            "mstsc.exe",
+            "1password",
+            "keepassxc",
+        ] {
+            assert!(
+                is_autolearn_denylisted_exe(blocked),
+                "expected denylisted: {blocked}"
+            );
+        }
+        for allowed in [
+            "notepad.exe",
+            r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            "Slack.exe",
+            "msedge.exe",
+            "chrome.exe",
+            "",
+        ] {
+            assert!(
+                !is_autolearn_denylisted_exe(allowed),
+                "unexpectedly denylisted: {allowed}"
+            );
+        }
+        assert!(
+            is_pid_autolearn_denylisted(0),
+            "pid 0 must fail closed as unreadable/denylisted"
+        );
+        assert!(
+            !is_pid_autolearn_denylisted(std::process::id()),
+            "current non-denylisted process should not be denylisted"
+        );
+    }
+
+    #[test]
+    fn extract_relevant_edit_window_isolates_caret_window() {
+        // Single-word paste is rejected without exact RuntimeId verification.
+        assert_eq!(
+            extract_relevant_edit_window("kubernetees", "Kubernetes"),
+            None
+        );
+        // With verified RuntimeId match on a short field, single-word edit is accepted.
+        assert_eq!(
+            extract_relevant_edit_window_with("kubernetees", "Kubernetes", true).as_deref(),
+            Some("Kubernetes")
+        );
+
+        // Stopword-only overlap is rejected even when pasted_lower.len() >= 2 and RuntimeId matches.
+        assert_eq!(
+            extract_relevant_edit_window_with("the and is", "the and was", true),
+            None
+        );
+        assert_eq!(extract_relevant_edit_window("the cat", "the dog"), None);
+
+        // Non-stopword shared token allows extracting the caret window.
+        let win = extract_relevant_edit_window(
+            "send the kubernetes draft",
+            "the and of in to with for on. send the Kubernetes draft",
+        )
+        .expect("should isolate window sharing non-stopword tokens");
+        assert!(win.contains("Kubernetes"));
+    }
+
+    #[test]
+    fn stage_manual_paste_preserves_html() {
+        let _serial = TEST_PENDING_SERIAL.lock().unwrap();
+        struct ManualReset;
+        impl Drop for ManualReset {
+            fn drop(&mut self) {
+                *MANUAL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *LAST_SELF_RESTORE_SEQ.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _reset = ManualReset;
+        *MANUAL_RESTORE.lock().unwrap() = None;
+        *ACTIVE.lock().unwrap() = None;
+        *PENDING.lock().unwrap() = None;
+        *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
+
+        let original_snap: Snapshot = vec![(CF_UNICODETEXT, vec![b'O', 0, b'G', 0, 0, 0])];
+        let snap_clone = original_snap.clone();
+        assert!(stage_manual_paste_with_html_impl(
+            "Bold text",
+            Some("<p><strong>Bold</strong> text</p>"),
+            Some(10),
+            true,
+            || Some(()),
+            || {},
+            |_| false,
+            || None,
+            move || Ok(snap_clone),
+            || 10,
+            |active, saved| {
+                assert!(active.manual_restore);
+                assert_eq!(saved.as_ref(), Some(&original_snap));
+                let (html_fmt, _) = active
+                    .html
+                    .as_ref()
+                    .expect("CF_HTML must be preserved on staged manual paste");
+                let served = active.format_bytes(*html_fmt).expect("CF_HTML payload");
+                assert_eq!(served.last(), Some(&0));
+                let html_str = std::str::from_utf8(&served[..served.len() - 1]).unwrap();
+                assert!(html_str.contains("<p><strong>Bold</strong> text</p>"));
+                *ACTIVE.lock().unwrap() = Some(active);
+                Ok(44)
+            },
+        ));
+    }
+
+    #[test]
+    fn stage_manual_paste_reconciles_live_pending_and_carries_original_snapshot_forward() {
+        let _serial = TEST_PENDING_SERIAL.lock().unwrap();
+        struct ManualReset;
+        impl Drop for ManualReset {
+            fn drop(&mut self) {
+                *MANUAL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *LAST_SELF_RESTORE_SEQ.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _reset = ManualReset;
+        *MANUAL_RESTORE.lock().unwrap() = None;
+        *ACTIVE.lock().unwrap() = None;
+        *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
+
+        let original_snap: Snapshot = vec![(CF_UNICODETEXT, vec![b'O', 0, b'G', 0, 0, 0])];
+        *PENDING.lock().unwrap() = Some(PendingRecovery {
+            saved: original_snap.clone(),
+            delivery_seq: 42,
+            require_owner: true,
+        });
+
+        let staged = stage_manual_paste_with(
+            "fresh failed dictation",
+            Some(42),
+            true,
+            || Some(()),
+            || {},
+            |_| false,
+            || panic!("must carry forward live PENDING snapshot instead of re-snapshotting"),
+            || 42,
+            |active, saved| {
+                assert!(active.manual_restore);
+                assert_eq!(saved.as_ref(), Some(&original_snap));
+                *ACTIVE.lock().unwrap() = Some(active);
+                Ok(55)
+            },
+        );
+        assert!(staged, "live PENDING recovery must reconcile and allow staging new dictation");
+        assert!(PENDING.lock().unwrap().is_none());
+        let mr = MANUAL_RESTORE.lock().unwrap();
+        assert_eq!(mr.as_ref().map(|m| &m.saved), Some(&original_snap));
+        assert_eq!(mr.as_ref().map(|m| m.sequence), Some(55));
     }
 }

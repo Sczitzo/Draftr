@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "draftr": {
+      "command": "C:\\Users\\YOUR_NAME\\AppData\\Local\\Draftr\\Draftr.exe",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

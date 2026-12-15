@@ -1,6 +1,18 @@
-# Draftr vs. Wispr Flow — Benchmark Guide
+# Windows dictation benchmarks
 
-A plain-English benchmark workflow for Windows 11 with **SteelSeries GG** (no VB-Cable, no disabling SteelSeries GG).
+See the [v1.20.1 measurements](v1.20.1.md) for the Windows download sizes, desktop dictation results and offline speech engine timings.
+
+## Offline speech engine only
+
+Use a trusted Windows release extracted into a separate folder. With Python, Windows speech synthesis and FFmpeg available, run these commands from the repository root. Replace the example path with the folder containing `Draftr.exe`.
+
+```powershell
+python tools/benchmark/bench.py --self-test
+python tools/benchmark/bench.py --synthesize
+python tools/benchmark/worker_bench.py C:\Bench\Draftr
+```
+
+The last command starts five fresh speech workers and prints JSON with clip checksums, timings, texts and word edits. It uses the internal v1.20.1 speech protocol, eight CPU threads and temporary profiles. It needs no desktop focus, microphone or clipboard. Exit code 0 means all runs completed. A missing model, unreadable clip or worker failure stops the run with a nonzero exit code.
 
 > **Important:** Always run commands with `python` (for example `python tools/benchmark/bench.py`). Do **not** use `py`, which hits a WindowsApps `Access is denied` error on this machine.
 
@@ -8,7 +20,11 @@ A plain-English benchmark workflow for Windows 11 with **SteelSeries GG** (no VB
 
 ## Hands-Off Automated Mode (Synthesized TTS Clips)
 
-Instead of recording phone memos manually, you can synthesize the 6 WAV clips (`tools/benchmark/audio/`) with built-in Windows speech (`Microsoft Zira Desktop` + `ffmpeg`) and let `bench.py --auto` drive playback and hotkeys automatically:
+**Use a dedicated test desktop and a fresh output folder.** Save your clipboard first. The stopwatch replaces it with a text marker, sends real shortcuts and plays audio into the selected device. Keep other dictation apps closed and leave the desktop untouched. Verify the capture box receives the warm-up. If focus or delivery fails, check the destination before restarting. Cloud modes can send audio to a provider and consume quota.
+
+Use separate `--results`, `--out` and `--html-out` paths per session to avoid mixing runs. The default local results and generated reports are excluded from Git.
+
+The six WAV clips use the default Windows speech voice and FFmpeg. To match the v1.20.1 test, use the [desktop settings](v1.20.1.md#desktop-dictation), close unrelated Draftr processes before measuring memory and keep the virtual microphone selected in Draftr.
 
 ```powershell
 # 1. Synthesize warmup + 5 prompt WAV clips (16 kHz mono PCM)
@@ -19,17 +35,16 @@ python tools/benchmark/bench.py --list-audio
 python tools/benchmark/bench.py --probe-audio --out-device "SteelSeries Sonar - Microphone" --in-device "SteelSeries Sonar - Microphone"
 
 # 3. Quick 1-clip sanity test before a full run (with only Draftr open)
-python tools/benchmark/bench.py --auto --app draftr_raw_local --out-device "<your-output-device>" --smoke-only
+$run = "target/bench-$(Get-Date -Format yyyyMMdd-HHmmss)"
+python tools/benchmark/bench.py --auto --app draftr_raw_local --out-device "SteelSeries Sonar - Microphone" --smoke-only --results "$run/check.json" --out "$run/check.md" --html-out "$run/check.html"
 
 # 4. Run full 3-round hands-off benchmark (run one app at a time!)
-python tools/benchmark/bench.py --auto --app draftr_raw_local --out-device "<your-output-device>"
-# Quit Draftr, open Wispr Flow, then run:
-python tools/benchmark/bench.py --auto --app wispr_flow --out-device "<your-output-device>"
+python tools/benchmark/bench.py --auto --app draftr_raw_local --out-device "SteelSeries Sonar - Microphone" --results "$run/results.json" --out "$run/report.md" --html-out "$run/report.html"
 ```
 
 - If `--probe-audio` reports `NO_SIGNAL` for virtual loopback, pass your normal speakers (e.g. `--out-device "Beyond TV"`) so audio plays cleanly into your desk microphone.
 - If Wispr Flow ignores scripted `SendInput` (`Left Ctrl + Left Win`), add `--manual-hotkey` so `bench.py` still plays every clip and scores everything automatically while you hold/release `Left Ctrl + Left Win` on cue.
-- Results save after every trial to `tools/benchmark/results.json` and automatically generate both **`tools/benchmark/REPORT.html`** (visual dashboard) and **`tools/benchmark/REPORT.md`**.
+- The commands above save each trial under `$run` and write Markdown and HTML reports on completion. Keep the full JSON private. It can contain captured text, clipboard contents and local paths.
 
 ---
 

@@ -1,6 +1,6 @@
 [package]
 name = "draftr"
-version = "1.6.2"
+version = "1.23.1"
 default-run = "draftr"
 edition = "2021"
 authors = ["Sczitzo"]
@@ -33,9 +33,9 @@ ureq = { version = "2", features = ["json"] }
 arboard = "3"
 libloading = "0.8"
 regex = "=1.13.1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico"] }
 base64 = "0.22"
-tray-icon = "0.19"
+tray-icon = { version = "=0.27.0", default-features = false }
 raw-window-handle = "0.6"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -59,6 +59,7 @@ windows = { version = "0.58", default-features = false, features = [
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Speech",
+    "Win32_Storage_FileSystem",
     "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
@@ -73,6 +74,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_LibraryLoader",
     "Win32_System_Console",
     "Win32_System_JobObjects",

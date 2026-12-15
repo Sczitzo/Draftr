@@ -1,0 +1,429 @@
+"""Unit tests for tools/sync_release_surfaces.py."""
+
+import pathlib
+import struct
+import sys
+import tempfile
+import unittest
+
+TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import sync_release_surfaces as srs  # noqa: E402
+
+
+def make_png(width: int = 16, height: int = 12) -> bytes:
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+        + b"\x00\x00\x00\x00"
+    )
+
+
+def make_webp() -> bytes:
+    return b"RIFF" + struct.pack("<I", 12) + b"WEBP" + b"VP8 " + b"\x00\x00\x00\x00"
+
+
+def make_gif(width: int = 32, height: int = 24) -> bytes:
+    return b"GIF89a" + struct.pack("<HH", width, height) + b"\x00\x00\x00;"
+
+
+def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    main_root = root / "main"
+    pages_root = root / "pages"
+    dist_root = root / "dist"
+    (main_root / "src").mkdir(parents=True)
+    (main_root / "docs" / "images" / "readme").mkdir(parents=True)
+    (main_root / "assets").mkdir(parents=True)
+    (main_root / ".ai-context").mkdir(parents=True)
+    (pages_root / "images").mkdir(parents=True)
+    (pages_root / "guides").mkdir(parents=True)
+    (pages_root / "assets").mkdir(parents=True)
+    (dist_root / "Draftr").mkdir(parents=True)
+
+    (main_root / "Cargo.toml").write_text(
+        f'[package]\nname = "draftr"\nversion = "{version}"\n',
+        encoding="utf-8",
+    )
+    (main_root / "src" / "theme.rs").write_text(
+        "impl ThemeId {\n    pub const ALL: [ThemeId; 24] = [\n"
+        + "".join(f"        ThemeId::T{i},\n" for i in range(24))
+        + "    ];\n}\n",
+        encoding="utf-8",
+    )
+    (main_root / "src" / "release_notes.rs").write_text(
+        f'pub const RELEASES: &[ReleaseEntry] = &[\n'
+        f'    ReleaseEntry {{\n'
+        f'        version: "{version}",\n'
+        f'        date: "December 2026",\n'
+        f'        summary: "Natural \\"Actually\\" corrections and lighter updates.",\n'
+        f'        highlights: &[\n'
+        f'            ReleaseHighlight {{\n'
+        f'                title: "Natural corrections",\n'
+        f'                detail: "Resolves \\"that\'s Sarah\\" spoken corrections.",\n'
+        f'            }},\n'
+        f'        ],\n'
+        f'    }},\n'
+        f'    ReleaseEntry {{\n'
+        f'        version: "1.21.0",\n'
+        f'        date: "December 2026",\n'
+        f'        summary: "Earlier release.",\n'
+        f'        highlights: &[],\n'
+        f'    }},\n'
+        f'];\n',
+        encoding="utf-8",
+    )
+
+    for img in ("dictation.png", "lantern.png"):
+        (main_root / "docs" / "images" / "readme" / img).write_bytes(make_png(2565, 1710))
+    (main_root / "assets" / "donate-taco.svg").write_text("<svg/>", encoding="utf-8")
+
+    (main_root / "README.md").write_text(
+        f"# Draftr\n\n"
+        f"**Current release** [v{version}](https://github.com/Sczitzo/Draftr/releases/tag/v{version})"
+        f" · **729 MB** download · **818 MB** extracted\n\n"
+        f"| Inside the v{version} Windows ZIP | Extracted size |\n"
+        f"| English speech model | 731.4 MB |\n"
+        f"| Desktop app (`Draftr.exe`) | 26.5 MB |\n"
+        f"| Command-line app (`draftr-cli.exe`) | 3.7 MB |\n"
+        f"| **Total for all 25 files** | **818.3 MB** |\n\n"
+        f"Earlier Windows verification for v1.18.0 only. The v1.15.0 warning is unchanged.\n"
+        f"Draftr v1.20.1 on Windows 11, December 11, 2026.\n"
+        f"Draftr v1.4.3, local CPU.\n"
+        f"├── docs/images/readme/ # Refreshed v{version} screenshots and animated GIFs\n"
+        f"The feature tour includes screenshots from Draftr `v{version}` in the **Classic blueprint** theme.\n"
+        f"![Dictation](docs/images/readme/dictation.png)\n"
+        f'<img src="docs/images/readme/lantern.png" alt="Draftr v{version} recording Lantern" width="252" />\n'
+        f"Choose from **24 WCAG AA-verified themes**.\n"
+        f"[![Buy Me a Taco](assets/donate-taco.svg)](https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG)\n",
+        encoding="utf-8",
+    )
+    (main_root / "CHANGELOG.md").write_text(
+        f"# Changelog\n\n## [{version}] - 2026-12-13\n\n"
+        f"[Windows download](https://github.com/Sczitzo/Draftr/releases/tag/v{version}) · 729 MB ZIP · 818 MB extracted\n",
+        encoding="utf-8",
+    )
+    (main_root / "SECURITY.md").write_text(
+        f"# Security Policy\n\nThe current Windows release is [v{version}](https://github.com/Sczitzo/Draftr/releases/tag/v{version}).\n"
+        f"| `{version}` | Current Windows release |\n",
+        encoding="utf-8",
+    )
+    llms_text = (
+        f"# Draftr\n\n"
+        f"> Draftr v{version} is a free Windows app.\n"
+        f"- [Draftr v{version}](https://github.com/Sczitzo/Draftr/releases/tag/v{version}) — "
+        f"Download Draftr-v{version}-windows-x64.zip (729 MB). Extract all 25 files (818 MB).\n"
+        f"- Includes the 731.4 MB speech model, 26.5 MB desktop app, and 3.7 MB command-line tool.\n"
+        f"- Draftr v1.20.1 measurements, December 11, 2026.\n"
+        f"- 24 WCAG AA-verified themes.\n"
+    )
+    (main_root / "llms.txt").write_text(llms_text, encoding="utf-8")
+    (main_root / "AGENTS.md").write_text(
+        "# AGENTS\nVerify new controls across all 24 themes.\n",
+        encoding="utf-8",
+    )
+    (main_root / ".ai-context" / "REDDIT-FEEDBACK.md").write_text(
+        "## Watched posts\n\n"
+        "- [r/SideProject](https://www.reddit.com/r/SideProject/comments/1yi0km2/i_built_draftr/) · `1yi0km2`\n",
+        encoding="utf-8",
+    )
+
+    # Pages fixture
+    (pages_root / "images" / "dictation.png").write_bytes(make_png(2565, 1710))
+    (pages_root / "images" / "dictation.webp").write_bytes(make_webp())
+    (pages_root / "images" / "lantern.png").write_bytes(make_png(711, 396))
+    (pages_root / "images" / "prompt-lab.png").write_bytes(make_png(2565, 1710))
+    (pages_root / "assets" / "donate-taco.svg").write_text("<svg/>", encoding="utf-8")
+    (pages_root / "llms.txt").write_text(llms_text, encoding="utf-8")
+    (pages_root / "sitemap.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset><url><loc>https://sczitzo.github.io/Draftr/</loc><lastmod>2026-12-13</lastmod></url></urlset>\n',
+        encoding="utf-8",
+    )
+    (pages_root / "index.html").write_text(
+        f'<!DOCTYPE html><html><head><script type="application/ld+json">'
+        f'{{"softwareVersion": "{version}", "fileSize": "729 MB", '
+        f'"downloadUrl": "https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-windows-x64.zip"}}'
+        f'</script></head><body>\n'
+        f'<a href="https://github.com/Sczitzo/Draftr/releases/tag/v{version}">v{version}</a>\n'
+        f'<p>729 MB download · 818 MB extracted · all 25 files · 731.4 MB · 26.5 MB · 3.7 MB</p>\n'
+        f'<p>The review did not cover v{version}.</p>\n'
+        f'<p>Switch across 24 WCAG AA-verified themes.</p>\n'
+        f'<picture><source srcset="images/dictation.webp 1x, images/dictation.png 2x" type="image/webp">'
+        f'<img src="images/dictation.png?v=1" alt="Draftr v{version} Home screen in Atelier Obsidian"></picture>\n'
+        f'<img src="images/lantern.png" alt="Draftr v{version} recording Lantern in Atelier Obsidian">\n'
+        f'<img src="images/prompt-lab.png" alt="Draftr v{version} Prompt Lab in Atelier Obsidian">\n'
+        f'<h2>Draftr v1.20.1 benchmarks</h2>\n'
+        f'<a href="benchmark-v1.16.0.md">Archived v1.16.0 report</a>\n'
+        f'<a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">'
+        f'<img src="assets/donate-taco.svg" alt="Buy Me a Taco"></a>\n'
+        f'</body></html>\n',
+        encoding="utf-8",
+    )
+    for guide in ("transcribe-meeting-without-bot.html", "transcribe-mp3-offline.html"):
+        (pages_root / "guides" / guide).write_text(
+            f'<html><body><p><a href="https://github.com/Sczitzo/Draftr/releases/tag/v{version}">'
+            f'Draftr v{version} for Windows</a> · 729 MB download · 818 MB extracted.</p>'
+            f'<img src="../images/dictation.png" alt="Dictation"></body></html>\n',
+            encoding="utf-8",
+        )
+
+    for i in range(25):
+        (dist_root / "Draftr" / f"file_{i:02d}.bin").write_bytes(b"x")
+    (dist_root / f"Draftr-v{version}-windows-x64.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    return main_root, pages_root, dist_root
+
+
+class SyncReleaseSurfacesTests(unittest.TestCase):
+    def test_png_and_webp_validators(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp)
+            png = p / "ok.png"
+            png.write_bytes(make_png(2565, 1710))
+            self.assertEqual(srs.read_png_dimensions(png), (2565, 1710))
+
+            bad_png = p / "bad.png"
+            bad_png.write_bytes(b"not a png")
+            with self.assertRaises(ValueError):
+                srs.read_png_dimensions(bad_png)
+
+            zero_png = p / "zero.png"
+            zero_png.write_bytes(make_png(0, 100))
+            with self.assertRaises(ValueError):
+                srs.read_png_dimensions(zero_png)
+
+            webp = p / "ok.webp"
+            webp.write_bytes(make_webp())
+            srs.validate_webp(webp)
+
+            bad_webp = p / "bad.webp"
+            bad_webp.write_bytes(b"RIFF\x00\x00\x00\x00AVI ")
+            with self.assertRaises(ValueError):
+                srs.validate_webp(bad_webp)
+
+    def test_gif_validator_and_surface_media_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp)
+            ok_gif = p / "ok.gif"
+            ok_gif.write_bytes(make_gif(32, 24))
+            self.assertEqual(srs.read_gif_dimensions(ok_gif), (32, 24))
+
+            bad_gif = p / "bad.gif"
+            bad_gif.write_bytes(b"NOTGIF123456")
+            with self.assertRaises(ValueError):
+                srs.read_gif_dimensions(bad_gif)
+
+            zero_gif = p / "zero.gif"
+            zero_gif.write_bytes(make_gif(0, 24))
+            with self.assertRaises(ValueError):
+                srs.read_gif_dimensions(zero_gif)
+
+            main_root, pages_root, _ = build_valid_fixture(p / "fixture")
+            (main_root / "docs" / "images" / "readme" / "proof.gif").write_bytes(b"CORRUPT_GIF_DATA")
+            (pages_root / "images" / "proof.gif").write_bytes(b"CORRUPT_GIF_DATA")
+            readme = main_root / "README.md"
+            readme.write_text(
+                readme.read_text(encoding="utf-8") + "\n![Proof](docs/images/readme/proof.gif)\n",
+                encoding="utf-8",
+            )
+            index = pages_root / "index.html"
+            index.write_text(
+                index.read_text(encoding="utf-8").replace("</body>", '<img src="images/proof.gif" alt="Proof"></body>'),
+                encoding="utf-8",
+            )
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("README.md" in e and "proof.gif" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "proof.gif" in e for e in errors), errors)
+
+            (main_root / "docs" / "images" / "readme" / "proof.gif").write_bytes(make_gif(960, 540))
+            (pages_root / "images" / "proof.gif").write_bytes(make_gif(960, 540))
+            self.assertEqual(srs.verify_surfaces(main_root, pages_root=pages_root), [])
+
+    def test_verify_passes_on_valid_fixture_and_allows_historical_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+            metrics = srs.DistMetrics(
+                zip_mb=729,
+                extracted_mb=818,
+                extracted_mb_1dp="818.3",
+                file_count=25,
+                model_mb_1dp="731.4",
+                exe_mb_1dp="26.5",
+                cli_mb_1dp="3.7",
+            )
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root, dist_metrics=metrics)
+            self.assertEqual(errors, [])
+
+    def test_verify_catches_stale_version_in_docs_guides_and_defender_caveat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+            readme = main_root / "README.md"
+            readme.write_text(readme.read_text(encoding="utf-8").replace("v1.22.0", "v1.21.0"), encoding="utf-8")
+            guide = pages_root / "guides" / "transcribe-mp3-offline.html"
+            guide.write_text(guide.read_text(encoding="utf-8").replace("v1.22.0", "v1.21.0"), encoding="utf-8")
+            index = pages_root / "index.html"
+            index.write_text(
+                index.read_text(encoding="utf-8").replace("The review did not cover v1.22.0.", "The review did not cover v1.21.0."),
+                encoding="utf-8",
+            )
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("README.md" in e and "1.22.0" in e for e in errors), errors)
+            self.assertTrue(any("transcribe-mp3-offline.html" in e and "1.22.0" in e for e in errors), errors)
+            self.assertTrue(any("Defender review caveat" in e for e in errors), errors)
+
+    def test_verify_catches_stale_screenshot_alt_and_lantern_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+            readme = main_root / "README.md"
+            readme.write_text(
+                readme.read_text(encoding="utf-8")
+                .replace("screenshots from Draftr `v1.22.0`", "screenshots from Draftr `v1.12.0`")
+                .replace('alt="Draftr v1.22.0 recording Lantern"', 'alt="Draftr v1.20.1 recording Lantern"'),
+                encoding="utf-8",
+            )
+            index = pages_root / "index.html"
+            index.write_text(
+                index.read_text(encoding="utf-8")
+                .replace("Draftr v1.22.0 Home screen", "Draftr v1.16.0 Home screen")
+                .replace("images/lantern.png", "images/lantern-v1.20.1.png")
+                .replace("Draftr v1.22.0 recording Lantern", "The earlier v1.20.1 recording Lantern"),
+                encoding="utf-8",
+            )
+            (pages_root / "images" / "lantern-v1.20.1.png").write_bytes(make_png(567, 252))
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("README.md" in e and "v1.12.0" in e for e in errors), errors)
+            self.assertTrue(any("README.md" in e and "v1.20.1" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "v1.16.0" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "lantern-v1.20.1.png" in e for e in errors), errors)
+
+    def test_verify_catches_theme_count_mismatch_across_agents_llms_and_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+            (main_root / "AGENTS.md").write_text("Verify new controls across all 18 themes.\n", encoding="utf-8")
+            llms = main_root / "llms.txt"
+            llms.write_text(llms.read_text(encoding="utf-8").replace("24 WCAG", "18 WCAG"), encoding="utf-8")
+            (pages_root / "llms.txt").write_text(llms.read_text(encoding="utf-8"), encoding="utf-8")
+            index = pages_root / "index.html"
+            index.write_text(index.read_text(encoding="utf-8").replace("24 WCAG", "18 WCAG"), encoding="utf-8")
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("AGENTS.md" in e and "18 themes" in e for e in errors), errors)
+            self.assertTrue(any("llms.txt" in e and "18 WCAG" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "18 WCAG" in e for e in errors), errors)
+
+    def test_verify_catches_dist_size_component_and_file_count_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+            wrong_metrics = srs.DistMetrics(
+                zip_mb=732,
+                extracted_mb=820,
+                extracted_mb_1dp="820.1",
+                file_count=26,
+                model_mb_1dp="740.0",
+                exe_mb_1dp="28.1",
+                cli_mb_1dp="4.2",
+            )
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root, dist_metrics=wrong_metrics)
+            self.assertTrue(any("732 MB" in e for e in errors), errors)
+            self.assertTrue(any("26 files" in e for e in errors), errors)
+            self.assertTrue(any("740.0 MB" in e for e in errors), errors)
+            self.assertTrue(any("820 MB" in e and "guides" in e for e in errors), errors)
+
+    def test_verify_catches_missing_image_root_escape_llms_drift_and_missing_taco_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+            (pages_root / "images" / "dictation.webp").unlink()
+            (pages_root / "llms.txt").write_text("# drifted\n", encoding="utf-8")
+            readme = main_root / "README.md"
+            readme.write_text(
+                readme.read_text(encoding="utf-8").replace("7UZT2UBJ6E9XG", "REMOVED"),
+                encoding="utf-8",
+            )
+            guide = pages_root / "guides" / "transcribe-mp3-offline.html"
+            guide.write_text(
+                guide.read_text(encoding="utf-8")
+                .replace("../images/dictation.png", "/images/dictation.png"),
+                encoding="utf-8",
+            )
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("dictation.webp" in e for e in errors), errors)
+            self.assertTrue(any("root-relative media path" in e for e in errors), errors)
+            self.assertTrue(any("llms.txt" in e and "differs" in e for e in errors), errors)
+            self.assertTrue(any("7UZT2UBJ6E9XG" in e for e in errors), errors)
+
+    def test_inspect_dist_metrics_reads_gguf_and_computes_update_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = pathlib.Path(tmp) / "dist"
+            stage = dist / "Draftr"
+            models = stage / "models"
+            models.mkdir(parents=True)
+            # Sparse-write synthetic sizes for fast zero-copy test.
+            for path, size in (
+                (dist / "Draftr-v1.22.0-windows-x64.zip", 729_100_000),
+                (models / "parakeet-unified-en-0.6b-Q8_0.gguf", 731_400_000),
+                (stage / "Draftr.exe", 26_500_000),
+                (stage / "draftr-cli.exe", 3_700_000),
+            ):
+                with path.open("wb") as fh:
+                    fh.truncate(size)
+            metrics = srs.inspect_dist_metrics(dist, "1.22.0")
+            self.assertEqual(metrics.zip_mb, 729)
+            self.assertEqual(metrics.file_count, 3)
+            self.assertEqual(metrics.model_mb_1dp, "731.4")
+            self.assertEqual(metrics.exe_mb_1dp, "26.5")
+            self.assertEqual(metrics.cli_mb_1dp, "3.7")
+
+    def test_parse_latest_release_entry_unescapes_quotes_and_scopes_to_first_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, _, _ = build_valid_fixture(pathlib.Path(tmp))
+            ver, summary, highlights = srs.parse_latest_release_entry(main_root)
+            self.assertEqual(ver, "1.22.0")
+            self.assertIn('"Actually"', summary)
+            self.assertEqual(len(highlights), 1)
+            self.assertIn('"that\'s Sarah"', highlights[0][1])
+
+    def test_reddit_brief_includes_specs_highlights_and_watched_posts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, _, _ = build_valid_fixture(pathlib.Path(tmp))
+            metrics = srs.DistMetrics(
+                zip_mb=729,
+                extracted_mb=818,
+                extracted_mb_1dp="818.3",
+                file_count=25,
+                model_mb_1dp="731.4",
+                exe_mb_1dp="26.5",
+                cli_mb_1dp="3.7",
+            )
+            brief = srs.build_reddit_brief(main_root, dist_metrics=metrics)
+            self.assertIn("v1.22.0", brief)
+            self.assertIn("729 MB", brief)
+            self.assertIn("818 MB", brief)
+            self.assertIn("731.4 MB", brief)
+            self.assertIn("~30 MB", brief)
+            self.assertIn("Natural corrections", brief)
+            self.assertIn("1yi0km2", brief)
+
+    def test_prompt_lab_captures_seed_demo_score_tooltip(self):
+        for name, captures in (("README_CAPTURES", srs.README_CAPTURES), ("PAGES_CAPTURES", srs.PAGES_CAPTURES)):
+            by_file = dict(captures)
+            self.assertIn("prompt-lab.png", by_file, name)
+            self.assertIn("--demo-score-tooltip", by_file["prompt-lab.png"], name)
+
+    def test_parse_theme_count_prefers_curated_over_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, _, _ = build_valid_fixture(pathlib.Path(tmp))
+            (main_root / "src" / "theme.rs").write_text(
+                "impl ThemeId {\n"
+                "    pub const CURATED: [ThemeId; 10] = [];\n"
+                "    pub const ALL: [ThemeId; 32] = [];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(srs.parse_theme_count(main_root), 10)
+
+
+if __name__ == "__main__":
+    unittest.main()

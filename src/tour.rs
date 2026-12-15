@@ -18,6 +18,7 @@ use std::sync::Mutex;
 struct TourRegistryInner {
     rects: HashMap<&'static str, egui::Rect>,
     requested_reveal: Option<&'static str>,
+    just_revealed: bool,
 }
 
 /// Lightweight per-frame registry mapping semantic widget IDs (e.g. `"dictate.puck"`) to screen
@@ -51,32 +52,54 @@ impl TourRegistry {
     /// One-line helper for UI screens: registers `resp.rect` AND scrolls the widget into view
     /// if the Spotlight tour requested a reveal for `target_id`.
     pub fn track(&self, target_id: &'static str, resp: &egui::Response) {
-        let should_scroll = {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if resp.rect.is_positive() {
-                g.rects.insert(target_id, resp.rect);
-            }
-            if g.requested_reveal == Some(target_id) {
-                g.requested_reveal = None;
-                true
-            } else {
-                false
-            }
-        };
-        if should_scroll {
+        if self.track_reveal(target_id, resp.rect) {
             resp.scroll_to_me(Some(egui::Align::Center));
         }
+    }
+
+    pub fn track_rect(&self, target_id: &'static str, ui: &egui::Ui, rect: egui::Rect) {
+        if self.track_reveal(target_id, rect) {
+            let align = if target_id == "settings.writing_preferences" {
+                egui::Align::TOP
+            } else {
+                egui::Align::Center
+            };
+            ui.scroll_to_rect(rect, Some(align));
+        }
+    }
+
+    fn track_reveal(&self, target_id: &'static str, rect: egui::Rect) -> bool {
+        if !rect.is_positive() {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.rects.insert(target_id, rect);
+        if g.requested_reveal == Some(target_id) {
+            g.requested_reveal = None;
+            g.just_revealed = true;
+            return true;
+        }
+        false
     }
 
     /// Ask the next frame that renders `target_id` to auto-scroll it into view.
     pub fn request_reveal(&self, target_id: &'static str) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.requested_reveal = Some(target_id);
+        g.just_revealed = false;
     }
 
     pub fn clear_reveal(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.requested_reveal = None;
+        g.just_revealed = false;
+    }
+
+    /// Returns `true` if a requested reveal scrolled a target into view since the last check,
+    /// clearing the flag so reduced-motion callers can schedule one extra repaint.
+    pub fn take_just_revealed(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut g.just_revealed)
     }
 
     pub fn requested_reveal(&self) -> Option<&'static str> {
@@ -106,6 +129,11 @@ impl TourRegistry {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TourSampleAction {
+    LoadLabSamplePrompt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TourStep {
     pub id: &'static str,
     pub target_id: &'static str,
@@ -113,7 +141,10 @@ pub struct TourStep {
     pub settings_section: Option<SettingsSection>,
     pub title: &'static str,
     pub body: &'static str,
+    pub sample_action: Option<TourSampleAction>,
 }
+
+pub const HOME_MIC_GUIDE: &str = "Click a text box in another app, then hold your shortcut and release to finish. The Home mic starts a voice test here. Finish saves it to History. Discard cancels it.";
 
 pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
     TourStep {
@@ -122,7 +153,8 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         page: Page::Dictate,
         settings_section: None,
         title: "Home Dictate",
-        body: "Hold your dictation hotkey anywhere — or click the puck — to transcribe locally on CPU (0 MB VRAM) and paste straight into your active app.",
+        body: HOME_MIC_GUIDE,
+        sample_action: None,
     },
     TourStep {
         id: "quiet-info-cards",
@@ -131,14 +163,16 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Quiet Mode & Info Cards",
         body: "Late-night whisper capture, audio file drop-to-transcribe, and quick tip cards live right on Home. Dismiss any tip once you know it.",
+        sample_action: None,
     },
     TourStep {
         id: "prompt-lab",
-        target_id: "lab.editor",
+        target_id: "writing.tabs",
         page: Page::Lab,
         settings_section: None,
         title: "Prompt Lab",
-        body: "Dictate rough ideas, right-drag any phrase to annotate, score your prompt, and compare revisions side-by-side without ever losing a draft.",
+        body: "Switch between Rewrite text and Prompt Lab in Writing. In Prompt Lab, dictate rough ideas, annotate phrases, and check your draft before refining it.",
+        sample_action: None,
     },
     TourStep {
         id: "meetings",
@@ -147,14 +181,16 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Bot-Free Meetings",
         body: "Capture your mic plus system audio locally with automatic speaker clustering, summary templates, post-meeting skills, and cited Q&A.",
+        sample_action: None,
     },
     TourStep {
         id: "scratchpad-tasks",
-        target_id: "nav.scratchpad",
+        target_id: "scratchpad.editor",
         page: Page::Scratchpad,
         settings_section: None,
         title: "Scratchpad & My Tasks",
         body: "Keep quick voice notes organized in folders, and track every meeting action item and Markdown checklist together in Tasks.",
+        sample_action: None,
     },
     TourStep {
         id: "insights-voice-profile",
@@ -163,22 +199,25 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Insights & Voice Profile",
         body: "See words dictated, typing time saved, streaks, your 16-week activity heatmap, Voice Profile archetype, and full searchable History.",
+        sample_action: None,
     },
     TourStep {
         id: "transforms-style",
-        target_id: "nav.transforms",
+        target_id: "transforms.grid",
         page: Page::Transforms,
         settings_section: None,
-        title: "Transforms & Style",
-        body: "Apply one-click polish recipes (or auto-apply per app) and teach Draftr your authentic cadence with per-app Style rules and Writing Samples.",
+        title: "Rewrite text",
+        body: "Select a passage and choose Edit selection to use a recipe. Open Manage recipes to edit a recipe or add your own.",
+        sample_action: None,
     },
     TourStep {
         id: "dictionary-snippets",
-        target_id: "nav.dictionary",
+        target_id: "dictionary.add",
         page: Page::Dictionary,
         settings_section: None,
         title: "Dictionary & Snippets",
         body: "Fix recurring names or jargon deterministically before cleanup, review auto-learned edit suggestions, and expand dynamic voice snippets.",
+        sample_action: None,
     },
     TourStep {
         id: "local-ai-mcp",
@@ -187,8 +226,420 @@ pub const BUILT_IN_TOUR_STEPS: &[TourStep] = &[
         settings_section: Some(SettingsSection::Integrations),
         title: "Local AI & MCP Integrations",
         body: "Run built-in local AI that auto-unloads to 0 MB VRAM when idle, connect Claude/Cursor/Antigravity via MCP, and enable Vibe Coding or screen-share hiding.",
+        sample_action: None,
     },
 ];
+
+pub const RELEASE_1_18_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1180-themes",
+        target_id: "settings.theme_deck",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "Find the six textured themes",
+        body: "Select the sparkle icon in Color scheme, then use the arrows to try the six textured themes.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1180-updates",
+        target_id: "settings.updates",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Check for signed updates",
+        body: "Check for updates looks for a new Draftr release. The update also verifies and updates the companion command-line tool.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1180-mcp",
+        target_id: "settings.mcp_test",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Integrations),
+        title: "Test the local connection",
+        body: "Select Test MCP Handshake to check whether an assistant can connect to Draftr. This test does not enable write access.",
+        sample_action: None,
+    },
+];
+
+pub const RELEASE_1_17_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1170-scratchpad",
+        target_id: "scratchpad.dictate",
+        page: Page::Scratchpad,
+        settings_section: None,
+        title: "Speak into a note",
+        body: "Choose Dictate here to start recording. When you finish, Draftr adds your words to the end of this note.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1170-tasks",
+        target_id: "tasks.add",
+        page: Page::Tasks,
+        settings_section: None,
+        title: "See your tasks together",
+        body: "Enter a task, optionally choose a due date, then select Add. The list also includes Scratchpad checklists and meeting action items.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1170-insights",
+        target_id: "insights.history",
+        page: Page::Insights,
+        settings_section: None,
+        title: "Find a past dictation",
+        body: "Search for a phrase in your completed dictations. Use Day or App to group the results.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_17_1_TOUR_STEPS: &[TourStep] = &[
+    RELEASE_1_17_0_TOUR_STEPS[0],
+    RELEASE_1_17_0_TOUR_STEPS[1],
+    RELEASE_1_17_0_TOUR_STEPS[2],
+    RELEASE_1_18_0_TOUR_STEPS[0],
+];
+
+pub const RELEASE_1_16_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1160-capture",
+        target_id: "meetings.record",
+        page: Page::Meetings,
+        settings_section: None,
+        title: "Set up a meeting",
+        body: "Choose a template and whether to include system audio. Start meeting begins recording and opens the live notepad.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1160-list",
+        target_id: "meetings.list",
+        page: Page::Meetings,
+        settings_section: None,
+        title: "Find a saved meeting",
+        body: "Search by name or choose a folder. Select a meeting to open its notes. In Compact, the notes replace the list.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1160-reader",
+        target_id: "meetings.reader",
+        page: Page::Meetings,
+        settings_section: None,
+        title: "Read meeting notes",
+        body: "Open Summary & Tasks for action items, My Notes for your own notes, or Transcript for the conversation.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1160-calls",
+        target_id: "settings.calls",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Integrations),
+        title: "Choose whether to detect calls",
+        body: "Use Detect active video calls to control whether Draftr offers to take notes when a call starts.",
+        sample_action: None,
+    },
+];
+
+pub const RELEASE_1_15_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1150-header",
+        target_id: "settings.header",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Find a setting",
+        body: "Use the search box at the top of Settings. In Compact, open it with the magnifying glass. Choose a result to jump to that setting.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1150-drilldowns",
+        target_id: "settings.local_ai",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::VoiceAi),
+        title: "Choose a cleanup model",
+        body: "In the AI model row, choose Change to compare models. Use the back button to return to Voice & AI.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1150-themes",
+        target_id: "settings.theme_deck",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "Compare color schemes",
+        body: "Use the sun or moon to filter themes. Open the grid and select a color scheme to apply it.",
+        sample_action: None,
+    },
+];
+
+pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1143-models",
+        target_id: "lab.models",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Check which model is selected",
+        body: "Open Models to see which AI will work on your draft and whether it runs locally or in the cloud.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1143-draft",
+        target_id: "lab.draft",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Speak into Draft",
+        body: "Use your dictation shortcut to add text to Draft. With an empty, editable draft you can also try a sample.",
+        sample_action: Some(TourSampleAction::LoadLabSamplePrompt),
+    },
+    TourStep {
+        id: "v1143-engineer",
+        target_id: "lab.engineer",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Improve your prompt",
+        body: "With text in Draft, choose Engineer to review it. After a review, use Refine to apply your selected changes.",
+        sample_action: Some(TourSampleAction::LoadLabSamplePrompt),
+    },
+    TourStep {
+        id: "v1143-more",
+        target_id: "lab.more",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Find a recovered draft",
+        body: "Open the three-dot menu. Recovery appears only when there is a rescued draft. Choose Load into draft to bring it back.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_23_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1231-themes",
+        target_id: "settings.theme_deck",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "Try the Prism Trip sketchbook",
+        body: "Prism Trip now layers subtle mycelium, fractal, and consciousness margin sketches while remembering your previous Lantern style when you switch themes.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1231-clean-keys",
+        target_id: "settings.dictation_keys",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Sub-second Built-in Clean Dictation",
+        body: "Dictate, Clean & Paste now runs warm Built-in Qwen3-4B cleanup in ~503 ms average (~362 ms Plain CPU) and resolves day-part and modified-quantity self-corrections.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1231-updates",
+        target_id: "settings.updates",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Updates keep your local model",
+        body: "Check for updates here. Normal in-app updates download only the updated executables (~30 MB) and reuse your installed English speech model.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_23_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1230-themes",
+        target_id: "settings.theme_deck",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "Explore 10 signature themes",
+        body: "Pick from 10 curated dark, light, and psychedelic Prism Trip finishes. Prism Trip pairs automatically with the new Kaleidoscope Liquid Light Lantern.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1230-clean-keys",
+        target_id: "settings.dictation_keys",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Faster Clean Dictation & Matrix polish",
+        body: "Dictate, Clean & Paste now pre-cleans dictionary rules live while you speak, resolves “uh, actually…” self-corrections, and animates active edits on the Lantern and Home.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1230-updates",
+        target_id: "settings.updates",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Updates keep your local model",
+        body: "Check for updates here. Normal in-app updates download only the updated executables (~30 MB) and reuse your installed English speech model.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_22_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1221-updates",
+        target_id: "settings.updates",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Updates keep your local model",
+        body: "Check for updates here. Normal in-app updates download the updated executables (~30 MB) and reuse your installed English speech model.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1221-history",
+        target_id: "insights.history",
+        page: Page::Insights,
+        settings_section: None,
+        title: "Reliable To Writing from History",
+        body: "Choose To Writing on any past dictation to edit a copy in Writing with Undo kept separate and Windows Accessibility focus preserved.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_22_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1220-updates",
+        target_id: "settings.updates",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Updates keep your local model",
+        body: "Check for updates here. Normal in-app updates download the updated executables and reuse your installed English speech model.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1220-history",
+        target_id: "insights.history",
+        page: Page::Insights,
+        settings_section: None,
+        title: "Edit a copy from History",
+        body: "Search past dictations or choose Edit a copy on an entry to work on it in Writing while keeping your earlier draft ready to return to.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_21_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1210-shortcuts",
+        title: "Finish or discard dictation",
+        body: "Hold your shortcut and release to finish. For hands-free recording, tap to start and tap again to finish. Press Esc to discard while recording.",
+        ..RELEASE_1_19_0_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1210-note",
+        title: "Dictate into the starting note",
+        body: "Create or select a note, then choose Dictate here. Switching notes won’t redirect the recording. If the original note is gone, look in Kept on Home.",
+        ..RELEASE_1_17_0_TOUR_STEPS[0]
+    },
+];
+
+const RELEASE_1_20_2_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1202-controls",
+        title: "Find both dictation shortcuts",
+        body: "These are your shortcuts for plain dictation and cleanup. Select a shortcut to change it.",
+        ..RELEASE_1_19_0_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1202-library",
+        target_id: "settings.update_library",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Open the Update library",
+        body: "Choose Update library, then a version. Select Walk me through it when available, or browse the highlights.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_20_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1201-floating-card",
+        target_id: "settings.floating_card",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Move the compact Lantern",
+        body: "Turn on Floating card. While recording, drag the six dots to move the Lantern. Live words appear in supported text boxes.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1201-classic-dodge",
+        target_id: "settings.lantern_dodge",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Choose how the Lantern moves",
+        body: "Leave Classic dodge off for drag only. Turn it on to let the Lantern move aside and return. The gear on the Lantern has the same switch.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_20_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1200-floating-card",
+        target_id: "settings.floating_card",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Show the Lantern while recording",
+        body: "Turn on Floating card. Drag the six dots to move the Lantern. Turn on Classic dodge from its gear if you want it to move aside and return.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1200-reply-delay",
+        target_id: "settings.reply_delay",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Choose how long the reply stays",
+        body: "Pick 1–5 seconds. The countdown starts after speech ends, or as soon as a text-only reply arrives. The gear on a reply brings you back here.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_19_1_TOUR_STEPS: &[TourStep] = &[TourStep {
+    id: "v1191-lantern",
+    target_id: "settings.floating_card",
+    page: Page::Settings,
+    settings_section: Some(SettingsSection::General),
+    title: "Try the red Lantern",
+    body: "Turn on Floating card to see the red Lantern during dictation. Drag the six dots to move it or open the gear to change how it moves.",
+    sample_action: None,
+}];
+
+const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1190-shortcuts",
+        target_id: "settings.dictation_keys",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Choose your dictation shortcuts",
+        body: "Dictate & Paste keeps your words as spoken. Dictate, Clean & Paste revises them when you finish. Choose a keyboard combination for either one.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1190-live-typing",
+        target_id: "settings.live_setup",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "See words in your text box",
+        body: "Choose Set up if needed. Press Windows + Space and select Draftr Live Dictation. Try either shortcut in a supported text box.",
+        sample_action: None,
+    },
+];
+
+pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
+    let clean = version.trim().trim_start_matches('v');
+    match clean {
+        "1.23.1" => Some(RELEASE_1_23_1_TOUR_STEPS),
+        "1.23.0" => Some(RELEASE_1_23_0_TOUR_STEPS),
+        "1.22.1" => Some(RELEASE_1_22_1_TOUR_STEPS),
+        "1.22.0" => Some(RELEASE_1_22_0_TOUR_STEPS),
+        "1.21.0" => Some(RELEASE_1_21_0_TOUR_STEPS),
+        "1.20.2" => Some(RELEASE_1_20_2_TOUR_STEPS),
+        "1.20.1" => Some(RELEASE_1_20_1_TOUR_STEPS),
+        "1.20.0" => Some(RELEASE_1_20_0_TOUR_STEPS),
+        "1.19.1" => Some(RELEASE_1_19_1_TOUR_STEPS),
+        "1.19.0" => Some(RELEASE_1_19_0_TOUR_STEPS),
+        "1.18.0" => Some(RELEASE_1_18_0_TOUR_STEPS),
+        "1.17.1" => Some(RELEASE_1_17_1_TOUR_STEPS),
+        "1.17.0" => Some(RELEASE_1_17_0_TOUR_STEPS),
+        "1.16.0" => Some(RELEASE_1_16_0_TOUR_STEPS),
+        "1.15.0" => Some(RELEASE_1_15_0_TOUR_STEPS),
+        "1.14.4" | "1.14.3" => Some(RELEASE_1_14_3_TOUR_STEPS),
+        _ => None,
+    }
+}
+
+fn canonical_release_version(version: &str) -> Option<&'static str> {
+    release_tour_steps(version)?;
+    Some(crate::release_notes::for_version(version)?.version)
+}
 
 /// Navigation instruction returned whenever a tour step starts or changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,27 +661,68 @@ pub struct AdHocSpotlight {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveTourCard {
     pub target_id: String,
+    pub badge_label: String,
     pub title: String,
     pub body: String,
     pub step_num: usize,
     pub total_steps: usize,
     pub is_ad_hoc: bool,
+    pub sample_action: Option<TourSampleAction>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TourState {
+    pub location: Option<(Page, Option<SettingsSection>)>,
     pub active: bool,
     pub step_index: usize,
     pub ad_hoc: Option<AdHocSpotlight>,
     pub completed_once: bool,
+    pub release_version: Option<&'static str>,
 }
 
 impl TourState {
+    fn current_steps(&self) -> &'static [TourStep] {
+        self.release_version
+            .and_then(release_tour_steps)
+            .unwrap_or(BUILT_IN_TOUR_STEPS)
+    }
+
     pub fn start_guided(&mut self) -> TourNavigation {
         self.active = true;
         self.step_index = 0;
         self.ad_hoc = None;
+        self.release_version = None;
         let step = BUILT_IN_TOUR_STEPS[0];
+        TourNavigation {
+            page: Some(step.page),
+            settings_section: step.settings_section,
+            reveal_target: Some(step.target_id),
+        }
+    }
+
+    pub fn start_release_tour(&mut self, version: &str) -> Option<TourNavigation> {
+        let canon = canonical_release_version(version)?;
+        let steps = release_tour_steps(canon)?;
+        let step = steps.first()?;
+        self.active = true;
+        self.step_index = 0;
+        self.ad_hoc = None;
+        self.release_version = Some(canon);
+        Some(TourNavigation {
+            page: Some(step.page),
+            settings_section: step.settings_section,
+            reveal_target: Some(step.target_id),
+        })
+    }
+
+    pub fn spotlight_step(&mut self, step: &TourStep, release: Option<&'static str>) -> TourNavigation {
+        self.active = true;
+        self.release_version = release;
+        self.ad_hoc = Some(AdHocSpotlight {
+            target_id: step.target_id.to_owned(),
+            title: step.title.to_owned(),
+            body: step.body.to_owned(),
+        });
         TourNavigation {
             page: Some(step.page),
             settings_section: step.settings_section,
@@ -241,32 +733,66 @@ impl TourState {
     /// Start a single-target spotlight for a known or custom `target_id`.
     pub fn spotlight_target(&mut self, target_id: &str) -> TourNavigation {
         let trimmed = target_id.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let built_in_target = match lower.as_str() {
+            "nav.transforms" => "transforms.grid",
+            "nav.dictionary" => "dictionary.add",
+            "nav.lab" | "nav.writing" => "writing.tabs",
+            "nav.scratchpad" => "scratchpad.editor",
+            _ => trimmed,
+        };
         // Check built-in steps first for exact match.
         if let Some(step) = BUILT_IN_TOUR_STEPS
             .iter()
-            .find(|s| s.target_id.eq_ignore_ascii_case(trimmed) || s.id.eq_ignore_ascii_case(trimmed))
+            .find(|s| s.target_id.eq_ignore_ascii_case(built_in_target) || s.id.eq_ignore_ascii_case(built_in_target))
         {
-            self.active = true;
-            self.ad_hoc = Some(AdHocSpotlight {
-                target_id: step.target_id.to_owned(),
-                title: step.title.to_owned(),
-                body: step.body.to_owned(),
-            });
-            return TourNavigation {
-                page: Some(step.page),
-                settings_section: step.settings_section,
-                reveal_target: Some(step.target_id),
-            };
+            return self.spotlight_step(step, None);
         }
 
         // Known secondary spotlight targets across the app.
+        let audio_drop_body;
         let (canonical_target, page, section, title, body): (
             Option<&'static str>,
             Option<Page>,
             Option<SettingsSection>,
             &str,
             &str,
-        ) = match trimmed.to_ascii_lowercase().as_str() {
+        ) = match lower.as_str() {
+            "lab.editor" => (
+                Some("lab.editor"),
+                Some(Page::Lab),
+                None,
+                "Prompt Lab draft",
+                "Dictate or type your draft here, then annotate, check, or refine it.",
+            ),
+            "lab.project" => (
+                Some("lab.project"),
+                Some(Page::Lab),
+                None,
+                "Project context",
+                "Attach a local folder so Prompt Lab can ground edits in your real files.",
+            ),
+            "dictate.sandbox" => (
+                Some("dictate.sandbox"),
+                Some(Page::Dictate),
+                None,
+                "Voice Test Sandbox",
+                "Practice dictating right inside Draftr before pasting into another app.",
+            ),
+            "insights.overview" | "nav.insights" => (
+                Some("insights.overview"),
+                Some(Page::Insights),
+                None,
+                "Insights & Overview",
+                "Explore dictated words, typing time saved, streaks, activity heatmap, and searchable History.",
+            ),
+            "insights.voice" => (
+                Some("insights.voice"),
+                Some(Page::Insights),
+                None,
+                "Voice Profile",
+                "Explore your speaking archetype, catchphrases, top words, and personal milestones.",
+            ),
             "dictate.quiet" | "quiet" => (
                 Some("dictate.quiet"),
                 Some(Page::Dictate),
@@ -274,13 +800,19 @@ impl TourState {
                 "Quiet / Whisper Mode",
                 "Boost microphone sensitivity for soft late-night dictation without waking the room.",
             ),
-            "dictate.audio_drop" | "audio_drop" => (
-                Some("dictate.audio_drop"),
-                Some(Page::Dictate),
-                None,
-                "Audio File Drop Zone",
-                "Drop any .wav, .mp3, .m4a, .mp4, or .flac recording here to transcribe locally.",
-            ),
+            "dictate.audio_drop" | "audio_drop" => {
+                audio_drop_body = format!(
+                    "Drop any {} recording here to transcribe locally.",
+                    crate::file_import::supported_extensions_display()
+                );
+                (
+                    Some("dictate.audio_drop"),
+                    Some(Page::Dictate),
+                    None,
+                    "Audio File Drop Zone",
+                    audio_drop_body.as_str(),
+                )
+            }
             "settings.local_ai" | "local_ai" => (
                 Some("settings.local_ai"),
                 Some(Page::Settings),
@@ -296,18 +828,18 @@ impl TourState {
                 "Copy a ready-to-paste MCP server config for Claude Desktop, Cursor, Antigravity, or VS Code.",
             ),
             "nav.tasks" | "tasks" => (
-                Some("nav.tasks"),
+                Some("tasks.list"),
                 Some(Page::Tasks),
                 None,
                 "My Tasks",
                 "Every meeting action item, Scratchpad checklist, and standalone todo synced in one place.",
             ),
-            "nav.style" | "style" => (
-                Some("nav.style"),
-                Some(Page::Style),
-                None,
-                "Style & Writing Samples",
-                "Customize tone per app category and add short authentic samples so Draftr mirrors your voice.",
+            "settings.writing_preferences" | "nav.style" | "style.cards" | "style" => (
+                Some("settings.writing_preferences"),
+                Some(Page::Settings),
+                Some(SettingsSection::VoiceAi),
+                "Writing preferences",
+                "In Settings → Voice & AI, pick a context, choose a tone level, see live preview changes or explore five AI rewrites, and adjust Fine-tune switches, app exceptions, and writing samples.",
             ),
             "sidebar.checklist" | "checklist" => (
                 Some("sidebar.checklist"),
@@ -326,6 +858,7 @@ impl TourState {
         };
 
         self.active = true;
+        self.release_version = None;
         self.ad_hoc = Some(AdHocSpotlight {
             target_id: canonical_target.unwrap_or(trimmed).to_owned(),
             title: title.to_owned(),
@@ -347,12 +880,13 @@ impl TourState {
             self.finish();
             return None;
         }
-        if self.step_index + 1 >= BUILT_IN_TOUR_STEPS.len() {
+        let steps = self.current_steps();
+        if self.step_index + 1 >= steps.len() {
             self.finish();
             return None;
         }
         self.step_index += 1;
-        let step = BUILT_IN_TOUR_STEPS[self.step_index];
+        let step = steps[self.step_index];
         Some(TourNavigation {
             page: Some(step.page),
             settings_section: step.settings_section,
@@ -365,8 +899,9 @@ impl TourState {
         if !self.active || self.ad_hoc.is_some() || self.step_index == 0 {
             return None;
         }
+        let steps = self.current_steps();
         self.step_index -= 1;
-        let step = BUILT_IN_TOUR_STEPS[self.step_index];
+        let step = steps[self.step_index];
         Some(TourNavigation {
             page: Some(step.page),
             settings_section: step.settings_section,
@@ -376,13 +911,20 @@ impl TourState {
 
     pub fn skip(&mut self) {
         self.active = false;
+        self.location = None;
         self.ad_hoc = None;
+        self.release_version = None;
     }
 
     pub fn finish(&mut self) {
+        let was_release = self.release_version.is_some();
         self.active = false;
+        self.location = None;
         self.ad_hoc = None;
-        self.completed_once = true;
+        self.release_version = None;
+        if !was_release {
+            self.completed_once = true;
+        }
     }
 
     pub fn active_card(&self) -> Option<ActiveTourCard> {
@@ -392,21 +934,33 @@ impl TourState {
         if let Some(ref ad_hoc) = self.ad_hoc {
             return Some(ActiveTourCard {
                 target_id: ad_hoc.target_id.clone(),
+                badge_label: "Spotlight".to_owned(),
                 title: ad_hoc.title.clone(),
                 body: ad_hoc.body.clone(),
                 step_num: 1,
                 total_steps: 1,
                 is_ad_hoc: true,
+                sample_action: None,
             });
         }
-        let step = BUILT_IN_TOUR_STEPS.get(self.step_index)?;
+        let steps = self.current_steps();
+        let step = steps.get(self.step_index)?;
+        let step_num = self.step_index + 1;
+        let total_steps = steps.len();
+        let badge_label = if self.release_version.is_some() {
+            format!("What's new · {step_num} of {total_steps}")
+        } else {
+            format!("Step {step_num} of {total_steps}")
+        };
         Some(ActiveTourCard {
             target_id: step.target_id.to_owned(),
+            badge_label,
             title: step.title.to_owned(),
             body: step.body.to_owned(),
-            step_num: self.step_index + 1,
-            total_steps: BUILT_IN_TOUR_STEPS.len(),
+            step_num,
+            total_steps,
             is_ad_hoc: false,
+            sample_action: step.sample_action,
         })
     }
 }
@@ -436,7 +990,7 @@ pub const CHECKLIST_MILESTONES: &[ChecklistMilestone] = &[
     ChecklistMilestone {
         id: "mic_quiz",
         title: "Test your mic (Mic Quiz)",
-        subtitle: "Calibrate room noise floor & Quiet Mode in 15 seconds",
+        subtitle: "Calibrate room noise floor & Quiet Mode in 30 seconds",
         page: Page::Dictate,
         settings_section: None,
         spotlight_target: None,
@@ -444,7 +998,7 @@ pub const CHECKLIST_MILESTONES: &[ChecklistMilestone] = &[
     ChecklistMilestone {
         id: "first_dictation",
         title: "Try your first dictation",
-        subtitle: "Hold your hotkey or press Dictate on Home",
+        subtitle: "Hold your hotkey or test the mic on Home",
         page: Page::Dictate,
         settings_section: None,
         spotlight_target: Some("dictate.puck"),
@@ -463,7 +1017,7 @@ pub const CHECKLIST_MILESTONES: &[ChecklistMilestone] = &[
         subtitle: "Teach Draftr custom spellings or voice shortcuts",
         page: Page::Dictionary,
         settings_section: None,
-        spotlight_target: Some("nav.dictionary"),
+        spotlight_target: Some("dictionary.add"),
     },
     ChecklistMilestone {
         id: "meeting_or_lab",
@@ -611,6 +1165,7 @@ impl SetupChecklist {
 // ---------------------------------------------------------------------------
 
 pub const NOISE_FLOOR_DURATION_SECS: f32 = 2.0;
+pub const WHISPER_TEST_MAX_SECS: f32 = 25.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MicQuizStep {
@@ -633,7 +1188,7 @@ pub struct MicQuizState {
     pub speech_peak_rms: f32,
     pub recommended_quiet_mode: bool,
     pub recommendation_summary: String,
-    pub sample_transcript: String,
+    pub error: Option<String>,
     pub applied: bool,
 }
 
@@ -650,13 +1205,14 @@ impl MicQuizState {
         self.speech_peak_rms = 0.0;
         self.recommended_quiet_mode = false;
         self.recommendation_summary.clear();
-        self.sample_transcript.clear();
+        self.error = None;
         self.applied = false;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.sampling = false;
+        self.error = None;
     }
 
     pub fn begin_noise_floor(&mut self) {
@@ -665,6 +1221,7 @@ impl MicQuizState {
         self.elapsed_secs = 0.0;
         self.noise_samples.clear();
         self.noise_floor_rms = 0.0;
+        self.error = None;
     }
 
     pub fn begin_whisper_test(&mut self) {
@@ -673,7 +1230,7 @@ impl MicQuizState {
         self.elapsed_secs = 0.0;
         self.speech_samples.clear();
         self.speech_peak_rms = 0.0;
-        self.sample_transcript.clear();
+        self.error = None;
     }
 
     /// Feed a live RMS level sample (`0.0..=1.0`) with frame delta `dt_secs`.
@@ -695,6 +1252,9 @@ impl MicQuizState {
                 self.speech_samples.push(clean);
                 if clean > self.speech_peak_rms {
                     self.speech_peak_rms = clean;
+                }
+                if self.elapsed_secs >= WHISPER_TEST_MAX_SECS {
+                    self.finish_whisper_test();
                 }
             }
             MicQuizStep::Recommendations => {
@@ -783,6 +1343,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_minute_single_shortcut_tip_does_not_promise_another_step() {
+        let mut tour = TourState::default();
+        let step = &release_tour_steps("1.20.2").unwrap()[0];
+        tour.spotlight_step(step, Some("1.20.2"));
+        let card = tour.active_card().unwrap();
+        assert!(!card.body.contains("Next"));
+        assert!(tour.next().is_none());
+        assert!(tour.start_release_tour("1.20.2").is_some());
+        assert_eq!(tour.next().unwrap().reveal_target, Some("settings.update_library"));
+        assert!(HOME_MIC_GUIDE.contains("text box"));
+        assert!(HOME_MIC_GUIDE.contains("Discard"));
+    }
+
+    #[test]
+    fn home_mic_explains_practice_and_history_in_tour_and_help() {
+        let tip = BUILT_IN_TOUR_STEPS.iter().find(|step| step.target_id == "dictate.puck").unwrap();
+        assert!(tip.body.contains("voice test") && tip.body.contains("History"));
+        assert_eq!(tip.body, crate::ui::help::FEATURE_JUMP_DIRECTORY[0].body);
+    }
+
+    #[test]
     fn tour_registry_tracks_and_clears_per_frame_while_preserving_reveal() {
         let reg = TourRegistry::new();
         reg.request_reveal("dictate.puck");
@@ -796,6 +1377,66 @@ mod tests {
         reg.begin_frame();
         assert!(reg.is_empty());
         assert_eq!(reg.requested_reveal(), Some("dictate.puck"));
+    }
+
+    #[test]
+    fn tour_registry_tracks_just_revealed_for_reduced_motion_repaint() {
+        let reg = TourRegistry::new();
+        assert!(!reg.take_just_revealed());
+
+        reg.request_reveal("dictate.puck");
+        assert!(!reg.take_just_revealed());
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let other = ui.button("Other");
+                    reg.track("other.target", &other);
+                });
+            },
+        );
+        assert!(
+            !reg.take_just_revealed(),
+            "unrelated widget must not trigger just_revealed"
+        );
+        assert_eq!(reg.requested_reveal(), Some("dictate.puck"));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let puck = ui.button("Puck");
+                    reg.track("dictate.puck", &puck);
+                });
+            },
+        );
+        assert!(reg.requested_reveal().is_none());
+        assert!(
+            reg.take_just_revealed(),
+            "matching track() must set just_revealed = true"
+        );
+        assert!(
+            !reg.take_just_revealed(),
+            "take_just_revealed() must clear flag after returning true"
+        );
+
+        reg.request_reveal("dictate.puck");
+        reg.clear_reveal();
+        assert!(!reg.take_just_revealed());
     }
 
     #[test]
@@ -924,5 +1565,202 @@ mod tests {
         quiz.finish_whisper_test();
         assert!(!quiz.recommended_quiet_mode);
         assert!(quiz.recommendation_summary.contains("Clean voice signal"));
+    }
+
+    #[test]
+    fn release_walkthrough_steps_navigate_offer_sample_and_preserve_onboarding_flag() {
+        let ver = crate::release_notes::current().version;
+        assert_eq!(
+            release_tour_steps(ver).is_some(),
+            crate::release_notes::has_release_walkthrough(ver)
+        );
+        let steps = release_tour_steps("1.14.3").expect("v1.14.3 release tour steps");
+        assert_eq!(steps.len(), 4);
+
+        let mut tour = TourState::default();
+        let nav = tour
+            .start_release_tour("v1.14.3")
+            .expect("v1.14.3 walkthrough must start");
+        assert!(tour.active);
+        assert_eq!(nav.page, Some(Page::Lab));
+        assert_eq!(nav.reveal_target, Some("lab.models"));
+
+        let c1 = tour.active_card().unwrap();
+        assert_eq!(c1.badge_label, "What's new · 1 of 4");
+        assert_eq!(c1.target_id, "lab.models");
+        assert_eq!(c1.sample_action, None);
+
+        let nav2 = tour.next().unwrap();
+        assert_eq!(nav2.reveal_target, Some("lab.draft"));
+        let c2 = tour.active_card().unwrap();
+        assert_eq!(c2.badge_label, "What's new · 2 of 4");
+        assert_eq!(c2.sample_action, Some(TourSampleAction::LoadLabSamplePrompt));
+
+        let nav3 = tour.next().unwrap();
+        assert_eq!(nav3.reveal_target, Some("lab.engineer"));
+        assert_eq!(
+            tour.active_card().unwrap().sample_action,
+            Some(TourSampleAction::LoadLabSamplePrompt)
+        );
+
+        let back2 = tour.prev().unwrap();
+        assert_eq!(back2.reveal_target, Some("lab.draft"));
+        tour.next().unwrap();
+        let nav4 = tour.next().unwrap();
+        assert_eq!(nav4.reveal_target, Some("lab.more"));
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(
+            !tour.completed_once,
+            "completing a What's New walkthrough must not mark onboarding completed_once"
+        );
+    }
+
+    #[test]
+    fn v1150_settings_walkthrough_navigates_settings_targets_without_marking_onboarding() {
+        let steps = release_tour_steps("1.15.0").expect("v1.15.0 release tour steps");
+        assert_eq!(steps.len(), 3);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.15.0")
+            .expect("v1.15.0 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Settings));
+        assert_eq!(nav1.settings_section, Some(SettingsSection::General));
+        assert_eq!(nav1.reveal_target, Some("settings.header"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Settings));
+        assert_eq!(nav2.settings_section, Some(SettingsSection::VoiceAi));
+        assert_eq!(nav2.reveal_target, Some("settings.local_ai"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Settings));
+        assert_eq!(nav3.settings_section, Some(SettingsSection::Appearance));
+        assert_eq!(nav3.reveal_target, Some("settings.theme_deck"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn v1160_meetings_walkthrough_navigates_meetings_targets_without_marking_onboarding() {
+        let steps = release_tour_steps("1.16.0").expect("v1.16.0 release tour steps");
+        assert_eq!(steps.len(), 4);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.16.0")
+            .expect("v1.16.0 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Meetings));
+        assert_eq!(nav1.reveal_target, Some("meetings.record"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Meetings));
+        assert_eq!(nav2.reveal_target, Some("meetings.list"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Meetings));
+        assert_eq!(nav3.reveal_target, Some("meetings.reader"));
+        let nav4 = tour.next().expect("call detection");
+        assert_eq!(nav4.settings_section, Some(SettingsSection::Integrations));
+        assert_eq!(nav4.reveal_target, Some("settings.calls"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn v1170_workspace_walkthrough_navigates_scratchpad_tasks_and_insights_without_marking_onboarding() {
+        let steps = release_tour_steps("1.17.0").expect("v1.17.0 release tour steps");
+        assert_eq!(steps.len(), 3);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.17.0")
+            .expect("v1.17.0 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Scratchpad));
+        assert_eq!(nav1.reveal_target, Some("scratchpad.dictate"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Tasks));
+        assert_eq!(nav2.reveal_target, Some("tasks.add"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Insights));
+        assert_eq!(nav3.reveal_target, Some("insights.history"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn v1171_patch_release_inherits_workspace_walkthrough() {
+        let steps = release_tour_steps("1.17.1").expect("v1.17.1 release tour steps");
+        assert_eq!(steps.len(), 4);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.17.1")
+            .expect("v1.17.1 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Scratchpad));
+        assert_eq!(nav1.reveal_target, Some("scratchpad.dictate"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Tasks));
+        assert_eq!(nav2.reveal_target, Some("tasks.add"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Insights));
+        assert_eq!(nav3.reveal_target, Some("insights.history"));
+        let nav4 = tour.next().expect("theme deck");
+        assert_eq!(nav4.settings_section, Some(SettingsSection::Appearance));
+        assert_eq!(nav4.reveal_target, Some("settings.theme_deck"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn v1180_release_walkthrough_navigates_themes_updates_and_mcp() {
+        let steps = release_tour_steps("1.18.0").expect("v1.18.0 release tour steps");
+        assert_eq!(steps.len(), 3);
+
+        let mut tour = TourState::default();
+        let nav1 = tour
+            .start_release_tour("v1.18.0")
+            .expect("v1.18.0 walkthrough must start");
+        assert_eq!(nav1.page, Some(Page::Settings));
+        assert_eq!(nav1.settings_section, Some(SettingsSection::Appearance));
+        assert_eq!(nav1.reveal_target, Some("settings.theme_deck"));
+
+        let nav2 = tour.next().expect("step 2");
+        assert_eq!(nav2.page, Some(Page::Settings));
+        assert_eq!(nav2.settings_section, Some(SettingsSection::System));
+        assert_eq!(nav2.reveal_target, Some("settings.updates"));
+
+        let nav3 = tour.next().expect("step 3");
+        assert_eq!(nav3.page, Some(Page::Settings));
+        assert_eq!(nav3.settings_section, Some(SettingsSection::Integrations));
+        assert_eq!(nav3.reveal_target, Some("settings.mcp_test"));
+
+        assert!(tour.next().is_none());
+        assert!(!tour.active);
+        assert!(!tour.completed_once);
+    }
+
+    #[test]
+    fn mic_quiz_whisper_test_auto_finishes_at_25s_ceiling() {
+        let mut q = MicQuizState::default();
+        q.open_with_mic(String::new());
+        q.begin_whisper_test();
+        assert!(q.sampling);
+        q.push_rms_sample(0.02, 25.5);
+        assert!(!q.sampling, "WhisperTest must auto-finish at ceiling so mic cannot stay open forever");
+        assert_eq!(q.step, MicQuizStep::Recommendations);
     }
 }

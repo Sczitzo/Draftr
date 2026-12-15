@@ -38,21 +38,47 @@ pub fn icon_rgba(size: u32) -> Vec<u8> {
     if size == 0 {
         return Vec::new();
     }
-    let base = if size <= 32 { base_icon_small() } else { base_icon() };
+    let base = if size <= 32 {
+        base_icon_small()
+    } else {
+        base_icon()
+    };
     if base.width() == size && base.height() == size {
         return base.as_raw().clone();
     }
     image::imageops::resize(base, size, size, FilterType::Triangle).into_raw()
 }
 
-/// Straight-alpha Draftr icon pixels at `size x size`, recolored for tray/window status.
-pub fn rgba(size: u32, color: [u8; 3]) -> Vec<u8> {
+pub fn theme_accent(theme: crate::theme::ThemeId) -> [u8; 3] {
+    let [red, green, blue, _] = theme.palette().accent.to_srgba_unmultiplied();
+    [red, green, blue]
+}
+
+pub fn window_icon(theme: crate::theme::ThemeId) -> std::sync::Arc<eframe::egui::IconData> {
+    let size = 256;
+    std::sync::Arc::new(eframe::egui::IconData {
+        rgba: rgba(size, theme_accent(theme), None),
+        width: size,
+        height: size,
+    })
+}
+
+/// Straight-alpha pixels with a theme tint and an optional tray status dot.
+pub fn rgba(size: u32, accent: [u8; 3], badge: Option<[u8; 3]>) -> Vec<u8> {
     let mut pixels = icon_rgba(size);
-    if size == 0 || color == IDLE {
+    if size == 0 {
         return pixels;
     }
+    if accent != IDLE {
+        tint_accent(&mut pixels, accent);
+    }
+    if let Some(color) = badge {
+        draw_badge(&mut pixels, size, color);
+    }
+    pixels
+}
 
-    let is_grey = color == [0x8E, 0x88, 0x80];
+fn tint_accent(pixels: &mut [u8], color: [u8; 3]) {
     let target_max = f32::from(color[0].max(color[1]).max(color[2])).max(1.0);
     let target_norm = color.map(|c| f32::from(c) / target_max);
 
@@ -70,8 +96,8 @@ pub fn rgba(size: u32, color: [u8; 3]) -> Vec<u8> {
             continue;
         }
         let lum = 0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
-        let strength = if is_grey { w } else { w * 0.92 };
-        let scale = if is_grey { lum * 0.95 } else { lum.max(96.0) * 1.15 };
+        let strength = w * 0.92;
+        let scale = lum.max(96.0) * 1.15;
         for i in 0..3 {
             let tinted = (scale * target_norm[i]).min(255.0);
             let orig = f32::from(px[i]);
@@ -80,40 +106,42 @@ pub fn rgba(size: u32, color: [u8; 3]) -> Vec<u8> {
                 .clamp(0.0, 255.0) as u8;
         }
     }
+}
 
-    // Add a crisp state dot in the bottom-right corner on small tray icons for Recording / Working.
-    if size <= 48 && !is_grey {
-        let r = (size as f32 * 0.21).max(3.0);
-        let cx = size as f32 - r - 0.5;
-        let cy = size as f32 - r - 0.5;
-        let border = r + 1.4;
-        for y in 0..size {
-            for x in 0..size {
-                let d = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
-                if d <= border {
-                    let idx = ((y * size + x) * 4) as usize;
-                    if d <= r - 0.4 {
-                        pixels[idx] = color[0];
-                        pixels[idx + 1] = color[1];
-                        pixels[idx + 2] = color[2];
-                        pixels[idx + 3] = 255;
-                    } else {
-                        let edge = ((border - d) / 1.4).clamp(0.0, 1.0);
-                        let dark = 24.0_f32;
-                        let fill = if d < r + 0.3 { 1.0 } else { edge };
-                        for i in 0..3 {
-                            let bg = f32::from(pixels[idx + i]);
-                            let fg = if d <= r + 0.1 { f32::from(color[i]) } else { dark };
-                            pixels[idx + i] = (bg * (1.0 - fill) + fg * fill).round().clamp(0.0, 255.0) as u8;
-                        }
-                        pixels[idx + 3] = pixels[idx + 3].max((edge * 255.0).round() as u8);
+fn draw_badge(pixels: &mut [u8], size: u32, color: [u8; 3]) {
+    let r = (size as f32 * 0.21).max(3.0);
+    let cx = size as f32 - r - 0.5;
+    let cy = size as f32 - r - 0.5;
+    let border = r + 1.4;
+    for y in 0..size {
+        for x in 0..size {
+            let d = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+            if d <= border {
+                let idx = ((y * size + x) * 4) as usize;
+                if d <= r - 0.4 {
+                    pixels[idx] = color[0];
+                    pixels[idx + 1] = color[1];
+                    pixels[idx + 2] = color[2];
+                    pixels[idx + 3] = 255;
+                } else {
+                    let edge = ((border - d) / 1.4).clamp(0.0, 1.0);
+                    let dark = 24.0_f32;
+                    let fill = if d < r + 0.3 { 1.0 } else { edge };
+                    for i in 0..3 {
+                        let bg = f32::from(pixels[idx + i]);
+                        let fg = if d <= r + 0.1 {
+                            f32::from(color[i])
+                        } else {
+                            dark
+                        };
+                        pixels[idx + i] =
+                            (bg * (1.0 - fill) + fg * fill).round().clamp(0.0, 255.0) as u8;
                     }
+                    pixels[idx + 3] = pixels[idx + 3].max((edge * 255.0).round() as u8);
                 }
             }
         }
     }
-
-    pixels
 }
 
 #[cfg(test)]
@@ -121,22 +149,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn small_icon_keeps_its_mark_and_recolors_glyph_when_tray_state_changes() {
+    fn small_icon_preserves_the_mark_and_draws_status_separately_from_the_theme() {
         let recording = [0xe5, 0x48, 0x4d];
-        let idle_16 = rgba(16, IDLE);
-        let rec_16 = rgba(16, recording);
+        let idle_16 = rgba(16, IDLE, None);
+        let rec_16 = rgba(16, IDLE, Some(recording));
         assert_eq!(idle_16.len(), 16 * 16 * 4);
         assert_eq!(rec_16.len(), 16 * 16 * 4);
         assert!(idle_16[3] < 160);
         assert!(rec_16[3] < 160);
 
         // Tile corner stays transparent; dark blueprint interior stays dark navy across states.
-        let idle_32 = rgba(32, IDLE);
-        let rec_32 = rgba(32, recording);
+        let idle_32 = rgba(32, IDLE, None);
+        let themed_32 = rgba(32, recording, None);
+        let rec_32 = rgba(32, IDLE, Some(recording));
         assert!(idle_32[3] < 8);
         let shell_px = (4 * 32 + 4) * 4;
         assert!(idle_32[shell_px + 3] > 200);
-        assert_eq!(&rec_32[shell_px..shell_px + 4], &idle_32[shell_px..shell_px + 4]);
+        assert_eq!(
+            &themed_32[shell_px..shell_px + 4],
+            &idle_32[shell_px..shell_px + 4]
+        );
 
         // Ivory flanking bars stay bright ivory untouched during recoloring.
         let ivory_idx = (0..(32 * 32))
@@ -148,9 +180,12 @@ mod tests {
                     && idle_32[idx + 2] > 220
             })
             .expect("idle draftr icon should contain ivory flanking bar pixels");
-        assert_eq!(&rec_32[ivory_idx..ivory_idx + 4], &idle_32[ivory_idx..ivory_idx + 4]);
+        assert_eq!(
+            &themed_32[ivory_idx..ivory_idx + 4],
+            &idle_32[ivory_idx..ivory_idx + 4]
+        );
 
-        // Cobalt accent pixels (center tall bar / D arc) shift cleanly toward active recording red.
+        // Only the theme changes the cobalt mark. Recording adds a colored dot.
         let cobalt_idx = (0..(32 * 32))
             .map(|i| i * 4)
             .find(|&idx| {
@@ -159,8 +194,14 @@ mod tests {
                     && idle_32[idx + 2] > idle_32[idx].saturating_add(130)
             })
             .expect("idle draftr icon should contain cobalt accent pixels");
-        assert!(rec_32[cobalt_idx] > rec_32[cobalt_idx + 2].saturating_add(40));
-        assert!(rec_32[cobalt_idx] > rec_32[cobalt_idx + 1].saturating_add(20));
+        assert!(themed_32[cobalt_idx] > themed_32[cobalt_idx + 2].saturating_add(40));
+        assert_eq!(
+            &rec_32[cobalt_idx..cobalt_idx + 4],
+            &idle_32[cobalt_idx..cobalt_idx + 4]
+        );
+        let badge_center = (24 * 32 + 24) * 4;
+        assert_eq!(&rec_32[badge_center..badge_center + 3], &recording);
+        assert_ne!(&themed_32[badge_center..badge_center + 3], &recording);
 
         // Hero icon (>32px) includes subtle tile grid difference compared to small clean icon.
         let hero_128 = icon_rgba(128);

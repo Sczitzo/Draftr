@@ -43,6 +43,13 @@ impl TonePreset {
         }
     }
 
+    pub fn ui_label(self) -> &'static str {
+        match self {
+            TonePreset::Default => "Neutral",
+            other => other.label(),
+        }
+    }
+
     pub fn from_id(id: &str) -> Option<Self> {
         match id.trim().to_ascii_lowercase().as_str() {
             "default" => Some(TonePreset::Default),
@@ -52,6 +59,14 @@ impl TonePreset {
             _ => None,
         }
     }
+}
+
+/// How [`resolve_tone_with_source`] determined the active [`TonePreset`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToneMatchSource {
+    ExplicitRule,
+    AutoMatch,
+    None,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,34 +164,13 @@ pub fn is_browser_app(app_name: &str) -> bool {
     )
 }
 
-fn is_alnum_ascii(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-}
-
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Checks whether `needle` appears in `haystack` bounded on both sides by start/end
-/// or non-alphanumeric ASCII characters.
-fn contains_bounded_phrase(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut offset = 0;
-    while let Some(pos) = haystack[offset..].find(needle) {
-        let start = offset + pos;
-        let end = start + needle.len();
-        let left_ok = start == 0 || !is_alnum_ascii(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_alnum_ascii(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
-/// Like [`contains_bounded_phrase`], but also treats `_` as a word character so
-/// identifiers/filenames like `gmail_client.rs` or `slack_notes.docx` do not match.
+/// or non-word characters (treating `_` as a word character so identifiers/filenames
+/// like `gmail_client.rs` or `slack_notes.docx` do not match).
 fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let mut offset = 0;
@@ -236,7 +230,7 @@ fn strip_notification_prefix(mut s: &str) -> &str {
 
 /// Splits a browser window title into trimmed segments across standard title
 /// separators (`" - "`, `" – "`, `" — "`, `" | "`, `" · "`, `" • "`).
-fn split_title_segments(title: &str) -> Vec<&str> {
+pub(crate) fn split_title_segments(title: &str) -> Vec<&str> {
     const SEPS: &[&str] = &[
         " - ",
         " \u{2013} ",
@@ -375,7 +369,7 @@ fn matches_chat_app(norm: &str) -> bool {
 }
 
 fn matches_email_or_docs_app(norm: &str) -> bool {
-    if contains_bounded_phrase(norm, "google docs") || norm.contains("googledocs") {
+    if contains_word_phrase(norm, "google docs") || norm.contains("googledocs") {
         return true;
     }
     const BRAND_SUBSTR: &[&str] = &["outlook", "thunderbird", "gmail", "notion", "obsidian"];
@@ -437,15 +431,30 @@ pub fn resolve_tone_for_target(
     rules: &[AppToneRule],
     auto_enabled: bool,
 ) -> TonePreset {
+    resolve_tone_with_source(app_name, browser_title, rules, auto_enabled).0
+}
+
+/// Resolves both the active [`TonePreset`] and whether it came from an explicit user
+/// [`AppToneRule`], built-in auto-matching, or no match (`ToneMatchSource::None`).
+///
+/// Even an explicit rule with `tone: TonePreset::Default` returns
+/// `(TonePreset::Default, ToneMatchSource::ExplicitRule)` so callers know `AutoMatch`
+/// was explicitly suppressed.
+pub fn resolve_tone_with_source(
+    app_name: &str,
+    browser_title: Option<&str>,
+    rules: &[AppToneRule],
+    auto_enabled: bool,
+) -> (TonePreset, ToneMatchSource) {
     let norm = normalize_app_name(app_name);
     if norm.is_empty() {
-        return TonePreset::Default;
+        return (TonePreset::Default, ToneMatchSource::None);
     }
 
     // Pass 1: exact case-insensitive user rule match.
     for rule in rules {
         if same_app_rule(&norm, &rule.app) {
-            return rule.tone;
+            return (rule.tone, ToneMatchSource::ExplicitRule);
         }
     }
 
@@ -461,27 +470,33 @@ pub fn resolve_tone_for_target(
         }
     }
     if let Some((_, tone)) = best_match {
-        return tone;
+        return (tone, ToneMatchSource::ExplicitRule);
     }
 
     if !auto_enabled {
-        return TonePreset::Default;
+        return (TonePreset::Default, ToneMatchSource::None);
     }
 
     if is_browser_app(app_name) {
-        return browser_title
+        let tone = browser_title
             .map(classify_browser_title)
             .unwrap_or(TonePreset::Default);
+        let source = if tone == TonePreset::Default {
+            ToneMatchSource::None
+        } else {
+            ToneMatchSource::AutoMatch
+        };
+        return (tone, source);
     }
 
     if matches_chat_app(&norm) {
-        TonePreset::Casual
+        (TonePreset::Casual, ToneMatchSource::AutoMatch)
     } else if matches_email_or_docs_app(&norm) {
-        TonePreset::Polished
+        (TonePreset::Polished, ToneMatchSource::AutoMatch)
     } else if matches_code_or_terminal_app(&norm) {
-        TonePreset::Technical
+        (TonePreset::Technical, ToneMatchSource::AutoMatch)
     } else {
-        TonePreset::Default
+        (TonePreset::Default, ToneMatchSource::None)
     }
 }
 
@@ -499,12 +514,27 @@ pub fn resolve_tone(app_name: &str, auto_enabled: bool, rules: &[AppToneRule]) -
 ///
 /// Returns `""` for [`TonePreset::Default`], or a trimmed sentence (no leading
 /// space) so callers can append it with a single separating space.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn tone_prompt_suffix(tone: TonePreset) -> &'static str {
-    match tone {
-        TonePreset::Default => "",
-        TonePreset::Casual => "Tone (Casual chat): use light, natural punctuation and relaxed casing suited to chat; omit stiff trailing periods on short single-line remarks and prefer concise line breaks over formal paragraphs. Remove filler words, and never add new words or drop content words, contractions, names, or numbers.",
-        TonePreset::Polished => "Tone (Polished writing): use crisp sentence capitalization, complete terminal punctuation, clean commas, and clear paragraph breaks for longer thoughts. Remove filler words, and never add greetings, sign-offs, or extra words, and never drop or substitute content words, names, or numbers.",
-        TonePreset::Technical => "Tone (Technical): preserve exact casing and literal spelling for identifiers, file paths, CLI flags, commands, numbers, and symbols; wrap unambiguous literal commands or identifiers in backticks only when verbatim, and use minimal, crisp punctuation and structured lines. Remove filler words, and never add new words or drop content words, identifiers, or operators.",
+    tone_prompt_suffix_for_style(tone, crate::storage::Style::Clean)
+}
+
+/// Returns a style-aware tone suffix so `Style::Tighten` can allow dropping
+/// abandoned false starts while `Style::Clean` stays strictly verbatim.
+pub fn tone_prompt_suffix_for_style(tone: TonePreset, style: crate::storage::Style) -> &'static str {
+    match style {
+        crate::storage::Style::Clean => match tone {
+            TonePreset::Default => "",
+            TonePreset::Casual => "Tone (Casual chat): use light, natural punctuation and relaxed casing suited to chat; omit stiff trailing periods on short single-line remarks and prefer concise line breaks over formal paragraphs. Remove filler words, and never add new words or drop content words, contractions, names, or numbers.",
+            TonePreset::Polished => "Tone (Polished writing): use crisp sentence capitalization, complete terminal punctuation, clean commas, and clear paragraph breaks for longer thoughts. Remove filler words, and never add greetings, sign-offs, or extra words, and never drop or substitute content words, names, or numbers.",
+            TonePreset::Technical => "Tone (Technical): preserve exact casing and literal spelling for identifiers, file paths, CLI flags, commands, numbers, and symbols; wrap unambiguous literal commands or identifiers in backticks only when verbatim, and use minimal, crisp punctuation and structured lines. Remove filler words, and never add new words or drop content words, identifiers, or operators.",
+        },
+        crate::storage::Style::Tighten => match tone {
+            TonePreset::Default => "",
+            TonePreset::Casual => "Tone (Casual chat): use light, natural punctuation and relaxed casing suited to chat; omit stiff trailing periods on short single-line remarks and prefer concise line breaks over formal paragraphs. Preserve intended meaning, contractions, names, and numbers without inventing facts or new content words.",
+            TonePreset::Polished => "Tone (Polished writing): use crisp sentence capitalization, complete terminal punctuation, clean commas, and clear paragraph breaks for longer thoughts. Never add greetings, sign-offs, or new facts, and preserve intended meaning, names, and numbers.",
+            TonePreset::Technical => "Tone (Technical): preserve exact casing and literal spelling for identifiers, file paths, CLI flags, commands, numbers, and symbols; wrap unambiguous literal commands or identifiers in backticks only when verbatim, and use minimal, crisp punctuation and structured lines. Preserve intended meaning, identifiers, and operators without inventing new technical terms or content words.",
+        },
     }
 }
 
@@ -905,5 +935,50 @@ mod tests {
         assert!(!same_app_rule("Discord", "Slack"));
         assert!(!same_app_rule("", ".exe"));
         assert!(!same_app_rule(".exe", "   .exe"));
+    }
+
+    #[test]
+    fn resolve_tone_with_source_distinguishes_explicit_auto_and_none() {
+        let explicit_default = vec![AppToneRule {
+            app: "Outlook".into(),
+            tone: TonePreset::Default,
+        }];
+        assert_eq!(
+            resolve_tone_with_source("OUTLOOK.EXE", None, &explicit_default, true),
+            (TonePreset::Default, ToneMatchSource::ExplicitRule)
+        );
+        let explicit_casual = vec![AppToneRule {
+            app: "Outlook".into(),
+            tone: TonePreset::Casual,
+        }];
+        assert_eq!(
+            resolve_tone_with_source("OUTLOOK.EXE", None, &explicit_casual, true),
+            (TonePreset::Casual, ToneMatchSource::ExplicitRule)
+        );
+        assert_eq!(
+            resolve_tone_with_source("OUTLOOK.EXE", None, &explicit_casual, false),
+            (TonePreset::Casual, ToneMatchSource::ExplicitRule)
+        );
+        assert_eq!(
+            resolve_tone_with_source("Slack.exe", None, &[], true),
+            (TonePreset::Casual, ToneMatchSource::AutoMatch)
+        );
+        assert_eq!(
+            resolve_tone_with_source(
+                "Google Chrome",
+                Some("Re: GitHub issue - Inbox - Gmail - Google Chrome"),
+                &[],
+                true
+            ),
+            (TonePreset::Polished, ToneMatchSource::AutoMatch)
+        );
+        assert_eq!(
+            resolve_tone_with_source("Notepad.exe", None, &[], true),
+            (TonePreset::Default, ToneMatchSource::None)
+        );
+        assert_eq!(
+            resolve_tone_with_source("Slack.exe", None, &[], false),
+            (TonePreset::Default, ToneMatchSource::None)
+        );
     }
 }

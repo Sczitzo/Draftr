@@ -14,6 +14,7 @@
 
 // Wave 1 public supervisor/catalog APIs consumed by Wave 2 UI and engine wiring.
 
+use crate::storage::lock_unpoisoned;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::VecDeque;
 use std::fmt;
@@ -21,45 +22,51 @@ use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
-pub const LOCAL_LLM_CTX_SIZE: u32 = 8192;
-pub const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
+const LOCAL_LLM_CTX_SIZE: u32 = 8192;
+const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(45);
 const STARTUP_SETTLE_DELAY: Duration = Duration::from_millis(150);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MODEL_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const MODEL_SWITCH_DRAIN_POLL: Duration = Duration::from_millis(25);
+const RUNTIME_CACHE_TTL: Duration = Duration::from_secs(5);
+const STARTUP_CANCELED_ERR: &str = "Local AI startup was canceled.";
 const MAX_STDERR_CAPTURE_BYTES: usize = 8 * 1024;
 const MIN_GGUF_FILE_BYTES: u64 = 1_000_000;
 
 /// Pinned MIT `ggml-org/llama.cpp` Windows Vulkan x64 release metadata.
-pub const LLAMA_CPP_PINNED_TAG: &str = "b12900";
-pub const LLAMA_CPP_WIN_VULKAN_SHA256: &str =
+pub(crate) const LLAMA_CPP_PINNED_TAG: &str = "b12900";
+pub(crate) const LLAMA_CPP_WIN_VULKAN_SHA256: &str =
     "7434b12aca65439475cf5c91d7cc48d08c3e4ee13ca804aaab0dc21aae9e4585";
-pub const LLAMA_CPP_WIN_VULKAN_URL: &str =
+pub(crate) const LLAMA_CPP_WIN_VULKAN_URL: &str =
     "https://github.com/ggml-org/llama.cpp/releases/download/b12900/llama-b12900-bin-win-vulkan-x64.zip";
 #[cfg(test)]
-pub const LLAMA_CPP_LICENSE: &str = "MIT";
+const LLAMA_CPP_LICENSE: &str = "MIT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LocalLlmCatalogEntry {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub filename: &'static str,
-    pub tier: &'static str,
-    pub disk_mb: u32,
-    pub est_vram_mb: u32,
-    pub download_url: &'static str,
-    pub license: &'static str,
-    pub disable_thinking: bool,
-    pub note: &'static str,
+pub(crate) struct LocalLlmCatalogEntry {
+    pub(crate) id: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) filename: &'static str,
+    pub(crate) tier: &'static str,
+    pub(crate) disk_mb: u32,
+    pub(crate) est_vram_mb: u32,
+    pub(crate) download_url: &'static str,
+    pub(crate) sha256: &'static str,
+    pub(crate) license: &'static str,
+    pub(crate) disable_thinking: bool,
+    pub(crate) note: &'static str,
 }
 
 /// Strictly verified **Apache-2.0** GGUF model catalog.
 /// (`Qwen2.5-3B` is intentionally excluded because it uses the non-Apache-2.0 Qwen Research License.)
-pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
+pub(crate) const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
     LocalLlmCatalogEntry {
         id: "qwen2.5-1.5b",
         name: "Qwen 2.5 1.5B Instruct (Q4_K_M)",
@@ -67,7 +74,8 @@ pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         tier: "Fast default · ~1.5 GB VRAM",
         disk_mb: 986,
         est_vram_mb: 1550,
-        download_url: "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/9eadc66189c7641e1ddd226b8267a9119b2ce2d4/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        sha256: "1adf0b11065d8ad2e8123ea110d1ec956dab4ab038eab665614adba04b6c3370",
         license: "Apache-2.0",
         disable_thinking: false,
         note: "Zero-setup fast default for instant dictation cleanup, transforms, and style matching.",
@@ -79,7 +87,8 @@ pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         tier: "Balanced · ~3.3 GB VRAM",
         disk_mb: 2497,
         est_vram_mb: 3300,
-        download_url: "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf",
+        sha256: "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
         license: "Apache-2.0",
         disable_thinking: true,
         note: "Balanced everyday quality for Prompt Lab, meeting summaries, and Ask-a-Meeting on 8 GB GPUs.",
@@ -91,7 +100,8 @@ pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         tier: "Heavy · ~5.4 GB VRAM",
         disk_mb: 4683,
         est_vram_mb: 5400,
-        download_url: "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/8911e8a47f92bac19d6f5c64a2e2095bd2f7d031/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        sha256: "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423",
         license: "Apache-2.0",
         disable_thinking: false,
         note: "Higher-capacity 7B model for complex rewrites and long meeting transcripts.",
@@ -103,7 +113,8 @@ pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         tier: "Fast · ~1.9 GB VRAM",
         disk_mb: 1396,
         est_vram_mb: 1900,
-        download_url: "https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/7d26695454df6de5fbcce2e58681e62dae06ce43/Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+        sha256: "57a1085840f497d764a7fc5d346922dbde961efb54cc792ea81d694fd846a1d8",
         license: "Apache-2.0",
         disable_thinking: true,
         note: "Compact Qwen 3.5 2B model with thinking disabled for crisp dictation cleanup and transforms.",
@@ -115,19 +126,20 @@ pub const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         tier: "Balanced · ~2.5 GB VRAM",
         disk_mb: 1943,
         est_vram_mb: 2450,
-        download_url: "https://huggingface.co/ibm-granite/granite-4.0-h-micro-GGUF/resolve/main/granite-4.0-h-micro-Q4_K_M.gguf",
+        download_url: "https://huggingface.co/ibm-granite/granite-4.0-h-micro-GGUF/resolve/4a3531463f3d8d2294ee6f629e2f691f15f8f5c3/granite-4.0-h-micro-Q4_K_M.gguf",
+        sha256: "bcc78b9b25450101d1ad90d4b9a264e1bac892f534dfb76066f4eec792fdf023",
         license: "Apache-2.0",
         disable_thinking: false,
         note: "3B hybrid Mamba-2 + Transformer model for fast cleanup, Prompt Lab, and rewrites on 8 GB GPUs.",
     },
 ];
 
-pub fn find_catalog_entry(model_id: &str) -> Option<&'static LocalLlmCatalogEntry> {
+pub(crate) fn find_catalog_entry(model_id: &str) -> Option<&'static LocalLlmCatalogEntry> {
     LOCAL_LLM_CATALOG.iter().find(|entry| entry.id == model_id)
 }
 
 /// Resolves the active Built-in Local AI catalog entry consistently with `engine::uses_builtin_local_ai`.
-pub fn active_builtin_model_entry(
+pub(crate) fn active_builtin_model_entry(
     settings: &crate::storage::Settings,
     installed_ids: &std::collections::HashSet<String>,
 ) -> Option<&'static LocalLlmCatalogEntry> {
@@ -146,11 +158,27 @@ pub fn active_builtin_model_entry(
         })
 }
 
+/// Strictly resolves ONLY the selected Built-in Local AI catalog entry when it is installed,
+/// never silently switching to another installed catalog model.
+pub(crate) fn selected_builtin_model_entry(
+    settings: &crate::storage::Settings,
+    installed_ids: &std::collections::HashSet<String>,
+) -> Option<&'static LocalLlmCatalogEntry> {
+    if matches!(
+        settings.local_ai_backend,
+        crate::storage::LocalAiBackend::Ollama
+    ) {
+        return None;
+    }
+    find_catalog_entry(&settings.local_ai_model_id)
+        .filter(|e| installed_ids.contains(e.id))
+}
+
 /// `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp`
-pub fn runtime_dir() -> PathBuf {
+pub(crate) fn runtime_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        return crate::storage::data_dir().join("runtimes").join("llama-cpp");
+        crate::storage::data_dir().join("runtimes").join("llama-cpp")
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -162,12 +190,11 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 /// `%APPDATA%\Draftr\models\llm`
-pub fn models_dir() -> PathBuf {
+pub(crate) fn models_dir() -> PathBuf {
     crate::storage::data_dir().join("models").join("llm")
 }
 
-pub fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+pub(crate) fn find_exe_in(dir: &Path, exe_name: &str) -> Option<PathBuf> {
     let direct = dir.join(exe_name);
     if direct.is_file() {
         return Some(direct);
@@ -193,28 +220,35 @@ pub fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn runtime_exe_path() -> Option<PathBuf> {
+pub(crate) fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    find_exe_in(dir, exe_name)
+}
+
+pub(crate) fn runtime_exe_path() -> Option<PathBuf> {
     if let Some(managed) = find_llama_server_in(&runtime_dir()) {
         return Some(managed);
     }
     #[cfg(not(windows))]
     {
-        return crate::storage::find_system_exe("llama-server");
+        crate::storage::find_system_exe("llama-server")
     }
     #[cfg(windows)]
-    None
+    {
+        None
+    }
 }
 
-pub fn runtime_installed() -> bool {
+pub(crate) fn runtime_installed() -> bool {
     runtime_exe_path().is_some()
 }
 
-pub fn model_path(model_id: &str) -> Option<PathBuf> {
+pub(crate) fn model_path(model_id: &str) -> Option<PathBuf> {
     let entry = find_catalog_entry(model_id)?;
     Some(models_dir().join(entry.filename))
 }
 
-pub fn is_valid_gguf_file(path: &Path) -> bool {
+pub(crate) fn is_valid_gguf_file(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
     };
@@ -228,30 +262,18 @@ pub fn is_valid_gguf_file(path: &Path) -> bool {
     file.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
 }
 
-pub fn model_file_installed(model_id: &str) -> bool {
+fn model_file_installed(model_id: &str) -> bool {
     model_path(model_id).is_some_and(|p| is_valid_gguf_file(&p))
 }
 
 /// Returns `true` when both the managed `llama-server.exe` runtime and the selected Apache-2.0 GGUF
 /// model file are installed and ready to run.
-pub fn is_installed(model_id: &str) -> bool {
+pub(crate) fn is_installed(model_id: &str) -> bool {
     runtime_installed() && model_file_installed(model_id)
 }
 
-/// Returns the first catalog model ID that is fully installed (runtime + GGUF), preferring the
-/// fast default entry first.
-pub fn any_installed_model_id() -> Option<&'static str> {
-    if !runtime_installed() {
-        return None;
-    }
-    LOCAL_LLM_CATALOG
-        .iter()
-        .find(|entry| model_file_installed(entry.id))
-        .map(|entry| entry.id)
-}
-
 /// Generates a 32-byte (64 lowercase hex characters) cryptographically random API key via `ring`.
-pub fn generate_api_key() -> Result<String, String> {
+pub(crate) fn generate_api_key() -> Result<String, String> {
     let rng = SystemRandom::new();
     let mut bytes = [0u8; 32];
     rng.fill(&mut bytes)
@@ -264,7 +286,7 @@ pub fn generate_api_key() -> Result<String, String> {
     Ok(hex)
 }
 
-fn allocate_loopback_port() -> Result<u16, String> {
+pub(crate) fn allocate_loopback_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Could not allocate a local loopback port: {e}"))?;
     let port = listener
@@ -278,11 +300,34 @@ fn allocate_loopback_port() -> Result<u16, String> {
     Ok(port)
 }
 
+// b12900 matches the text being dictated against the prompt and verifies
+// proposed tokens with the same model. Older runtimes can reject these flags.
+// Check the launcher, argument parser and server once per startup.
+fn supports_prompt_lookup(exe: &Path) -> bool {
+    let matches = |path: &Path, digest: &str| {
+        crate::update_manifest::sha256_size_and_pe_check(path).is_ok_and(|(hash, _)| hash == digest)
+    };
+    matches(exe, "596d562e41cd7c407433a40ac1c3c1913110e63c80c627f99f62c86af395bfc6")
+        && matches(&exe.with_file_name("llama-common.dll"),
+            "09eb51ac1ac81cab7b73391292180469806c3e538c467daafeca9662b0a43404")
+        && matches(&exe.with_file_name("llama-server-impl.dll"),
+            "ce4cc5f87a58d23e029d7c87a1043a325acf7fd918b4c3cedfe9340878bffb36")
+}
+
+fn model_supports_prompt_lookup(model_path: &Path) -> bool {
+    ["qwen2.5-1.5b", "qwen3-4b"].into_iter().any(|id| {
+        find_catalog_entry(id).is_some_and(|model| {
+            model_path.file_name() == Some(std::ffi::OsStr::new(model.filename))
+        })
+    })
+}
+
 fn build_llama_server_args(
     model_path: &Path,
     port: u16,
     api_key: &str,
     cpu_fallback: bool,
+    lookup_supported: bool,
 ) -> Vec<String> {
     let ngl = if cpu_fallback { "0" } else { "99" };
     let flash_attn = if cpu_fallback { "off" } else { "on" };
@@ -314,16 +359,19 @@ fn build_llama_server_args(
             "q8_0".into(),
         ]);
     }
+    if lookup_supported && !cpu_fallback && model_supports_prompt_lookup(model_path) {
+        args.extend([
+            "--spec-type", "ngram-simple",
+            "--spec-ngram-simple-size-n", "4",
+            "--spec-ngram-simple-size-m", "12",
+        ].map(String::from));
+    }
     args
-}
-
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Pure watchdog decision function: determines whether an active `llama-server.exe` child should
 /// be terminated to drop VRAM usage back to 0 MB.
-pub fn should_unload_idle(
+pub(crate) fn should_unload_idle(
     running: bool,
     in_flight: usize,
     idle_elapsed: Duration,
@@ -341,7 +389,7 @@ pub fn should_unload_idle(
 
 /// Detects Windows fullscreen Direct3D games or exclusive busy apps via `SHQueryUserNotificationState`.
 #[cfg(windows)]
-pub fn is_fullscreen_3d_app_active() -> bool {
+pub(crate) fn is_fullscreen_3d_app_active() -> bool {
     use windows::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
@@ -354,19 +402,19 @@ pub fn is_fullscreen_3d_app_active() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn is_fullscreen_3d_app_active() -> bool {
+pub(crate) fn is_fullscreen_3d_app_active() -> bool {
     false
 }
 
 #[cfg(windows)]
-struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 unsafe impl Send for JobGuard {}
 
 #[cfg(windows)]
 impl JobGuard {
-    fn create() -> Option<Self> {
+    pub(crate) fn create() -> Option<Self> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -393,7 +441,7 @@ impl JobGuard {
         }
     }
 
-    fn assign(&self, child: &Child) -> bool {
+    pub(crate) fn assign(&self, child: &Child) -> bool {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
@@ -414,13 +462,13 @@ impl Drop for JobGuard {
 
 /// RAII guard tracking an active in-flight inference request against `LocalLlmSupervisor`.
 /// While any guard is alive, `in_flight > 0` and the idle watchdog will never terminate the child.
-pub struct InFlightGuard {
+pub(crate) struct InFlightGuard {
     in_flight: Arc<AtomicUsize>,
     last_activity: Arc<Mutex<Instant>>,
 }
 
 impl InFlightGuard {
-    fn acquire(in_flight: Arc<AtomicUsize>, last_activity: Arc<Mutex<Instant>>) -> Self {
+    pub(crate) fn acquire(in_flight: Arc<AtomicUsize>, last_activity: Arc<Mutex<Instant>>) -> Self {
         in_flight.fetch_add(1, Ordering::AcqRel);
         *lock_unpoisoned(&last_activity) = Instant::now();
         Self { in_flight, last_activity }
@@ -438,12 +486,12 @@ impl Drop for InFlightGuard {
 
 /// Active loopback connection handle for the managed `llama-server.exe` child process.
 /// Holds an RAII `InFlightGuard` for the lifetime of the request.
-pub struct LocalLlmEndpoint {
-    pub base_url: String,
-    pub api_key: String,
-    pub model_id: String,
-    pub disable_thinking: bool,
-    pub cpu_fallback: bool,
+pub(crate) struct LocalLlmEndpoint {
+    pub(crate) base_url: String,
+    pub(crate) api_key: String,
+    pub(crate) model_id: String,
+    pub(crate) disable_thinking: bool,
+    pub(crate) cpu_fallback: bool,
     _in_flight: Option<InFlightGuard>,
 }
 
@@ -480,22 +528,82 @@ impl fmt::Debug for LocalLlmEndpoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalLlmStatus {
-    pub runtime_installed: bool,
-    pub running: bool,
-    pub model_id: Option<String>,
-    pub port: Option<u16>,
-    pub cpu_fallback: bool,
-    pub in_flight: usize,
-    pub idle_secs: u64,
-    pub idle_unload_secs: u64,
-    pub last_error: Option<String>,
+pub(crate) struct LocalLlmStatus {
+    pub(crate) runtime_installed: bool,
+    pub(crate) running: bool,
+    pub(crate) model_id: Option<String>,
+    pub(crate) cpu_fallback: bool,
+    pub(crate) in_flight: usize,
+    pub(crate) idle_unload_secs: u64,
+    pub(crate) last_error: Option<String>,
+}
+
+const VRAM_LEASE_ACTIVE_PREFIX: &str =
+    "Built-in local AI is already active in another Draftr process";
+
+#[cfg(windows)]
+fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .share_mode(0)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                format!("{VRAM_LEASE_ACTIVE_PREFIX} (skipping duplicate GPU load).")
+            } else {
+                format!("could not open VRAM lease file ({}): {e}", path.display())
+            }
+        })
+}
+
+#[cfg(unix)]
+fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("could not open VRAM lease file ({}): {e}", path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(file);
+    }
+    let err = std::io::Error::last_os_error();
+    let raw = err.raw_os_error();
+    if raw == Some(libc::EWOULDBLOCK) || raw == Some(libc::EAGAIN) {
+        Err(format!("{VRAM_LEASE_ACTIVE_PREFIX} (skipping duplicate GPU load)."))
+    } else {
+        Err(format!("could not lock VRAM lease file ({}): {err}", path.display()))
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .open(path)
+        .map_err(|e| format!("could not open VRAM lease file: {e}"))
 }
 
 struct RunningChild {
     child: Child,
     #[cfg(windows)]
     _job: Option<JobGuard>,
+    _vram_lease: Option<std::fs::File>,
     model_id: String,
     port: u16,
     api_key: String,
@@ -509,6 +617,7 @@ impl RunningChild {
     }
 
     fn terminate(mut self) {
+        #[cfg(target_os = "macos")]
         let pid = self.child.id();
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -520,43 +629,97 @@ impl RunningChild {
 
 struct SupervisorState {
     running: Option<RunningChild>,
+    kv_warmed_base_url: Option<String>,
     idle_unload_secs: u64,
     last_error: Option<String>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    cached_runtime_installed: Option<(bool, Instant)>,
 }
 
-pub struct LocalLlmSupervisor {
-    /// Serializes process spawn/unload transitions without blocking `status()` reads from UI.
+pub(crate) struct LocalLlmSupervisor {
+    /// Serializes process spawn/unload transitions without blocking `status()` or `request_unload()`.
     lifecycle_lock: Mutex<()>,
     state: Arc<Mutex<SupervisorState>>,
     in_flight: Arc<AtomicUsize>,
     last_activity: Arc<Mutex<Instant>>,
+    startup_gen: AtomicU64,
     watchdog_started: AtomicBool,
+    watchdog_handle: Mutex<Option<JoinHandle<()>>>,
+    reapers: Mutex<Vec<JoinHandle<()>>>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl LocalLlmSupervisor {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             lifecycle_lock: Mutex::new(()),
             state: Arc::new(Mutex::new(SupervisorState {
                 running: None,
+                kv_warmed_base_url: None,
                 idle_unload_secs: DEFAULT_IDLE_UNLOAD_SECS,
                 last_error: None,
+                active_cancel: None,
+                cached_runtime_installed: None,
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),
             last_activity: Arc::new(Mutex::new(Instant::now())),
+            startup_gen: AtomicU64::new(0),
             watchdog_started: AtomicBool::new(false),
+            watchdog_handle: Mutex::new(None),
+            reapers: Mutex::new(Vec::new()),
             stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
 
+    fn track_reaper(&self, handle: JoinHandle<()>) {
+        let mut reapers = lock_unpoisoned(&self.reapers);
+        let mut i = 0;
+        while i < reapers.len() {
+            if reapers[i].is_finished() {
+                let done = reapers.swap_remove(i);
+                let _ = done.join();
+            } else {
+                i += 1;
+            }
+        }
+        reapers.push(handle);
+    }
+
+    fn join_reapers(&self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut reapers = lock_unpoisoned(&self.reapers);
+            std::mem::take(&mut *reapers)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    /// Immediately updates the active idle watchdog threshold (`0` normalizes to `DEFAULT_IDLE_UNLOAD_SECS`).
+    pub(crate) fn set_idle_unload_secs(&self, secs: u64) {
+        let effective = if secs == 0 {
+            DEFAULT_IDLE_UNLOAD_SECS
+        } else {
+            secs
+        };
+        lock_unpoisoned(&self.state).idle_unload_secs = effective;
+        let (lock, cv) = &*self.stop_signal;
+        let _guard = lock_unpoisoned(lock);
+        cv.notify_all();
+    }
+
+    /// Invalidates the 5-second `runtime_installed` cache used by `status()`.
+    pub(crate) fn invalidate_runtime_cache(&self) {
+        lock_unpoisoned(&self.state).cached_runtime_installed = None;
+    }
+
     /// Acquires an RAII in-flight guard manually (primarily for tests or multi-step sessions).
-    pub fn acquire_in_flight(&self) -> InFlightGuard {
+    fn acquire_in_flight(&self) -> InFlightGuard {
         InFlightGuard::acquire(Arc::clone(&self.in_flight), Arc::clone(&self.last_activity))
     }
 
     #[cfg(test)]
-    pub fn in_flight_count(&self) -> usize {
+    fn in_flight_count(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }
 
@@ -567,6 +730,10 @@ impl LocalLlmSupervisor {
             .is_err()
         {
             return;
+        }
+        {
+            let (lock, _) = &*self.stop_signal;
+            *lock_unpoisoned(lock) = false;
         }
         let state = Arc::clone(&self.state);
         let in_flight = Arc::clone(&self.in_flight);
@@ -596,6 +763,7 @@ impl LocalLlmSupervisor {
                         let mut st = lock_unpoisoned(&state);
                         if let Some(ref mut proc) = st.running {
                             if !proc.is_alive() {
+                                st.kv_warmed_base_url = None;
                                 st.running.take()
                             } else {
                                 let inflight_now = in_flight.load(Ordering::Acquire);
@@ -607,6 +775,7 @@ impl LocalLlmSupervisor {
                                     st.idle_unload_secs,
                                     fullscreen_busy,
                                 ) {
+                                    st.kv_warmed_base_url = None;
                                     st.running.take()
                                 } else {
                                     None
@@ -621,18 +790,35 @@ impl LocalLlmSupervisor {
                     }
                 }
             });
-        if spawned.is_err() {
-            self.watchdog_started.store(false, Ordering::Release);
+        match spawned {
+            Ok(handle) => {
+                *lock_unpoisoned(&self.watchdog_handle) = Some(handle);
+            }
+            Err(_) => {
+                self.watchdog_started.store(false, Ordering::Release);
+            }
         }
     }
 
     /// Ensures the managed `llama-server.exe` child process is running and healthy for `model_id`,
     /// returning an authenticated loopback endpoint holding an RAII `InFlightGuard`.
-    pub fn ensure_ready(
+    pub(crate) fn ensure_ready(
         &self,
         model_id: &str,
         idle_unload_secs: u64,
     ) -> Result<LocalLlmEndpoint, String> {
+        self.ensure_ready_cancelable(model_id, idle_unload_secs, None)
+    }
+
+    pub(crate) fn ensure_ready_cancelable(
+        &self,
+        model_id: &str,
+        idle_unload_secs: u64,
+        external_cancel: Option<&AtomicBool>,
+    ) -> Result<LocalLlmEndpoint, String> {
+        if external_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(STARTUP_CANCELED_ERR.into());
+        }
         let entry = find_catalog_entry(model_id)
             .ok_or_else(|| format!("Unknown built-in local AI model: {model_id}"))?;
         if entry.license != "Apache-2.0" {
@@ -644,6 +830,36 @@ impl LocalLlmSupervisor {
         if !is_valid_gguf_file(&gguf) {
             return Err(format!("Built-in local AI model {} is not installed.", entry.name));
         }
+        {
+            lock_unpoisoned(&self.state).cached_runtime_installed = Some((true, Instant::now()));
+        }
+        self.ensure_ready_with_spawner_ext(
+            entry,
+            idle_unload_secs,
+            external_cancel,
+            |cpu_fallback, cancel| {
+                spawn_and_wait_ready(&exe, &gguf, entry, cpu_fallback, cancel, external_cancel)
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn ensure_ready_with_spawner(
+        &self,
+        entry: &'static LocalLlmCatalogEntry,
+        idle_unload_secs: u64,
+        spawn_attempt: impl FnMut(bool, &AtomicBool) -> Result<RunningChild, String>,
+    ) -> Result<LocalLlmEndpoint, String> {
+        self.ensure_ready_with_spawner_ext(entry, idle_unload_secs, None, spawn_attempt)
+    }
+
+    fn ensure_ready_with_spawner_ext(
+        &self,
+        entry: &'static LocalLlmCatalogEntry,
+        idle_unload_secs: u64,
+        external_cancel: Option<&AtomicBool>,
+        mut spawn_attempt: impl FnMut(bool, &AtomicBool) -> Result<RunningChild, String>,
+    ) -> Result<LocalLlmEndpoint, String> {
         let effective_idle = if idle_unload_secs == 0 {
             DEFAULT_IDLE_UNLOAD_SECS
         } else {
@@ -653,8 +869,9 @@ impl LocalLlmSupervisor {
         let _lifecycle = lock_unpoisoned(&self.lifecycle_lock);
         self.ensure_watchdog_running();
 
-        // Fast path: reuse healthy child already serving the requested model.
-        let mut stale_child = None;
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let my_gen;
+        let stale_child;
         {
             let mut st = lock_unpoisoned(&self.state);
             st.idle_unload_secs = effective_idle;
@@ -671,34 +888,91 @@ impl LocalLlmSupervisor {
                     });
                 }
                 stale_child = st.running.take();
+                st.kv_warmed_base_url = None;
+            } else {
+                stale_child = None;
             }
+            my_gen = self.startup_gen.load(Ordering::Acquire);
+            st.active_cancel = Some(Arc::clone(&cancel_token));
         }
+
+        let is_canceled = || {
+            cancel_token.load(Ordering::Acquire)
+                || self.startup_gen.load(Ordering::Acquire) != my_gen
+                || external_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        };
+
         if let Some(old) = stale_child {
+            // Stop admitting new requests (already taken from st.running) and wait boundedly
+            // for any in-flight stream to finish before terminating the previous child.
+            let drained = wait_for_inflight_drain(
+                &self.in_flight,
+                MODEL_SWITCH_DRAIN_TIMEOUT,
+                &is_canceled,
+            );
             old.terminate();
+            if !drained && is_canceled() {
+                let mut st = lock_unpoisoned(&self.state);
+                if st
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &cancel_token))
+                {
+                    st.active_cancel = None;
+                }
+                st.last_error = None;
+                return Err(STARTUP_CANCELED_ERR.into());
+            }
         }
 
         // Attempt 1: Vulkan GPU offload (`--n-gpu-layers 99 --flash-attn on`).
-        let spawned = match spawn_and_wait_ready(&exe, &gguf, entry, false) {
+        let spawned = match spawn_attempt(false, &cancel_token) {
             Ok(child) => Ok(child),
             Err(vulkan_err) => {
-                // Attempt 2: Automatic `--n-gpu-layers 0` CPU fallback if Vulkan startup fails.
-                spawn_and_wait_ready(&exe, &gguf, entry, true).map_err(|cpu_err| {
-                    crate::diagnostics::record_event(
-                        "local-ai",
-                        &format!(
-                            "Startup failed (model={}): Vulkan={} | CPU={}",
-                            entry.id, vulkan_err, cpu_err
-                        ),
-                    );
-                    format!(
-                        "Built-in local AI could not start (Vulkan: {vulkan_err}; CPU fallback: {cpu_err})"
-                    )
-                })
+                if is_canceled() {
+                    Err(STARTUP_CANCELED_ERR.to_owned())
+                } else if vulkan_err.starts_with(VRAM_LEASE_ACTIVE_PREFIX) {
+                    // Another Draftr process already holds the cross-process VRAM lease;
+                    // do not retry on CPU or emit a duplicated Vulkan+CPU failure message.
+                    Err(vulkan_err)
+                } else {
+                    // Attempt 2: Automatic `--n-gpu-layers 0` CPU fallback if Vulkan startup fails.
+                    spawn_attempt(true, &cancel_token).map_err(|cpu_err| {
+                        if is_canceled() {
+                            STARTUP_CANCELED_ERR.to_owned()
+                        } else {
+                            crate::diagnostics::record_event(
+                                "local-ai",
+                                &format!(
+                                    "Startup failed (model={}): Vulkan={} | CPU={}",
+                                    entry.id, vulkan_err, cpu_err
+                                ),
+                            );
+                            format!(
+                                "Built-in local AI could not start (Vulkan: {vulkan_err}; CPU fallback: {cpu_err})"
+                            )
+                        }
+                    })
+                }
             }
         };
 
         match spawned {
             Ok(running) => {
+                let mut st = lock_unpoisoned(&self.state);
+                if st
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &cancel_token))
+                {
+                    st.active_cancel = None;
+                }
+                if is_canceled() {
+                    st.last_error = None;
+                    drop(st);
+                    running.terminate();
+                    return Err(STARTUP_CANCELED_ERR.into());
+                }
                 let guard = self.acquire_in_flight();
                 let endpoint = LocalLlmEndpoint {
                     base_url: format!("http://127.0.0.1:{}", running.port),
@@ -708,50 +982,183 @@ impl LocalLlmSupervisor {
                     cpu_fallback: running.cpu_fallback,
                     _in_flight: Some(guard),
                 };
-                let mut st = lock_unpoisoned(&self.state);
                 st.last_error = None;
+                st.kv_warmed_base_url = None;
                 st.running = Some(running);
                 Ok(endpoint)
             }
             Err(err) => {
-                lock_unpoisoned(&self.state).last_error = Some(err.clone());
-                Err(err)
+                let mut st = lock_unpoisoned(&self.state);
+                if st
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &cancel_token))
+                {
+                    st.active_cancel = None;
+                }
+                if is_canceled() || err == STARTUP_CANCELED_ERR {
+                    st.last_error = None;
+                    Err(STARTUP_CANCELED_ERR.into())
+                } else {
+                    st.last_error = Some(err.clone());
+                    Err(err)
+                }
             }
         }
     }
 
-    /// Immediately terminates the managed `llama-server.exe` child process, freeing 100% of VRAM.
-    pub fn unload_now(&self) {
+    /// Non-blocking unload for UI and controller paths: cancels any in-flight startup generation
+    /// and reaps any running `llama-server.exe` child on a tracked background reaper thread
+    /// without acquiring `lifecycle_lock`.
+    pub(crate) fn request_unload(&self) -> bool {
+        struct ReaperChild(Option<RunningChild>);
+        impl Drop for ReaperChild {
+            fn drop(&mut self) {
+                if let Some(proc) = self.0.take() {
+                    proc.terminate();
+                }
+            }
+        }
+
+        self.startup_gen.fetch_add(1, Ordering::AcqRel);
+        let (child, canceled_startup) = {
+            let mut st = lock_unpoisoned(&self.state);
+            let canceled = if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            };
+            st.kv_warmed_base_url = None;
+            (st.running.take(), canceled)
+        };
+        let had_child = child.is_some();
+        if let Some(proc) = child {
+            let mut guarded = ReaperChild(Some(proc));
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("local-llm-unload".into())
+                .spawn(move || {
+                    let _ = &mut guarded;
+                    drop(guarded);
+                })
+            {
+                self.track_reaper(handle);
+            }
+        }
+        had_child || canceled_startup
+    }
+
+    /// Immediately terminates the managed `llama-server.exe` child process, joins any tracked
+    /// async unload reaper threads, and frees 100% of VRAM / file locks.
+    pub(crate) fn unload_now(&self) {
+        self.startup_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+        }
         let _lifecycle = lock_unpoisoned(&self.lifecycle_lock);
-        let child = lock_unpoisoned(&self.state).running.take();
+        let child = {
+            let mut st = lock_unpoisoned(&self.state);
+            if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            st.kv_warmed_base_url = None;
+            st.running.take()
+        };
         if let Some(proc) = child {
             proc.terminate();
         }
+        self.join_reapers();
+    }
+
+    /// Cancels any startup, stops the watchdog thread, terminates any owned `llama-server.exe`
+    /// child, and joins all tracked reaper threads before process exit.
+    pub(crate) fn shutdown_blocking(&self) {
+        self.startup_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        {
+            let (lock, cv) = &*self.stop_signal;
+            *lock_unpoisoned(lock) = true;
+            cv.notify_all();
+        }
+        let _lifecycle = lock_unpoisoned(&self.lifecycle_lock);
+        let child = {
+            let mut st = lock_unpoisoned(&self.state);
+            if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            st.kv_warmed_base_url = None;
+            st.running.take()
+        };
+        if let Some(proc) = child {
+            proc.terminate();
+        }
+        self.join_reapers();
+        {
+            // Re-assert stop signal after acquiring lifecycle_lock in case ensure_watchdog_running()
+            // reset it to false while holding lifecycle_lock before shutdown_blocking() acquired it.
+            let (lock, cv) = &*self.stop_signal;
+            *lock_unpoisoned(lock) = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = lock_unpoisoned(&self.watchdog_handle).take() {
+            let _ = handle.join();
+        }
+        self.watchdog_started.store(false, Ordering::Release);
+    }
+
+    /// Claims the one-time system-prompt KV-cache pre-warm for the currently running GPU child at
+    /// `base_url` only when the caller is the sole active request (`in_flight == 1`).
+    pub(crate) fn try_claim_kv_warm(&self, base_url: &str) -> bool {
+        if self.in_flight.load(Ordering::Acquire) != 1 {
+            return false;
+        }
+        let mut st = lock_unpoisoned(&self.state);
+        if self.in_flight.load(Ordering::Acquire) != 1 {
+            return false;
+        }
+        let matches_gpu_running = st.running.as_ref().is_some_and(|r| {
+            !r.cpu_fallback && format!("http://127.0.0.1:{}", r.port) == base_url
+        });
+        if !matches_gpu_running || st.kv_warmed_base_url.as_deref() == Some(base_url) {
+            return false;
+        }
+        st.kv_warmed_base_url = Some(base_url.to_owned());
+        true
     }
 
     /// Non-blocking snapshot of the local LLM supervisor state for UI and diagnostics.
-    pub fn status(&self) -> LocalLlmStatus {
+    pub(crate) fn status(&self) -> LocalLlmStatus {
         let mut st = lock_unpoisoned(&self.state);
         if let Some(ref mut proc) = st.running {
             if !proc.is_alive() {
+                st.kv_warmed_base_url = None;
                 if let Some(dead) = st.running.take() {
                     dead.terminate();
                 }
             }
         }
-        let idle_secs = if st.running.is_some() {
-            lock_unpoisoned(&self.last_activity).elapsed().as_secs()
-        } else {
-            0
+        let runtime_installed = match st.cached_runtime_installed {
+            Some((val, ts)) if ts.elapsed() < RUNTIME_CACHE_TTL => val,
+            _ => {
+                let val = runtime_installed();
+                st.cached_runtime_installed = Some((val, Instant::now()));
+                val
+            }
         };
         LocalLlmStatus {
-            runtime_installed: runtime_installed(),
+            runtime_installed,
             running: st.running.is_some(),
             model_id: st.running.as_ref().map(|r| r.model_id.clone()),
-            port: st.running.as_ref().map(|r| r.port),
             cpu_fallback: st.running.as_ref().is_some_and(|r| r.cpu_fallback),
             in_flight: self.in_flight.load(Ordering::Acquire),
-            idle_secs,
             idle_unload_secs: st.idle_unload_secs,
             last_error: st.last_error.clone(),
         }
@@ -766,25 +1173,66 @@ impl Default for LocalLlmSupervisor {
 
 impl Drop for LocalLlmSupervisor {
     fn drop(&mut self) {
-        {
-            let (lock, cv) = &*self.stop_signal;
-            *lock_unpoisoned(lock) = true;
-            cv.notify_all();
-        }
-        self.unload_now();
+        self.shutdown_blocking();
     }
 }
 
 /// Process-wide singleton supervisor for the managed `llama-server.exe` child process.
-pub fn supervisor() -> &'static LocalLlmSupervisor {
+pub(crate) fn supervisor() -> &'static LocalLlmSupervisor {
     static SUPERVISOR: OnceLock<LocalLlmSupervisor> = OnceLock::new();
     SUPERVISOR.get_or_init(LocalLlmSupervisor::new)
 }
 
-fn spawn_stderr_ring(stderr: std::process::ChildStderr) -> Arc<Mutex<VecDeque<u8>>> {
+fn wait_for_inflight_drain(
+    in_flight: &AtomicUsize,
+    timeout: Duration,
+    is_canceled: &impl Fn() -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if in_flight.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        if is_canceled() || Instant::now() >= deadline {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(MODEL_SWITCH_DRAIN_POLL.min(rem));
+    }
+}
+
+pub(crate) fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
+    sleep_cancellable_either(total, cancel, None)
+}
+
+fn sleep_cancellable_either(
+    total: Duration,
+    cancel: &AtomicBool,
+    external_cancel: Option<&AtomicBool>,
+) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if cancel.load(Ordering::Acquire)
+            || external_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if rem.is_zero() {
+            return true;
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(25)));
+    }
+}
+
+pub(crate) fn spawn_stderr_ring(
+    stderr: std::process::ChildStderr,
+) -> (Arc<Mutex<VecDeque<u8>>>, Option<JoinHandle<()>>) {
     let buf = Arc::new(Mutex::new(VecDeque::with_capacity(1024)));
     let sink = Arc::clone(&buf);
-    let _ = std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("local-llm-stderr".into())
         .spawn(move || {
             let mut reader = stderr;
@@ -801,11 +1249,12 @@ fn spawn_stderr_ring(stderr: std::process::ChildStderr) -> Arc<Mutex<VecDeque<u8
                     ring.push_back(b);
                 }
             }
-        });
-    buf
+        })
+        .ok();
+    (buf, handle)
 }
 
-fn read_stderr_tail(ring: &Arc<Mutex<VecDeque<u8>>>, api_key: &str) -> String {
+pub(crate) fn read_stderr_tail(ring: &Arc<Mutex<VecDeque<u8>>>, api_key: &str) -> String {
     let bytes: Vec<u8> = lock_unpoisoned(ring).iter().copied().collect();
     let raw = String::from_utf8_lossy(&bytes);
     let tail = raw
@@ -827,10 +1276,25 @@ fn spawn_and_wait_ready(
     gguf: &Path,
     entry: &'static LocalLlmCatalogEntry,
     cpu_fallback: bool,
+    cancel: &AtomicBool,
+    external_cancel: Option<&AtomicBool>,
 ) -> Result<RunningChild, String> {
+    if cancel.load(Ordering::Acquire)
+        || external_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Err(STARTUP_CANCELED_ERR.into());
+    }
+    let lease_path = models_dir()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("builtin-llm.lock");
+    let vram_lease = try_acquire_vram_lease_at(&lease_path)?;
     let port = allocate_loopback_port()?;
     let api_key = generate_api_key()?;
-    let args = build_llama_server_args(gguf, port, &api_key, cpu_fallback);
+    let args = build_llama_server_args(
+        gguf, port, &api_key, cpu_fallback,
+        !cpu_fallback && matches!(entry.id, "qwen2.5-1.5b" | "qwen3-4b") && supports_prompt_lookup(exe),
+    );
 
     let mut cmd = Command::new(exe);
     cmd.args(&args)
@@ -866,7 +1330,7 @@ fn spawn_and_wait_ready(
         j
     };
 
-    wait_for_child_ready(
+    let mut running = wait_for_child_ready_ext(
         child,
         #[cfg(windows)]
         job,
@@ -876,11 +1340,43 @@ fn spawn_and_wait_ready(
         entry.disable_thinking,
         cpu_fallback,
         STARTUP_READY_TIMEOUT,
+        cancel,
+        external_cancel,
+    )?;
+    running._vram_lease = Some(vram_lease);
+    Ok(running)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn wait_for_child_ready(
+    child: Child,
+    #[cfg(windows)] job: Option<JobGuard>,
+    port: u16,
+    api_key: String,
+    model_id: &str,
+    disable_thinking: bool,
+    cpu_fallback: bool,
+    ready_timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<RunningChild, String> {
+    wait_for_child_ready_ext(
+        child,
+        #[cfg(windows)]
+        job,
+        port,
+        api_key,
+        model_id,
+        disable_thinking,
+        cpu_fallback,
+        ready_timeout,
+        cancel,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn wait_for_child_ready(
+fn wait_for_child_ready_ext(
     mut child: Child,
     #[cfg(windows)] job: Option<JobGuard>,
     port: u16,
@@ -889,8 +1385,25 @@ fn wait_for_child_ready(
     disable_thinking: bool,
     cpu_fallback: bool,
     ready_timeout: Duration,
+    cancel: &AtomicBool,
+    external_cancel: Option<&AtomicBool>,
 ) -> Result<RunningChild, String> {
-    let stderr_ring = child.stderr.take().map(spawn_stderr_ring);
+    let is_canceled = || {
+        cancel.load(Ordering::Acquire)
+            || external_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    };
+    let mut stderr_capture = child.stderr.take().map(spawn_stderr_ring);
+    let kill_child = |child: &mut Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    if is_canceled() {
+        kill_child(&mut child);
+        #[cfg(windows)]
+        drop(job);
+        return Err(STARTUP_CANCELED_ERR.into());
+    }
 
     let health_url = format!("http://127.0.0.1:{port}/health");
     let agent = ureq::AgentBuilder::new()
@@ -903,14 +1416,30 @@ fn wait_for_child_ready(
 
     // Brief pre-poll settle so a fast-exiting child (e.g. bad flag or missing DLL) surfaces on
     // the first try_wait() instead of burning ~1 s in Windows loopback TCP SYN retries.
-    std::thread::sleep(STARTUP_SETTLE_DELAY);
+    if !sleep_cancellable_either(STARTUP_SETTLE_DELAY, cancel, external_cancel) {
+        kill_child(&mut child);
+        #[cfg(windows)]
+        drop(job);
+        return Err(STARTUP_CANCELED_ERR.into());
+    }
 
     while Instant::now() < deadline {
+        if is_canceled() {
+            kill_child(&mut child);
+            #[cfg(windows)]
+            drop(job);
+            return Err(STARTUP_CANCELED_ERR.into());
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let tail = stderr_ring
+                if let Some((_, ref mut handle_opt)) = stderr_capture {
+                    if let Some(handle) = handle_opt.take() {
+                        let _ = handle.join();
+                    }
+                }
+                let tail = stderr_capture
                     .as_ref()
-                    .map(|ring| read_stderr_tail(ring, &api_key))
+                    .map(|(ring, _)| read_stderr_tail(ring, &api_key))
                     .filter(|s| !s.is_empty());
                 return Err(match tail {
                     Some(msg) => format!("exited with {status}: {msg}"),
@@ -919,8 +1448,9 @@ fn wait_for_child_ready(
             }
             Ok(None) => {}
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child(&mut child);
+                #[cfg(windows)]
+                drop(job);
                 return Err(format!("could not monitor llama-server: {e}"));
             }
         }
@@ -931,10 +1461,17 @@ fn wait_for_child_ready(
             .call()
         {
             Ok(resp) if resp.status() == 200 => {
+                if is_canceled() {
+                    kill_child(&mut child);
+                    #[cfg(windows)]
+                    drop(job);
+                    return Err(STARTUP_CANCELED_ERR.into());
+                }
                 return Ok(RunningChild {
                     child,
                     #[cfg(windows)]
                     _job: job,
+                    _vram_lease: None,
                     model_id: model_id.to_owned(),
                     port,
                     api_key,
@@ -948,11 +1485,17 @@ fn wait_for_child_ready(
             }
             Err(_) => {}
         }
-        std::thread::sleep(STARTUP_POLL_INTERVAL);
+        if !sleep_cancellable_either(STARTUP_POLL_INTERVAL, cancel, external_cancel) {
+            kill_child(&mut child);
+            #[cfg(windows)]
+            drop(job);
+            return Err(STARTUP_CANCELED_ERR.into());
+        }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    kill_child(&mut child);
+    #[cfg(windows)]
+    drop(job);
     Err("timed out waiting for llama-server /health readiness".into())
 }
 
@@ -1029,9 +1572,119 @@ mod tests {
     }
 
     #[test]
+    fn prompt_lookup_uses_only_the_tested_local_runtime() {
+        let model = Path::new("Qwen2.5-1.5B-Instruct-Q4_K_M.gguf");
+        let args = build_llama_server_args(model, 51234, "test", false, true);
+        assert!(args.windows(2).any(|p| p == ["--spec-type", "ngram-simple"]));
+        assert!(args.windows(2).any(|p| p == ["--spec-ngram-simple-size-n", "4"]));
+        assert!(args.windows(2).any(|p| p == ["--spec-ngram-simple-size-m", "12"]));
+        assert!(!supports_prompt_lookup(Path::new("missing-server.exe")));
+        for (path, fallback, supported) in [
+            (model, false, false), (model, true, true), (Path::new("other.gguf"), false, true),
+        ] {
+            let ordinary = build_llama_server_args(path, 51234, "test", fallback, supported);
+            assert!(ordinary.iter().all(|flag| !flag.starts_with("--spec")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn all_catalog_models_enable_prompt_lookup_on_vulkan_and_claim_kv_warm_once_per_spawn() {
+        for id in ["qwen2.5-1.5b", "qwen3-4b"] {
+            let entry = find_catalog_entry(id).unwrap();
+            let model = Path::new(entry.filename);
+            let gpu_args = build_llama_server_args(model, 51234, "test", false, true);
+            assert!(
+                gpu_args.windows(2).any(|p| p == ["--spec-type", "ngram-simple"]),
+                "expected --spec-type ngram-simple for {}",
+                entry.id
+            );
+            assert!(gpu_args.windows(2).any(|p| p == ["--spec-ngram-simple-size-n", "4"]));
+            assert!(gpu_args.windows(2).any(|p| p == ["--spec-ngram-simple-size-m", "12"]));
+
+            let cpu_args = build_llama_server_args(model, 51234, "test", true, true);
+            assert!(cpu_args.iter().all(|flag| !flag.starts_with("--spec")));
+        }
+        let untested_7b = find_catalog_entry("qwen2.5-7b").unwrap();
+        let args_7b = build_llama_server_args(Path::new(untested_7b.filename), 51234, "test", false, true);
+        assert!(args_7b.iter().all(|flag| !flag.starts_with("--spec")));
+        let other = build_llama_server_args(Path::new("other.gguf"), 51234, "test", false, true);
+        assert!(other.iter().all(|flag| !flag.starts_with("--spec")));
+
+        let sup = LocalLlmSupervisor::new();
+        let (child1, job1) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: child1,
+                _job: job1,
+                _vram_lease: None,
+                model_id: "qwen3-4b".into(),
+                port: 50011,
+                api_key: "k1".into(),
+                disable_thinking: true,
+                cpu_fallback: false,
+            });
+        }
+        // Without an active InFlightGuard (in_flight == 0) or with contention (in_flight == 2), skip KV warm.
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50011"));
+        let guard1 = sup.acquire_in_flight();
+        {
+            let _guard2 = sup.acquire_in_flight();
+            assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50011"));
+        }
+        assert!(sup.try_claim_kv_warm("http://127.0.0.1:50011"));
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50011"));
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:59999"));
+        drop(guard1);
+
+        // CPU fallback child must never claim GPU KV pre-warm.
+        sup.unload_now();
+        let (child_cpu, job_cpu) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: child_cpu,
+                _job: job_cpu,
+                _vram_lease: None,
+                model_id: "qwen3-4b".into(),
+                port: 50013,
+                api_key: "k_cpu".into(),
+                disable_thinking: true,
+                cpu_fallback: true,
+            });
+        }
+        let guard_cpu = sup.acquire_in_flight();
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50013"));
+        drop(guard_cpu);
+
+        // Fresh GPU child after unload gets one new KV warm claim.
+        sup.unload_now();
+        let (child2, job2) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: child2,
+                _job: job2,
+                _vram_lease: None,
+                model_id: "qwen3-4b".into(),
+                port: 50012,
+                api_key: "k2".into(),
+                disable_thinking: true,
+                cpu_fallback: false,
+            });
+        }
+        let guard2 = sup.acquire_in_flight();
+        assert!(sup.try_claim_kv_warm("http://127.0.0.1:50012"));
+        assert!(!sup.try_claim_kv_warm("http://127.0.0.1:50012"));
+        drop(guard2);
+        sup.shutdown_blocking();
+    }
+
+    #[test]
     fn server_args_cover_vulkan_and_cpu_fallback_modes() {
         let model = Path::new(r"C:\Models\Qwen3-4B-Q4_K_M.gguf");
-        let gpu_args = build_llama_server_args(model, 51234, "deadbeef", false);
+        let gpu_args = build_llama_server_args(model, 51234, "deadbeef", false, true);
         assert!(gpu_args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
         assert!(gpu_args.windows(2).any(|w| w == ["--port", "51234"]));
         assert!(gpu_args.windows(2).any(|w| w == ["--api-key", "deadbeef"]));
@@ -1042,7 +1695,7 @@ mod tests {
         assert!(gpu_args.windows(2).any(|w| w == ["--parallel", "1"]));
         assert!(gpu_args.iter().any(|a| a == "--no-webui"));
 
-        let cpu_args = build_llama_server_args(model, 51235, "deadbeef", true);
+        let cpu_args = build_llama_server_args(model, 51235, "deadbeef", true, true);
         assert!(cpu_args.windows(2).any(|w| w == ["--n-gpu-layers", "0"]));
         assert!(!cpu_args.iter().any(|a| a == "--ngl"));
         assert!(cpu_args.windows(2).any(|w| w == ["--flash-attn", "off"]));
@@ -1151,6 +1804,7 @@ mod tests {
         let child = cmd.spawn().expect("spawn cmd");
 
         let started = Instant::now();
+        let cancel = AtomicBool::new(false);
         let Err(err) = wait_for_child_ready(
             child,
             None,
@@ -1160,6 +1814,7 @@ mod tests {
             false,
             false,
             Duration::from_secs(5),
+            &cancel,
         ) else {
             panic!("fast-exiting child must fail readiness");
         };
@@ -1174,5 +1829,466 @@ mod tests {
             elapsed < Duration::from_millis(750),
             "fast-exiting child should not burn ~1s+ in loopback TCP SYN retries, elapsed={elapsed:?}"
         );
+    }
+
+    #[cfg(windows)]
+    fn spawn_dummy_sleeping_child() -> (Child, Option<JobGuard>) {
+        use std::os::windows::process::CommandExt;
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("spawn dummy sleeping child");
+        let job = JobGuard::create();
+        if let Some(ref g) = job {
+            let _ = g.assign(&child);
+        }
+        (child, job)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn request_unload_does_not_block_on_lifecycle_lock_and_joins_reaper_on_shutdown() {
+        let sup = Arc::new(LocalLlmSupervisor::new());
+        let (child, job) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child,
+                _job: job,
+                _vram_lease: None,
+                model_id: "qwen2.5-1.5b".into(),
+                port: 50001,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+
+        // Hold `lifecycle_lock` on a background thread, proving `request_unload()` returns immediately.
+        let lock_held = Arc::new(AtomicBool::new(false));
+        let release_lock = Arc::new(AtomicBool::new(false));
+        let sup_bg = Arc::clone(&sup);
+        let held_flag = Arc::clone(&lock_held);
+        let rel_flag = Arc::clone(&release_lock);
+        let holder = std::thread::spawn(move || {
+            let _guard = lock_unpoisoned(&sup_bg.lifecycle_lock);
+            held_flag.store(true, Ordering::Release);
+            while !rel_flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        while !lock_held.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let t0 = Instant::now();
+        let unloaded = sup.request_unload();
+        let elapsed = t0.elapsed();
+        assert!(unloaded);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "request_unload blocked behind lifecycle_lock: {elapsed:?}"
+        );
+        assert!(!sup.status().running);
+
+        release_lock.store(true, Ordering::Release);
+        holder.join().unwrap();
+
+        // `shutdown_blocking()` joins the tracked `local-llm-unload` reaper thread cleanly.
+        sup.shutdown_blocking();
+        assert!(lock_unpoisoned(&sup.reapers).is_empty());
+
+        // Re-verify `unload_now()` joins tracked reapers cleanly too.
+        let (child2, job2) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: child2,
+                _job: job2,
+                _vram_lease: None,
+                model_id: "qwen2.5-1.5b".into(),
+                port: 50002,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+        assert!(sup.request_unload());
+        sup.unload_now();
+        assert!(lock_unpoisoned(&sup.reapers).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_for_child_ready_aborts_on_cancel_and_joins_stderr_on_fast_exit() {
+        use std::os::windows::process::CommandExt;
+
+        // 1. Fast exit with stderr output: stderr thread is joined so diagnostic tail is never truncated.
+        let port1 = allocate_loopback_port().expect("ephemeral port 1");
+        let mut cmd1 = Command::new("cmd");
+        cmd1.args(["/C", "echo fast-stderr-diagnostic 1>&2 & exit 3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000);
+        let child1 = cmd1.spawn().expect("spawn cmd1");
+        let cancel1 = AtomicBool::new(false);
+        let Err(err1) = wait_for_child_ready(
+            child1,
+            None,
+            port1,
+            "secret".into(),
+            "qwen2.5-1.5b",
+            false,
+            false,
+            Duration::from_secs(5),
+            &cancel1,
+        ) else {
+            panic!("expected fast exit failure");
+        };
+        assert!(
+            err1.contains("fast-stderr-diagnostic"),
+            "stderr tail should be captured after thread join: {err1}"
+        );
+
+        // 2. Active poll loop aborts promptly between /health polls when `cancel` flips to `true`.
+        let port2 = allocate_loopback_port().expect("ephemeral port 2");
+        let (child2, job2) = spawn_dummy_sleeping_child();
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel2_bg = Arc::clone(&cancel2);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(220));
+            cancel2_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let Err(err2) = wait_for_child_ready(
+            child2,
+            job2,
+            port2,
+            "secret".into(),
+            "qwen2.5-1.5b",
+            false,
+            false,
+            Duration::from_secs(10),
+            &cancel2,
+        ) else {
+            panic!("expected cancellation error");
+        };
+        assert_eq!(err2, STARTUP_CANCELED_ERR);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_ready_cancels_before_cpu_fallback_discards_superseded_and_drains_inflight_on_switch() {
+        let entry_a = find_catalog_entry("qwen2.5-1.5b").unwrap();
+        let entry_b = find_catalog_entry("qwen3-4b").unwrap();
+
+        // 1. Cancel during Vulkan startup skips CPU fallback completely and clears last_error.
+        let sup1 = Arc::new(LocalLlmSupervisor::new());
+        let sup1_bg = Arc::clone(&sup1);
+        let cpu_called = Arc::new(AtomicBool::new(false));
+        let cpu_called_ref = Arc::clone(&cpu_called);
+        let res1 = sup1.ensure_ready_with_spawner(entry_a, 180, |cpu_fallback, _cancel| {
+            if cpu_fallback {
+                cpu_called_ref.store(true, Ordering::SeqCst);
+                panic!("CPU fallback must never run after cancellation");
+            }
+            assert!(sup1_bg.request_unload());
+            Err("vulkan failed".into())
+        });
+        assert_eq!(res1.err().as_deref(), Some(STARTUP_CANCELED_ERR));
+        assert!(!cpu_called.load(Ordering::SeqCst));
+        assert_eq!(sup1.status().last_error, None);
+        sup1.shutdown_blocking();
+
+        // 2. Late startup whose generation was superseded by request_unload() is terminated & discarded.
+        let sup2 = Arc::new(LocalLlmSupervisor::new());
+        let sup2_bg = Arc::clone(&sup2);
+        let res2 = sup2.ensure_ready_with_spawner(entry_a, 180, |_cpu_fallback, _cancel| {
+            let (child, job) = spawn_dummy_sleeping_child();
+            // Simulate request_unload() arriving right as spawn_and_wait_ready succeeded.
+            assert!(sup2_bg.request_unload());
+            Ok(RunningChild {
+                child,
+                _job: job,
+                _vram_lease: None,
+                model_id: entry_a.id.into(),
+                port: 50003,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            })
+        });
+        assert_eq!(res2.err().as_deref(), Some(STARTUP_CANCELED_ERR));
+        assert!(!sup2.status().running);
+        sup2.shutdown_blocking();
+
+        // 3. Model switch takes old child out of st.running and waits for in_flight == 0 before terminating it.
+        let sup3 = Arc::new(LocalLlmSupervisor::new());
+        let (old_child, old_job) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup3.state);
+            st.running = Some(RunningChild {
+                child: old_child,
+                _job: old_job,
+                _vram_lease: None,
+                model_id: entry_a.id.into(),
+                port: 50004,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+        let guard = sup3.acquire_in_flight();
+        let sup3_worker = Arc::clone(&sup3);
+        let switch_started = Arc::new(AtomicBool::new(false));
+        let switch_started_bg = Arc::clone(&switch_started);
+        let spawner_ran = Arc::new(AtomicBool::new(false));
+        let spawner_ran_bg = Arc::clone(&spawner_ran);
+
+        let handle = std::thread::spawn(move || {
+            switch_started_bg.store(true, Ordering::Release);
+            sup3_worker.ensure_ready_with_spawner(entry_b, 90, |_cpu, _cancel| {
+                spawner_ran_bg.store(true, Ordering::Release);
+                let (child, job) = spawn_dummy_sleeping_child();
+                Ok(RunningChild {
+                    child,
+                    _job: job,
+                    _vram_lease: None,
+                    model_id: entry_b.id.into(),
+                    port: 50005,
+                    api_key: "k2".into(),
+                    disable_thinking: true,
+                    cpu_fallback: false,
+                })
+            })
+        });
+
+        while !switch_started.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Give switch thread enough time to enter wait_for_inflight_drain.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !spawner_ran.load(Ordering::Acquire),
+            "must wait for in_flight == 0 before terminating old child and spawning new one"
+        );
+        // Old child is already removed from st.running so no new requests admit against it.
+        assert!(!sup3.status().running);
+
+        drop(guard);
+        let switched_ep = handle.join().unwrap().expect("model switch succeeds");
+        assert!(spawner_ran.load(Ordering::Acquire));
+        assert_eq!(switched_ep.model_id, entry_b.id);
+        drop(switched_ep);
+        sup3.shutdown_blocking();
+    }
+
+    #[test]
+    fn set_idle_unload_secs_and_runtime_cache_invalidation_update_status_immediately() {
+        let sup = LocalLlmSupervisor::new();
+        assert_eq!(sup.status().idle_unload_secs, DEFAULT_IDLE_UNLOAD_SECS);
+        sup.set_idle_unload_secs(45);
+        assert_eq!(sup.status().idle_unload_secs, 45);
+        sup.set_idle_unload_secs(0);
+        assert_eq!(sup.status().idle_unload_secs, DEFAULT_IDLE_UNLOAD_SECS);
+
+        // Seed stale cached runtime_installed value, confirm status() uses cache until invalidated or TTL expires.
+        let real_installed = runtime_installed();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.cached_runtime_installed = Some((!real_installed, Instant::now()));
+        }
+        assert_eq!(sup.status().runtime_installed, !real_installed);
+        sup.invalidate_runtime_cache();
+        assert_eq!(sup.status().runtime_installed, real_installed);
+
+        // Expired cache (> RUNTIME_CACHE_TTL) also refreshes automatically on status().
+        if let Some(expired_at) = Instant::now().checked_sub(RUNTIME_CACHE_TTL + Duration::from_secs(1)) {
+            {
+                let mut st = lock_unpoisoned(&sup.state);
+                st.cached_runtime_installed = Some((!real_installed, expired_at));
+            }
+            assert_eq!(sup.status().runtime_installed, real_installed);
+        }
+        sup.shutdown_blocking();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn model_switch_drain_aborts_promptly_on_request_unload() {
+        let entry_a = find_catalog_entry("qwen2.5-1.5b").unwrap();
+        let entry_b = find_catalog_entry("qwen3-4b").unwrap();
+        let sup = Arc::new(LocalLlmSupervisor::new());
+        let (old_child, old_job) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child: old_child,
+                _job: old_job,
+                _vram_lease: None,
+                model_id: entry_a.id.into(),
+                port: 50006,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+        let guard = sup.acquire_in_flight();
+        let sup_worker = Arc::clone(&sup);
+        let spawner_ran = Arc::new(AtomicBool::new(false));
+        let spawner_ran_bg = Arc::clone(&spawner_ran);
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            sup_worker.ensure_ready_with_spawner(entry_b, 90, |_cpu, _cancel| {
+                spawner_ran_bg.store(true, Ordering::Release);
+                unreachable!("spawner must not run when canceled during drain");
+            })
+        });
+
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(sup.request_unload(), "request_unload must cancel active drain");
+        let res = handle.join().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(res.err().as_deref(), Some(STARTUP_CANCELED_ERR));
+        assert!(!spawner_ran.load(Ordering::Acquire));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "drain cancellation should abort well before 10s timeout: {elapsed:?}"
+        );
+        drop(guard);
+        sup.shutdown_blocking();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_idle_unload_secs_wakes_watchdog_and_shutdown_does_not_deadlock() {
+        let entry = find_catalog_entry("qwen2.5-1.5b").unwrap();
+        let sup = Arc::new(LocalLlmSupervisor::new());
+        sup.set_idle_unload_secs(300);
+        let (child, job) = spawn_dummy_sleeping_child();
+        {
+            let mut st = lock_unpoisoned(&sup.state);
+            st.running = Some(RunningChild {
+                child,
+                _job: job,
+                _vram_lease: None,
+                model_id: entry.id.into(),
+                port: 50007,
+                api_key: "k".into(),
+                disable_thinking: false,
+                cpu_fallback: false,
+            });
+        }
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(60)) {
+            *lock_unpoisoned(&sup.last_activity) = past;
+        }
+        sup.ensure_watchdog_running();
+        // Let the watchdog enter its 15 s condvar wait before lowering the threshold.
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(sup.status().running);
+
+        let started = Instant::now();
+        sup.set_idle_unload_secs(30);
+        while sup.status().running && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            !sup.status().running,
+            "watchdog must wake immediately when idle_unload_secs is lowered (< 2s vs 15s poll)"
+        );
+
+        // Also stress concurrent ensure_watchdog_running / shutdown_blocking on a background thread
+        // under a hard completion check to guard against stop_signal clobbering.
+        let sup2 = Arc::clone(&sup);
+        {
+            let _lifecycle = lock_unpoisoned(&sup2.lifecycle_lock);
+            let sup_exit = Arc::clone(&sup2);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let exit_handle = std::thread::spawn(move || {
+                sup_exit.shutdown_blocking();
+                let _ = done_tx.send(());
+            });
+            // Let shutdown_blocking set stop_signal = true and block on lifecycle_lock.
+            std::thread::sleep(Duration::from_millis(30));
+            // Simulate ensure_watchdog_running spawning while holding lifecycle_lock after shutdown set stop_signal.
+            sup2.ensure_watchdog_running();
+            drop(_lifecycle);
+            done_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("shutdown_blocking must re-assert stop_signal and never deadlock");
+            exit_handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn selected_builtin_model_entry_is_strict_and_never_falls_back_to_other_models() {
+        use std::collections::HashSet;
+
+        let mut installed = HashSet::new();
+        installed.insert("qwen2.5-1.5b".to_owned());
+
+        let mut settings = crate::storage::Settings::default();
+        settings.local_ai_backend = crate::storage::LocalAiBackend::BuiltIn;
+        settings.local_ai_model_id = "qwen3-4b".into();
+
+        // Existing active_builtin_model_entry keeps its fallback behavior for callers that rely on it,
+        // while selected_builtin_model_entry MUST be strict and return None when qwen3-4b is missing.
+        assert_eq!(
+            active_builtin_model_entry(&settings, &installed).map(|e| e.id),
+            Some("qwen2.5-1.5b")
+        );
+        assert!(
+            selected_builtin_model_entry(&settings, &installed).is_none(),
+            "missing selected built-in model must never silently switch to another installed model"
+        );
+
+        installed.insert("qwen3-4b".to_owned());
+        assert_eq!(
+            selected_builtin_model_entry(&settings, &installed).map(|e| e.id),
+            Some("qwen3-4b")
+        );
+
+        settings.local_ai_backend = crate::storage::LocalAiBackend::Ollama;
+        assert!(selected_builtin_model_entry(&settings, &installed).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f13_slice2_vram_lease_blocks_duplicate_owner() {
+        let lock_path = std::env::temp_dir().join(format!(
+            "draftr-vram-lease-test-{}.lock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&lock_path);
+        let first = try_acquire_vram_lease_at(&lock_path).expect("first lease must succeed");
+        let conflict = try_acquire_vram_lease_at(&lock_path)
+            .expect_err("second concurrent owner must fail fast without spawning duplicate llama-server");
+        assert!(
+            conflict.starts_with(VRAM_LEASE_ACTIVE_PREFIX),
+            "sharing violation should report active-process lease error, got: {conflict}"
+        );
+        // Non-sharing-violation error (e.g., passing an existing directory path) must not be
+        // mislabeled as an active-process VRAM lease conflict.
+        let dir_err = try_acquire_vram_lease_at(&std::env::temp_dir())
+            .expect_err("opening a directory as lease file must fail");
+        assert!(
+            !dir_err.starts_with(VRAM_LEASE_ACTIVE_PREFIX),
+            "non-sharing error must not masquerade as VRAM lease conflict: {dir_err}"
+        );
+        drop(first);
+        let second = try_acquire_vram_lease_at(&lock_path)
+            .expect("lease must be re-acquirable immediately after drop");
+        drop(second);
+        let _ = std::fs::remove_file(&lock_path);
     }
 }

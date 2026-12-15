@@ -1,0 +1,33 @@
+{
+  "dictionary": [
+    {
+      "wrong": "drafter",
+      "right": "Draftr",
+      "case_sensitive": false
+    },
+    {
+      "wrong": "cube control",
+      "right": "kubectl",
+      "case_sensitive": false
+    },
+    {
+      "wrong": "",
+      "right": "Parakeet",
+      "case_sensitive": true
+    }
+  ],
+  "snippets": [
+    {
+      "trigger": "my sign-off",
+      "expansion": "Best regards,\nEngineering Team",
+      "category": "Email",
+      "format": "plain"
+    },
+    {
+      "trigger": "pr checklist",
+      "expansion": "- [ ] `cargo test --locked`\n- [ ] `cargo build --release --locked`",
+      "category": "Code",
+      "format": "markdown"
+    }
+  ]
+}

@@ -11,6 +11,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 
 /// Maximum accepted single-line JSON-RPC payload size (4 MiB).
 pub const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum serialized UTF-8 byte length of a single MCP tool response text payload (512 KiB).
+pub const MAX_MCP_RESPONSE_TEXT_BYTES: usize = 512 * 1024;
 /// Default MCP protocol version advertised during `initialize`.
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -111,6 +113,35 @@ fn negotiate_protocol_version(params: Option<&Value>) -> String {
     }
 }
 
+fn detect_mcp_version_skew_notice() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name.contains(".old") {
+        return Some(
+            "This Draftr MCP server is running an older executable image after a Draftr update. Restart your MCP client / IDE to pick up the newest Draftr version.".into(),
+        );
+    }
+    None
+}
+
+fn cap_mcp_response_text(text: String) -> String {
+    if text.len() <= MAX_MCP_RESPONSE_TEXT_BYTES {
+        return text;
+    }
+    let mut cut = MAX_MCP_RESPONSE_TEXT_BYTES.saturating_sub(256);
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    json!({
+        "truncated": true,
+        "original_bytes": text.len(),
+        "max_bytes": MAX_MCP_RESPONSE_TEXT_BYTES,
+        "note": "MCP response exceeded 512 KiB safety cap; narrow your query or limit.",
+        "preview": &text[..cut],
+    })
+    .to_string()
+}
+
 /// Process a single UTF-8 JSON-RPC 2.0 message line against `ctx`.
 /// Returns `Some(response)` for requests and parse/protocol errors, or `None` for notifications
 /// and blank keepalive lines.
@@ -142,6 +173,11 @@ pub fn handle_message(line: &str, ctx: &AutomationContext) -> Option<Value> {
     let id = obj.get("id").cloned();
     let is_notification = id.is_none();
 
+    // JSON-RPC 2.0: notifications (no `id`) must NEVER emit any response, even if malformed.
+    if is_notification {
+        return None;
+    }
+
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(jsonrpc_error(
             id.unwrap_or(Value::Null),
@@ -158,32 +194,30 @@ pub fn handle_message(line: &str, ctx: &AutomationContext) -> Option<Value> {
         ));
     };
 
-    // JSON-RPC notifications (no `id`) never emit responses.
-    if is_notification {
-        return None;
-    }
-
     let req_id = id.unwrap_or(Value::Null);
     let params = obj.get("params");
 
     match method {
         "initialize" => {
             let version = negotiate_protocol_version(params);
-            Some(jsonrpc_result(
-                req_id,
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": {
-                        "tools": {
-                            "listChanged": false
-                        }
-                    },
-                    "serverInfo": {
-                        "name": "draftr",
-                        "version": env!("CARGO_PKG_VERSION"),
+            let mut result = json!({
+                "protocolVersion": version,
+                "capabilities": {
+                    "tools": {
+                        "listChanged": false
                     }
-                }),
-            ))
+                },
+                "serverInfo": {
+                    "name": "draftr",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            });
+            if let (Some(notice), Some(map)) =
+                (detect_mcp_version_skew_notice(), result.as_object_mut())
+            {
+                map.insert("instructions".into(), Value::String(notice));
+            }
+            Some(jsonrpc_result(req_id, result))
         }
         "ping" => Some(jsonrpc_result(req_id, json!({}))),
         "tools/list" => Some(jsonrpc_result(
@@ -231,6 +265,7 @@ pub fn handle_message(line: &str, ctx: &AutomationContext) -> Option<Value> {
                             ));
                         }
                     };
+                    let text = cap_mcp_response_text(text);
                     Some(jsonrpc_result(
                         req_id,
                         json!({
@@ -307,8 +342,17 @@ fn run_loop_with_limit<R: BufRead, W: Write>(
     Ok(())
 }
 
+struct McpLlmShutdownGuard;
+
+impl Drop for McpLlmShutdownGuard {
+    fn drop(&mut self) {
+        crate::local_llm::supervisor().shutdown_blocking();
+    }
+}
+
 /// Entrypoint for `Draftr.exe mcp`. Runs headless over stdin/stdout and returns a process exit code.
 pub fn run_stdio_server() -> i32 {
+    let _llm_guard = McpLlmShutdownGuard;
     let ctx = AutomationContext::default_mcp();
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -455,6 +499,18 @@ mod tests {
         assert_eq!(responses[2]["id"], 99);
         assert_eq!(responses[2]["result"], json!({}));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_slice2_notification_bad_jsonrpc_returns_none() {
+        let dir = temp_dir("f13_s2_notif");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(false));
+        let resp = handle_message(r#"{"jsonrpc":"1.0","method":"notifications/test"}"#, &ctx);
+        assert!(
+            resp.is_none(),
+            "JSON-RPC notifications (no id) must never emit an error response, got: {resp:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

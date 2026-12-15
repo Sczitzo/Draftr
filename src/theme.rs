@@ -3,6 +3,21 @@
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
 use serde::{Deserialize, Serialize};
 
+/// Distinct generative canvas craft motif painted behind elevated machined cards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CanvasMotif {
+    #[default]
+    None,
+    DraftingGrid,
+    BeaconFresnel,
+    SeigaihaWaves,
+    CymaticIsobars,
+    HarmonicConstellation,
+    InkyVellumDots,
+    WoodcutPress,
+    LiquidLightShow,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum ThemeId {
     ClassicBlueprint,
@@ -23,10 +38,54 @@ pub enum ThemeId {
     Obsidian,
     Mist,
     Blossom,
+    AtelierObsidian,
+    AtelierCobalt,
+    AtelierSpruce,
+    ArchivalVellum,
+    LinenPress,
+    LimestoneStudio,
+    MidnightBeacon,
+    #[serde(alias = "GildedHarbor")]
+    WoodcutParchment,
+    KanagawaWave,
+    RosePine,
+    MochaVelvet,
+    PrismTrip,
+    FlexokiPaper,
+    RoseDawn,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 18] = [
+    /// Clean, zero-bloat 10-theme Signature Shelf displayed in Settings → Appearance.
+    pub const CURATED: [ThemeId; 10] = [
+        ThemeId::AtelierObsidian,
+        ThemeId::MidnightBeacon,
+        ThemeId::KanagawaWave,
+        ThemeId::RosePine,
+        ThemeId::MochaVelvet,
+        ThemeId::PrismTrip,
+        ThemeId::FlexokiPaper,
+        ThemeId::WoodcutParchment,
+        ThemeId::RoseDawn,
+        ThemeId::HighContrast,
+    ];
+
+    pub const ALL: [ThemeId; 32] = [
+        ThemeId::AtelierObsidian,
+        ThemeId::MidnightBeacon,
+        ThemeId::KanagawaWave,
+        ThemeId::RosePine,
+        ThemeId::MochaVelvet,
+        ThemeId::PrismTrip,
+        ThemeId::FlexokiPaper,
+        ThemeId::WoodcutParchment,
+        ThemeId::RoseDawn,
+        ThemeId::HighContrast,
+        ThemeId::AtelierCobalt,
+        ThemeId::AtelierSpruce,
+        ThemeId::ArchivalVellum,
+        ThemeId::LinenPress,
+        ThemeId::LimestoneStudio,
         ThemeId::ClassicBlueprint,
         ThemeId::BlueprintPaper,
         ThemeId::CadSlate,
@@ -37,7 +96,6 @@ impl ThemeId {
         ThemeId::Paper,
         ThemeId::Midnight,
         ThemeId::Sage,
-        ThemeId::HighContrast,
         ThemeId::Espresso,
         ThemeId::Nordic,
         ThemeId::Plum,
@@ -67,6 +125,36 @@ impl ThemeId {
             ThemeId::Obsidian => "Obsidian",
             ThemeId::Mist => "Mist",
             ThemeId::Blossom => "Blossom",
+            ThemeId::AtelierObsidian => "Atelier obsidian",
+            ThemeId::AtelierCobalt => "Atelier cobalt",
+            ThemeId::AtelierSpruce => "Atelier spruce",
+            ThemeId::ArchivalVellum => "Archival vellum",
+            ThemeId::LinenPress => "Linen press",
+            ThemeId::LimestoneStudio => "Limestone studio",
+            ThemeId::MidnightBeacon => "Midnight beacon",
+            ThemeId::WoodcutParchment => "Woodcut parchment",
+            ThemeId::KanagawaWave => "Kanagawa wave",
+            ThemeId::RosePine => "Rose pine",
+            ThemeId::MochaVelvet => "Mocha velvet",
+            ThemeId::PrismTrip => "Prism trip",
+            ThemeId::FlexokiPaper => "Flexoki paper",
+            ThemeId::RoseDawn => "Rose dawn",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            ThemeId::AtelierObsidian => "Warm obsidian charcoal · drafting grid",
+            ThemeId::MidnightBeacon => "Prussian navy & gold · Fresnel beacon",
+            ThemeId::KanagawaWave => "Hokusai sumi-ink & bronze · Seigaiha waves",
+            ThemeId::RosePine => "Twilight velvet & rose-gold · cymatic isobars",
+            ThemeId::MochaVelvet => "Soothing pastel mocha · harmonic dot-matrix",
+            ThemeId::PrismTrip => "Mycelium sketches, fractals & sticky notes · Kaleidoscope Lantern",
+            ThemeId::FlexokiPaper => "Inky matte paper · architect dot grid",
+            ThemeId::WoodcutParchment => "Archival cotton press · engraved woodcut rays",
+            ThemeId::RoseDawn => "Warm daylight parchment · botanical cymatics",
+            ThemeId::HighContrast => "Maximum WCAG AAA legibility",
+            _ => "Legacy palette",
         }
     }
 
@@ -90,11 +178,78 @@ impl ThemeId {
             ThemeId::Obsidian => "obsidian",
             ThemeId::Mist => "mist",
             ThemeId::Blossom => "blossom",
+            ThemeId::AtelierObsidian => "atelier-obsidian",
+            ThemeId::AtelierCobalt => "atelier-cobalt",
+            ThemeId::AtelierSpruce => "atelier-spruce",
+            ThemeId::ArchivalVellum => "archival-vellum",
+            ThemeId::LinenPress => "linen-press",
+            ThemeId::LimestoneStudio => "limestone-studio",
+            ThemeId::MidnightBeacon => "midnight-beacon",
+            ThemeId::WoodcutParchment => "woodcut-parchment",
+            ThemeId::KanagawaWave => "kanagawa-wave",
+            ThemeId::RosePine => "rose-pine",
+            ThemeId::MochaVelvet => "mocha-velvet",
+            ThemeId::PrismTrip => "prism-trip",
+            ThemeId::FlexokiPaper => "flexoki-paper",
+            ThemeId::RoseDawn => "rose-dawn",
         }
     }
 
-    /// Optional subtle drafting-grid styling `(base_rgb, minor_weight_255, major_weight_255)` for
-    /// blueprint / draft-paper themes (`None` on legacy solid-canvas themes). Weights are sRGB blend
+    /// Signature generative backdrop motif for this theme.
+    pub const fn motif(self) -> CanvasMotif {
+        match self {
+            ThemeId::MidnightBeacon => CanvasMotif::BeaconFresnel,
+            ThemeId::KanagawaWave => CanvasMotif::SeigaihaWaves,
+            ThemeId::RosePine | ThemeId::RoseDawn => CanvasMotif::CymaticIsobars,
+            ThemeId::MochaVelvet => CanvasMotif::HarmonicConstellation,
+            ThemeId::PrismTrip => CanvasMotif::LiquidLightShow,
+            ThemeId::FlexokiPaper => CanvasMotif::InkyVellumDots,
+            ThemeId::WoodcutParchment => CanvasMotif::WoodcutPress,
+            ThemeId::AtelierObsidian
+            | ThemeId::AtelierCobalt
+            | ThemeId::AtelierSpruce
+            | ThemeId::ArchivalVellum
+            | ThemeId::LinenPress
+            | ThemeId::LimestoneStudio
+            | ThemeId::ClassicBlueprint
+            | ThemeId::BlueprintPaper
+            | ThemeId::CadSlate
+            | ThemeId::CadPaper
+            | ThemeId::GraphiteDesk
+            | ThemeId::VellumGraph => CanvasMotif::DraftingGrid,
+            _ => CanvasMotif::None,
+        }
+    }
+
+    /// True for signature motif themes that paint custom contour/wave/liquid-light canvas art.
+    pub const fn is_sculpted(self) -> bool {
+        !matches!(self.motif(), CanvasMotif::None | CanvasMotif::DraftingGrid)
+    }
+
+    /// True for Textured Studio themes that add tactile procedural micro-grain, signature motifs,
+    /// dual-layer card shadows, and a theme-synced Lantern overlay.
+    pub const fn is_textured(self) -> bool {
+        matches!(
+            self,
+            ThemeId::AtelierObsidian
+                | ThemeId::AtelierCobalt
+                | ThemeId::AtelierSpruce
+                | ThemeId::ArchivalVellum
+                | ThemeId::LinenPress
+                | ThemeId::LimestoneStudio
+                | ThemeId::MidnightBeacon
+                | ThemeId::WoodcutParchment
+                | ThemeId::KanagawaWave
+                | ThemeId::RosePine
+                | ThemeId::MochaVelvet
+                | ThemeId::PrismTrip
+                | ThemeId::FlexokiPaper
+                | ThemeId::RoseDawn
+        )
+    }
+
+    /// Optional subtle backdrop tint `(base_rgb, minor_weight_255, major_weight_255)` for
+    /// blueprint / textured themes (`None` on legacy solid-canvas themes). Weights are sRGB blend
     /// ratios out of `255` against `p.bg` so GPU alpha compositing never inflates dark line brightness.
     pub fn grid_style(self) -> Option<(Color32, u8, u8)> {
         match self {
@@ -104,22 +259,43 @@ impl ThemeId {
             ThemeId::CadPaper => Some((hex(0x0369a1), 9, 19)),
             ThemeId::GraphiteDesk => Some((hex(0xffffff), 7, 15)),
             ThemeId::VellumGraph => Some((hex(0x0e7490), 10, 21)),
+            ThemeId::AtelierObsidian => Some((hex(0xf4e3d0), 7, 16)),
+            ThemeId::AtelierCobalt => Some((hex(0x93c5fd), 8, 19)),
+            ThemeId::AtelierSpruce => Some((hex(0xa7d7c5), 7, 16)),
+            ThemeId::ArchivalVellum => Some((hex(0x155475), 9, 20)),
+            ThemeId::LinenPress => Some((hex(0x9a3a1e), 8, 18)),
+            ThemeId::LimestoneStudio => Some((hex(0x145d63), 8, 18)),
+            ThemeId::MidnightBeacon => Some((hex(0xe6aa42), 12, 26)),
+            ThemeId::WoodcutParchment => Some((hex(0x756450), 13, 28)),
+            ThemeId::KanagawaWave => Some((hex(0xe6c384), 11, 24)),
+            ThemeId::RosePine => Some((hex(0xebbcba), 11, 24)),
+            ThemeId::MochaVelvet => Some((hex(0xcba6f7), 11, 24)),
+            ThemeId::PrismTrip => Some((hex(0xd8c394), 10, 22)),
+            ThemeId::FlexokiPaper => Some((hex(0x1a569c), 12, 26)),
+            ThemeId::RoseDawn => Some((hex(0x9c3d59), 11, 24)),
             _ => None,
         }
     }
 
     pub fn from_key(s: &str) -> Option<Self> {
-        let s = s.to_ascii_lowercase();
+        let s = s.trim().to_ascii_lowercase();
+        if s == "gilded-harbor" || s == "gilded harbor" {
+            return Some(ThemeId::WoodcutParchment);
+        }
         Self::ALL.into_iter().find(|t| t.key() == s || t.label().to_ascii_lowercase() == s)
     }
 
     pub fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
+        match Self::CURATED.iter().position(|t| *t == self) {
+            Some(i) => Self::CURATED[(i + 1) % Self::CURATED.len()],
+            None => Self::CURATED[0],
+        }
     }
 
     pub fn palette(self) -> Palette {
         let grid = self.grid_style();
+        let textured = self.is_textured();
+        let motif = self.motif();
         match self {
             ThemeId::ClassicBlueprint => Palette {
                 dark: true,
@@ -138,6 +314,8 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x74b9ff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::BlueprintPaper => Palette {
                 dark: false,
@@ -156,6 +334,8 @@ impl ThemeId {
                 green: hex(0x16794b),
                 blue: hex(0x1d5cd6),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::CadSlate => Palette {
                 dark: true,
@@ -174,6 +354,8 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x60b5ff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::CadPaper => Palette {
                 dark: false,
@@ -192,6 +374,8 @@ impl ThemeId {
                 green: hex(0x157a4b),
                 blue: hex(0x0369a1),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::GraphiteDesk => Palette {
                 dark: true,
@@ -210,6 +394,8 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x6ea8fe),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::VellumGraph => Palette {
                 dark: false,
@@ -228,6 +414,8 @@ impl ThemeId {
                 green: hex(0x17784a),
                 blue: hex(0x1d5e96),
                 grid,
+                textured,
+                motif,
             },
             // Values taken from the original app.css (:root) — see MECHANICS.md.
             ThemeId::WarmCharcoal => Palette {
@@ -247,6 +435,8 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x5b8cff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Paper => Palette {
                 dark: false,
@@ -265,6 +455,8 @@ impl ThemeId {
                 green: hex(0x247240),
                 blue: hex(0x3a6ee8),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Midnight => Palette {
                 dark: true,
@@ -283,6 +475,8 @@ impl ThemeId {
                 green: hex(0x4ade80),
                 blue: hex(0x5b8cff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Sage => Palette {
                 dark: true,
@@ -301,6 +495,8 @@ impl ThemeId {
                 green: hex(0x6ee7a0),
                 blue: hex(0x6aa0ff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::HighContrast => Palette {
                 dark: true,
@@ -319,6 +515,8 @@ impl ThemeId {
                 green: hex(0x3cff7a),
                 blue: hex(0x5b8cff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Espresso => Palette {
                 dark: true,
@@ -337,6 +535,8 @@ impl ThemeId {
                 green: hex(0x62d98b),
                 blue: hex(0x7aa8ff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Nordic => Palette {
                 dark: true,
@@ -355,6 +555,8 @@ impl ThemeId {
                 green: hex(0x6bdba0),
                 blue: hex(0x78b0ff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Plum => Palette {
                 dark: true,
@@ -373,6 +575,8 @@ impl ThemeId {
                 green: hex(0x6ce0a4),
                 blue: hex(0x86b3ff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Ocean => Palette {
                 dark: true,
@@ -391,6 +595,8 @@ impl ThemeId {
                 green: hex(0x64e09e),
                 blue: hex(0x73b6ff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Obsidian => Palette {
                 dark: true,
@@ -409,6 +615,8 @@ impl ThemeId {
                 green: hex(0x56df8c),
                 blue: hex(0x6ea4ff),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Mist => Palette {
                 dark: false,
@@ -427,6 +635,8 @@ impl ThemeId {
                 green: hex(0x1a7244),
                 blue: hex(0x2557c2),
                 grid,
+                textured,
+                motif,
             },
             ThemeId::Blossom => Palette {
                 dark: false,
@@ -445,6 +655,288 @@ impl ThemeId {
                 green: hex(0x226e44),
                 blue: hex(0x325ec4),
                 grid,
+                textured,
+                motif,
+            },
+            ThemeId::AtelierObsidian => Palette {
+                dark: true,
+                bg: hex(0x12151b),
+                surface: hex(0x1b2029),
+                surface2: hex(0x252c38),
+                nav: hex(0x0c0e12),
+                line: hex(0x697994),
+                fg: hex(0xf4f6fa),
+                muted: hex(0xbac5d6),
+                faint: hex(0x9caac0),
+                accent: hex(0xea9247),
+                accent_fg: hex(0x180d04),
+                rec: hex(0xff8288),
+                amber: hex(0xf5b249),
+                green: hex(0x4ade80),
+                blue: hex(0x6ea8fe),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::AtelierCobalt => Palette {
+                dark: true,
+                bg: hex(0x08111f),
+                surface: hex(0x11223b),
+                surface2: hex(0x1b3356),
+                nav: hex(0x050b14),
+                line: hex(0x6287b8),
+                fg: hex(0xf3f7fd),
+                muted: hex(0xb8cde9),
+                faint: hex(0x9ab6db),
+                accent: hex(0x5daeff),
+                accent_fg: hex(0x051326),
+                rec: hex(0xff828a),
+                amber: hex(0xf5b249),
+                green: hex(0x4ade80),
+                blue: hex(0x74b9ff),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::AtelierSpruce => Palette {
+                dark: true,
+                bg: hex(0x0d1513),
+                surface: hex(0x15221f),
+                surface2: hex(0x1e302c),
+                nav: hex(0x080e0d),
+                line: hex(0x5e7d75),
+                fg: hex(0xf1f7f5),
+                muted: hex(0xb6cbc5),
+                faint: hex(0x95b0a8),
+                accent: hex(0xdfb05c),
+                accent_fg: hex(0x181103),
+                rec: hex(0xff8489),
+                amber: hex(0xf5b64d),
+                green: hex(0x52e088),
+                blue: hex(0x6db2ff),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::ArchivalVellum => Palette {
+                dark: false,
+                bg: hex(0xeee8da),
+                surface: hex(0xfdfaf3),
+                surface2: hex(0xe2d9c5),
+                nav: hex(0xe4dcc9),
+                line: hex(0x73695a),
+                fg: hex(0x1a1815),
+                muted: hex(0x4a433a),
+                faint: hex(0x5c5348),
+                accent: hex(0x155475),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb52934),
+                amber: hex(0x8c4f00),
+                green: hex(0x156f44),
+                blue: hex(0x1a568d),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::LinenPress => Palette {
+                dark: false,
+                bg: hex(0xede5dc),
+                surface: hex(0xfcf8f3),
+                surface2: hex(0xe1d6c9),
+                nav: hex(0xe3d8cb),
+                line: hex(0x74665b),
+                fg: hex(0x1d1714),
+                muted: hex(0x4e4139),
+                faint: hex(0x605147),
+                accent: hex(0x9a3a1e),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb02732),
+                amber: hex(0x8a4d00),
+                green: hex(0x176d43),
+                blue: hex(0x1b568c),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::LimestoneStudio => Palette {
+                dark: false,
+                bg: hex(0xe5e8ea),
+                surface: hex(0xf6f8f9),
+                surface2: hex(0xd6dcdf),
+                nav: hex(0xd9dfe2),
+                line: hex(0x626c74),
+                fg: hex(0x151a1e),
+                muted: hex(0x3f4950),
+                faint: hex(0x505b63),
+                accent: hex(0x145d63),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xae2733),
+                amber: hex(0x884c00),
+                green: hex(0x156b42),
+                blue: hex(0x19548a),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::MidnightBeacon => Palette {
+                dark: true,
+                bg: hex(0x0b1524),
+                surface: hex(0x112036),
+                surface2: hex(0x192e4d),
+                nav: hex(0x070e18),
+                line: hex(0x5e7ca6),
+                fg: hex(0xf4eedf),
+                muted: hex(0xc2cfdf),
+                faint: hex(0xa2b5cc),
+                accent: hex(0xe6aa42),
+                accent_fg: hex(0x160f03),
+                rec: hex(0xff858d),
+                amber: hex(0xf4b649),
+                green: hex(0x4ee089),
+                blue: hex(0x6eb3ff),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::WoodcutParchment => Palette {
+                dark: false,
+                bg: hex(0xefe6d2),
+                surface: hex(0xfaf5e8),
+                surface2: hex(0xe3d6bc),
+                nav: hex(0xe5d9c0),
+                line: hex(0x756450),
+                fg: hex(0x1c150f),
+                muted: hex(0x4a3b2c),
+                faint: hex(0x5c4a38),
+                accent: hex(0x933017),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb02732),
+                amber: hex(0x884c00),
+                green: hex(0x176b41),
+                blue: hex(0x1b548a),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::KanagawaWave => Palette {
+                dark: true,
+                bg: hex(0x16161d),
+                surface: hex(0x1f1f28),
+                surface2: hex(0x2a2a37),
+                nav: hex(0x101016),
+                line: hex(0x6d6d88),
+                fg: hex(0xf2ecbc),
+                muted: hex(0xc8c093),
+                faint: hex(0xa8a384),
+                accent: hex(0xe6c384),
+                accent_fg: hex(0x181308),
+                rec: hex(0xff808b),
+                amber: hex(0xffb454),
+                green: hex(0x76d98a),
+                blue: hex(0x7fb4ca),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::RosePine => Palette {
+                dark: true,
+                bg: hex(0x191724),
+                surface: hex(0x1f1d2e),
+                surface2: hex(0x26233a),
+                nav: hex(0x12101b),
+                line: hex(0x6e6a86),
+                fg: hex(0xf2effc),
+                muted: hex(0xc4bedb),
+                faint: hex(0xa69fc2),
+                accent: hex(0xebbcba),
+                accent_fg: hex(0x1c1214),
+                rec: hex(0xf6829c),
+                amber: hex(0xf6c177),
+                green: hex(0x67d9a8),
+                blue: hex(0x9ccfd8),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::MochaVelvet => Palette {
+                dark: true,
+                bg: hex(0x141420),
+                surface: hex(0x1e1e2e),
+                surface2: hex(0x2b2c40),
+                nav: hex(0x0e0e17),
+                line: hex(0x6c7086),
+                fg: hex(0xf2f5ff),
+                muted: hex(0xc3cbe3),
+                faint: hex(0xa6adc8),
+                accent: hex(0xcba6f7),
+                accent_fg: hex(0x160e24),
+                rec: hex(0xf38ba8),
+                amber: hex(0xfab387),
+                green: hex(0xa6e3a1),
+                blue: hex(0x89b4fa),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::PrismTrip => Palette {
+                dark: true,
+                bg: hex(0x10131a),
+                surface: hex(0x171b24),
+                surface2: hex(0x202633),
+                nav: hex(0x0b0d12),
+                line: hex(0x677186),
+                fg: hex(0xf3efe4),
+                muted: hex(0xc5bfb0),
+                faint: hex(0x9f998a),
+                accent: hex(0xe2a44c),
+                accent_fg: hex(0x181004),
+                rec: hex(0xf07d78),
+                amber: hex(0xf2b44b),
+                green: hex(0x5bd9a4),
+                blue: hex(0x7ab8eb),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::FlexokiPaper => Palette {
+                dark: false,
+                bg: hex(0xf2f0e5),
+                surface: hex(0xfffcf0),
+                surface2: hex(0xe6e2d3),
+                nav: hex(0xe8e5d8),
+                line: hex(0x6f6b60),
+                fg: hex(0x100f0f),
+                muted: hex(0x403e39),
+                faint: hex(0x57544d),
+                accent: hex(0x1a569c),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xaf2530),
+                amber: hex(0x8a4d00),
+                green: hex(0x186b40),
+                blue: hex(0x1a569c),
+                grid,
+                textured,
+                motif,
+            },
+            ThemeId::RoseDawn => Palette {
+                dark: false,
+                bg: hex(0xfaf4ed),
+                surface: hex(0xfffaf3),
+                surface2: hex(0xf0e6dc),
+                nav: hex(0xf2e9e1),
+                line: hex(0x797082),
+                fg: hex(0x231e33),
+                muted: hex(0x4b4563),
+                faint: hex(0x5d5778),
+                accent: hex(0x8c2e4b),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb42947),
+                amber: hex(0x8c4e08),
+                green: hex(0x1b6d48),
+                blue: hex(0x235b78),
+                grid,
+                textured,
+                motif,
             },
         }
     }
@@ -540,6 +1032,8 @@ pub struct Palette {
     #[allow(dead_code)]
     pub blue: Color32,
     pub grid: Option<(Color32, u8, u8)>,
+    pub textured: bool,
+    pub motif: CanvasMotif,
 }
 
 impl Palette {
@@ -603,6 +1097,39 @@ impl Palette {
     #[allow(dead_code)]
     pub fn heatmap_today_ring(&self) -> Color32 {
         self.fg
+    }
+
+    /// Nudge `cand` toward `fg` until WCAG AA (`>= 4.6:1`) holds against `bg`.
+    pub(crate) fn ensure_text_aa(cand: Color32, bg: Color32, fg: Color32) -> Color32 {
+        if contrast_ratio(cand, bg) >= 4.6 {
+            return cand;
+        }
+        for step in 1..=20 {
+            let c = blend(cand, fg, step as f32 * 0.05);
+            if contrast_ratio(c, bg) >= 4.6 {
+                return c;
+            }
+        }
+        fg
+    }
+
+    /// WCAG-AA (`>= 4.5:1`) `(fg, fill)` pair for `widgets::danger_btn`.
+    pub fn danger_btn_colors(&self) -> (Color32, Color32) {
+        let fill = blend(self.surface, self.rec, 0.16);
+        let fg = Self::ensure_text_aa(self.rec, fill, self.fg);
+        (fg, fill)
+    }
+
+    /// WCAG-AA (`>= 4.5:1`) `(count_fg, row_fill)` pair for History jump-rail counts.
+    pub fn jump_rail_count_colors(&self, active: bool) -> (Color32, Color32) {
+        let fill = if active {
+            blend(self.surface, self.accent, 0.16)
+        } else {
+            self.surface
+        };
+        let cand = if active { self.muted } else { self.faint };
+        let fg = Self::ensure_text_aa(cand, fill, self.fg);
+        (fg, fill)
     }
 
     /// Subtle stroke for upcoming days in the final Sunday–Saturday week of the heatmap.
@@ -670,6 +1197,57 @@ impl Palette {
                 && contrast_ratio(cand, self.surface) >= 4.5
                 && contrast_ratio(cand, comp) >= 4.5
             {
+                return cand;
+            }
+        }
+        self.fg
+    }
+
+    /// Foreground color for glyphs drawn atop `self.rec`, preserving `>= 4.5:1` contrast.
+    pub fn rec_fg(&self) -> Color32 {
+        if contrast_ratio(Color32::WHITE, self.rec) >= 4.5 {
+            return Color32::WHITE;
+        }
+        let near_black = Color32::from_rgb(14, 15, 18);
+        if contrast_ratio(near_black, self.rec) >= 4.5 {
+            near_black
+        } else {
+            Color32::BLACK
+        }
+    }
+
+    /// Accent-tinted background fill for changed words in Style's Proof sheet,
+    /// preserving `>= 4.5:1` contrast with `self.fg` across all 18 themes.
+    pub fn proof_highlight_fill(&self) -> Color32 {
+        blend(
+            self.card_composite_bg(),
+            self.accent,
+            if self.dark { 0.24 } else { 0.14 },
+        )
+    }
+
+    /// Outer track border for segmented controls and disabled static pills,
+    /// stepping `line -> muted -> fg` until `>= 3.1:1` against `bg`,
+    /// `card_composite_bg()`, and `nav` across all 18 themes.
+    pub fn segmented_track_stroke(&self) -> Color32 {
+        let card_bg = self.card_composite_bg();
+        let meets = |c: Color32| {
+            contrast_ratio(c, self.bg) >= 3.1
+                && contrast_ratio(c, card_bg) >= 3.1
+                && contrast_ratio(c, self.nav) >= 3.1
+        };
+        if meets(self.line) {
+            return self.line;
+        }
+        for step in 1..=20 {
+            let cand = blend(self.line, self.muted, step as f32 * 0.05);
+            if meets(cand) {
+                return cand;
+            }
+        }
+        for step in 1..=20 {
+            let cand = blend(self.muted, self.fg, step as f32 * 0.05);
+            if meets(cand) {
                 return cand;
             }
         }
@@ -811,7 +1389,7 @@ fn relative_luminance(c: Color32) -> f64 {
     0.2126 * linearize(c.r()) + 0.7152 * linearize(c.g()) + 0.0722 * linearize(c.b())
 }
 
-fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+pub(crate) fn contrast_ratio(a: Color32, b: Color32) -> f64 {
     let l1 = relative_luminance(a);
     let l2 = relative_luminance(b);
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
@@ -832,7 +1410,15 @@ pub fn visuals(p: &Palette) -> Visuals {
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
     v.panel_fill = p.bg;
     v.window_fill = p.surface2;
-    v.extreme_bg_color = blend(p.bg, p.surface, 0.35);
+    v.extreme_bg_color = if p.textured {
+        if p.dark {
+            blend(p.bg, p.nav, 0.70)
+        } else {
+            blend(p.bg, p.surface2, 0.65)
+        }
+    } else {
+        blend(p.bg, p.surface, 0.35)
+    };
     v.faint_bg_color = p.surface2;
     v.code_bg_color = p.surface2;
     v.override_text_color = Some(p.fg);
@@ -906,7 +1492,8 @@ mod tests {
 
     #[test]
     fn all_themes_meet_wcag_aa_contrast() {
-        assert_eq!(ThemeId::ALL.len(), 18);
+        assert_eq!(ThemeId::ALL.len(), 32);
+        assert_eq!(ThemeId::CURATED.len(), 10);
 
         for theme in ThemeId::ALL {
             assert_eq!(ThemeId::from_key(theme.key()), Some(theme));
@@ -936,6 +1523,43 @@ mod tests {
 
             let accent_pair = contrast_ratio(p.accent_fg, p.accent);
             assert!(accent_pair >= 4.5, "{name}: accent_fg vs accent = {accent_pair:.2} (< 4.5)");
+            let rec_pair = contrast_ratio(p.rec_fg(), p.rec);
+            assert!(rec_pair >= 4.5, "{name}: rec_fg vs rec = {rec_pair:.2} (< 4.5)");
+            let seg_active_bg = contrast_ratio(p.accent, p.bg);
+            assert!(seg_active_bg >= 3.0, "{name}: accent vs bg (active segment) = {seg_active_bg:.2} (< 3.0)");
+
+            // Recessed icon tab switch & clickable AI model chip contrast
+            let inactive_tab_fg = blend(p.muted, p.fg, 0.20);
+            let inactive_tab_cr = contrast_ratio(inactive_tab_fg, p.nav);
+            let inactive_ico_cr = contrast_ratio(p.muted, p.nav);
+            let active_tab_cr = contrast_ratio(p.fg, p.surface2);
+            let active_ico_cr = contrast_ratio(p.accent, p.surface2);
+            let chip_sf_cr = contrast_ratio(p.fg, p.surface);
+            let chip_sf2_cr = contrast_ratio(p.fg, p.surface2);
+            let track_stroke = p.segmented_track_stroke();
+            let track_bg_cr = contrast_ratio(track_stroke, p.bg);
+            let track_nav_cr = contrast_ratio(track_stroke, p.nav);
+            let track_sf_cr = contrast_ratio(track_stroke, p.surface);
+            assert!(inactive_tab_cr >= 4.5, "{name}: inactive tab fg vs nav = {inactive_tab_cr:.2} (< 4.5)");
+            assert!(inactive_ico_cr >= 3.0, "{name}: inactive tab icon vs nav = {inactive_ico_cr:.2} (< 3.0)");
+            assert!(active_tab_cr >= 4.5, "{name}: active tab fg vs surface2 = {active_tab_cr:.2} (< 4.5)");
+            assert!(active_ico_cr >= 3.0, "{name}: active tab icon vs surface2 = {active_ico_cr:.2} (< 3.0)");
+            assert!(chip_sf_cr >= 4.5, "{name}: AI chip fg vs surface = {chip_sf_cr:.2} (< 4.5)");
+            assert!(chip_sf2_cr >= 4.5, "{name}: AI chip fg vs surface2 = {chip_sf2_cr:.2} (< 4.5)");
+            assert!(track_bg_cr >= 3.0, "{name}: track stroke vs bg = {track_bg_cr:.2} (< 3.0)");
+            assert!(track_nav_cr >= 3.0, "{name}: track stroke vs nav = {track_nav_cr:.2} (< 3.0)");
+            assert!(track_sf_cr >= 3.0, "{name}: track stroke vs surface = {track_sf_cr:.2} (< 3.0)");
+
+            // Modal alert banners (0.14-blended tint on surface) must meet WCAG AA via ensure_text_aa.
+            for (kind, tint) in [("rec", p.rec), ("amber", p.amber), ("green", p.green)] {
+                let banner_bg = blend(p.surface, tint, 0.14);
+                let banner_fg = Palette::ensure_text_aa(tint, banner_bg, p.fg);
+                let cr = contrast_ratio(banner_fg, banner_bg);
+                assert!(
+                    cr >= 4.5,
+                    "{name}: modal {kind} banner fg vs fill = {cr:.2} (< 4.5)"
+                );
+            }
 
             for (tag_label, is_you, slot) in [
                 ("thread_you", true, 0u8),
@@ -984,6 +1608,19 @@ mod tests {
             assert!(hm_vs_card >= 3.0, "{name}: heatmap level 4 vs card = {hm_vs_card:.2} (< 3.0)");
             assert!(hm_vs_empty >= 3.0, "{name}: heatmap level 4 vs level 0 = {hm_vs_empty:.2} (< 3.0)");
             let today_ring = p.heatmap_today_ring();
+
+            // Danger button & History jump-rail active/inactive counts must meet WCAG AA (4.5:1) across all 18 themes.
+            let (danger_fg, danger_fill) = p.danger_btn_colors();
+            let danger_cr = contrast_ratio(danger_fg, danger_fill);
+            assert!(danger_cr >= 4.5, "{name}: danger_btn fg vs fill = {danger_cr:.2} (< 4.5)");
+            for active in [true, false] {
+                let (jump_fg, jump_fill) = p.jump_rail_count_colors(active);
+                let jump_count_cr = contrast_ratio(jump_fg, jump_fill);
+                assert!(
+                    jump_count_cr >= 4.5,
+                    "{name}: jump rail count (active={active}) vs fill = {jump_count_cr:.2} (< 4.5)"
+                );
+            }
             let ring_vs_card = contrast_ratio(today_ring, p.card_composite_bg());
             let ring_vs_empty = contrast_ratio(today_ring, hm0);
             assert!(ring_vs_card >= 4.5, "{name}: heatmap today ring vs card = {ring_vs_card:.2} (< 4.5)");
@@ -996,6 +1633,26 @@ mod tests {
                 let dot_nav_cr = contrast_ratio(dot, p.nav);
                 assert!(dot_card_cr >= 3.0, "{name}: folder_dot({slot}) vs card = {dot_card_cr:.2} (< 3.0)");
                 assert!(dot_nav_cr >= 3.0, "{name}: folder_dot({slot}) vs nav = {dot_nav_cr:.2} (< 3.0)");
+            }
+
+            // Task due badges (Overdue = rec, Due today = amber, neutral = None) & tinted action banners:
+            // must meet WCAG AA (>= 4.5:1) across all 18 themes.
+            let badge_alpha = if p.dark { 0.14 } else { 0.07 };
+            for (label, tint) in [
+                ("overdue_rec", Some(p.rec)),
+                ("due_today_amber", Some(p.amber)),
+                ("neutral_due", None),
+            ] {
+                let fill = tint.map_or(p.surface2, |c| blend(p.surface, c, badge_alpha));
+                let fg = Palette::ensure_text_aa(tint.unwrap_or(p.muted), fill, p.fg);
+                let cr = contrast_ratio(fg, fill);
+                assert!(cr >= 4.5, "{name}: task badge {label} fg vs fill = {cr:.2} (< 4.5)");
+            }
+            for (label, tone) in [("undo_accent", p.accent), ("warn_amber", p.amber)] {
+                let fill = blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 });
+                let fg = Palette::ensure_text_aa(tone, fill, p.fg);
+                let cr = contrast_ratio(fg, fill);
+                assert!(cr >= 4.5, "{name}: banner {label} fg vs fill = {cr:.2} (< 4.5)");
             }
 
             // Info banner card text & CTA readability.
@@ -1028,6 +1685,109 @@ mod tests {
             assert!(dis_sf_cr >= 4.5, "{name}: disabled_btn_fg vs surface = {dis_sf_cr:.2} (< 4.5)");
             assert!(dis_comp_cr >= 4.5, "{name}: disabled_btn_fg vs card_composite_bg = {dis_comp_cr:.2} (< 4.5)");
 
+            // Pill badges (resting + hovered across default, semantic, and folder_dot tints): >= 4.5:1 text contrast.
+            let tints = [
+                ("none", None),
+                ("accent", Some(p.accent)),
+                ("green", Some(p.green)),
+                ("rec", Some(p.rec)),
+                ("amber", Some(p.amber)),
+                ("blue", Some(p.blue)),
+                ("dot0", Some(p.folder_dot(0))),
+                ("dot1", Some(p.folder_dot(1))),
+                ("dot2", Some(p.folder_dot(2))),
+                ("dot3", Some(p.folder_dot(3))),
+                ("dot4", Some(p.folder_dot(4))),
+            ];
+            for (t_lbl, tint) in tints {
+                for hovered in [false, true] {
+                    let (b_fg, b_fill, _) = crate::ui::widgets::badge_colors(&p, tint, hovered);
+                    let cr = contrast_ratio(b_fg, b_fill);
+                    assert!(
+                        cr >= 4.5,
+                        "{name}: badge_colors({t_lbl}, hovered={hovered}) = {cr:.2} (< 4.5)"
+                    );
+                }
+            }
+
+            // Style Proof sheet, segmented controls, and amber status/conflict subtitles across all themes.
+            let fg_sf2 = contrast_ratio(p.fg, p.surface2);
+            let muted_nav = contrast_ratio(p.muted, p.nav);
+            let muted_sf2 = contrast_ratio(p.muted, p.surface2);
+            let accent_sf2 = contrast_ratio(p.accent, p.surface2);
+            let fg_proof = contrast_ratio(p.fg, p.proof_highlight_fill());
+            let amber_comp = contrast_ratio(p.amber, p.card_composite_bg());
+            let amber_sf = contrast_ratio(p.amber, p.surface);
+            let seg_stroke = p.segmented_track_stroke();
+            let seg_bg = contrast_ratio(seg_stroke, p.bg);
+            let seg_comp = contrast_ratio(seg_stroke, p.card_composite_bg());
+            let seg_nav = contrast_ratio(seg_stroke, p.nav);
+            assert!(fg_sf2 >= 4.5, "{name}: fg vs surface2 = {fg_sf2:.2} (< 4.5)");
+            assert!(muted_nav >= 4.5, "{name}: muted vs nav = {muted_nav:.2} (< 4.5)");
+            assert!(muted_sf2 >= 4.5, "{name}: muted vs surface2 = {muted_sf2:.2} (< 4.5)");
+            assert!(accent_sf2 >= 3.0, "{name}: accent vs surface2 = {accent_sf2:.2} (< 3.0)");
+            assert!(fg_proof >= 4.5, "{name}: fg vs proof_highlight_fill = {fg_proof:.2} (< 4.5)");
+            assert!(amber_comp >= 4.5, "{name}: amber vs card_composite_bg = {amber_comp:.2} (< 4.5)");
+            assert!(amber_sf >= 4.5, "{name}: amber vs surface = {amber_sf:.2} (< 4.5)");
+            assert!(seg_bg >= 3.0, "{name}: segmented_track_stroke vs bg = {seg_bg:.2} (< 3.0)");
+            assert!(seg_comp >= 3.0, "{name}: segmented_track_stroke vs card_composite_bg = {seg_comp:.2} (< 3.0)");
+            assert!(seg_nav >= 3.0, "{name}: segmented_track_stroke vs nav = {seg_nav:.2} (< 3.0)");
+
+            // Prompt Lab tinted action banners, Recovery card heading, Diff lines, and matched-files text.
+            for (tone_name, tone) in [
+                ("green", p.green),
+                ("amber", p.amber),
+                ("rec", p.rec),
+                ("accent", p.accent),
+            ] {
+                let banner_fill = blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 });
+                let banner_txt = Palette::ensure_text_aa(tone, banner_fill, p.fg);
+                let cr = contrast_ratio(banner_txt, banner_fill);
+                assert!(cr >= 4.5, "{name}: tinted_action_banner({tone_name}) = {cr:.2} (< 4.5)");
+            }
+            let rec_fill = blend(p.surface, p.amber, if p.dark { 0.09 } else { 0.06 });
+            let rec_hdr = Palette::ensure_text_aa(p.amber, rec_fill, p.fg);
+            let rec_cr = contrast_ratio(rec_hdr, rec_fill);
+            assert!(rec_cr >= 4.5, "{name}: recovery heading = {rec_cr:.2} (< 4.5)");
+            let diff_rem = Palette::ensure_text_aa(p.rec, p.surface2, p.fg);
+            let diff_add = Palette::ensure_text_aa(p.green, p.surface2, p.fg);
+            assert!(
+                contrast_ratio(diff_rem, p.surface2) >= 4.5,
+                "{name}: diff removed < 4.5"
+            );
+            assert!(
+                contrast_ratio(diff_add, p.surface2) >= 4.5,
+                "{name}: diff added < 4.5"
+            );
+            let matched_txt = Palette::ensure_text_aa(p.accent, p.surface, p.fg);
+            assert!(
+                contrast_ratio(matched_txt, p.surface) >= 4.5,
+                "{name}: matched project caption < 4.5"
+            );
+            let card_bg = p.card_composite_bg();
+            let assistant_err = Palette::ensure_text_aa(p.rec, card_bg, p.fg);
+            let assistant_err_cr = contrast_ratio(assistant_err, card_bg);
+            assert!(
+                assistant_err_cr >= 4.5,
+                "{name}: Screen Assistant card error text = {assistant_err_cr:.2} (< 4.5)"
+            );
+
+            // What's New & Insights badge_colors (accent, green) + Option C ribbon dot tokens across all 18 themes.
+            for (b_name, tint) in [("accent", p.accent), ("green", p.green)] {
+                let (fill, fg, _) = crate::ui::widgets::badge_colors(&p, Some(tint), false);
+                let ratio = contrast_ratio(fg, fill);
+                assert!(ratio >= 4.5, "{name}: badge_colors({b_name}) = {ratio:.2} (< 4.5)");
+            }
+            for (dot_name, col) in [
+                ("blue", p.blue),
+                ("green", p.green),
+                ("amber", p.amber),
+                ("accent", p.accent),
+            ] {
+                let ratio = contrast_ratio(col, p.card_composite_bg());
+                assert!(ratio >= 3.0, "{name}: ribbon dot {dot_name} vs card_composite_bg = {ratio:.2} (< 3.0)");
+            }
+
             let line_bg = contrast_ratio(p.line, p.bg);
             let line_sf = contrast_ratio(p.line, p.surface);
             match theme {
@@ -1058,6 +1818,20 @@ mod tests {
                     | ThemeId::Obsidian
                     | ThemeId::Mist
                     | ThemeId::Blossom
+                    | ThemeId::AtelierObsidian
+                    | ThemeId::AtelierCobalt
+                    | ThemeId::AtelierSpruce
+                    | ThemeId::ArchivalVellum
+                    | ThemeId::LinenPress
+                    | ThemeId::LimestoneStudio
+                    | ThemeId::MidnightBeacon
+                    | ThemeId::WoodcutParchment
+                    | ThemeId::KanagawaWave
+                    | ThemeId::RosePine
+                    | ThemeId::MochaVelvet
+                    | ThemeId::PrismTrip
+                    | ThemeId::FlexokiPaper
+                    | ThemeId::RoseDawn
             ) {
                 for (label, color) in [
                     ("accent", p.accent),
@@ -1116,5 +1890,77 @@ mod tests {
                 "{layout:?}: default {def:?} smaller than min {min:?}"
             );
         }
+    }
+
+    #[test]
+    fn textured_studio_themes_partition_into_three_dark_and_three_light() {
+        assert_eq!(ThemeId::ALL[0], ThemeId::AtelierObsidian);
+        assert_eq!(crate::storage::Settings::default().theme, ThemeId::AtelierObsidian);
+        let legacy: crate::storage::Settings =
+            serde_json::from_str(r#"{"theme":"ClassicBlueprint"}"#).unwrap();
+        assert_eq!(legacy.theme, ThemeId::ClassicBlueprint);
+        let textured: Vec<ThemeId> = ThemeId::ALL
+            .into_iter()
+            .filter(|t| t.is_textured())
+            .collect();
+        assert_eq!(textured.len(), 14);
+        assert_eq!(textured.iter().filter(|t| t.palette().dark).count(), 8);
+        assert_eq!(textured.iter().filter(|t| !t.palette().dark).count(), 6);
+        let sculpted: Vec<ThemeId> = ThemeId::ALL
+            .into_iter()
+            .filter(|t| t.is_sculpted())
+            .collect();
+        assert_eq!(sculpted.len(), 8);
+        assert_eq!(sculpted.iter().filter(|t| t.palette().dark).count(), 5);
+        assert_eq!(sculpted.iter().filter(|t| !t.palette().dark).count(), 3);
+        for t in ThemeId::ALL {
+            let p = t.palette();
+            assert_eq!(p.textured, t.is_textured());
+            assert_eq!(p.motif, t.motif());
+            if t.is_textured() {
+                assert!(t.grid_style().is_some(), "{}: textured theme must define drafting grid", t.label());
+                let json = serde_json::to_string(&t).unwrap();
+                assert_eq!(serde_json::from_str::<ThemeId>(&json).unwrap(), t);
+                let ex = visuals(&p).extreme_bg_color;
+                assert!(contrast_ratio(p.fg, ex) >= 7.0, "{}: fg vs extreme_bg_color < 7.0", t.label());
+                assert!(contrast_ratio(p.muted, ex) >= 4.5, "{}: muted vs extreme_bg_color < 4.5", t.label());
+                assert!(contrast_ratio(p.faint, ex) >= 4.5, "{}: faint vs extreme_bg_color < 4.5", t.label());
+            }
+        }
+    }
+
+    #[test]
+    fn curated_shelf_has_10_themes_and_all_new_palettes_pass_wcag_aa() {
+        assert_eq!(ThemeId::CURATED.len(), 10);
+        assert_eq!(ThemeId::CURATED.iter().filter(|t| t.palette().dark).count(), 7);
+        assert_eq!(ThemeId::CURATED.iter().filter(|t| !t.palette().dark).count(), 3);
+        for (key, expected, dark, motif) in [
+            ("midnight-beacon", ThemeId::MidnightBeacon, true, CanvasMotif::BeaconFresnel),
+            ("kanagawa-wave", ThemeId::KanagawaWave, true, CanvasMotif::SeigaihaWaves),
+            ("rose-pine", ThemeId::RosePine, true, CanvasMotif::CymaticIsobars),
+            ("mocha-velvet", ThemeId::MochaVelvet, true, CanvasMotif::HarmonicConstellation),
+            ("prism-trip", ThemeId::PrismTrip, true, CanvasMotif::LiquidLightShow),
+            ("flexoki-paper", ThemeId::FlexokiPaper, false, CanvasMotif::InkyVellumDots),
+            ("woodcut-parchment", ThemeId::WoodcutParchment, false, CanvasMotif::WoodcutPress),
+            ("rose-dawn", ThemeId::RoseDawn, false, CanvasMotif::CymaticIsobars),
+        ] {
+            assert_eq!(ThemeId::from_key(key), Some(expected));
+            assert_eq!(ThemeId::from_key(expected.label()), Some(expected));
+            assert!(expected.is_textured());
+            assert!(expected.is_sculpted());
+            assert_eq!(expected.palette().dark, dark);
+            assert_eq!(expected.palette().motif, motif);
+            assert!(!expected.subtitle().is_empty());
+        }
+        // Legacy GildedHarbor alias migrates cleanly to WoodcutParchment.
+        assert_eq!(
+            serde_json::from_str::<ThemeId>(r#""GildedHarbor""#).unwrap(),
+            ThemeId::WoodcutParchment
+        );
+        assert_eq!(ThemeId::from_key("gilded-harbor"), Some(ThemeId::WoodcutParchment));
+        assert!(!ThemeId::AtelierObsidian.is_sculpted());
+        // Legacy saved theme next() lands on CURATED[0] (AtelierObsidian) instead of skipping it.
+        assert_eq!(ThemeId::ClassicBlueprint.next(), ThemeId::AtelierObsidian);
+        assert_eq!(ThemeId::AtelierObsidian.next(), ThemeId::MidnightBeacon);
     }
 }

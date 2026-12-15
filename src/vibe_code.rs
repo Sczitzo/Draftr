@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 /// Hard cap on indexed files per workspace index build (0 MB VRAM, bounded RAM & scan time).
@@ -47,6 +48,11 @@ const SKIP_DIRS: &[&str] = &[
     "obj",
     "out",
     "vendor",
+    "build",
+    "_refs",
+    "coverage",
+    ".hg",
+    ".svn",
 ];
 
 /// Binary / media / archive extensions skipped from file indexing & reading.
@@ -68,6 +74,9 @@ const FUNCTION_STOPWORDS: &[&str] = &[
     "when", "what", "where", "which", "who", "how", "why", "some", "each", "new", "old", "set",
     "get", "one", "two", "my", "your", "our", "we", "you", "he", "she", "they", "them", "their",
     "me", "us", "him", "her",
+    "should", "would", "could", "may", "might", "must", "let", "make", "take", "see", "look",
+    "use", "try", "also", "just", "only", "more", "most", "very", "well", "first", "last",
+    "next", "same", "other",
 ];
 
 // Lightweight top-level symbol extraction regexes (multiline mode `(?m)`).
@@ -103,12 +112,8 @@ static CSHARP_SYM_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static PROTECTED_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?s)```.*?```|`[^`\n]+`|(?i)\b(?:https?://|www\.)[^\s<>"'`)\]]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|@[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}"#,
-    )
-    .unwrap()
-});
+static AT_FILE_SPAN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"@[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}").unwrap());
 
 /// Summary statistics for UI badges and diagnostics.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,21 +125,26 @@ pub struct VibeIndexStats {
 }
 
 #[derive(Clone, Debug)]
-struct IgnoreRule {
+pub(crate) struct IgnoreRule {
     pattern: String,
     dir_only: bool,
     anchored: bool,
     has_slash: bool,
+    pub(crate) negated: bool,
 }
 
 impl IgnoreRule {
-    fn parse(raw_line: &str) -> Option<Self> {
+    pub(crate) fn parse(raw_line: &str) -> Option<Self> {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             return None;
         }
-        let dir_only = trimmed.ends_with('/');
-        let mut pat = trimmed.trim_end_matches('/').to_owned();
+        let (negated, rest) = match trimmed.strip_prefix('!') {
+            Some(r) => (true, r),
+            None => (false, trimmed),
+        };
+        let dir_only = rest.ends_with('/');
+        let mut pat = rest.trim_end_matches('/').to_owned();
         let anchored = pat.starts_with('/');
         if anchored {
             pat = pat.trim_start_matches('/').to_owned();
@@ -148,10 +158,11 @@ impl IgnoreRule {
             dir_only,
             anchored,
             has_slash,
+            negated,
         })
     }
 
-    fn matches(&self, rel_path: &str, name: &str, is_dir: bool) -> bool {
+    pub(crate) fn matches(&self, rel_path: &str, name: &str, is_dir: bool) -> bool {
         if self.dir_only && !is_dir {
             return false;
         }
@@ -212,31 +223,17 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn load_gitignore_rules(dir: &Path) -> Vec<IgnoreRule> {
-    let path = dir.join(".gitignore");
-    let Ok(meta) = fs::metadata(&path) else {
-        return Vec::new();
-    };
-    if !meta.is_file() || meta.len() > MAX_SOURCE_FILE_BYTES {
-        return Vec::new();
-    }
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    raw.lines().filter_map(IgnoreRule::parse).collect()
-}
-
-fn is_skipped_dir_name(name: &str) -> bool {
+pub(crate) fn is_skipped_dir_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SKIP_DIRS.iter().any(|&skip| lower == skip)
 }
 
-fn is_binary_extension(ext: &str) -> bool {
+pub(crate) fn is_binary_extension(ext: &str) -> bool {
     let lower = ext.to_ascii_lowercase();
     BINARY_EXTENSIONS.contains(&lower.as_str())
 }
 
-fn extract_symbols_for_extension(ext: &str, content: &str, out: &mut HashSet<String>) {
+pub(crate) fn extract_symbols_for_extension(ext: &str, content: &str, out: &mut HashSet<String>) {
     let re: Option<&Regex> = match ext {
         "rs" => Some(&RUST_SYM_RE),
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(&TS_JS_SYM_RE),
@@ -291,14 +288,49 @@ pub fn split_identifier_words(ident: &str) -> Vec<String> {
     parts
 }
 
-fn is_all_function_stopwords(words: &[String]) -> bool {
+pub(crate) fn is_all_function_stopwords(words: &[String]) -> bool {
     !words.is_empty()
         && words
             .iter()
             .all(|w| FUNCTION_STOPWORDS.contains(&w.as_str()))
 }
 
-fn read_source_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+/// Validates a user-entered Vibe Coding workspace root before saving or scanning.
+/// Blocks UNC shares, raw device namespaces, reserved DOS device names, and root symlinks/reparse points.
+pub fn validate_vibe_root(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err("Enter a workspace folder path.".into());
+    }
+    if crate::project_context::is_disallowed_network_or_device_path(clean)
+        || crate::project_context::path_has_reserved_device_segment(clean)
+    {
+        return Err("Network shares and device paths cannot be indexed locally.".into());
+    }
+    let path = Path::new(clean);
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| "That workspace folder could not be found.".to_string())?;
+    if crate::project_context::is_reparse_or_symlink(&meta) {
+        return Err("Symlinked or junctioned folders cannot be indexed as workspace roots.".into());
+    }
+    if !meta.is_dir() {
+        return Err("Choose a folder path, not a file.".into());
+    }
+    let canon = fs::canonicalize(path)
+        .map_err(|_| "Could not resolve that workspace folder.".to_string())?;
+    let display = crate::project_context::normalize_display_path(&canon);
+    if crate::project_context::is_disallowed_network_or_device_path(&display)
+        || crate::project_context::path_has_reserved_device_segment(&display)
+    {
+        return Err("Network shares and device paths cannot be indexed locally.".into());
+    }
+    Ok(display)
+}
+
+pub(crate) fn read_source_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    if crate::project_context::path_has_reserved_device_segment(&path.to_string_lossy()) {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let limit = max_bytes.min(MAX_SOURCE_FILE_BYTES) as usize;
     let mut buf = Vec::with_capacity(limit.min(8192));
@@ -364,14 +396,35 @@ impl WorkspaceCodeIndex {
         let byte_cap = max_file_bytes.min(MAX_SOURCE_FILE_BYTES);
 
         for root in roots {
-            if !root.is_dir() {
+            let root_str = root.to_string_lossy();
+            if crate::project_context::is_disallowed_network_or_device_path(&root_str)
+                || crate::project_context::path_has_reserved_device_segment(&root_str)
+            {
+                continue;
+            }
+            let Ok(root_meta) = fs::symlink_metadata(root) else {
+                continue;
+            };
+            if crate::project_context::is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
+                continue;
+            }
+            let Ok(canon_root) = fs::canonicalize(root) else {
+                continue;
+            };
+            let display_root = crate::project_context::normalize_display_path(&canon_root);
+            if crate::project_context::is_disallowed_network_or_device_path(&display_root)
+                || crate::project_context::path_has_reserved_device_segment(&display_root)
+            {
                 continue;
             }
             valid_roots += 1;
-            let root_rules = load_gitignore_rules(root);
-            let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.clone(), String::new(), 0)];
+            type RuleGroup = Rc<(String, Vec<IgnoreRule>)>;
+            let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+            visited_dirs.insert(canon_root.clone());
+            let mut stack: Vec<(PathBuf, String, usize, Vec<RuleGroup>)> =
+                vec![(canon_root.clone(), String::new(), 0, Vec::new())];
 
-            while let Some((dir, rel_prefix, depth)) = stack.pop() {
+            while let Some((dir, rel_prefix, depth, mut active_rules)) = stack.pop() {
                 if files.len() >= cap {
                     truncated = true;
                     break;
@@ -379,10 +432,18 @@ impl WorkspaceCodeIndex {
                 if depth > MAX_WALK_DEPTH {
                     continue;
                 }
+                let dir_rules =
+                    crate::project_context::load_gitignore_rules_confined(&dir, &canon_root);
+                if !dir_rules.is_empty() {
+                    active_rules.push(Rc::new((rel_prefix.clone(), dir_rules)));
+                }
                 let Ok(entries) = fs::read_dir(&dir) else {
                     continue;
                 };
-                let mut children: Vec<fs::DirEntry> = entries.flatten().collect();
+                let mut children: Vec<fs::DirEntry> = entries
+                    .flatten()
+                    .take(MAX_INDEXED_FILES + 512)
+                    .collect();
                 children.sort_by_key(|e| e.file_name());
 
                 for entry in children {
@@ -393,26 +454,48 @@ impl WorkspaceCodeIndex {
                     let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                         continue;
                     };
-                    if meta.file_type().is_symlink() {
+                    if crate::project_context::is_reparse_or_symlink(&meta) {
                         continue;
                     }
                     let name_os = entry.file_name();
                     let name = name_os.to_string_lossy();
+                    if crate::project_context::is_reserved_windows_device_name(&name) {
+                        continue;
+                    }
                     let rel_path = if rel_prefix.is_empty() {
                         name.to_string()
                     } else {
                         format!("{rel_prefix}/{name}")
                     };
+                    if crate::project_context::is_sensitive_path(&rel_path, &name) {
+                        continue;
+                    }
 
                     if meta.is_dir() {
                         if is_skipped_dir_name(&name)
-                            || root_rules.iter().any(|r| r.matches(&rel_path, &name, true))
+                            || crate::project_context::matches_scoped_gitignore(
+                                &active_rules,
+                                &rel_path,
+                                &name,
+                                true,
+                            )
                         {
                             continue;
                         }
-                        stack.push((entry.path(), rel_path, depth + 1));
+                        let Ok(canon_dir) = fs::canonicalize(entry.path()) else {
+                            continue;
+                        };
+                        if !canon_dir.starts_with(&canon_root) || !visited_dirs.insert(canon_dir.clone()) {
+                            continue;
+                        }
+                        stack.push((canon_dir, rel_path, depth + 1, active_rules.clone()));
                     } else if meta.is_file() {
-                        if root_rules.iter().any(|r| r.matches(&rel_path, &name, false)) {
+                        if crate::project_context::matches_scoped_gitignore(
+                            &active_rules,
+                            &rel_path,
+                            &name,
+                            false,
+                        ) {
                             continue;
                         }
                         let ext = entry
@@ -677,10 +760,17 @@ fn normalize_spoken_path_stem(raw: &str) -> String {
 }
 
 fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
-    PROTECTED_SPAN_RE
-        .find_iter(text)
-        .map(|m| (m.start(), m.end()))
-        .collect()
+    let mut ranges = crate::formatting::collect_code_url_email_ranges(text);
+    for m in AT_FILE_SPAN_RE.find_iter(text) {
+        ranges.push((m.start(), m.end()));
+    }
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranges
+}
+
+fn is_protected_vibe_span(text: &str, ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    overlaps_any(ranges, start, end)
+        || crate::formatting::is_inside_quotes_or_backticks(text, start, end)
 }
 
 fn overlaps_any(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
@@ -815,7 +905,7 @@ pub fn apply_vibe_coding(text: &str, index: &WorkspaceCodeIndex) -> (String, u32
         let trigger = &file_tokens[fi];
         if (trigger.lower != "at" && trigger.lower != "file")
             || trigger.start < cursor
-            || overlaps_any(&file_protected, trigger.start, trigger.end)
+            || is_protected_vibe_span(text, &file_protected, trigger.start, trigger.end)
             || text[..trigger.start]
                 .chars()
                 .next_back()
@@ -836,7 +926,7 @@ pub fn apply_vibe_coding(text: &str, index: &WorkspaceCodeIndex) -> (String, u32
                 break;
             }
             let tok = &file_tokens[j];
-            if overlaps_any(&file_protected, trigger.start, tok.end) {
+            if is_protected_vibe_span(text, &file_protected, trigger.start, tok.end) {
                 break;
             }
             // Stop scanning across a nested trigger keyword if we already collected stem words.
@@ -848,7 +938,7 @@ pub fn apply_vibe_coding(text: &str, index: &WorkspaceCodeIndex) -> (String, u32
             if tok.lower == "dot" && j > fi + 1 && j + 1 < file_tokens.len() {
                 let ext_tok = &file_tokens[j + 1];
                 if is_inline_spaces(&text[tok.end..ext_tok.start])
-                    && !overlaps_any(&file_protected, trigger.start, ext_tok.end)
+                    && !is_protected_vibe_span(text, &file_protected, trigger.start, ext_tok.end)
                 {
                     let stem_str = file_tokens[fi + 1..j]
                         .iter()
@@ -914,7 +1004,9 @@ pub fn apply_vibe_coding(text: &str, index: &WorkspaceCodeIndex) -> (String, u32
             .chars()
             .next_back()
             .is_some_and(|c| matches!(c, '@' | '/' | '\\' | '.'));
-        if preceded_by_path || overlaps_any(&file_protected, tok_start, tokens[ti].end) {
+        if preceded_by_path
+            || is_protected_vibe_span(&after_files, &file_protected, tok_start, tokens[ti].end)
+        {
             ti += 1;
             continue;
         }
@@ -924,7 +1016,7 @@ pub fn apply_vibe_coding(text: &str, index: &WorkspaceCodeIndex) -> (String, u32
         let max_n = index.max_symbol_words.min(tokens.len() - ti);
         for n in (2..=max_n).rev() {
             let span_end = tokens[ti + n - 1].end;
-            if overlaps_any(&file_protected, tok_start, span_end) {
+            if is_protected_vibe_span(&after_files, &file_protected, tok_start, span_end) {
                 continue;
             }
             let contiguous = (0..n - 1).all(|k| {
@@ -1206,6 +1298,80 @@ mod tests {
         assert!(crate::cleanup::is_coding_app_context("Antigravity"));
         assert!(!crate::cleanup::is_coding_app_context("Slack.exe"));
         assert!(!crate::cleanup::is_coding_app_context("OUTLOOK.EXE"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_vibe_root_and_scan_block_unc_device_dos_and_sensitive_files() {
+        for bad in [
+            "",
+            "   ",
+            r"\\attacker\share\repo",
+            "//attacker/share/repo",
+            r"\/attacker\share\repo",
+            r"/\attacker/share/repo",
+            r"\\?\UNC\attacker\share\repo",
+            r"\\.\PhysicalDrive0",
+            "CON",
+            r"C:\repo\NUL",
+        ] {
+            assert!(
+                validate_vibe_root(bad).is_err(),
+                "expected validate_vibe_root to reject {bad:?}"
+            );
+        }
+
+        let root = std::env::temp_dir().join(format!("draftr-f12-s1-vibe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn safe_vibe_symbol() {}\n").unwrap();
+        fs::write(root.join(".env"), "API_KEY=secret_should_not_index\n").unwrap();
+
+        let ok_root = validate_vibe_root(&root.to_string_lossy())
+            .expect("normal local Windows folder must pass canonicalized validation");
+        let idx = WorkspaceCodeIndex::build_from_strings(&[
+            r"\\attacker\share\evil".into(),
+            ok_root,
+        ]);
+        assert_eq!(idx.stats().roots_count, 1);
+        assert!(idx.files().iter().any(|f| f == "src/lib.rs"));
+        assert!(!idx.files().iter().any(|f| f.ends_with(".env")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f13_slice1_vibe_nested_gitignore_negation_and_quote_protection() {
+        let root = fresh_temp_dir("f13_nested_gi");
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::create_dir_all(root.join("_refs/sub")).unwrap();
+        fs::write(root.join(".gitignore"), "*.tmp.rs\n!keep.tmp.rs\n").unwrap();
+        fs::write(root.join("pkg/.gitignore"), "local_ignored.rs\n").unwrap();
+        fs::write(root.join("skip.tmp.rs"), "pub fn skipped_tmp_fn() {}\n").unwrap();
+        fs::write(root.join("keep.tmp.rs"), "pub fn kept_negated_fn() {}\n").unwrap();
+        fs::write(root.join("pkg/local_ignored.rs"), "pub fn nested_ignored_fn() {}\n").unwrap();
+        fs::write(root.join("pkg/visible.rs"), "pub fn visible_pkg_fn() {}\n").unwrap();
+        fs::write(root.join("_refs/sub/ref.rs"), "pub fn refs_only_fn() {}\n").unwrap();
+
+        let idx = WorkspaceCodeIndex::build(std::slice::from_ref(&root));
+        assert!(!idx.files().iter().any(|f| f == "skip.tmp.rs"));
+        assert!(idx.files().iter().any(|f| f == "keep.tmp.rs"), "negated !keep.tmp.rs should be indexed");
+        assert!(!idx.files().iter().any(|f| f == "pkg/local_ignored.rs"), "nested pkg/.gitignore must be respected");
+        assert!(idx.files().iter().any(|f| f == "pkg/visible.rs"));
+        assert!(!idx.files().iter().any(|f| f.starts_with("_refs/")), "_refs dir must be skipped");
+
+        // Double-quoted prose spans must be protected from symbol & file rewriting.
+        let quote_idx = WorkspaceCodeIndex::from_entries(
+            vec!["src/main.rs".into()],
+            vec!["DraftrApp".into()],
+        );
+        let (q_out, q_cnt) = apply_vibe_coding(
+            "He literally said \"draftr app at main dot rs\" in quotes.",
+            &quote_idx,
+        );
+        assert_eq!(q_out, "He literally said \"draftr app at main dot rs\" in quotes.");
+        assert_eq!(q_cnt, 0);
 
         let _ = fs::remove_dir_all(&root);
     }

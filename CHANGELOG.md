@@ -1,0 +1,291 @@
+# Changelog
+
+All notable changes to Draftr are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.23.1] - 2026-12-14
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) · 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates)
+
+### Added
+
+- Prompt-lookup speculative decoding (`--spec-type ngram-simple --spec-ngram-simple-size-n 4 --spec-ngram-simple-size-m 12`) for Built-in `Qwen3-4B` alongside cancelable once-per-spawn GPU KV system-prompt pre-warming (`0 MB` idle startup VRAM), cutting warm Clean Dictation latency to **503 ms mean / 502 ms median** (**362 ms mean / 363 ms median** Plain CPU) across 10 unique live spoken sentences.
+- Expanded deterministic spoken self-correction handling for period-split STT hesitations (*"actually. That's ..."*), compound `* make that` pivots (*"sorry, make that ..."*), `<Day> <PartOfDay>` spans (*"Tuesday morning ... Wednesday afternoon instead"*), unpunctuated Parakeet hesitations (`Uh`/`Um`), and adjective-preserving modified-quantity updates (*"twelve wireless headsets ... 16 headsets"* → *"16 wireless headsets"*).
+- Uncut `1.0×` silent proof GIFs (`380 ms` Plain CPU and `418 ms` Clean Local AI self-correction) and live-microphone warm latency tables in the README and website.
+
+### Changed
+
+- Redesigned the psychedelic **`Prism trip`** theme into a subtler **Mycelium, Fractals & Consciousness Sketchbook** canvas with margin/card sketch notes and expanded `--ui-check` coverage to 44 checks across all 10 signature themes.
+- Switched background dictation pre-clean requests to streaming (`stream: true`) so superseded in-flight requests abort their TCP stream immediately on shortcut release.
+
+### Fixed
+
+- Persist `pre_prism_lantern_style` across restarts so switching away from **`Prism trip`** reliably restores your previous Lantern visualizer style.
+- Fixed the `480×760` Compact Home live-polishing header overlap so status controls stay crisp and readable at narrow widths.
+
+## [1.23.0] - 2026-12-13
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.0) · 729 MB ZIP · 819 MB extracted
+
+### Added
+
+- Curated **10 WCAG AA-verified signature themes** in **Settings → Appearance** and `Ctrl+K` (`Atelier obsidian`, `Midnight beacon`, `Kanagawa wave`, `Rosé pine`, `Mocha velvet`, `Prism trip`, `Flexoki paper`, `Woodcut parchment`, `Rosé dawn`, and `High contrast`) with GPU-cached generative canvas textures and full backward compatibility for existing saved palettes.
+- Psychedelic **`Prism trip`** theme with a cached 1967 liquid-light GPU oil projection, iridescent card rims, and automatic reversible pairing with the new **`Kaleidoscope Liquid Light`** Lantern visualizer (`8` Lantern styles total).
+- Live surgical **Matrix-cipher polishing** animation and vector **Amber Spark** status icon on both the Floating Lantern and Home transcript card while local AI finishes—keeping untouched words steady and pasting immediately with zero artificial delay.
+
+### Changed
+
+- Dictionary word-swap rules now pre-clean sentence-by-sentence while you speak (with cross-chunk boundary parity fallback) and stream the final cleanup tail live, eliminating long end-of-dictation waits when custom Dictionary rules are enabled.
+
+### Fixed
+
+- Resolve natural spoken self-corrections even when preceded by a hesitation filler such as *"Uh, actually, that's Sarah at 4 PM"* or followed by a trailing purpose clause such as *"so everyone has the notes"*, while leaving custom dictionary terms, plain dictation, and uncertain clauses (`or`, `maybe`, `but`, `unless`) untouched.
+
+## [1.22.1] - 2026-12-13
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.1) · 729 MB ZIP · 819 MB extracted
+
+### Fixed
+
+- Stop Draftr from crashing when clicking **To Writing** (or **Edit a copy** from Recent or History) and during view switches or modal transitions while Windows accessibility tools or UI Automation are active (closes [#2](https://github.com/Sczitzo/Draftr/issues/2)).
+- Defer unrendered keyboard focus requests cleanly across root and floating viewports so the Rewrite text editor receives focus safely on repeat opens without panicking AccessKit.
+
+## [1.22.0] - 2026-12-13
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.22.0) · 729 MB ZIP · 818 MB extracted
+
+### Added
+
+- Edit a copy of any older dictation from History or Recent in Writing, and return to your previous draft with Undo kept separate.
+- Mark interrupted audio-file imports as Incomplete across Meetings, Scratchpad, History, copies, exports, and cited answers, with grouped speaker pickers and verified speaker rename undo.
+
+### Changed
+
+- Resolve natural conversational spoken corrections (such as “Actually, that’s Sarah at 4 PM” or “Actually, that’s Sarah and that’s Thursday at 5”) during AI-cleaned dictation while preserving negations, questions, and numeric IDs.
+- Clarify first-minute practice vs. dictation elsewhere on Home, explain what stays local vs. what needs setup in Settings, and note in App updates that normal in-app updates reuse your local English speech model.
+- Hide the non-functional Install button for the bundled Parakeet model when missing and direct users to the full Windows ZIP instead.
+
+### Fixed
+
+- Speed up verified local cleanup on the tested Qwen2.5 1.5B setup, protect corrected recipients and repeated spoken digits, and keep Quiet Mode active through final delivery.
+- Enforce WCAG AA contrast across all 24 themes and improve keyboard navigation and Windows UI Automation labels.
+
+## [1.21.0] - 2026-12-12
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0) · 732 MB ZIP · 818 MB extracted
+
+### Changed
+
+- Choose Finish or Discard on Home and the Lantern. Home explains how voice tests are saved. Esc discards a recording.
+- Review Kept items on Home, copy without removing them and confirm which items to remove. Save temporary text before quitting.
+- History and diagnostics distinguish confirmed delivery, copying and unconfirmed pastes. Check the original app before retrying an uncertain paste.
+
+### Fixed
+
+- Switching Scratchpad notes keeps dictation in the starting note. If that note is gone, the words are recoverable.
+- Failed clears preserve temporary text. The tray opens recovery when the latest dictation could not be saved.
+- Improved punctuation around pauses and gave the sidebar Quit button a screen-reader label.
+
+## [1.20.2] - 2026-12-11
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.2) · 815 MB ZIP · 818 MB extracted
+
+### Fixed
+
+- What’s New buttons and walkthroughs now highlight the same controls. Earlier guides explain retired Lantern behavior and adapt to empty workspaces.
+- Added screenshots of the shortcuts, Windows setup, update controls and local connection test. Replay guides in **Settings → System → Update library**.
+
+## [1.20.1] - 2026-12-11
+
+[Windows download](https://github.com/Sczitzo/Draftr/releases/tag/v1.20.1) · 814 MB ZIP · 817 MB extracted · [Dictation benchmarks and file checksums](tools/benchmark/v1.20.1.md)
+
+### Changed
+
+- The red recording Lantern stays put by default. Drag the six dots to move it. Enable **Classic dodge** in the gear or Settings → General to bring back the 1.18 movement. Draftr remembers your choice.
+- The Lantern no longer displays a second copy of your dictation. Live typing and cleanup in supported text fields are unchanged.
+
+## [1.20.0] - 2026-12-11
+
+### Added
+
+- Replay earlier What's New highlights and available guided tours from Settings → System → Update library. The new walkthrough shows the real Lantern and its controls.
+- Open Screen Assistant settings from the gear on a reply. The Lantern stays visible during speech, then hides after two seconds by default. Choose one to five seconds under Hide reply after.
+
+### Changed
+
+- Approach the red recording Lantern slowly and it moves away. Come in at a normal pace to catch it, drag it or open its gear. This replaces Edge Bounce.
+- Screen Assistant can give more detail when needed. Capture errors now distinguish setup problems from a missing target window or a Windows capture failure.
+
+## [1.19.1] - 2026-12-11
+
+### Fixed
+
+- Regular dictation now shows the red, two-row Lantern with quick access to settings. Move the pointer quickly to catch and drag the card. Approach slowly and it bounces away.
+- The optional live transcript stays in a fixed panel so new words leave the controls in place.
+
+## [1.19.0] - 2026-12-11
+
+### Added
+
+- Optional live dictation in supported Windows text fields. Both dictation shortcuts show words as you speak, and the cleanup shortcut applies its final edits in the field you started in.
+- Setup and removal under Settings → System. The signed app update carries the optional Windows setup and text input files.
+
+## [1.18.0] - 2026-12-09
+
+### Added
+- **6 Textured Studio themes & 24-theme Shader Jewel deck:** Added three dark (`Atelier obsidian`, `Atelier cobalt`, `Atelier spruce`) and three light (`Archival vellum`, `Linen press`, `Limestone studio`) textured themes with tactile micro-grain, drafting crosshairs, and `Atelier obsidian` as the new default across all 24 WCAG AA-verified themes.
+- **Dual-signed companion `draftr-cli.exe` updates:** In-app updates now verify, download, swap, and roll back `draftr-cli.exe` alongside `Draftr.exe` (keeping backward compatibility with v1.16/v1.17 updaters while blocking stripped v1.18+ manifests), with per-generation staging and owner-only private-key ACLs in `draftr-sign`.
+- **Live MCP stdio handshake probe & Integrations polish:** Split **Deep Links** from **Call Auto-Detect**, added a `Browse…` folder picker for Vibe Coding, masked developer paths in previews, and wired **Test MCP Handshake** to run a real bounded 4-second `Draftr.exe mcp` stdio handshake.
+
+### Fixed
+- **8 GB GPU sharing & conflict-free cross-process sync:** Added crash-safe `builtin-llm.lock` VRAM leasing and shared `Local\DraftrSingleInstance` MCP-to-GUI deference so IDE MCP calls never spawn a second `llama-server.exe` on an 8 GB GPU, capped MCP replies at `512 KiB`, preserved unknown future JSON fields across all 7 stores, and hardened 3-way read-modify-write sync for Settings, Meetings, Scratchpad, and Tasks.
+- **Hardened Settings, Models, Deep Links & Indexers:** Pinned immutable SHA-256 verification on Whisper and Built-in LLM downloads, wired all 4 Sound Packs, added `160%` zoom viewport scaling and universal `TextEdit` shortcut guards, gated deep links strictly on opt-in registration (removing browser-triggerable `draftr://dictate/*`), hardened CLI flag parsing and non-dictation filtering, and enforced secret redaction before excerpt truncation plus symlink/DOS-device blocks across Vibe Coding and Toolbox indexers.
+
+[Release v1.18.0](https://github.com/Sczitzo/draftr/releases/tag/v1.18.0)
+
+## [1.12.0] - 2026-12-05
+
+### Added
+- **2-tier Insights cockpit & `7d | 30d | All` window selector:** Opens with 4 high-signal KPIs (`Total Words`, `Dictation Speed`, `Clean Rate`, `Time Saved`) plus a `SYSTEM & ACTIVITY` strip with expandable `All 8 charts`, clickable chart/heatmap/fix drill-downs into **History**, and consistent `7d`, `30d`, and `All` scoping.
+- **One-at-a-time Vocabulary Triage card:** Compact queue inside **Insights → Overview** for reviewing pending post-paste auto-learn corrections and high-signal spoken terms with **Add** (`Y`), **Ignore** (`N`), **Undo** (`Z`), **See uses**, and **Reset N ignored**.
+- **Trust docs & runnable CLI/MCP examples:** Added `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, structured issue/PR templates, and three self-contained PowerShell scripts under `examples/`.
+
+### Fixed
+- **Unified Vocabulary source of truth & background persistence:** Synced `dictionary.json` and `settings.vocab` atomically across Dictate, Insights Triage, CLI, and MCP without clobbering background dictionary hits or auto-learned suggestions, and enforced `>= 4.5:1` WCAG AA badge contrast across all 18 themes.
+
+[Release v1.12.0](https://github.com/Sczitzo/draftr/releases/tag/v1.12.0)
+
+## [1.11.0] - 2026-12-05
+
+### Added
+- **Project-folder context in Prompt Lab:** Attach any local folder via Browse, drag-and-drop, pasted path, recent folders, or `Ctrl+K` so Engineer, Refine, Rebuild, and Check ground prompts in real repository files, commands, and stack conventions.
+- **Privacy-first context preview and 8K fitting:** Nested `.gitignore` filtering, secret-file exclusions, inline secret scrubbing, XML boundary isolation, Write/Check destination labels, and evidence-first Step 2 fitting.
+
+### Changed
+- **Theme-tinted brand mark and collapsed sidebar:** The Draftr icon adapts immediately when switching themes, and collapsing the sidebar centers a clean expand button (including instant toggles under Windows Reduced Motion).
+
+[Release v1.11.0](https://github.com/Sczitzo/draftr/releases/tag/v1.11.0)
+
+## [1.10.2] - 2026-12-05
+
+### Fixed
+- **Zero provider prose in diagnostics logs:** Cloud AI diagnostic entries now record only provider, HTTP status, and Draftr reason codes so provider-quoted draft text never enters `diagnostics-log.txt` or **Copy diagnostics**.
+- **Retry-After HTTP-dates and 503 fast-fail:** Added RFC 9110 HTTP-date `Retry-After` parsing, fail-fast on `503`/`529` waits over 15 seconds, tighter `429` hard-cap matching, and deadline/cancel-checked error-body reads.
+- **Unsaved Step 2 recovery warning:** When a Step 2 checking failure leaves a rewrite open in memory because disk saving failed, the error banner warns you to copy it before closing.
+
+[Release v1.10.2](https://github.com/Sczitzo/draftr/releases/tag/v1.10.2)
+
+## [1.10.1] - 2026-12-05
+
+### Fixed
+- **Clearer spending, quota, and rate-limit errors:** HTTP `429` responses distinguish spending or quota caps from temporary rate limits and show the sanitized first sentence of the provider's explanation.
+- **Fail-fast caps and Gemini `retryDelay` support:** Hard spending caps and waits over 15 seconds fail immediately instead of wasting retries, while short rate limits honor HTTP `Retry-After` and Gemini JSON `retryDelay`.
+- **One-click Recovery and cloud diagnostics:** Prompt Lab error banners include a direct **View recovery** button when a Step 1 draft was saved, and cloud AI failures record sanitized entries in `diagnostics-log.txt`.
+
+[Release v1.10.1](https://github.com/Sczitzo/draftr/releases/tag/v1.10.1)
+
+## [1.10.0] - 2026-12-05
+
+### Added
+- **Unified Voice & AI writing preferences:** Pick a writing context in **Settings → Voice & AI**, inspect live formatting highlights as you switch or hover tones, or expand **Compare all 5 with AI** to test your own text with your local model.
+- **Fine-tune formatting and writing samples:** Customize capitalization, trailing periods, contractions, and filler removal under **Fine-tune**, manage **Writing samples**, toggle **AI rewording** (`Keep words` / `Tighten`), and configure per-app tone rules under **App exceptions**.
+
+[Release v1.10.0](https://github.com/Sczitzo/draftr/releases/tag/v1.10.0)
+
+## [1.9.1] - 2026-12-04
+
+### Added
+- **Lantern style stepper buttons:** Step backward or forward through all seven Lantern voice animations beside the dropdown, with an `X/7` position pill.
+- **Click preview or hover-scroll:** Click the live Lantern preview box to advance, or hover over the preview or picker row and scroll the mouse wheel without jumping the page.
+
+[Release v1.9.1](https://github.com/Sczitzo/draftr/releases/tag/v1.9.1)
+
+## [1.9.0] - 2026-12-04
+
+### Changed
+- **Writing workspace:** Grouped **Rewrite text** and **Prompt Lab** under **Writing** while preserving separate editors, drafts, and model choices.
+- **Writing preferences in Voice & AI:** Moved saved writing samples, formatting, cleanup, and the Dictionary shortcut under **Settings → Voice & AI** (keeping a direct **Dictionary** tab in **Dictation Only**).
+- **Sidebar & Windows icons:** Expanding the sidebar widens a narrow window automatically; added Classic Voice Ring and theme-colored Windows icons in **Appearance**.
+
+[Release v1.9.0](https://github.com/Sczitzo/draftr/releases/tag/v1.9.0)
+
+## [1.8.0] - 2026-12-04
+
+### Added
+- **Dictation tone comparison:** View five preset examples together per writing context and compare generated rewrites of your own sample text using your local model.
+
+[Release v1.8.0](https://github.com/Sczitzo/draftr/releases/tag/v1.8.0)
+
+## [1.7.0] - 2026-12-04
+
+### Added
+- **Inline Transforms editing & editable recipes:** Highlight text in **Rewrite text** and right-click to open the selection editing toolbar; edit built-in and custom recipes in place under **Manage recipes**.
+
+### Fixed
+- **Punctuation around dictation pauses:** Improved handling of thinking pauses that previously split sentences too early.
+
+[Release v1.7.0](https://github.com/Sczitzo/draftr/releases/tag/v1.7.0)
+
+## [1.6.4] - 2026-12-03
+
+### Fixed
+- **Prompt Lab Active models & Target control:** Replaced overlapping header pills with a two-band layout, added an accessible `Auto / Coding / General` segmented control across all 18 themes, and clamped narrow `480 px` header banners.
+
+[Release v1.6.4](https://github.com/Sczitzo/draftr/releases/tag/v1.6.4)
+
+## [1.6.3] - 2026-12-02
+
+### Fixed
+- **Gemini & OpenAI compatibility:** Dedicated Gemini output ceilings (`8K` scoring, `16K` rewriting, `4K` Screen Assistant) and `gpt-4.1` / `o`-series compatibility without HTTP 400 errors.
+
+[Release v1.6.3](https://github.com/Sczitzo/draftr/releases/tag/v1.6.3)
+
+## [1.6.2] - 2026-12-02
+
+### Changed
+- **Settings summary cards:** Centered notched bottom-border titles, active chip values, and pixel-snapped DPI borders across `125%`/`150%` scaling and Compact `2×2` layouts.
+
+[Release v1.6.2](https://github.com/Sczitzo/draftr/releases/tag/v1.6.2)
+
+## [1.6.1] - 2026-12-02
+
+### Added
+- **In-app What's New & signed update summaries:** Offline-first post-update highlights modal (re-openable via Settings or `Ctrl+K`) and signed one-line summaries inside update banners.
+
+[Release v1.6.1](https://github.com/Sczitzo/draftr/releases/tag/v1.6.1)
+
+## [1.6.0] - 2026-12-02
+
+### Added
+- **Dictation Only mode & live voice previews:** Switch between focused dictation and Full Workspace without losing data, preview Windows SAPI / ElevenLabs / Gemini Live voices inline, and inspect `(?)` hover tips.
+
+[Release v1.6.0](https://github.com/Sczitzo/draftr/releases/tag/v1.6.0)
+
+## [1.5.7] - 2026-12-02
+
+### Added
+- **Warm persistent Whisper server & Voice benchmarks:** Keeps a dedicated local `whisper-server` warm on `127.0.0.1` for fast multilingual Whisper dictation, adds side-by-side Voice & AI benchmarks, and deduplicates history app icons into `app-icons.json`.
+
+[Release v1.5.7](https://github.com/Sczitzo/draftr/releases/tag/v1.5.7)
+
+## [1.5.6] - 2026-12-02
+
+### Fixed
+- **Punctuation & stale clipboard recovery:** Improved comma-break accuracy during AI cleanup and automatic reconciliation of untouched pending recovery entries.
+
+[Release v1.5.6](https://github.com/Sczitzo/draftr/releases/tag/v1.5.6)
+
+## [1.5.0] - 2026-12-01 to [1.5.5] - 2026-12-02
+
+- **v1.5.5 (2026-12-02) & v1.5.4 (2026-12-01):** Windows hotfixes.
+- **v1.5.3 (2026-12-01):** Zero-telemetry user-initiated error reporting, crash banner, `diagnostics-log.txt` ring log, and structured GitHub Issue Forms.
+- **v1.5.2 (2026-12-01):** Selectable Lantern voice animations.
+- **v1.5.0 – v1.5.1 (2026-12-01):** Built-in Local AI (`llama-server.exe`), Personalization & Workspace suite (Scratchpad, unified Tasks, Insights, Dictionary & Snippets, Transforms & Style), `draftr-cli.exe`, `Draftr.exe mcp`, and `draftr://` deep links.
+
+## [1.4.0] - 2026-11-30 to [1.4.3] - 2026-12-01
+
+- **v1.4.3 (2026-12-01 checkpoint):** Isolated headless `--speech-worker` child process eliminating NVIDIA OpenGL `nvoglv64.dll` thread-attach memory leaks.
+- **v1.4.2 (2026-11-30):** Studio LED keycap toggles and right-aligned Settings rows.
+- **v1.4.1 (2026-11-30):** Full crate/binary rename to `draftr` / `draftr-sign` and `%APPDATA%\Draftr` storage migration.
+- **v1.4.0 (2026-11-30):** Draftr rebrand, Blueprint architectural theme system (18 WCAG AA themes), and initial `Sczitzo/draftr` release.

@@ -628,11 +628,13 @@ pub(crate) fn copy_if_clipboard_unchanged(text: &str, start: Option<u32>) -> boo
     write_transient_text(text, None).is_some()
 }
 
-pub(crate) fn copy_for_manual_paste(
+pub(crate) fn copy_for_manual_paste_with_html(
     text: &str,
+    html: Option<&str>,
     start: Option<u32>,
     restore_clipboard: bool,
 ) -> bool {
+    let _ = clipboard_recovery_pending();
     let saved = if restore_clipboard {
         snapshot_pasteboard().ok()
     } else {
@@ -643,7 +645,7 @@ pub(crate) fn copy_for_manual_paste(
             return false;
         }
     }
-    let Some(seq) = write_transient_text(text, None) else {
+    let Some(seq) = write_transient_text(text, html) else {
         return false;
     };
     if let Some(snap) = saved {
@@ -652,8 +654,24 @@ pub(crate) fn copy_for_manual_paste(
     true
 }
 
+pub(crate) fn copy_for_manual_paste(
+    text: &str,
+    start: Option<u32>,
+    restore_clipboard: bool,
+) -> bool {
+    copy_for_manual_paste_with_html(text, None, start, restore_clipboard)
+}
+
 pub(crate) fn clipboard_recovery_pending() -> bool {
-    pending_slot().lock().unwrap().is_some()
+    let mut slot = pending_slot().lock().unwrap();
+    let Some((seq, _)) = slot.as_ref() else {
+        return false;
+    };
+    if clipboard_sequence() != Some(*seq) {
+        slot.take();
+        return false;
+    }
+    true
 }
 
 pub(crate) fn delivery_status() -> serde_json::Value {

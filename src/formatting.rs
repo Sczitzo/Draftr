@@ -46,6 +46,15 @@ static NEWLINE_CMD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?P<pre>[ \t,]*)\b(?P<cmd>new\s+(?:paragraph|line))\b(?P<post>[ \t,.]*)")
         .unwrap()
 });
+static DANGLING_PAUSE_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\.[ \t]+((?:about|at|for|from|in|of|on|to|with|without)[ \t]+(?:here|there|this|that|these|those|it|them|me|us|you|him|her))[ \t]*([.!?])?[ \t]*$").unwrap()
+});
+static POSSIBLE_PERIOD_PAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\.[ \t]+(?:a|an|and|the|about|at|but|for|from|in|of|on|or|to|with|without|what|that|whether|if|because|before|after|until|unless|while)[ \t]+\S").unwrap()
+});
+static POSSIBLE_DANGLING_PAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(on|in|to|for|of|with|from|about|into|at|the|an|my|our|your|their|and|or|but)([.?])[ \t]+\S").unwrap()
+});
 static SCRATCH_CMD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?P<sep>(?:\s*[,;—]\s*|\s+--?\s+|\s*[.!?]+\s+|\s+))(?P<cmd>scratch\s+that|delete\s+that)\b(?P<after>[ \t]*(?:[.!?]+|[,;])?[ \t]*)",
@@ -57,6 +66,274 @@ fn words(text: &str) -> Vec<String> {
     WORD.find_iter(text)
         .map(|word| word.as_str().to_lowercase().replace('’', "'"))
         .collect()
+}
+
+/// Join a bare trailing prepositional phrase without guessing where complete sentences end.
+pub(crate) fn join_dangling_pause_phrase(text: &str) -> Option<String> {
+    let (left, phrase, mark) = trailing_pause_phrase(text)?;
+    if matches!(mark, "?" | "!") {
+        return None;
+    }
+    Some(format!("{left} {}{mark}", phrase.to_ascii_lowercase()))
+}
+
+fn is_dangling_pause_match(text: &str, word: &str, punct_start: usize, full_end: usize) -> bool {
+    let Some(left) = pause_period_body(text, punct_start, full_end) else {
+        return false;
+    };
+    let w = word.to_ascii_lowercase();
+    if matches!(
+        w.as_str(),
+        "of" | "with" | "into" | "the" | "an" | "my" | "our" | "your" | "their" | "and" | "or"
+            | "but"
+    ) {
+        return true;
+    }
+    if matches!(w.as_str(), "on" | "in") && !text[punct_start..].starts_with('?') {
+        return false;
+    }
+    let left_sentence = &left[find_sentence_start(left, left.len())..];
+    let left_words: Vec<&str> = WORD.find_iter(left_sentence).map(|m| m.as_str()).collect();
+    if left_words.len() < 3 {
+        return false;
+    }
+    if left_words.iter().take(2).any(|tok| {
+        matches!(
+            tok.to_ascii_lowercase().replace('’', "'").as_str(),
+            "what"
+                | "what's"
+                | "who"
+                | "who's"
+                | "whom"
+                | "whose"
+                | "where"
+                | "where's"
+                | "which"
+                | "how"
+                | "how's"
+        )
+    }) {
+        return false;
+    }
+    if w == "in"
+        && left_words[left_words.len() - 2]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    true
+}
+
+fn has_dangling_pause_before(text: &str, pos: usize) -> bool {
+    POSSIBLE_DANGLING_PAUSE.captures_iter(text).any(|caps| {
+        let (Some(full), Some(word), Some(punct)) = (caps.get(0), caps.get(1), caps.get(2)) else {
+            return false;
+        };
+        punct.end() <= pos
+            && pos < full.end()
+            && is_dangling_pause_match(text, word.as_str(), punct.start(), full.end())
+    })
+}
+
+pub(crate) fn has_possible_period_pause(text: &str) -> bool {
+    if text.contains(['\r', '\n']) {
+        return false;
+    }
+    POSSIBLE_PERIOD_PAUSE
+        .find_iter(text)
+        .any(|split| pause_period_body(text, split.start(), split.end()).is_some())
+        || POSSIBLE_DANGLING_PAUSE.captures_iter(text).any(|caps| {
+            let (Some(full), Some(word), Some(punct)) = (caps.get(0), caps.get(1), caps.get(2))
+            else {
+                return false;
+            };
+            is_dangling_pause_match(text, word.as_str(), punct.start(), full.end())
+        })
+}
+
+pub(crate) fn keeps_short_followup(input: &str, output: &str) -> bool {
+    let Some((_, phrase, mark @ ("?" | "!"))) = trailing_pause_phrase(input) else { return true };
+    trailing_pause_phrase(output).is_some_and(|(_, candidate, ending)| {
+        phrase.eq_ignore_ascii_case(candidate) && mark == ending
+    })
+}
+
+fn trailing_pause_phrase(text: &str) -> Option<(&str, &str, &str)> {
+    if text.contains(['\r', '\n']) {
+        return None;
+    }
+    let captures = DANGLING_PAUSE_PHRASE.captures(text)?;
+    let split = captures.get(0)?;
+    let phrase = captures.get(1)?.as_str();
+    let left = pause_period_body(text, split.start(), split.end())?;
+    if phrase.chars().skip(1).any(char::is_uppercase) {
+        return None;
+    }
+    Some((left, phrase, captures.get(2).map_or("", |mark| mark.as_str())))
+}
+
+fn pause_period_body(text: &str, period: usize, following: usize) -> Option<&str> {
+    let left = &text[..period];
+    let left_sentence = &left[find_sentence_start(left, left.len())..];
+    let mut left_words = WORD.find_iter(left_sentence);
+    left_words.next()?;
+    let last = left_words.last()?;
+    let final_word = last.as_str();
+    if last.end() != left_sentence.len()
+        || final_word.chars().count() < 2
+        || !final_word.chars().all(char::is_alphabetic)
+        || is_short_abbreviation(final_word)
+        || matches!(final_word.to_ascii_lowercase().as_str(), "period" | "stop")
+        || is_inside_quotes_or_backticks(text, period, following)
+        || URL_SPAN.find_iter(left).any(|span| span.end() == left.len())
+        || EMAIL_SPAN.find_iter(left).any(|span| span.end() == left.len())
+        || technical_literal_matches(left).iter().any(|(_, end, _)| *end == left.len())
+    {
+        return None;
+    }
+    Some(left)
+}
+
+fn is_short_abbreviation(word: &str) -> bool {
+    matches!(word.to_ascii_lowercase().as_str(),
+        "etc" | "vs" | "dr" | "mr" | "mrs" | "ms" | "prof" | "inc"
+            | "ltd" | "jr" | "sr" | "st" | "approx" | "dept" | "est" | "fig"
+    )
+}
+
+fn question_mark_anchors(text: &str) -> Vec<(String, usize)> {
+    let mut occurrences = std::collections::HashMap::new();
+    let mut questions = Vec::new();
+    for word in WORD.find_iter(text) {
+        let key = word.as_str().to_lowercase().replace('’', "'");
+        let occurrence = occurrences.entry(key.clone()).or_insert(0);
+        *occurrence += 1;
+        if text[word.end()..].starts_with('?') {
+            questions.push((key, *occurrence));
+        }
+    }
+    questions
+}
+
+// Avoid a second listen for ordinary unpunctuated speech. A direct question
+// followed by a new subject is a candidate, never evidence by itself.
+pub(crate) fn possible_missing_question(left: &str, next: &str) -> bool {
+    if !left.ends_with(char::is_alphabetic)
+        || left.contains(['.', '?', '!', ':', ';', '"', '\n', '`'])
+        || !next.starts_with(char::is_uppercase)
+    {
+        return false;
+    }
+    let mut words = left.split_whitespace();
+    let auxiliary = words.next().unwrap_or_default().to_ascii_lowercase();
+    let subject = words.next().unwrap_or_default().to_ascii_lowercase();
+    let pronoun = |word: &str| matches!(word, "i" | "we" | "you" | "he" | "she" | "they" | "it");
+    matches!(auxiliary.as_str(), "do" | "does" | "did" | "can" | "could" | "will" | "would"
+        | "should" | "have" | "has" | "is" | "are" | "was" | "were")
+        && pronoun(&subject)
+        && words.next().is_some()
+        && pronoun(&next.split_whitespace().next().unwrap_or_default().to_ascii_lowercase())
+}
+
+pub(crate) fn clipped_question_context(left: &str, next: &str, context: &str) -> bool {
+    if !left.ends_with('?') || context.contains(['.', '?', '!', ',']) {
+        return false;
+    }
+    let heard = words(context);
+    let start = words(left);
+    let rest = words(next);
+    heard.len() >= start.len() + 2
+        && heard.len() < start.len() + rest.len()
+        && heard.starts_with(&start)
+        && rest.starts_with(&heard[start.len()..])
+}
+
+/// Move or restore a question mark only when overlapping speech confirms where it belongs.
+pub(crate) fn repair_question_pause(left: &mut String, continuation: &mut [String], context: &str) -> Option<()> {
+    let left_body = left.strip_suffix('?').unwrap_or(left);
+    let right = continuation.join(" ");
+    let left_words: Vec<_> = WORD.find_iter(left_body).collect();
+    let right_words: Vec<_> = WORD.find_iter(&right).collect();
+    let spoken: Vec<_> = WORD.find_iter(context).collect();
+    let anchor = left_words.get(left_words.len().checked_sub(3)?..)?;
+    let first = right_words.first()?;
+    if anchor.last()?.end() != left_body.len() || first.start() != 0 || right_words.len() < 2
+        || URL_SPAN.find_iter(left_body).any(|span| span.end() == left_body.len())
+        || technical_literal_matches(left_body).iter().any(|(_, end, _)| *end == left_body.len())
+    {
+        return None;
+    }
+    let same_word = |a: &regex::Match<'_>, b: &regex::Match<'_>| {
+        a.as_str().to_lowercase() == b.as_str().to_lowercase()
+    };
+    let mut matches = spoken.windows(anchor.len() + 2).enumerate().filter(|(_, words)| {
+        words.iter().zip(anchor.iter().chain(&right_words[..2])).all(|(a, b)| same_word(a, b))
+    });
+    let (start, words) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let first_heard = words[anchor.len()];
+    let separator = context[words[anchor.len() - 1].end()..first_heard.start()].trim();
+    if !left.ends_with('?') {
+        if separator != "?"
+            || start + anchor.len() != left_words.len()
+            || !spoken.iter().zip(&left_words).all(|(a, b)| same_word(a, b))
+            || SENTENCE_END.is_match(&context[..words[anchor.len() - 1].end()])
+        {
+            return None;
+        }
+        left.push('?');
+        return Some(());
+    }
+    if !matches!(separator, "" | ",") {
+        return None;
+    }
+    let aligned: Vec<_> = right_words.iter().zip(&spoken[start + anchor.len()..])
+        .take_while(|(original, heard)| same_word(original, heard))
+        .collect();
+    let (end, heard_end) = aligned.iter().copied()
+        .find(|(_, heard)| context[heard.end()..].starts_with('?'))?;
+    if end.end() == first.end()
+        || SENTENCE_END.is_match(&context[first_heard.start()..heard_end.end()])
+        || SENTENCE_END.is_match(&right[..end.end()])
+    {
+        return None;
+    }
+    let ending = &right[end.end()..];
+    let old_mark_len = match ending.strip_prefix(['.', '?']) {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => 1,
+        None if ending.is_empty() => 0,
+        _ => return None,
+    };
+    let mut offset = 0;
+    for piece in continuation {
+        let next = offset + piece.len() + 1;
+        if (offset..next).contains(&end.end()) {
+            let at = end.end() - offset;
+            piece.replace_range(at..at + old_mark_len, "?");
+        }
+        if let Some((original, heard)) = aligned.iter().find(|(original, _)| {
+            original.start() == offset && offset < end.end()
+        }) {
+            piece.replace_range(..original.as_str().len(), heard.as_str());
+        }
+        offset = next;
+    }
+    left.pop();
+    left.push_str(separator);
+    Some(())
+}
+
+pub(crate) fn keep_repaired_question_marks(input: &str, cleaned: String) -> Result<String, String> {
+    if input.matches('?').count() != cleaned.matches('?').count()
+        || question_mark_anchors(input) != question_mark_anchors(&cleaned)
+    {
+        return Err("Cleanup changed the resolved question punctuation".into());
+    }
+    Ok(cleaned)
 }
 
 fn tokens<'a>(pattern: &'static Regex, text: &'a str) -> impl Iterator<Item = &'a str> {
@@ -250,6 +527,51 @@ fn without_comma_fillers(raw: &str) -> String {
     result
 }
 
+fn is_possessive_s_pair(a: &str, b: &str) -> bool {
+    let check = |plain: &str, poss: &str| {
+        plain.len() >= 3
+            && poss.len() == plain.len() + 1
+            && plain.ends_with('s')
+            && poss.ends_with("'s")
+            && &poss[..poss.len() - 2] == &plain[..plain.len() - 1]
+            && !matches!(
+                plain,
+                "its"
+                    | "hes"
+                    | "shes"
+                    | "thats"
+                    | "whats"
+                    | "whos"
+                    | "wheres"
+                    | "hows"
+                    | "heres"
+                    | "theres"
+                    | "lets"
+                    | "ours"
+                    | "yours"
+                    | "theirs"
+                    | "hers"
+            )
+    };
+    check(a, b) || check(b, a)
+}
+
+fn words_match_loose(a: &str, b: &str) -> bool {
+    a == b || is_possessive_s_pair(a, b)
+}
+
+fn operator_contexts_match(a: &[(Vec<String>, &str)], b: &[(Vec<String>, &str)]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|((aw, aop), (bw, bop))| {
+            aop == bop
+                && aw.len() == bw.len()
+                && aw
+                    .iter()
+                    .zip(bw.iter())
+                    .all(|(x, y)| words_match_loose(x, y))
+        })
+}
+
 fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
     let before = words(raw);
     let after = words(cleaned);
@@ -274,8 +596,12 @@ fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
     let names = tokens(&NAME, raw).filter(|name| !NAMED_FILLER.is_match(name));
     for term in names.chain(vocab_entries.iter().map(String::as_str)) {
         let terms = words(term);
-        let count =
-            |in_words: &[String], word: &str| in_words.iter().filter(|v| *v == word).count();
+        let count = |in_words: &[String], word: &str| {
+            in_words
+                .iter()
+                .filter(|v| words_match_loose(v, word))
+                .count()
+        };
         if terms
             .iter()
             .all(|word| count(&before, word) >= count(&terms, word))
@@ -287,8 +613,16 @@ fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
         }
     }
     let check = |source: &[String]| {
-        ordered_words(source) == ordered_words(&after)
-            && after.iter().all(|word| source.contains(word))
+        let src_ord = ordered_words(source);
+        let aft_ord = ordered_words(&after);
+        src_ord.len() == aft_ord.len()
+            && src_ord
+                .iter()
+                .zip(aft_ord.iter())
+                .all(|(a, b)| words_match_loose(a, b))
+            && after
+                .iter()
+                .all(|word| source.iter().any(|s| words_match_loose(s, word)))
     };
     check(&before) || check(&words(&without_comma_fillers(raw)))
 }
@@ -464,7 +798,7 @@ fn strip_lists(lines: &mut [String]) {
     }
 }
 
-fn has_whole_word_boundaries(text: &str, start: usize, end: usize) -> bool {
+pub(crate) fn has_whole_word_boundaries(text: &str, start: usize, end: usize) -> bool {
     let matched = &text[start..end];
     let Some(first) = matched.chars().next() else {
         return false;
@@ -535,7 +869,23 @@ fn build_exact_vocab_pattern(term: &str) -> String {
     format!("(?i){}", pieces.join(r"[ \t]+"))
 }
 
-fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
+fn starts_sentence_at(text: &str, start: usize) -> bool {
+    let prefix = text[..start].trim_end_matches(|c: char| {
+        matches!(c, ' ' | '\t') || matches!(c, '"' | '“' | '\'' | '‘' | '(' | '[')
+    });
+    prefix.is_empty() || prefix.ends_with(['.', '!', '?', '\n', '\r'])
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
+    apply_vocab_postpass_with_exclusions(text, vocabulary, &[])
+}
+
+pub(crate) fn apply_vocab_postpass_with_exclusions(
+    text: &str,
+    vocabulary: &str,
+    excluded_lowercase_targets: &[String],
+) -> (String, u32) {
     if text.is_empty() || text.len() > 2_000_000 || vocabulary.trim().is_empty() {
         return (text.to_owned(), 0);
     }
@@ -543,12 +893,24 @@ fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
     if raw_entries.is_empty() {
         return (text.to_owned(), 0);
     }
+    let excluded: std::collections::HashSet<String> = excluded_lowercase_targets
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut entries: Vec<String> = Vec::with_capacity(raw_entries.len());
     let mut seen = std::collections::HashSet::new();
     for entry in raw_entries {
-        if seen.insert(entry.to_lowercase()) {
+        let lower = entry.trim().to_lowercase();
+        if excluded.contains(&lower) {
+            continue;
+        }
+        if seen.insert(lower) {
             entries.push(entry);
         }
+    }
+    if entries.is_empty() {
+        return (text.to_owned(), 0);
     }
 
     let mut backtick_ranges = inline_code_full_ranges(text);
@@ -649,10 +1011,20 @@ fn apply_vocab_postpass(text: &str, vocabulary: &str) -> (String, u32) {
     let mut count = 0u32;
     for (s, e, repl) in chosen {
         out.push_str(&text[pos..s]);
-        if &text[s..e] != repl {
+        let matched = &text[s..e];
+        let effective_repl: std::borrow::Cow<'_, str> = if starts_sentence_at(text, s)
+            && matched.chars().next().is_some_and(char::is_uppercase)
+            && repl.chars().next().is_some_and(char::is_lowercase)
+            && !repl.chars().skip(1).any(char::is_uppercase)
+        {
+            std::borrow::Cow::Owned(capitalize_leading_word(repl))
+        } else {
+            std::borrow::Cow::Borrowed(repl)
+        };
+        if matched != effective_repl.as_ref() {
             count = count.saturating_add(1);
         }
-        out.push_str(repl);
+        out.push_str(effective_repl.as_ref());
         pos = e;
     }
     out.push_str(&text[pos..]);
@@ -1190,17 +1562,22 @@ fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
         .collect::<Vec<_>>()
         .join("\n");
     let context = operator_context(&content);
-    if operator_context(raw) != context && operator_context(&without_comma_fillers(raw)) != context
+    if !operator_contexts_match(&operator_context(raw), &context)
+        && !operator_contexts_match(&operator_context(&without_comma_fillers(raw)), &context)
     {
         return false;
     }
-    if ARROW.is_match(raw)
-        && !ARROW
-            .split(raw)
-            .map(words)
-            .eq(ARROW.split(&content).map(words))
-    {
-        return false;
+    if ARROW.is_match(raw) {
+        let raw_segs: Vec<Vec<String>> = ARROW.split(raw).map(words).collect();
+        let cnt_segs: Vec<Vec<String>> = ARROW.split(&content).map(words).collect();
+        if raw_segs.len() != cnt_segs.len()
+            || !raw_segs.iter().zip(cnt_segs.iter()).all(|(r, c)| {
+                r.len() == c.len()
+                    && r.iter().zip(c.iter()).all(|(a, b)| words_match_loose(a, b))
+            })
+        {
+            return false;
+        }
     }
     let final_code = inline_code(formatted);
     inline_code(raw)
@@ -1212,7 +1589,7 @@ fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
         && same_words(raw, &content, vocabulary)
 }
 
-pub fn is_safe(raw: &str, formatted: &str, vocabulary: &str) -> bool {
+pub(crate) fn is_safe(raw: &str, formatted: &str, vocabulary: &str) -> bool {
     if vocabulary.trim().is_empty() {
         return is_safe_strict(raw, formatted, "");
     }
@@ -1355,7 +1732,7 @@ fn is_ordered_subsequence(needle: &[String], haystack: &[String]) -> bool {
     let mut ai = 0usize;
     let mut bi = 0usize;
     while ai < needle.len() && bi < haystack.len() {
-        if needle[ai] == haystack[bi] {
+        if words_match_loose(&needle[ai], &haystack[bi]) {
             ai += 1;
             bi += 1;
             continue;
@@ -1468,7 +1845,12 @@ fn operator_segments_match_tighten(source: &str, content: &str) -> bool {
             && !(is_sentence_exclamation_at(source, src_ops[i].0, src_ops[i].1, src_ops[i].2)
                 && is_sentence_exclamation_at(content, cnt_ops[i].0, cnt_ops[i].1, cnt_ops[i].2))
         {
-            if c.last() != s.last() {
+            if c.last() != s.last()
+                && !c
+                    .last()
+                    .zip(s.last())
+                    .is_some_and(|(cl, sl)| words_match_loose(cl, sl))
+            {
                 return false;
             }
         }
@@ -1488,7 +1870,12 @@ fn operator_segments_match_tighten(source: &str, content: &str) -> bool {
                 if !s_trimmed_empty && c.is_empty() {
                     return false;
                 }
-            } else if c.first() != s.first() {
+            } else if c.first() != s.first()
+                && !c
+                    .first()
+                    .zip(s.first())
+                    .is_some_and(|(cf, sf)| words_match_loose(cf, sf))
+            {
                 return false;
             }
         }
@@ -1496,7 +1883,7 @@ fn operator_segments_match_tighten(source: &str, content: &str) -> bool {
     true
 }
 
-fn is_tighten_filler(w: &str) -> bool {
+pub(crate) fn is_tighten_filler(w: &str) -> bool {
     is_vocal_filler_word(w)
         || matches!(
             w,
@@ -1693,7 +2080,7 @@ fn align_subsequence_with_positions(
     if !reverse {
         let (mut ai, mut bi) = (0usize, 0usize);
         while ai < needle.len() && bi < haystack.len() {
-            if needle[ai] == haystack[bi] {
+            if words_match_loose(&needle[ai], &haystack[bi]) {
                 mapped[bi] = Some(ai);
                 ai += 1;
                 bi += 1;
@@ -1719,7 +2106,7 @@ fn align_subsequence_with_positions(
 
     let (mut ai, mut bi) = (needle.len(), haystack.len());
     while ai > 0 && bi > 0 {
-        if needle[ai - 1] == haystack[bi - 1] {
+        if words_match_loose(&needle[ai - 1], &haystack[bi - 1]) {
             mapped[bi - 1] = Some(ai - 1);
             ai -= 1;
             bi -= 1;
@@ -2010,7 +2397,13 @@ fn tighten_preserves_negations(
         .filter(|w| is_negative_word(w))
         .collect();
     if before_negs == after_negs {
-        return true;
+        // An unchanged "not" can still switch to a different action.
+        fn targets(words: &[String]) -> impl Iterator<Item = Option<&str>> {
+            words.iter().enumerate().filter(|(_, w)| is_negative_word(w)).map(|(i, _)| {
+                words[i + 1..].iter().map(String::as_str).find(|w| !is_tighten_filler(w))
+            })
+        }
+        return before_negs.is_empty() || targets(before_exp).eq(targets(after_exp));
     }
     if after_negs.is_empty() || after_negs.len() > before_negs.len() {
         return false;
@@ -2049,6 +2442,433 @@ fn tighten_preserves_negations(
             )
         })
     })
+}
+
+fn is_tighten_grammar_glue(w: &str, allow_repositioned_any: bool) -> bool {
+    match w {
+        "a" | "an" | "the" | "of" | "which" => true,
+        "any" => allow_repositioned_any,
+        _ => false,
+    }
+}
+
+fn align_tighten_with_glue(
+    before_exp: &[String],
+    after_exp: &[String],
+    max_glue: usize,
+) -> Option<Vec<bool>> {
+    #[derive(Clone, Copy)]
+    enum Step {
+        Unset,
+        Match {
+            prev_ai: usize,
+            prev_g: usize,
+            b_start: usize,
+            b_len: usize,
+        },
+        Glue {
+            prev_ai: usize,
+            prev_g: usize,
+        },
+    }
+
+    let n = after_exp.len();
+    let m = before_exp.len();
+    if n == 0 || m == 0 {
+        return None;
+    }
+
+    let allow_repositioned_any = before_exp.iter().filter(|b| b.as_str() == "any").count()
+        >= after_exp.iter().filter(|a| a.as_str() == "any").count();
+
+    let cols = max_glue + 1;
+    let mut dp = vec![usize::MAX; (n + 1) * cols];
+    let mut prev = vec![Step::Unset; (n + 1) * cols];
+    dp[0] = 0;
+
+    for ai in 0..n {
+        for g in 0..=max_glue {
+            let bi = dp[ai * cols + g];
+            if bi == usize::MAX {
+                continue;
+            }
+            if let Some(rel) = before_exp[bi..]
+                .iter()
+                .position(|b| words_match_loose(b, &after_exp[ai]))
+            {
+                let j = bi + rel;
+                let idx = (ai + 1) * cols + g;
+                if j + 1 < dp[idx] {
+                    dp[idx] = j + 1;
+                    prev[idx] = Step::Match {
+                        prev_ai: ai,
+                        prev_g: g,
+                        b_start: j,
+                        b_len: 1,
+                    };
+                }
+            }
+            if bi + 1 < m {
+                if let Some(rel) = before_exp[bi..]
+                    .windows(2)
+                    .position(|pair| matches_compound_pair(&after_exp[ai], &pair[0], &pair[1]))
+                {
+                    let j = bi + rel;
+                    let idx = (ai + 1) * cols + g;
+                    if j + 2 < dp[idx] {
+                        dp[idx] = j + 2;
+                        prev[idx] = Step::Match {
+                            prev_ai: ai,
+                            prev_g: g,
+                            b_start: j,
+                            b_len: 2,
+                        };
+                    }
+                }
+            }
+            if ai + 1 < n {
+                if let Some(rel) = before_exp[bi..]
+                    .iter()
+                    .position(|b| matches_compound_pair(b, &after_exp[ai], &after_exp[ai + 1]))
+                {
+                    let j = bi + rel;
+                    let idx = (ai + 2) * cols + g;
+                    if j + 1 < dp[idx] {
+                        dp[idx] = j + 1;
+                        prev[idx] = Step::Match {
+                            prev_ai: ai,
+                            prev_g: g,
+                            b_start: j,
+                            b_len: 1,
+                        };
+                    }
+                }
+            }
+            if g < max_glue
+                && !before_exp
+                    .get(bi)
+                    .is_some_and(|b| words_match_loose(b, &after_exp[ai]))
+                && is_tighten_grammar_glue(&after_exp[ai], allow_repositioned_any)
+            {
+                let idx = (ai + 1) * cols + (g + 1);
+                if bi < dp[idx] {
+                    dp[idx] = bi;
+                    prev[idx] = Step::Glue {
+                        prev_ai: ai,
+                        prev_g: g,
+                    };
+                }
+            }
+        }
+    }
+
+    for start_g in 0..=max_glue {
+        if dp[n * cols + start_g] > m {
+            continue;
+        }
+        let mut kept = vec![false; m];
+        let mut glue_steps: Vec<(usize, usize)> = Vec::new();
+        let (mut cur_ai, mut cur_g) = (n, start_g);
+        let mut next_match_start: Option<usize> = None;
+        let mut valid = true;
+        while cur_ai > 0 {
+            match prev[cur_ai * cols + cur_g] {
+                Step::Match {
+                    prev_ai,
+                    prev_g,
+                    b_start,
+                    b_len,
+                } => {
+                    for offset in 0..b_len {
+                        kept[b_start + offset] = true;
+                    }
+                    next_match_start = Some(b_start);
+                    cur_ai = prev_ai;
+                    cur_g = prev_g;
+                }
+                Step::Glue { prev_ai, prev_g } => {
+                    let seam_bi = dp[prev_ai * cols + prev_g];
+                    let Some(next_b) = next_match_start else {
+                        valid = false;
+                        break;
+                    };
+                    if seam_bi != next_b {
+                        valid = false;
+                        break;
+                    }
+                    glue_steps.push((prev_ai, seam_bi));
+                    cur_ai = prev_ai;
+                    cur_g = prev_g;
+                }
+                Step::Unset => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid || !kept.iter().any(|&k| k) {
+            continue;
+        }
+        let any_ok = glue_steps.into_iter().all(|(glue_ai, seam_bi)| {
+            if after_exp[glue_ai] != "any" {
+                return true;
+            }
+            seam_bi > 0
+                && (0..seam_bi).rev().any(|j| {
+                    !kept[j]
+                        && before_exp[j] == "any"
+                        && seam_bi - j <= 12
+                        && !before_exp[j + 1..seam_bi]
+                            .iter()
+                            .any(|w| is_negative_word(w))
+                })
+        });
+        if any_ok {
+            return Some(kept);
+        }
+    }
+    None
+}
+
+fn dropped_span_bounds(before_kept: &[bool], idx: usize) -> (usize, usize) {
+    let mut start = idx;
+    while start > 0 && !before_kept[start - 1] {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < before_kept.len() && !before_kept[end] {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn count_distinct_words(
+    word_starts: &[usize],
+    before_exp: &[String],
+    start: usize,
+    end: usize,
+    skip_fillers: bool,
+) -> usize {
+    let mut count = 0usize;
+    let mut last_pos = None;
+    for i in start..end {
+        if skip_fillers && is_tighten_filler(&before_exp[i]) {
+            continue;
+        }
+        let pos = word_starts[i];
+        if last_pos != Some(pos) {
+            count += 1;
+            last_pos = Some(pos);
+        }
+    }
+    count
+}
+
+fn is_roman_numeral_prefix(word: &str) -> bool {
+    matches!(
+        word,
+        "part"
+            | "chapter"
+            | "section"
+            | "phase"
+            | "step"
+            | "tier"
+            | "stage"
+            | "type"
+            | "grade"
+            | "level"
+            | "version"
+            | "act"
+            | "book"
+            | "volume"
+            | "figure"
+            | "appendix"
+    )
+}
+
+fn has_declarative_sentence_end(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    for (idx, ch) in slice.char_indices() {
+        if ch == '.' || ch == '!' {
+            if ch == '.' {
+                let prev_is_dot = idx > 0 && bytes[idx - 1] == b'.';
+                let next_is_dot = bytes.get(idx + 1) == Some(&b'.');
+                if prev_is_dot || next_is_dot {
+                    continue;
+                }
+            }
+            let after = slice[idx + 1..].trim_start_matches(['"', '\'', '”', '’', ')', ']']);
+            if after.is_empty() || after.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+                if ch == '!' {
+                    return true;
+                }
+                let before_dot = slice[..idx]
+                    .rsplit(|c: char| c.is_whitespace())
+                    .next()
+                    .unwrap_or("");
+                let is_abbrev = matches!(
+                    before_dot.to_ascii_lowercase().as_str(),
+                    "dr" | "mr" | "ms" | "mrs" | "a.m" | "p.m"
+                );
+                if !is_abbrev {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn allows_stumble_retention_floor(
+    src: &str,
+    before_exp: &[String],
+    before_kept: &[bool],
+    word_starts: &[usize],
+) -> bool {
+    if word_starts.len() != before_exp.len() || before_kept.len() != before_exp.len() {
+        return false;
+    }
+    let mut has_stumble_signal = false;
+    let mut i = 0usize;
+    while i < before_kept.len() {
+        if before_kept[i] {
+            i += 1;
+            continue;
+        }
+        let gap_start = i;
+        while i < before_kept.len() && !before_kept[i] {
+            if is_vocal_filler_word(&before_exp[i])
+                || matches!(before_exp[i].as_str(), "oh" | "wait" | "hold")
+            {
+                has_stumble_signal = true;
+            }
+            i += 1;
+        }
+        let start_byte = word_starts[gap_start];
+        let end_byte = if i < word_starts.len() {
+            word_starts[i]
+        } else {
+            src.len()
+        };
+        let span = &src[start_byte..end_byte];
+        if has_declarative_sentence_end(span) {
+            return false;
+        }
+        if span.contains('—')
+            || span.contains('–')
+            || span.contains("--")
+            || span.contains("...")
+            || span.contains('…')
+            || span.contains('?')
+            || has_dangling_pause_before(src, start_byte)
+        {
+            has_stumble_signal = true;
+        }
+    }
+    has_stumble_signal
+}
+
+fn before_word_starts(src: &str, expected_len: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(expected_len);
+    for m in WORD.find_iter(src) {
+        let token = m.as_str().to_lowercase().replace('’', "'");
+        let expanded = expand_contractions(&[token]);
+        for _ in 0..expanded.len() {
+            out.push(m.start());
+        }
+    }
+    if out.len() != expected_len {
+        return Vec::new();
+    }
+    out
+}
+
+fn content_ending_preserved(
+    before_content_words: &[&String],
+    after_content_words: &[&String],
+) -> bool {
+    let (Some(b_last), Some(a_last)) = (before_content_words.last(), after_content_words.last())
+    else {
+        return false;
+    };
+    if *b_last == *a_last {
+        return true;
+    }
+    if let Some((b1, b2)) = before_content_words
+        .len()
+        .checked_sub(2)
+        .map(|i| (before_content_words[i], before_content_words[i + 1]))
+    {
+        if matches_compound_pair(a_last, b1, b2) {
+            return true;
+        }
+    }
+    if let Some((a1, a2)) = after_content_words
+        .len()
+        .checked_sub(2)
+        .map(|i| (after_content_words[i], after_content_words[i + 1]))
+    {
+        if matches_compound_pair(b_last, a1, a2) {
+            return true;
+        }
+    }
+    false
+}
+
+// Keep question endings in order, while allowing an abandoned opener
+// ("Did you? Did you ...?") to be folded into the finished question.
+fn preserves_question_endings(src: &str, content: &str) -> bool {
+    if !src.contains('?') {
+        return true;
+    }
+    let mut endings = question_mark_anchors(content).into_iter();
+    let mut rest = src;
+    while let Some((part, tail)) = rest.split_once('?') {
+        rest = tail.trim_start_matches('?').trim_start();
+        let offset = src.len() - tail.len() - 1 - part.len();
+        let part = part.trim_end();
+        if part.is_empty()
+            || (part.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("hold on, "))
+                && rest.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("oh yeah,")))
+            || (rest.get(..part.len()).is_some_and(|s| s.eq_ignore_ascii_case(part))
+                && rest[part.len()..].starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        // A pause can split one question into two. Do not consume the
+        // real ending while checking a dangling preposition.
+        let next_start = src.len() - rest.len();
+        let next_word_end = next_start + rest.split_whitespace().next().map_or(0, str::len);
+        if rest.contains('?')
+            && has_dangling_pause_before(&src[offset..next_word_end], next_start - offset)
+        {
+            continue;
+        }
+        let Some(last) = WORD.find_iter(part).last() else { return false };
+        let word = last.as_str().to_lowercase().replace('’', "'");
+        if !endings.any(|(w, _)| w == word) {
+            return false;
+        }
+    }
+    true
+}
+
+// A deletion can be a perfectly ordered subsequence yet change a request
+// into an order, or a suggestion into a statement. Speech may omit the '?'.
+fn preserves_requests(before: &[String], after: &[String]) -> bool {
+    fn cues(words: &[String]) -> Vec<(&str, &str)> {
+        let mut result = Vec::new();
+        for pair in words.windows(2) {
+            let cue = (pair[0].as_str(), pair[1].as_str());
+            if matches!(cue, ("can" | "could" | "would" | "will" | "should", "you" | "we")
+                | ("what", "if" | "about") | ("how", "about"))
+            {
+                result.push(cue);
+            }
+        }
+        result
+    }
+    cues(before) == cues(after)
 }
 
 fn is_safe_tighten(
@@ -2148,13 +2968,44 @@ fn is_safe_tighten(
     let (before_exp, from_contraction) = expand_contractions_with_origin(&before);
     let after_exp = expand_contractions(&after);
 
-    if !tighten_preserves_negations(src, &before_exp, &after_exp, &from_contraction) {
+    if (src.contains('?') && before == after && question_mark_anchors(src) != question_mark_anchors(&content))
+        || !preserves_question_endings(src, &content)
+        || !preserves_requests(&before_exp, &after_exp)
+        || !tighten_preserves_negations(src, &before_exp, &after_exp, &from_contraction)
+    {
         return false;
     }
 
-    // Preserve proper names (skipping fillers and non-content words; mid-sentence "Will"/"May" stay protected) and configured vocab.
+    // Align after_exp against before_exp early (strict subsequence, or up to 2 structural glue
+    // words when tightened by >= 2 words) so sentence-start false-start checks can inspect kept tokens.
+    let tightened_by_two_plus = after_exp.len() + 2 <= before_exp.len();
+    let before_kept: Vec<bool> =
+        if let Some(mapped) = align_subsequence_with_positions(&after_exp, &before_exp, false) {
+            mapped.into_iter().map(|slot| slot.is_some()).collect()
+        } else if tightened_by_two_plus {
+            let Some(kept) = align_tighten_with_glue(&before_exp, &after_exp, 2) else {
+                return false;
+            };
+            kept
+        } else {
+            return false;
+        };
+
+    let word_starts = if tightened_by_two_plus {
+        before_word_starts(src, before_exp.len())
+    } else {
+        Vec::new()
+    };
+
+    // Preserve proper names (skipping fillers, non-content words, and multi-word sentence-start
+    // false starts; mid-sentence "Will"/"May" stay protected) and configured vocab.
     let vocab_entries = crate::storage::vocab_words(vocabulary);
-    let count = |in_words: &[String], word: &str| in_words.iter().filter(|v| *v == word).count();
+    let count = |in_words: &[String], word: &str| {
+        in_words
+            .iter()
+            .filter(|v| words_match_loose(v, word))
+            .count()
+    };
     for m in NAME.find_iter(src) {
         let name = m.as_str();
         let lower = name.to_lowercase();
@@ -2167,9 +3018,90 @@ fn is_safe_tighten(
                 .trim()
                 .is_empty();
         if is_non_content_word(name)
+            && lower != "i"
             && (at_sent_start || (has_lowercase && !matches!(lower.as_str(), "will" | "may")))
         {
             continue;
+        }
+        if lower == "i" && tightened_by_two_plus {
+            if let Some(idx) = word_starts.iter().position(|&pos| pos == m.start()) {
+                if !before_kept[idx]
+                    && (idx == 0 || !is_roman_numeral_prefix(&before_exp[idx - 1]))
+                {
+                    let (gap_start, gap_end) = dropped_span_bounds(&before_kept, idx);
+                    let is_subordinate_opener = matches!(
+                        before_exp[gap_start].as_str(),
+                        "if" | "when"
+                            | "unless"
+                            | "until"
+                            | "before"
+                            | "after"
+                            | "while"
+                            | "because"
+                            | "since"
+                            | "although"
+                            | "though"
+                    );
+                    let next_kept_byte = if gap_end < word_starts.len() {
+                        word_starts[gap_end]
+                    } else {
+                        src.len()
+                    };
+                    let gap_slice = &src[word_starts[gap_start]..next_kept_byte];
+                    if !is_subordinate_opener
+                        && !has_declarative_sentence_end(gap_slice)
+                        && count_distinct_words(&word_starts, &before_exp, gap_start, gap_end, true)
+                            >= 3
+                    {
+                        continue;
+                    }
+                }
+            }
+        }
+        if at_sent_start
+            && has_lowercase
+            && tightened_by_two_plus
+            && !vocab_entries.iter().any(|v| v.eq_ignore_ascii_case(name))
+        {
+            if let Some(idx) = word_starts.iter().position(|&pos| pos == m.start()) {
+                if !before_kept[idx] {
+                    let (_, gap_end) = dropped_span_bounds(&before_kept, idx);
+                    let non_filler_dropped =
+                        count_distinct_words(&word_starts, &before_exp, idx, gap_end, true);
+                    if non_filler_dropped >= 2 {
+                        let next_kept_byte = if gap_end < word_starts.len() {
+                            word_starts[gap_end]
+                        } else {
+                            src.len()
+                        };
+                        let span_text = &src[m.start()..next_kept_byte];
+                        let no_sentence_end = !has_declarative_sentence_end(span_text);
+                        let has_interrupted_dash_or_ellipsis = no_sentence_end
+                            && (span_text.contains('—')
+                                || span_text.contains('–')
+                                || span_text.contains("--")
+                                || span_text.contains("...")
+                                || span_text.contains('…'));
+                        let has_rhetorical_q_opener = no_sentence_end
+                            && non_filler_dropped >= 4
+                            && span_text.contains('?')
+                            && matches!(
+                                lower.as_str(),
+                                "hold" | "hang" | "guess" | "wonder" | "check" | "look"
+                            );
+                        let has_dangling_q_or_long_restart = no_sentence_end
+                            && has_dangling_pause_before(src, m.start())
+                            && (non_filler_dropped >= 3
+                                || src[..m.start()].trim_end().ends_with('?'));
+                        if has_interrupted_dash_or_ellipsis
+                            || has_dangling_q_or_long_restart
+                            || has_rhetorical_q_opener
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         let terms = expand_contractions(&words(name));
         if terms
@@ -2195,23 +3127,29 @@ fn is_safe_tighten(
         }
     }
 
-    // Strict ordered-subsequence condensation (zero invented words, preserves order).
-    if !is_ordered_subsequence(&after_exp, &before_exp) {
-        return false;
-    }
-
-    // Compute >= 55% content-word retention after removing fillers/hedges and multi-word stutters.
+    // Compute >= 55% content-word retention (or >= 40% when >= 6 content words and the ending
+    // content thought survives) after removing fillers/hedges and multi-word stutters.
     let before_base = dedup_stutters(&strip_tighten_fillers(&before_exp));
-    let before_content = before_base
+    let before_content_words: Vec<&String> = before_base
         .iter()
         .filter(|w| is_tighten_content_word(w))
-        .count();
+        .collect();
+    let before_content = before_content_words.len();
     if before_content > 0 {
-        let after_content = after_exp
+        let after_content_words: Vec<&String> = after_exp
             .iter()
             .filter(|w| is_tighten_content_word(w))
-            .count();
-        if after_content * 100 < before_content * 55 {
+            .collect();
+        let after_content = after_content_words.len();
+        let min_retention_pct = if before_content >= 6
+            && content_ending_preserved(&before_content_words, &after_content_words)
+            && allows_stumble_retention_floor(src, &before_exp, &before_kept, &word_starts)
+        {
+            40
+        } else {
+            55
+        };
+        if after_content * 100 < before_content * min_retention_pct {
             return false;
         }
     } else if !before_base.is_empty() {
@@ -2237,13 +3175,25 @@ fn is_safe_tighten(
     true
 }
 
-pub fn is_safe_for_style(
+fn is_safe_for_style(
     raw: &str,
     formatted: &str,
     vocabulary: &str,
     style: crate::storage::Style,
     preserved_triggers: &[&str],
 ) -> bool {
+    // Repeated spoken digits can be significant even when the identifier
+    // cannot be compacted. Neither style may treat them as ordinary stutters.
+    static DIGIT_RUN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:zero|one|two|three|four|five|six|seven|eight|nine)",
+            r"(?:,?[ \t]+(?:zero|one|two|three|four|five|six|seven|eight|nine))+\b"
+        )).unwrap()
+    });
+    let digits = |m: regex::Match<'_>| parse_spoken_frac_digits(&m.as_str().replace(',', ""));
+    if !DIGIT_RUN.find_iter(raw).map(digits).eq(DIGIT_RUN.find_iter(formatted).map(digits)) {
+        return false;
+    }
     match style {
         crate::storage::Style::Clean => {
             is_safe(raw, formatted, vocabulary)
@@ -2438,7 +3388,7 @@ fn split_list_body(body: &str, numbered: bool) -> (&str, &str, &str) {
     (body, "", "")
 }
 
-pub fn spoken_list(raw: &str, vocabulary: &str) -> Option<String> {
+pub(crate) fn spoken_list(raw: &str, vocabulary: &str) -> Option<String> {
     // shortcut: handles explicit lists without corrections, until original-source span handling is ported.
     if raw.len() > 2_000_000
         || LIST_AMBIGUITY.is_match(raw)
@@ -2579,7 +3529,7 @@ fn list_item(line: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
-pub fn keeps_list_lines(local: &str, candidate: &str, vocabulary: &str) -> bool {
+fn keeps_list_lines(local: &str, candidate: &str, vocabulary: &str) -> bool {
     keeps_list_lines_for_style(
         local,
         candidate,
@@ -2619,21 +3569,21 @@ pub(crate) fn keeps_list_lines_for_style(
 /// any model output with [`Self::is_safe_output`] (which validates against the self-corrected
 /// source rather than the uncorrected raw transcript).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedDictation {
+pub(crate) struct PreparedDictation {
     /// Transcript after deterministic spoken self-corrections (equal to `raw` when none applied).
-    pub corrected: String,
+    pub(crate) corrected: String,
     /// Optional locally formatted spoken list derived from [`Self::corrected`].
-    pub local_list: Option<String>,
-    /// True when [`apply_self_corrections`] resolved at least one spoken self-correction.
-    pub self_corrected: bool,
+    pub(crate) local_list: Option<String>,
+    /// A spoken correction or identifier requires the full utterance, even when chunks were precleaned.
+    pub(crate) self_corrected: bool,
     /// True when any deterministic local transform (self-correction, spoken command, or vocab post-pass) modified the transcript.
-    pub locally_edited: bool,
+    pub(crate) locally_edited: bool,
     /// True when a spoken scratch/delete command discarded the entire utterance.
-    pub discarded: bool,
+    pub(crate) discarded: bool,
     /// True when [`spoken_list`] formatted an explicit spoken list.
-    pub list_formatted: bool,
+    pub(crate) list_formatted: bool,
     /// Telemetry counts of deterministic fixes applied during preparation.
-    pub fixes: crate::storage::FixCounts,
+    pub(crate) fixes: crate::storage::FixCounts,
     vocabulary: String,
 }
 
@@ -2749,13 +3699,13 @@ pub(crate) fn is_english_stopword(word: &str) -> bool {
 /// `erm`, `hmm`, etc.) outside quotes, backticks, URLs, emails, technical literals, and
 /// configured vocabulary entries, repairing surrounding punctuation, whitespace, and sentence
 /// capitalization. Returns `(text, changed)`.
-pub fn strip_vocal_fillers(text: &str, vocabulary: &str) -> (String, bool) {
+pub(crate) fn strip_vocal_fillers(text: &str, vocabulary: &str) -> (String, bool) {
     let (out, count) = strip_vocal_fillers_counted(text, vocabulary);
     (out, count > 0)
 }
 
 /// Same as [`strip_vocal_fillers`], returning `(text, removed_filler_count)` for fix telemetry.
-pub fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32) {
+fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32) {
     if text.is_empty() || text.len() > 2_000_000 || !VOCAL_FILLER.is_match(text) {
         return (text.to_owned(), 0);
     }
@@ -2785,20 +3735,7 @@ pub fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32
             .into_iter()
             .map(|(s, e, _)| (s, e))
             .collect();
-        let mut vocab_ranges: Vec<(usize, usize)> = Vec::new();
-        for term in &vocab_entries {
-            if term.is_empty() {
-                continue;
-            }
-            let pat = build_exact_vocab_pattern(term);
-            if let Ok(re) = Regex::new(&pat) {
-                for m in re.find_iter(&current) {
-                    if has_whole_word_boundaries(&current, m.start(), m.end()) {
-                        vocab_ranges.push((m.start(), m.end()));
-                    }
-                }
-            }
-        }
+        let vocab_ranges = collect_vocab_ranges_from_entries(&current, &vocab_entries);
 
         let target = VOCAL_FILLER.find_iter(&current).find_map(|m| {
             let (s, e) = (m.start(), m.end());
@@ -2864,14 +3801,9 @@ pub fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32
                         .chars()
                         .rev()
                         .collect();
-                    let is_abbrev = matches!(
-                        word_before_dot.to_ascii_lowercase().as_str(),
-                        "etc" | "vs" | "dr" | "mr" | "mrs" | "ms" | "prof" | "inc"
-                            | "ltd" | "jr" | "sr" | "st" | "approx" | "dept" | "est" | "fig"
-                    );
                     let rest = strip_after_filler_punct(after_trim);
                     !in_tech
-                        && !is_abbrev
+                        && !is_short_abbreviation(&word_before_dot)
                         && word_before_dot.chars().count() >= 2
                         && rest.chars().next().is_some_and(char::is_lowercase)
                 };
@@ -2962,9 +3894,85 @@ pub fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32
     (current, removed)
 }
 
+// Only compact a complete, explicitly labelled sequence. Do not guess
+// unknown digits, letter sounds, missing separators or a numeric value.
+static SPOKEN_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i:\b(?:(?:invoice|ticket|reference|report|order)[ \t]+number|garage[ \t]+code)",
+        r"(?:[ \t]+is)?[ \t]+)",
+        r"(?:(?P<prefix>[A-Z]{2})[ \t]+(?P<dash>(?i:dash)[ \t]+)?)??",
+        r"(?P<digits>(?i:(?:(?:zero|one|two|three|four|five|six|seven|eight|nine)[ \t]+){3,11}",
+        r"(?:zero|one|two|three|four|five|six|seven|eight|nine)))\b",
+    )).unwrap()
+});
+
+fn compact_spoken_ids(text: &str, vocabulary: &str) -> Option<String> {
+    if text.len() > 16_384 || !SPOKEN_ID.is_match(text) {
+        return None;
+    }
+    let protected = collect_protected_ranges(text);
+    let saved = collect_vocab_ranges(text, vocabulary);
+    let mut out = String::new();
+    let mut cursor = 0;
+    for caps in SPOKEN_ID.captures_iter(text) {
+        let whole = caps.get(0).unwrap();
+        let end = whole.end();
+        let rest = &text[end..];
+        if !(rest.trim().is_empty() || rest == "." || rest.starts_with(". ") || rest.starts_with(", but "))
+            || is_protected_span(text, &protected, whole.start(), end)
+            || range_overlaps_protected(&saved, whole.start(), end)
+        {
+            continue;
+        }
+        let digits = caps.name("digits").unwrap();
+        let prefix = caps.name("prefix");
+        if prefix.is_some_and(|p| matches!(p.as_str(), "OH" | "IS" | "IN" | "NO" | "OR" | "TO" | "AT" | "ON")) {
+            continue;
+        }
+        out.push_str(&text[cursor..prefix.unwrap_or(digits).start()]);
+        if let Some(code) = prefix {
+            out.push_str(code.as_str());
+            if caps.name("dash").is_some() {
+                out.push('-');
+            }
+        }
+        out.push_str(&parse_spoken_frac_digits(digits.as_str())?);
+        cursor = end;
+    }
+    if cursor == 0 {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
 /// Runs deterministic spoken self-corrections, spoken commands, vocab post-pass, and explicit spoken-list formatting on `raw`.
-pub fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
-    let (after_self, self_count) = apply_self_corrections_counted(raw);
+pub(crate) fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
+    prepare_dictation_with_exclusions(raw, vocabulary, &[])
+}
+
+/// Same as [`prepare_dictation`], skipping any vocab entries whose trimmed lowercase form is in `excluded_lowercase_targets`.
+pub(crate) fn prepare_dictation_with_exclusions(
+    raw: &str,
+    vocabulary: &str,
+    excluded_lowercase_targets: &[String],
+) -> PreparedDictation {
+    prepare_dictation_for_delivery(raw, vocabulary, excluded_lowercase_targets, false)
+}
+
+pub(crate) fn prepare_dictation_for_delivery(
+    raw: &str,
+    vocabulary: &str,
+    excluded_lowercase_targets: &[String],
+    resolve_restarted_schedules: bool,
+) -> PreparedDictation {
+    let vocab_protects_hesitation = !vocabulary.is_empty()
+        && crate::storage::vocab_words(vocabulary)
+            .iter()
+            .any(|w| VOCAL_FILLER.is_match(w));
+    let allow_hesitation = resolve_restarted_schedules && !vocab_protects_hesitation;
+    let (after_self, self_count) =
+        apply_self_corrections_counted_with_opts(raw, resolve_restarted_schedules, allow_hesitation);
     let self_corrected = self_count > 0;
     let (after_cmds, cmds_changed, discarded, cmd_count) = apply_spoken_commands(&after_self);
     if discarded {
@@ -2984,8 +3992,16 @@ pub fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
             vocabulary: vocabulary.to_owned(),
         };
     }
-    let (after_nums, nums_changed) = normalize_spoken_numbers_and_currency(&after_cmds);
-    let (corrected, vocab_fixes) = apply_vocab_postpass(&after_nums, vocabulary);
+    let ids = if resolve_restarted_schedules {
+        compact_spoken_ids(&after_cmds, vocabulary)
+    } else {
+        None
+    };
+    let self_corrected = self_corrected || ids.is_some();
+    let (after_nums, nums_changed) =
+        normalize_spoken_numbers_and_currency(ids.as_deref().unwrap_or(&after_cmds));
+    let (corrected, vocab_fixes) =
+        apply_vocab_postpass_with_exclusions(&after_nums, vocabulary, excluded_lowercase_targets);
     let locally_edited = self_corrected || cmds_changed || nums_changed || vocab_fixes > 0;
     let local_list = spoken_list(&corrected, vocabulary);
     let list_formatted = local_list.is_some();
@@ -2993,6 +4009,7 @@ pub fn prepare_dictation(raw: &str, vocabulary: &str) -> PreparedDictation {
         fillers: 0,
         corrections: self_count
             .saturating_add(cmd_count)
+            .saturating_add(u32::from(ids.is_some()))
             .saturating_add(u32::from(nums_changed))
             .saturating_add(u32::from(list_formatted)),
         dictionary: vocab_fixes,
@@ -3065,7 +4082,7 @@ static SELF_CORRECTION_PIVOT: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)",
         r"(?P<sep>(?:\s*[,;—]\s*|\s+--?\s+|\s*\.\s+|\s+))",
         r"(?:",
-        r"(?P<amt>actually\s*,?\s*make\s+that)\b|",
+        r"(?P<amt>(?:actually(?:\s*,\s*|\s+)|sorry\s*,\s*|i\s+mean(?:\s*,\s*|\s+)|no\s*,?\s*wait(?:\s*,\s*|\s+)|wait\s*,?\s*no(?:\s*,\s*|\s+))make\s+that)\b|",
         r"(?P<mt>make\s+that)\b|",
         r"(?P<nw>no\s*,?\s*wait)\b|",
         r"(?P<wn>wait\s*,?\s*no)\b|",
@@ -3074,6 +4091,31 @@ static SELF_CORRECTION_PIVOT: LazyLock<Regex> = LazyLock::new(|| {
         r"(?P<ac>actually)\b",
         r")",
         r"(?P<after_sep>\s*,?\s*)"
+    ))
+    .unwrap()
+});
+
+static SELF_CORRECTION_PIVOT_CLEANUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)",
+        r"(?:",
+        r"(?P<sep_punct>\s*[,;—]\s*|\s+--?\s+|\s*\.\s+)",
+        r"(?P<hes_punct>(?:(?-i:(?:[Uu]h+|[Uu]m+|[Ee]rm+|[Hh]mm+))\b(?:\s*[,;—]\s*|\s+--?\s+|\s*\.\s+|\s+)){1,2})?",
+        r"|",
+        r"(?P<sep_ws>\s+)",
+        r"(?P<hes_ws>(?:(?-i:(?:uh+|um+|erm+|hmm+))\b(?:\s*[,;—]\s*|\s+--?\s+|\s*\.\s+|\s+)){1,2})?",
+        r")",
+        r"(?:",
+        r"(?P<amt>(?:actually(?:\s*[,.]\s*|\s+)|sorry\s*[,.]\s*|i\s+mean(?:\s*[,.]\s*|\s+)|no\s*,?\s*wait(?:\s*[,.]\s*|\s+)|wait\s*,?\s*no(?:\s*[,.]\s*|\s+))make\s+that)\b|",
+        r"(?P<mt>make\s+that)\b|",
+        r"(?P<nw>no\s*,?\s*wait)\b|",
+        r"(?P<wn>wait\s*,?\s*no)\b|",
+        r"(?P<sr>sorry\s*[,.])|",
+        r"(?P<im>i\s+mean)\b|",
+        r"(?P<ac>actually)\b",
+        r")",
+        r"(?P<after_sep>\s*[,.]?\s*)",
+        r"(?P<after_hes>(?:(?-i:(?:[Uu]h+|[Uu]m+|[Ee]rm+|[Hh]mm+))\b(?:\s*[,.]\s*|\s+)){1,2})?"
     ))
     .unwrap()
 });
@@ -3270,6 +4312,17 @@ fn is_day_word(w: &str) -> bool {
     )
 }
 
+fn is_part_of_day(w: &str) -> bool {
+    matches!(
+        w.to_ascii_lowercase().as_str(),
+        "morning" | "afternoon" | "evening" | "night"
+    )
+}
+
+fn is_day_with_part_base(w: &str) -> bool {
+    is_day_word(w) && !w.eq_ignore_ascii_case("tonight")
+}
+
 fn is_month_word(w: &str) -> bool {
     matches!(
         w.to_ascii_lowercase().as_str(),
@@ -3433,6 +4486,7 @@ fn is_non_content_word(w: &str) -> bool {
             | "let's"
             | "just"
             | "only"
+            | "any"
             | "also"
             | "too"
             | "very"
@@ -3469,6 +4523,7 @@ fn is_non_content_word(w: &str) -> bool {
             | "right"
             | "yes"
             | "yeah"
+            | "oh"
             | "no"
             | "not"
             | "never"
@@ -3552,7 +4607,9 @@ fn classify_span(tokens: &[SpanToken<'_>]) -> Option<SpanKind> {
             if (is_hour_like(a) || TIME_COMPACT.is_match(a)) && is_meridiem(b) {
                 return Some(SpanKind::Time);
             }
-            if is_time_modifier(a) && is_day_word(b) {
+            if (is_time_modifier(a) && is_day_word(b))
+                || (is_day_with_part_base(a) && is_part_of_day(b))
+            {
                 return Some(SpanKind::Day);
             }
             if (is_month_word(a) && is_number_like(b))
@@ -3575,6 +4632,9 @@ fn classify_span(tokens: &[SpanToken<'_>]) -> Option<SpanKind> {
                 && is_hour_like(c)
             {
                 return Some(SpanKind::Time);
+            }
+            if is_time_modifier(a) && is_day_with_part_base(b) && is_part_of_day(c) {
+                return Some(SpanKind::Day);
             }
             if is_number_like(a) && b.eq_ignore_ascii_case("of") && is_month_word(c) {
                 return Some(SpanKind::MonthOrDate);
@@ -3742,11 +4802,15 @@ fn spans_match(
         if shared > 0 {
             let t_mod = &target[..target.len() - shared];
             let r_mod = &repl[..repl.len() - shared];
-            let same_number_kind =
-                classify_span(t_mod) == Some(SpanKind::Number)
-                    && classify_span(r_mod) == Some(SpanKind::Number);
+            let t_is_num = classify_span(t_mod) == Some(SpanKind::Number);
+            let r_is_num = classify_span(r_mod) == Some(SpanKind::Number);
+            let same_number_kind = t_is_num && r_is_num;
             let same_len_modifiers = t_mod.len() == r_mod.len()
                 && t_mod.len() <= 2
+                && t_mod
+                    .iter()
+                    .map(|t| is_number_like(t.text))
+                    .eq(r_mod.iter().map(|t| is_number_like(t.text)))
                 && t_mod.iter().all(|t| is_valid_modifier_token(t.text))
                 && r_mod.iter().all(|t| is_valid_modifier_token(t.text));
             // Do not swallow an unrelated sentence-initial verb when modifiers differ in length.
@@ -3767,11 +4831,55 @@ fn spans_match(
 
     // 5. Explicit-pivot single content-word replacement when the replacement is the entire clause:
     //    e.g. "Pick up apples, sorry, oranges." or "Buy coffee, no wait tea."
+    //    Require a comma separator and reject "make that <idiom>" complements (clear/official/happen/work)
+    //    as well as typed-entity <-> untyped-word mismatches (e.g. "Tuesday, sorry, make that official").
+    let is_make_that_pivot = matches!(pivot.kind, PivotKind::MakeThat | PivotKind::ActuallyMakeThat);
+    let rule5_sep_ok = if is_make_that_pivot {
+        pivot.has_comma_sep
+    } else {
+        pivot.has_comma_sep || pivot.has_period_sep
+    };
+    let is_make_that_idiom = is_make_that_pivot
+        && matches!(
+            repl[0].text.to_ascii_lowercase().as_str(),
+            "clear"
+                | "official"
+                | "public"
+                | "known"
+                | "plain"
+                | "simple"
+                | "easy"
+                | "fast"
+                | "quick"
+                | "short"
+                | "happen"
+                | "work"
+                | "count"
+                | "possible"
+                | "impossible"
+                | "worse"
+                | "better"
+                | "true"
+                | "real"
+                | "right"
+                | "sure"
+                | "certain"
+                | "explicit"
+                | "obvious"
+                | "optional"
+                | "mandatory"
+                | "required"
+                | "permanent"
+                | "temporary"
+        );
     if target.len() == 1
         && repl.len() == 1
         && repl_is_full_clause
         && (pivot.kind.strength() == PivotStrength::Explicit || pivot.kind == PivotKind::Sorry)
-        && (pivot.has_comma_sep || pivot.has_period_sep)
+        && rule5_sep_ok
+        && !is_make_that_idiom
+        && classify_span(target).is_none()
+        && classify_span(repl).is_none()
         && !target[0].text.eq_ignore_ascii_case(repl[0].text)
         && !is_non_content_word(target[0].text)
         && !is_non_content_word(repl[0].text)
@@ -3780,6 +4888,165 @@ fn spans_match(
     }
 
     false
+}
+
+fn is_cardinal_quantity_span(tokens: &[SpanToken<'_>]) -> bool {
+    if classify_span(tokens) != Some(SpanKind::Number) {
+        return false;
+    }
+    !tokens.iter().any(|t| {
+        matches!(
+            t.text.to_ascii_lowercase().as_str(),
+            "dozen" | "couple" | "half" | "quarter" | "first" | "second" | "third" | "fourth"
+                | "fifth" | "sixth" | "seventh" | "eighth" | "ninth" | "tenth"
+        )
+    })
+}
+
+fn is_preserved_noun_modifier(w: &str) -> bool {
+    let lower = w.to_ascii_lowercase();
+    let looks_plural_noun_or_3sg = lower.ends_with('s')
+        && !matches!(
+            lower.as_str(),
+            s if s.ends_with("less")
+                || s.ends_with("ous")
+                || s.ends_with("ss")
+                || s.ends_with("us")
+                || s.ends_with("is")
+        );
+    let is_common_subject_or_verb = matches!(
+        lower.as_str(),
+        "people"
+            | "men"
+            | "women"
+            | "children"
+            | "folks"
+            | "staff"
+            | "need"
+            | "needed"
+            | "want"
+            | "wanted"
+            | "bought"
+            | "reported"
+            | "ordered"
+            | "requested"
+            | "received"
+            | "delivered"
+            | "shipped"
+            | "sent"
+            | "made"
+            | "took"
+            | "gave"
+            | "got"
+            | "kept"
+            | "found"
+            | "built"
+            | "used"
+            | "keep"
+            | "take"
+            | "give"
+            | "get"
+            | "make"
+            | "find"
+            | "receive"
+            | "deliver"
+            | "ship"
+    );
+    !is_non_content_word(w)
+        && !is_number_like(w)
+        && !is_day_word(w)
+        && !is_month_word(w)
+        && !is_meridiem(w)
+        && !is_part_of_day(w)
+        && !is_imperative_starter_verb(w)
+        && !looks_plural_noun_or_3sg
+        && !is_common_subject_or_verb
+        && w.chars().filter(|c| c.is_alphabetic()).count() >= 2
+        && w.chars().all(|c| c.is_alphabetic() || c == '-')
+}
+
+fn match_span_replacement(
+    text: &str,
+    sent_start: usize,
+    before_tokens: &[SpanToken<'_>],
+    target: &[SpanToken<'_>],
+    repl: &[SpanToken<'_>],
+    pivot: PivotMatch,
+    repl_is_full_clause: bool,
+) -> Option<String> {
+    if spans_match(target, repl, pivot, before_tokens.len(), repl_is_full_clause) {
+        return Some(text[repl[0].start..repl.last().unwrap().end].to_owned());
+    }
+
+    // Quantity-only update on an adjective-modified object noun phrase:
+    // e.g. "Order twelve wireless headsets, actually make that sixteen headsets" ->
+    //      "Order sixteen wireless headsets" (keeps descriptive spec + adopts repl's plural/singular noun).
+    // Never fire on sentence-initial Subject+Verb+Object clauses (target_start_idx == 0)
+    // or unit nouns preceded by "a"/"an" (e.g. "a hundred wireless headsets").
+    let target_start_idx = before_tokens.len().saturating_sub(target.len());
+    if target_start_idx == 0
+        || !(pivot.has_comma_sep || pivot.has_period_sep || pivot.kind.strength() == PivotStrength::Explicit)
+        || target.len() < 3
+        || repl.len() < 2
+        || has_local_clause_negation(text, sent_start, target[0].start)
+    {
+        return None;
+    }
+    let prev_is_indef_article = matches!(
+        before_tokens[target_start_idx - 1].text.to_ascii_lowercase().as_str(),
+        "a" | "an"
+    );
+    if prev_is_indef_article {
+        return None;
+    }
+    let target_slice = &text[target[0].start..target.last().unwrap().end];
+    let repl_slice = &text[repl[0].start..repl.last().unwrap().end];
+    if target_slice.contains([',', ';', ':', '.', '!', '?', '—', '\r', '\n'])
+        || repl_slice.contains([',', ';', ':', '.', '!', '?', '—', '\r', '\n'])
+        || contains_quote_or_bracket(target_slice)
+        || contains_quote_or_bracket(repl_slice)
+    {
+        return None;
+    }
+
+    let mut shared = 0usize;
+    while shared < target.len() - 2 && shared < repl.len() - 1 {
+        let tw = target[target.len() - 1 - shared].text;
+        let rw = repl[repl.len() - 1 - shared].text;
+        let eq = if shared == 0 {
+            same_head_noun(tw, rw) && !is_non_content_word(tw)
+        } else {
+            tw.eq_ignore_ascii_case(rw)
+        };
+        if eq {
+            shared += 1;
+        } else {
+            break;
+        }
+    }
+    if shared == 0 {
+        return None;
+    }
+
+    let r_num = &repl[..repl.len() - shared];
+    if !is_cardinal_quantity_span(r_num) {
+        return None;
+    }
+    let t_prefix = &target[..target.len() - shared];
+    for num_len in 1..=2.min(t_prefix.len().saturating_sub(1)) {
+        let t_num = &t_prefix[..num_len];
+        let t_adj = &t_prefix[num_len..];
+        if is_cardinal_quantity_span(t_num)
+            && (1..=2).contains(&t_adj.len())
+            && t_adj.iter().all(|t| is_preserved_noun_modifier(t.text))
+        {
+            let new_num = &text[r_num[0].start..r_num.last().unwrap().end];
+            let kept_adj = &text[t_adj[0].start..t_adj.last().unwrap().end];
+            let new_head = &text[repl[repl.len() - shared].start..repl.last().unwrap().end];
+            return Some(format!("{new_num} {kept_adj} {new_head}"));
+        }
+    }
+    None
 }
 
 fn find_sentence_start(text: &str, before_pos: usize) -> usize {
@@ -3796,10 +5063,18 @@ fn find_sentence_start(text: &str, before_pos: usize) -> usize {
                 .is_some_and(|b| b.is_ascii_whitespace());
             if next_is_ws {
                 let before_dot = slice[..idx].rsplit(|c: char| c.is_whitespace()).next().unwrap_or("");
-                let is_abbrev = matches!(
-                    before_dot.to_ascii_lowercase().as_str(),
-                    "dr" | "mr" | "ms" | "mrs" | "a.m" | "p.m"
-                );
+                let before_lower = before_dot.to_ascii_lowercase();
+                let next_word = slice[idx + 1..]
+                    .trim_start()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap_or("");
+                let keep_meridiem_in_sentence = !next_word.is_empty()
+                    && (next_word.chars().next().is_some_and(|c| !c.is_uppercase())
+                        || is_day_word(next_word)
+                        || is_month_word(next_word));
+                let is_abbrev = matches!(before_lower.as_str(), "dr" | "mr" | "ms" | "mrs")
+                    || (matches!(before_lower.as_str(), "a.m" | "p.m") && keep_meridiem_in_sentence);
                 if !is_abbrev {
                     last_boundary = idx + 1;
                 }
@@ -3810,6 +5085,10 @@ fn find_sentence_start(text: &str, before_pos: usize) -> usize {
 }
 
 fn find_after_clause_end(text: &str, from: usize) -> usize {
+    find_after_clause_end_opts(text, from, false)
+}
+
+fn find_after_clause_end_opts(text: &str, from: usize, allow_hesitation: bool) -> usize {
     let slice = &text[from..];
     let mut end = slice.len();
 
@@ -3827,10 +5106,18 @@ fn find_after_clause_end(text: &str, from: usize) -> usize {
                     .rsplit(|c: char| c.is_whitespace())
                     .next()
                     .unwrap_or("");
-                let is_abbrev = matches!(
-                    word.to_ascii_lowercase().as_str(),
-                    "dr" | "mr" | "ms" | "mrs" | "a.m" | "p.m"
-                );
+                let word_lower = word.to_ascii_lowercase();
+                let next_word = slice[idx + 1..]
+                    .trim_start()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap_or("");
+                let keep_meridiem_in_clause = !next_word.is_empty()
+                    && (next_word.chars().next().is_some_and(|c| !c.is_uppercase())
+                        || is_day_word(next_word)
+                        || is_month_word(next_word));
+                let is_abbrev = matches!(word_lower.as_str(), "dr" | "mr" | "ms" | "mrs")
+                    || (matches!(word_lower.as_str(), "a.m" | "p.m") && keep_meridiem_in_clause);
                 if !is_abbrev {
                     end = idx;
                     break;
@@ -3840,18 +5127,97 @@ fn find_after_clause_end(text: &str, from: usize) -> usize {
     }
 
     // Also stop before a subsequent self-correction pivot in the same clause.
-    if let Some(next_pivot) = SELF_CORRECTION_PIVOT.find(&slice[..end]) {
+    let pivot_re = if allow_hesitation {
+        &*SELF_CORRECTION_PIVOT_CLEANUP
+    } else {
+        &*SELF_CORRECTION_PIVOT
+    };
+    if let Some(next_pivot) = pivot_re.find(&slice[..end]) {
         end = next_pivot.start();
     }
 
     from + end
 }
 
+fn starts_with_correction_lead_in(slice: &str) -> bool {
+    let clause_end = find_after_clause_end(slice, 0);
+    let tokens = tokenize_slice(&slice[..clause_end], 0);
+    strip_correction_lead_in(&tokens, true).is_some()
+}
+
+fn starts_with_non_name_typed_replacement(slice: &str) -> bool {
+    let clause_end = find_after_clause_end(slice, 0);
+    let tokens = tokenize_slice(&slice[..clause_end], 0);
+    if tokens.is_empty() {
+        return false;
+    }
+    for k in 1..=tokens.len().min(7) {
+        if k < tokens.len() && !is_continuation_starter(tokens[k].text) {
+            continue;
+        }
+        let prefix = &tokens[..k];
+        if classify_schedule_span(prefix).is_some()
+            || is_time_span(prefix, true)
+            || matches!(
+                classify_span(prefix),
+                Some(
+                    SpanKind::Time
+                        | SpanKind::Day
+                        | SpanKind::MonthOrDate
+                        | SpanKind::Number
+                        | SpanKind::Technical
+                )
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn lowercase_mid_sentence_starter(target_in_text: &str, replacement: &mut String) {
+    if !target_in_text.chars().next().is_some_and(char::is_lowercase) {
+        return;
+    }
+    let first_word = replacement
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphabetic());
+    if first_word.is_empty() {
+        return;
+    }
+    let lower = first_word.to_ascii_lowercase();
+    let should_lower = is_anchor_word(&lower)
+        || is_number_word(&lower)
+        || matches!(
+            lower.as_str(),
+            "today" | "tomorrow" | "yesterday" | "tonight" | "noon" | "midnight"
+        );
+    if should_lower && replacement.chars().next().is_some_and(char::is_uppercase) {
+        let mut chars = replacement.chars();
+        if let Some(first) = chars.next() {
+            *replacement = format!("{}{}", first.to_lowercase(), chars.as_str());
+        }
+    }
+}
+
 fn pivot_from_capture(text: &str, caps: &regex::Captures<'_>) -> Option<PivotMatch> {
-    let sep = caps.name("sep")?;
+    let sep = caps
+        .name("sep")
+        .or_else(|| caps.name("sep_punct"))
+        .or_else(|| caps.name("sep_ws"))?;
     let sep_str = sep.as_str();
-    let has_period_sep = sep_str.contains('.');
-    let has_comma_sep = sep_str.contains([',', ';', '—']) || sep_str.contains('-');
+    let hes_str = caps
+        .name("hes_punct")
+        .or_else(|| caps.name("hes_ws"))
+        .map_or("", |m| m.as_str());
+    let has_period_sep = sep_str.contains('.') || hes_str.contains('.');
+    let has_comma_sep = !has_period_sep
+        && (sep_str.contains([',', ';', '—'])
+            || sep_str.contains('-')
+            || hes_str.contains([',', ';', '—'])
+            || hes_str.contains('-'));
     let (kind, pivot_m) = if let Some(m) = caps.name("amt") {
         (PivotKind::ActuallyMakeThat, m)
     } else if let Some(m) = caps.name("mt") {
@@ -3873,16 +5239,16 @@ fn pivot_from_capture(text: &str, caps: &regex::Captures<'_>) -> Option<PivotMat
     let full = caps.get(0)?;
     let repl_start = full.end();
 
+    let pivot_lower = pivot_m.as_str().to_ascii_lowercase();
+
     // Guard 1: "make that" without a separator can be normal grammar ("5 boxes make that heavy").
     if kind == PivotKind::MakeThat && !has_comma_sep && !has_period_sep {
         return None;
     }
 
-    // Guard 2: "sorry," requires a comma/period separator before it and must not be an apology ("I'm sorry,").
-    if kind == PivotKind::Sorry {
-        if !has_comma_sep && !has_period_sep {
-            return None;
-        }
+    // Guard 2: exclude apologies. A missing separator before "sorry,"
+    // is handled below only for a complete repeated recipient command.
+    if kind == PivotKind::Sorry || pivot_lower.starts_with("sorry") {
         let prev_word = text[..sep.start()]
             .rsplit(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
             .find(|w| !w.is_empty())
@@ -3913,8 +5279,8 @@ fn pivot_from_capture(text: &str, caps: &regex::Captures<'_>) -> Option<PivotMat
         }
     }
 
-    // Guard 3: "I mean" requires a separator (not "what I mean" or "I mean well").
-    if kind == PivotKind::IMean {
+    // Guard 3: "I mean" (including "I mean, make that") requires a separator (not "what I mean" or "I mean well").
+    if kind == PivotKind::IMean || pivot_lower.starts_with("i ") || pivot_lower.starts_with("i\t") {
         if !has_comma_sep && !has_period_sep {
             return None;
         }
@@ -3976,7 +5342,56 @@ fn pivot_from_capture(text: &str, caps: &regex::Captures<'_>) -> Option<PivotMat
         }
     }
 
-    // Guard 6: Skip pivots inside quotes or inline code backticks.
+    // Guard 5b: When STT puts a period right after a contextual pivot (`actually.`, `I mean.`, `sorry.`),
+    // require strict structural proof that the period was an STT pause rather than a real sentence boundary:
+    // - `sorry.` must be followed by an explicit correction lead-in or repeated imperative (`call`/`email`/`text`).
+    // - `actually.` / `I mean.` must NOT be a bare sentence-final `, actually.` (require either a hesitation filler
+    //   around the pivot or a genuine preceding sentence period where the pivot itself starts uppercase, excluding
+    //   `3 p.m. actually.`), AND must be followed by an explicit correction lead-in (`That's ...`, `It's ...`,
+    //   `Make it ...`) or a non-ProperName typed schedule/time/day/date/number (never guessing a single capitalized
+    //   word after `.` like `Cancelled.` / `Best` / `Wild.` as a ProperName).
+    let after_sep_str = caps.name("after_sep").map_or("", |m| m.as_str());
+    let after_hes_str = caps.name("after_hes").map_or("", |m| m.as_str());
+    let pivot_has_trailing_period = pivot_m.as_str().ends_with('.')
+        || after_sep_str.contains('.')
+        || after_hes_str.contains('.');
+    if pivot_has_trailing_period && kind.strength() == PivotStrength::Contextual {
+        let tail = &text[repl_start..];
+        let has_lead_in = starts_with_correction_lead_in(tail);
+        match kind {
+            PivotKind::Sorry => {
+                let repeated_imperative = tail
+                    .split_whitespace()
+                    .next()
+                    .map(|w| w.trim_matches(|c: char| !c.is_alphabetic()).to_ascii_lowercase())
+                    .is_some_and(|w| matches!(w.as_str(), "call" | "email" | "text"));
+                if !has_lead_in && !repeated_imperative {
+                    return None;
+                }
+            }
+            PivotKind::Actually | PivotKind::IMean => {
+                let has_hesitation = !hes_str.is_empty() || !after_hes_str.is_empty();
+                let pivot_starts_upper = pivot_m
+                    .as_str()
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_uppercase);
+                let isolated_after_period = has_period_sep && pivot_starts_upper;
+                if !has_hesitation && !isolated_after_period {
+                    return None;
+                }
+                if !has_lead_in && !starts_with_non_name_typed_replacement(tail) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Guard 6: Skip pivots inside quotes, inline code backticks, or spanning quotes/brackets.
+    if contains_quote_or_bracket(&text[sep.start()..full.end()]) {
+        return None;
+    }
     let prefix = &text[..pivot_m.start()];
     if prefix.chars().filter(|&c| c == '`').count() % 2 == 1
         || prefix.chars().filter(|&c| c == '"').count() % 2 == 1
@@ -4032,11 +5447,1070 @@ fn is_continuation_starter(w: &str) -> bool {
     )
 }
 
-fn try_apply_one_self_correction(text: &str) -> Option<String> {
-    for caps in SELF_CORRECTION_PIVOT.captures_iter(text) {
+fn restarted_schedule<'a>(
+    text: &'a str,
+    sentence_start: usize,
+    pivot: PivotMatch,
+    after_end: usize,
+    before: &[SpanToken<'_>],
+    after: &[SpanToken<'_>],
+) -> Option<(&'a str, &'a str)> {
+    let (old_day, old_opening) = before.split_last()?;
+    let new_day = after.get(old_opening.len())?;
+    let opening_start = old_opening.first()?.start;
+    let new_opening = &text[pivot.repl_start..new_day.start];
+    let old_opening_text = &text[opening_start..old_day.start];
+    if pivot.kind != PivotKind::Actually
+        || !pivot.has_period_sep
+        || !is_day_word(old_day.text)
+        || !is_day_word(new_day.text)
+        || old_day.text.eq_ignore_ascii_case(new_day.text)
+        || !old_opening_text.trim_end().eq_ignore_ascii_case(new_opening.trim_end())
+        || !old_opening_text.chars().all(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, '\'' | '’'))
+        || !text[sentence_start..opening_start].trim().is_empty()
+        || text[after_end..].starts_with([',', ';', '—'])
+        || after.get(old_opening.len() + 1).is_some_and(|token| {
+            !["at", "after", "before", "around"].iter().any(|word| token.text.eq_ignore_ascii_case(word))
+        })
+    {
+        return None;
+    }
+    let ambiguous = ["not", "never", "both", "either", "neither", "without", "also", "too", "well", "and", "or"];
+    if before.iter().chain(after).any(|token| {
+        let word = token.text.to_ascii_lowercase().replace('’', "'");
+        ambiguous.contains(&word.as_str()) || word.ends_with("n't")
+    }) {
+        return None;
+    }
+    // Reuse the opening from the original sentence so its capitalization survives.
+    Some((&text[..old_day.start], &text[new_day.start..]))
+}
+
+static UNCERTAIN_REPLACEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:or|not|never|no|without|neither|either|both|also|too|unless|if|but|instead|rather|maybe|unsupported|impossible|required|is|are|was|were|will|would|could|should|cannot|can|does|did|won't|fails|failed|conflicts)\b|n['’]t\b").unwrap()
+});
+
+static UNCERTAIN_CONTINUATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:or|not|never|no|without|neither|either|both|also|too|unless|if|but|instead|rather|maybe|probably|cannot)\b|n['’]t\b").unwrap()
+});
+
+fn is_safe_standalone_correction_tail(rem: &[SpanToken<'_>]) -> bool {
+    matches!(
+        rem,
+        [one] if matches!(one.text.to_ascii_lowercase().as_str(), "instead" | "please")
+    ) || matches!(
+        rem,
+        [a, b] if a.text.eq_ignore_ascii_case("instead") && b.text.eq_ignore_ascii_case("please")
+    )
+}
+
+fn is_safe_trailing_continuation(text: &str, rem: &[SpanToken<'_>], after_end: usize) -> bool {
+    if rem.is_empty() || is_safe_standalone_correction_tail(rem) {
+        return true;
+    }
+    let starter = rem[0].text.to_ascii_lowercase();
+    let min_len = if matches!(starter.as_str(), "so" | "because" | "since") {
+        3
+    } else if matches!(
+        starter.as_str(),
+        "for" | "with" | "to" | "before" | "after" | "until"
+    ) {
+        2
+    } else {
+        return false;
+    };
+    rem.len() >= min_len && !UNCERTAIN_CONTINUATION.is_match(&text[rem[0].start..after_end])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScheduleKind {
+    AtTime,
+    OnDay,
+    DayAndTime,
+}
+
+fn is_spoken_minute_token(w: &str) -> bool {
+    let lower = w.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "ten" | "fifteen" | "twenty" | "thirty" | "forty" | "fifty"
+    ) {
+        return true;
+    }
+    w.len() == 2
+        && w.bytes().all(|b| b.is_ascii_digit())
+        && w.parse::<u32>().is_ok_and(|n| n < 60)
+}
+
+fn is_single_digit_word(w: &str) -> bool {
+    matches!(
+        w.to_ascii_lowercase().as_str(),
+        "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine"
+    )
+}
+
+fn is_time_span(tokens: &[SpanToken<'_>], after_at: bool) -> bool {
+    if classify_span(tokens) == Some(SpanKind::Time) {
+        return true;
+    }
+    if tokens.len() == 3
+        && is_hour_like(tokens[0].text)
+        && is_spoken_minute_token(tokens[1].text)
+        && is_meridiem(tokens[2].text)
+    {
+        return true;
+    }
+    if tokens.len() == 4
+        && is_hour_like(tokens[0].text)
+        && matches!(tokens[1].text.to_ascii_lowercase().as_str(), "oh" | "zero")
+        && is_single_digit_word(tokens[2].text)
+        && is_meridiem(tokens[3].text)
+    {
+        return true;
+    }
+    if after_at && tokens.len() == 1 && is_hour_like(tokens[0].text) {
+        return true;
+    }
+    if after_at
+        && tokens.len() == 2
+        && is_hour_like(tokens[0].text)
+        && is_spoken_minute_token(tokens[1].text)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_day_ordinal_token(w: &str) -> bool {
+    let lower = w.to_ascii_lowercase();
+    ["st", "nd", "rd", "th"]
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(*suffix))
+        .and_then(|day| day.parse::<u8>().ok())
+        .is_some_and(|day| (1..=31).contains(&day))
+}
+
+fn is_day_or_date_span(tokens: &[SpanToken<'_>]) -> bool {
+    if matches!(
+        classify_span(tokens),
+        Some(SpanKind::Day | SpanKind::MonthOrDate)
+    ) {
+        return true;
+    }
+    tokens.len() == 3
+        && is_day_word(tokens[0].text)
+        && tokens[1].text.eq_ignore_ascii_case("the")
+        && is_day_ordinal_token(tokens[2].text)
+}
+
+fn classify_schedule_span(tokens: &[SpanToken<'_>]) -> Option<ScheduleKind> {
+    if tokens.is_empty() || tokens.len() > 7 {
+        return None;
+    }
+    if tokens.len() >= 2 && tokens[0].text.eq_ignore_ascii_case("at") {
+        if is_time_span(&tokens[1..], true) {
+            return Some(ScheduleKind::AtTime);
+        }
+        for split in 1..tokens.len() {
+            if is_time_span(&tokens[1..=split], true) {
+                let rem = &tokens[split + 1..];
+                let day_part = if rem.first().is_some_and(|t| t.text.eq_ignore_ascii_case("on")) {
+                    &rem[1..]
+                } else {
+                    rem
+                };
+                if !day_part.is_empty() && is_day_or_date_span(day_part) {
+                    return Some(ScheduleKind::DayAndTime);
+                }
+            }
+        }
+    }
+    if tokens.len() >= 2
+        && tokens[0].text.eq_ignore_ascii_case("on")
+        && is_day_or_date_span(&tokens[1..])
+    {
+        return Some(ScheduleKind::OnDay);
+    }
+    let body = if tokens.first().is_some_and(|t| t.text.eq_ignore_ascii_case("on")) {
+        &tokens[1..]
+    } else {
+        tokens
+    };
+    for (idx, tok) in body.iter().enumerate() {
+        if idx >= 1
+            && idx + 1 < body.len()
+            && tok.text.eq_ignore_ascii_case("at")
+            && is_day_or_date_span(&body[..idx])
+            && is_time_span(&body[idx + 1..], true)
+        {
+            return Some(ScheduleKind::DayAndTime);
+        }
+    }
+    None
+}
+
+fn schedules_compatible(target: ScheduleKind, repl: ScheduleKind) -> bool {
+    matches!(
+        (target, repl),
+        (
+            ScheduleKind::AtTime,
+            ScheduleKind::AtTime | ScheduleKind::DayAndTime
+        ) | (
+            ScheduleKind::OnDay,
+            ScheduleKind::OnDay | ScheduleKind::DayAndTime
+        ) | (ScheduleKind::DayAndTime, ScheduleKind::DayAndTime)
+    )
+}
+
+fn strip_correction_lead_in<'a>(
+    tokens: &'a [SpanToken<'a>],
+    allow_make_that: bool,
+) -> Option<&'a [SpanToken<'a>]> {
+    if tokens.len() >= 2 {
+        let first = tokens[0].text.to_ascii_lowercase().replace('’', "'");
+        if matches!(first.as_str(), "that's" | "it's") {
+            return Some(&tokens[1..]);
+        }
+    }
+    if tokens.len() >= 3 {
+        let a = tokens[0].text.to_ascii_lowercase();
+        let b = tokens[1].text.to_ascii_lowercase();
+        if matches!(
+            (a.as_str(), b.as_str()),
+            ("that", "is") | ("it", "is") | ("make", "it")
+        ) || (allow_make_that && a == "make" && b == "that")
+        {
+            return Some(&tokens[2..]);
+        }
+    }
+    None
+}
+
+fn is_excluded_name_word(w: &str) -> bool {
+    let lower = w.to_ascii_lowercase().replace('’', "'");
+    if matches!(
+        lower.as_str(),
+        "later"
+            | "back"
+            | "again"
+            | "now"
+            | "soon"
+            | "instead"
+            | "tomorrow"
+            | "today"
+            | "tonight"
+            | "please"
+            | "first"
+            | "next"
+    ) {
+        return true;
+    }
+    let stem = lower.strip_suffix("'s").unwrap_or(&lower);
+    is_day_word(stem) || is_month_word(stem) || is_non_content_word(stem)
+}
+
+fn is_imperative_starter_verb(w: &str) -> bool {
+    matches!(
+        w.to_ascii_lowercase().as_str(),
+        "call"
+            | "text"
+            | "email"
+            | "test"
+            | "meet"
+            | "send"
+            | "book"
+            | "schedule"
+            | "ask"
+            | "ping"
+            | "message"
+            | "use"
+            | "order"
+            | "pay"
+            | "buy"
+            | "pick"
+            | "turn"
+            | "check"
+            | "try"
+    )
+}
+
+fn is_valid_name_span(tokens: &[SpanToken<'_>], at_sentence_start: bool) -> bool {
+    if at_sentence_start
+        || !is_proper_name_span(tokens)
+        || tokens
+            .iter()
+            .any(|t| is_excluded_name_word(t.text) || is_imperative_starter_verb(t.text))
+    {
+        return false;
+    }
+    true
+}
+
+fn contains_quote_or_bracket(s: &str) -> bool {
+    s.contains(['"', '“', '”', '`', '(', ')', '[', ']', '{', '}'])
+}
+
+fn join_kept_schedule_and_tail(kept_sched: &str, tail: &str) -> String {
+    let trimmed = kept_sched.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    let missing_meridiem_dot = lower.ends_with("a.m") || lower.ends_with("p.m");
+    if missing_meridiem_dot && !tail.starts_with('.') {
+        format!("{kept_sched}.{tail}")
+    } else if trimmed.ends_with('.') && tail.starts_with('.') {
+        format!("{kept_sched}{}", &tail[1..])
+    } else {
+        format!("{kept_sched}{tail}")
+    }
+}
+
+fn has_local_clause_negation(text: &str, sent_start: usize, target_start: usize) -> bool {
+    let prefix = &text[sent_start..target_start];
+    let local = prefix.rsplit([',', ';', '—']).next().unwrap_or(prefix);
+    local.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’').any(|raw_word| {
+        if raw_word.is_empty() {
+            return false;
+        }
+        let w = raw_word.to_ascii_lowercase().replace('’', "'");
+        matches!(
+            w.as_str(),
+            "not" | "no" | "never" | "without" | "neither" | "nor"
+        ) || w.ends_with("n't")
+    })
+}
+
+fn has_uncertain_trailing_clause(text: &str, after_end: usize) -> bool {
+    let tail = &text[after_end..];
+    if tail.starts_with('?') {
+        return true;
+    }
+    if let Some(rest) = tail.strip_prefix([',', ';', '—']) {
+        let clause_end = find_after_clause_end(rest, 0);
+        let clause = &rest[..clause_end];
+        let first_word = clause
+            .trim_start()
+            .split(|c: char| !c.is_alphabetic())
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if rest[clause_end..].starts_with('?')
+            || matches!(
+                first_word.as_str(),
+                "or" | "not" | "also" | "too" | "either" | "unless"
+            )
+            || UNCERTAIN_REPLACEMENT.is_match(clause)
+        {
+            return true;
+        }
+        // Walk any remaining comma/semicolon-separated clauses in the same sentence so a
+        // filler clause like `, uh, or 5 PM` or `, um, maybe 5 PM` never hides trailing uncertainty.
+        let mut cursor = clause_end;
+        for _ in 0..8 {
+            let Some(next_rest) = rest[cursor..].strip_prefix([',', ';', '—']) else {
+                break;
+            };
+            let step = find_after_clause_end(next_rest, 0);
+            let next_clause = &next_rest[..step];
+            let next_first = next_clause
+                .trim_start()
+                .split(|c: char| !c.is_alphabetic())
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if next_rest[step..].starts_with('?')
+                || matches!(
+                    next_first.as_str(),
+                    "or" | "not" | "also" | "too" | "either" | "unless"
+                )
+                || UNCERTAIN_REPLACEMENT.is_match(next_clause)
+            {
+                return true;
+            }
+            let prefix_len = rest[cursor..].len() - next_rest.len();
+            cursor += prefix_len + step;
+        }
+    }
+    false
+}
+
+/// A restarted label supplies context that a bare number lacks. Only accept
+/// complete, typed replacements, never a loose similarity between phrases.
+fn repeated_value(
+    text: &str,
+    pivot: PivotMatch,
+    after_end: usize,
+    before: &[SpanToken<'_>],
+    after: &[SpanToken<'_>],
+) -> Option<String> {
+    if !(pivot.kind.strength() == PivotStrength::Explicit || pivot.kind == PivotKind::Sorry)
+        || is_inside_quotes_or_backticks(text, pivot.sep_start, pivot.repl_start)
+        || !text[pivot.repl_start..after_end].split_whitespace().eq(after.iter().map(|t| t.text))
+    {
+        return None;
+    }
+    // Only allow a complete replacement. A qualifying clause can explain why
+    // the second option is *wrong* or ask the listener to choose between them.
+    if text[pivot.repl_start..after_end].contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+        return None;
+    }
+    if let Some(rest) = text[after_end..].strip_prefix([',', ';', '—']) {
+        let clause = &rest[..find_after_clause_end(rest, 0)];
+        if !clause.trim_start().to_ascii_lowercase().starts_with("and ")
+            || rest[clause.len()..].starts_with([',', ';', '—', '?'])
+            || UNCERTAIN_REPLACEMENT.is_match(clause)
+        {
+            return None;
+        }
+    }
+    if UNCERTAIN_REPLACEMENT.is_match(&text[pivot.repl_start..after_end]) {
+        return None;
+    }
+    let is_version = |s: &str| {
+        s.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let is_day_number = |s: &str| {
+        ["st", "nd", "rd", "th"].iter().find_map(|suffix| s.strip_suffix(*suffix))
+            .and_then(|day| day.parse::<u8>().ok())
+            .is_some_and(|day| (1..=31).contains(&day))
+    };
+
+    // Restrict recipient changes to a complete repeated imperative (with optional trailing
+    // schedule such as "Text Ben, sorry, text Priya at 3." or "Text Ben at 2, sorry, text Priya at 3.").
+    if matches!(text[after_end..].trim(), "" | ".") && before.len() >= 2 && after.len() >= 2 {
+        let (lead_end, verb_idx) = if before[0].text.eq_ignore_ascii_case("please") && before.len() >= 3 {
+            (1usize, 1usize)
+        } else {
+            (0usize, 0usize)
+        };
+        let verb = before[verb_idx];
+        let old = before[verb_idx + 1];
+        let old_sched = &before[verb_idx + 2..];
+        let repeat = after[0];
+        let new = after[1];
+        let new_sched = &after[2..];
+        let old_sk = if old_sched.is_empty() {
+            None
+        } else {
+            classify_schedule_span(old_sched)
+        };
+        let new_sk = if new_sched.is_empty() {
+            None
+        } else {
+            classify_schedule_span(new_sched)
+        };
+        let scheds_ok = (old_sched.is_empty() || old_sk.is_some())
+            && (new_sched.is_empty() || new_sk.is_some())
+            && match (old_sk, new_sk) {
+                (Some(o), Some(n)) => schedules_compatible(o, n),
+                _ => true,
+            };
+        if scheds_ok
+            && text[..verb.start]
+                .trim()
+                .eq_ignore_ascii_case(if lead_end == 0 { "" } else { "please" })
+            && matches!(
+                verb.text.to_ascii_lowercase().as_str(),
+                "call" | "email" | "text"
+            )
+            && verb.text.eq_ignore_ascii_case(repeat.text)
+            && [old, new].iter().all(|name| {
+                is_proper_name_token(name.text)
+                    && name.text.chars().all(char::is_alphabetic)
+                    && !matches!(
+                        name.text.to_ascii_lowercase().as_str(),
+                        "later"
+                            | "back"
+                            | "again"
+                            | "now"
+                            | "soon"
+                            | "instead"
+                            | "tomorrow"
+                            | "today"
+                            | "tonight"
+                            | "please"
+                            | "first"
+                            | "next"
+                    )
+            })
+            && !text[verb.start..pivot.sep_start]
+                .contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+            && text[verb.start..pivot.sep_start]
+                .split_whitespace()
+                .eq(before[verb_idx..].iter().map(|t| t.text))
+        {
+            if !old_sched.is_empty() && new_sched.is_empty() {
+                let kept_tail = join_kept_schedule_and_tail(
+                    &text[old.end..pivot.sep_start],
+                    &text[after_end..],
+                );
+                return Some(format!(
+                    "{}{}{}",
+                    &text[..old.start],
+                    &text[new.start..new.end],
+                    kept_tail,
+                ));
+            }
+            return Some([&text[..old.start], &text[new.start..]].concat());
+        }
+    }
+
+    if !pivot.has_comma_sep && !pivot.has_period_sep {
+        return None;
+    }
+
+    let (first, old, new) = match (before, after) {
+        ([.., label, old], [repeat, new])
+            if text[..label.start].trim().eq_ignore_ascii_case("use")
+                && matches!(text[after_end..].trim(), "" | ".")
+                && matches!(label.text.to_ascii_lowercase().as_str(), "ticket" | "invoice" | "order")
+                && label.text.eq_ignore_ascii_case(repeat.text)
+                && [old, new].iter().all(|n|
+                    (3..=12).contains(&n.text.len()) && n.text.bytes().all(|b| b.is_ascii_digit()))
+                => (label, old, new),
+        ([.., label, old], [repeat, new])
+            if label.text.eq_ignore_ascii_case(repeat.text)
+                && !matches!(label.text.to_ascii_lowercase().as_str(), "ticket" | "invoice" | "order")
+                && (is_proper_name_token(label.text)
+                    || matches!(label.text.to_ascii_lowercase().as_str(), "version" | "build" | "release"))
+                && is_version(old.text) && is_version(new.text) => (label, old, new),
+        ([.., verb, at, old], [repeat, at2, new, rest @ ..])
+            if matches!(verb.text.to_ascii_lowercase().as_str(), "starting" | "ending")
+                && verb.text.eq_ignore_ascii_case(repeat.text)
+                && at.text.eq_ignore_ascii_case("at") && at2.text.eq_ignore_ascii_case("at")
+                && is_hour_like(old.text) && is_hour_like(new.text)
+                && rest.first().is_none_or(|t| t.text.eq_ignore_ascii_case("at")) => (verb, old, new),
+        ([.., day, the, old], [new_day, the2, new, rest @ ..])
+            if is_day_word(day.text) && is_day_word(new_day.text)
+                && the.text.eq_ignore_ascii_case("the") && the2.text.eq_ignore_ascii_case("the")
+                && is_day_number(old.text) && is_day_number(new.text)
+                && rest.first().is_none_or(|t| {
+                    t.text.eq_ignore_ascii_case("to") || t.text.eq_ignore_ascii_case("at")
+                }) => (day, day, new_day),
+        _ => return None,
+    };
+    if text[first.start..pivot.sep_start].contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+        || !text[first.start..pivot.sep_start].split_whitespace()
+        .eq(before.iter().filter(|t| t.start >= first.start).map(|t| t.text))
+    {
+        return None;
+    }
+    Some([&text[..old.start], &text[new.start..]].concat())
+}
+
+fn try_structured_cleanup_self_correction(
+    text: &str,
+    sent_start: usize,
+    pivot: PivotMatch,
+    after_end: usize,
+    before_tokens: &[SpanToken<'_>],
+    after_tokens: &[SpanToken<'_>],
+    allow_hesitation: bool,
+) -> Option<String> {
+    if text[pivot.repl_start..after_end].contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+        || contains_quote_or_bracket(&text[pivot.repl_start..after_end])
+    {
+        return None;
+    }
+    if after_tokens
+        .last()
+        .is_some_and(|last| !text[last.end..after_end].trim().is_empty())
+    {
+        return None;
+    }
+
+    // Part 1: Compound [ProperName] + [ScheduleSpan] right before the pivot.
+    let mut name_sched_match: Option<(usize, &[SpanToken<'_>], ScheduleKind)> = None;
+    'find_ns: for sched_len in (2..=before_tokens.len().min(7)).rev() {
+        let sched_start_idx = before_tokens.len() - sched_len;
+        let old_sched = &before_tokens[sched_start_idx..];
+        let Some(old_sk) = classify_schedule_span(old_sched) else {
+            continue;
+        };
+        for name_len in (1..=sched_start_idx.min(3)).rev() {
+            let name_start_idx = sched_start_idx - name_len;
+            let old_name = &before_tokens[name_start_idx..sched_start_idx];
+            if is_valid_name_span(old_name, name_start_idx == 0)
+                && !contains_quote_or_bracket(&text[old_name[0].start..pivot.sep_start])
+                && !text[sent_start..old_name[0].start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, '"' | '“' | '`' | '(' | '[' | '{'))
+                && !has_local_clause_negation(text, sent_start, old_name[0].start)
+            {
+                name_sched_match = Some((name_start_idx, old_name, old_sk));
+                break 'find_ns;
+            }
+        }
+    }
+
+    if let Some((_name_start_idx, old_name, old_sk)) = name_sched_match {
+        // Form A: Single-clause [lead_in?] + [new_name] + [new_sched] + [safe continuation?]
+        if !has_uncertain_trailing_clause(text, after_end) {
+            let candidates: [Option<&[SpanToken<'_>]>; 2] = [
+                Some(after_tokens),
+                strip_correction_lead_in(after_tokens, false),
+            ];
+            for cand_after in candidates.into_iter().flatten() {
+                if cand_after.len() < 3 || cand_after.len() > 16 {
+                    continue;
+                }
+                for repl_end in (3..=cand_after.len().min(10)).rev() {
+                    let rem = &cand_after[repl_end..];
+                    if !is_safe_trailing_continuation(text, rem, after_end) {
+                        continue;
+                    }
+                    let prefix = &cand_after[..repl_end];
+                    let prefix_end_byte = prefix.last().unwrap().end;
+                    if UNCERTAIN_REPLACEMENT.is_match(&text[prefix[0].start..prefix_end_byte]) {
+                        continue;
+                    }
+                    for split in (1..prefix.len().min(4)).rev() {
+                        let new_name = &prefix[..split];
+                        let new_sched = &prefix[split..];
+                        if is_valid_name_span(new_name, false)
+                            && classify_schedule_span(new_sched)
+                                .is_some_and(|new_sk| schedules_compatible(old_sk, new_sk))
+                        {
+                            let tail_start = if rem.is_empty() {
+                                after_end
+                            } else {
+                                prefix_end_byte
+                            };
+                            return Some(format!(
+                                "{}{}{}",
+                                &text[..old_name[0].start],
+                                &text[new_name[0].start..prefix_end_byte],
+                                &text[tail_start..],
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Form B1: Single-clause coordinated [lead_in?] + [new_name] + "and" + [lead_in?] + [new_sched]
+            let cand_after = strip_correction_lead_in(after_tokens, false).unwrap_or(after_tokens);
+            for and_idx in 1..cand_after.len().min(4) {
+                if !cand_after[and_idx].text.eq_ignore_ascii_case("and")
+                    || and_idx + 1 >= cand_after.len()
+                {
+                    continue;
+                }
+                let new_name = &cand_after[..and_idx];
+                let rhs_raw = &cand_after[and_idx + 1..];
+                let new_sched = strip_correction_lead_in(rhs_raw, true).unwrap_or(rhs_raw);
+                if !new_sched.is_empty()
+                    && is_valid_name_span(new_name, false)
+                    && classify_schedule_span(new_sched)
+                        .is_some_and(|new_sk| schedules_compatible(old_sk, new_sk))
+                    && !UNCERTAIN_REPLACEMENT
+                        .is_match(&text[new_name[0].start..cand_after[and_idx].start])
+                    && !UNCERTAIN_REPLACEMENT.is_match(&text[new_sched[0].start..after_end])
+                {
+                    return Some(format!(
+                        "{}{} {}{}",
+                        &text[..old_name[0].start],
+                        &text[new_name[0].start..new_name.last().unwrap().end],
+                        &text[new_sched[0].start..new_sched.last().unwrap().end],
+                        &text[after_end..],
+                    ));
+                }
+            }
+        }
+
+        // Form B2: Comma-coordinated [lead_in?] + [new_name] + ", and" + [lead_in?] + [new_sched]
+        let cand_name = strip_correction_lead_in(after_tokens, false).unwrap_or(after_tokens);
+        if is_valid_name_span(cand_name, false)
+            && !UNCERTAIN_REPLACEMENT.is_match(&text[cand_name[0].start..after_end])
+            && text[after_end..].starts_with(',')
+        {
+            let clause2_start = after_end + 1;
+            let clause2_end = find_after_clause_end_opts(text, clause2_start, allow_hesitation);
+            if !text[clause2_start..clause2_end].contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+                && !contains_quote_or_bracket(&text[clause2_start..clause2_end])
+                && !text[clause2_end..].starts_with(['\r', '\n', '\u{2028}', '\u{2029}'])
+                && !has_uncertain_trailing_clause(text, clause2_end)
+            {
+                let c2_tokens = tokenize_slice(&text[clause2_start..clause2_end], clause2_start);
+                if c2_tokens
+                    .first()
+                    .is_some_and(|t| t.text.eq_ignore_ascii_case("and"))
+                    && c2_tokens.len() >= 2
+                    && c2_tokens
+                        .last()
+                        .is_some_and(|last| text[last.end..clause2_end].trim().is_empty())
+                {
+                    let rhs_raw = &c2_tokens[1..];
+                    let new_sched = strip_correction_lead_in(rhs_raw, true).unwrap_or(rhs_raw);
+                    if !new_sched.is_empty()
+                        && classify_schedule_span(new_sched)
+                            .is_some_and(|new_sk| schedules_compatible(old_sk, new_sk))
+                        && !UNCERTAIN_REPLACEMENT.is_match(&text[new_sched[0].start..clause2_end])
+                    {
+                        return Some(format!(
+                            "{}{} {}{}",
+                            &text[..old_name[0].start],
+                            &text[cand_name[0].start..cand_name.last().unwrap().end],
+                            &text[new_sched[0].start..new_sched.last().unwrap().end],
+                            &text[clause2_end..],
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Form C: Name-only replacement before kept schedule ("Text Jose at 3 PM. Actually, that's Sarah.")
+        // Require sentence-ending boundary (never a vocative/appositive comma clause like ", bring the laptop").
+        let form_c_ends_sentence = text[after_end..].trim().is_empty()
+            || text[after_end..].starts_with(['.', '!']);
+        if form_c_ends_sentence
+            && !has_uncertain_trailing_clause(text, after_end)
+            && is_valid_name_span(cand_name, false)
+            && !UNCERTAIN_REPLACEMENT.is_match(&text[cand_name[0].start..after_end])
+        {
+            let kept_tail = join_kept_schedule_and_tail(
+                &text[old_name.last().unwrap().end..pivot.sep_start],
+                &text[after_end..],
+            );
+            return Some(format!(
+                "{}{}{}",
+                &text[..old_name[0].start],
+                &text[cand_name[0].start..cand_name.last().unwrap().end],
+                kept_tail,
+            ));
+        }
+    }
+
+    // Part 2 (Form D): Single-span ScheduleSpan, bare hour after "at", or lead-in strict typed match.
+    if has_uncertain_trailing_clause(text, after_end) {
+        return None;
+    }
+    let candidates: [Option<(&[SpanToken<'_>], bool)>; 2] = [
+        Some((after_tokens, false)),
+        strip_correction_lead_in(after_tokens, false).map(|s| (s, true)),
+    ];
+    for (cand_after, used_lead_in) in candidates.into_iter().flatten() {
+        if cand_after.is_empty() || cand_after.len() > 16 {
+            continue;
+        }
+        let max_target = before_tokens.len().min(7);
+        for repl_end in (1..=cand_after.len().min(7)).rev() {
+            let rem = &cand_after[repl_end..];
+            if !is_safe_trailing_continuation(text, rem, after_end) {
+                continue;
+            }
+            let prefix = &cand_after[..repl_end];
+            let prefix_end_byte = prefix.last().unwrap().end;
+            if UNCERTAIN_REPLACEMENT.is_match(&text[prefix[0].start..prefix_end_byte]) {
+                continue;
+            }
+            for target_len in (1..=max_target).rev() {
+                let target_start_idx = before_tokens.len() - target_len;
+                let target = &before_tokens[target_start_idx..];
+                if contains_quote_or_bracket(&text[target[0].start..pivot.sep_start])
+                    || text[sent_start..target[0].start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| matches!(c, '"' | '“' | '`' | '(' | '[' | '{'))
+                    || has_local_clause_negation(text, sent_start, target[0].start)
+                {
+                    continue;
+                }
+                let sched_match = match (classify_schedule_span(target), classify_schedule_span(prefix)) {
+                    (Some(tsk), Some(rsk)) => schedules_compatible(tsk, rsk),
+                    _ => false,
+                };
+                let bare_time_after_at = target_start_idx > 0
+                    && before_tokens[target_start_idx - 1].text.eq_ignore_ascii_case("at")
+                    && is_time_span(target, true)
+                    && is_time_span(prefix, true);
+                let lead_in_typed_match = used_lead_in && rem.is_empty() && {
+                    let direct_typed = match (classify_span(target), classify_span(prefix)) {
+                        (Some(SpanKind::ProperName), Some(SpanKind::ProperName)) => {
+                            is_valid_name_span(target, target_start_idx == 0)
+                                && is_valid_name_span(prefix, false)
+                        }
+                        (Some(tk), Some(rk)) => tk == rk,
+                        _ => false,
+                    };
+                    let anchored_typed = target.len() >= 2
+                        && prefix.len() >= 2
+                        && target[0].text.eq_ignore_ascii_case(prefix[0].text)
+                        && matches!(
+                            target[0].text.to_ascii_lowercase().as_str(),
+                            "at" | "on" | "in" | "to" | "for" | "from" | "with" | "by"
+                        )
+                        && match (classify_span(&target[1..]), classify_span(&prefix[1..])) {
+                            (Some(SpanKind::ProperName), Some(SpanKind::ProperName)) => {
+                                is_valid_name_span(&target[1..], false)
+                                    && is_valid_name_span(&prefix[1..], false)
+                            }
+                            (Some(tk), Some(rk)) => tk == rk,
+                            _ => false,
+                        };
+                    direct_typed || anchored_typed
+                };
+                if sched_match || bare_time_after_at || lead_in_typed_match {
+                    let target_start = target[0].start;
+                    let mut replacement = text[prefix[0].start..prefix_end_byte].to_owned();
+                    if target_start_idx == 0
+                        && text[target_start..]
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_uppercase)
+                        && replacement
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_lowercase)
+                    {
+                        let mut chars = replacement.chars();
+                        if let Some(first) = chars.next() {
+                            replacement = format!("{}{}", first.to_uppercase(), chars.as_str());
+                        }
+                    }
+                    if target_start_idx > 0 {
+                        lowercase_mid_sentence_starter(&text[target_start..], &mut replacement);
+                    }
+                    let tail_start = if rem.is_empty() {
+                        after_end
+                    } else {
+                        prefix_end_byte
+                    };
+                    return Some(format!(
+                        "{}{}{}",
+                        &text[..target_start],
+                        replacement,
+                        &text[tail_start..],
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_mixed_case_hesitation_token(w: &str) -> bool {
+    NAMED_FILLER.is_match(w) && w.chars().skip(1).all(char::is_lowercase)
+}
+
+fn try_match_pivot_with_before(
+    text: &str,
+    sent_start: usize,
+    pivot: PivotMatch,
+    before_tokens: &[SpanToken<'_>],
+    resolve_restarted_schedules: bool,
+    allow_hesitation: bool,
+) -> Option<String> {
+    if before_tokens.is_empty() {
+        return None;
+    }
+
+    let after_end = find_after_clause_end_opts(text, pivot.repl_start, allow_hesitation);
+    // Guard both the typed corrections and the single-word fallback.
+    // A question or an alternative can leave the original value in play.
+    let tail = &text[after_end..];
+    if tail.starts_with('?') {
+        return None;
+    }
+    if let Some(rest) = tail.strip_prefix([',', ';', '—']) {
+        let rest = rest.trim_start();
+        let next = rest.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+        let mut next_uncertain = matches!(
+            next.to_ascii_lowercase().as_str(),
+            "or" | "not" | "also" | "too" | "either"
+        );
+        if !next_uncertain && VOCAL_FILLER.is_match(next) {
+            if let Some(after_hes_clause) = rest[next.len()..]
+                .trim_start()
+                .strip_prefix([',', ';', '—'])
+            {
+                let second = after_hes_clause
+                    .trim_start()
+                    .split(|c: char| !c.is_alphabetic())
+                    .next()
+                    .unwrap_or_default();
+                next_uncertain = matches!(
+                    second.to_ascii_lowercase().as_str(),
+                    "or" | "not" | "also" | "too" | "either"
+                );
+            }
+        }
+        if next_uncertain
+            || rest.split(['.', '!', '\n', '\r']).next().is_some_and(|clause| clause.contains('?'))
+        {
+            return None;
+        }
+    }
+    let after_slice = &text[pivot.repl_start..after_end];
+    // A partial restart on another line cannot safely replace a name.
+    // Nor can a lone corrected digit tell us where a whole ID should change.
+    if text[after_end..].starts_with(['\r', '\n', '\u{2028}', '\u{2029}'])
+        || before_tokens.iter().rev().take(2).filter(|token| {
+            parse_spoken_unit_word(&token.text.to_ascii_lowercase()).is_some_and(|n| n < 10)
+        }).count() == 2
+    {
+        return None;
+    }
+    let after_tokens = tokenize_slice(after_slice, pivot.repl_start);
+    if after_tokens.is_empty() {
+        return None;
+    }
+
+    // Do not let the ordinary one-word correction turn "version 2, sorry,
+    // version" into "version version", even with AI cleanup turned off.
+    if matches!((before_tokens, &after_tokens[..]), ([.., label, old], [repeat])
+        if is_number_like(old.text) && label.text.eq_ignore_ascii_case(repeat.text))
+    {
+        return None;
+    }
+    let separated = pivot.has_comma_sep || pivot.has_period_sep;
+    if resolve_restarted_schedules && (separated || pivot.kind == PivotKind::Sorry) {
+        if let Some(rewritten) =
+            repeated_value(text, pivot, after_end, before_tokens, &after_tokens)
+        {
+            return Some(rewritten);
+        }
+    }
+    if pivot.kind == PivotKind::Sorry && !separated {
+        return None;
+    }
+    if resolve_restarted_schedules {
+        if let Some((prefix, suffix)) =
+            restarted_schedule(text, sent_start, pivot, after_end, before_tokens, &after_tokens)
+        {
+            return Some([prefix, suffix].concat());
+        }
+    }
+
+    // A failed recipient or ID restart must not be reinterpreted as
+    // a generic proper name just because the repeated verb was capitalized.
+    if matches!(after_tokens[0].text.to_ascii_lowercase().as_str(),
+        "call" | "text" | "email" | "ticket" | "invoice" | "order")
+    {
+        return None;
+    }
+
+    if resolve_restarted_schedules
+        && separated
+        && !is_inside_quotes_or_backticks(text, pivot.sep_start, pivot.repl_start)
+    {
+        if let Some(rewritten) = try_structured_cleanup_self_correction(
+            text,
+            sent_start,
+            pivot,
+            after_end,
+            before_tokens,
+            &after_tokens,
+            allow_hesitation,
+        ) {
+            return Some(rewritten);
+        }
+    }
+
+    // For contextual pivots (`actually`, `I mean`, `sorry,`) preceded by a period,
+    // require the replacement to be a compact value fragment (<= 3 tokens) matching the full clause.
+    if pivot.has_period_sep
+        && pivot.kind.strength() == PivotStrength::Contextual
+        && after_tokens.len() > 3
+    {
+        return None;
+    }
+
+    let max_repl = after_tokens.len().min(5);
+    let max_target = before_tokens.len().min(5);
+
+    // Search longest replacement span first, then longest target suffix.
+    let mut best: Option<(usize, usize, String)> = None;
+    'search: for repl_len in (1..=max_repl).rev() {
+        let repl = &after_tokens[..repl_len];
+        let repl_is_full_clause = repl_len == after_tokens.len();
+        // If more words remain in the same clause after the replacement, only allow clean
+        // adverbial/prepositional/conjunction continuations so we never splice a subject verb
+        // clause (e.g. "4 PM, actually 3 PM works better" or "Alex, I mean Jordan knows").
+        let rem = &after_tokens[repl_len..];
+        if !repl_is_full_clause
+            && !is_safe_standalone_correction_tail(rem)
+            && (!is_continuation_starter(rem[0].text)
+                || UNCERTAIN_CONTINUATION.is_match(&text[rem[0].start..after_end]))
+        {
+            continue;
+        }
+        for target_len in (1..=max_target).rev() {
+            let target = &before_tokens[before_tokens.len() - target_len..];
+            if has_local_clause_negation(text, sent_start, target[0].start) {
+                continue;
+            }
+            if let Some(matched_repl) = match_span_replacement(
+                text,
+                sent_start,
+                before_tokens,
+                target,
+                repl,
+                pivot,
+                repl_is_full_clause,
+            ) {
+                // For separator-less `actually`, require strict non-name typed value match (Time/Day/Month/Number).
+                if pivot.kind == PivotKind::Actually && !pivot.has_comma_sep && !pivot.has_period_sep {
+                    let strict_typed = matches!(
+                        (classify_span(target), classify_span(repl)),
+                        (
+                            Some(SpanKind::Time | SpanKind::Day | SpanKind::MonthOrDate | SpanKind::Number),
+                            Some(SpanKind::Time | SpanKind::Day | SpanKind::MonthOrDate | SpanKind::Number)
+                        )
+                    );
+                    if !strict_typed {
+                        continue;
+                    }
+                }
+                best = Some((target_len, repl_len, matched_repl));
+                break 'search;
+            }
+        }
+    }
+
+    let (target_len, repl_len, mut replacement) = best?;
+
+    let target_start = before_tokens[before_tokens.len() - target_len].start;
+    let repl_span_end = after_tokens[repl_len - 1].end;
+
+    // Preserve sentence-start capitalization when replacing the very first word of a sentence.
+    if target_len == before_tokens.len()
+        && text[target_start..].chars().next().is_some_and(char::is_uppercase)
+        && replacement.chars().next().is_some_and(char::is_lowercase)
+    {
+        let mut chars = replacement.chars();
+        if let Some(first) = chars.next() {
+            replacement = format!("{}{}", first.to_uppercase(), chars.as_str());
+        }
+    }
+    if target_len < before_tokens.len() {
+        lowercase_mid_sentence_starter(&text[target_start..], &mut replacement);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..target_start]);
+    out.push_str(&replacement);
+    out.push_str(&text[repl_span_end..]);
+    Some(out)
+}
+
+fn try_apply_one_self_correction(
+    text: &str,
+    resolve_restarted_schedules: bool,
+    allow_hesitation: bool,
+) -> Option<String> {
+    let pivot_re = if allow_hesitation {
+        &*SELF_CORRECTION_PIVOT_CLEANUP
+    } else {
+        &*SELF_CORRECTION_PIVOT
+    };
+    for caps in pivot_re.captures_iter(text) {
         let Some(pivot) = pivot_from_capture(text, &caps) else {
             continue;
         };
+        // The pivot pattern allows whitespace, including line breaks. Separate
+        // lines can be separate speakers or notes and must never be spliced.
+        if text[pivot.sep_start..pivot.repl_start].contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            continue;
+        }
 
         let sent_start = find_sentence_start(text, pivot.sep_start);
         let before_slice = &text[sent_start..pivot.sep_start];
@@ -4051,95 +6525,107 @@ fn try_apply_one_self_correction(text: &str) -> Option<String> {
             continue;
         }
 
-        let after_end = find_after_clause_end(text, pivot.repl_start);
-        let after_slice = &text[pivot.repl_start..after_end];
-        let after_tokens = tokenize_slice(after_slice, pivot.repl_start);
-        if after_tokens.is_empty() {
-            continue;
-        }
-
-        // For contextual pivots (`actually`, `I mean`, `sorry,`) preceded by a period,
-        // require the replacement to be a compact value fragment (<= 3 tokens) matching the full clause.
-        if pivot.has_period_sep
-            && pivot.kind.strength() == PivotStrength::Contextual
-            && after_tokens.len() > 3
-        {
-            continue;
-        }
-
-        let max_repl = after_tokens.len().min(5);
-        let max_target = before_tokens.len().min(5);
-
-        // Search longest replacement span first, then longest target suffix.
-        let mut best: Option<(usize, usize)> = None;
-        'search: for repl_len in (1..=max_repl).rev() {
-            let repl = &after_tokens[..repl_len];
-            let repl_is_full_clause = repl_len == after_tokens.len();
-            // If more words remain in the same clause after the replacement, only allow clean
-            // adverbial/prepositional/conjunction continuations so we never splice a subject verb
-            // clause (e.g. "4 PM, actually 3 PM works better" or "Alex, I mean Jordan knows").
-            if !repl_is_full_clause && !is_continuation_starter(after_tokens[repl_len].text) {
-                continue;
+        // When cleanup hesitation handling is enabled and the preceding tokens end with 1-2 mixed-case
+        // hesitation fillers ("Uh", "Um", never all-caps "UH"), try peeling them FIRST (using `prev_end`
+        // as `sep_start` so kept schedules have no stray trailing space) so "Text Jose at 3 PM Uh, actually,
+        // that's Sarah." replaces "Jose" instead of treating "Uh" as a ProperName. If peeling finds no match
+        // AND the hesitation was followed by punctuation (e.g. "We visited Um, actually, make that Rice."),
+        // fall back to direct matching.
+        let mut peeled_hesitation = false;
+        if allow_hesitation && !pivot.has_period_sep && before_tokens.len() >= 2 {
+            let mut peel = 0usize;
+            while peel < 2 && peel + 1 < before_tokens.len() {
+                let tok = before_tokens[before_tokens.len() - 1 - peel];
+                if !is_mixed_case_hesitation_token(tok.text) {
+                    break;
+                }
+                peel += 1;
             }
-            for target_len in (1..=max_target).rev() {
-                let target = &before_tokens[before_tokens.len() - target_len..];
-                if spans_match(target, repl, pivot, before_tokens.len(), repl_is_full_clause) {
-                    // For separator-less `actually`, require strict non-name typed value match (Time/Day/Month/Number).
-                    if pivot.kind == PivotKind::Actually && !pivot.has_comma_sep && !pivot.has_period_sep {
-                        let strict_typed = matches!(
-                            (classify_span(target), classify_span(repl)),
-                            (
-                                Some(SpanKind::Time | SpanKind::Day | SpanKind::MonthOrDate | SpanKind::Number),
-                                Some(SpanKind::Time | SpanKind::Day | SpanKind::MonthOrDate | SpanKind::Number)
-                            )
-                        );
-                        if !strict_typed {
-                            continue;
-                        }
+            if peel > 0 {
+                peeled_hesitation = true;
+                let trimmed_before = &before_tokens[..before_tokens.len() - peel];
+                let first_hes = before_tokens[before_tokens.len() - peel];
+                let prev_end = trimmed_before.last().unwrap().end;
+                let gap_before_hes = &text[prev_end..first_hes.start];
+                let hes_span = &text[first_hes.start..pivot.sep_start];
+                if !gap_before_hes.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+                    && gap_before_hes.trim().is_empty()
+                    && !hes_span.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+                    && !contains_quote_or_bracket(hes_span)
+                {
+                    let adjusted = PivotMatch {
+                        sep_start: prev_end,
+                        ..pivot
+                    };
+                    if let Some(rewritten) = try_match_pivot_with_before(
+                        text,
+                        sent_start,
+                        adjusted,
+                        trimmed_before,
+                        resolve_restarted_schedules,
+                        allow_hesitation,
+                    ) {
+                        return Some(rewritten);
                     }
-                    best = Some((target_len, repl_len));
-                    break 'search;
                 }
             }
         }
 
-        let Some((target_len, repl_len)) = best else {
-            continue;
-        };
-
-        let target_start = before_tokens[before_tokens.len() - target_len].start;
-        let repl_span_start = after_tokens[0].start;
-        let repl_span_end = after_tokens[repl_len - 1].end;
-        let mut replacement = text[repl_span_start..repl_span_end].to_owned();
-
-        // Preserve sentence-start capitalization when replacing the very first word of a sentence.
-        if target_len == before_tokens.len()
-            && text[target_start..].chars().next().is_some_and(char::is_uppercase)
-            && replacement.chars().next().is_some_and(char::is_lowercase)
-        {
-            let mut chars = replacement.chars();
-            if let Some(first) = chars.next() {
-                replacement = format!("{}{}", first.to_uppercase(), chars.as_str());
+        if !peeled_hesitation || pivot.has_comma_sep {
+            if let Some(rewritten) = try_match_pivot_with_before(
+                text,
+                sent_start,
+                pivot,
+                &before_tokens,
+                resolve_restarted_schedules,
+                allow_hesitation,
+            ) {
+                return Some(rewritten);
             }
         }
-
-        let mut out = String::with_capacity(text.len());
-        out.push_str(&text[..target_start]);
-        out.push_str(&replacement);
-        out.push_str(&text[repl_span_end..]);
-        return Some(out);
     }
     None
 }
 
-fn apply_self_corrections_counted(raw: &str) -> (String, u32) {
-    if raw.is_empty() || raw.len() > 2_000_000 || !FAST_PIVOT_HINT.is_match(raw) {
+// An abandoned "let's" has no action before the explicit restart. Keep
+// complete negative instructions, quoted speech and questions untouched.
+static LETS_RESTART: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^yes,[ \t]+let['’]s,?[ \t]+no,?[ \t]+(let['’]s[ \t]+\p{L}[^?!\r\n]*)$").unwrap()
+});
+
+fn apply_self_corrections_counted(raw: &str, resolve_restarted_schedules: bool) -> (String, u32) {
+    apply_self_corrections_counted_with_opts(
+        raw,
+        resolve_restarted_schedules,
+        resolve_restarted_schedules,
+    )
+}
+
+fn apply_self_corrections_counted_with_opts(
+    raw: &str,
+    resolve_restarted_schedules: bool,
+    allow_hesitation: bool,
+) -> (String, u32) {
+    if raw.is_empty() || raw.len() > 2_000_000 {
         return (raw.to_owned(), 0);
     }
     let mut current = raw.to_owned();
     let mut count = 0u32;
+    if resolve_restarted_schedules {
+        if let Some(caps) = LETS_RESTART.captures(raw) {
+            current = format!("L{}", &caps[1][1..]);
+            count = 1;
+        }
+    }
+    if !FAST_PIVOT_HINT.is_match(&current) {
+        return (current, count);
+    }
     for _ in 0..16 {
-        let Some(next) = try_apply_one_self_correction(&current) else {
+        let Some(next) = try_apply_one_self_correction(
+            &current,
+            resolve_restarted_schedules,
+            allow_hesitation,
+        ) else {
             break;
         };
         if next == current {
@@ -4158,11 +6644,47 @@ fn apply_self_corrections_counted(raw: &str) -> (String, u32) {
 /// value/clause and followed by a clear replacement. Leaves sentence-initial pivots, normal adverb
 /// uses, apologies, and incomplete pivots untouched.
 #[allow(dead_code)]
-pub fn apply_self_corrections(raw: &str) -> String {
-    apply_self_corrections_counted(raw).0
+pub(crate) fn apply_self_corrections(raw: &str) -> String {
+    apply_self_corrections_counted(raw, false).0
 }
 
-fn is_inside_quotes_or_backticks(text: &str, cmd_start: usize, cmd_end: usize) -> bool {
+fn is_open_quote_boundary(prev: Option<char>, next: Option<char>) -> bool {
+    prev.is_none_or(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | '[' | '{' | '<' | ':' | ',' | ';' | '—' | '–' | '-' | '"' | '\'' | '“' | '‘'
+            )
+    }) && next.is_some_and(|c| !c.is_whitespace())
+}
+
+fn is_close_quote_boundary(prev: Option<char>, next: Option<char>) -> bool {
+    prev.is_some_and(|c| !c.is_whitespace())
+        && next.is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ','
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | '”'
+                        | '’'
+                        | '—'
+                        | '–'
+                        | '-'
+                )
+        })
+}
+
+pub(crate) fn is_inside_quotes_or_backticks(text: &str, cmd_start: usize, cmd_end: usize) -> bool {
     let prefix = &text[..cmd_start];
     if prefix.chars().filter(|&c| c == '`').count() % 2 == 1
         || prefix.chars().filter(|&c| c == '"').count() % 2 == 1
@@ -4178,6 +6700,84 @@ fn is_inside_quotes_or_backticks(text: &str, cmd_start: usize, cmd_end: usize) -
     let right = text[cmd_end..].trim_start().chars().next();
     if matches!(left, Some('\'' | '‘')) && matches!(right, Some('\'' | '’')) {
         return true;
+    }
+
+    let mut double_depth = 0usize;
+    let mut single_depth = 0usize;
+    let mut curly_single_depth = 0usize;
+
+    let step_quote_depths = |idx: usize,
+                             ch: char,
+                             dbl: &mut usize,
+                             sgl: &mut usize,
+                             csgl: &mut usize| {
+        let prev = text[..idx].chars().next_back();
+        let next = text[idx + ch.len_utf8()..].chars().next();
+        match ch {
+            '"' => {
+                if *dbl > 0 && is_close_quote_boundary(prev, next) {
+                    *dbl -= 1;
+                } else if is_open_quote_boundary(prev, next) {
+                    *dbl += 1;
+                }
+            }
+            '\'' => {
+                let is_contraction =
+                    prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric);
+                if !is_contraction {
+                    if *sgl > 0 && is_close_quote_boundary(prev, next) {
+                        *sgl -= 1;
+                    } else if is_open_quote_boundary(prev, next) {
+                        *sgl += 1;
+                    }
+                }
+            }
+            '‘' => {
+                if is_open_quote_boundary(prev, next) {
+                    *csgl += 1;
+                }
+            }
+            '’' => {
+                let is_contraction =
+                    prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric);
+                if !is_contraction && *csgl > 0 && is_close_quote_boundary(prev, next) {
+                    *csgl -= 1;
+                }
+            }
+            _ => {}
+        }
+    };
+
+    for (idx, ch) in prefix.char_indices() {
+        step_quote_depths(
+            idx,
+            ch,
+            &mut double_depth,
+            &mut single_depth,
+            &mut curly_single_depth,
+        );
+    }
+
+    if double_depth == 0 && single_depth == 0 && curly_single_depth == 0 {
+        return false;
+    }
+
+    let (mut dbl_after, mut sgl_after, mut csgl_after) =
+        (double_depth, single_depth, curly_single_depth);
+    for (rel_idx, ch) in text[cmd_end..].char_indices() {
+        step_quote_depths(
+            cmd_end + rel_idx,
+            ch,
+            &mut dbl_after,
+            &mut sgl_after,
+            &mut csgl_after,
+        );
+        if (double_depth > 0 && dbl_after < double_depth)
+            || (single_depth > 0 && sgl_after < single_depth)
+            || (curly_single_depth > 0 && csgl_after < curly_single_depth)
+        {
+            return true;
+        }
     }
     false
 }
@@ -4724,7 +7324,7 @@ fn parse_spoken_frac_digits(raw: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn format_grouped_u64(n: u64) -> String {
+pub(crate) fn format_grouped_u64(n: u64) -> String {
     let s = n.to_string();
     if s.len() <= 3 {
         return s;
@@ -4739,7 +7339,35 @@ fn format_grouped_u64(n: u64) -> String {
     out
 }
 
-fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
+fn collect_vocab_ranges_from_entries(text: &str, vocab_entries: &[String]) -> Vec<(usize, usize)> {
+    let mut vocab_ranges = Vec::new();
+    for term in vocab_entries {
+        if term.is_empty() {
+            continue;
+        }
+        let pat = build_exact_vocab_pattern(term);
+        if let Ok(re) = Regex::new(&pat) {
+            for m in re.find_iter(text) {
+                if has_whole_word_boundaries(text, m.start(), m.end()) {
+                    vocab_ranges.push((m.start(), m.end()));
+                }
+            }
+        }
+    }
+    vocab_ranges
+}
+
+pub(crate) fn collect_vocab_ranges(text: &str, vocabulary: &str) -> Vec<(usize, usize)> {
+    if text.is_empty() || vocabulary.trim().is_empty() {
+        return Vec::new();
+    }
+    let vocab_entries = crate::storage::vocab_words(vocabulary);
+    collect_vocab_ranges_from_entries(text, &vocab_entries)
+}
+
+/// Collects byte spans for inline/fenced code, URLs, and emails (without `TECHNICAL` identifiers
+/// like `main.rs` or `snake_case`, which Vibe Coding intentionally resolves).
+pub(crate) fn collect_code_url_email_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges = inline_code_full_ranges(text);
     for m in FENCED_CODE.find_iter(text) {
         ranges.push((m.start(), m.end()));
@@ -4750,17 +7378,37 @@ fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
     for m in EMAIL_SPAN.find_iter(text) {
         ranges.push((m.start(), m.end()));
     }
+    ranges
+}
+
+pub(crate) fn collect_protected_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = collect_code_url_email_ranges(text);
     for (s, e, val) in technical_literal_matches(text) {
         if !is_standard_dot_abbrev_with_dot(text, e, val) {
             ranges.push((s, e));
         }
     }
-    ranges
+    ranges.retain(|&(s, e)| s < e);
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
 }
 
-fn is_protected_span(text: &str, protected: &[(usize, usize)], s: usize, e: usize) -> bool {
-    is_inside_quotes_or_backticks(text, s, e)
-        || protected.iter().any(|&(rs, re)| s < re && e > rs)
+pub(crate) fn range_overlaps_protected(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    start < end && ranges.iter().any(|&(rs, re)| start < re && end > rs)
+}
+
+pub(crate) fn is_protected_span(text: &str, protected: &[(usize, usize)], s: usize, e: usize) -> bool {
+    is_inside_quotes_or_backticks(text, s, e) || range_overlaps_protected(protected, s, e)
 }
 
 /// Deterministically normalizes spoken currency (`"twenty five dollars"` -> `"$25"`,
@@ -4770,7 +7418,7 @@ fn is_protected_span(text: &str, protected: &[(usize, usize)], s: usize, e: usiz
 ///
 /// Strictly skips matches inside quotes, inline/fenced code, URLs, emails, and technical literals.
 /// Returns `(normalized_text, changed)`.
-pub fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
+fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
     if text.is_empty() || text.len() > 2_000_000 {
         return (text.to_owned(), false);
     }
@@ -5055,6 +7703,276 @@ mod list_tests {
     }
 
     #[test]
+    fn repeated_spoken_digits_are_not_stutters() {
+        use crate::storage::Style;
+        for style in [Style::Clean, Style::Tighten] {
+            for (raw, bad) in [
+                ("Ticket number one.", "Ticket number one one."),
+                ("Ticket number zero, zero, one.", "Ticket number zero, one."),
+                ("Ticket number zero zero one.", "Ticket number zero one."),
+                ("Ticket number seven seven seven seven or eight.", "Ticket number seven or eight."),
+                ("The code is nine nine one.", "The code is nine one."),
+            ] {
+                let p = prepare_dictation_for_delivery(raw, "", &[], true);
+                assert!(!p.is_safe_output_for_style(bad, style, &[]), "{raw} {style:?}");
+                assert!(p.is_safe_output_for_style(raw, style, &[]), "{raw} {style:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn spoken_identifiers_require_the_label_and_the_whole_digit_sequence() {
+        for (raw, expected) in [
+            ("Garage code is four eight one nine. Love you.", "Garage code is 4819. Love you."),
+            ("We got invoice number eight eight four one, but it's late.", "We got invoice number 8841, but it's late."),
+            ("The reference number is AB seven seven three nine", "The reference number is AB7739"),
+            ("Use report number ER dash three three one two.", "Use report number ER-3312."),
+            ("Ticket number zero zero one nine.", "Ticket number 0019."),
+            ("Ticket number ZERO one two three four.", "Ticket number 01234."),
+        ] {
+            let prep = prepare_dictation_for_delivery(raw, "", &[], true);
+            assert_eq!(prep.corrected, expected, "{raw}");
+            assert!(prep.locally_edited);
+            assert_eq!(prepare_dictation_for_delivery(raw, "", &[], false).corrected, raw);
+        }
+        for raw in [
+            "She said \"garage code is one two three four. Love you.\"",
+            "Garage code is OH one two three four.", "Ticket number DASH one two three four.",
+            "Send four eight one nine.", "Ticket number one two three.",
+            "Garage code is one two three four five hundred.", "Invoice number one two three four point five.",
+            "Ticket number AB three three 1, 2.", "Ticket number seven seven seven seven or eight.",
+            "Ticket number one two three four, five.", "Ticket number one two three four three 7.",
+            "Garage code is one two three four\nfive", "Ticket number one two three four five six seven eight nine zero one two three.",
+            "Ticket number one two three four?", "Do not edit `ticket number one two three four`.",
+            "She said \"garage code is one two three four.\"", "Ticket number one two three four-inch labels.",
+            "Ticket number one two three four, sorry, five.", "Ticket number one two three four / five.",
+        ] {
+            assert_eq!(prepare_dictation_for_delivery(raw, "", &[], true).corrected, raw, "{raw}");
+        }
+    }
+
+    #[test]
+    fn repeated_recipient_or_ticket_requires_a_complete_self_correction() {
+        for (raw, expected) in [
+            ("Call Ben, sorry, call Priya.", "Call Priya."),
+            ("Call Ben Sorry, call Priya.", "Call Priya."),
+            ("Please text Maya sorry, text Clara.", "Please text Clara."),
+            ("Please email Mira, no wait, email Lena.", "Please email Lena."),
+            ("Text Maya. Sorry, text Clara.", "Text Clara."),
+            ("Use ticket 0019, sorry, ticket 0082.", "Use ticket 0082."),
+            ("Yes, let's no let's wait on that", "Let's wait on that"),
+        ] {
+            assert_eq!(apply_self_corrections_counted(raw, true), (expected.into(), 1), "{raw}");
+            assert_eq!(apply_self_corrections_counted(raw, false), (raw.into(), 0), "{raw}");
+        }
+        for raw in [
+            "Don't call Ben. Sorry, Call Priya.", "Call Ben, sorry, Call Priya or Max.",
+            "Don't use Ticket 0019, sorry, Ticket 0082.",
+            "Call Ben sorry, call Later.", "Call Ben sorry, call Back.", "Text Lea sorry, text Again.",
+            "Call Ben Sorry, call Priya?", "Call Ben sorry, text Priya.",
+            "Don't call Ben sorry, call Priya.", "Call Ben sorry, call Priya too.",
+            "I am sorry, call Priya.", "Use version 2 sorry, version 3.",
+            "Call Ben sorry, call Priya or Max.", "Call Ben\nsorry, call Priya.",
+            "Call Ben, sorry, call Priya?", "Don't call Ben, sorry, call Priya.",
+            "Call Ben, sorry, call Priya too.", "Call Ben, sorry, call Priya, then Ben.",
+            "Call Ben, sorry, call Priya instead of Mia.", "Call Ben, sorry, call Priya or Max.",
+            "Call Ben, sorry, Text Priya.", "Call Ben Smith, sorry, Call Priya or Max.",
+            "Call Ben, sorry, text Priya.", "Call Ben, sorry, call\nPriya.",
+            "I can call Ben, sorry, call Priya.", "Call Ben, sorry, call Priya's office.",
+            "Use ticket 0019, sorry, ticket 0082 or 0090.", "Use ticket 1795, sorry, ticket 1800?",
+            "Yes, let's no let's wait?", "Yes, let's not go, let's wait.",
+        ] {
+            assert_eq!(apply_self_corrections_counted(raw, true), (raw.into(), 0), "{raw}");
+        }
+    }
+
+    #[test]
+    fn self_corrections_repeated_numeric_labels_require_cleanup() {
+        for (raw, expected) in [
+            (
+                "Upgrade the project to Node 20, sorry, Node 22, and update the config.",
+                "Upgrade the project to Node 22, and update the config.",
+            ),
+            (
+                "Use version 1.4, make that version 1.5.",
+                "Use version 1.5.",
+            ),
+            (
+                "It's this Saturday, starting at 9, sorry, starting at 10 at the garden.",
+                "It's this Saturday, starting at 10 at the garden.",
+            ),
+            (
+                "He's coming Tuesday the 14th. No wait, Wednesday the 15th to finish up.",
+                "He's coming Wednesday the 15th to finish up.",
+            ),
+        ] {
+            let on = prepare_dictation_for_delivery(raw, "", &[], true);
+            assert_eq!(on.corrected, expected, "{raw}");
+            assert_eq!(on.fixes.corrections, 1);
+            assert!(on.self_corrected);
+            let off = prepare_dictation_for_delivery(raw, "", &[], false);
+            assert_eq!(off.corrected, raw, "{raw}");
+            assert!(!off.self_corrected);
+        }
+    }
+
+    #[test]
+    fn self_corrections_do_not_consume_clarifying_questions() {
+        for raw in [
+            "Use Node 20. Sorry, Node 22?",
+            "Use Node 20. Sorry, Node 22, right?",
+            "The meeting is starting at 9. Sorry, starting at 10?",
+            "He's coming Tuesday the 14th. No wait, Wednesday the 15th?",
+            "The deadline is May 3. Sorry, June 4?",
+            "The deadline is Monday. Sorry, Tuesday?",
+            "We meet Thursday. Actually, we meet Friday?",
+            "Call Alex. Sorry, Jordan?",
+        ] {
+            for cleanup in [true, false] {
+                let (corrected, count) = apply_self_corrections_counted(raw, cleanup);
+                assert_eq!(corrected, raw, "{raw}");
+                assert_eq!(count, 0, "{raw}");
+            }
+        }
+        let (corrected, count) = apply_self_corrections_counted(
+            "Use Node 20. Sorry, Node 22. Can you help?", true,
+        );
+        assert_eq!(corrected, "Use Node 22. Can you help?");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn self_corrections_do_not_merge_separate_lines() {
+        for raw in [
+            "Use Node 20.\n\nSorry, Node 22.",
+            "Use version 4.1.\r\nSorry, version 4.2.",
+            "He's coming Tuesday the 14th.\nNo wait, Wednesday the 15th.",
+            "The deadline is May 3. Sorry,\nJune 4.",
+            "Meet Thursday.\nActually, meet Friday.",
+            "Call Alex,\nI mean Jordan.",
+        ] {
+            for cleanup in [true, false] {
+                let (corrected, count) = apply_self_corrections_counted(raw, cleanup);
+                assert_eq!(corrected, raw, "{raw}");
+                assert_eq!(count, 0, "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn self_corrections_keep_alternatives_after_clause_separators() {
+        for raw in [
+            "Use Node 20, sorry, Node 22 — or 23.",
+            "Use Node 20, sorry, Node 22; or 23.",
+            "Use Node 20, sorry, Node 22, or 23.",
+            "It starts at 4 PM, sorry, 5 PM — or 6 PM.",
+            "Meet Monday, sorry, Tuesday; or Wednesday.",
+            "He's coming Tuesday the 14th. No wait, Wednesday the 15th — or Thursday.",
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(raw, true);
+            assert_eq!(corrected, raw, "{raw}");
+            assert_eq!(count, 0, "{raw}");
+        }
+    }
+
+    #[test]
+    fn self_corrections_repeated_numeric_labels_preserve_ambiguous_cases() {
+        for raw in [
+            "Use Node 20, sorry, Python 22.",
+            "Use Node 20, sorry, Node 22 is not supported.",
+            "Use Node 20, sorry, Node 22 or 23.",
+            "Use Node 20, sorry, Node (22).",
+            "Use Node 20, sorry, Node 22, too.",
+            "Keep 'Node 20, sorry, Node 22' in the quote.",
+            "Use Node 20, sorry, Node 22, not 20.",
+            "Use Node 20, actually Node 22 is faster.",
+            "Use Node 20, sorry, Node 22%",
+            "Use Node 20, sorry, Node.",
+            "Use Node 20. Sorry, Node 22 failed.",
+            "Use `Node 20, sorry, Node 22` in the example.",
+            "It's starting at 9, sorry, starting at 10 dollars.",
+            "He's coming Tuesday the 14th. No wait, Wednesday the 15th is busy.",
+        ] {
+            // Currency normalization runs separately and still converts "10 dollars" to "$10".
+            let (corrected, count) = apply_self_corrections_counted(raw, true);
+            assert_eq!(corrected, raw, "{raw}");
+            assert_eq!(count, 0, "{raw}");
+        }
+    }
+
+    #[test]
+    fn corrections_keep_uncertain_values_and_late_qualifiers() {
+        for raw in [
+            "Use Node 20. Sorry, Node 22, as I understand it, is unsupported.",
+            "Use Node 20. Sorry, Node 22, I think, right?",
+            "Starting at 9, sorry, starting at 10 at home or at 11 in town.",
+            "Use version 2, sorry, version.",
+            "Use version 1.4, make that version 1.5, unless the patch fails.",
+            "Use Node 20, sorry, Node 22, and not 23.",
+            "Use version 2, sorry, version\n3.",
+            "Call Alex. Sorry, Jordan, is that right?",
+            "Call Alex. Sorry, Jordan, I think, right?",
+            "We are starting at 9. Sorry, starting at 10 at home is impossible.",
+            "Book Tuesday the 14th. Sorry, Wednesday the 15th at noon is booked.",
+            "Schedule Tuesday the 14th. Sorry, Wednesday the 15th at noon won't work.",
+            "Use Node 20. Sorry, Node 22, and the old one is required.",
+            "Use version 2, sorry, version 3, and then 4 instead.",
+        ] {
+            for cleanup in [true, false] {
+                assert_eq!(apply_self_corrections_counted(raw, cleanup), (raw.into(), 0), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn tighten_keeps_requests_and_the_speakers_final_question() {
+        use crate::storage::Style;
+        for (raw, wrong) in [
+            ("Before closing, can you restock the paper and lock the door? Thanks.",
+             "Before closing, restock the paper and lock the door. Thanks."),
+            ("Can you summarize the meeting notes below into three takeaways?",
+             "Summarize the meeting notes below into three takeaways."),
+            ("I was going to what if we split a dinner and some flowers for the anniversary?",
+             "I was going to split a dinner and some flowers for the anniversary."),
+            ("Could you please check the report for me this afternoon",
+             "Please check the report for me this afternoon."),
+            ("Are we ready to start the meeting?", "Are we ready to start the meeting."),
+            ("Are we ready? Is the report final?", "Are we ready. Is the report final?"),
+            ("Are you ready? We are ready.", "Are you ready. We are ready?"),
+            ("We should not approve the report and send the draft.",
+             "We should not send the draft."),
+            ("Do not send the report to Alex. Send the copy to Kim.",
+             "Do not send the copy to Kim."),
+            ("Check with Priya about the 12.50 charge.", "Check with Priya about the 1250 charge."),
+            ("Ask Priya about the schedule for tomorrow.", "Ask about the schedule for tomorrow."),
+        ] {
+            assert!(!is_safe_for_style(raw, wrong, "", Style::Tighten, &[]), "{raw}");
+        }
+        for (raw, good) in [
+            ("Um, can you check the report?", "Can you check the report?"),
+            ("Did you? Did you take the trash out already?", "Did you take the trash out already?"),
+            ("I was going to what if we split a dinner and some flowers for the anniversary?",
+             "What if we split a dinner and some flowers for the anniversary?"),
+        ] {
+            assert!(is_safe_for_style(raw, good, "", Style::Tighten, &[]), "{raw}");
+        }
+    }
+
+    #[test]
+    fn explicit_lets_restart_keeps_the_final_choice_only_with_cleanup() {
+        assert_eq!(apply_self_corrections_counted("Yes, let's no, let's meet Monday, sorry, Tuesday.", true),
+                   ("Let's meet Tuesday.".into(), 2));
+        for raw in ["Yes, let's no, let's wait on that", "Yes, let's, no, let's wait on that"] {
+            assert_eq!(apply_self_corrections_counted(raw, true), ("Let's wait on that".into(), 1));
+            assert_eq!(apply_self_corrections_counted(raw, false), (raw.into(), 0));
+        }
+        for raw in ["Yes, let's say no, let's wait on that", "Yes, let's no, let's wait?",
+                    "Yes, let's no, let's", "He said “Yes, let's no, let's go.”"] {
+            assert_eq!(apply_self_corrections_counted(raw, true), (raw.into(), 0));
+        }
+    }
+
+    #[test]
     fn self_corrections_preserve_normal_prose_and_safety_invariants() {
         for untouched in [
             // Sentence-initial pivots
@@ -5099,6 +8017,434 @@ mod list_tests {
             "She wrote \"Order 5 boxes, make that 8 boxes\" in the doc.",
         ] {
             assert_eq!(apply_self_corrections(untouched), untouched, "{untouched}");
+        }
+    }
+
+    #[test]
+    fn self_corrections_resolve_natural_lead_ins_and_compound_schedules() {
+        use crate::storage::Style;
+        for (raw, expected) in [
+            (
+                "Alright, now I'm gonna test whether or not it can correct names. I'm supposed to be texting Ben's at three. Actually, that's Sarah And that's Thursday at five",
+                "Alright, now I'm gonna test whether or not it can correct names. I'm supposed to be texting Sarah Thursday at five",
+            ),
+            (
+                "That did not work I'm gonna test it again, maybe it's just under load. I need to test Jose at three P.M. Actually, that's Sarah at 4 p.m.",
+                "That did not work I'm gonna test it again, maybe it's just under load. I need to test Sarah at 4 p.m.",
+            ),
+            ("Text Ben, sorry, text Priya at 3.", "Text Priya at 3."),
+            ("Text Ben at 2, sorry, text Priya at 3.", "Text Priya at 3."),
+            (
+                "I need to text Jose at 3 PM. Actually, that's Sarah.",
+                "I need to text Sarah at 3 PM.",
+            ),
+            (
+                "I need to text Jose at three P.M. Actually, that's 4 p.m. Can you remind me?",
+                "I need to text Jose at 4 p.m. Can you remind me?",
+            ),
+            (
+                "I'm supposed to be texting Ben at three. Actually, that's Sarah, and that's Thursday at 5 PM.",
+                "I'm supposed to be texting Sarah Thursday at 5 PM.",
+            ),
+            (
+                "Let's meet at three. Actually, it's Thursday at five.",
+                "Let's meet Thursday at five.",
+            ),
+            (
+                "Meet Thursday at three. Actually, that's at five.",
+                "Meet Thursday at five.",
+            ),
+            (
+                "Meet at 4 p.m., actually at 3 p.m. tomorrow.",
+                "Meet at 3 p.m. tomorrow.",
+            ),
+            // Meridiem period hygiene when keeping an existing schedule
+            (
+                "I need to text Jose at 3 p.m., actually, that's Sarah.",
+                "I need to text Sarah at 3 p.m.",
+            ),
+            (
+                "Text Ben at 2 p.m., sorry, text Priya.",
+                "Text Priya at 2 p.m.",
+            ),
+            (
+                "I need to text Jose at 3 p.m. Actually, that's Sarah",
+                "I need to text Sarah at 3 p.m.",
+            ),
+            (
+                "I need to text Jose at 3 p.m. Actually, that's Sarah!",
+                "I need to text Sarah at 3 p.m.!",
+            ),
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(raw, true);
+            assert_eq!(corrected, expected, "raw={raw}");
+            assert!(count >= 1, "expected count >= 1 for raw={raw}");
+        }
+
+        for untouched in [
+            "Let's meet at 4 PM. Actually, that's too late.",
+            "Call Alex. Actually, that's fine.",
+            "Don't text Jose at 3 PM. Actually, that's Sarah at 4 PM.",
+            "I need to text Jose at 3 PM. Actually, that's Sarah?",
+            "I need to text Jose at 3 PM. Actually, that's Sarah, or maybe Priya.",
+            "Text Jose at 3 PM. Actually, that's Sarah is busy.",
+            // Adversarial review regression guards (verbs, vocatives, p.m.+weekday, ?, delimiters, sentence-start, newlines)
+            "I need to text Ben at 3 PM. Sorry, Text Priya at 4 PM.",
+            "Text Ben at 3 PM. Actually, Call Priya.",
+            "Text Ben at 3 PM. Actually, Call at 4 PM.",
+            "We met Jose at 3 PM. Actually, Sarah, bring the laptop.",
+            "I met Jose at 3 PM. Actually, that's Sarah, my manager.",
+            "Don't meet at 3 p.m. Thursday. Actually, that's Friday.",
+            "Text Jose at 4 p.m. Actually, that's Sarah at 3 p.m. Friday?",
+            "I'm texting Ben at three. Actually, that's Sarah, and Thursday at 5 p.m., right?",
+            "I need to text Jose at 3 p.m. Actually, that's Sarah, Dr. Lee?",
+            "(Text Jose at 3 PM. Actually, that's Sarah at 4 PM.)",
+            "Text Jose at 3 PM. Actually, that's \"Sarah\" at 4 PM.",
+            "Text \"Jose\" at 3 PM. Actually, that's Sarah at 4 PM.",
+            "Meet at 3 PM. Actually, that's at (4 PM).",
+            "Dinner at 7 PM. Actually, that's Sarah.",
+            "Leave at 3 PM. Actually, that's Sarah.",
+            "Perfect. Actually, that's Sarah.",
+            "Text Ben at three. Actually, that's Sarah, and Thursday at 5 PM\nor Friday?",
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(untouched, true);
+            assert_eq!(corrected, untouched, "untouched={untouched}");
+            assert_eq!(count, 0, "expected count == 0 for untouched={untouched}");
+        }
+
+        // End-to-end check: once resolved by prepare_dictation_for_delivery, punctuated LLM output
+        // passes is_safe_output_for_style(Style::Tighten).
+        let prep_a = prepare_dictation_for_delivery(
+            "Alright, now I'm gonna test whether or not it can correct names. I'm supposed to be texting Ben's at three. Actually, that's Sarah And that's Thursday at five",
+            "",
+            &[],
+            true,
+        );
+        assert!(prep_a.self_corrected);
+        assert!(prep_a.is_safe_output_for_style(
+            "Alright, now I'm gonna test whether or not it can correct names. I'm supposed to be texting Sarah Thursday at five.",
+            Style::Tighten,
+            &[],
+        ));
+
+        let prep_b = prepare_dictation_for_delivery(
+            "That did not work I'm gonna test it again, maybe it's just under load. I need to test Jose at three P.M. Actually, that's Sarah at 4 p.m.",
+            "",
+            &[],
+            true,
+        );
+        assert!(prep_b.self_corrected);
+        assert!(prep_b.is_safe_output_for_style(
+            "That did not work. I'm gonna test it again, maybe it's just under load. I need to test Sarah at 4 PM.",
+            Style::Tighten,
+            &[],
+        ));
+    }
+
+    #[test]
+    fn hesitation_fillers_and_trailing_purpose_clauses_in_self_corrections() {
+        for (raw, expected) in [
+            (
+                "Um, let's text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM. So everyone has the notes.",
+                "Um, let's text Sarah at 4 PM. So everyone has the notes.",
+            ),
+            (
+                "Um, let's text Jose at 3 PM — uh, actually, that's Sarah at 4 PM so everyone has the notes.",
+                "Um, let's text Sarah at 4 PM so everyone has the notes.",
+            ),
+            (
+                "Let's text Jose at 3 PM, uh, actually, uh, that's Sarah at 4 PM.",
+                "Let's text Sarah at 4 PM.",
+            ),
+            (
+                "Let's text Jose at 3 PM uh, actually, that's Sarah at 4 PM.",
+                "Let's text Sarah at 4 PM.",
+            ),
+            (
+                "I need to text Jose at 3 p.m. Uh, actually, that's Sarah at 4 p.m. So everyone is ready.",
+                "I need to text Sarah at 4 p.m. So everyone is ready.",
+            ),
+            (
+                "I need to text Jose at 3 p.m., uh, actually, that's Sarah at 4 p.m. so everyone is ready.",
+                "I need to text Sarah at 4 p.m. so everyone is ready.",
+            ),
+            (
+                "Let's meet Tuesday at 10 AM, um, make that Wednesday at 11 AM so we can prepare.",
+                "Let's meet Wednesday at 11 AM so we can prepare.",
+            ),
+            ("Call Ben. Um, sorry, call Priya.", "Call Priya."),
+            (
+                "Meet Tuesday, sorry, Wednesday, uh, actually Thursday.",
+                "Meet Thursday.",
+            ),
+            ("We visited UH, actually, make that Rice.", "We visited Rice."),
+            ("We visited Um, actually, make that Rice.", "We visited Rice."),
+            (
+                "Um, let's text Jose at 3 p.m. Uh, actually. That's Sarah at 4 PM so everyone has the notes.",
+                "Um, let's text Sarah at 4 PM so everyone has the notes.",
+            ),
+            (
+                "Um, let's text Jose at 3 PM, uh, actually. That's Sarah at 4 PM so everyone has the notes.",
+                "Um, let's text Sarah at 4 PM so everyone has the notes.",
+            ),
+            (
+                "Let's text Jose at 3 p.m. Uh, actually, uh. That's Sarah at 4 PM.",
+                "Let's text Sarah at 4 PM.",
+            ),
+            (
+                "Let's meet at 3 p.m. Uh, actually. 4 p.m.",
+                "Let's meet at 4 p.m.",
+            ),
+            ("Call Ben. Um, sorry. Call Priya.", "Call Priya."),
+            ("Let's meet at 3 PM, actually. Make that 4 PM.", "Let's meet at 4 PM."),
+            (
+                "Um, let's text Jose at 3 PM, uh, actually. Make that Sarah at 4 PM.",
+                "Um, let's text Sarah at 4 PM.",
+            ),
+            (
+                "Let's text Jose at 3 PM. Actually. That's Sarah at 4 PM.",
+                "Let's text Sarah at 4 PM.",
+            ),
+            (
+                "Let's meet at 3 p.m. Uh, actually. At 4 p.m.",
+                "Let's meet at 4 p.m.",
+            ),
+            (
+                "Let's meet today. Uh, actually. Tomorrow.",
+                "Let's meet tomorrow.",
+            ),
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(raw, true);
+            assert_eq!(corrected, expected, "raw={raw}");
+            assert!(count >= 1, "expected count >= 1 for raw={raw}");
+        }
+
+        // End-to-end prepare_dictation_for_delivery + filler strip + Tighten safety check.
+        let prep = prepare_dictation_for_delivery(
+            "Um, let's text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM. So everyone has the notes.",
+            "",
+            &[],
+            true,
+        );
+        assert!(prep.self_corrected);
+        assert_eq!(
+            strip_vocal_fillers(&prep.corrected, "").0,
+            "Let's text Sarah at 4 PM. So everyone has the notes."
+        );
+        assert!(prep.is_safe_output_for_style(
+            "Let's text Sarah at 4 PM so everyone has the notes.",
+            crate::storage::Style::Tighten,
+            &[],
+        ));
+
+        let prep_period = prepare_dictation_for_delivery(
+            "Um, let's text Jose at 3 p.m. Uh, actually. That's Sarah at 4 PM so everyone has the notes.",
+            "",
+            &[],
+            true,
+        );
+        assert!(prep_period.self_corrected);
+        assert_eq!(
+            strip_vocal_fillers(&prep_period.corrected, "").0,
+            "Let's text Sarah at 4 PM so everyone has the notes."
+        );
+        assert!(prep_period.is_safe_output_for_style(
+            "Let's text Sarah at 4 PM so everyone has the notes.",
+            crate::storage::Style::Tighten,
+            &[],
+        ));
+
+        // Plain Dictation (cleanup == false) must preserve vocal fillers and avoid cleanup-only resolution.
+        let plain_raw = "Let's text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM.";
+        assert_eq!(
+            apply_self_corrections_counted(plain_raw, false),
+            (plain_raw.to_owned(), 0)
+        );
+
+        // Custom vocabulary explicitly protecting a hesitation (including elongated / multi-word forms) disables hesitation swallowing.
+        let vocab_prep = prepare_dictation_for_delivery(plain_raw, "uh", &[], true);
+        assert!(!vocab_prep.self_corrected);
+        let vocab_long = prepare_dictation_for_delivery(
+            "Let's text Jose at 3 PM. Uhhhh, actually, that's Sarah at 4 PM.",
+            "uhhhh",
+            &[],
+            true,
+        );
+        assert!(!vocab_long.self_corrected);
+
+        // Negative safety guards (hyphenated interjections, subject clauses, questions, alternatives, negation, newlines, parens, adversarial review counterexamples).
+        for untouched in [
+            "Uh-huh, actually, that's fine.",
+            "Actually, uh-huh, let's wait.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah is busy.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM so maybe wait?",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM or 5 PM.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM, uh, or 5 PM.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM, um, not 3 PM.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM, uh, maybe 5 PM.",
+            "Let's meet at 3 PM, actually, 4 PM to check with Jose but keep 3 PM open.",
+            "Let's meet Tuesday at 10 AM, um, make that Wednesday at 11 AM because if Sarah replies we keep Tuesday.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM because Sarah cannot make 4 PM.",
+            "Text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM so no change to 3 PM.",
+            "We saw Jose. Actually, that's Sarah for you.",
+            "Ask Jose. Uh, actually, that's Sarah for sure.",
+            "Put it in the kitchen. Uh, actually, in the garage.",
+            "Turn left. Uh, actually, right.",
+            "Don't text Jose at 3 PM. Uh, actually, that's Sarah at 4 PM.",
+            "Text Jose at 3 PM.\nUh, actually, that's Sarah at 4 PM.",
+            "Text Jose (uh, actually, that's Sarah) at 4 PM.",
+            "Let's meet Monday, actually. Tuesday.",
+            "We met Monday. Actually. Tuesday worked better.",
+            "We finished the sprint. Actually. Let's meet tomorrow.",
+            "Let's meet at 4 PM, actually.",
+            "I'm sorry. Call Priya.",
+            "I missed the call. Sorry. Driving.",
+            "Call Ben at 2 PM. Sorry. Busy.",
+            "Meet Jose at 3 PM. Actually. Cancelled.",
+            "I tried Claude. Actually. Best for coding.",
+            "I spoke with Sarah. I mean. Wild.",
+            "I'm free on Monday, actually. That's tomorrow.",
+            "I prefer Monday, actually. It is Friday.",
+            "We can meet at 3 PM, actually. It's 4 PM for Sarah.",
+            "I emailed Jose, actually. That's Sarah.",
+            "The flight lands at 3 p.m. actually. 4 p.m.",
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(untouched, true);
+            assert_eq!(corrected, untouched, "untouched={untouched}");
+            assert_eq!(count, 0, "expected count == 0 for untouched={untouched}");
+        }
+    }
+
+    #[test]
+    fn self_corrections_resolve_day_parts_compound_make_that_and_modified_quantities() {
+        for (raw, expected) in [
+            (
+                "Uh Book the flight for Tuesday morning. Sorry, make that Wednesday afternoon instead.",
+                "Uh Book the flight for Wednesday afternoon instead.",
+            ),
+            (
+                "Order twelve wireless headsets Uh actually make that sixteen headsets for the new team.",
+                "Order sixteen wireless headsets for the new team.",
+            ),
+            (
+                "Book Tuesday morning, sorry, make that Wednesday afternoon.",
+                "Book Wednesday afternoon.",
+            ),
+            (
+                "Let's meet Tuesday morning. Sorry. Make that Wednesday afternoon.",
+                "Let's meet Wednesday afternoon.",
+            ),
+            (
+                "Let's meet next Tuesday morning, I mean, make that this Wednesday evening.",
+                "Let's meet this Wednesday evening.",
+            ),
+            (
+                "Schedule Monday night, no wait, make that Friday evening please.",
+                "Schedule Friday evening please.",
+            ),
+            (
+                "Let's meet today morning. Sorry, make that tomorrow afternoon instead.",
+                "Let's meet tomorrow afternoon instead.",
+            ),
+            (
+                "Meet on Tuesday morning. Actually, that's on Wednesday afternoon.",
+                "Meet on Wednesday afternoon.",
+            ),
+            (
+                "Buy one wireless headset, sorry, make that two headsets.",
+                "Buy two wireless headsets.",
+            ),
+            (
+                "Buy two wireless headsets, make that one headset.",
+                "Buy one wireless headset.",
+            ),
+            (
+                "Order 5 large USB-C cables, actually, make that 8 cables.",
+                "Order 8 large USB-C cables.",
+            ),
+            (
+                "Order 12 blue shirts, make that 16 red shirts.",
+                "Order 16 red shirts.",
+            ),
+            (
+                "Text Ben at 2 PM Uh, sorry, text Priya.",
+                "Text Priya at 2 PM.",
+            ),
+            (
+                "Text Jose at 3 PM Uh, actually, that's Sarah.",
+                "Text Sarah at 3 PM.",
+            ),
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(raw, true);
+            assert_eq!(corrected, expected, "raw={raw}");
+            assert!(count >= 1, "expected count >= 1 for raw={raw}");
+        }
+
+        // End-to-end prepare_dictation_for_delivery + strip_vocal_fillers + Tighten safety check
+        // on the exact Parakeet transcripts captured during the 10-take warm benchmark.
+        let prep_day = prepare_dictation_for_delivery(
+            "Uh Book the flight for Tuesday morning. Sorry, make that Wednesday afternoon instead.",
+            "",
+            &[],
+            true,
+        );
+        assert!(prep_day.self_corrected);
+        assert_eq!(
+            strip_vocal_fillers(&prep_day.corrected, "").0,
+            "Book the flight for Wednesday afternoon instead."
+        );
+        assert!(prep_day.is_safe_output_for_style(
+            "Book the flight for Wednesday afternoon instead.",
+            crate::storage::Style::Tighten,
+            &[],
+        ));
+
+        let prep_qty = prepare_dictation_for_delivery(
+            "Order twelve wireless headsets Uh actually make that sixteen headsets for the new team.",
+            "",
+            &[],
+            true,
+        );
+        assert!(prep_qty.self_corrected);
+        assert_eq!(
+            strip_vocal_fillers(&prep_qty.corrected, "").0,
+            "Order sixteen wireless headsets for the new team."
+        );
+        assert!(prep_qty.is_safe_output_for_style(
+            "Order sixteen wireless headsets for the new team.",
+            crate::storage::Style::Tighten,
+            &[],
+        ));
+
+        // Strict negative safety guards: idioms, apologies, comparisons, compound lists, negations, all-caps acronyms, clauses.
+        for untouched in [
+            "We failed. Make that clear.",
+            "We failed. Sorry, make that clear.",
+            "It broke. Make that official.",
+            "I'm sorry, make that happen.",
+            "Do you know what I mean, make that work?",
+            "Meet at 3 PM, actually 4 PM instead of 5 PM.",
+            "Order 12 apples and bananas, make that 16 bananas.",
+            "Don't order 12 wireless headsets, actually, make that 16 headsets.",
+            "We visited UH, actually, make that sixteen headsets.",
+            "Book Tuesday morning. Sorry, Wednesday afternoon is full.",
+            "Book Tuesday morning. Sorry, make that Wednesday afternoon, or Thursday?",
+            // Adversarial reviewer counterexamples (SVO clauses, article-stranding, comma idioms, fused pivot, unpunctuated Uh name, Rule 3 2-adj vs num+adj)
+            "One user reported bugs, actually, make that three bugs.",
+            "Two people need laptops, make that four laptops.",
+            "One customer bought headsets, sorry, make that two headsets.",
+            "Give two employees extra headsets, make that three headsets.",
+            "Order a dozen wireless headsets, actually make that sixteen headsets.",
+            "We failed, sorry, make that clear.",
+            "He tried, sorry, make that happen.",
+            "We shipped Tuesday, sorry, make that official.",
+            "Text Jose at 3 PM Uh actually make that Sarah.",
+            "Order 12 large blue shirts, make that 16 red shirts.",
+            "Meet at 3 PM actuallymake that 4 PM.",
+        ] {
+            let (corrected, count) = apply_self_corrections_counted(untouched, true);
+            assert_eq!(corrected, untouched, "untouched={untouched}");
+            assert_eq!(count, 0, "expected count == 0 for untouched={untouched}");
         }
     }
 
@@ -5987,6 +9333,464 @@ mod tests {
             assert!(
                 !is_safe_for_style(raw, bad, "", Style::Tighten, &[]),
                 "expected Tighten to reject polarity flip: {raw} -> {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_protected_and_vocab_ranges_cover_code_urls_emails_paths_quotes_and_vocab() {
+        let sample = "Check `don't` and https://example.com and src/main.rs or a@b.com plus Draftr and um.";
+        let protected = collect_protected_ranges(sample);
+        let code_start = sample.find("`don't`").unwrap();
+        assert!(is_protected_span(sample, &protected, code_start + 1, code_start + 6));
+        let url_start = sample.find("https://example.com").unwrap();
+        assert!(is_protected_span(
+            sample,
+            &protected,
+            url_start,
+            url_start + "https://example.com".len()
+        ));
+        let path_start = sample.find("src/main.rs").unwrap();
+        assert!(is_protected_span(
+            sample,
+            &protected,
+            path_start,
+            path_start + "src/main.rs".len()
+        ));
+        let email_start = sample.find("a@b.com").unwrap();
+        assert!(is_protected_span(
+            sample,
+            &protected,
+            email_start,
+            email_start + "a@b.com".len()
+        ));
+
+        let quoted = "\"don't\"";
+        assert!(is_protected_span(quoted, &collect_protected_ranges(quoted), 1, 6));
+
+        let vocab_ranges = collect_vocab_ranges(sample, "Draftr, um");
+        assert_eq!(vocab_ranges.len(), 2);
+        assert!(vocab_ranges.iter().any(|&(s, e)| &sample[s..e] == "Draftr"));
+        assert!(vocab_ranges.iter().any(|&(s, e)| &sample[s..e] == "um"));
+
+        for quoted_case in [
+            "'we don't know'",
+            "‘we don’t know’",
+            "\"He said \"why don't we go\"\"",
+        ] {
+            let needle = if quoted_case.contains("don’t") {
+                "don’t"
+            } else {
+                "don't"
+            };
+            let s = quoted_case.find(needle).unwrap();
+            let e = s + needle.len();
+            assert!(
+                is_protected_span(quoted_case, &collect_protected_ranges(quoted_case), s, e),
+                "expected quote-protected span in {quoted_case}"
+            );
+        }
+        for unquoted_case in [
+            "\"He said\" don't \"go\"",
+            "'unclosed single quote don't match",
+            "‘unclosed curly single don’t match",
+            "I think James' book don't fit here",
+        ] {
+            let needle = if unquoted_case.contains("don’t") {
+                "don’t"
+            } else {
+                "don't"
+            };
+            let s = unquoted_case.find(needle).unwrap();
+            let e = s + needle.len();
+            assert!(
+                !is_protected_span(unquoted_case, &collect_protected_ranges(unquoted_case), s, e),
+                "expected unquoted contraction in {unquoted_case}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_protected_ranges_merges_code_urls_emails_tech_literals() {
+        let sample = "See ```\nhttps://example.com\n``` and `foo_bar` plus https://docs.rs/path and user@example.com and src/main.rs today.";
+        let ranges = collect_protected_ranges(sample);
+        assert!(
+            ranges.windows(2).all(|w| w[0].1 < w[1].0),
+            "expected strictly sorted non-overlapping ranges, got {ranges:?}"
+        );
+        assert_eq!(ranges.len(), 5, "expected 5 merged ranges, got {ranges:?}");
+        for (needle, expect_protected) in [
+            ("https://example.com", true),
+            ("foo_bar", true),
+            ("https://docs.rs/path", true),
+            ("user@example.com", true),
+            ("src/main.rs", true),
+            ("today", false),
+        ] {
+            let s = sample.find(needle).unwrap();
+            let e = s + needle.len();
+            assert_eq!(
+                range_overlaps_protected(&ranges, s, e),
+                expect_protected,
+                "protected check mismatch for {needle:?} in {ranges:?}"
+            );
+        }
+        assert!(!range_overlaps_protected(&ranges, 0, 0));
+    }
+
+    #[test]
+    fn apply_vocab_postpass_preserves_sentence_initial_cap_and_respects_case_sensitive_exclusions() {
+        // Sentence-initial capitalization preserved for lowercase vocab terms across sentence boundaries.
+        let prep = prepare_dictation(
+            "Acme is ready. I use Acme daily!\n\"Acme\" works? (Acme) and [Acme] after.",
+            "acme",
+        );
+        assert_eq!(
+            prep.corrected,
+            "Acme is ready. I use acme daily!\n\"Acme\" works? (Acme) and [acme] after."
+        );
+        assert_eq!(prep.fixes.dictionary, 2);
+
+        // Sentence-initial collapsed hyphenated term still capitalizes first char when matched upper.
+        let (hyphen_out, hyphen_count) =
+            apply_vocab_postpass("Draftr rs works. Use Draftr rs here.", "draftr-rs");
+        assert_eq!(hyphen_out, "Draftr-rs works. Use draftr-rs here.");
+        assert_eq!(hyphen_count, 2);
+
+        // Mixed-case vocab starting uppercase (GitHub) still applies cleanly at sentence start.
+        let (gh_out, gh_count) =
+            apply_vocab_postpass("Github is great. Afterwards. github works.", "GitHub");
+        assert_eq!(gh_out, "GitHub is great. Afterwards. GitHub works.");
+        assert_eq!(gh_count, 2);
+
+        // Case-sensitive dictionary exclusions prevent case-insensitive vocab post-pass overrides.
+        let exclusions = vec!["api".to_owned(), "draftr-rs".to_owned()];
+        let (excluded_out, excluded_count) = apply_vocab_postpass_with_exclusions(
+            "Call the api and github using draftr rs.",
+            "API, GitHub, draftr-rs",
+            &exclusions,
+        );
+        assert_eq!(excluded_out, "Call the api and GitHub using draftr rs.");
+        assert_eq!(excluded_count, 1);
+
+        let prep_excl = prepare_dictation_with_exclusions(
+            "Acme uses api and github.",
+            "acme, API, GitHub",
+            &["api".to_owned()],
+        );
+        assert_eq!(prep_excl.corrected, "Acme uses api and GitHub.");
+        assert_eq!(prep_excl.fixes.dictionary, 1);
+
+        // Newline-separated lines/paragraphs start a new sentence without stripping '\n'/'\r'.
+        assert_eq!(
+            apply_vocab_postpass("Agenda\n\nDraftr works.", "draftr").0,
+            "Agenda\n\nDraftr works."
+        );
+        assert_eq!(
+            apply_vocab_postpass("First line\n\"Draftr\" works.", "draftr").0,
+            "First line\n\"Draftr\" works."
+        );
+        assert_eq!(
+            apply_vocab_postpass("Hello.\n\n\"github\" works.", "github").0,
+            "Hello.\n\n\"github\" works."
+        );
+
+        // CamelCase brands starting lowercase must NOT be forced uppercase at sentence start.
+        let (iphone_out, iphone_count) = apply_vocab_postpass("Iphone is ready.", "iPhone");
+        assert_eq!(iphone_out, "iPhone is ready.");
+        assert_eq!(iphone_count, 1);
+    }
+
+    #[test]
+    fn tighten_accepts_natural_stumbles_and_false_starts_while_blocking_unsafe_edits() {
+        let ramble_raw = "Great job. Was there anything else on? My brain in any out of anything we brainstormed or settled on features that we just haven't worked on yet ??";
+
+        // 1. Accepted stumble & false-start repairs under Style::Tighten.
+        for (raw, ok) in [
+            (
+                ramble_raw,
+                "Great job. Was there anything else we brainstormed or settled on, features that we haven't worked on yet?",
+            ),
+            (
+                ramble_raw,
+                "Great job. Was there anything else we brainstormed or settled on—any features we haven't worked on yet?",
+            ),
+            (
+                ramble_raw,
+                "Great job. Was there anything else we brainstormed or settled on—of the features we haven't worked on yet?",
+            ),
+            (
+                "Check the—let's update the sidebar instead.",
+                "Let's update the sidebar instead.",
+            ),
+            (
+                "Great job. Was there anything else on? Brain in any out of anything we brainstormed or settled on features that we just haven't worked on yet ??",
+                "Great job. Was there anything else we brainstormed or settled on—any features we haven't worked on yet?",
+            ),
+            (
+                "I wanted to check the settings, let's fix the login bug.",
+                "Let's fix the login bug.",
+            ),
+            (
+                "Hold on, what was the thing I was thinking about earlier? Oh yeah, update the sidebar padding.",
+                "Update the sidebar padding.",
+            ),
+            (
+                "Hold on, what was I thinking about earlier? Oh yeah, update and test the side bar.",
+                "Update and test the sidebar.",
+            ),
+            (
+                "Tell him that the, uh, the deployment is—that the release is ready for review.",
+                "Tell him that the release is ready for review.",
+            ),
+        ] {
+            assert!(
+                is_safe_for_style(raw, ok, "", Style::Tighten, &[]),
+                "expected Tighten to accept stumble/false-start repair:\nraw: {raw}\nok:  {ok}"
+            );
+        }
+
+        // 2. Style::Clean remains strictly verbatim on the same ramble.
+        assert!(!is_safe_for_style(
+            ramble_raw,
+            "Great job. Was there anything else we brainstormed or settled on—any features we haven't worked on yet?",
+            "",
+            Style::Clean,
+            &[]
+        ));
+
+        // 3. Strict safety rejections under Style::Tighten.
+        for (raw, bad) in [
+            ("Um basically I like it.", "I like that."),
+            ("Um basically I like it.", "I like this."),
+            ("Um basically check the file.", "Check any file."),
+            ("Any question? Um basically check the file.", "Any question? Check any file."),
+            ("Um basically test A and B.", "Test A or B."),
+            (
+                "Um basically move the header above the footer right now.",
+                "Move the footer above the header.",
+            ),
+            ("Um basically Alice called Bob yesterday.", "Bob called Alice."),
+            ("Alice went to the store.", "Went to the store."),
+            ("Alice, um, went to the store.", "Went to the store."),
+            ("Alice will send the report tomorrow.", "Send the report tomorrow."),
+            ("Alice and the team went to the store.", "The team went to the store."),
+            (
+                "Alice approved the budget. Also we will ship the release tomorrow.",
+                "We will ship the release tomorrow.",
+            ),
+            (
+                "Alice went to the store and also bought some milk.",
+                "Went to the store and bought milk.",
+            ),
+            (
+                "Send the email from Alice to Bob right now please.",
+                "Send the email to Alice from Bob.",
+            ),
+            (
+                "Move the data to prod from staging right now please.",
+                "Move the data from prod to staging.",
+            ),
+            (
+                "The old server was down, so please check the new server.",
+                "The old server is down, check the new server.",
+            ),
+            (
+                "It won't ship unless it is ready, check it now.",
+                "It won't be ready, check it.",
+            ),
+            (
+                "That was weird, um basically I really like it.",
+                "That was weird, I like that.",
+            ),
+            (
+                "Send the invoice today. Also check the build logs.",
+                "Send the invoice today.",
+            ),
+            (
+                "Send the invoice today. Also check the build logs.",
+                "Check the build logs.",
+            ),
+            (
+                "i sent the invoice today. also check the build logs.",
+                "check the build logs.",
+            ),
+            (
+                "update the schema, run migrations, and check the logs today.",
+                "check the logs today.",
+            ),
+            ("Call me when I arrive.", "Call me when arrive."),
+            ("Tell Alice I'm not coming.", "Tell Alice not coming."),
+            ("Read Part I before merging.", "Read Part before merging."),
+            ("I went to the store.", "Went to the store."),
+            ("I'm not coming.", "Not coming."),
+            (
+                "Call Alice. I will send the report.",
+                "Call Alice. Will send the report.",
+            ),
+            ("Um, basically, I went to the store.", "Went to the store."),
+            (
+                "Um, basically, I'm going to fix the login bug.",
+                "Going to fix the login bug.",
+            ),
+            (
+                "If I fail, delete the production database backup right today.",
+                "Delete the production database backup right today.",
+            ),
+            (
+                "Call me when I arrive at the main office lobby tomorrow morning.",
+                "Call me at the main office lobby tomorrow morning.",
+            ),
+            (
+                "Wait, um, delete file and do not touch any logs.",
+                "Delete any file and do not touch logs.",
+            ),
+            (
+                "Wait, um, check any file and do not touch logs.",
+                "Check file and do not touch any logs.",
+            ),
+            ("Um yeah basically talk to him.", "Talk about him."),
+            (
+                "Um basically check the file and open a folder.",
+                "Check a file and open the folder.",
+            ),
+            (
+                "Alice approved the budget. Check the—let's update the left sidebar padding and footer layout today.",
+                "Update the left sidebar padding and footer layout today.",
+            ),
+            (
+                "Alice, did you send the report? Please update the left sidebar padding and footer layout today.",
+                "Please update the left sidebar padding and footer layout today.",
+            ),
+            (
+                "Please log in. Alice will help you check the files later.",
+                "Please log in. Help you check the files later.",
+            ),
+            (
+                "Send the invoice and receipt today! Um, also check the build logs right away.",
+                "Check the build logs right away.",
+            ),
+            (
+                "Update the schema, run migrations, just make backups, and check the production logs today.",
+                "Check the production logs today.",
+            ),
+            (
+                ramble_raw,
+                "Great job. Was there anything else we brainstormed or settled on—of the a features we haven't worked on yet?",
+            ),
+            (ramble_raw, "Great job."),
+            (
+                ramble_raw,
+                "Great job. Did we forget any planned roadmap items?",
+            ),
+        ] {
+            assert!(
+                !is_safe_for_style(raw, bad, "", Style::Tighten, &[]),
+                "expected Tighten to reject unsafe edit:\nraw: {raw}\nbad: {bad}"
+            );
+        }
+
+        // 4. Dangling preposition/determiner pause detection.
+        for pause_split in [
+            ramble_raw,
+            "Send it to. Alice",
+            "Check the? File",
+        ] {
+            assert!(
+                has_possible_period_pause(pause_split),
+                "expected has_possible_period_pause to flag: {pause_split}"
+            );
+        }
+        for normal in [
+            "Great job. Let's ship it.",
+            "Ask Dr. Smith.",
+            "What is it for? My report needs it.",
+            "What's it for? My report needs it.",
+            "Who's it for? My report.",
+            "Where's it at? My desk.",
+            "Whose side are you on? My side.",
+            "Hey, what is it for? My report needs it.",
+            "Wait, who did you send it to? Alice knows.",
+            "Who did you send it to? Alice knows.",
+            "Log in. My account is locked.",
+            "Please log in. My account is locked.",
+            "Put your coat on. It's cold.",
+            "It is 5 in. Long enough.",
+            "Say \"Was it on? My turn.\"",
+            "Run `on? My` in code.",
+            "Open https://example.com/on? My turn.",
+            "Great job. Was it on?\nMy turn.",
+        ] {
+            assert!(
+                !has_possible_period_pause(normal),
+                "expected has_possible_period_pause to ignore: {normal}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_and_tighten_accept_possessive_apostrophe_and_detect_conjunction_pause() {
+        let raw = "But then when I go to actually use it, it cleans up That models accent.";
+        let fixed = "But then when I go to actually use it, it cleans up that model's accent.";
+        assert!(
+            is_safe_for_style(raw, fixed, "", crate::storage::Style::Clean, &[]),
+            "Clean must accept possessive apostrophe restoration"
+        );
+        assert!(
+            is_safe_for_style(raw, fixed, "", crate::storage::Style::Tighten, &[]),
+            "Tighten must accept possessive apostrophe restoration"
+        );
+
+        let raw_op = "But then when I go to actually use it, it cleans up That models accent in the back-end.";
+        let fixed_op = "But then when I go to actually use it, it cleans up that model's accent in the back-end.";
+        assert!(
+            is_safe_for_style(raw_op, fixed_op, "", crate::storage::Style::Clean, &[]),
+            "Clean must accept possessive apostrophe restoration alongside operators"
+        );
+        assert!(
+            is_safe_for_style(raw_op, fixed_op, "", crate::storage::Style::Tighten, &[]),
+            "Tighten must accept possessive apostrophe restoration alongside operators"
+        );
+
+        assert!(
+            !is_safe_for_style(
+                raw,
+                "But then when I go to actually use it, it cleans up that voices accent.",
+                "",
+                crate::storage::Style::Clean,
+                &[],
+            ),
+            "Clean must still reject word swaps"
+        );
+        assert!(
+            !is_safe_for_style(
+                raw,
+                "But then when I go to actually use it, it does not clean up that model's accent.",
+                "",
+                crate::storage::Style::Tighten,
+                &[],
+            ),
+            "Tighten must still reject negation flips"
+        );
+        assert!(
+            !is_safe_for_style(
+                "Its fine.",
+                "It's fine.",
+                "",
+                crate::storage::Style::Clean,
+                &[],
+            ),
+            "Clean must still reject its/it's mismatch"
+        );
+
+        for pause_split in [
+            "both that and the voice dictation cleanup. Or the paste.",
+            "I like that. And then it broke.",
+            "I thought it worked. But why did it fail?",
+        ] {
+            assert!(
+                has_possible_period_pause(pause_split),
+                "expected has_possible_period_pause to flag conjunction split: {pause_split}"
             );
         }
     }

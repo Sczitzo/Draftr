@@ -117,7 +117,7 @@ impl Speech {
             Speech::WhisperServer(srv) => srv.language = normalized,
             Speech::Cli { language: lang, .. } => *lang = normalized,
             #[cfg(target_os = "macos")]
-            Speech::PipeWorker(_) => {}
+            Speech::PipeWorker(w) => w.set_language(&normalized),
             #[cfg(target_os = "macos")]
             Speech::AppleSpeech(e) => e.set_language(&normalized),
             #[cfg(target_os = "macos")]
@@ -126,10 +126,23 @@ impl Speech {
     }
 
     pub fn transcribe(&mut self, samples: &[f32], vocab: &str) -> Result<String, String> {
+        self.transcribe_cancelable(samples, vocab, None)
+    }
+
+    pub fn transcribe_cancelable(
+        &mut self,
+        samples: &[f32],
+        vocab: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String, String> {
+        let is_canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         match self {
             Speech::Dll(e) => {
                 let mut parts = Vec::new();
                 for chunk in split_chunks(samples) {
+                    if is_canceled() {
+                        return Err("Cancelled.".into());
+                    }
                     if rms(chunk) < 1e-4 {
                         continue;
                     }
@@ -140,14 +153,20 @@ impl Speech {
                 }
                 Ok(parts.join(" "))
             }
-            Speech::WhisperServer(srv) => srv.transcribe(samples, vocab),
+            Speech::WhisperServer(srv) => srv.transcribe_cancelable(samples, vocab, cancel),
             Speech::Cli { exe, model, threads, language } => {
+                if is_canceled() {
+                    return Err("Cancelled.".into());
+                }
                 run_cli(exe, model, *threads, language, samples, vocab)
             }
             #[cfg(target_os = "macos")]
             Speech::PipeWorker(w) => {
                 let mut parts = Vec::new();
                 for chunk in split_chunks(samples) {
+                    if is_canceled() {
+                        return Err("Cancelled.".into());
+                    }
                     if rms(chunk) < 1e-4 {
                         continue;
                     }
@@ -159,9 +178,19 @@ impl Speech {
                 Ok(parts.join(" "))
             }
             #[cfg(target_os = "macos")]
-            Speech::AppleSpeech(e) => e.transcribe(samples, vocab),
+            Speech::AppleSpeech(e) => {
+                if is_canceled() {
+                    return Err("Cancelled.".into());
+                }
+                e.transcribe(samples, vocab)
+            }
             #[cfg(target_os = "macos")]
-            Speech::Qwen3Asr(e) => e.transcribe(samples, vocab),
+            Speech::Qwen3Asr(e) => {
+                if is_canceled() {
+                    return Err("Cancelled.".into());
+                }
+                e.transcribe(samples, vocab)
+            }
         }
     }
 }
@@ -262,6 +291,29 @@ fn try_auto_macos<T>(
     Err(errs.join("; "))
 }
 
+pub(crate) fn is_safe_custom_whisper_exe(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || crate::storage::is_disallowed_network_or_device_path(trimmed) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        Path::new(trimmed)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+pub(crate) fn is_safe_custom_speech_file(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !crate::storage::is_disallowed_network_or_device_path(trimmed)
+}
+
 /// Check that an engine's files are there, without loading anything.
 pub fn probe(s: &Settings) -> Result<String, String> {
     #[cfg(target_os = "macos")]
@@ -272,8 +324,10 @@ pub fn probe(s: &Settings) -> Result<String, String> {
         let whisper_ok = || -> Result<String, String> {
             let has_worker = crate::models::find_whisper_pipe_worker().is_some();
             let managed_model = resolve_macos_whisper_model(s);
-            let cli_exe = if !s.whisper_cli.is_empty() && Path::new(&s.whisper_cli).is_file() {
-                Some(PathBuf::from(&s.whisper_cli))
+            let cli_exe = if is_safe_custom_whisper_exe(&s.whisper_cli)
+                && Path::new(s.whisper_cli.trim()).is_file()
+            {
+                Some(PathBuf::from(s.whisper_cli.trim()))
             } else {
                 crate::models::find_whisper_cli(s)
             };
@@ -301,8 +355,8 @@ pub fn probe(s: &Settings) -> Result<String, String> {
             }
             SpeechChoice::Qwen3Asr => crate::qwen3_asr::Qwen3AsrEngine::probe(),
             SpeechChoice::Auto => {
-                let explicit_whisper =
-                    !s.whisper_model.is_empty() && Path::new(&s.whisper_model).is_file();
+                let explicit_whisper = is_safe_custom_speech_file(&s.whisper_model)
+                    && Path::new(s.whisper_model.trim()).is_file();
                 try_auto_macos(
                     explicit_whisper,
                     whisper_ok,
@@ -325,7 +379,11 @@ pub fn probe(s: &Settings) -> Result<String, String> {
             Ok("Parakeet 0.6B · CPU".into())
         };
         let cli_ok = || -> Result<String, String> {
-            if Path::new(&s.whisper_cli).is_file() && Path::new(&s.whisper_model).is_file() {
+            if is_safe_custom_whisper_exe(&s.whisper_cli)
+                && is_safe_custom_speech_file(&s.whisper_model)
+                && Path::new(s.whisper_cli.trim()).is_file()
+                && Path::new(s.whisper_model.trim()).is_file()
+            {
                 Ok("whisper.cpp".into())
             } else {
                 Err("no whisper.cpp program is set".into())
@@ -386,11 +444,16 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
                 .ok_or_else(|| "Download a Whisper speech model in Settings → Voice & AI.".to_owned())?;
             if let Some(worker_exe) = crate::models::find_whisper_pipe_worker() {
                 return Ok(Speech::PipeWorker(WhisperPipeWorker::start(
-                    worker_exe, model, threads,
+                    worker_exe,
+                    model,
+                    threads,
+                    &s.speech_language,
                 )?));
             }
-            let cli_exe = if !s.whisper_cli.is_empty() && Path::new(&s.whisper_cli).is_file() {
-                Some(PathBuf::from(&s.whisper_cli))
+            let cli_exe = if is_safe_custom_whisper_exe(&s.whisper_cli)
+                && Path::new(s.whisper_cli.trim()).is_file()
+            {
+                Some(PathBuf::from(s.whisper_cli.trim()))
             } else {
                 crate::models::find_whisper_cli(s)
             };
@@ -415,8 +478,8 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
                 crate::qwen3_asr::Qwen3AsrEngine::spawn(&s.speech_language).map(Speech::Qwen3Asr)
             }
             SpeechChoice::Auto => {
-                let explicit_whisper =
-                    !s.whisper_model.is_empty() && Path::new(&s.whisper_model).is_file();
+                let explicit_whisper = is_safe_custom_speech_file(&s.whisper_model)
+                    && Path::new(s.whisper_model.trim()).is_file();
                 try_auto_macos(
                     explicit_whisper,
                     load_whisper,
@@ -443,8 +506,13 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
                 .map(Speech::Dll)
         };
         let cli = || {
-            let exe = PathBuf::from(&s.whisper_cli);
-            let model = PathBuf::from(&s.whisper_model);
+            if !is_safe_custom_whisper_exe(&s.whisper_cli)
+                || !is_safe_custom_speech_file(&s.whisper_model)
+            {
+                return Err("no whisper.cpp program and model are set".to_string());
+            }
+            let exe = PathBuf::from(s.whisper_cli.trim());
+            let model = PathBuf::from(s.whisper_model.trim());
             if exe.is_file() && model.is_file() {
                 Ok(load_whisper_backend(
                     exe,
@@ -513,6 +581,7 @@ pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech
             worker_exe,
             model,
             settings.speech_threads.clamp(1, 32),
+            &settings.speech_language,
         )?));
     }
     let Some(exe) = crate::models::find_whisper_cli(settings) else {
@@ -604,7 +673,10 @@ impl DllEngine {
     fn run(&mut self, chunk: &[f32]) -> Result<String, String> {
         match &mut self.backend {
             #[cfg(any(not(windows), test))]
-            DllBackend::InProcess(e) => e.run(chunk),
+            DllBackend::InProcess(e) => {
+                let clean: Vec<_> = chunk.iter().map(|&s| finite_sample(s)).collect();
+                e.run_finite(&clean)
+            }
             #[cfg(windows)]
             DllBackend::Worker(w) => w.run(chunk),
         }
@@ -704,9 +776,9 @@ impl InProcessEngine {
         }
     }
 
-    fn run(&mut self, chunk: &[f32]) -> Result<String, String> {
-        // transcribe_run refuses the whole chunk if one sample is NaN/infinite (@0x180018840).
-        let clean: Vec<f32> = chunk.iter().map(|s| if s.is_finite() { *s } else { 0.0 }).collect();
+    // The worker validates samples as it decodes the request. Don't allocate
+    // and copy the full recording a second time immediately before inference.
+    fn run_finite(&mut self, clean: &[f32]) -> Result<String, String> {
         unsafe {
             // Use the library's per-run defaults. CPU threads are set when the session opens.
             let rc = (self.run)(self.session, clean.as_ptr(), clean.len() as i32, std::ptr::null_mut());
@@ -812,6 +884,11 @@ fn read_status_reply(r: &mut impl Read) -> io::Result<Result<String, String>> {
     }
 }
 
+// transcribe_run refuses the entire chunk on a single NaN or infinity.
+fn finite_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
 fn write_run_req(w: &mut impl Write, samples: &[f32]) -> io::Result<()> {
     if samples.len() > MAX_CHUNK_SAMPLES {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "speech chunk exceeds limit"));
@@ -819,13 +896,12 @@ fn write_run_req(w: &mut impl Write, samples: &[f32]) -> io::Result<()> {
     if samples.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "speech chunk is empty"));
     }
-    let mut payload = Vec::with_capacity(4 + samples.len() * 4);
-    payload.extend_from_slice(&(samples.len() as u32).to_le_bytes());
-    for &s in samples {
-        let v = if s.is_finite() { s } else { 0.0 };
-        payload.extend_from_slice(&v.to_le_bytes());
+    let mut payload = vec![[0u8; 4]; samples.len() + 1];
+    payload[0] = (samples.len() as u32).to_le_bytes();
+    for (word, &sample) in payload[1..].iter_mut().zip(samples) {
+        *word = finite_sample(sample).to_le_bytes();
     }
-    w.write_all(&payload)
+    w.write_all(payload.as_flattened())
 }
 
 fn write_shutdown_req(w: &mut impl Write) -> io::Result<()> {
@@ -846,12 +922,9 @@ fn read_run_req(r: &mut impl Read) -> io::Result<Option<Vec<f32>>> {
     if count > MAX_CHUNK_SAMPLES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "speech chunk exceeds limit"));
     }
-    let mut bytes = vec![0u8; count * 4];
-    r.read_exact(&mut bytes)?;
-    let samples = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
+    let mut bytes = vec![[0u8; 4]; count];
+    r.read_exact(bytes.as_flattened_mut())?;
+    let samples = bytes.iter().map(|&b| finite_sample(f32::from_le_bytes(b))).collect();
     Ok(Some(samples))
 }
 
@@ -960,7 +1033,7 @@ fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
     loop {
         match read_run_req(inp) {
             Ok(Some(samples)) => {
-                let res = engine.run(&samples);
+                let res = engine.run_finite(&samples);
                 let wire = match &res {
                     Ok(t) => write_status_reply(out, Ok(t)),
                     Err(e) => write_status_reply(out, Err(e)),
@@ -1258,15 +1331,35 @@ fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {
 }
 
 fn bounded_whisper_prompt(vocab: &str) -> String {
-    let prompt = crate::storage::vocab_words(vocab).join(", ");
-    if prompt.is_empty() {
+    const MAX_PROMPT_CHARS: usize = 500;
+    let joined = crate::storage::vocab_words(vocab).join(", ");
+    if joined.is_empty() {
         return String::new();
     }
-    prompt
+    let normalized: String = joined
         .chars()
-        .take(500)
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-        .collect()
+        .collect();
+    let Some((limit_byte, next_ch)) = normalized.char_indices().nth(MAX_PROMPT_CHARS) else {
+        return normalized;
+    };
+    let prefix = &normalized[..limit_byte];
+    let is_sep = |c: char| c == ',' || c.is_whitespace();
+    if is_sep(next_ch) {
+        let trimmed = prefix.trim_end_matches(is_sep);
+        return if trimmed.is_empty() {
+            prefix.to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+    if let Some(cut_idx) = prefix.rfind(is_sep) {
+        let trimmed = prefix[..cut_idx].trim_end_matches(is_sep);
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    prefix.to_owned()
 }
 
 pub fn build_whisper_server_args(
@@ -1592,6 +1685,16 @@ impl WhisperServerEngine {
     }
 
     pub fn transcribe(&mut self, samples: &[f32], vocab: &str) -> Result<String, String> {
+        self.transcribe_cancelable(samples, vocab, None)
+    }
+
+    pub fn transcribe_cancelable(
+        &mut self,
+        samples: &[f32],
+        vocab: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String, String> {
+        let is_canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         let prompt = bounded_whisper_prompt(vocab);
         let mut parts = Vec::new();
         for chunk in split_chunks_max(
@@ -1599,12 +1702,18 @@ impl WhisperServerEngine {
             WHISPER_SERVER_MAX_CHUNK_SAMPLES,
             WHISPER_SERVER_SEARCH_MIN_SAMPLES,
         ) {
+            if is_canceled() {
+                return Err("Cancelled.".into());
+            }
             if rms(chunk) < 1e-4 {
                 continue;
             }
             let text = match self.infer_chunk(chunk, &prompt) {
                 Ok(t) => t,
                 Err((true, err)) => {
+                    if is_canceled() {
+                        return Err("Cancelled.".into());
+                    }
                     crate::diagnostics::record_event(
                         "whisper-server",
                         &format!("Worker failed ({err}), respawning"),
@@ -1617,6 +1726,9 @@ impl WhisperServerEngine {
                         &self.language,
                     )?;
                     *self = fresh;
+                    if is_canceled() {
+                        return Err("Cancelled.".into());
+                    }
                     self.infer_chunk(chunk, &prompt).map_err(|(_, e)| e)?
                 }
                 Err((false, err)) => return Err(err),
@@ -1629,6 +1741,7 @@ impl WhisperServerEngine {
     }
 
     fn shutdown_child(&mut self) {
+        #[cfg(target_os = "macos")]
         let pid = self.child.id();
         let _ = self.child.kill();
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -1666,21 +1779,42 @@ fn run_cli(
     samples: &[f32],
     vocab: &str,
 ) -> Result<String, String> {
+    struct TempWavGuard(PathBuf);
+    impl Drop for TempWavGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     static WAV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = WAV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let wav = std::env::temp_dir().join(format!("draftr-{}-{seq}.wav", std::process::id()));
     write_wav(&wav, samples).map_err(|e| format!("couldn't write audio: {e}"))?;
+    let _wav_guard = TempWavGuard(wav.clone());
     let args = build_whisper_cli_args(model, &wav, threads, language, samples.len(), vocab);
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(&args);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // no console window
     }
-    let out = cmd.output();
-    let _ = std::fs::remove_file(&wav);
-    let out = out.map_err(|e| format!("couldn't run whisper.cpp: {e}"))?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("couldn't run whisper.cpp: {e}"))?;
+    #[cfg(windows)]
+    let _job = {
+        let j = JobGuard::create();
+        if let Some(ref g) = j {
+            let _ = g.assign(&child);
+        }
+        j
+    };
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("couldn't run whisper.cpp: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "whisper.cpp failed: {}",
@@ -1820,11 +1954,33 @@ struct PipeChildHandle {
 }
 
 #[cfg(target_os = "macos")]
+fn terminate_pipe_child(mut handle: PipeChildHandle) {
+    let pid = handle.child.id();
+    let _ = write_pipe_whisper_shutdown(&mut handle.stdin);
+    drop(handle.stdin);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match handle.child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = handle.child.kill();
+                let _ = handle.child.wait();
+                break;
+            }
+        }
+    }
+    crate::winput::unregister_child_pid(pid);
+}
+
+#[cfg(target_os = "macos")]
 struct PipeWorkerInner {
     exe: PathBuf,
     model: PathBuf,
     threads: i32,
-    lang: &'static str,
+    lang: std::sync::Mutex<String>,
     child: std::sync::Mutex<Option<PipeChildHandle>>,
     in_flight: std::sync::atomic::AtomicUsize,
     shutdown: std::sync::atomic::AtomicBool,
@@ -1836,36 +1992,44 @@ impl PipeWorkerInner {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
 
+        let lang = self.lang.lock().unwrap().clone();
         let mut cmd = Command::new(&self.exe);
         cmd.arg("--model")
             .arg(&self.model)
             .arg("--threads")
             .arg(self.threads.to_string())
             .arg("--lang")
-            .arg(self.lang)
+            .arg(&lang)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Could not launch draftr-whisper-worker: {e}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "draftr-whisper-worker stdin unavailable".to_owned())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "draftr-whisper-worker stdout unavailable".to_owned())?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| format!("draftr-whisper-worker failed during Metal init: {e}"))?;
-        let trimmed = line.trim();
-        if trimmed != "READY" {
+        let pid = child.id();
+        crate::winput::register_child_pid(pid);
+        let kill_and_unregister = |child: &mut std::process::Child| {
             let _ = child.kill();
             let _ = child.wait();
+            crate::winput::unregister_child_pid(pid);
+        };
+        let Some(stdin) = child.stdin.take() else {
+            kill_and_unregister(&mut child);
+            return Err("draftr-whisper-worker stdin unavailable".to_owned());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            kill_and_unregister(&mut child);
+            return Err("draftr-whisper-worker stdout unavailable".to_owned());
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        if let Err(e) = reader.read_line(&mut line) {
+            kill_and_unregister(&mut child);
+            return Err(format!("draftr-whisper-worker failed during Metal init: {e}"));
+        }
+        let trimmed = line.trim();
+        if trimmed != "READY" {
+            kill_and_unregister(&mut child);
             let detail = trimmed.strip_prefix("ERR ").unwrap_or(trimmed);
             return Err(if detail.is_empty() {
                 "draftr-whisper-worker exited before becoming ready.".into()
@@ -1898,8 +2062,10 @@ impl PipeWorkerInner {
             }
             Err(err) => {
                 if let Some(mut dead) = guard.take() {
+                    let pid = dead.child.id();
                     let _ = dead.child.kill();
                     let _ = dead.child.wait();
+                    crate::winput::unregister_child_pid(pid);
                 }
                 Err(format!("whisper worker pipe error: {err}"))
             }
@@ -1915,21 +2081,18 @@ pub struct WhisperPipeWorker {
 
 #[cfg(target_os = "macos")]
 impl WhisperPipeWorker {
-    pub fn start(exe: PathBuf, model: PathBuf, threads: i32) -> Result<Self, String> {
-        let lang = if model
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.contains(".en"))
-        {
-            "en"
-        } else {
-            "auto"
-        };
+    pub fn start(
+        exe: PathBuf,
+        model: PathBuf,
+        threads: i32,
+        language: &str,
+    ) -> Result<Self, String> {
+        let lang = effective_whisper_language(&model, language);
         let inner = std::sync::Arc::new(PipeWorkerInner {
             exe,
             model,
             threads: threads.clamp(1, 32),
-            lang,
+            lang: std::sync::Mutex::new(lang),
             child: std::sync::Mutex::new(None),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             shutdown: std::sync::atomic::AtomicBool::new(false),
@@ -1964,15 +2127,26 @@ impl WhisperPipeWorker {
                         None
                     }
                 };
-                if let Some(mut handle) = idle_handle {
-                    let _ = write_pipe_whisper_shutdown(&mut handle.stdin);
-                    drop(handle.stdin);
-                    let _ = handle.child.wait();
+                if let Some(handle) = idle_handle {
+                    terminate_pipe_child(handle);
                 }
             })
             .ok();
 
         Ok(Self { inner, watchdog })
+    }
+
+    pub fn set_language(&self, language: &str) {
+        let next = effective_whisper_language(&self.inner.model, language);
+        let mut lang_guard = self.inner.lang.lock().unwrap();
+        if *lang_guard == next {
+            return;
+        }
+        *lang_guard = next;
+        drop(lang_guard);
+        if let Some(handle) = self.inner.child.lock().unwrap().take() {
+            terminate_pipe_child(handle);
+        }
     }
 
     pub fn model_label(&self) -> String {
@@ -2017,10 +2191,8 @@ impl Drop for WhisperPipeWorker {
         self.inner
             .shutdown
             .store(true, std::sync::atomic::Ordering::Release);
-        if let Some(mut handle) = self.inner.child.lock().unwrap().take() {
-            let _ = write_pipe_whisper_shutdown(&mut handle.stdin);
-            drop(handle.stdin);
-            let _ = handle.child.wait();
+        if let Some(handle) = self.inner.child.lock().unwrap().take() {
+            terminate_pipe_child(handle);
         }
         let _ = self.watchdog.take();
     }
@@ -2053,6 +2225,47 @@ mod tests {
     }
 
     #[test]
+    fn try_auto_macos_orders_fallbacks_by_explicit_whisper_preference() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let res = try_auto_macos(
+            false,
+            || {
+                order.borrow_mut().push("whisper");
+                Ok("whisper")
+            },
+            || {
+                order.borrow_mut().push("apple");
+                Err("apple missing".into())
+            },
+            || {
+                order.borrow_mut().push("qwen");
+                Ok("qwen")
+            },
+        );
+        assert_eq!(res.unwrap(), "whisper");
+        assert_eq!(*order.borrow(), vec!["apple", "whisper"]);
+
+        let order2 = std::cell::RefCell::new(Vec::new());
+        let res2 = try_auto_macos(
+            true,
+            || {
+                order2.borrow_mut().push("whisper");
+                Err("whisper missing".into())
+            },
+            || {
+                order2.borrow_mut().push("apple");
+                Err("apple missing".into())
+            },
+            || {
+                order2.borrow_mut().push("qwen");
+                Ok("qwen")
+            },
+        );
+        assert_eq!(res2.unwrap(), "qwen");
+        assert_eq!(*order2.borrow(), vec!["whisper", "apple", "qwen"]);
+    }
+
+    #[test]
     fn worker_run_framing_sanitizes_non_finite_and_handles_shutdown() {
         let mut stream = Vec::new();
         write_run_req(&mut stream, &[0.25, f32::NAN, f32::INFINITY, -0.5]).unwrap();
@@ -2063,6 +2276,19 @@ mod tests {
         assert_eq!(got, vec![0.25, 0.0, 0.0, -0.5]);
         assert_eq!(read_run_req(&mut cur).unwrap(), None);
         assert_eq!(read_run_req(&mut Cursor::new(Vec::<u8>::new())).unwrap(), None);
+    }
+
+    #[test]
+    fn worker_checks_received_samples_even_when_sender_skips_cleanup() {
+        let mut wire = 4_u32.to_le_bytes().to_vec();
+        for v in [f32::NEG_INFINITY, -0.0, f32::NAN, -0.75] {
+            wire.extend_from_slice(&v.to_le_bytes());
+        }
+        let samples = read_run_req(&mut Cursor::new(&wire)).unwrap().unwrap();
+        assert_eq!(samples, [0.0, -0.0, 0.0, -0.75]);
+        assert!(samples[1].is_sign_negative());
+        wire.pop();
+        assert_eq!(read_run_req(&mut Cursor::new(wire)).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -2201,6 +2427,83 @@ mod tests {
         for c in chunks {
             assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
         }
+    }
+
+    #[test]
+    fn transcribe_cancelable_stops_immediately_when_canceled() {
+        let mut speech = Speech::Cli {
+            exe: PathBuf::from("nonexistent_whisper_cli.exe"),
+            model: PathBuf::from("nonexistent.bin"),
+            threads: 1,
+            language: "en".into(),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let err = speech
+            .transcribe_cancelable(&[0.2f32; 1600], "", Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err, "Cancelled.");
+    }
+
+    #[test]
+    fn bounded_whisper_prompt_truncates_at_comma_or_word_boundary() {
+        // Under limit: returned intact.
+        assert_eq!(bounded_whisper_prompt("Draftr, Rust, Whisper"), "Draftr, Rust, Whisper");
+
+        // Comma-separated terms exceeding 500 chars: must not cut mid-word or leave trailing comma/space.
+        let terms: Vec<String> = (0..60).map(|i| format!("TermNumber{i:02}")).collect();
+        let vocab = terms.join(", ");
+        let bounded = bounded_whisper_prompt(&vocab);
+        assert!(bounded.chars().count() <= 500, "len={}", bounded.chars().count());
+        assert!(!bounded.ends_with(','), "should trim trailing comma: {bounded:?}");
+        assert!(!bounded.ends_with(char::is_whitespace), "should trim trailing whitespace: {bounded:?}");
+        // Every included term must be complete (not truncated like "TermNumber3").
+        for part in bounded.split(", ") {
+            assert!(
+                terms.iter().any(|t| t == part),
+                "unexpected truncated token {part:?} in {bounded:?}"
+            );
+        }
+
+        // Word-boundary truncation inside a long multi-word hint straddling 500 chars.
+        let prefix = "Alpha";
+        let words: Vec<&str> = std::iter::repeat_n("kubernetes", 60).collect();
+        let multi_word_vocab = format!("{prefix}, {}", words.join(" "));
+        let bounded_words = bounded_whisper_prompt(&multi_word_vocab);
+        assert!(bounded_words.chars().count() <= 500);
+        assert!(
+            bounded_words.ends_with("kubernetes"),
+            "expected clean word boundary, got tail: {:?}",
+            &bounded_words[bounded_words.len().saturating_sub(24)..]
+        );
+
+        // Exact boundary when the 501st char is a separator keeps the 500-char term intact.
+        let exact_500 = "x".repeat(500);
+        let with_next = format!("{exact_500}, extra");
+        assert_eq!(bounded_whisper_prompt(&with_next), exact_500);
+
+        // Single unbroken token > 500 chars (multi-byte Unicode) falls back cleanly to 500 chars.
+        let unbroken = "é".repeat(520);
+        let fallback = bounded_whisper_prompt(&unbroken);
+        assert_eq!(fallback.chars().count(), 500);
+        assert_eq!(fallback, "é".repeat(500));
+    }
+
+    #[test]
+    fn custom_whisper_path_validation_blocks_unc_device_and_non_exe() {
+        assert!(!is_safe_custom_whisper_exe(r"\\attacker\share\whisper-cli.exe"));
+        assert!(!is_safe_custom_whisper_exe("//attacker/share/whisper-cli.exe"));
+        assert!(!is_safe_custom_whisper_exe(r"\\.\pipe\evil.exe"));
+        #[cfg(windows)]
+        {
+            assert!(!is_safe_custom_whisper_exe(r"C:\tools\payload.bat"));
+            assert!(!is_safe_custom_whisper_exe(r"C:\tools\payload.cmd"));
+        }
+        #[cfg(not(windows))]
+        assert!(is_safe_custom_whisper_exe("/opt/homebrew/bin/whisper-cli"));
+        assert!(is_safe_custom_whisper_exe(r"G:\Apps\Draftr\runtime\whisper-cli.exe"));
+        assert!(!is_safe_custom_speech_file(r"\\attacker\share\ggml-small.bin"));
+        assert!(!is_safe_custom_speech_file(r"\\?\UNC\attacker\share\model.bin"));
+        assert!(is_safe_custom_speech_file(r"G:\Apps\Draftr\models\ggml-small.bin"));
     }
 
     #[cfg(windows)]

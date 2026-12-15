@@ -45,8 +45,24 @@ pub enum Icon {
     Play,
     Stop,
     Copy,
+    Paste,
+    Cut,
     Plug,
     Edit,
+    Refresh,
+    Moon,
+    Wave,
+    Screen,
+    AudioFile,
+    ChevronUp,
+    Menu,
+    ChevronLeft,
+    ChevronRight,
+    ArrowLeft,
+    Sun,
+    HalfCircle,
+    Shuffle,
+    Grid,
 }
 
 #[allow(dead_code)]
@@ -343,6 +359,22 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             ];
             painter.add(Shape::line(back, st));
         }
+        Icon::Paste => {
+            let body = Rect::from_center_size(c + vec2(0.0, 0.8 * s), vec2(8.8 * s, 10.4 * s));
+            painter.rect_stroke(body, CornerRadius::same((1.4 * s).round() as u8), st, StrokeKind::Inside);
+            let clip = Rect::from_center_size(c + vec2(0.0, -4.8 * s), vec2(4.7 * s, 2.7 * s));
+            painter.rect_stroke(clip, CornerRadius::same((0.7 * s).round() as u8), st, StrokeKind::Inside);
+            painter.line_segment([c + vec2(-2.0 * s, 0.6 * s), c + vec2(2.0 * s, 0.6 * s)], st);
+            painter.line_segment([c + vec2(-2.0 * s, 3.1 * s), c + vec2(2.0 * s, 3.1 * s)], st);
+        }
+        Icon::Cut => {
+            let left = c + vec2(-3.8 * s, 3.5 * s);
+            let right = c + vec2(3.8 * s, 3.5 * s);
+            painter.circle_stroke(left, 1.9 * s, st);
+            painter.circle_stroke(right, 1.9 * s, st);
+            painter.line_segment([left + vec2(1.3 * s, -1.4 * s), c + vec2(4.0 * s, -5.5 * s)], st);
+            painter.line_segment([right + vec2(-1.3 * s, -1.4 * s), c + vec2(-4.0 * s, -5.5 * s)], st);
+        }
         Icon::Plug => {
             // Two prongs + plug body + cord tail.
             painter.line_segment([pos2(c.x - 2.4 * s, c.y - 5.8 * s), pos2(c.x - 2.4 * s, c.y - 2.2 * s)], st);
@@ -369,6 +401,204 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                 [pos2(c.x + 1.0 * s, c.y - 3.6 * s), pos2(c.x + 3.6 * s, c.y - 1.0 * s)],
                 st,
             );
+        }
+        Icon::Refresh => {
+            // Circular clockwise arrow with crisp arrowhead at top-right (zero Unicode glyphs).
+            let r = 5.0 * s;
+            let a0 = 0.25_f32;
+            let a1 = std::f32::consts::TAU - 0.72_f32;
+            let arc: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = a0 + (a1 - a0) * (i as f32 / 16.0);
+                    pos2(c.x + a.cos() * r, c.y + a.sin() * r)
+                })
+                .collect();
+            painter.add(Shape::line(arc, st));
+            let tip = pos2(c.x + a1.cos() * r, c.y + a1.sin() * r);
+            painter.add(Shape::line(
+                vec![
+                    pos2(tip.x - 3.0 * s, tip.y + 0.2 * s),
+                    tip,
+                    pos2(tip.x - 0.1 * s, tip.y - 3.0 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::Moon => {
+            // Crisp tilted crescent moon (closed outer arc + inner Bezier bite, zero Unicode).
+            let r = 5.2 * s;
+            let a0 = -0.85_f32;
+            let a1 = -4.95_f32;
+            let mut pts: Vec<Pos2> = (0..=14)
+                .map(|i| {
+                    let a = a0 + (a1 - a0) * (i as f32 / 14.0);
+                    pos2(c.x + a.cos() * r, c.y + a.sin() * r)
+                })
+                .collect();
+            let p_end = *pts.last().unwrap();
+            let p_start = pts[0];
+            let ctrl = pos2(c.x - 0.5 * s, c.y + 0.3 * s);
+            for i in 1..=10 {
+                let t = i as f32 / 10.0;
+                let u = 1.0 - t;
+                pts.push(pos2(
+                    u * u * p_end.x + 2.0 * u * t * ctrl.x + t * t * p_start.x,
+                    u * u * p_end.y + 2.0 * u * t * ctrl.y + t * t * p_start.y,
+                ));
+            }
+            painter.add(Shape::line(pts, st));
+        }
+        Icon::Wave => {
+            let heights = [1.2, 3.2, 5.2, 3.2, 1.2];
+            for (idx, h) in heights.iter().enumerate() {
+                let x = c.x + (idx as f32 - 2.0) * 2.6 * s;
+                painter.line_segment(
+                    [pos2(x, c.y - h * s), pos2(x, c.y + h * s)],
+                    st,
+                );
+            }
+        }
+        Icon::Screen => {
+            let monitor = Rect::from_center_size(pos2(c.x, c.y - 1.0 * s), vec2(11.4 * s, 8.2 * s));
+            painter.rect_stroke(
+                monitor,
+                CornerRadius::same((1.5 * s).round() as u8),
+                st,
+                StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [pos2(c.x, c.y + 3.1 * s), pos2(c.x, c.y + 5.2 * s)],
+                st,
+            );
+            painter.line_segment(
+                [pos2(c.x - 3.2 * s, c.y + 5.2 * s), pos2(c.x + 3.2 * s, c.y + 5.2 * s)],
+                st,
+            );
+        }
+        Icon::AudioFile => {
+            let doc = vec![
+                pos2(c.x - 4.4 * s, c.y - 5.6 * s),
+                pos2(c.x + 1.4 * s, c.y - 5.6 * s),
+                pos2(c.x + 4.4 * s, c.y - 2.6 * s),
+                pos2(c.x + 4.4 * s, c.y + 5.6 * s),
+                pos2(c.x - 4.4 * s, c.y + 5.6 * s),
+                pos2(c.x - 4.4 * s, c.y - 5.6 * s),
+            ];
+            painter.add(Shape::line(doc, st));
+            painter.line_segment([pos2(c.x - 1.8 * s, c.y + 0.4 * s), pos2(c.x - 1.8 * s, c.y + 3.2 * s)], st);
+            painter.line_segment([pos2(c.x, c.y - 1.0 * s), pos2(c.x, c.y + 3.6 * s)], st);
+            painter.line_segment([pos2(c.x + 1.8 * s, c.y + 0.4 * s), pos2(c.x + 1.8 * s, c.y + 3.2 * s)], st);
+        }
+        Icon::ChevronUp => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 4.0 * s, c.y + 2.0 * s),
+                    pos2(c.x, c.y - 2.4 * s),
+                    pos2(c.x + 4.0 * s, c.y + 2.0 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::Menu => {
+            for dy in [-3.6 * s, 0.0, 3.6 * s] {
+                painter.line_segment([pos2(c.x - 5.2 * s, c.y + dy), pos2(c.x + 5.2 * s, c.y + dy)], st);
+            }
+        }
+        Icon::ChevronLeft => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x + 2.2 * s, c.y - 4.2 * s),
+                    pos2(c.x - 2.2 * s, c.y),
+                    pos2(c.x + 2.2 * s, c.y + 4.2 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::ChevronRight => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 2.2 * s, c.y - 4.2 * s),
+                    pos2(c.x + 2.2 * s, c.y),
+                    pos2(c.x - 2.2 * s, c.y + 4.2 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::ArrowLeft => {
+            painter.line_segment([pos2(c.x - 4.8 * s, c.y), pos2(c.x + 5.2 * s, c.y)], st);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 1.2 * s, c.y - 3.6 * s),
+                    pos2(c.x - 4.8 * s, c.y),
+                    pos2(c.x - 1.2 * s, c.y + 3.6 * s),
+                ],
+                st,
+            ));
+        }
+        Icon::Sun => {
+            painter.circle_stroke(c, 2.7 * s, st);
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = a.sin_cos();
+                painter.line_segment(
+                    [pos2(c.x + cs * 4.4 * s, c.y + sn * 4.4 * s), pos2(c.x + cs * 6.0 * s, c.y + sn * 6.0 * s)],
+                    st,
+                );
+            }
+        }
+        Icon::HalfCircle => {
+            let r = 5.2 * s;
+            let mut left_semi = Vec::with_capacity(13);
+            for i in 0..=12 {
+                let a = std::f32::consts::FRAC_PI_2 + (i as f32 / 12.0) * std::f32::consts::PI;
+                left_semi.push(pos2(c.x + a.cos() * r, c.y + a.sin() * r));
+            }
+            painter.add(Shape::convex_polygon(left_semi, color, Stroke::NONE));
+            painter.circle_stroke(c, r, st);
+        }
+        Icon::Shuffle => {
+            // Two crossed directional arrows
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 5.2 * s, c.y + 3.2 * s),
+                    pos2(c.x - 1.6 * s, c.y + 3.2 * s),
+                    pos2(c.x + 1.8 * s, c.y - 3.2 * s),
+                    pos2(c.x + 5.0 * s, c.y - 3.2 * s),
+                ],
+                st,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 5.2 * s, c.y - 3.2 * s),
+                    pos2(c.x - 1.6 * s, c.y - 3.2 * s),
+                    pos2(c.x + 1.8 * s, c.y + 3.2 * s),
+                    pos2(c.x + 5.0 * s, c.y + 3.2 * s),
+                ],
+                st,
+            ));
+            for tip_y in [-3.2 * s, 3.2 * s] {
+                painter.add(Shape::line(
+                    vec![
+                        pos2(c.x + 3.0 * s, c.y + tip_y - 2.0 * s),
+                        pos2(c.x + 5.2 * s, c.y + tip_y),
+                        pos2(c.x + 3.0 * s, c.y + tip_y + 2.0 * s),
+                    ],
+                    st,
+                ));
+            }
+        }
+        Icon::Grid => {
+            let sq = (2.1 * s).max(1.6);
+            for row in -1..=1 {
+                for col in -1..=1 {
+                    let center = pos2(c.x + (col as f32) * 3.8 * s, c.y + (row as f32) * 3.8 * s);
+                    painter.rect_filled(
+                        Rect::from_center_size(center, vec2(sq, sq)),
+                        CornerRadius::same(1),
+                        color,
+                    );
+                }
+            }
         }
     }
 }
@@ -506,8 +736,9 @@ pub fn search_box(
     id: Option<&str>,
     clear_tip: &str,
     width: Option<f32>,
-) {
+) -> bool {
     let has_text = !query.is_empty();
+    let mut enter_submitted = false;
     Frame::default()
         .fill(p.card_fill())
         .stroke(Stroke::new(1.0_f32, p.line_soft()))
@@ -535,14 +766,39 @@ pub fn search_box(
                     if let Some(id_str) = id {
                         edit = edit.id(Id::new(id_str));
                     }
-                    ui.add(edit);
+                    let edit_resp = ui.add(edit);
+                    enter_submitted =
+                        edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if has_text {
                         let (x_r, x_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        let enabled = ui.is_enabled();
+                        if x_resp.hovered() {
+                            ui.painter().rect_filled(
+                                x_r,
+                                CornerRadius::same(6),
+                                blend(p.card_fill(), p.surface2, 0.7),
+                            );
+                        }
+                        if x_resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                x_r,
+                                CornerRadius::same(6),
+                                Stroke::new(2.0_f32, p.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
                         draw_close_x(
                             ui.painter(),
                             x_r.shrink(3.0),
                             if x_resp.hovered() { p.fg } else { p.muted },
                         );
+                        x_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                enabled,
+                                "Clear search",
+                            )
+                        });
                         if x_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(clear_tip)
@@ -554,6 +810,7 @@ pub fn search_box(
                 },
             );
         });
+    enter_submitted
 }
 
 /// Shared Blueprint-styled dismissible info / tutorial banner card.
@@ -580,6 +837,7 @@ pub fn info_banner_card(
         .show(ui, |ui| {
             ui.push_id(id, |ui| {
                 ui.set_width(ui.available_width());
+                let compact = ui.available_width() < 460.0;
                 ui.horizontal_top(|ui| {
                     // Left accent icon tile
                     let (icon_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
@@ -603,7 +861,18 @@ pub fn info_banner_card(
                                 blend(fill, p.surface2, 0.7),
                             );
                         }
+                        if x_resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                x_rect,
+                                CornerRadius::same(6),
+                                Stroke::new(2.0_f32, p.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         draw_close_x(ui.painter(), x_rect, x_col);
+                        x_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss tip")
+                        });
                         if x_resp
                             .on_hover_text("Dismiss tip")
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -611,7 +880,7 @@ pub fn info_banner_card(
                         {
                             dismissed = true;
                         }
-                        if !cta_label.trim().is_empty() {
+                        if !compact && !cta_label.trim().is_empty() {
                             ui.add_space(4.0);
                             if secondary_btn(ui, p, cta_label, true).clicked() {
                                 cta_clicked = true;
@@ -642,6 +911,15 @@ pub fn info_banner_card(
                         );
                     });
                 });
+                if compact && !cta_label.trim().is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(32.0);
+                        if secondary_btn(ui, p, cta_label, true).clicked() {
+                            cta_clicked = true;
+                        }
+                    });
+                }
             });
         })
         .response;
@@ -654,15 +932,22 @@ pub fn info_banner_card(
     resp
 }
 
-/// Paint the embedded Draftr Option B brand icon (cached on GPU) in header / dock slots.
-pub fn brand_mark(ui: &mut Ui, _p: &Palette, size: f32) {
+/// Paint the theme-tinted Draftr brand icon (cached on GPU per accent) in header / dock slots.
+pub fn brand_mark(ui: &mut Ui, p: &Palette, size: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let [red, green, blue, _] = p.accent.to_srgba_unmultiplied();
+    let accent = [red, green, blue];
     let cache_id = Id::new("draftr_brand_mark_tex");
-    let tex = ui.ctx().data(|d| d.get_temp::<TextureHandle>(cache_id)).unwrap_or_else(|| {
-        let rgba = crate::mark::icon_rgba(128);
+    let cached = ui
+        .ctx()
+        .data(|d| d.get_temp::<([u8; 3], TextureHandle)>(cache_id))
+        .filter(|(cached_accent, _)| *cached_accent == accent)
+        .map(|(_, handle)| handle);
+    let tex = cached.unwrap_or_else(|| {
+        let rgba = crate::mark::rgba(128, accent, None);
         let ci = ColorImage::from_rgba_unmultiplied([128, 128], &rgba);
         let handle = ui.ctx().load_texture("draftr_brand_mark", ci, TextureOptions::LINEAR);
-        ui.ctx().data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+        ui.ctx().data_mut(|d| d.insert_temp(cache_id, (accent, handle.clone())));
         handle
     });
     egui::Image::from_texture((tex.id(), r.size())).paint_at(ui, r);
@@ -700,23 +985,1209 @@ pub fn brand_wordmark(ui: &mut Ui, p: &Palette, size: f32) {
     ui.add(egui::Label::new(job).selectable(false));
 }
 
-/// Paint whisper-faint architectural drafting grid lines behind app surfaces when enabled by the theme.
-pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
-    let Some((base, minor_w, major_w)) = p.grid else { return };
+/// Cached deterministic `64x64` procedural micro-grain tile so Textured Studio surfaces feel
+/// tactile (anodized slate on dark themes, cotton-rag / stone paper on light themes) without assets.
+fn canvas_grain_texture(ctx: &egui::Context, dark: bool) -> TextureHandle {
+    let key = Id::new(("draftr_surface_grain_v1", dark));
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
+        return tex;
+    }
+    const N: usize = 64;
+    let mut pixels = Vec::with_capacity(N * N);
+    let mut state: u64 = if dark { 0x9e37_79b9_7f4a_7c15 } else { 0xd1b5_4a32_d192_ed03 };
+    for _ in 0..(N * N) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let v = (z & 0xff) as u8;
+        let bright = (z & 0x100) != 0;
+        let col = if dark {
+            if bright {
+                let c = 4 + (v % 4);
+                Color32::from_rgba_premultiplied(c, c, c + 1, c + 2)
+            } else {
+                Color32::from_rgba_premultiplied(0, 0, 0, 6 + (v % 5))
+            }
+        } else if bright {
+            let c = 6 + (v % 5);
+            Color32::from_rgba_premultiplied(c, c, c, c)
+        } else {
+            let a = 5 + (v % 5);
+            Color32::from_rgba_premultiplied(2, 1, 0, a)
+        };
+        pixels.push(col);
+    }
+    let img = ColorImage { size: [N, N], pixels };
+    let opts = TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::Repeat,
+        mipmap_mode: None,
+    };
+    let tex = ctx.load_texture(if dark { "grain_dark" } else { "grain_light" }, img, opts);
+    ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+    tex
+}
+
+fn grain_mesh(ctx: &egui::Context, rect: Rect, dark: bool) -> Shape {
     if !rect.is_positive() {
+        return Shape::Noop;
+    }
+    let tex = canvas_grain_texture(ctx, dark);
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2((rect.width() / 64.0).max(0.1), (rect.height() / 64.0).max(0.1)),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    Shape::mesh(mesh)
+}
+
+fn rounded_rect_grain_mesh(ctx: &egui::Context, rect: Rect, radius: f32, dark: bool) -> Shape {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    if !rect.is_positive() {
+        return Shape::Noop;
+    }
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    if r <= 0.5 {
+        return grain_mesh(ctx, rect, dark);
+    }
+    let tex = canvas_grain_texture(ctx, dark);
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv_at = |pt: Pos2| pos2((pt.x - rect.left()) / 64.0, (pt.y - rect.top()) / 64.0);
+    let center = rect.center();
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: uv_at(center),
+        color: Color32::WHITE,
+    });
+    let corners = [
+        (pos2(rect.right() - r, rect.top() + r), -FRAC_PI_2, 0.0),
+        (pos2(rect.right() - r, rect.bottom() - r), 0.0, FRAC_PI_2),
+        (pos2(rect.left() + r, rect.bottom() - r), FRAC_PI_2, PI),
+        (pos2(rect.left() + r, rect.top() + r), PI, PI + FRAC_PI_2),
+    ];
+    const SEG: usize = 5;
+    for (cc, a0, a1) in corners {
+        for i in 0..=SEG {
+            let a = a0 + (a1 - a0) * (i as f32 / SEG as f32);
+            let pt = pos2(cc.x + r * a.cos(), cc.y + r * a.sin());
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pt,
+                uv: uv_at(pt),
+                color: Color32::WHITE,
+            });
+        }
+    }
+    let ring = (mesh.vertices.len() - 1) as u32;
+    for i in 0..ring {
+        mesh.indices.extend_from_slice(&[0, 1 + i, 1 + ((i + 1) % ring)]);
+    }
+    Shape::mesh(mesh)
+}
+
+/// Cached seamless 256x256 dark archival sketchbook dot-grid & subtle mineral-moss GPU texture
+/// for `ThemeId::PrismTrip` (`CanvasMotif::LiquidLightShow`). Computed once and tiled at 0% CPU cost.
+fn prism_liquid_light_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let key = Id::new("draftr_prism_sketchbook_v2");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return tex;
+    }
+    const N: usize = 256;
+    const TAU: f32 = std::f32::consts::TAU;
+    let mut pixels = Vec::with_capacity(N * N);
+    // Subtle nocturnal slate-moss paper base with whisper-faint golden-spore & lichen wash
+    let c_void = [16.0_f32, 19.0, 26.0];
+    let c_moss = [28.0_f32, 42.0, 44.0];
+    let c_ochre = [46.0_f32, 38.0, 28.0];
+    let c_iris = [34.0_f32, 30.0, 50.0];
+
+    let fbm_tile = |u: f32, v: f32| -> f32 {
+        let a = (u * TAU).sin() * (v * TAU).cos();
+        let b = ((u * 2.0 + v) * TAU + 0.7).sin() * 0.50;
+        let c = ((u - v * 2.0) * TAU + 1.9).cos() * 0.40;
+        (a + b + c) * 0.28 + 0.5
+    };
+
+    for y in 0..N {
+        let v = y as f32 / N as f32;
+        for x in 0..N {
+            let u = x as f32 / N as f32;
+            let qx = fbm_tile(u, v);
+            let qy = fbm_tile(u + 0.37, v + 0.61);
+            let f = fbm_tile(u + 0.22 * qx, v + 0.22 * qy).clamp(0.0, 1.0);
+
+            let w_moss = (1.0 - (f - 0.36).abs() * 2.6).clamp(0.0, 1.0) * 0.34;
+            let w_ochre = (1.0 - (qx - 0.64).abs() * 3.0).clamp(0.0, 1.0) * 0.22;
+            let w_iris = (1.0 - (qy - 0.52).abs() * 2.8).clamp(0.0, 1.0) * 0.26;
+
+            let mut rgb = c_void;
+            for (pigment, w) in [(c_moss, w_moss), (c_ochre, w_ochre), (c_iris, w_iris)] {
+                for ch in 0..3 {
+                    rgb[ch] += (pigment[ch] - rgb[ch]) * w;
+                }
+            }
+            // Subtle 32px field-journal dot grid
+            let gx = x % 32;
+            let gy = y % 32;
+            let dx = if gx <= 16 { gx as f32 } else { (32 - gx) as f32 };
+            let dy = if gy <= 16 { gy as f32 } else { (32 - gy) as f32 };
+            let dot_d = dx.hypot(dy);
+            if dot_d < 1.35 {
+                let k = (1.35 - dot_d) * 0.14;
+                rgb[0] += (216.0 - rgb[0]) * k;
+                rgb[1] += (195.0 - rgb[1]) * k;
+                rgb[2] += (148.0 - rgb[2]) * k;
+            }
+            pixels.push(Color32::from_rgb(
+                rgb[0].clamp(0.0, 255.0) as u8,
+                rgb[1].clamp(0.0, 255.0) as u8,
+                rgb[2].clamp(0.0, 255.0) as u8,
+            ));
+        }
+    }
+    let img = ColorImage { size: [N, N], pixels };
+    let opts = TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::Repeat,
+        mipmap_mode: None,
+    };
+    let tex = ctx.load_texture("prism_sketchbook_bg", img, opts);
+    ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+    tex
+}
+
+fn prism_liquid_light_mesh(ctx: &egui::Context, rect: Rect) -> Shape {
+    if !rect.is_positive() {
+        return Shape::Noop;
+    }
+    let tex = prism_liquid_light_texture(ctx);
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2((rect.width() / 256.0).max(0.25), (rect.height() / 256.0).max(0.25)),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    Shape::mesh(mesh)
+}
+
+/// Cached seamless 84x46 GPU tile for `CanvasMotif::SeigaihaWaves` (0% CPU tessellation per frame).
+fn seigaiha_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, major: Color32) -> Shape {
+    const W: usize = 84;
+    const H: usize = 46;
+    let key = Id::new(("draftr_seigaiha_tile_v1", minor.to_array(), major.to_array()));
+    let tex = if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        tex
+    } else {
+        let centers: &[(f32, f32)] = &[
+            (0.0, 23.0),
+            (84.0, 23.0),
+            (42.0, 0.0),
+            (42.0, 46.0),
+            (0.0, 69.0),
+            (84.0, 69.0),
+            (42.0, 92.0),
+        ];
+        let rings: &[(f32, Color32, f32)] = &[
+            (40.3, major, 0.95),
+            (29.4, minor, 0.80),
+            (18.5, minor, 0.80),
+        ];
+        let mut pixels = Vec::with_capacity(W * H);
+        for y in 0..H {
+            let py = y as f32 + 0.5;
+            for x in 0..W {
+                let px = x as f32 + 0.5;
+                let mut best_a = 0.0_f32;
+                let mut best_c = minor;
+                for &(cx, cy) in centers {
+                    if py > cy + 1.0 {
+                        continue;
+                    }
+                    let d = (px - cx).hypot(py - cy);
+                    for &(r, col, half_w) in rings {
+                        let cov = (1.0 - ((d - r).abs() / half_w)).clamp(0.0, 1.0);
+                        if cov > best_a {
+                            best_a = cov;
+                            best_c = col;
+                        }
+                    }
+                }
+                if best_a <= 0.01 {
+                    pixels.push(Color32::TRANSPARENT);
+                } else {
+                    pixels.push(Color32::from_rgba_unmultiplied(
+                        best_c.r(),
+                        best_c.g(),
+                        best_c.b(),
+                        (best_a * 255.0).round() as u8,
+                    ));
+                }
+            }
+        }
+        let img = ColorImage { size: [W, H], pixels };
+        let opts = TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            mipmap_mode: None,
+        };
+        let tex = ctx.load_texture("seigaiha_tile", img, opts);
+        ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+        tex
+    };
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(rect.width() / W as f32, rect.height() / H as f32),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    Shape::mesh(mesh)
+}
+
+/// Cached seamless 96x96 GPU dot-matrix tile for `CanvasMotif::HarmonicConstellation`.
+fn constellation_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, major: Color32) -> Shape {
+    const N: usize = 96;
+    let key = Id::new(("draftr_constellation_tile_v1", minor.to_array(), major.to_array()));
+    let tex = if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        tex
+    } else {
+        let mut pixels = vec![Color32::TRANSPARENT; N * N];
+        for gy in (0..N).step_by(24) {
+            for gx in (0..N).step_by(24) {
+                let is_node = gx == 0 && gy == 0;
+                let rad = if is_node { 1.7_f32 } else { 1.0_f32 };
+                let col = if is_node { major } else { minor };
+                let cx = gx as f32 + 12.0;
+                let cy = gy as f32 + 12.0;
+                for dy in -2..=2_i32 {
+                    for dx in -2..=2_i32 {
+                        let px = (cx as i32 + dx).rem_euclid(N as i32) as usize;
+                        let py = (cy as i32 + dy).rem_euclid(N as i32) as usize;
+                        let dist = (dx as f32).hypot(dy as f32);
+                        let cov = (rad + 0.5 - dist).clamp(0.0, 1.0);
+                        if cov > 0.02 {
+                            pixels[py * N + px] = Color32::from_rgba_unmultiplied(
+                                col.r(),
+                                col.g(),
+                                col.b(),
+                                (cov * 255.0).round() as u8,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let img = ColorImage { size: [N, N], pixels };
+        let opts = TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            mipmap_mode: None,
+        };
+        let tex = ctx.load_texture("constellation_tile", img, opts);
+        ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+        tex
+    };
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(rect.width() / N as f32, rect.height() / N as f32),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    Shape::mesh(mesh)
+}
+
+/// Cached seamless 40x40 GPU micro-dot tile for `CanvasMotif::InkyVellumDots`.
+fn vellum_dots_tile_mesh(ctx: &egui::Context, rect: Rect, dot_col: Color32) -> Shape {
+    const N: usize = 40;
+    let key = Id::new(("draftr_vellum_dots_tile_v1", dot_col.to_array()));
+    let tex = if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        tex
+    } else {
+        let mut pixels = vec![Color32::TRANSPARENT; N * N];
+        for &cy in &[10_i32, 30] {
+            for &cx in &[10_i32, 30] {
+                for dy in -2..=2_i32 {
+                    for dx in -2..=2_i32 {
+                        let px = (cx + dx) as usize;
+                        let py = (cy + dy) as usize;
+                        let dist = (dx as f32).hypot(dy as f32);
+                        let cov = (1.35 - dist).clamp(0.0, 1.0);
+                        if cov > 0.02 {
+                            pixels[py * N + px] = Color32::from_rgba_unmultiplied(
+                                dot_col.r(),
+                                dot_col.g(),
+                                dot_col.b(),
+                                (cov * 255.0).round() as u8,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let img = ColorImage { size: [N, N], pixels };
+        let opts = TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            mipmap_mode: None,
+        };
+        let tex = ctx.load_texture("vellum_dots_tile", img, opts);
+        ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+        tex
+    };
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(rect.width() / N as f32, rect.height() / N as f32),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    Shape::mesh(mesh)
+}
+
+#[inline]
+fn rot_offset(origin: Pos2, dx: f32, dy: f32, cos_a: f32, sin_a: f32) -> Pos2 {
+    pos2(
+        origin.x + dx * cos_a - dy * sin_a,
+        origin.y + dx * sin_a + dy * cos_a,
+    )
+}
+
+fn push_rot_quad(
+    shapes: &mut Vec<Shape>,
+    center: Pos2,
+    w: f32,
+    h: f32,
+    angle: f32,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    let (s, c) = angle.sin_cos();
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let pts = vec![
+        rot_offset(center, -hw, -hh, c, s),
+        rot_offset(center, hw, -hh, c, s),
+        rot_offset(center, hw, hh, c, s),
+        rot_offset(center, -hw, hh, c, s),
+    ];
+    shapes.push(Shape::convex_polygon(pts, fill, stroke));
+}
+
+fn push_masking_tape(shapes: &mut Vec<Shape>, center: Pos2, w: f32, h: f32, angle: f32, alpha: u8) {
+    let fill = Color32::from_rgba_unmultiplied(226, 212, 174, alpha);
+    let edge = Color32::from_rgba_unmultiplied(242, 232, 202, alpha.saturating_add(18));
+    push_rot_quad(shapes, center, w, h, angle, fill, Stroke::new(0.75_f32, edge));
+}
+
+/// Hand-drawn botanical mushroom (curved stem, partial veil ring, convex bell cap, gill lines,
+/// cap speckles, and drifting spores). Optional `die_cut` renders an archival vinyl sticker border.
+#[allow(clippy::too_many_arguments)]
+fn push_mushroom(
+    shapes: &mut Vec<Shape>,
+    base: Pos2,
+    scale: f32,
+    tilt: f32,
+    cap_fill: Option<Color32>,
+    stem_col: Color32,
+    ink: Color32,
+    die_cut: bool,
+) {
+    let (s, c) = tilt.sin_cos();
+    let pt = |dx: f32, dy: f32| rot_offset(base, dx * scale, dy * scale, c, s);
+    let stem_pts = vec![
+        pt(0.0, 0.0),
+        pt(-1.4, -4.5),
+        pt(0.8, -9.5),
+        pt(0.3, -14.8),
+        pt(0.0, -18.5),
+    ];
+    let mut cap_pts = Vec::with_capacity(13);
+    for i in 0..=10 {
+        let t = i as f32 / 10.0;
+        let a = std::f32::consts::PI * (1.0 - t); // PI -> 0 (left rim over dome to right rim)
+        let rx = 10.2_f32;
+        let ry = 8.4_f32;
+        let x = a.cos() * rx;
+        // Subtle umbo peak in center of cap
+        let umbo = (-((x / 3.2) * (x / 3.2))).exp() * 1.6;
+        let y = -17.0 - a.sin() * ry - umbo;
+        cap_pts.push(pt(x, y));
+    }
+
+    if die_cut {
+        // Soft drop shadow + ivory die-cut vinyl silhouette behind cap and stem
+        let sh_off = vec2(1.8 * scale, 2.4 * scale);
+        let sh_col = Color32::from_rgba_unmultiplied(4, 6, 10, 88);
+        let vinyl = Color32::from_rgba_unmultiplied(238, 232, 214, 212);
+        let mut backing_cap = Vec::with_capacity(11);
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            let a = std::f32::consts::PI * (1.0 - t);
+            let x = a.cos() * 12.6;
+            let y = -16.6 - a.sin() * 10.8;
+            backing_cap.push(pt(x, y));
+        }
+        let sh_cap: Vec<Pos2> = backing_cap.iter().map(|p| *p + sh_off).collect();
+        shapes.push(Shape::convex_polygon(sh_cap, sh_col, Stroke::NONE));
+        let sh_stem: Vec<Pos2> = stem_pts.iter().map(|p| *p + sh_off).collect();
+        shapes.push(Shape::line(sh_stem, Stroke::new((6.4 * scale).max(2.0), sh_col)));
+        shapes.push(Shape::line(stem_pts.clone(), Stroke::new((6.2 * scale).max(2.0), vinyl)));
+        shapes.push(Shape::convex_polygon(backing_cap, vinyl, Stroke::NONE));
+    }
+
+    // Sinuous stem + delicate veil skirt
+    shapes.push(Shape::line(stem_pts.clone(), Stroke::new((2.8 * scale).max(1.0), stem_col)));
+    shapes.push(Shape::line(stem_pts, Stroke::new((0.9 * scale).max(0.6), ink)));
+    shapes.push(Shape::line(
+        vec![pt(-2.5, -12.6), pt(0.2, -11.4), pt(2.9, -12.7)],
+        Stroke::new((0.85 * scale).max(0.55), ink),
+    ));
+
+    // Cap underside shadow & fine gill striations
+    let gill_fill = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), (ink.a() / 3).max(16));
+    let underside = vec![
+        pt(-9.6, -17.0),
+        pt(-5.0, -15.2),
+        pt(0.0, -14.7),
+        pt(5.0, -15.2),
+        pt(9.6, -17.0),
+    ];
+    shapes.push(Shape::convex_polygon(underside, gill_fill, Stroke::NONE));
+    for g in -3..=3 {
+        let gx = g as f32 * 2.4;
+        shapes.push(Shape::line_segment(
+            [pt(0.0, -17.2), pt(gx, -15.4)],
+            Stroke::new((0.65 * scale).max(0.45), ink),
+        ));
+    }
+
+    // Bell cap fill + crisp botanical ink outline
+    if let Some(fill) = cap_fill {
+        shapes.push(Shape::convex_polygon(cap_pts.clone(), fill, Stroke::new((0.95 * scale).max(0.6), ink)));
+        let spot_col = Color32::from_rgba_unmultiplied(245, 239, 224, if die_cut { 205 } else { 145 });
+        for &(sx, sy, sr) in &[
+            (-4.2_f32, -21.2_f32, 1.15_f32),
+            (0.6, -23.6, 1.3),
+            (4.5, -20.8, 1.05),
+            (-1.2, -19.5, 0.9),
+            (2.4, -22.2, 0.8),
+        ] {
+            shapes.push(Shape::circle_filled(pt(sx, sy), (sr * scale).max(0.7), spot_col));
+        }
+    } else {
+        shapes.push(Shape::closed_line(cap_pts, Stroke::new((0.95 * scale).max(0.65), ink)));
+    }
+
+    // Tiny drifting spore dots above the cap
+    let spore = Color32::from_rgba_unmultiplied(226, 184, 108, if die_cut { 165 } else { 95 });
+    for &(sx, sy, sr) in &[(-5.5_f32, -28.0_f32, 0.9_f32), (3.2, -30.5, 1.1), (7.5, -26.2, 0.75)] {
+        shapes.push(Shape::circle_filled(pt(sx, sy), (sr * scale).max(0.65), spore));
+    }
+}
+
+/// Hand-drawn Fibonacci golden-ratio spiral & nested subdivision rectangles (subtle chalk geometry).
+fn push_fibonacci_spiral(shapes: &mut Vec<Shape>, origin: Pos2, scale: f32, chalk: Color32, gold: Color32) {
+    let box_st = Stroke::new(0.75_f32, chalk);
+    // Outer golden rectangle & nested subdivisions
+    let w = 130.0 * scale;
+    let h = 80.3 * scale;
+    let outer = Rect::from_min_size(origin, vec2(w, h));
+    shapes.push(Shape::rect_stroke(outer, CornerRadius::ZERO, box_st, StrokeKind::Middle));
+    // Vertical & horizontal golden-ratio partitions
+    let x1 = origin.x + h;
+    let y1 = origin.y + (w - h);
+    let x2 = x1 + (h - (w - h));
+    shapes.push(Shape::line_segment([pos2(x1, outer.top()), pos2(x1, outer.bottom())], box_st));
+    shapes.push(Shape::line_segment([pos2(x1, y1), pos2(outer.right(), y1)], box_st));
+    shapes.push(Shape::line_segment([pos2(x2, y1), pos2(x2, outer.bottom())], box_st));
+
+    // Smooth logarithmic golden spiral
+    let center = pos2(origin.x + w * 0.72, origin.y + h * 0.62);
+    let mut pts = Vec::with_capacity(64);
+    for i in 0..64 {
+        let t = i as f32 / 63.0;
+        let theta = t * std::f32::consts::TAU * 2.15 + 0.4;
+        let r = 2.4 * scale * (0.3063 * theta).exp();
+        if r > w * 0.78 {
+            break;
+        }
+        pts.push(pos2(center.x + theta.cos() * r, center.y + theta.sin() * r));
+    }
+    if pts.len() >= 2 {
+        shapes.push(Shape::line(pts, Stroke::new(1.1_f32, gold)));
+    }
+    // Fine radial construction rings around the eye of the spiral
+    shapes.push(Shape::circle_stroke(center, 11.0 * scale, box_st));
+    shapes.push(Shape::circle_filled(center, 1.8 * scale, gold));
+}
+
+/// Recursive organic fractal mycelium / canopy tree (depth-limited, deterministic).
+fn push_fractal_tree(
+    shapes: &mut Vec<Shape>,
+    root: Pos2,
+    len: f32,
+    angle: f32,
+    depth: u8,
+    branch_col: Color32,
+    spore_col: Color32,
+) {
+    if depth == 0 || len < 4.0 {
+        shapes.push(Shape::circle_filled(root, 1.4, spore_col));
         return;
     }
-    let minor = 28.0_f32;
-    let major = 112.0_f32;
-    // Blend directly in sRGB space with p.bg so GPU linear-alpha compositing never blows up dark lines.
+    let tip = pos2(root.x + angle.cos() * len, root.y + angle.sin() * len);
+    let width = (0.55 + depth as f32 * 0.28).min(1.8);
+    shapes.push(Shape::line_segment([root, tip], Stroke::new(width, branch_col)));
+    push_fractal_tree(shapes, tip, len * 0.71, angle - 0.44, depth - 1, branch_col, spore_col);
+    push_fractal_tree(shapes, tip, len * 0.66, angle + 0.38, depth - 1, branch_col, spore_col);
+    if depth >= 3 {
+        // Fine mycelium mid-shoot
+        let mid = pos2((root.x + tip.x) * 0.5, (root.y + tip.y) * 0.5);
+        push_fractal_tree(shapes, mid, len * 0.45, angle + 0.72, depth - 2, branch_col, spore_col);
+    }
+}
+
+/// Sacred consciousness third-eye diagram (vesica piscis arcs, concentric wave rings, radiating rays,
+/// optional die-cut vinyl sticker diamond backing).
+#[allow(clippy::too_many_arguments)]
+fn push_consciousness_eye(
+    shapes: &mut Vec<Shape>,
+    center: Pos2,
+    radius: f32,
+    tilt: f32,
+    chalk: Color32,
+    gold: Color32,
+    teal: Color32,
+    die_cut: bool,
+) {
+    let (s, c) = tilt.sin_cos();
+    let pt = |dx: f32, dy: f32| rot_offset(center, dx, dy, c, s);
+
+    if die_cut {
+        let sh_off = vec2(2.0, 2.8);
+        let sh_col = Color32::from_rgba_unmultiplied(4, 6, 10, 92);
+        let vinyl = Color32::from_rgba_unmultiplied(238, 232, 214, 214);
+        let badge_fill = Color32::from_rgba_unmultiplied(26, 32, 46, 235);
+        let rx = radius * 1.48;
+        let ry = radius * 1.18;
+        let outer = vec![pt(0.0, -ry), pt(rx, 0.0), pt(0.0, ry), pt(-rx, 0.0)];
+        let inner = vec![
+            pt(0.0, -ry + 3.0),
+            pt(rx - 3.6, 0.0),
+            pt(0.0, ry - 3.0),
+            pt(-rx + 3.6, 0.0),
+        ];
+        shapes.push(Shape::convex_polygon(
+            outer.iter().map(|p| *p + sh_off).collect(),
+            sh_col,
+            Stroke::NONE,
+        ));
+        shapes.push(Shape::convex_polygon(outer, vinyl, Stroke::NONE));
+        shapes.push(Shape::convex_polygon(inner, badge_fill, Stroke::new(0.8_f32, gold)));
+    } else {
+        // Concentric harmonic wave rings & sacred diamond geometry
+        shapes.push(Shape::circle_stroke(center, radius * 1.38, Stroke::new(0.7_f32, chalk)));
+        shapes.push(Shape::circle_stroke(center, radius * 1.05, Stroke::new(0.75_f32, chalk)));
+        let tri = vec![
+            pt(0.0, -radius * 1.42),
+            pt(radius * 1.24, radius * 0.72),
+            pt(-radius * 1.24, radius * 0.72),
+        ];
+        shapes.push(Shape::closed_line(tri, Stroke::new(0.8_f32, chalk)));
+    }
+
+    // Vesica piscis almond eye curves
+    let mut upper = Vec::with_capacity(17);
+    let mut lower = Vec::with_capacity(17);
+    for i in 0..=16 {
+        let u = (i as f32 / 16.0) * 2.0 - 1.0; // -1 .. 1
+        let x = u * radius * 0.92;
+        let arch = (1.0 - u * u).max(0.0).powf(0.85) * radius * 0.48;
+        upper.push(pt(x, -arch));
+        lower.push(pt(x, arch));
+    }
+    let eye_stroke = Stroke::new(if die_cut { 1.25_f32 } else { 0.95_f32 }, gold);
+    shapes.push(Shape::line(upper, eye_stroke));
+    shapes.push(Shape::line(lower, eye_stroke));
+
+    // Iris, pupil & delicate consciousness rays
+    shapes.push(Shape::circle_stroke(center, radius * 0.34, Stroke::new(1.0_f32, teal)));
+    shapes.push(Shape::circle_filled(
+        center,
+        radius * 0.24,
+        Color32::from_rgba_unmultiplied(teal.r(), teal.g(), teal.b(), if die_cut { 70 } else { 36 }),
+    ));
+    shapes.push(Shape::circle_filled(center, radius * 0.12, gold));
+    for i in 0..10 {
+        let a = -std::f32::consts::PI * 0.85 + (i as f32 / 9.0) * std::f32::consts::PI * 0.70;
+        let p0 = pt(a.cos() * radius * 0.66, a.sin() * radius * 0.66 - radius * 0.14);
+        let p1 = pt(a.cos() * radius * 0.96, a.sin() * radius * 0.96 - radius * 0.14);
+        shapes.push(Shape::line_segment([p0, p1], Stroke::new(0.75_f32, chalk)));
+    }
+}
+
+/// Tilted matte paper post-it note with adhesive header band, corner fold, and tiny ink sketch.
+#[allow(clippy::too_many_arguments)]
+fn push_post_it_note(
+    shapes: &mut Vec<Shape>,
+    center: Pos2,
+    w: f32,
+    h: f32,
+    tilt: f32,
+    paper: Color32,
+    ink: Color32,
+    doodle_kind: u8,
+) {
+    let (s, c) = tilt.sin_cos();
+    let pt = |dx: f32, dy: f32| rot_offset(center, dx, dy, c, s);
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+
+    // Grounded paper shadow
+    push_rot_quad(
+        shapes,
+        center + vec2(2.5, 3.5),
+        w,
+        h,
+        tilt,
+        Color32::from_rgba_unmultiplied(4, 6, 10, 76),
+        Stroke::NONE,
+    );
+    // Matte paper square + subtle edge
+    let edge = Color32::from_rgba_unmultiplied(
+        paper.r().saturating_sub(28),
+        paper.g().saturating_sub(28),
+        paper.b().saturating_sub(24),
+        paper.a(),
+    );
+    push_rot_quad(shapes, center, w, h, tilt, paper, Stroke::new(0.8_f32, edge));
+    // Darker adhesive strip at top
+    let strip_col = Color32::from_rgba_unmultiplied(
+        paper.r().saturating_sub(20),
+        paper.g().saturating_sub(20),
+        paper.b().saturating_sub(18),
+        paper.a(),
+    );
+    let strip_h = (h * 0.18).clamp(5.0, 12.0);
+    push_rot_quad(
+        shapes,
+        pt(0.0, -hh + strip_h * 0.5),
+        w - 1.0,
+        strip_h,
+        tilt,
+        strip_col,
+        Stroke::NONE,
+    );
+    // Curled bottom-right corner crease
+    let curl = (w.min(h) * 0.18).clamp(5.0, 10.0);
+    let fold_pts = vec![pt(hw - curl, hh), pt(hw, hh - curl), pt(hw - curl, hh - curl)];
+    shapes.push(Shape::convex_polygon(fold_pts, edge, Stroke::NONE));
+
+    // Tiny hand-drawn sketch on the sticky note
+    let st = Stroke::new(0.85_f32, ink);
+    match doodle_kind % 3 {
+        0 => {
+            // Mini mushroom + 2 wavy note lines
+            let m_base = pt(-hw * 0.25, hh * 0.42);
+            push_mushroom(shapes, m_base, (w / 56.0).clamp(0.45, 1.0), tilt, None, ink, ink, false);
+            for row in 0..3 {
+                let ry = -hh * 0.12 + row as f32 * (h * 0.17);
+                let mut line = Vec::with_capacity(6);
+                for k in 0..6 {
+                    let u = k as f32 / 5.0;
+                    let lx = hw * 0.08 + u * (hw * 0.68);
+                    let ly = ry + ((k % 2) as f32 - 0.5) * 1.4;
+                    line.push(pt(lx, ly));
+                }
+                shapes.push(Shape::line(line, st));
+            }
+        }
+        1 => {
+            // Mini spiral + consciousness eye doodle
+            let sc = pt(0.0, hh * 0.08);
+            let mut sp = Vec::with_capacity(28);
+            for i in 0..28 {
+                let t = i as f32 / 27.0;
+                let a = t * std::f32::consts::TAU * 2.0;
+                let r = t * (w.min(h) * 0.24);
+                sp.push(pt(a.cos() * r, hh * 0.08 + a.sin() * r));
+            }
+            shapes.push(Shape::line(sp, st));
+            shapes.push(Shape::circle_filled(sc, 1.4, ink));
+            shapes.push(Shape::line(
+                vec![pt(-hw * 0.62, hh * 0.58), pt(0.0, hh * 0.55), pt(hw * 0.42, hh * 0.60)],
+                st,
+            ));
+        }
+        _ => {
+            // Mini Sierpinski fractal triangle + wave note
+            let r = w.min(h) * 0.24;
+            let cy = hh * 0.05;
+            let a = pt(0.0, cy - r);
+            let b = pt(r * 0.92, cy + r * 0.72);
+            let d = pt(-r * 0.92, cy + r * 0.72);
+            shapes.push(Shape::closed_line(vec![a, b, d], st));
+            let ab = pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+            let bd = pos2((b.x + d.x) * 0.5, (b.y + d.y) * 0.5);
+            let da = pos2((d.x + a.x) * 0.5, (d.y + a.y) * 0.5);
+            shapes.push(Shape::closed_line(vec![ab, bd, da], st));
+            shapes.push(Shape::line(
+                vec![pt(-hw * 0.60, hh * 0.60), pt(hw * 0.38, hh * 0.58)],
+                st,
+            ));
+        }
+    }
+}
+
+/// Subtle, deterministic sketchbook ephemera hanging off or peeking from behind card borders on
+/// `ThemeId::PrismTrip` (post-it tabs, sprouting mycelium mushrooms, corner masking tape, and
+/// mini die-cut corner stickers). Returns `(behind_card_shapes, over_corner_shapes)` strictly
+/// outside inner text/button areas so legibility and hit targets stay 100% unobstructed.
+fn prism_card_ephemera(rect: Rect, seed: u64, allow_top_sprouts: bool) -> (Vec<Shape>, Vec<Shape>) {
+    if !rect.is_positive() || !rect.is_finite() || rect.width() < 220.0 || rect.height() < 72.0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut behind = Vec::new();
+    let mut over = Vec::new();
+    let variant = (seed % 3) as u8;
+    let gold = Color32::from_rgba_unmultiplied(226, 164, 76, 155);
+    let coral = Color32::from_rgba_unmultiplied(216, 110, 96, 205);
+    let ochre = Color32::from_rgba_unmultiplied(214, 164, 78, 210);
+    let stem = Color32::from_rgba_unmultiplied(228, 220, 198, 200);
+    let ink = Color32::from_rgba_unmultiplied(36, 32, 24, 185);
+    let dark_ink = Color32::from_rgba_unmultiplied(22, 20, 18, 200);
+
+    match variant {
+        0 => {
+            // Sticky post-it tab peeking out behind the top-right edge + subtle corner masking tape
+            let tab_paper = Color32::from_rgba_unmultiplied(216, 196, 126, 205);
+            let tab_center = pos2(rect.right() + 1.0, rect.top() + 26.0);
+            push_post_it_note(&mut behind, tab_center, 24.0, 26.0, 0.14, tab_paper, ink, 1);
+            push_masking_tape(&mut over, pos2(rect.right() - 10.0, rect.top() + 2.0), 22.0, 6.5, 0.58, 52);
+        }
+        1 => {
+            // Pair of slender mushrooms sprouting up off the top-right card rim + bottom-right tape
+            if allow_top_sprouts {
+                let m1 = pos2(rect.right() - 30.0, rect.top() + 1.5);
+                let m2 = pos2(rect.right() - 18.0, rect.top() + 1.5);
+                push_mushroom(&mut behind, m1, 0.52, -0.14, Some(coral), stem, dark_ink, false);
+                push_mushroom(&mut behind, m2, 0.36, 0.18, Some(ochre), stem, dark_ink, false);
+            } else {
+                let tab_paper = Color32::from_rgba_unmultiplied(155, 184, 160, 200);
+                push_post_it_note(
+                    &mut behind,
+                    pos2(rect.right() + 1.0, rect.bottom() - 28.0),
+                    24.0,
+                    24.0,
+                    -0.12,
+                    tab_paper,
+                    ink,
+                    2,
+                );
+            }
+            push_masking_tape(&mut over, pos2(rect.right() - 10.0, rect.bottom() - 2.0), 22.0, 6.5, -0.56, 48);
+        }
+        _ => {
+            // Sage post-it scrap peeking out from behind the lower-right edge + tiny mushroom on rim
+            let sage = Color32::from_rgba_unmultiplied(158, 184, 162, 198);
+            push_post_it_note(
+                &mut behind,
+                pos2(rect.right() - 18.0, rect.bottom() + 1.0),
+                28.0,
+                20.0,
+                -0.11,
+                sage,
+                ink,
+                0,
+            );
+            if allow_top_sprouts {
+                push_mushroom(
+                    &mut behind,
+                    pos2(rect.right() - 22.0, rect.top() + 1.5),
+                    0.44,
+                    0.12,
+                    Some(ochre),
+                    stem,
+                    dark_ink,
+                    false,
+                );
+            }
+            // Delicate golden sketchbook tick flourish along top-right rim
+            over.push(Shape::line_segment(
+                [pos2(rect.right() - 78.0, rect.top() + 1.0), pos2(rect.right() - 16.0, rect.top() + 1.0)],
+                Stroke::new(1.2_f32, gold),
+            ));
+        }
+    }
+    (behind, over)
+}
+
+fn stable_title_seed(title: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in title.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Paint subtle Prism Trip bezel ephemera strictly inside the floating Lantern card rect
+/// (preserving Win32 window bounds, DWM transparency, and all interactive controls).
+pub fn paint_prism_lantern_accent(painter: &egui::Painter, rect: Rect) {
+    if !rect.is_positive() || !rect.is_finite() || rect.width() < 180.0 || rect.height() < 64.0 {
+        return;
+    }
+    let mut shapes = Vec::new();
+    let chalk = Color32::from_rgba_unmultiplied(226, 212, 178, 34);
+    let gold = Color32::from_rgba_unmultiplied(226, 164, 76, 62);
+    let teal = Color32::from_rgba_unmultiplied(91, 217, 164, 52);
+    push_masking_tape(&mut shapes, pos2(rect.right() - 16.0, rect.top() + 9.0), 24.0, 6.5, 0.56, 44);
+    push_consciousness_eye(
+        &mut shapes,
+        pos2(rect.right() - 28.0, rect.top() + 34.0),
+        12.0,
+        0.08,
+        chalk,
+        gold,
+        teal,
+        false,
+    );
+    painter.with_clip_rect(rect).extend(shapes);
+}
+
+/// Paint whisper-faint generative backdrop motifs behind app surfaces (`DraftingGrid`,
+/// `BeaconFresnel`, `SeigaihaWaves`, `CymaticIsobars`, `HarmonicConstellation`, `InkyVellumDots`,
+/// `WoodcutPress`, and `LiquidLightShow`), plus tactile micro-grain on Textured Studio themes.
+pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
+    let Some((base, minor_w, major_w)) = p.grid else { return };
+    if !rect.is_positive() || !rect.is_finite() {
+        return;
+    }
     let minor_col = blend(p.bg, base, f32::from(minor_w) / 255.0);
     let major_col = blend(p.bg, base, f32::from(major_w) / 255.0);
-    let minor_st = Stroke::new(0.75_f32, minor_col);
-    let major_st = Stroke::new(1.0_f32, major_col);
+    let minor_st = Stroke::new(0.8_f32, minor_col);
+    let major_st = Stroke::new(1.05_f32, major_col);
+
+    match p.motif {
+        crate::theme::CanvasMotif::None => return,
+        crate::theme::CanvasMotif::LiquidLightShow => {
+            let mut shapes = Vec::new();
+            shapes.push(prism_liquid_light_mesh(painter.ctx(), rect));
+
+            let w = rect.width();
+            let h = rect.height();
+            let wide = w >= 620.0;
+            let chalk = Color32::from_rgba_unmultiplied(232, 222, 198, if wide { 28 } else { 22 });
+            let chalk_mid = Color32::from_rgba_unmultiplied(232, 222, 198, if wide { 42 } else { 30 });
+            let gold_sketch = Color32::from_rgba_unmultiplied(226, 164, 76, if wide { 46 } else { 32 });
+            let teal_sketch = Color32::from_rgba_unmultiplied(91, 217, 164, if wide { 38 } else { 26 });
+            let coral_sticker = Color32::from_rgba_unmultiplied(214, 108, 92, 178);
+            let ochre_sticker = Color32::from_rgba_unmultiplied(214, 162, 74, 178);
+            let stem_sticker = Color32::from_rgba_unmultiplied(232, 224, 202, 182);
+            let ink_dark = Color32::from_rgba_unmultiplied(30, 26, 22, 170);
+
+            // 1. Subtle chalk Fibonacci golden-ratio spiral in upper-right desk margin
+            let fib_scale = (w / 900.0).clamp(0.55, 1.05);
+            push_fibonacci_spiral(
+                &mut shapes,
+                pos2(rect.right() - 148.0 * fib_scale, rect.top() + 26.0),
+                fib_scale,
+                chalk,
+                gold_sketch,
+            );
+
+            // 2. Recursive fractal mycelium canopy growing gently from lower-left outer edge
+            push_fractal_tree(
+                &mut shapes,
+                pos2(rect.left() + if wide { 24.0 } else { 14.0 }, rect.bottom() - 16.0),
+                (h * if wide { 0.082 } else { 0.068 }).clamp(22.0, 54.0),
+                -std::f32::consts::FRAC_PI_2 + 0.16,
+                4,
+                chalk_mid,
+                teal_sketch,
+            );
+
+            // 3. Consciousness third-eye sacred geometry sketch in lower-right outer margin
+            push_consciousness_eye(
+                &mut shapes,
+                pos2(rect.right() - if wide { 56.0 } else { 36.0 }, rect.bottom() - 108.0),
+                (w * 0.036).clamp(18.0, 34.0),
+                -0.12,
+                chalk,
+                gold_sketch,
+                teal_sketch,
+                false,
+            );
+
+            // 4. Botanical mushroom ink study tucked on the far-left edge
+            push_mushroom(
+                &mut shapes,
+                pos2(rect.left() + if wide { 18.0 } else { 10.0 }, rect.top() + h * 0.58),
+                if wide { 0.98 } else { 0.72 },
+                0.10,
+                None,
+                chalk_mid,
+                chalk_mid,
+                false,
+            );
+            if wide {
+                push_mushroom(
+                    &mut shapes,
+                    pos2(rect.left() + 31.0, rect.top() + h * 0.60),
+                    0.66,
+                    -0.16,
+                    None,
+                    chalk_mid,
+                    chalk_mid,
+                    false,
+                );
+            }
+
+            // 5. Tactile die-cut stickers & tilted matte post-it notes in wide outer desk margins
+            //    (kept off narrow Compact canvas so un-carded Recent rows stay 100% crisp)
+            if wide {
+                let st_base = pos2(rect.left() + 28.0, rect.bottom() - 22.0);
+                push_mushroom(
+                    &mut shapes,
+                    st_base,
+                    0.88,
+                    -0.15,
+                    Some(coral_sticker),
+                    stem_sticker,
+                    ink_dark,
+                    true,
+                );
+                push_mushroom(
+                    &mut shapes,
+                    st_base + vec2(15.0, 3.0),
+                    0.58,
+                    0.18,
+                    Some(ochre_sticker),
+                    stem_sticker,
+                    ink_dark,
+                    true,
+                );
+
+                let note_sage = Color32::from_rgba_unmultiplied(154, 180, 158, 152);
+                let note_canary = Color32::from_rgba_unmultiplied(214, 194, 124, 152);
+                let note_ink = Color32::from_rgba_unmultiplied(36, 34, 28, 165);
+                push_post_it_note(
+                    &mut shapes,
+                    pos2(rect.right() - 36.0, rect.bottom() - 40.0),
+                    50.0,
+                    48.0,
+                    0.10,
+                    note_sage,
+                    note_ink,
+                    1,
+                );
+                push_masking_tape(
+                    &mut shapes,
+                    pos2(rect.right() - 38.0, rect.bottom() - 64.0),
+                    22.0,
+                    6.5,
+                    -0.08,
+                    50,
+                );
+                push_post_it_note(
+                    &mut shapes,
+                    pos2(rect.left() + 42.0, rect.top() + 84.0),
+                    48.0,
+                    46.0,
+                    -0.09,
+                    note_canary,
+                    note_ink,
+                    0,
+                );
+                push_consciousness_eye(
+                    &mut shapes,
+                    pos2(rect.right() - 34.0, rect.top() + h * 0.62),
+                    15.5,
+                    0.12,
+                    Color32::from_rgba_unmultiplied(235, 224, 198, 118),
+                    Color32::from_rgba_unmultiplied(226, 164, 76, 185),
+                    Color32::from_rgba_unmultiplied(91, 217, 164, 180),
+                    true,
+                );
+            }
+
+            if p.textured {
+                shapes.push(grain_mesh(painter.ctx(), rect, true));
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
+        crate::theme::CanvasMotif::SeigaihaWaves => {
+            // Authentic Japanese woodblock concentric Seigaiha wave scallops (cached GPU tile)
+            let mut shapes = vec![seigaiha_tile_mesh(painter.ctx(), rect, minor_col, major_col)];
+            if p.textured {
+                shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
+        crate::theme::CanvasMotif::CymaticIsobars => {
+            // Calm multi-octave acoustic cymatic elevation contours (Rose Pine / Rose Dawn)
+            let mut shapes = Vec::new();
+            let w = rect.width();
+            let h = rect.height();
+            let step = (w / 32.0).clamp(10.0, 24.0);
+            let amp = (h * 0.036).clamp(4.0, 24.0);
+            for band in 0..8 {
+                let base_y = rect.top() + h * (0.10 + band as f32 * 0.115);
+                let phase = band as f32 * 0.68;
+                let mut pts = Vec::new();
+                let mut x = rect.left();
+                loop {
+                    let u = ((x - rect.left()) / w.max(1.0)) * std::f32::consts::TAU;
+                    let dy = (u * 1.2 + phase).sin() * amp
+                        + (u * 2.4 - phase * 0.5).cos() * (amp * 0.40);
+                    pts.push(pos2(x, base_y + dy));
+                    if x >= rect.right() {
+                        break;
+                    }
+                    x = (x + step).min(rect.right());
+                }
+                shapes.push(Shape::line(pts, if band % 3 == 0 { major_st } else { minor_st }));
+            }
+            if p.textured {
+                shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
+        crate::theme::CanvasMotif::HarmonicConstellation => {
+            // Precision 24px dot-matrix GPU tile + subtle golden-ratio orbital arcs (Mocha Velvet)
+            let mut shapes = vec![constellation_tile_mesh(
+                painter.ctx(),
+                rect,
+                minor_col,
+                major_col,
+            )];
+            let orb_c = pos2(rect.right() - 28.0, rect.top() + 28.0);
+            for &r in &[96.0_f32, 168.0, 260.0] {
+                shapes.push(Shape::circle_stroke(orb_c, r, minor_st));
+            }
+            if p.textured {
+                shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
+        crate::theme::CanvasMotif::InkyVellumDots => {
+            // Steph Ango / Flexoki inspired fountain-pen micro-dot GPU tile + left architect margin rule
+            let mut shapes = vec![vellum_dots_tile_mesh(painter.ctx(), rect, major_col)];
+            let rule_col = blend(p.bg, p.rec, 0.14);
+            let mx = rect.left() + 22.0;
+            if rect.width() > 96.0 {
+                shapes.push(Shape::line_segment(
+                    [pos2(mx, rect.top()), pos2(mx, rect.bottom())],
+                    Stroke::new(1.0_f32, rule_col),
+                ));
+                shapes.push(Shape::line_segment(
+                    [pos2(mx + 3.5, rect.top()), pos2(mx + 3.5, rect.bottom())],
+                    Stroke::new(0.75_f32, minor_col),
+                ));
+            }
+            if p.textured {
+                shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
+        crate::theme::CanvasMotif::BeaconFresnel | crate::theme::CanvasMotif::WoodcutPress => {
+            let mut shapes = Vec::new();
+            let w = rect.width();
+            let h = rect.height();
+            let step = (w / 28.0).clamp(10.0, 28.0);
+            let amp = (h * 0.032).clamp(3.0, 22.0);
+            let bands: &[(f32, f32, f32, bool)] = &[
+                (0.56, 0.0, 1.0, false),
+                (0.69, 1.15, 0.88, true),
+                (0.80, 2.25, 0.78, false),
+                (0.90, 3.10, 0.65, true),
+            ];
+            for &(y_frac, phase, scale, is_major) in bands {
+                let base_y = rect.top() + h * y_frac;
+                let mut pts = Vec::new();
+                let mut x = rect.left();
+                loop {
+                    let u = ((x - rect.left()) / w.max(1.0)) * std::f32::consts::TAU;
+                    let dy = (u * 1.15 + phase).sin() * amp * scale
+                        + (u * 2.35 - phase * 0.6).cos() * (amp * 0.42 * scale);
+                    pts.push(pos2(x, base_y + dy));
+                    if x >= rect.right() {
+                        break;
+                    }
+                    x = (x + step).min(rect.right());
+                }
+                shapes.push(Shape::line(pts, if is_major { major_st } else { minor_st }));
+            }
+            let origin = pos2(rect.right() - w * 0.14, rect.top() + h * 0.10);
+            let ray_len = w.hypot(h) * 0.45;
+            if p.motif == crate::theme::CanvasMotif::BeaconFresnel {
+                for &r in &[64.0_f32, 128.0, 208.0, 304.0] {
+                    shapes.push(Shape::circle_stroke(origin, r, minor_st));
+                }
+            }
+            for deg in [-162.0_f32, -140.0, -118.0, -96.0, -74.0] {
+                let rad = deg.to_radians();
+                let end = pos2(origin.x + rad.cos() * ray_len, origin.y - rad.sin() * ray_len);
+                shapes.push(Shape::line_segment([origin, end], minor_st));
+            }
+            if p.motif == crate::theme::CanvasMotif::WoodcutPress && w >= 120.0 && h >= 80.0 {
+                shapes.push(Shape::rect_stroke(
+                    rect.shrink(8.0),
+                    CornerRadius::same(2),
+                    major_st,
+                    StrokeKind::Inside,
+                ));
+                shapes.push(Shape::rect_stroke(
+                    rect.shrink(12.0),
+                    CornerRadius::same(2),
+                    minor_st,
+                    StrokeKind::Inside,
+                ));
+            }
+            if w >= 72.0 && h >= 44.0 {
+                let tick_col = blend(p.bg, base, (f32::from(major_w) * 1.85).min(56.0) / 255.0);
+                let tick_st = Stroke::new(1.0_f32, tick_col);
+                let pad = 16.0_f32;
+                for corner in [
+                    pos2(rect.left() + pad, rect.top() + pad),
+                    pos2(rect.right() - pad, rect.top() + pad),
+                    pos2(rect.left() + pad, rect.bottom() - pad),
+                    pos2(rect.right() - pad, rect.bottom() - pad),
+                ] {
+                    shapes.push(Shape::line_segment([pos2(corner.x - 3.5, corner.y), pos2(corner.x + 3.5, corner.y)], tick_st));
+                    shapes.push(Shape::line_segment([pos2(corner.x, corner.y - 3.5), pos2(corner.x, corner.y + 3.5)], tick_st));
+                }
+            }
+            if p.textured {
+                shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
+        crate::theme::CanvasMotif::DraftingGrid => {}
+    }
+
+    let minor = 28.0_f32;
+    let major = 112.0_f32;
     let mut shapes = Vec::new();
+    let mut major_xs = Vec::new();
+    let mut major_ys = Vec::new();
     let mut x = (rect.left() / minor).ceil() * minor;
     while x < rect.right() {
         let is_major = ((x / major).round() * major - x).abs() < 0.5;
+        if p.textured && is_major {
+            major_xs.push(x);
+        }
         shapes.push(Shape::line_segment(
             [pos2(x, rect.top()), pos2(x, rect.bottom())],
             if is_major { major_st } else { minor_st },
@@ -726,11 +2197,25 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
     let mut y = (rect.top() / minor).ceil() * minor;
     while y < rect.bottom() {
         let is_major = ((y / major).round() * major - y).abs() < 0.5;
+        if p.textured && is_major {
+            major_ys.push(y);
+        }
         shapes.push(Shape::line_segment(
             [pos2(rect.left(), y), pos2(rect.right(), y)],
             if is_major { major_st } else { minor_st },
         ));
         y += minor;
+    }
+    if p.textured {
+        let tick_col = blend(p.bg, base, (f32::from(major_w) * 1.9).min(56.0) / 255.0);
+        let tick_st = Stroke::new(1.0_f32, tick_col);
+        for &mx in &major_xs {
+            for &my in &major_ys {
+                shapes.push(Shape::line_segment([pos2(mx - 4.0, my), pos2(mx + 4.0, my)], tick_st));
+                shapes.push(Shape::line_segment([pos2(mx, my - 4.0), pos2(mx, my + 4.0)], tick_st));
+            }
+        }
+        shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
     }
     painter.extend(shapes);
 }
@@ -790,6 +2275,33 @@ fn card_shadow(p: &Palette, blur: u8, offset_y: i8) -> egui::epaint::Shadow {
     }
 }
 
+pub(crate) fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -> [Shape; 2] {
+    let key = egui::epaint::Shadow {
+        offset: [0, 3],
+        blur: 8,
+        spread: 0,
+        color: if p.dark {
+            Color32::from_black_alpha(96)
+        } else {
+            Color32::from_rgba_unmultiplied(36, 26, 14, 30)
+        },
+    };
+    let ambient = egui::epaint::Shadow {
+        offset: [0, 12],
+        blur: 26,
+        spread: 0,
+        color: if p.dark {
+            Color32::from_black_alpha(124)
+        } else {
+            Color32::from_rgba_unmultiplied(36, 26, 14, 42)
+        },
+    };
+    [
+        Shape::from(ambient.as_shape(rect, radius)),
+        Shape::from(key.as_shape(rect, radius)),
+    ]
+}
+
 fn corner_chord_trim(dist_from_edge: f32, radius: f32) -> f32 {
     if dist_from_edge >= radius {
         return 0.0;
@@ -839,6 +2351,30 @@ fn drafting_grid_shapes(rect: Rect, p: &Palette) -> Vec<Shape> {
     shapes
 }
 
+fn card_surface_base(
+    ctx: &egui::Context,
+    p: &Palette,
+    rect: Rect,
+    fill: Color32,
+    classic_blur: u8,
+    classic_offset_y: i8,
+) -> Vec<Shape> {
+    if p.textured {
+        let [ambient_sh, key_sh] = dual_card_shadows(p, rect, CornerRadius::same(12));
+        vec![
+            ambient_sh,
+            key_sh,
+            Shape::rect_filled(rect, CornerRadius::same(12), fill),
+            rounded_rect_grain_mesh(ctx, rect.shrink(1.0), 11.0, p.dark),
+        ]
+    } else {
+        vec![
+            Shape::from(card_shadow(p, classic_blur, classic_offset_y).as_shape(rect, CornerRadius::same(12))),
+            Shape::rect_filled(rect, CornerRadius::same(12), fill),
+        ]
+    }
+}
+
 /// Tactile single-card hero frame with soft elevation shadow, subtle inner rim, and optional
 /// architectural blueprint grid when the active theme has no background grid.
 pub fn machined_bezel_frame(
@@ -860,30 +2396,34 @@ pub fn machined_bezel_frame(
         });
     let card_rect = inner.response.rect;
     let inner_stroke = if focused { p.accent } else { p.line_soft() };
-    let shadow_shape = card_shadow(p, 14, 5).as_shape(card_rect, CornerRadius::same(12));
 
-    let mut shapes = vec![
-        Shape::from(shadow_shape),
-        Shape::rect_filled(card_rect, CornerRadius::same(12), p.hero_fill()),
-    ];
+    let mut shapes = Vec::new();
+    let mut over_ephemera = Vec::new();
+    if p.motif == crate::theme::CanvasMotif::LiquidLightShow {
+        let seed = ui.next_auto_id().value().wrapping_add(1);
+        let (behind, over) = prism_card_ephemera(card_rect, seed, true);
+        shapes.extend(behind);
+        over_ephemera = over;
+    }
+    shapes.extend(card_surface_base(ui.ctx(), p, card_rect, p.hero_fill(), 14, 5));
     if p.grid.is_none() && grid_bg {
         shapes.extend(drafting_grid_shapes(card_rect, p));
     }
-    shapes.push(Shape::rect_stroke(
-        card_rect.shrink(1.0),
-        CornerRadius::same(11),
-        Stroke::new(
-            1.0_f32,
-            Color32::from_white_alpha(if p.dark { 10 } else { 110 }),
-        ),
-        StrokeKind::Inside,
-    ));
+    if !p.textured {
+        shapes.push(Shape::rect_stroke(
+            card_rect.shrink(1.0),
+            CornerRadius::same(11),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(if p.dark { 10 } else { 110 })),
+            StrokeKind::Inside,
+        ));
+    }
     shapes.push(Shape::rect_stroke(
         card_rect,
         CornerRadius::same(12),
         Stroke::new(1.0_f32, inner_stroke),
         StrokeKind::Inside,
     ));
+    shapes.extend(over_ephemera);
     ui.painter().set(bg_idx, Shape::Vec(shapes));
     card_rect
 }
@@ -908,29 +2448,31 @@ pub fn elevated_card(
         });
     let rect = inner.response.rect;
     let border = if focused { p.accent } else { p.line_soft() };
-    let shadow_shape = card_shadow(p, 14, 5).as_shape(rect, CornerRadius::same(12));
-    ui.painter().set(
-        bg_idx,
-        Shape::Vec(vec![
-            Shape::from(shadow_shape),
-            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
-            Shape::rect_stroke(
-                rect.shrink(1.0),
-                CornerRadius::same(11),
-                Stroke::new(
-                    1.0_f32,
-                    Color32::from_white_alpha(if p.dark { 9 } else { 100 }),
-                ),
-                StrokeKind::Inside,
-            ),
-            Shape::rect_stroke(
-                rect,
-                CornerRadius::same(12),
-                Stroke::new(1.0_f32, border),
-                StrokeKind::Inside,
-            ),
-        ]),
-    );
+    let mut shapes = Vec::new();
+    let mut over_ephemera = Vec::new();
+    if p.motif == crate::theme::CanvasMotif::LiquidLightShow {
+        let seed = ui.next_auto_id().value().wrapping_add(2);
+        let (behind, over) = prism_card_ephemera(rect, seed, false);
+        shapes.extend(behind);
+        over_ephemera = over;
+    }
+    shapes.extend(card_surface_base(ui.ctx(), p, rect, p.card_fill(), 14, 5));
+    if !p.textured {
+        shapes.push(Shape::rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(11),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(if p.dark { 9 } else { 100 })),
+            StrokeKind::Inside,
+        ));
+    }
+    shapes.push(Shape::rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    ));
+    shapes.extend(over_ephemera);
+    ui.painter().set(bg_idx, Shape::Vec(shapes));
     rect
 }
 
@@ -938,7 +2480,8 @@ pub fn elevated_card(
 /// centered mic/stop glyph, and instant keyboard focus ring.
 pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool) -> Response {
     let size = 54.0_f32;
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(size, size), sense);
     let painter = ui.painter();
     let c = rect.center();
     let outer_r = size * 0.5 - 1.0;
@@ -961,7 +2504,7 @@ pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool)
     let core_fg = if !enabled {
         p.faint
     } else if recording {
-        Color32::WHITE
+        p.rec_fg()
     } else {
         p.accent_fg
     };
@@ -979,8 +2522,18 @@ pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool)
     if resp.has_focus() {
         painter.circle_stroke(c, outer_r + 3.0, Stroke::new(2.0_f32, p.accent));
     }
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            enabled,
+            if recording { "Finish recording" } else { "Start voice test on Home" },
+        )
+    });
     if enabled {
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else {
+        resp.flags
+            .remove(egui::response::Flags::ENABLED | egui::response::Flags::HOVERED);
     }
     resp
 }
@@ -1047,26 +2600,153 @@ pub fn ghost_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Respons
 
 pub fn danger_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
     let (fg, fill, stroke) = if enabled {
-        (p.rec, blend(p.surface, p.rec, 0.16), Stroke::new(1.0_f32, p.rec.gamma_multiply(0.6)))
+        let (fg, fill) = p.danger_btn_colors();
+        (fg, fill, Stroke::new(1.0_f32, p.rec.gamma_multiply(0.6)))
     } else {
         (p.disabled_btn_fg(), p.disabled_btn_fill(), Stroke::new(1.0_f32, p.line_soft()))
     };
     themed_btn(ui, RichText::new(text).size(13.0).color(fg), fill, stroke, 32.0, enabled)
 }
 
-fn badge_colors(p: &Palette, tint: Option<Color32>, hovered: bool) -> (Color32, Color32, Stroke) {
-    let base_fg = tint.unwrap_or(p.muted);
-    let fill_alpha = if p.dark { 0.16 } else { 0.08 };
+pub(crate) fn icon_action_btn_colors(
+    p: &Palette,
+    hovered: bool,
+    enabled: bool,
+) -> (Color32, Color32, Stroke) {
+    if !enabled {
+        return (
+            p.disabled_btn_fg(),
+            p.disabled_btn_fill(),
+            Stroke::new(1.0_f32, p.line_soft()),
+        );
+    }
+    let fill = if hovered { p.surface2 } else { p.surface };
+    let fg_cand = if hovered { p.fg } else { p.muted };
+    let fg = Palette::ensure_text_aa(fg_cand, fill, p.fg);
+    let stroke = Stroke::new(1.0_f32, if hovered { p.accent } else { p.line });
+    (fg, fill, stroke)
+}
+
+pub(crate) fn icon_toggle_btn_colors(
+    p: &Palette,
+    selected: bool,
+    hovered: bool,
+) -> (Color32, Color32, Stroke) {
+    let fill = if selected {
+        blend(p.surface, p.accent, if p.dark { 0.24 } else { 0.16 })
+    } else if hovered {
+        p.surface2
+    } else {
+        p.surface
+    };
+    let fg_cand = if selected || hovered { p.fg } else { p.muted };
+    let fg = Palette::ensure_text_aa(fg_cand, fill, p.fg);
+    let stroke = if selected {
+        Stroke::new(1.4_f32, p.accent)
+    } else if hovered {
+        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.75))
+    } else {
+        Stroke::new(1.0_f32, p.line)
+    };
+    (fg, fill, stroke)
+}
+
+/// Square vector-icon button supporting active/selected state, tooltip, and accessible label.
+pub fn icon_toggle_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    size: Vec2,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let hovered = resp.hovered();
+    let (fg, fill, stroke) = icon_toggle_btn_colors(p, selected, hovered);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
+    painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    draw_icon(painter, rect.shrink((size.x.min(size.y) * 0.2).max(4.5)), icon, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
+/// Compact square vector-icon action button with tooltip and accessible label.
+pub fn icon_action_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let hovered = enabled && resp.hovered();
+    let (fg, fill, stroke) = icon_action_btn_colors(p, hovered, enabled);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
+    painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+    if enabled && resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    draw_icon(painter, rect.shrink(6.0), icon, fg);
+    if enabled {
+        resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label);
+    } else {
+        resp.flags
+            .remove(egui::response::Flags::ENABLED | egui::response::Flags::HOVERED);
+        resp = resp.on_disabled_hover_text(label);
+    }
+    resp
+}
+
+pub(crate) fn badge_colors(
+    p: &Palette,
+    tint: Option<Color32>,
+    hovered: bool,
+) -> (Color32, Color32, Stroke) {
+    let fill_alpha = if p.dark { 0.14 } else { 0.07 };
     let base_fill = tint.map_or(p.surface2, |c| blend(p.surface, c, fill_alpha));
+    let base_fg = Palette::ensure_text_aa(tint.unwrap_or(p.muted), base_fill, p.fg);
     let base_stroke = tint.map_or(p.line, |c| blend(p.line, c, 0.45));
     if hovered {
-        let fg = if tint.is_none() { p.fg } else { base_fg };
-        let fill = blend(base_fill, p.accent, if p.dark { 0.14 } else { 0.10 });
-        let stroke = blend(base_stroke, p.accent, 0.85);
+        let target = tint.unwrap_or(p.accent);
+        let fill = blend(base_fill, target, if p.dark { 0.08 } else { 0.06 });
+        let fg_cand = if tint.is_none() {
+            p.fg
+        } else {
+            blend(base_fg, p.fg, 0.20)
+        };
+        let fg = Palette::ensure_text_aa(fg_cand, fill, p.fg);
+        let stroke = blend(base_stroke, target, 0.85);
         (fg, fill, Stroke::new(1.25_f32, stroke))
     } else {
         (base_fg, base_fill, Stroke::new(1.0_f32, base_stroke))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BadgeMode {
+    Static,
+    HoverHelp,
+    Clickable,
 }
 
 fn badge_inner(
@@ -1074,13 +2754,21 @@ fn badge_inner(
     p: &Palette,
     text: &str,
     tint: Option<Color32>,
-    interactive: bool,
+    mode: BadgeMode,
 ) -> Response {
     let font = FontId::new(11.5, FontFamily::Name("semibold".into()));
     let probe_galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), p.muted));
     let desired = vec2(probe_galley.size().x + 18.0, (probe_galley.size().y + 6.0).max(20.0));
-    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::hover());
-    let hovered = interactive && resp.hovered();
+    let sense = if mode == BadgeMode::Clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
+    if mode == BadgeMode::Clickable {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    }
+    let hovered = mode != BadgeMode::Static && resp.hovered();
     let (fg, fill, stroke) = badge_colors(p, tint, hovered);
     let galley = if fg == p.muted {
         probe_galley
@@ -1095,20 +2783,187 @@ fn badge_inner(
         galley,
         fg,
     );
-    if interactive {
-        resp = resp.on_hover_cursor(egui::CursorIcon::Help);
+    if mode == BadgeMode::Clickable && resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(99),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    match mode {
+        BadgeMode::Static => {}
+        BadgeMode::HoverHelp => {
+            resp = resp.on_hover_cursor(egui::CursorIcon::Help);
+        }
+        BadgeMode::Clickable => {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
     }
     resp
 }
 
+// A keyboard dispatch is not a receipt. An interrupted paste can also have
+// different wording in memory and in the last durable History entry.
+pub(super) fn needs_delivery_check(outcome: &str) -> bool {
+    let status = outcome.trim();
+    status.eq_ignore_ascii_case("text sent")
+        || status.eq_ignore_ascii_case("sent to Windows · paste not confirmed")
+        || status.eq_ignore_ascii_case("saved · delivery not confirmed")
+}
+
+pub(super) fn delivery_hint(ui: &mut Ui, p: &Palette, outcome: &str) {
+    if needs_delivery_check(outcome) {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("Check the original app before pasting.")
+                    .size(13.0)
+                    .color(p.amber),
+            )
+            .wrap(),
+        );
+    }
+}
+
 pub fn badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
-    badge_inner(ui, p, text, tint, false)
+    badge_inner(ui, p, text, tint, BadgeMode::Static)
 }
 
 /// Pill badge with subtle hover affordance (`CursorIcon::Help` and accent-shifted border)
 /// for attaching `.on_hover_ui(...)` explanations without changing resting badge styling.
 pub fn hoverable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
-    badge_inner(ui, p, text, tint, true)
+    badge_inner(ui, p, text, tint, BadgeMode::HoverHelp)
+}
+
+/// Interactive pill badge (`Sense::click()`, `CursorIcon::PointingHand`) for clickable
+/// jump links and drill-down badges.
+pub fn clickable_badge(ui: &mut Ui, p: &Palette, text: &str, tint: Option<Color32>) -> Response {
+    badge_inner(ui, p, text, tint, BadgeMode::Clickable)
+}
+
+/// Shared tinted status/undo banner enforcing WCAG AA text contrast across all 18 themes.
+#[allow(clippy::too_many_arguments)]
+pub fn tinted_action_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    tone: Color32,
+    corner_radius: CornerRadius,
+    inner_margin: Margin,
+    message: &str,
+    bold_msg: bool,
+    has_actions: bool,
+    mut add_actions: impl FnMut(&mut Ui, bool),
+) {
+    let fill = blend(p.surface, tone, if p.dark { 0.12 } else { 0.08 });
+    let msg_col = Palette::ensure_text_aa(tone, fill, p.fg);
+    Frame::default()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, blend(p.surface, tone, 0.55)))
+        .corner_radius(corner_radius)
+        .inner_margin(inner_margin)
+        .show(ui, |ui| {
+            let inner_w = ui.available_width();
+            ui.set_width(inner_w);
+            let mut text = RichText::new(message).size(12.5).color(msg_col);
+            if bold_msg {
+                text = text.strong();
+            }
+            if has_actions && inner_w >= 340.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    add_actions(ui, true);
+                    ui.add_space(8.0);
+                    let text_w = ui.available_width().max(110.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(text_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.set_max_width(text_w);
+                            ui.add(egui::Label::new(text).wrap());
+                        },
+                    );
+                });
+            } else if has_actions {
+                ui.add(egui::Label::new(text).wrap());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    add_actions(ui, false);
+                });
+            } else {
+                ui.add(egui::Label::new(text).wrap());
+            }
+        });
+}
+
+/// Interactive pill chip with a leading vector icon and trailing chevron, clamped cleanly
+/// to `max_width` so status-style links (e.g. active AI model) look unmistakably clickable.
+pub fn clickable_dropdown_chip(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    text: &str,
+    max_width: f32,
+) -> Response {
+    let font = FontId::new(11.8, FontFamily::Name("semibold".into()));
+    let pad_l = 9.0_f32;
+    let icon_sz = 13.0_f32;
+    let gap_l = 6.0_f32;
+    let gap_r = 5.0_f32;
+    let chev_sz = 10.0_f32;
+    let pad_r = 8.0_f32;
+    let chrome_w = pad_l + icon_sz + gap_l + gap_r + chev_sz + pad_r;
+    let cap_w = max_width.max(chrome_w);
+    let max_text_w = (cap_w - chrome_w).max(0.0);
+    let galley = layout_clipped_legend(ui.painter(), text, font, p.fg, max_text_w);
+    let chip_w = (chrome_w + galley.size().x).min(cap_w);
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(chip_w, 24.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let hovered = resp.hovered();
+    let fill = if hovered { p.surface2 } else { p.surface };
+    let stroke_col = if hovered { p.accent } else { p.line_soft() };
+    let icon_col = if hovered { p.accent } else { p.muted };
+    let chev_col = if hovered { p.fg } else { p.muted };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(99),
+        fill,
+        Stroke::new(1.0_f32, stroke_col),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + pad_l + icon_sz * 0.5, rect.center().y),
+        vec2(icon_sz, icon_sz),
+    );
+    draw_icon(painter, icon_rect, icon, icon_col);
+    let text_clip = Rect::from_min_max(
+        pos2(rect.left() + pad_l + icon_sz + gap_l, rect.top()),
+        pos2((rect.right() - pad_r - chev_sz - gap_r).max(rect.left() + pad_l + icon_sz + gap_l), rect.bottom()),
+    );
+    painter.with_clip_rect(text_clip).galley(
+        pos2(
+            text_clip.left(),
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.fg,
+    );
+    let chev_rect = Rect::from_center_size(
+        pos2(rect.right() - pad_r - chev_sz * 0.5, rect.center().y),
+        vec2(chev_sz, chev_sz),
+    );
+    draw_icon(painter, chev_rect, Icon::ChevronDown, chev_col);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(99),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    resp
 }
 
 /// Fixed width of Draftr's Studio LED Keycap toggle switch (`42 × 20 px` visual housing).
@@ -1126,6 +2981,12 @@ fn ui_animations_enabled(ctx: &egui::Context) -> bool {
 
 /// Tactile Studio LED Keycap switch (`42 × 20 px` housing inside a `42 × 24 px` hit target).
 pub fn pill_toggle(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
+    pill_toggle_labeled(ui, p, value, "")
+}
+
+/// Tactile Studio LED Keycap switch (`42 × 20 px` housing inside a `42 × 24 px` hit target)
+/// with an explicit accessibility label exposed via `WidgetInfo`.
+pub fn pill_toggle_labeled(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> Response {
     let desired = vec2(TOGGLE_WIDTH, 24.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
     let enabled = ui.is_enabled();
@@ -1133,7 +2994,7 @@ pub fn pill_toggle(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
         *value = !*value;
         resp.mark_changed();
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, ""));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, label));
 
     let dur = if ui_animations_enabled(ui.ctx()) { 0.15 } else { 0.0 };
     let t_raw = ui.ctx().animate_bool_with_time(resp.id, *value, dur);
@@ -1335,21 +3196,23 @@ fn frame_titled_ext_with_badges(
     // `top_outer` so the border-inline legend sits cleanly inside reserved headroom.
     let mut rect = inner.response.rect;
     rect.min.y += top_outer as f32;
-    let shadow_shape = card_shadow(p, 10, 4).as_shape(rect, CornerRadius::same(12));
     let painter = ui.painter();
-    painter.set(
-        bg_idx,
-        Shape::Vec(vec![
-            Shape::from(shadow_shape),
-            Shape::rect_filled(rect, CornerRadius::same(12), p.card_fill()),
-            Shape::rect_stroke(
-                rect,
-                CornerRadius::same(12),
-                Stroke::new(1.0_f32, border),
-                StrokeKind::Inside,
-            ),
-        ]),
-    );
+    let mut shapes = Vec::new();
+    let mut over_ephemera = Vec::new();
+    if p.motif == crate::theme::CanvasMotif::LiquidLightShow {
+        let (behind, over) = prism_card_ephemera(rect, stable_title_seed(cfg.title), true);
+        shapes.extend(behind);
+        over_ephemera = over;
+    }
+    shapes.extend(card_surface_base(ui.ctx(), p, rect, p.card_fill(), 10, 4));
+    shapes.push(Shape::rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    ));
+    shapes.extend(over_ephemera);
+    painter.set(bg_idx, Shape::Vec(shapes));
 
     // Keep the seam mask strictly past the 12 px rounded top corners so it never clips the arc.
     let mask_left = rect.left() + 13.0;
@@ -1509,63 +3372,6 @@ fn frame_titled_ext_with_badges(
     (rect, legend_rect, badge_rects)
 }
 
-/// Bordered card with an inline top-border pill badge that supports click/keyboard
-/// pinning as well as hover breakdown tooltips. Preserves the resting badge style while
-/// adding focus ring, `>= 28px` vertical hit area, and accessible button semantics.
-pub fn frame_titled_interactive_badge(
-    ui: &mut Ui,
-    p: &Palette,
-    id_salt: &str,
-    title: &str,
-    badge_text: &str,
-    badge_tint: Option<Color32>,
-    focused: bool,
-    add: impl FnOnce(&mut Ui),
-) -> Response {
-    let badge_id = ui.make_persistent_id(("frame_badge_hover", id_salt));
-    let prev_active = ui.ctx().data(|d| d.get_temp::<bool>(badge_id).unwrap_or(false));
-    let badges = [LegendBadge { text: badge_text, tint: badge_tint }];
-    let cfg = TitledFrame {
-        title,
-        lead: LegendLead::None,
-        badges: &badges,
-        focused,
-        compact: false,
-        width: None,
-        margin: None,
-        help: None,
-    };
-    let (card_rect, _legend_rect, badge_rects) =
-        frame_titled_ext_with_badges(ui, p, &cfg, &[prev_active], add);
-    if let Some(&b_rect) = badge_rects.first() {
-        let hit_h = b_rect.height().max(28.0);
-        let hit_rect = Rect::from_center_size(b_rect.center(), vec2(b_rect.width() + 4.0, hit_h));
-        let resp = ui
-            .interact(hit_rect, badge_id, Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, badge_text)
-        });
-        if resp.has_focus() {
-            ui.painter().rect_stroke(
-                b_rect.expand(2.5),
-                CornerRadius::same(99),
-                Stroke::new(2.0_f32, p.accent),
-                StrokeKind::Outside,
-            );
-        }
-        let active = resp.hovered() || resp.has_focus();
-        if active != prev_active {
-            ui.ctx().request_repaint();
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(badge_id, active));
-        resp
-    } else {
-        ui.ctx().data_mut(|d| d.insert_temp(badge_id, false));
-        ui.interact(Rect::from_min_size(card_rect.right_top(), Vec2::ZERO), badge_id, Sense::hover())
-    }
-}
-
 fn frame_titled_inner(
     ui: &mut Ui,
     p: &Palette,
@@ -1673,12 +3479,25 @@ pub fn frame_titled_disclosure(
         margin: Some(margin),
         help: None,
     };
+    // Register the header toggle in egui's focus order before rendering body controls so Tab lands
+    // directly on the header disclosure button instead of traversing body widgets first.
+    ui.ctx()
+        .memory_mut(|m| m.interested_in_focus(toggle_id, ui.layer_id()));
     let (_card_rect, legend_rect) = frame_titled_ext(ui, p, &cfg, |ui| add(ui, is_open));
     let hit = legend_rect.expand2(vec2(4.0, 2.0));
     let resp = ui
         .interact(hit, toggle_id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if is_open { "Collapse section" } else { "Expand section" });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            hit,
+            CornerRadius::same(4),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Inside,
+        );
+    }
     let hovered = resp.hovered();
     if hovered != prev_hovered {
         ui.ctx().request_repaint();
@@ -2265,75 +4084,100 @@ pub fn hero_bars(ui: &mut Ui, p: &Palette, levels: &VecDeque<f32>, active: bool,
     }
 }
 
-/// Compact bold 3-band color swatch tile for the Appearance theme grid.
-pub fn theme_tile_3band(ui: &mut Ui, cur: &Palette, theme: ThemeId, selected: bool, width: f32) -> Response {
-    let pal = theme.palette();
-    let h = 64.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
-    let painter = ui.painter();
-    let fill = if selected {
-        blend(cur.surface, cur.accent, 0.14)
-    } else if resp.hovered() {
-        cur.surface2
-    } else {
-        cur.bg
-    };
-    let border = if selected {
-        Stroke::new(1.8_f32, cur.accent)
-    } else if resp.hovered() {
-        Stroke::new(1.0_f32, cur.accent.gamma_multiply(0.7))
+/// Clean pure-vector theme swatch showing each theme's canvas, surface card, and accent tone.
+pub fn paint_shader_jewel(
+    painter: &egui::Painter,
+    rect: Rect,
+    theme: ThemeId,
+    active: bool,
+    hovered: bool,
+    cur: &Palette,
+) {
+    let tp = theme.palette();
+    let radius = if rect.width() >= 42.0 { 9 } else { 7 };
+    let cr = CornerRadius::same(radius);
+    let clipped = painter.with_clip_rect(rect);
+    let s = rect.width().min(rect.height());
+
+    clipped.rect_filled(rect, cr, tp.bg);
+    let inset = (s * 0.14).clamp(4.0, 6.5);
+    let card = rect.shrink(inset);
+    let card_cr = CornerRadius::same(if s >= 42.0 { 5 } else { 4 });
+    clipped.rect(
+        card,
+        card_cr,
+        tp.surface,
+        Stroke::new(1.0_f32, tp.line_soft()),
+        StrokeKind::Inside,
+    );
+    let pad_x = (card.width() * 0.16).clamp(3.5, 5.5);
+    let pad_y = (card.height() * 0.20).clamp(4.0, 6.0);
+    let pill_h = (card.height() * 0.16).clamp(3.2, 4.5);
+    let pill = Rect::from_min_size(
+        pos2(card.left() + pad_x, card.top() + pad_y),
+        vec2((card.width() - pad_x * 2.0) * 0.58, pill_h),
+    );
+    clipped.rect_filled(pill, CornerRadius::same(2), tp.accent);
+    let line_h = (card.height() * 0.095).clamp(2.0, 2.6);
+    let line = Rect::from_min_size(
+        pos2(card.left() + pad_x, pill.bottom() + (card.height() * 0.14).clamp(2.5, 4.0)),
+        vec2((card.width() - pad_x * 2.0) * 0.86, line_h),
+    );
+    clipped.rect_filled(line, CornerRadius::same(1), tp.muted.gamma_multiply(0.50));
+    if theme.motif() == crate::theme::CanvasMotif::LiquidLightShow {
+        // Miniature tilted sticky-note tab + coral mushroom cap dot + golden spiral line for Prism Trip
+        let tab = Rect::from_min_size(
+            pos2(card.right() - pad_x - 6.0, card.top() + pad_y - 1.0),
+            vec2(6.5, 6.0),
+        );
+        clipped.rect_filled(tab, CornerRadius::same(1), Color32::from_rgb(214, 194, 124));
+        let y_mid = card.bottom() - pad_y * 0.85;
+        let x0 = card.left() + pad_x;
+        let x3 = (card.right() - pad_x - 5.0).max(x0 + 6.0);
+        let span = x3 - x0;
+        let spiral = vec![
+            pos2(x0, y_mid + 0.8),
+            pos2(x0 + span * 0.30, y_mid - 1.4),
+            pos2(x0 + span * 0.62, y_mid + 1.0),
+            pos2(x3, y_mid - 0.8),
+        ];
+        clipped.add(Shape::line(spiral, Stroke::new(1.3_f32, Color32::from_rgb(91, 217, 164))));
+        clipped.circle_filled(
+            pos2(card.left() + pad_x + 3.0, y_mid - 2.6),
+            2.1,
+            Color32::from_rgb(226, 114, 98),
+        );
+    } else if theme.is_sculpted() {
+        let y_mid = card.bottom() - pad_y * 0.9;
+        let x0 = card.left() + pad_x;
+        let x4 = (card.right() - pad_x - 4.0).max(x0 + 4.0);
+        let span = x4 - x0;
+        let wave = vec![
+            pos2(x0, y_mid + 1.0),
+            pos2(x0 + span * 0.25, y_mid - 1.2),
+            pos2(x0 + span * 0.50, y_mid + 0.8),
+            pos2(x0 + span * 0.75, y_mid - 1.0),
+            pos2(x4, y_mid + 0.4),
+        ];
+        clipped.add(Shape::line(wave, Stroke::new(1.0_f32, tp.accent.gamma_multiply(0.75))));
+    }
+    if theme.is_textured() {
+        clipped.circle_filled(
+            pos2(card.right() - pad_x, card.bottom() - pad_y * 0.85),
+            1.6,
+            tp.accent.gamma_multiply(0.85),
+        );
+    }
+
+    // Outer border (2px cur.accent active, 1.4px hovered, 1px soft idle)
+    let border = if active {
+        Stroke::new(2.0_f32, cur.accent)
+    } else if hovered {
+        Stroke::new(1.4_f32, cur.accent.gamma_multiply(0.75))
     } else {
         Stroke::new(1.0_f32, cur.line_soft())
     };
-    painter.rect_filled(rect, CornerRadius::same(10), fill);
-    painter.rect_stroke(rect, CornerRadius::same(10), border, StrokeKind::Inside);
-
-    // 3 bold horizontal swatch segments (bg, accent, fg)
-    let pad = 8.0;
-    let gap = 4.0;
-    let sw_w = ((width - pad * 2.0 - gap * 2.0) / 3.0).max(12.0);
-    let sw_h = 24.0;
-    for (i, col) in [pal.bg, pal.accent, pal.fg].iter().enumerate() {
-        let sx = rect.left() + pad + i as f32 * (sw_w + gap);
-        let sr = Rect::from_min_size(pos2(sx, rect.top() + pad), vec2(sw_w, sw_h));
-        painter.rect_filled(sr, CornerRadius::same(5), *col);
-        if i == 0 {
-            if let Some((base, _, _)) = theme.grid_style() {
-                let grid_col = blend(pal.bg, base, if pal.dark { 0.16 } else { 0.18 });
-                let gst = Stroke::new(1.0_f32, grid_col);
-                let step = 8.0_f32;
-                let mut gx = sr.left() + step;
-                while gx < sr.right() - 2.0 {
-                    painter.line_segment([pos2(gx, sr.top() + 2.0), pos2(gx, sr.bottom() - 2.0)], gst);
-                    gx += step;
-                }
-                let mut gy = sr.top() + step;
-                while gy < sr.bottom() - 2.0 {
-                    painter.line_segment([pos2(sr.left() + 2.0, gy), pos2(sr.right() - 2.0, gy)], gst);
-                    gy += step;
-                }
-            }
-        }
-        painter.rect_stroke(sr, CornerRadius::same(5), Stroke::new(1.0_f32, cur.line_soft()), StrokeKind::Inside);
-    }
-
-    let lbl_col = if selected { cur.fg } else { cur.muted };
-    painter.with_clip_rect(rect.shrink2(vec2(pad * 0.75, 2.0))).text(
-        pos2(rect.left() + pad, rect.bottom() - 14.0),
-        Align2::LEFT_CENTER,
-        theme.label(),
-        FontId::proportional(11.5),
-        lbl_col,
-    );
-    if resp.has_focus() {
-        painter.rect_stroke(
-            rect.expand(2.5),
-            CornerRadius::same(12),
-            Stroke::new(2.0_f32, cur.accent),
-            StrokeKind::Outside,
-        );
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    painter.rect_stroke(rect, cr, border, StrokeKind::Inside);
 }
 
 /// Miniature layout schematic thumbnail tile (`Writer's desk`, `Sidebar`, `Compact`).
@@ -2403,6 +4247,7 @@ pub fn layout_tile(ui: &mut Ui, p: &Palette, layout: LayoutId, selected: bool, w
 }
 
 /// Miniature histogram + trend sparkline rendered natively via `egui::Painter` with hover tooltip.
+#[allow(dead_code)]
 pub fn sparkline(ui: &mut Ui, p: &Palette, values: &[Option<f64>], size: Vec2) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
@@ -2523,6 +4368,15 @@ pub fn disclosure_btn(
     };
     painter.add(Shape::convex_polygon(pts, tri_color, Stroke::NONE));
     painter.galley(pos2(rect.left() + 16.0, rect.center().y - galley.size().y * 0.5), galley, color);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(4),
+            Stroke::new(2.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2675,6 +4529,7 @@ pub fn bounded_combo<R>(
             ui.set_width(box_w);
             let inner = ComboBox::from_id_salt(id)
                 .width(box_w)
+                .height(260.0)
                 .truncate()
                 .selected_text(selected_text)
                 .show_ui(ui, add_contents);
@@ -2707,6 +4562,510 @@ pub fn styled_combo<T: PartialEq + Copy>(
         }
     });
     changed
+}
+
+/// Response returned by [`segmented`].
+pub struct SegmentedResponse {
+    pub clicked: Option<usize>,
+    pub hovered: Option<usize>,
+    #[cfg(test)]
+    pub response: Response,
+}
+
+/// Shared GPU-painted segmented control (zero `Frame::default().show`), with automatic
+/// compact fallback to a width-capped dropdown (or non-dimmed static pill when disabled).
+#[allow(clippy::too_many_arguments)]
+pub fn segmented(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl Hash,
+    labels: &[&str],
+    tooltips: Option<&[&str]>,
+    selected: usize,
+    full_width: bool,
+    enabled: bool,
+) -> SegmentedResponse {
+    if labels.is_empty() {
+        let (_, rect) = ui.allocate_space(vec2(0.0, 0.0));
+        let _response = ui.interact(rect, ui.make_persistent_id(id), Sense::hover());
+        return SegmentedResponse {
+            clicked: None,
+            hovered: None,
+            #[cfg(test)]
+            response: _response,
+        };
+    }
+
+    let selected = selected.min(labels.len() - 1);
+    let font_id = FontId::proportional(12.5);
+    let min_seg_w = labels
+        .iter()
+        .map(|lbl| {
+            ui.fonts(|f| f.layout_no_wrap((*lbl).to_owned(), font_id.clone(), p.fg).size().x)
+                + 16.0
+        })
+        .fold(0.0_f32, f32::max);
+    let avail_w = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let needed_w = labels.len() as f32 * min_seg_w;
+    let height = ui.spacing().interact_size.y.max(28.0);
+    let track_stroke = p.segmented_track_stroke();
+
+    if needed_w <= avail_w {
+        let bar_w = if full_width { avail_w } else { needed_w };
+        let bar_id = ui.make_persistent_id(id);
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let (_, rect) = ui.allocate_space(vec2(bar_w, height));
+        let mut resp = ui.interact(rect, bar_id, sense);
+
+        let seg_w = rect.width() / labels.len() as f32;
+        let mut clicked = None;
+        let mut hovered = None;
+
+        if enabled {
+            if resp.hovered() {
+                if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                    let idx = ((pos.x - rect.left()) / seg_w)
+                        .floor()
+                        .clamp(0.0, (labels.len() - 1) as f32) as usize;
+                    hovered = Some(idx);
+                }
+            }
+            if resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let idx = ((pos.x - rect.left()) / seg_w)
+                        .floor()
+                        .clamp(0.0, (labels.len() - 1) as f32) as usize;
+                    clicked = Some(idx);
+                } else {
+                    clicked = Some(selected);
+                }
+            }
+            if resp.has_focus() {
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        resp.id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                    clicked = Some(selected.saturating_sub(1));
+                } else if ui
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+                {
+                    clicked = Some((selected + 1).min(labels.len() - 1));
+                }
+            }
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if let Some(idx) = hovered {
+                if let Some(tip) = tooltips
+                    .and_then(|t| t.get(idx))
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                {
+                    resp = resp.on_hover_text(tip);
+                }
+            }
+        }
+
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(7),
+            p.nav,
+            Stroke::new(1.0_f32, track_stroke),
+            StrokeKind::Inside,
+        );
+
+        for (idx, &label) in labels.iter().enumerate() {
+            let seg_rect = Rect::from_min_max(
+                pos2(rect.left() + idx as f32 * seg_w, rect.top()),
+                pos2(rect.left() + (idx + 1) as f32 * seg_w, rect.bottom()),
+            );
+            let is_selected = idx == selected;
+            let is_hovered = enabled && hovered == Some(idx);
+
+            if idx > 0 && idx != selected && idx - 1 != selected {
+                let x = seg_rect.left();
+                painter.line_segment(
+                    [pos2(x, rect.top() + 5.0), pos2(x, rect.bottom() - 5.0)],
+                    Stroke::new(1.0_f32, p.line_soft()),
+                );
+            }
+
+            if is_selected {
+                let inner_rect = seg_rect.shrink(2.0);
+                let stroke = if enabled {
+                    Stroke::new(1.0_f32, p.accent)
+                } else {
+                    Stroke::new(1.0_f32, track_stroke)
+                };
+                painter.rect(
+                    inner_rect,
+                    CornerRadius::same(5),
+                    p.surface2,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            } else if is_hovered {
+                painter.rect_filled(
+                    seg_rect.shrink(2.0),
+                    CornerRadius::same(5),
+                    blend(p.nav, p.surface2, 0.55),
+                );
+            }
+
+            let text_color = if is_selected && enabled {
+                p.fg
+            } else {
+                p.muted
+            };
+            painter.text(
+                seg_rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                font_id.clone(),
+                text_color,
+            );
+        }
+
+        if enabled && resp.has_focus() {
+            painter.rect_stroke(
+                rect.expand(1.5),
+                CornerRadius::same(8),
+                Stroke::new(2.0_f32, p.accent),
+                StrokeKind::Outside,
+            );
+        }
+
+        return SegmentedResponse {
+            clicked,
+            hovered,
+            #[cfg(test)]
+            response: resp,
+        };
+    }
+
+    // Compact fallback when equal-width segments exceed available width.
+    let selected_label = labels[selected];
+    if enabled {
+        let selected_tip = tooltips.and_then(|t| t.get(selected)).copied();
+        let mut clicked = None;
+        let mut hovered = None;
+        let combo_w = if full_width {
+            avail_w.max(80.0)
+        } else {
+            avail_w.clamp(80.0, 220.0)
+        };
+        let _scope_res = ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(28.0);
+            bounded_combo(ui, id, selected_label, selected_tip, combo_w, |ui| {
+                for (idx, &lbl) in labels.iter().enumerate() {
+                    let mut item_resp =
+                        ui.selectable_label(idx == selected, RichText::new(lbl).size(12.5));
+                    if let Some(tip) = tooltips
+                        .and_then(|t| t.get(idx))
+                        .copied()
+                        .filter(|s| !s.is_empty())
+                    {
+                        item_resp = item_resp.on_hover_text(tip);
+                    }
+                    if item_resp.hovered() {
+                        hovered = Some(idx);
+                    }
+                    if item_resp.clicked() {
+                        clicked = Some(idx);
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
+            })
+            .response
+        });
+        return SegmentedResponse {
+            clicked,
+            hovered,
+            #[cfg(test)]
+            response: _scope_res.inner,
+        };
+    }
+
+    // Disabled compact fallback: static non-dimmed pill (avoids egui's low-contrast alpha dimming).
+    let pill_w = if full_width {
+        avail_w.max(80.0)
+    } else {
+        let text_w = ui.fonts(|f| {
+            f.layout_no_wrap(selected_label.to_owned(), font_id.clone(), p.muted)
+                .size()
+                .x
+        });
+        (text_w + 24.0).min(avail_w.max(80.0))
+    };
+    let pill_id = ui.make_persistent_id(id);
+    let (_, rect) = ui.allocate_space(vec2(pill_w, height));
+    let _resp = ui.interact(rect, pill_id, Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        p.nav,
+        Stroke::new(1.0_f32, track_stroke),
+        StrokeKind::Inside,
+    );
+    let galley = ui.fonts(|f| {
+        let mut job = egui::text::LayoutJob::single_section(
+            selected_label.to_owned(),
+            egui::TextFormat::simple(font_id.clone(), p.muted),
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: (rect.width() - 16.0).max(16.0),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        f.layout_job(job)
+    });
+    let text_pos = pos2(
+        rect.left() + ((rect.width() - galley.size().x) * 0.5).max(8.0),
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, p.muted);
+    SegmentedResponse {
+        clicked: None,
+        hovered: None,
+        #[cfg(test)]
+        response: _resp,
+    }
+}
+
+/// Recessed switch-bar tabs with per-tab vector icons, individual AccessKit selection nodes,
+/// hover fill, and Left/Right arrow keyboard navigation.
+pub fn icon_tab_switch(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl Hash,
+    items: &[(Icon, &str, &str)],
+    selected: usize,
+    full_width: bool,
+) -> (Option<usize>, Response) {
+    let bar_id = ui.make_persistent_id(id);
+    if items.is_empty() {
+        let (_, rect) = ui.allocate_space(vec2(0.0, 0.0));
+        let resp = ui.interact(rect, bar_id, Sense::hover());
+        return (None, resp);
+    }
+
+    let count = items.len();
+    let selected = selected.min(count - 1);
+    let active_font = FontId::new(13.0, FontFamily::Name("semibold".into()));
+    let idle_font = FontId::proportional(13.0);
+    let icon_sz = 14.0_f32;
+    let icon_gap = 6.0_f32;
+    let max_label_w = items
+        .iter()
+        .map(|(_, lbl, _)| {
+            ui.fonts(|f| {
+                f.layout_no_wrap((*lbl).to_owned(), active_font.clone(), p.fg)
+                    .size()
+                    .x
+            })
+        })
+        .fold(0.0_f32, f32::max);
+    let min_seg_w = max_label_w + icon_sz + icon_gap + 24.0;
+    let height = ui.spacing().interact_size.y.max(32.0);
+    let avail_w = ui.available_width().max(48.0);
+    let gap = 2.0_f32;
+    let bar_w = if full_width {
+        avail_w
+    } else {
+        (min_seg_w * count as f32 + 4.0 + gap * count.saturating_sub(1) as f32).min(avail_w)
+    };
+
+    let (track_rect, track_resp) = ui.allocate_exact_size(vec2(bar_w, height), Sense::hover());
+    ui.painter().rect(
+        track_rect,
+        CornerRadius::same(8),
+        p.nav,
+        Stroke::new(1.0_f32, p.segmented_track_stroke()),
+        StrokeKind::Inside,
+    );
+
+    let inner = track_rect.shrink(2.0);
+    let total_gaps = gap * count.saturating_sub(1) as f32;
+    let seg_w = ((inner.width() - total_gaps) / count as f32).max(0.0);
+    let mut clicked = None;
+
+    for (idx, &(icon, label, tip)) in items.iter().enumerate() {
+        let x0 = (inner.left() + idx as f32 * (seg_w + gap)).min(inner.right());
+        let x1 = if idx + 1 == count {
+            inner.right()
+        } else {
+            (x0 + seg_w).min(inner.right())
+        };
+        let seg_rect = Rect::from_min_max(pos2(x0, inner.top()), pos2(x1, inner.bottom()));
+        let seg_id = bar_id.with(idx);
+        let is_selected = idx == selected;
+
+        let mut seg_resp = ui
+            .interact(seg_rect, seg_id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !tip.is_empty() {
+            seg_resp = seg_resp.on_hover_text(tip);
+        }
+        seg_resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, is_selected, label)
+        });
+
+        if seg_resp.clicked() {
+            clicked = Some(idx);
+        }
+        if seg_resp.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    seg_id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                let next = if idx == 0 { count - 1 } else { idx - 1 };
+                clicked = Some(next);
+                ui.memory_mut(|m| m.request_focus(bar_id.with(next)));
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+                let next = (idx + 1) % count;
+                clicked = Some(next);
+                ui.memory_mut(|m| m.request_focus(bar_id.with(next)));
+            }
+        }
+
+        let painter = ui.painter();
+        let (icon_col, text_col, font) = if is_selected {
+            painter.rect(
+                seg_rect,
+                CornerRadius::same(6),
+                p.surface2,
+                Stroke::new(1.0_f32, p.accent),
+                StrokeKind::Inside,
+            );
+            let top_col = Color32::from_white_alpha(if p.dark { 22 } else { 170 });
+            painter.line_segment(
+                [
+                    pos2(seg_rect.left() + 6.0, seg_rect.top() + 0.75),
+                    pos2(seg_rect.right() - 6.0, seg_rect.top() + 0.75),
+                ],
+                Stroke::new(1.0_f32, top_col),
+            );
+            (p.accent, p.fg, active_font.clone())
+        } else {
+            if seg_resp.hovered() {
+                painter.rect_filled(
+                    seg_rect,
+                    CornerRadius::same(6),
+                    blend(p.nav, p.surface2, 0.55),
+                );
+            }
+            let ic = if seg_resp.hovered() { p.fg } else { p.muted };
+            let tc = if seg_resp.hovered() {
+                p.fg
+            } else {
+                blend(p.muted, p.fg, 0.20)
+            };
+            (ic, tc, idle_font.clone())
+        };
+
+        let max_text_w = (seg_rect.width() - icon_sz - icon_gap - 12.0).max(0.0);
+        let galley = layout_clipped_legend(painter, label, font, text_col, max_text_w);
+        let content_w = icon_sz + icon_gap + galley.size().x;
+        let start_x = (seg_rect.center().x - content_w * 0.5).max(seg_rect.left() + 4.0);
+        let icon_rect = Rect::from_center_size(
+            pos2(start_x + icon_sz * 0.5, seg_rect.center().y),
+            vec2(icon_sz, icon_sz),
+        );
+        draw_icon(painter, icon_rect, icon, icon_col);
+        let text_clip = Rect::from_min_max(
+            pos2(start_x + icon_sz + icon_gap, seg_rect.top()),
+            pos2((seg_rect.right() - 4.0).max(start_x + icon_sz + icon_gap), seg_rect.bottom()),
+        );
+        painter.with_clip_rect(text_clip).galley(
+            pos2(
+                text_clip.left(),
+                seg_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+
+        if seg_resp.has_focus() {
+            painter.rect_stroke(
+                seg_rect,
+                CornerRadius::same(6),
+                Stroke::new(2.0_f32, p.accent),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    (clicked, track_resp)
+}
+
+/// Shared two-column preference row (stacks cleanly below 540 px) promoted verbatim from Settings.
+pub fn grouped_pref_row(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    subtitle: Option<&str>,
+    help: Option<&str>,
+    subtitle_color: Color32,
+    right: impl FnOnce(&mut Ui),
+) {
+    ui.add_space(8.0);
+    let sub = subtitle.map(str::trim).filter(|s| !s.is_empty());
+    let narrow = ui.available_width() < 540.0;
+    if narrow {
+        ui.vertical(|ui| {
+            label_with_help(ui, p, title, 13.5, true, help);
+            if let Some(sub) = sub {
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(subtitle_color)).wrap());
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                right(ui);
+            });
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
+            let left_w = (ui.available_width() - 270.0).max(220.0);
+            let min_h = 28.0_f32;
+            let layout = if sub.is_some() {
+                egui::Layout::top_down(egui::Align::Min)
+            } else {
+                egui::Layout::left_to_right(egui::Align::Center)
+            };
+            ui.allocate_ui_with_layout(vec2(left_w, if sub.is_some() { 0.0 } else { min_h }), layout, |ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
+                label_with_help(ui, p, title, 13.5, true, help);
+                if let Some(sub) = sub {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(sub).size(12.0).color(subtitle_color))
+                            .wrap(),
+                    );
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+        });
+    }
+    ui.add_space(8.0);
 }
 
 pub struct VoicePickerItem<'a> {
@@ -3243,8 +5602,24 @@ mod tests {
             Icon::Pin,
             Icon::Play,
             Icon::Copy,
+            Icon::Paste,
+            Icon::Cut,
             Icon::Plug,
             Icon::Edit,
+            Icon::Refresh,
+            Icon::Moon,
+            Icon::Wave,
+            Icon::Screen,
+            Icon::AudioFile,
+            Icon::ChevronUp,
+            Icon::Menu,
+            Icon::ChevronLeft,
+            Icon::ChevronRight,
+            Icon::ArrowLeft,
+            Icon::Sun,
+            Icon::HalfCircle,
+            Icon::Shuffle,
+            Icon::Grid,
         ];
         let mut cta_hits = 0usize;
         let mut dismiss_hits = 0usize;
@@ -4170,6 +6545,718 @@ mod tests {
                 "hovering help_tip_icon must show tooltip on {:?}, got: {joined}",
                 theme
             );
+        }
+    }
+
+    #[test]
+    fn segmented_control_supports_click_hover_keyboard_lock_disabled_and_compact_fallback() {
+        let p = ThemeId::ClassicBlueprint.palette();
+        let make_ctx = || {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let prop = fonts
+                .families
+                .get(&egui::FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default();
+            for fam in ["semibold", "humanist", "serif"] {
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+            ctx.set_fonts(fonts);
+            ctx
+        };
+
+        fn collect_rects(s: &Shape, out: &mut Vec<(Rect, Color32, Stroke)>) {
+            match s {
+                Shape::Rect(r) => out.push((r.rect, r.fill, r.stroke)),
+                Shape::Vec(v) => v.iter().for_each(|x| collect_rects(x, out)),
+                _ => {}
+            }
+        }
+        fn collect_texts(s: &Shape, out: &mut Vec<(Rect, String, Color32)>) {
+            match s {
+                Shape::Text(t) => {
+                    let color = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|sec| sec.format.color)
+                        .unwrap_or(t.override_text_color.unwrap_or(Color32::TRANSPARENT));
+                    out.push((
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                        t.galley.text().to_owned(),
+                        color,
+                    ));
+                }
+                Shape::Vec(v) => v.iter().for_each(|x| collect_texts(x, out)),
+                _ => {}
+            }
+        }
+
+        // 1. Wide (900 px): equal-width full_width=true + right-aligned full_width=false inside grouped_pref_row;
+        //    hover + click (including re-clicking the active segment).
+        let ctx = make_ctx();
+        let levels = ["Very casual", "Casual", "Neutral", "Formal", "Excited"];
+        let mut full_rect = Rect::NOTHING;
+        let mut compact_bar_rect = Rect::NOTHING;
+        let mut panel_right = 0.0_f32;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel_right = ui.max_rect().right();
+                    let sr = segmented(ui, &p, "seg_full", &levels, None, 2, true, true);
+                    full_rect = sr.response.rect;
+                    grouped_pref_row(
+                        ui,
+                        &p,
+                        "AI rewording",
+                        Some("All apps"),
+                        None,
+                        p.muted,
+                        |ui| {
+                            let sr2 = segmented(
+                                ui,
+                                &p,
+                                "seg_inline",
+                                &["Keep words", "Tighten"],
+                                None,
+                                0,
+                                false,
+                                true,
+                            );
+                            compact_bar_rect = sr2.response.rect;
+                        },
+                    );
+                });
+            },
+        );
+        assert!(full_rect.height() >= 28.0, "full_width segmented height {} < 28", full_rect.height());
+        assert!(full_rect.width() > 700.0, "full_width segmented did not fill width: {}", full_rect.width());
+        assert!(compact_bar_rect.height() >= 28.0, "inline segmented height {} < 28", compact_bar_rect.height());
+        assert!(
+            compact_bar_rect.right() <= panel_right + 1.0,
+            "right-aligned segmented overflowed right edge ({} > {})",
+            compact_bar_rect.right(),
+            panel_right
+        );
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect_texts(&c.shape, &mut texts));
+        let level_centers: Vec<f32> = levels
+            .iter()
+            .map(|lbl| {
+                texts
+                    .iter()
+                    .find(|(_, t, _)| t == lbl)
+                    .unwrap_or_else(|| panic!("missing segment label {lbl}"))
+                    .0
+                    .center()
+                    .x
+            })
+            .collect();
+        let expected_step = full_rect.width() / levels.len() as f32;
+        for w in level_centers.windows(2) {
+            let gap = w[1] - w[0];
+            assert!(
+                (gap - expected_step).abs() < 2.0,
+                "segments must be equal-width (gap {gap:.1} vs expected {expected_step:.1})"
+            );
+        }
+
+        // Hover segment 3 ("Formal") and click active segment 2 ("Neutral").
+        let seg_w = full_rect.width() / levels.len() as f32;
+        let seg3_center = pos2(full_rect.left() + 3.5 * seg_w, full_rect.center().y);
+        let seg2_center = pos2(full_rect.left() + 2.5 * seg_w, full_rect.center().y);
+        let mut hovered_got = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))),
+                events: vec![egui::Event::PointerMoved(seg3_center)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr = segmented(ui, &p, "seg_full", &levels, None, 2, true, true);
+                    hovered_got = sr.hovered;
+                });
+            },
+        );
+        assert_eq!(hovered_got, Some(3), "hovering segment 3 must report Some(3)");
+
+        let mut clicked_active = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))),
+                events: vec![
+                    egui::Event::PointerMoved(seg2_center),
+                    egui::Event::PointerButton {
+                        pos: seg2_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: seg2_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr = segmented(ui, &p, "seg_full", &levels, None, 2, true, true);
+                    clicked_active = sr.clicked;
+                });
+            },
+        );
+        assert_eq!(
+            clicked_active,
+            Some(2),
+            "clicking active segment 2 must still return Some(2)"
+        );
+
+        // 2. Keyboard focus lock with neighboring focusable buttons: consecutive ArrowRight/ArrowLeft
+        //    must stay locked on the segmented bar and clamp at 0 / len - 1 returning clicked: Some(new_idx).
+        let kb_ctx = make_ctx();
+        let three = ["One", "Two", "Three"];
+        let mut selected_idx = 0usize;
+        let run_kb = |ctx: &egui::Context, events: Vec<egui::Event>, sel: usize| -> (Option<usize>, bool, Id) {
+            let mut got_clicked = None;
+            let mut has_focus = false;
+            let mut id_out = Id::NULL;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let _ = ui.button("Before");
+                            let sr = segmented(ui, &p, "seg_kb", &three, None, sel, false, true);
+                            id_out = sr.response.id;
+                            has_focus = sr.response.has_focus();
+                            got_clicked = sr.clicked;
+                            let _ = ui.button("After");
+                        });
+                    });
+                },
+            );
+            (got_clicked, has_focus, id_out)
+        };
+        let (_, _, seg_id) = run_kb(&kb_ctx, vec![], selected_idx);
+        kb_ctx.memory_mut(|m| m.request_focus(seg_id));
+        // Frame to let focus settle and register set_focus_lock_filter.
+        let (_, focused0, _) = run_kb(&kb_ctx, vec![], selected_idx);
+        assert!(focused0, "segmented bar must hold keyboard focus");
+
+        let key_ev = |key: egui::Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        // ArrowRight: 0 -> 1 -> 2 -> clamp 2
+        for expected in [1usize, 2, 2] {
+            let (clk, focused, _) = run_kb(&kb_ctx, key_ev(egui::Key::ArrowRight), selected_idx);
+            assert!(focused, "focus must stay locked on segmented bar across ArrowRight");
+            assert_eq!(clk, Some(expected));
+            selected_idx = expected;
+        }
+        // ArrowLeft: 2 -> 1 -> 0 -> clamp 0
+        for expected in [1usize, 0, 0] {
+            let (clk, focused, _) = run_kb(&kb_ctx, key_ev(egui::Key::ArrowLeft), selected_idx);
+            assert!(focused, "focus must stay locked on segmented bar across ArrowLeft");
+            assert_eq!(clk, Some(expected));
+            selected_idx = expected;
+        }
+
+        // 3. Disabled segmented bar: selected segment renders in p.surface2 / p.muted (no accent border),
+        //    and suppresses click, hover, and arrow keys.
+        let dis_ctx = make_ctx();
+        let mut dis_rect = Rect::NOTHING;
+        let out_dis = dis_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr = segmented(ui, &p, "seg_dis", &["Keep", "Remove"], None, 1, false, false);
+                    dis_rect = sr.response.rect;
+                });
+            },
+        );
+        let mut dis_rects = Vec::new();
+        let mut dis_texts = Vec::new();
+        out_dis.shapes.iter().for_each(|c| {
+            collect_rects(&c.shape, &mut dis_rects);
+            collect_texts(&c.shape, &mut dis_texts);
+        });
+        assert!(
+            dis_rects.iter().any(|(_, fill, stroke)| *fill == p.surface2 && stroke.color == p.segmented_track_stroke()),
+            "disabled selected segment must paint p.surface2 fill with segmented_track_stroke border"
+        );
+        assert!(
+            !dis_rects.iter().any(|(_, _, stroke)| stroke.color == p.accent),
+            "disabled segmented bar must not paint accent stroke"
+        );
+        assert!(
+            dis_texts.iter().any(|(_, t, c)| t == "Remove" && *c == p.muted),
+            "disabled selected label must render in p.muted"
+        );
+        let mut dis_clk = None;
+        let mut dis_hov = None;
+        let _ = dis_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(dis_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: dis_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: dis_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr = segmented(ui, &p, "seg_dis", &["Keep", "Remove"], None, 1, false, false);
+                    dis_clk = sr.clicked;
+                    dis_hov = sr.hovered;
+                });
+            },
+        );
+        assert_eq!(dis_clk, None, "disabled segmented bar must suppress clicks");
+        assert_eq!(dis_hov, None, "disabled segmented bar must suppress hover");
+
+        // 4. Compact fallback (480 px at 1.6x zoom => 300 px logical width):
+        //    - enabled falls back to bounded_combo (height >= 28.0, fits inside viewport)
+        //    - disabled paints static non-dimmed pill (height >= 28.0, p.nav fill, p.segmented_track_stroke(), p.muted text, suppresses interaction)
+        let cmp_ctx = make_ctx();
+        let logical_w = 480.0 / 1.6;
+        let mut en_rect = Rect::NOTHING;
+        let mut dis_pill_rect = Rect::NOTHING;
+        let mut dis_pill_clk = None;
+        let mut dis_pill_hov = None;
+        let out_cmp = cmp_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(logical_w, 400.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let sr_en = segmented(ui, &p, "seg_cmp_en", &levels, None, 2, true, true);
+                    en_rect = sr_en.response.rect;
+                    let sr_dis = segmented(ui, &p, "seg_cmp_dis", &levels, None, 3, true, false);
+                    dis_pill_rect = sr_dis.response.rect;
+                    dis_pill_clk = sr_dis.clicked;
+                    dis_pill_hov = sr_dis.hovered;
+                });
+            },
+        );
+        assert!(en_rect.height() >= 28.0, "compact enabled fallback height {} < 28", en_rect.height());
+        assert!(en_rect.right() <= logical_w + 1.0, "compact enabled fallback clipped ({} > {})", en_rect.right(), logical_w);
+        assert!(dis_pill_rect.height() >= 28.0, "compact disabled pill height {} < 28", dis_pill_rect.height());
+        assert!(dis_pill_rect.right() <= logical_w + 1.0, "compact disabled pill clipped ({} > {})", dis_pill_rect.right(), logical_w);
+        assert_eq!(dis_pill_clk, None);
+        assert_eq!(dis_pill_hov, None);
+
+        let mut cmp_rects = Vec::new();
+        let mut cmp_texts = Vec::new();
+        out_cmp.shapes.iter().for_each(|c| {
+            collect_rects(&c.shape, &mut cmp_rects);
+            collect_texts(&c.shape, &mut cmp_texts);
+        });
+        assert!(
+            cmp_rects.iter().any(|(r, fill, stroke)| {
+                (r.top() - dis_pill_rect.top()).abs() < 1.0
+                    && *fill == p.nav
+                    && stroke.color == p.segmented_track_stroke()
+            }),
+            "compact disabled fallback must paint non-dimmed static pill with p.nav fill and segmented_track_stroke"
+        );
+        assert!(
+            cmp_texts.iter().any(|(r, t, c)| {
+                r.center().y >= dis_pill_rect.top()
+                    && r.center().y <= dis_pill_rect.bottom()
+                    && t == "Formal"
+                    && *c == p.muted
+            }),
+            "compact disabled pill must display selected label 'Formal' in non-dimmed p.muted"
+        );
+        // Verify clicking the disabled compact pill also suppresses interaction.
+        let mut dis_pill_clk2 = None;
+        let mut dis_pill_hov2 = None;
+        let _ = cmp_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(logical_w, 400.0))),
+                events: vec![
+                    egui::Event::PointerMoved(dis_pill_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: dis_pill_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: dis_pill_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = segmented(ui, &p, "seg_cmp_en", &levels, None, 2, true, true);
+                    let sr_dis = segmented(ui, &p, "seg_cmp_dis", &levels, None, 3, true, false);
+                    dis_pill_clk2 = sr_dis.clicked;
+                    dis_pill_hov2 = sr_dis.hovered;
+                });
+            },
+        );
+        assert_eq!(dis_pill_clk2, None, "compact disabled pill must suppress clicks");
+        assert_eq!(dis_pill_hov2, None, "compact disabled pill must suppress hover");
+    }
+
+    #[test]
+    fn brand_mark_caches_per_accent_and_updates_when_theme_changes() {
+        let ctx = egui::Context::default();
+        let cache_id = Id::new("draftr_brand_mark_tex");
+        let run_brand_mark = |p: &Palette| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(120.0, 80.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        brand_mark(ui, p, 26.0);
+                    });
+                },
+            );
+            ctx.data(|d| d.get_temp::<([u8; 3], TextureHandle)>(cache_id))
+                .expect("brand_mark should cache (accent, TextureHandle)")
+        };
+
+        let blue_p = ThemeId::ClassicBlueprint.palette();
+        let (acc1, tex1) = run_brand_mark(&blue_p);
+        let (acc2, tex2) = run_brand_mark(&blue_p);
+        assert_eq!(acc1, [0x52, 0xa5, 0xff]);
+        assert_eq!(acc2, acc1);
+        assert_eq!(tex2.id(), tex1.id(), "same accent should reuse cached texture");
+
+        let graphite_p = ThemeId::GraphiteDesk.palette();
+        let (acc3, tex3) = run_brand_mark(&graphite_p);
+        let (acc4, tex4) = run_brand_mark(&graphite_p);
+        assert_eq!(acc3, [0xf4, 0x83, 0x3b]);
+        assert_eq!(acc4, acc3);
+        assert_ne!(tex3.id(), tex1.id(), "theme change should regenerate cached texture");
+        assert_eq!(tex4.id(), tex3.id(), "second frame on new theme should reuse cached texture");
+        assert_ne!(
+            crate::mark::rgba(128, acc3, None),
+            crate::mark::icon_rgba(128),
+            "themed brand mark pixels must differ from untinted base icon"
+        );
+    }
+
+    #[test]
+    fn frame_titled_disclosure_exposes_button_widget_info_and_focus_ring() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "brand", "serif"] {
+                fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut open = false;
+        let mut captured_id = None;
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 220.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    captured_id = Some(ui.make_persistent_id(("frame_disclosure", "ftd_focus_test")));
+                    frame_titled_disclosure(ui, &p, "ftd_focus_test", "Fine-tune", Some("Customized"), &mut open, |ui, _| {
+                        ui.label("Body");
+                    });
+                });
+            },
+        );
+        let toggle_id = captured_id.unwrap();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 220.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.memory_mut(|m| m.request_focus(toggle_id));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    frame_titled_disclosure(ui, &p, "ftd_focus_test", "Fine-tune", Some("Customized"), &mut open, |ui, _| {
+                        ui.label("Body");
+                    });
+                });
+            },
+        );
+        let update = out.platform_output.accesskit_update.expect("accesskit update");
+        let has_btn_node = update.nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button
+                && node.label() == Some("Fine-tune")
+        });
+        assert!(has_btn_node, "frame_titled_disclosure must expose Button WidgetInfo for Fine-tune");
+
+        let has_focus_stroke = out.shapes.iter().any(|clipped| {
+            if let egui::Shape::Rect(r) = &clipped.shape {
+                r.stroke.color == p.accent && (r.stroke.width - 2.0).abs() < 0.01
+            } else {
+                false
+            }
+        });
+        assert!(has_focus_stroke, "focused frame_titled_disclosure must paint 2px accent focus ring");
+    }
+
+    #[test]
+    fn icon_action_btn_renders_vector_refresh_accessible_label_tooltip_and_contrast() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut clicked = false;
+        let mut btn_rect = Rect::NOTHING;
+
+        let out1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", true);
+                    btn_rect = resp.rect;
+                    if resp.clicked() {
+                        clicked = true;
+                    }
+                });
+            },
+        );
+        assert!(!clicked);
+        let update = out1.platform_output.accesskit_update.expect("accesskit update");
+        assert!(
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.label() == Some("Refresh local models")
+            }),
+            "icon_action_btn must expose WidgetInfo Button label 'Refresh local models'"
+        );
+        // Hover to trigger tooltip and verify tooltip text renders.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                time: Some(0.1),
+                events: vec![egui::Event::PointerMoved(btn_rect.center())],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", true);
+                });
+            },
+        );
+        let hover_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                time: Some(0.7),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", true);
+                });
+            },
+        );
+        fn collect_texts(s: &Shape, out: &mut Vec<String>) {
+            match s {
+                Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                Shape::Vec(v) => v.iter().for_each(|x| collect_texts(x, out)),
+                _ => {}
+            }
+        }
+        let mut tip_texts = Vec::new();
+        hover_out.shapes.iter().for_each(|c| collect_texts(&c.shape, &mut tip_texts));
+        assert!(
+            tip_texts.iter().any(|t| t.contains("Refresh local models")),
+            "hovering icon_action_btn must show tooltip 'Refresh local models', got {tip_texts:?}"
+        );
+
+        let mut hovered_on_click = false;
+        let mut down_on_click = false;
+        for (idx, pressed) in [true, false].into_iter().enumerate() {
+            let t = 1.0 + (idx as f64) * 0.05;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                    time: Some(t),
+                    events: vec![
+                        egui::Event::PointerMoved(btn_rect.center()),
+                        egui::Event::PointerButton {
+                            pos: btn_rect.center(),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", true);
+                        hovered_on_click |= resp.hovered();
+                        down_on_click |= resp.is_pointer_button_down_on();
+                        if resp.clicked() {
+                            clicked = true;
+                        }
+                    });
+                },
+            );
+        }
+        assert!(
+            clicked,
+            "enabled icon_action_btn must emit clicked() (rect={btn_rect:?}, hovered={hovered_on_click}, down={down_on_click})"
+        );
+
+        // Disabled button stays non-clickable.
+        let mut dis_clicked = false;
+        let dis_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                events: vec![
+                    egui::Event::PointerMoved(btn_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: btn_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = icon_action_btn(ui, &p, Icon::Refresh, "Refresh local models", false);
+                    assert!(!resp.enabled());
+                    if resp.clicked() {
+                        dis_clicked = true;
+                    }
+                });
+            },
+        );
+        assert!(!dis_clicked, "disabled icon_action_btn must not fire clicked()");
+        let _ = dis_out;
+
+        for theme in ThemeId::ALL {
+            let tp = theme.palette();
+            for (hovered, enabled) in [(false, true), (true, true), (false, false)] {
+                let (fg, fill, _) = icon_action_btn_colors(&tp, hovered, enabled);
+                let ratio = crate::theme::contrast_ratio(fg, fill);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: icon_action_btn contrast (hovered={hovered}, enabled={enabled}) = {ratio:.2} (< 4.5)",
+                    theme.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sculpted_themes_paint_contour_ridges_instead_of_orthogonal_grid() {
+        fn count_paths(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Path(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_paths).sum(),
+                _ => 0,
+            }
+        }
+        fn count_meshes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Mesh(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_meshes).sum(),
+                _ => 0,
+            }
+        }
+        let ctx = egui::Context::default();
+        for theme in ThemeId::CURATED {
+            let p = theme.palette();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let full = ui.max_rect();
+                        paint_canvas_grid(ui.painter(), full, &p);
+                        // Also verify zero panic/hang on empty, non-finite, and tiny rects.
+                        paint_canvas_grid(ui.painter(), Rect::NOTHING, &p);
+                        paint_canvas_grid(ui.painter(), Rect::EVERYTHING, &p);
+                        paint_canvas_grid(ui.painter(), Rect::from_min_size(Pos2::ZERO, vec2(24.0, 18.0)), &p);
+                    });
+                },
+            );
+            if matches!(
+                p.motif,
+                crate::theme::CanvasMotif::BeaconFresnel
+                    | crate::theme::CanvasMotif::WoodcutPress
+                    | crate::theme::CanvasMotif::CymaticIsobars
+                    | crate::theme::CanvasMotif::LiquidLightShow
+            ) {
+                let path_count: usize = out.shapes.iter().map(|cs| count_paths(&cs.shape)).sum();
+                assert!(
+                    path_count >= 4,
+                    "{}: expected >= 4 generative contour/wave polylines, got {path_count}",
+                    theme.label()
+                );
+            } else if matches!(
+                p.motif,
+                crate::theme::CanvasMotif::SeigaihaWaves
+                    | crate::theme::CanvasMotif::HarmonicConstellation
+                    | crate::theme::CanvasMotif::InkyVellumDots
+            ) {
+                let mesh_count: usize = out.shapes.iter().map(|cs| count_meshes(&cs.shape)).sum();
+                assert!(
+                    mesh_count >= 2,
+                    "{}: expected cached GPU motif + grain tile meshes (>= 2), got {mesh_count}",
+                    theme.label()
+                );
+            }
         }
     }
 }

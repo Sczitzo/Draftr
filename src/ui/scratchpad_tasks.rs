@@ -2,23 +2,27 @@
 
 use crate::engine::Phase;
 use crate::scratchpad::{
-    extract_checklist_lines, Folder, FolderScope, ScratchNote, ScratchpadStore, FOLDER_COLOR_SLOTS,
+    extract_checklist_lines, Folder, FolderScope, ScratchNote, ScratchpadStore,
+    FOLDER_COLOR_SLOTS, PINNED_FOLDER_SENTINEL,
 };
-use crate::tasks::{filter_tasks, TaskFilter, TaskPriority, TaskSource, UnifiedTask};
+use crate::tasks::{
+    classify_due_date, filter_tasks, DueStatus, TaskFilter, TaskPriority, TaskSource, UnifiedTask,
+};
 use crate::theme::{blend, Palette};
 use crate::ui::widgets::{self, Icon};
-use crate::ui::{ScratchpadUiState, TasksUiState, UiAction, UiView, SCRATCHPAD_BODY_ID};
+use crate::ui::{
+    ScratchpadUiState, ScratchpadUndoRecord, TasksUiState, TasksUndoRecord, UiAction, UiView,
+    SCRATCHPAD_BODY_ID, SCRATCHPAD_FOLDER_INPUT_ID, SCRATCHPAD_FOLDER_RENAME_ID,
+    SCRATCHPAD_SEARCH_ID, SCRATCHPAD_TITLE_ID, TASKS_DUE_INPUT_ID, TASKS_EDIT_DUE_ID,
+    TASKS_EDIT_TEXT_ID, TASKS_QUICK_ADD_ID, TASKS_SEARCH_ID,
+};
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label,
     Layout, Margin, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 
 /// Sentinel `selected_folder_id` value representing the virtual "Pinned" Scratchpad filter.
-pub const PINNED_FOLDER_FILTER: &str = "__pinned__";
-
-const SCRATCHPAD_SEARCH_ID: &str = "draftr-scratchpad-search";
-const TASKS_SEARCH_ID: &str = "draftr-tasks-search";
-const TASKS_QUICK_ADD_ID: &str = "draftr-tasks-quick-add";
+pub const PINNED_FOLDER_FILTER: &str = PINNED_FOLDER_SENTINEL;
 
 /// Live per-filter counts for the My Tasks filter chip strip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,12 +119,16 @@ pub fn render_scratchpad(
     actions: &mut Vec<UiAction>,
 ) {
     let avail_w = ui.available_width();
-    let wide = avail_w >= 640.0;
-    let effective_create_folder = state
-        .selected_folder_id
-        .as_deref()
-        .filter(|fid| *fid != PINNED_FOLDER_FILTER)
-        .map(str::to_owned);
+    let wide = avail_w >= 600.0;
+    state.compact_layout_active = !wide;
+    let create_folder_target = state.selected_folder_id.clone();
+
+    if !wide
+        && matches!(view.tour_registry.requested_reveal(), Some("scratchpad.editor" | "scratchpad.dictate"))
+        && state.selected_note_id.is_some()
+    {
+        state.compact_editor_open = true;
+    }
 
     // Header row
     ui.horizontal(|ui| {
@@ -134,14 +142,51 @@ pub fn render_scratchpad(
         };
         widgets::badge(ui, p, &count_lbl, None);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::primary_btn(ui, p, "+ New note", true).clicked() {
+            let create = widgets::primary_btn(ui, p, "+ New note", true);
+            if state.selected_note_id.is_none() || (!wide && !state.compact_editor_open) {
+                view.tour_registry.track("scratchpad.dictate", &create);
+                view.tour_registry.register("scratchpad.create", create.rect);
+            }
+            if create.clicked() {
                 actions.push(UiAction::ScratchpadCreate {
-                    folder_id: effective_create_folder.clone(),
+                    folder_id: create_folder_target.clone(),
                 });
             }
         });
     });
     ui.add_space(8.0);
+
+    // 1-step Undo banner for deleted notes, restored versions, or deleted folders
+    if let Some(undo_msg) = scratchpad_undo_message(state.last_undo.as_ref()) {
+        widgets::tinted_action_banner(
+            ui,
+            p,
+            p.accent,
+            CornerRadius::same(9),
+            Margin::symmetric(12, 7),
+            &undo_msg,
+            false,
+            true,
+            |ui, rtl| {
+                if rtl {
+                    if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
+                        actions.push(UiAction::ScratchpadDismissUndo);
+                    }
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::ScratchpadUndo);
+                    }
+                } else {
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::ScratchpadUndo);
+                    }
+                    if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
+                        actions.push(UiAction::ScratchpadDismissUndo);
+                    }
+                }
+            },
+        );
+        ui.add_space(8.0);
+    }
 
     let folders = view.folders.folders_for_scope(FolderScope::Scratchpad);
     let filtered_notes =
@@ -153,23 +198,30 @@ pub fn render_scratchpad(
         ui.add_space(8.0);
     }
 
+    // Inline folder rename bar (never inside context_menu)
+    if state.renaming_folder_id.is_some() {
+        render_folder_rename_card(ui, p, state, actions);
+        ui.add_space(8.0);
+    }
+
     if wide {
         let gap = 12.0_f32;
-        let left_w = (avail_w * 0.33).clamp(220.0, 268.0);
+        let left_w = (avail_w * 0.33).clamp(198.0, 268.0);
         let right_w = (avail_w - left_w - gap).max(320.0);
+        let pane_h = ui.available_height().max(240.0);
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
             // Left pane: folders, search, and notes list
             ui.allocate_ui_with_layout(
-                vec2(left_w, 0.0),
+                vec2(left_w, pane_h),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(left_w);
                     ui.set_max_width(left_w);
                     widgets::elevated_card(ui, p, false, Margin::symmetric(12, 12), |ui| {
-                        render_scratchpad_search(ui, p, state);
+                        render_scratchpad_search_box(ui, p, state);
                         ui.add_space(8.0);
                         render_folder_filter_pills(ui, p, view, &folders, state, actions);
                         ui.add_space(8.0);
@@ -182,7 +234,7 @@ pub fn render_scratchpad(
 
             // Right pane: rich note editor
             ui.allocate_ui_with_layout(
-                vec2(right_w, 0.0),
+                vec2(right_w, pane_h),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(right_w);
@@ -193,32 +245,126 @@ pub fn render_scratchpad(
                         view,
                         &folders,
                         state,
-                        &effective_create_folder,
+                        &create_folder_target,
+                        false,
                         actions,
                     );
                 },
             );
         });
-    } else {
-        // Compact (<640px): stacked folder pills + search + horizontal note selector strip, then editor
-        widgets::elevated_card(ui, p, false, Margin::symmetric(12, 10), |ui| {
-            render_scratchpad_search(ui, p, state);
-            ui.add_space(6.0);
-            render_folder_filter_pills(ui, p, view, &folders, state, actions);
-            ui.add_space(8.0);
-            render_notes_compact_strip(ui, p, view, &filtered_notes, state, actions);
+    } else if state.compact_editor_open && state.selected_note_id.is_some() {
+        // Compact (<600px) Editor drill-down view
+        ui.horizontal(|ui| {
+            let back_label = format!("All notes ({})", view.scratchpad.notes.len());
+            if widgets::secondary_btn(ui, p, &back_label, true)
+                .on_hover_text("Back to notes list (Esc)")
+                .clicked()
+            {
+                actions.push(UiAction::ScratchpadCompactBack);
+            }
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         render_scratchpad_editor_pane(
             ui,
             p,
             view,
             &folders,
             state,
-            &effective_create_folder,
+            &create_folder_target,
+            true,
             actions,
         );
+    } else {
+        // Compact (<720px) List view (with fallback tour anchor so Guided Tour never stalls)
+        let list_rect = widgets::elevated_card(ui, p, false, Margin::symmetric(12, 10), |ui| {
+            render_scratchpad_search_box(ui, p, state);
+            ui.add_space(8.0);
+            render_folder_filter_pills(ui, p, view, &folders, state, actions);
+            ui.add_space(8.0);
+            widgets::hline_soft(ui, p);
+            ui.add_space(8.0);
+            render_notes_vertical_list(ui, p, view, &filtered_notes, state, actions);
+        });
+        view.tour_registry.register("scratchpad.editor", list_rect);
     }
+}
+
+fn scratchpad_undo_message(undo: Option<&ScratchpadUndoRecord>) -> Option<String> {
+    match undo? {
+        ScratchpadUndoRecord::DeletedNote(note) => {
+            Some(format!("Deleted note “{}”", clip_inline(note.display_title(), 32)))
+        }
+        ScratchpadUndoRecord::RestoredVersion { .. } => {
+            Some("Restored note snapshot".to_owned())
+        }
+        ScratchpadUndoRecord::DeletedFolder { folder, .. } => {
+            Some(format!("Deleted folder “{}”", clip_inline(&folder.name, 28)))
+        }
+    }
+}
+
+fn render_scratchpad_search_box(ui: &mut Ui, p: &Palette, state: &mut ScratchpadUiState) {
+    if std::mem::take(&mut state.focus_search_requested) {
+        ui.ctx().memory_mut(|m| m.request_focus(Id::new(SCRATCHPAD_SEARCH_ID)));
+    }
+    widgets::search_box(
+        ui,
+        p,
+        &mut state.filter,
+        "Search notes…",
+        Some(SCRATCHPAD_SEARCH_ID),
+        "Clear search",
+        None,
+    );
+}
+
+fn render_folder_rename_card(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut ScratchpadUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(folder_id) = state.renaming_folder_id.clone() else {
+        return;
+    };
+    widgets::elevated_card(ui, p, true, Margin::symmetric(14, 10), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.label(RichText::new("Rename folder").size(12.5).strong().color(p.fg));
+            let input_w = (ui.available_width() - 160.0).clamp(120.0, 240.0);
+            if std::mem::take(&mut state.focus_rename_requested) {
+                ui.ctx().memory_mut(|m| m.request_focus(Id::new(SCRATCHPAD_FOLDER_RENAME_ID)));
+            }
+            let resp = ui.add(
+                TextEdit::singleline(&mut state.rename_folder_name)
+                    .id(Id::new(SCRATCHPAD_FOLDER_RENAME_ID))
+                    .desired_width(input_w)
+                    .hint_text("Folder name…"),
+            );
+            let can_save = !state.rename_folder_name.trim().is_empty();
+            let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                || widgets::primary_btn(ui, p, "Save", can_save).clicked();
+            if submit && can_save {
+                actions.push(UiAction::FolderRename {
+                    id: folder_id,
+                    name: state.rename_folder_name.clone(),
+                });
+            }
+            if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                state.renaming_folder_id = None;
+                state.rename_folder_name.clear();
+                state.error = None;
+            }
+        });
+        if let Some(err) = &state.error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(err)
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg)),
+            );
+        }
+    });
 }
 
 fn render_folder_creator_card(
@@ -231,7 +377,7 @@ fn render_folder_creator_card(
         ui.horizontal(|ui| {
             ui.label(RichText::new("New folder").size(13.0).strong().color(p.fg));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if close_icon_btn(ui, p, "Cancel new folder").clicked() {
+                if close_icon_btn(ui, p, None, 24.0, "Cancel new folder").clicked() {
                     state.show_folder_creator = false;
                     state.error = None;
                 }
@@ -243,6 +389,7 @@ fn render_folder_creator_card(
             let input_w = (ui.available_width() - 210.0).clamp(140.0, 260.0);
             let resp = ui.add(
                 TextEdit::singleline(&mut state.new_folder_name)
+                    .id(Id::new(SCRATCHPAD_FOLDER_INPUT_ID))
                     .desired_width(input_w)
                     .hint_text("Folder name (e.g. Engineering, Ideas)…"),
             );
@@ -267,45 +414,41 @@ fn render_folder_creator_card(
             let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                 || widgets::primary_btn(ui, p, "Create", can_create).clicked();
             if submit && can_create {
+                let scope = if state.new_folder_shared {
+                    FolderScope::Shared
+                } else {
+                    FolderScope::Scratchpad
+                };
                 actions.push(UiAction::FolderCreate {
                     name: state.new_folder_name.clone(),
-                    scope: FolderScope::Shared,
+                    scope,
                     color_slot: state.new_folder_color % FOLDER_COLOR_SLOTS,
                 });
             }
         });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let _ = widgets::pill_toggle_labeled(
+                ui,
+                p,
+                &mut state.new_folder_shared,
+                "Share with Meetings",
+            );
+            ui.label(
+                RichText::new("Share with Meetings")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        });
         if let Some(err) = &state.error {
             ui.add_space(4.0);
-            ui.label(RichText::new(err).size(12.0).color(p.rec));
+            ui.label(
+                RichText::new(err)
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg)),
+            );
         }
     });
-}
-
-fn render_scratchpad_search(ui: &mut Ui, p: &Palette, state: &mut ScratchpadUiState) {
-    Frame::default()
-        .fill(p.bg)
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (icon_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                widgets::draw_icon(ui.painter(), icon_r, Icon::Search, p.faint);
-                let clear_reserve = if state.filter.is_empty() { 4.0 } else { 24.0 };
-                let input_w = (ui.available_width() - clear_reserve).max(60.0);
-                ui.add(
-                    TextEdit::singleline(&mut state.filter)
-                        .id(Id::new(SCRATCHPAD_SEARCH_ID))
-                        .hint_text("Search notes…")
-                        .frame(false)
-                        .desired_width(input_w),
-                );
-                if !state.filter.is_empty() && close_icon_btn(ui, p, "Clear search").clicked() {
-                    state.filter.clear();
-                }
-            });
-        });
 }
 
 fn render_folder_filter_pills(
@@ -363,7 +506,36 @@ fn render_folder_filter_pills(
                 state.selected_folder_id = Some(folder.id.clone());
             }
             chip.context_menu(|ui| {
-                if ui.button("Delete folder").clicked() {
+                if ui.button("Rename folder…").clicked() {
+                    state.renaming_folder_id = Some(folder.id.clone());
+                    state.rename_folder_name = folder.name.clone();
+                    state.focus_rename_requested = true;
+                    state.error = None;
+                    ui.close_menu();
+                }
+                let is_shared = folder.scope == FolderScope::Shared;
+                let scope_lbl = if is_shared {
+                    "Scratchpad only"
+                } else {
+                    "Share with Meetings"
+                };
+                if ui.button(scope_lbl).clicked() {
+                    actions.push(UiAction::FolderSetScope {
+                        id: folder.id.clone(),
+                        scope: if is_shared {
+                            FolderScope::Scratchpad
+                        } else {
+                            FolderScope::Shared
+                        },
+                    });
+                    ui.close_menu();
+                }
+                let del_lbl = if is_shared {
+                    "Delete shared folder"
+                } else {
+                    "Delete folder"
+                };
+                if ui.button(del_lbl).clicked() {
                     actions.push(UiAction::FolderDelete(folder.id.clone()));
                     ui.close_menu();
                 }
@@ -401,9 +573,11 @@ fn render_notes_vertical_list(
         return;
     }
 
+    let list_max_h = (ui.available_height() - 16.0).max(200.0);
     ScrollArea::vertical()
         .id_salt("scratchpad_notes_list")
-        .max_height(430.0)
+        .max_height(list_max_h)
+        .min_scrolled_height(list_max_h.min(260.0))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -438,20 +612,16 @@ fn render_notes_vertical_list(
                                 let (pr, _) = ui.allocate_exact_size(vec2(13.0, 14.0), Sense::hover());
                                 widgets::draw_icon(ui.painter(), pr, Icon::Pin, p.accent);
                             }
-                            let title = clip_inline(
-                                if note.title.trim().is_empty() {
-                                    "Untitled note"
-                                } else {
-                                    note.title.trim()
-                                },
-                                28,
-                            );
+                            let title = clip_inline(note.display_title(), 28);
                             ui.label(
                                 RichText::new(title)
                                     .size(13.0)
                                     .strong()
                                     .color(p.fg),
                             );
+                            if note.incomplete {
+                                widgets::badge(ui, p, "Incomplete", Some(p.amber));
+                            }
                         });
                         let preview = note_body_preview(&note.body, 64);
                         if !preview.is_empty() {
@@ -475,60 +645,23 @@ fn render_notes_vertical_list(
                 let click_resp = ui
                     .interact(row_resp.rect, Id::new(("scratch_note_row", note.id)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let row_a11y_label = if note.incomplete {
+                    format!("{} (Incomplete)", note.display_title())
+                } else {
+                    note.display_title().to_owned()
+                };
+                click_resp.widget_info(move || {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        true,
+                        selected,
+                        row_a11y_label.clone(),
+                    )
+                });
                 if click_resp.clicked() {
                     actions.push(UiAction::ScratchpadSelect(note.id));
                 }
             }
-        });
-}
-
-fn render_notes_compact_strip(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    notes: &[&ScratchNote],
-    state: &mut ScratchpadUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    if notes.is_empty() {
-        ui.label(
-            RichText::new(if view.scratchpad.notes.is_empty() {
-                "No notes yet — tap + New note to begin."
-            } else {
-                "No notes match this filter."
-            })
-            .size(12.5)
-            .color(p.muted),
-        );
-        return;
-    }
-
-    ScrollArea::horizontal()
-        .id_salt("scratchpad_compact_note_strip")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for note in notes {
-                    let selected = state.selected_note_id == Some(note.id);
-                    let dot = note
-                        .folder_id
-                        .as_deref()
-                        .and_then(|fid| view.folders.find(fid))
-                        .map(|f| p.folder_dot(f.color_slot));
-                    let title = clip_inline(
-                        if note.title.trim().is_empty() {
-                            "Untitled note"
-                        } else {
-                            note.title.trim()
-                        },
-                        22,
-                    );
-                    if filter_chip(ui, p, &title, None, dot, selected).clicked() {
-                        actions.push(UiAction::ScratchpadSelect(note.id));
-                    }
-                }
-            });
         });
 }
 
@@ -539,7 +672,8 @@ fn render_scratchpad_editor_pane(
     view: &UiView<'_>,
     folders: &[&Folder],
     state: &mut ScratchpadUiState,
-    effective_create_folder: &Option<String>,
+    create_folder_target: &Option<String>,
+    compact_mode: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let selected_note = state
@@ -562,7 +696,7 @@ fn render_scratchpad_editor_pane(
                 ui.add(
                     Label::new(
                         RichText::new(
-                            "Organize thoughts into folders, add checklist items that sync to My Tasks, and run Transforms anytime.",
+                            "Organize thoughts into folders, add checklist items that sync to Tasks, and run Transforms anytime.",
                         )
                         .size(13.0)
                         .color(p.muted),
@@ -572,7 +706,7 @@ fn render_scratchpad_editor_pane(
                 ui.add_space(12.0);
                 if widgets::primary_btn(ui, p, "+ Create First Note", true).clicked() {
                     actions.push(UiAction::ScratchpadCreate {
-                        folder_id: effective_create_folder.clone(),
+                        folder_id: create_folder_target.clone(),
                     });
                 }
             });
@@ -582,20 +716,24 @@ fn render_scratchpad_editor_pane(
     };
 
     let note_id = note.id;
+    if note.incomplete {
+        ui.label(RichText::new(crate::file_import::INCOMPLETE_WARNING).strong().color(p.fg));
+    }
     let is_recording = view.snap.phase == Phase::Recording;
     let body_focused = ui
         .ctx()
         .memory(|m| m.has_focus(Id::new(SCRATCHPAD_BODY_ID)));
 
-    widgets::elevated_card(ui, p, body_focused, Margin::symmetric(16, 14), |ui| {
+    widgets::elevated_card(ui, p, body_focused, Margin::symmetric(16, 12), |ui| {
         // Editor top bar: Title + Pin toggle + Folder picker
         let narrow_editor = ui.available_width() < 430.0;
         let title_resp = if narrow_editor {
             let r = ui.add(
                 TextEdit::singleline(&mut state.editor_title)
+                    .id(Id::new(SCRATCHPAD_TITLE_ID))
                     .desired_width(f32::INFINITY)
                     .font(FontId::new(16.0, FontFamily::Name("semibold".into())))
-                    .hint_text("Note title"),
+                    .hint_text("Note title (auto-named from first line)"),
             );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -611,9 +749,10 @@ fn render_scratchpad_editor_pane(
                     title_r = Some(
                         ui.add(
                             TextEdit::singleline(&mut state.editor_title)
+                                .id(Id::new(SCRATCHPAD_TITLE_ID))
                                 .desired_width(title_w)
                                 .font(FontId::new(16.0, FontFamily::Name("semibold".into())))
-                                .hint_text("Note title"),
+                                .hint_text("Note title (auto-named from first line)"),
                         ),
                     );
                 });
@@ -623,26 +762,38 @@ fn render_scratchpad_editor_pane(
 
         ui.add_space(6.0);
 
-        // Live metadata & Version History toggle bar
+        // Live metadata, + Checklist helper, clickable checklist jump, save status & Version History toggle
         let (words, chars) = note_word_and_char_counts(&state.editor_body);
         let checklist_count = extract_checklist_lines(&state.editor_body).len();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.spacing_mut().item_spacing = vec2(7.0, 4.0);
             ui.label(
                 RichText::new(format!("{words} words · {chars} chars"))
                     .size(11.5)
                     .color(p.muted),
             );
-            if checklist_count > 0 {
-                widgets::badge(
+            if widgets::ghost_btn(ui, p, "+ Checklist", true)
+                .on_hover_text("Insert a - [ ] checklist item synced with Tasks")
+                .clicked()
+            {
+                actions.push(UiAction::ScratchpadInsertChecklist(note_id));
+            }
+            if checklist_count > 0
+                && widgets::clickable_badge(
                     ui,
                     p,
                     &format!("{checklist_count} checklist"),
                     Some(p.amber),
-                );
+                )
+                .on_hover_text("Open Scratchpad checklist items in Tasks")
+                .clicked()
+            {
+                actions.push(UiAction::OpenTasksFilter(TaskFilter::Scratchpad));
             }
             if state.dirty {
                 widgets::badge(ui, p, "Saving…", Some(p.accent));
+            } else {
+                widgets::badge(ui, p, "Saved", None);
             }
             let ver_label = format!("Version History ({})", note.versions.len());
             if widgets::disclosure_btn(
@@ -662,14 +813,40 @@ fn render_scratchpad_editor_pane(
 
         ui.add_space(8.0);
 
-        // Multiline Note Body (EXACT guarded ID: SCRATCHPAD_BODY_ID)
-        let body_resp = ui.add(
-            TextEdit::multiline(&mut state.editor_body)
-                .id(Id::new(SCRATCHPAD_BODY_ID))
-                .desired_width(f32::INFINITY)
-                .desired_rows(11)
-                .hint_text("Type or press Dictate here to capture notes… Add checklist items to sync with My Tasks."),
-        );
+        // Dynamically height-bounded multiline Note Body so action bar stays above the 480x760 fold
+        let reserve_below = if state.show_versions {
+            if compact_mode { 118.0 } else { 188.0 }
+        } else {
+            0.0
+        } + if compact_mode { 126.0 } else { 88.0 }
+            + if state.error.is_some() { 26.0 } else { 0.0 };
+        let clip_avail_h = (ui.clip_rect().max.y - ui.cursor().top()).max(0.0);
+        let effective_avail_h = if ui.available_height() > 1.0 {
+            ui.available_height().min(clip_avail_h)
+        } else {
+            clip_avail_h
+        };
+        let body_max_h = (effective_avail_h - reserve_below).clamp(96.0, 380.0);
+
+        if std::mem::take(&mut state.focus_body_requested) {
+            ui.ctx().memory_mut(|m| m.request_focus(Id::new(SCRATCHPAD_BODY_ID)));
+        }
+
+        let body_resp = ScrollArea::vertical()
+            .id_salt(("scratchpad_body_scroll", note_id))
+            .max_height(body_max_h)
+            .min_scrolled_height(body_max_h.min(if compact_mode { 120.0 } else { 220.0 }))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut state.editor_body)
+                        .id(Id::new(SCRATCHPAD_BODY_ID))
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(if compact_mode { 6 } else { 12 })
+                        .hint_text("Type or press Dictate here to capture notes… Use + Checklist to sync items with Tasks."),
+                )
+            })
+            .inner;
         view.tour_registry.track("scratchpad.editor", &body_resp);
 
         if title_resp.changed() || body_resp.changed() {
@@ -681,13 +858,22 @@ fn render_scratchpad_editor_pane(
             });
         }
 
+        if let Some(err) = &state.error {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(err)
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg)),
+            );
+        }
+
         // Collapsible Version History drawer
         if state.show_versions {
             ui.add_space(8.0);
-            render_version_history_drawer(ui, p, note, actions);
+            render_version_history_drawer(ui, p, note, compact_mode, actions);
         }
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
@@ -696,19 +882,24 @@ fn render_scratchpad_editor_pane(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
+            let dictate = if is_recording {
+                widgets::danger_btn(ui, p, "Stop dictation", true)
+            } else {
+                widgets::primary_btn(ui, p, "Dictate here", true)
+                    .on_hover_text("Start dictation and append straight into this note")
+            };
+            view.tour_registry.track("scratchpad.dictate", &dictate);
             if is_recording {
-                if widgets::danger_btn(ui, p, "Stop dictation", true).clicked() {
+                view.tour_registry.register("scratchpad.recording", dictate.rect);
+                if dictate.clicked() {
                     actions.push(UiAction::FinishDictation);
                 }
-            } else if widgets::primary_btn(ui, p, "Dictate here", true)
-                .on_hover_text("Start dictation and append straight into this note")
-                .clicked()
-            {
+            } else if dictate.clicked() {
                 ui.ctx().memory_mut(|m| m.request_focus(Id::new(SCRATCHPAD_BODY_ID)));
-                actions.push(UiAction::StartDictation);
+                actions.push(UiAction::ScratchpadStartDictation);
             }
 
-            // Run Transform dropdown
+            // Run Transform dropdown (R1: hands flushed copy to Page::Transforms)
             ui.add_enabled_ui(has_body && !view.transforms.recipes.is_empty(), |ui| {
                 widgets::bounded_combo(
                     ui,
@@ -730,16 +921,22 @@ fn render_scratchpad_editor_pane(
             });
 
             if widgets::secondary_btn(ui, p, "Copy", has_body).clicked() {
-                actions.push(UiAction::CopyText(state.editor_body.clone(), "Copied note"));
+                actions.push(UiAction::CopyText(crate::file_import::label_copy(note.incomplete, state.editor_body.clone()), "Copied note"));
             }
-            if widgets::secondary_btn(ui, p, "Send to Prompt Lab", has_body).clicked() {
+            if widgets::secondary_btn(ui, p, "To Prompt Lab", has_body).clicked() {
                 actions.push(UiAction::ScratchpadSendToLab(note_id));
             }
             if widgets::secondary_btn(ui, p, "Export .md", true)
-                .on_hover_text("Copy note formatted as Markdown")
+                .on_hover_text("Save note as a Markdown (.md) file")
                 .clicked()
             {
                 actions.push(UiAction::ScratchpadExportMarkdown(note_id));
+            }
+            if widgets::ghost_btn(ui, p, "Copy .md", true)
+                .on_hover_text("Copy note formatted as Markdown")
+                .clicked()
+            {
+                actions.push(UiAction::ScratchpadCopyMarkdown(note_id));
             }
             if widgets::danger_btn(ui, p, "Delete", true).clicked() {
                 actions.push(UiAction::ScratchpadDelete(note_id));
@@ -807,6 +1004,7 @@ fn render_version_history_drawer(
     ui: &mut Ui,
     p: &Palette,
     note: &ScratchNote,
+    compact_mode: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let preview_key = Id::new(("scratchpad_ver_preview_idx", note.id));
@@ -818,13 +1016,13 @@ fn render_version_history_drawer(
         .fill(p.bg)
         .stroke(Stroke::new(1.0_f32, p.line_soft()))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 10))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if note.versions.is_empty() {
                 ui.label(
                     RichText::new(
-                        "No snapshots yet. Major edits and Transforms automatically save restore points here.",
+                        "No snapshots yet. Major edits automatically save restore points here.",
                     )
                     .size(12.0)
                     .color(p.muted),
@@ -833,7 +1031,7 @@ fn render_version_history_drawer(
             }
             ScrollArea::vertical()
                 .id_salt(("scratchpad_ver_scroll", note.id))
-                .max_height(180.0)
+                .max_height(if compact_mode { 76.0 } else { 160.0 })
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
@@ -863,9 +1061,11 @@ fn render_version_history_drawer(
                                         .color(p.fg),
                                     );
                                     ui.label(
-                                        RichText::new(format_unix_stamp(ver.saved_unix))
-                                            .size(11.0)
-                                            .color(p.faint),
+                                        RichText::new(crate::storage::format_local_unix_stamp(
+                                            ver.saved_unix,
+                                        ))
+                                        .size(11.0)
+                                        .color(p.faint),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if widgets::secondary_btn(ui, p, "Restore", true).clicked() {
@@ -933,16 +1133,18 @@ pub fn render_tasks(
     actions: &mut Vec<UiAction>,
 ) {
     let counts = task_filter_counts(view.unified_tasks);
+    let completed_manual = view.tasks_store.tasks.iter().filter(|t| t.done).count();
+    let today_ymd = crate::storage::local_today_ymd();
 
     // Header row
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         widgets::page_title_with_help(
             ui,
             p,
             "Tasks",
             Some("One hub for standalone todos, Meeting action items, and Scratchpad checklist items."),
         );
-        ui.add_space(6.0);
         widgets::badge(
             ui,
             p,
@@ -952,12 +1154,53 @@ pub fn render_tasks(
         if counts.done > 0 {
             widgets::badge(ui, p, &format!("{} done", counts.done), Some(p.green));
         }
+        if completed_manual > 0 {
+            let clear_lbl = format!("Clear completed manual tasks ({completed_manual})");
+            if widgets::ghost_btn(ui, p, &clear_lbl, true)
+                .on_hover_text("Removes completed manual tasks across all filters. Meeting and Scratchpad tasks stay in place. Undo is available.")
+                .clicked()
+            {
+                actions.push(UiAction::TasksClearCompleted);
+            }
+        }
     });
-    ui.add_space(10.0);
+    ui.add_space(8.0);
+
+    // 1-step Undo banner for deleted or cleared manual tasks
+    if let Some(undo_msg) = tasks_undo_message(state.last_undo.as_ref()) {
+        widgets::tinted_action_banner(
+            ui,
+            p,
+            p.accent,
+            CornerRadius::same(9),
+            Margin::symmetric(12, 7),
+            &undo_msg,
+            false,
+            true,
+            |ui, rtl| {
+                if rtl {
+                    if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
+                        actions.push(UiAction::TasksDismissUndo);
+                    }
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::TasksUndo);
+                    }
+                } else {
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::TasksUndo);
+                    }
+                    if close_icon_btn(ui, p, None, 22.0, "Dismiss undo banner").clicked() {
+                        actions.push(UiAction::TasksDismissUndo);
+                    }
+                }
+            },
+        );
+        ui.add_space(8.0);
+    }
 
     // Quick-add bar card
-    widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
-        let narrow = ui.available_width() < 500.0;
+    let quick_add = widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+        let narrow = ui.available_width() < 600.0;
         let can_add = !state.new_task_text.trim().is_empty();
         let mut submit = false;
 
@@ -974,6 +1217,17 @@ pub fn render_tasks(
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let due_resp = ui
+                    .add(
+                        TextEdit::singleline(&mut state.new_task_due)
+                            .id(Id::new(TASKS_DUE_INPUT_ID))
+                            .desired_width(140.0)
+                            .hint_text("Date or label"),
+                    )
+                    .on_hover_text("Optional due date (YYYY-MM-DD, today or tomorrow) or a label such as Next sprint.");
+                if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
                 render_priority_selector(ui, p, &mut state.new_task_priority);
                 if widgets::primary_btn(ui, p, "Add", can_add).clicked() {
                     submit = true;
@@ -982,7 +1236,7 @@ pub fn render_tasks(
         } else {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let input_w = (ui.available_width() - 250.0).max(160.0);
+                let input_w = (ui.available_width() - 410.0).max(160.0);
                 let input_resp = ui.add(
                     TextEdit::singleline(&mut state.new_task_text)
                         .id(Id::new(TASKS_QUICK_ADD_ID))
@@ -990,6 +1244,17 @@ pub fn render_tasks(
                         .hint_text("New task…"),
                 );
                 if input_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+                let due_resp = ui
+                    .add(
+                        TextEdit::singleline(&mut state.new_task_due)
+                            .id(Id::new(TASKS_DUE_INPUT_ID))
+                            .desired_width(150.0)
+                            .hint_text("Date or label"),
+                    )
+                    .on_hover_text("Optional due date (YYYY-MM-DD, today or tomorrow) or a label such as Next sprint.");
+                if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
                 }
                 render_priority_selector(ui, p, &mut state.new_task_priority);
@@ -1010,13 +1275,18 @@ pub fn render_tasks(
 
         if let Some(err) = &state.error {
             ui.add_space(4.0);
-            ui.label(RichText::new(err).size(12.0).color(p.rec));
+            ui.label(
+                RichText::new(err)
+                    .size(12.0)
+                    .color(Palette::ensure_text_aa(p.rec, p.card_composite_bg(), p.fg)),
+            );
         }
     });
+    view.tour_registry.track_rect("tasks.add", ui, quick_add);
 
     ui.add_space(10.0);
 
-    // Filter chips + Search box
+    // Filter chips + shared Search box
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (flt, label, count) in [
@@ -1034,30 +1304,18 @@ pub fn render_tasks(
     });
     ui.add_space(8.0);
 
-    Frame::default()
-        .fill(p.card_fill())
-        .stroke(Stroke::new(1.0_f32, p.line_soft()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                widgets::draw_icon(ui.painter(), ir, Icon::Search, p.faint);
-                let clear_reserve = if state.search.is_empty() { 4.0 } else { 24.0 };
-                let input_w = (ui.available_width() - clear_reserve).max(80.0);
-                ui.add(
-                    TextEdit::singleline(&mut state.search)
-                        .id(Id::new(TASKS_SEARCH_ID))
-                        .hint_text("Search tasks or sources…")
-                        .frame(false)
-                        .desired_width(input_w),
-                );
-                if !state.search.is_empty() && close_icon_btn(ui, p, "Clear search").clicked() {
-                    state.search.clear();
-                }
-            });
-        });
+    if std::mem::take(&mut state.focus_search_requested) {
+        ui.ctx().memory_mut(|m| m.request_focus(Id::new(TASKS_SEARCH_ID)));
+    }
+    widgets::search_box(
+        ui,
+        p,
+        &mut state.search,
+        "Search tasks or sources…",
+        Some(TASKS_SEARCH_ID),
+        "Clear search",
+        None,
+    );
 
     ui.add_space(10.0);
 
@@ -1081,17 +1339,48 @@ pub fn render_tasks(
             return;
         }
 
-        let compact_rows = ui.available_width() < 470.0;
+        let compact_rows = ui.available_width() < 560.0;
         for (idx, task) in visible_tasks.iter().enumerate() {
             if idx > 0 {
                 ui.add_space(6.0);
                 widgets::hline_soft(ui, p);
                 ui.add_space(6.0);
             }
-            render_task_row(ui, p, task, compact_rows, actions);
+            render_task_row(ui, p, task, today_ymd, compact_rows, state, actions);
         }
     });
-    view.tour_registry.register("tasks.list", list_rect);
+    view.tour_registry.track_rect("tasks.list", ui, list_rect);
+}
+
+fn tasks_undo_message(undo: Option<&TasksUndoRecord>) -> Option<String> {
+    match undo? {
+        TasksUndoRecord::DeletedTask(task) => {
+            Some(format!("Deleted task “{}”", clip_inline(&task.text, 34)))
+        }
+        TasksUndoRecord::ClearedCompleted(list) => Some(format!(
+            "Cleared {} completed task{}",
+            list.len(),
+            if list.len() == 1 { "" } else { "s" }
+        )),
+    }
+}
+
+fn render_due_badge(ui: &mut Ui, p: &Palette, task: &UnifiedTask, today_ymd: (i32, u32, u32)) {
+    let Some(due_raw) = task.due_date.as_deref() else {
+        return;
+    };
+    match classify_due_date(Some(due_raw), task.done, today_ymd) {
+        DueStatus::Overdue => {
+            let _ = widgets::badge(ui, p, &format!("Overdue · {due_raw}"), Some(p.rec));
+        }
+        DueStatus::DueToday => {
+            let _ = widgets::badge(ui, p, "Due today", Some(p.amber));
+        }
+        DueStatus::UpcomingIso | DueStatus::Freeform => {
+            let _ = widgets::badge(ui, p, due_raw, None);
+        }
+        DueStatus::None => {}
+    }
 }
 
 fn render_priority_selector(ui: &mut Ui, p: &Palette, priority: &mut TaskPriority) {
@@ -1107,7 +1396,9 @@ fn render_task_row(
     ui: &mut Ui,
     p: &Palette,
     task: &UnifiedTask,
+    today_ymd: (i32, u32, u32),
     compact: bool,
+    state: &mut TasksUiState,
     actions: &mut Vec<UiAction>,
 ) {
     let source_tint = match task.source {
@@ -1117,6 +1408,9 @@ fn render_task_row(
     };
     let source_pill = task_source_badge_label(&task.source);
     let jump = task_jump_action(&task.source);
+    let is_editing = task
+        .standalone_id
+        .is_some_and(|sid| state.editing_task_id == Some(sid));
 
     ui.push_id(&task.key, |ui| {
         ui.horizontal_top(|ui| {
@@ -1154,8 +1448,63 @@ fn render_task_row(
                 }
             }
 
-            // Text + meta + actions
+            // Text + meta + actions (or inline editor for manual task)
             ui.vertical(|ui| {
+                if is_editing {
+                    let sid = task.standalone_id.unwrap();
+                    let mut save = false;
+                    if std::mem::take(&mut state.focus_edit_requested) {
+                        ui.ctx().memory_mut(|m| m.request_focus(Id::new(TASKS_EDIT_TEXT_ID)));
+                    }
+                    let text_resp = ui.add(
+                        TextEdit::singleline(&mut state.edit_text)
+                            .id(Id::new(TASKS_EDIT_TEXT_ID))
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Task text…"),
+                    );
+                    if text_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        save = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        let due_resp = ui
+                            .add(
+                                TextEdit::singleline(&mut state.edit_due)
+                                    .id(Id::new(TASKS_EDIT_DUE_ID))
+                                    .desired_width(144.0)
+                                    .hint_text("Date or label"),
+                            )
+                            .on_hover_text(
+                                "Optional due date (YYYY-MM-DD, today or tomorrow) or a label such as Next sprint.",
+                            );
+                        if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            save = true;
+                        }
+                        let can_save = !state.edit_text.trim().is_empty();
+                        if widgets::primary_btn(ui, p, "Save", can_save).clicked() {
+                            save = true;
+                        }
+                        if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                            state.editing_task_id = None;
+                            state.edit_session = state.edit_session.wrapping_add(1);
+                            state.edit_text.clear();
+                            state.edit_due.clear();
+                            state.error = None;
+                        }
+                    });
+                    if save && !state.edit_text.trim().is_empty() {
+                        let due = (!state.edit_due.trim().is_empty())
+                            .then(|| state.edit_due.clone());
+                        actions.push(UiAction::TaskUpdate {
+                            id: sid,
+                            text: state.edit_text.clone(),
+                            due_date: due,
+                        });
+                    }
+                    return;
+                }
+
                 let mut rt = RichText::new(&task.text)
                     .size(13.5)
                     .color(if task.done { p.muted } else { p.fg });
@@ -1170,9 +1519,7 @@ fn render_task_row(
                         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                         widgets::badge(ui, p, source_pill, source_tint)
                             .on_hover_text(&task.source_label);
-                        if let Some(due) = task.due_date.as_deref() {
-                            widgets::badge(ui, p, due, None);
-                        }
+                        render_due_badge(ui, p, task, today_ymd);
                         if let Some(jump_act) = jump {
                             if widgets::ghost_btn(ui, p, "Open source", true)
                                 .on_hover_text(&task.source_label)
@@ -1181,7 +1528,15 @@ fn render_task_row(
                                 actions.push(jump_act);
                             }
                         } else if let Some(standalone_id) = task.standalone_id {
-                            if close_icon_btn(ui, p, "Delete task").clicked() {
+                            if widgets::ghost_btn(ui, p, "Edit", true).clicked() {
+                                state.editing_task_id = Some(standalone_id);
+                                state.edit_session = state.edit_session.wrapping_add(1);
+                                state.edit_text = task.text.clone();
+                                state.edit_due = task.due_date.clone().unwrap_or_default();
+                                state.focus_edit_requested = true;
+                                state.error = None;
+                            }
+                            if close_icon_btn(ui, p, None, 24.0, "Delete task").clicked() {
                                 actions.push(UiAction::TaskDelete(standalone_id));
                             }
                         }
@@ -1198,15 +1553,21 @@ fn render_task_row(
                                     actions.push(jump_act);
                                 }
                             } else if let Some(standalone_id) = task.standalone_id {
-                                if close_icon_btn(ui, p, "Delete task").clicked() {
+                                if close_icon_btn(ui, p, None, 24.0, "Delete task").clicked() {
                                     actions.push(UiAction::TaskDelete(standalone_id));
+                                }
+                                if widgets::ghost_btn(ui, p, "Edit", true).clicked() {
+                                    state.editing_task_id = Some(standalone_id);
+                                    state.edit_session = state.edit_session.wrapping_add(1);
+                                    state.edit_text = task.text.clone();
+                                    state.edit_due = task.due_date.clone().unwrap_or_default();
+                                    state.focus_edit_requested = true;
+                                    state.error = None;
                                 }
                             }
                             widgets::badge(ui, p, source_pill, source_tint)
                                 .on_hover_text(&task.source_label);
-                            if let Some(due) = task.due_date.as_deref() {
-                                widgets::badge(ui, p, due, None);
-                            }
+                            render_due_badge(ui, p, task, today_ymd);
                             let text_w = (ui.available_width() - 6.0).max(100.0);
                             ui.allocate_ui_with_layout(
                                 vec2(text_w, 0.0),
@@ -1298,6 +1659,10 @@ pub(crate) fn filter_chip(
     let total_w = pad_x * 2.0 + dot_w + galley.size().x;
     let total_h = (galley.size().y + 10.0).max(26.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, active, label)
+    });
     let fill = if active {
         blend(p.surface, p.accent, if p.dark { 0.20 } else { 0.12 })
     } else if resp.hovered() {
@@ -1373,23 +1738,52 @@ pub(crate) fn icon_toggle_btn(
             StrokeKind::Outside,
         );
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
+    let enabled = ui.is_enabled();
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, active, tooltip)
+    });
+    resp
 }
 
-pub(crate) fn close_icon_btn(ui: &mut Ui, p: &Palette, tooltip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+pub(crate) fn close_icon_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    id: Option<Id>,
+    size: f32,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (_, rect) = ui.allocate_space(vec2(size, size));
+            (rect, ui.interact(rect, id, Sense::click()))
+        }
+        None => ui.allocate_exact_size(vec2(size, size), Sense::click()),
+    };
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), p.surface2);
     }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Inside,
+        );
+    }
     widgets::draw_close_x(
         ui.painter(),
-        rect,
+        if size > 24.0 { rect.shrink(2.0) } else { rect },
         if resp.hovered() { p.fg } else { p.muted },
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+    resp
 }
 
 fn clip_inline(text: &str, max_chars: usize) -> String {
@@ -1412,28 +1806,6 @@ fn note_body_preview(body: &str, max_chars: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     clip_inline(&joined, max_chars)
-}
-
-fn format_unix_stamp(unix_secs: u64) -> String {
-    if unix_secs == 0 {
-        return "Saved snapshot".to_owned();
-    }
-    let days = (unix_secs / 86_400) as i64;
-    let rem = unix_secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    // Civil date from Unix days (Howard Hinnant algorithm)
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC")
 }
 
 #[cfg(test)]
@@ -1671,6 +2043,601 @@ mod tests {
             assert!(
                 tour_registry.rect_of("tasks.list").is_some(),
                 "tasks.list tour anchor missing at width={width}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_chip_icon_toggle_pill_toggle_labeled_and_search_clear_expose_widget_info_and_focus_ring() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "brand", "serif"] {
+                fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+
+        let p = ThemeId::ClassicBlueprint.palette();
+        let mut query = "rust".to_owned();
+        let mut toggle_on = true;
+        let mut toggle_disabled = false;
+        let mut chip_id = Id::NULL;
+        let mut toggle_btn_id = Id::NULL;
+        let mut pill_on_id = Id::NULL;
+
+        let render_all = |ctx: &egui::Context,
+                          query: &mut String,
+                          toggle_on: &mut bool,
+                          toggle_disabled: &mut bool,
+                          chip_id: &mut Id,
+                          toggle_btn_id: &mut Id,
+                          pill_on_id: &mut Id,
+                          events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 260.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        *chip_id =
+                            filter_chip(ui, &p, "Starred", Some(3), Some(p.amber), true).id;
+                        *toggle_btn_id =
+                            icon_toggle_btn(ui, &p, Icon::Pin, true, p.accent, "Unpin note").id;
+                        *pill_on_id =
+                            widgets::pill_toggle_labeled(ui, &p, toggle_on, "Auto-learn edits").id;
+                        ui.add_enabled_ui(false, |ui| {
+                            let _ = widgets::pill_toggle_labeled(
+                                ui,
+                                &p,
+                                toggle_disabled,
+                                "Disabled option",
+                            );
+                        });
+                        widgets::search_box(
+                            ui,
+                            &p,
+                            query,
+                            "Search…",
+                            Some("a11y_test_search"),
+                            "Clear search",
+                            Some(240.0),
+                        );
+                    });
+                },
+            )
+        };
+
+        let has_2px_accent_ring = |out: &egui::FullOutput| {
+            fn walk(s: &egui::Shape, accent: Color32) -> bool {
+                match s {
+                    egui::Shape::Rect(r) => {
+                        r.stroke.color == accent && (r.stroke.width - 2.0).abs() < 0.01
+                    }
+                    egui::Shape::Vec(v) => v.iter().any(|c| walk(c, accent)),
+                    _ => false,
+                }
+            }
+            out.shapes.iter().any(|c| walk(&c.shape, p.accent))
+        };
+
+        // Initial frame to obtain widget IDs.
+        let _ = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+
+        // 1. Focus filter_chip -> AccessKit SelectableLabel/selected + 2px accent ring.
+        ctx.memory_mut(|m| m.request_focus(chip_id));
+        let out_chip = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+        let update = out_chip
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.label().is_some_and(|l| l.contains("Starred"))
+                    && n.toggled() == Some(egui::accesskit::Toggled::True)
+            }),
+            "filter_chip must expose selected WidgetInfo"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::Button
+                    && n.label() == Some("Unpin note")
+                    && n.toggled() == Some(egui::accesskit::Toggled::True)
+            }),
+            "icon_toggle_btn must expose selected Button WidgetInfo"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::CheckBox
+                    && n.label() == Some("Auto-learn edits")
+                    && !n.is_disabled()
+                    && n.toggled() == Some(egui::accesskit::Toggled::True)
+            }),
+            "pill_toggle_labeled must expose enabled checked Checkbox WidgetInfo"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::CheckBox
+                    && n.label() == Some("Disabled option")
+                    && n.is_disabled()
+                    && n.toggled() == Some(egui::accesskit::Toggled::False)
+            }),
+            "pill_toggle_labeled must preserve disabled and unchecked state in WidgetInfo"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::Button && n.label() == Some("Clear search")
+            }),
+            "search_box clear button must expose Button WidgetInfo 'Clear search'"
+        );
+        assert!(
+            has_2px_accent_ring(&out_chip),
+            "focused filter_chip must paint 2px accent ring"
+        );
+
+        // 2. Focus icon_toggle_btn -> 2px accent focus ring.
+        ctx.memory_mut(|m| m.request_focus(toggle_btn_id));
+        let out_btn = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+        assert!(
+            has_2px_accent_ring(&out_btn),
+            "focused icon_toggle_btn must paint 2px accent ring"
+        );
+
+        // 3. Focus pill_toggle_labeled -> 2px accent focus ring.
+        ctx.memory_mut(|m| m.request_focus(pill_on_id));
+        let out_pill = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+        assert!(
+            has_2px_accent_ring(&out_pill),
+            "focused pill_toggle_labeled must paint 2px accent ring"
+        );
+
+        // 4. Focus search input then Tab to Clear search button -> 2px accent focus ring.
+        ctx.memory_mut(|m| m.request_focus(Id::new("a11y_test_search")));
+        let _ = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![],
+        );
+        let out_clear = render_all(
+            &ctx,
+            &mut query,
+            &mut toggle_on,
+            &mut toggle_disabled,
+            &mut chip_id,
+            &mut toggle_btn_id,
+            &mut pill_on_id,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: Some(egui::Key::Tab),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            has_2px_accent_ring(&out_clear),
+            "focused search_box clear button must paint 2px accent ring"
+        );
+    }
+
+    #[test]
+    fn scratchpad_compact_drilldown_preserves_tour_anchor_and_pins_actions_above_fold() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "serif"] {
+                fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        let settings = Settings::default();
+        let snap = Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: "Ready".into(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history_stats = HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot::default();
+        let update_status = UpdateSnapshot::default();
+        let file_import = FileImportSnapshot::default();
+        let stores = test_stores();
+        let tour_registry = crate::tour::TourRegistry::new();
+
+        let long_body = (1..=30)
+            .map(|i| format!("Line {i}: capturing roadmap details and - [ ] item {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut scratch_store = ScratchpadStore::default();
+        let note_id = scratch_store
+            .create_note("", &long_body, None, "manual", 1_700_000_000)
+            .id;
+        let folders = FolderStore::default();
+
+        let mut scratch_ui = ScratchpadUiState {
+            selected_note_id: Some(note_id),
+            compact_editor_open: false,
+            editor_title: String::new(),
+            editor_body: long_body,
+            show_versions: true,
+            ..Default::default()
+        };
+
+        let run_frame = |scratch_ui: &mut ScratchpadUiState,
+                         actions: &mut Vec<UiAction>,
+                         events: Vec<egui::Event>| {
+            tour_registry.begin_frame();
+            let view = UiView {
+                page: Page::Scratchpad,
+                settings: &settings,
+                snap: &snap,
+                levels: &levels,
+                history: &[],
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &[],
+                ollama_available: false,
+                mics: &[],
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Right Ctrl",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 1.0,
+                dictionary: &stores.dictionary,
+                folders: &folders,
+                scratchpad: &scratch_store,
+                tasks_store: &stores.tasks_store,
+                unified_tasks: &[],
+                transforms: &stores.transforms,
+                transform_run: &stores.transform_run,
+                style_profile: &stores.style_profile,
+                insights_report: &stores.insights_report,
+                voice_profile: &stores.voice_profile,
+                voice_profile_cache: &stores.voice_profile_cache,
+                meeting_templates: &stores.meeting_templates,
+                meeting_skills: &stores.meeting_skills,
+                meeting_qa: &stores.meeting_qa,
+                local_llm_status: &stores.local_llm_status,
+                installed_local_llm_ids: &stores.installed_local_llm_ids,
+                vibe_stats: &stores.vibe_stats,
+                active_call: None,
+                tour_registry: &tour_registry,
+                checklist: &stores.checklist,
+                mic_quiz: &stores.mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 760.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_scratchpad(ui, &p, &view, scratch_ui, actions);
+                    });
+                },
+            )
+        };
+
+        // 1. Compact List mode (compact_editor_open == false) still registers tour anchor.
+        let mut actions = Vec::new();
+        let _ = run_frame(&mut scratch_ui, &mut actions, vec![]);
+        assert!(
+            tour_registry.rect_of("scratchpad.editor").is_some(),
+            "Compact List mode must register fallback scratchpad.editor tour anchor"
+        );
+
+        // 2. Tour reveal auto-opens Compact Editor mode.
+        tour_registry.request_reveal("scratchpad.editor");
+        let _ = run_frame(&mut scratch_ui, &mut actions, vec![]);
+        assert!(
+            scratch_ui.compact_editor_open,
+            "requested_reveal(scratchpad.editor) must auto-open Compact Editor"
+        );
+
+        // 3. Re-render Editor mode: verify back button, + Checklist, R1 empty-versions copy,
+        //    and Dictate here button strictly <= 704px above the 480x760 fold.
+        let out2 = run_frame(&mut scratch_ui, &mut actions, vec![]);
+        let mut found_back = false;
+        let mut found_checklist_btn = false;
+        let mut found_r1_copy = false;
+        let mut dictate_center: Option<egui::Pos2> = None;
+        for shape in &out2.shapes {
+            if let egui::Shape::Text(t) = &shape.shape {
+                let s = t.galley.text();
+                let rect = Rect::from_min_size(t.pos, t.galley.size());
+                if s.contains("All notes (1)") {
+                    found_back = true;
+                }
+                if s == "+ Checklist" {
+                    found_checklist_btn = true;
+                }
+                if s == "No snapshots yet. Major edits automatically save restore points here." {
+                    found_r1_copy = true;
+                }
+                if s == "Dictate here" {
+                    assert!(
+                        rect.max.y <= 704.0,
+                        "Dictate here CTA fell below 480x760 fold: max.y = {}",
+                        rect.max.y
+                    );
+                    dictate_center = Some(rect.center());
+                }
+            }
+        }
+        assert!(found_back, "Compact Editor must show All notes (1) back button");
+        assert!(found_checklist_btn, "Editor must show + Checklist button");
+        assert!(found_r1_copy, "Version history empty copy must match R1 wording");
+
+        // Clicking Dictate here must emit ScratchpadStartDictation (NOT StartDictation).
+        let pos = dictate_center.expect("Dictate here button rendered");
+        actions.clear();
+        for pressed in [true, false] {
+            let _ = run_frame(
+                &mut scratch_ui,
+                &mut actions,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::ScratchpadStartDictation)),
+            "Dictate here must emit ScratchpadStartDictation, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn tasks_ui_supports_due_dates_inline_edit_clear_completed_undo_and_no_rtl_overflow() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "serif"] {
+                fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::ClassicBlueprint.palette();
+        let settings = Settings::default();
+        let snap = Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: "Ready".into(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = VecDeque::new();
+        let history_stats = HistoryStatsView::default();
+        let model_status = ModelStatusSnapshot::default();
+        let update_status = UpdateSnapshot::default();
+        let file_import = FileImportSnapshot::default();
+        let stores = test_stores();
+        let tour_registry = crate::tour::TourRegistry::new();
+
+        let today = crate::storage::local_today_ymd();
+        let today_iso = format!("{:04}-{:02}-{:02}", today.0, today.1, today.2);
+        let mut task_store = TaskStore::default();
+        let overdue_id = task_store
+            .add_task_at(
+                "Submit quarterly compliance filing with full attachments",
+                TaskPriority::High,
+                Some("2020-01-01".into()),
+                100,
+                today,
+            )
+            .unwrap()
+            .id;
+        let _today_id = task_store
+            .add_task_at("Call designer", TaskPriority::Normal, Some(today_iso), 101, today)
+            .unwrap()
+            .id;
+        let done_id = task_store
+            .add_task_at("Old overdue done", TaskPriority::Low, Some("2020-01-02".into()), 102, today)
+            .unwrap()
+            .id;
+        task_store.toggle_standalone(done_id, 103);
+        let unified = aggregate_tasks(&task_store, &[], &[]);
+
+        let mut tasks_ui = TasksUiState {
+            filter: TaskFilter::All,
+            editing_task_id: Some(overdue_id),
+            edit_text: "Submit quarterly compliance filing".into(),
+            edit_due: "2020-01-01".into(),
+            last_undo: Some(crate::ui::TasksUndoRecord::DeletedTask(
+                crate::tasks::StandaloneTask {
+                    id: 99,
+                    text: "Deleted task".into(),
+                    done: false,
+                    priority: TaskPriority::Normal,
+                    due_date: None,
+                    created_unix: 50,
+                    completed_unix: None,
+                },
+            )),
+            ..Default::default()
+        };
+
+        for width in [480.0_f32, 520.0_f32, 920.0_f32] {
+            let mut actions = Vec::new();
+            let view = UiView {
+                page: Page::Tasks,
+                settings: &settings,
+                snap: &snap,
+                levels: &levels,
+                history: &[],
+                history_stats: &history_stats,
+                favorites: &[],
+                vocab_suggestions: &[],
+                models: &[],
+                ollama_available: false,
+                mics: &[],
+                model_status: &model_status,
+                update_status: &update_status,
+                api_keys_present: (false, false, false),
+                elevenlabs_key_present: false,
+                hotkey_display: "Right Ctrl",
+                hotkey_parts: &[],
+                demo_recording: false,
+                demo_score_tooltip: false,
+                retained: &[],
+                clipboard_recovery: false,
+                assistant_reply: None,
+                assistant_speaking: false,
+                meeting_active: false,
+                file_import: &file_import,
+                toast: None,
+                time_secs: 1.0,
+                dictionary: &stores.dictionary,
+                folders: &stores.folders,
+                scratchpad: &stores.scratchpad,
+                tasks_store: &task_store,
+                unified_tasks: &unified,
+                transforms: &stores.transforms,
+                transform_run: &stores.transform_run,
+                style_profile: &stores.style_profile,
+                insights_report: &stores.insights_report,
+                voice_profile: &stores.voice_profile,
+                voice_profile_cache: &stores.voice_profile_cache,
+                meeting_templates: &stores.meeting_templates,
+                meeting_skills: &stores.meeting_skills,
+                meeting_qa: &stores.meeting_qa,
+                local_llm_status: &stores.local_llm_status,
+                installed_local_llm_ids: &stores.installed_local_llm_ids,
+                vibe_stats: &stores.vibe_stats,
+                active_call: None,
+                tour_registry: &tour_registry,
+                checklist: &stores.checklist,
+                mic_quiz: &stores.mic_quiz,
+                stacked_in_flight: 0,
+                deeplink_os_registered: false,
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 760.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_tasks(ui, &p, &view, &mut tasks_ui, &mut actions);
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    let s = t.galley.text().to_owned();
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    assert!(
+                        rect.max.x <= width + 2.0,
+                        "Tasks text '{s}' overflowed width={width}: max.x={}",
+                        rect.max.x
+                    );
+                    texts.push(s);
+                }
+            }
+            assert!(
+                texts.iter().any(|s| s.contains("Clear completed manual tasks (1)")),
+                "width={width}: expected Clear completed manual tasks (1)"
+            );
+            assert!(
+                texts.iter().any(|s| s == "Date or label"),
+                "width={width}: due field must admit text labels"
+            );
+            assert!(
+                texts.iter().any(|s| s == "Due today"),
+                "width={width}: expected Due today badge"
+            );
+            assert!(
+                texts.iter().any(|s| s == "Undo"),
+                "width={width}: expected Undo button in banner"
+            );
+            assert!(
+                texts.iter().any(|s| s == "Save"),
+                "width={width}: expected inline Save button"
+            );
+            assert!(
+                !texts.iter().any(|s| s.contains("Overdue · 2020-01-02")),
+                "width={width}: completed task must NOT show Overdue badge"
             );
         }
     }

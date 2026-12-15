@@ -17,7 +17,7 @@ mod theme {
 
     impl ThemeId {
         #[allow(non_upper_case_globals)]
-        pub const ClassicBlueprint: Self = Self(Cow::Borrowed("ClassicBlueprint"));
+        pub const AtelierObsidian: Self = Self(Cow::Borrowed("AtelierObsidian"));
     }
 
     /// Lossless transparent wrapper preserving any `LayoutId` string saved in `settings.json`.
@@ -34,25 +34,8 @@ mod theme {
 }
 
 #[allow(dead_code)]
-mod lantern_anim {
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum LanternStyle {
-        #[default]
-        WordPlotter,
-        LetterPlotter,
-        CadPlotter,
-        Lissajous,
-        Chladni,
-        Spirograph,
-        Lorenz,
-        Phyllotaxis,
-        Fourier,
-        ClassicRing,
-    }
-}
+#[path = "../lantern_style.rs"]
+mod lantern_style;
 
 mod diagnostics {
     pub fn error(_msg: &str) {}
@@ -76,17 +59,13 @@ mod cleanup {
     use std::sync::Arc;
     use std::time::Duration;
 
-    #[allow(dead_code)]
     pub enum ResolvedLocalEndpoint {
-        Ollama { url: String, model: String },
         DeterministicFallback { reason: String },
     }
 
-    pub fn resolve_local_endpoint(
-        _prefer_builtin: bool,
-        _ollama_url: &str,
-        _model_id: &str,
-        _idle_secs: u64,
+    pub fn resolve_local_endpoint_for_settings(
+        _s: &crate::storage::Settings,
+        _override_ollama_model: Option<&str>,
     ) -> ResolvedLocalEndpoint {
         ResolvedLocalEndpoint::DeterministicFallback {
             reason: "CLI runs in instant offline Tier-0 mode.".into(),
@@ -105,12 +84,8 @@ mod cleanup {
         _cancel: Option<&Arc<AtomicBool>>,
         _on_chunk: Option<&mut dyn FnMut(&str)>,
     ) -> Result<String, String> {
-        match resolved {
-            ResolvedLocalEndpoint::Ollama { .. } => {
-                Err("CLI runs in instant offline Tier-0 mode.".into())
-            }
-            ResolvedLocalEndpoint::DeterministicFallback { reason } => Err(reason.clone()),
-        }
+        let ResolvedLocalEndpoint::DeterministicFallback { reason } = resolved;
+        Err(reason.clone())
     }
 }
 
@@ -188,7 +163,7 @@ COMMANDS:
   dict list
   dict add [--wrong <spoken>] --right <replacement> [--case-sensitive]
   snippets list
-  snippets add --trigger <phrase> --expansion <text> [--category <cat>] [--format plain|markdown|rich_html]
+  snippets add --trigger <phrase> --expansion <text> [--category <cat>] [--format plain|markdown]
   transforms list
   transforms run <recipe_id> --text <text>
   mcp-config <claude|cursor|antigravity|vscode> [--exe <path/to/Draftr.exe>]";
@@ -248,6 +223,37 @@ fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, S
         .map_err(|_| format!("Flag '{flag}' expects a non-negative integer, got '{raw}'."))
 }
 
+fn flag_takes_subcommand_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--query"
+            | "--app"
+            | "--days"
+            | "--limit"
+            | "--folder"
+            | "--folder-id"
+            | "--id"
+            | "--status"
+            | "--source"
+            | "--priority"
+            | "--due"
+            | "--due-date"
+            | "--key"
+            | "--task-key"
+            | "--title"
+            | "--body"
+            | "--wrong"
+            | "--right"
+            | "--trigger"
+            | "--expansion"
+            | "--category"
+            | "--format"
+            | "--recipe"
+            | "--text"
+            | "--exe"
+    )
+}
+
 fn parse_cli(raw_args: &[String]) -> Result<ParsedCommand, String> {
     let mut global = GlobalOpts {
         json: false,
@@ -257,7 +263,18 @@ fn parse_cli(raw_args: &[String]) -> Result<ParsedCommand, String> {
     let mut rest: Vec<String> = Vec::with_capacity(raw_args.len());
     let mut i = 0usize;
     while i < raw_args.len() {
-        match raw_args[i].as_str() {
+        let arg = raw_args[i].as_str();
+        if flag_takes_subcommand_value(arg) {
+            rest.push(raw_args[i].clone());
+            if let Some(val) = raw_args.get(i + 1) {
+                rest.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match arg {
             "-h" | "--help" => {
                 return Ok(ParsedCommand {
                     global,
@@ -274,6 +291,9 @@ fn parse_cli(raw_args: &[String]) -> Result<ParsedCommand, String> {
             "--allow-writes" => global.allow_writes = true,
             "--data-dir" => {
                 let val = next_flag_value(raw_args, &mut i, "--data-dir")?;
+                if val.trim().is_empty() {
+                    return Err("Flag '--data-dir' cannot be empty.".into());
+                }
                 global.data_dir = Some(PathBuf::from(val));
             }
             other => rest.push(other.to_owned()),
@@ -647,7 +667,13 @@ fn parse_notes(args: &[String]) -> Result<ParsedAction, String> {
                 }
                 i += 1;
             }
-            if body.is_none() && !positional.is_empty() {
+            if !positional.is_empty() {
+                if body.is_some() {
+                    return Err(format!(
+                        "Unexpected extra argument '{}' for notes add (already received --body).",
+                        positional[0]
+                    ));
+                }
                 body = Some(positional.join(" "));
             }
             if title.as_deref().map(str::trim).unwrap_or("").is_empty()
@@ -731,16 +757,25 @@ fn parse_dict(args: &[String]) -> Result<ParsedAction, String> {
                 }
                 i += 1;
             }
-            if right.is_none() {
+            if !positional.is_empty() {
+                if right.is_some() {
+                    return Err(format!(
+                        "Unexpected extra argument '{}' for dict add.",
+                        positional[0]
+                    ));
+                }
                 match positional.as_slice() {
                     [only] => right = Some(only.clone()),
-                    [w, r] => {
-                        if wrong.is_none() {
-                            wrong = Some(w.clone());
-                        }
+                    [w, r] if wrong.is_none() => {
+                        wrong = Some(w.clone());
                         right = Some(r.clone());
                     }
-                    _ => {}
+                    _ => {
+                        return Err(format!(
+                            "Unexpected extra arguments for dict add: '{}'.",
+                            positional.join(" ")
+                        ));
+                    }
                 }
             }
             let right = right.ok_or_else(|| {
@@ -795,12 +830,19 @@ fn parse_snippets(args: &[String]) -> Result<ParsedAction, String> {
                 }
                 i += 1;
             }
-            if trigger.is_none() && expansion.is_none() && positional.len() == 2 {
-                trigger = Some(positional[0].clone());
-                expansion = Some(positional[1].clone());
+            if !positional.is_empty() {
+                if trigger.is_none() && expansion.is_none() && positional.len() == 2 {
+                    trigger = Some(positional[0].clone());
+                    expansion = Some(positional[1].clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected extra argument '{}' for snippets add.",
+                        positional[0]
+                    ));
+                }
             }
             let (Some(trigger), Some(expansion)) = (trigger, expansion) else {
-                return Err("Usage: draftr-cli snippets add --trigger <phrase> --expansion <text> [--category <cat>] [--format plain|markdown|rich_html]".into());
+                return Err("Usage: draftr-cli snippets add --trigger <phrase> --expansion <text> [--category <cat>] [--format plain|markdown]".into());
             };
             let mut map = serde_json::Map::new();
             map.insert("action".into(), Value::String("add_snippet".into()));
@@ -853,7 +895,13 @@ fn parse_transforms(args: &[String]) -> Result<ParsedAction, String> {
                 }
                 i += 1;
             }
-            if text.is_none() && !extra_text.is_empty() {
+            if !extra_text.is_empty() {
+                if text.is_some() {
+                    return Err(format!(
+                        "Unexpected extra argument '{}' for transforms run (already received --text).",
+                        extra_text[0]
+                    ));
+                }
                 text = Some(extra_text.join(" "));
             }
             let (Some(recipe_id), Some(text)) = (recipe_id, text) else {
@@ -939,13 +987,23 @@ fn format_human(tool_name: &str, val: &Value) -> String {
                 let ts = m["ts"].as_str().unwrap_or("");
                 let title = m["title"].as_str().unwrap_or("Untitled");
                 let open = m["open_action_items_count"].as_u64().unwrap_or(0);
-                out.push_str(&format!("#{id}  [{ts}]  {title}  ({open} open actions)\n"));
+                let incomplete_tag = if m["incomplete"].as_bool().unwrap_or(false) {
+                    " [Incomplete]"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("#{id}  [{ts}]  {title}{incomplete_tag}  ({open} open actions)\n"));
             }
             out.trim_end().to_owned()
         }
         "get_meeting" => {
+            let incomplete_tag = if val["incomplete"].as_bool().unwrap_or(false) {
+                " [Incomplete]"
+            } else {
+                ""
+            };
             let mut out = format!(
-                "#{} {} ({})\n",
+                "#{} {} ({}){incomplete_tag}\n",
                 val["id"].as_u64().unwrap_or(0),
                 val["title"].as_str().unwrap_or("Untitled"),
                 val["ts"].as_str().unwrap_or("")
@@ -969,7 +1027,23 @@ fn format_human(tool_name: &str, val: &Value) -> String {
             }
             out.trim_end().to_owned()
         }
-        "ask_meetings" => val["answer"].as_str().unwrap_or("").to_owned(),
+        "ask_meetings" => {
+            let answer = val["answer"].as_str().unwrap_or("").trim_end();
+            let notice = val["review_notice"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match notice {
+                Some(n) if !answer.contains(n) => {
+                    if answer.is_empty() {
+                        format!("Note: {n}")
+                    } else {
+                        format!("{answer}\n\nNote: {n}")
+                    }
+                }
+                _ => answer.to_owned(),
+            }
+        }
         "list_tasks" => {
             let rows = val["tasks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             if rows.is_empty() {
@@ -981,7 +1055,18 @@ fn format_human(tool_name: &str, val: &Value) -> String {
                 let key = t["key"].as_str().unwrap_or("");
                 let text = t["text"].as_str().unwrap_or("");
                 let src = t["source_label"].as_str().unwrap_or("");
-                out.push_str(&format!("- [{mark}] {key}  {text}  ({src})\n"));
+                let prio_tag = match t["priority"].as_str() {
+                    Some("high") => " [HIGH]",
+                    Some("low") => " [LOW]",
+                    _ => "",
+                };
+                let due_tag = t["due_date"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|d| format!(" [due: {d}]"))
+                    .unwrap_or_default();
+                out.push_str(&format!("- [{mark}] {key}{prio_tag}  {text}{due_tag}  ({src})\n"));
             }
             out.trim_end().to_owned()
         }
@@ -1009,17 +1094,29 @@ fn format_human(tool_name: &str, val: &Value) -> String {
                     let id = n["id"].as_u64().unwrap_or(0);
                     let pin = if n["pinned"].as_bool().unwrap_or(false) { "*" } else { " " };
                     let title = n["title"].as_str().unwrap_or("Untitled");
-                    out.push_str(&format!("{pin}#{id}  {title}\n"));
+                    let incomplete_tag = if n["incomplete"].as_bool().unwrap_or(false) {
+                        " [Incomplete]"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("{pin}#{id}  {title}{incomplete_tag}\n"));
                 }
                 out.trim_end().to_owned()
             }
-            Some("get") => format!(
-                "# {}\n\n{}",
-                val["title"].as_str().unwrap_or("Untitled"),
-                val["body"].as_str().unwrap_or("")
-            )
-            .trim_end()
-            .to_owned(),
+            Some("get") => {
+                let incomplete_tag = if val["incomplete"].as_bool().unwrap_or(false) {
+                    " [Incomplete]"
+                } else {
+                    ""
+                };
+                format!(
+                    "# {}{incomplete_tag}\n\n{}",
+                    val["title"].as_str().unwrap_or("Untitled"),
+                    val["body"].as_str().unwrap_or("")
+                )
+                .trim_end()
+                .to_owned()
+            }
             Some("add") => format!(
                 "Added Scratchpad note #{} — {}",
                 val["id"].as_u64().unwrap_or(0),
@@ -1130,11 +1227,11 @@ fn execute_cli(raw_args: &[String]) -> (i32, String, String) {
         }
         ParsedAction::Tool { name, args } => {
             let data_dir = parsed.global.data_dir.unwrap_or_else(storage::data_dir);
-            let notify_gui = data_dir == storage::data_dir();
+            let notify_gui = storage::normalized_paths_equal(&data_dir, &storage::data_dir());
             let ctx = AutomationContext {
                 data_dir,
                 allow_writes_override: parsed.global.allow_writes.then_some(true),
-                allow_local_llm: true,
+                allow_local_llm: false,
                 notify_gui,
                 caller_source: "cli".into(),
             };
@@ -1145,7 +1242,17 @@ fn execute_cli(raw_args: &[String]) -> (i32, String, String) {
                     } else {
                         format_human(name, &val)
                     };
-                    (0, format!("{out}\n"), String::new())
+                    let stderr_note = if !parsed.global.json {
+                        val.get("note")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|n| format!("Note: {n}\n"))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    (0, format!("{out}\n"), stderr_note)
                 }
                 Err(ToolError::InvalidParams(msg)) | Err(ToolError::UnknownTool(msg)) => {
                     (2, String::new(), format!("draftr-cli error: {msg}\n"))
@@ -1389,10 +1496,10 @@ mod cli_tests {
             "run",
             "make-concise",
             "--text",
-            "um basically ship this today",
+            "Um, we might ship this today if QA signs off.",
         ]));
         assert_eq!(code, 0);
-        assert_eq!(out.trim(), "Ship this today.");
+        assert_eq!(out.trim(), "We might ship this today if QA signs off.");
 
         // mcp-config works for all 4 clients and rejects unknown client with exit code 2.
         for client in ["claude", "cursor", "antigravity", "vscode"] {
@@ -1410,5 +1517,188 @@ mod cli_tests {
         assert_eq!(code, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasks_list_plain_text_shows_priority_and_due_date() {
+        let dir = temp_dir("tasks-plain");
+        let dir_s = dir.to_string_lossy().into_owned();
+        let (code, _, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "tasks",
+            "add",
+            "Ship v1.17",
+            "--priority",
+            "high",
+            "--due",
+            "2026-12-20",
+        ]));
+        assert_eq!(code, 0, "err: {err}");
+        let (code, out, err) = execute_cli(&sv(&["--data-dir", &dir_s, "tasks", "list"]));
+        assert_eq!(code, 0, "err: {err}");
+        assert!(out.contains("[HIGH]"), "expected [HIGH] in: {out}");
+        assert!(out.contains("[due: 2026-12-20]"), "expected [due: 2026-12-20] in: {out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_slice3_cli_parser_hardening_and_tier0_honesty() {
+        let dir = temp_dir("f13-s3-cli");
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        // 1. Empty --data-dir must fail with exit code 2 (never write to CWD).
+        let (code, _, _) = execute_cli(&sv(&["--data-dir", "", "tasks", "list"]));
+        assert_eq!(code, 2, "empty --data-dir must exit 2");
+
+        // 2. --help inside --body value must be treated as the body value, not global --help.
+        let (code, out, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "notes",
+            "add",
+            "--title",
+            "HelpFlagTest",
+            "--body",
+            "--help",
+        ]));
+        assert_eq!(code, 0, "notes add with --body --help must succeed: {err}");
+        assert!(
+            !out.contains("USAGE:"),
+            "--body --help was hijacked as global --help: {out}"
+        );
+
+        // 3. Extra trailing positional args must fail with exit code 2.
+        let (code, _, _) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "dict",
+            "add",
+            "--right",
+            "Draftr",
+            "stray_extra",
+        ]));
+        assert_eq!(code, 2, "dict add must reject stray extra positional args");
+
+        // 4. transforms run must run honest offline Tier-0 (no fake "Local AI failed" error, note on stderr).
+        let (code, out, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "transforms",
+            "run",
+            "prompt-engineer",
+            "--text",
+            "Draft text",
+        ]));
+        assert_eq!(code, 0);
+        assert_eq!(out.trim(), "Draft text");
+        assert!(
+            !err.contains("Local AI failed"),
+            "must not emit fake Local AI failed error: {err}"
+        );
+        assert!(
+            !err.trim().is_empty(),
+            "human mode must surface Tier-0 note to stderr when text is unchanged"
+        );
+
+        // 5. USAGE must not advertise removed rich_html format.
+        assert!(!USAGE.contains("rich_html"));
+
+        // 6. Alias value flags (--due-date, --key, --task-key) must not hijack their values as global flags.
+        let (code, out, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "tasks",
+            "toggle",
+            "--task-key",
+            "--help",
+        ]));
+        assert_eq!(code, 1, "unknown task-key '--help' should reach tasks toggle NotFound (exit 1), not print USAGE: out={out} err={err}");
+        assert!(err.contains("Task '--help' not found"), "expected task-not-found error, got: {err}");
+        assert!(!out.contains("USAGE:"), "--task-key --help was hijacked as global --help");
+
+        let (code, out, err) = execute_cli(&sv(&[
+            "--data-dir",
+            &dir_s,
+            "--allow-writes",
+            "tasks",
+            "add",
+            "Review",
+            "--due-date",
+            "--json",
+        ]));
+        assert_eq!(code, 0, "tasks add with --due-date --json must succeed as human output: out={out} err={err}");
+        assert!(out.contains("Added task manual:"), "expected human add confirmation, got: {out}");
+        assert!(!out.trim_start().starts_with('{'), "--due-date --json was hijacked as global --json");
+        let (list_code, list_out, _) = execute_cli(&sv(&["--data-dir", &dir_s, "--json", "tasks", "list"]));
+        assert_eq!(list_code, 0);
+        assert!(list_out.contains(r#""due_date": "--json""#) || list_out.contains(r#""due_date":"--json""#), "due_date value '--json' should be stored literally: {list_out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_human_output_surfaces_incomplete_tags_and_ask_review_notice() {
+        let meetings_list = format_human(
+            "list_meetings",
+            &json!({
+                "meetings": [
+                    {"id": 1, "ts": "2026-12-01 10:00", "title": "Partial Sync", "open_action_items_count": 2, "incomplete": true},
+                    {"id": 2, "ts": "2026-12-01 11:00", "title": "Full Sync", "open_action_items_count": 0, "incomplete": false}
+                ]
+            }),
+        );
+        assert!(meetings_list.contains("Partial Sync [Incomplete]"));
+        assert!(!meetings_list.contains("Full Sync [Incomplete]"));
+
+        let meeting_get = format_human(
+            "get_meeting",
+            &json!({"id": 1, "ts": "2026-12-01 10:00", "title": "Partial Sync", "incomplete": true, "summary": "Early summary"}),
+        );
+        assert!(meeting_get.starts_with("#1 Partial Sync (2026-12-01 10:00) [Incomplete]"));
+
+        let ask_llm = format_human(
+            "ask_meetings",
+            &json!({
+                "answer": "Ship Friday [02:05].",
+                "review_notice": "Includes an incomplete transcript canceled before finishing. Review before sharing."
+            }),
+        );
+        assert!(ask_llm.contains("Ship Friday [02:05]."));
+        assert!(ask_llm.contains("Note: Includes an incomplete transcript canceled before finishing. Review before sharing."));
+
+        // Extractive answer that already includes the review_notice must not duplicate it.
+        let notice = "Includes an incomplete transcript canceled before finishing. Review before sharing.";
+        let ask_extractive = format_human(
+            "ask_meetings",
+            &json!({
+                "answer": format!("Top matching moments:\n- [02:05] Ship Friday\n\nNote: {notice}"),
+                "review_notice": notice
+            }),
+        );
+        assert_eq!(ask_extractive.matches(notice).count(), 1);
+
+        let notes_list = format_human(
+            "scratchpad",
+            &json!({
+                "action": "list",
+                "notes": [
+                    {"id": 10, "pinned": false, "title": "Partial Import", "incomplete": true},
+                    {"id": 11, "pinned": true, "title": "Clean Note", "incomplete": false}
+                ]
+            }),
+        );
+        assert!(notes_list.contains("#10  Partial Import [Incomplete]"));
+        assert!(!notes_list.contains("Clean Note [Incomplete]"));
+
+        let note_get = format_human(
+            "scratchpad",
+            &json!({"action": "get", "id": 10, "title": "Partial Import", "incomplete": true, "body": "Opening lines"}),
+        );
+        assert!(note_get.starts_with("# Partial Import [Incomplete]"));
     }
 }

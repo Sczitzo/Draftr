@@ -12,6 +12,18 @@ const MAX_APPROVED_URL_BYTES: usize = 2_000;
 
 pub(crate) const APPROVED_GITHUB_PREFIX: &str = "https://github.com/Sczitzo/draftr/";
 const GITHUB_NEW_ISSUE_BASE: &str = "https://github.com/Sczitzo/draftr/issues/new";
+pub(crate) const APPROVED_FEEDBACK_ENDPOINT: &str =
+    "https://draftr-feedback.sczitzo.workers.dev/v1/feedback";
+pub(crate) const MAX_FEEDBACK_COMMENT_CHARS: usize = 2_000;
+pub(crate) const MAX_FEEDBACK_CONTACT_CHARS: usize = 160;
+const MAX_FEEDBACK_ERROR_BODY_BYTES: u64 = 4_096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FeedbackPayload {
+    pub comment: String,
+    pub version: String,
+    pub contact: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingCrashReport {
@@ -47,33 +59,57 @@ fn diag_log_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+const MAX_DIAG_READ_BYTES: u64 = 64 * 1024;
+
+fn read_bounded_diag_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if crate::project_context::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_DIAG_READ_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+const SECRET_TOKEN_REGEX_SOURCES: &[(&str, &str)] = &[
+    (
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)",
+        "[REDACTED PRIVATE KEY]",
+    ),
+    (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer [REDACTED]"),
+    (r"\bsk-(?:proj-|ant-|svcacct-|admin-|or-v1-)?[A-Za-z0-9_-]{8,}", "[REDACTED]"),
+    (r"\bsk_[A-Za-z0-9_-]{16,}", "[REDACTED]"),
+    (r"\bAIza[A-Za-z0-9_-]{12,}", "[REDACTED]"),
+    (r"\b(?:gh[pousr]|github_pat|glpat)_[A-Za-z0-9_-]{10,}", "[REDACTED]"),
+    (r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b", "[REDACTED]"),
+    (
+        r"(?i)\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]+@",
+        "[REDACTED_DB_URI]@",
+    ),
+    (r#"(?i)([?&](?:api[_-]?key|key|token|access_token)=)[^&\s"']+"#, "$1[REDACTED]"),
+    (r"(?i)\b(?:xi-api-key|x-api-key|x-goog-api-key)\s*[:=]\s*[^\s,;]+", "[REDACTED]"),
+];
+
 fn secret_patterns() -> &'static [(Regex, &'static str)] {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
-        vec![
-            (
-                Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}").expect("bearer regex"),
-                "Bearer [REDACTED]",
-            ),
-            (
-                Regex::new(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{8,}").expect("sk regex"),
-                "[REDACTED]",
-            ),
-            (
-                Regex::new(r"\bAIza[A-Za-z0-9_-]{12,}").expect("google key regex"),
-                "[REDACTED]",
-            ),
-            (
-                Regex::new(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{10,}")
-                    .expect("github token regex"),
-                "[REDACTED]",
-            ),
-            (
-                Regex::new(r"(?i)\b(?:xi-api-key|x-api-key|x-goog-api-key)\s*[:=]\s*[^\s,;]+")
-                    .expect("api header regex"),
-                "[REDACTED]",
-            ),
-        ]
+        let mut out: Vec<(Regex, &'static str)> = SECRET_TOKEN_REGEX_SOURCES
+            .iter()
+            .map(|&(src, repl)| (Regex::new(src).expect("secret regex"), repl))
+            .collect();
+        out.push((
+            Regex::new(r#"(?i)\b([A-Z]:[/\\]Users[/\\])[^/\\\s"'<>|]+"#)
+                .expect("mixed slash home regex"),
+            "$1<user>",
+        ));
+        out.push((
+            Regex::new(r#"(^|[\s"'=(])(?:\\\\|//)[^/\\\s"'<>|]+[/\\][^/\\\s"'<>|]+"#)
+                .expect("unc share regex"),
+            r"$1\\<host>\<share>",
+        ));
+        out
     })
 }
 
@@ -498,7 +534,7 @@ fn append_event_locked(profile: &Path, component: &str, event: &str) {
     let time = crate::storage::now_unix();
     let new_line = format!("[{time}] [{clean_comp}] {clean_event}");
 
-    let existing = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let existing = read_bounded_diag_file(&log_path).unwrap_or_default();
     let mut lines: Vec<String> = existing
         .lines()
         .map(str::trim)
@@ -526,7 +562,7 @@ pub(crate) fn read_recent_events(profile: &Path) -> Vec<String> {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let Ok(raw) = std::fs::read_to_string(profile.join("diagnostics-log.txt")) else {
+    let Some(raw) = read_bounded_diag_file(&profile.join("diagnostics-log.txt")) else {
         return Vec::new();
     };
     raw.lines()
@@ -537,7 +573,7 @@ pub(crate) fn read_recent_events(profile: &Path) -> Vec<String> {
 }
 
 pub(crate) fn read_latest_crash(profile: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(profile.join("last-crash.txt")).ok()?;
+    let raw = read_bounded_diag_file(&profile.join("last-crash.txt"))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -556,7 +592,7 @@ fn fnv1a_hex(bytes: &[u8]) -> String {
 
 /// Loads `last-crash.txt` only if its timestamp/fingerprint has not already been marked seen.
 pub(crate) fn load_unseen_crash(profile: &Path) -> Option<PendingCrashReport> {
-    let raw = std::fs::read_to_string(profile.join("last-crash.txt")).ok()?;
+    let raw = read_bounded_diag_file(&profile.join("last-crash.txt"))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -831,6 +867,181 @@ pub(crate) fn open_approved_github_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// Checks whether user-entered text looks like it contains an API key, auth token, or private key.
+/// Intentionally ignores ordinary local file paths so users can describe setup issues freely.
+pub(crate) fn contains_secret_token(text: &str) -> bool {
+    secret_patterns()[..SECRET_TOKEN_REGEX_SOURCES.len()]
+        .iter()
+        .any(|(re, _)| re.is_match(text))
+}
+
+fn clean_feedback_text(raw: &str, allow_newlines: bool) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if allow_newlines && (ch == '\n' || ch == '\t') {
+            out.push(ch);
+        } else if ch.is_control() {
+            if !allow_newlines {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
+}
+
+pub(crate) fn validate_feedback_payload(
+    comment_raw: &str,
+    version_raw: &str,
+    contact_raw: &str,
+) -> Result<FeedbackPayload, String> {
+    let comment = clean_feedback_text(comment_raw, true);
+    let comment_chars = comment.chars().count();
+    if comment_chars == 0 {
+        return Err("Write or dictate a quick comment before sending.".to_owned());
+    }
+    if comment_chars > MAX_FEEDBACK_COMMENT_CHARS {
+        return Err(format!(
+            "Comment must be {MAX_FEEDBACK_COMMENT_CHARS} characters or fewer (currently {comment_chars})."
+        ));
+    }
+
+    let contact = clean_feedback_text(contact_raw, false);
+    if contact.chars().count() > MAX_FEEDBACK_CONTACT_CHARS {
+        return Err(format!(
+            "Optional reply contact must be {MAX_FEEDBACK_CONTACT_CHARS} characters or fewer."
+        ));
+    }
+
+    if contains_secret_token(&comment) || contains_secret_token(&contact) {
+        return Err(
+            "Your note looks like it contains an API key or secret token. Remove secrets before sending."
+                .to_owned(),
+        );
+    }
+
+    let version: String = version_raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        .take(32)
+        .collect();
+    let version = if version.is_empty() {
+        "unknown".to_owned()
+    } else {
+        version
+    };
+
+    Ok(FeedbackPayload { comment, version, contact })
+}
+
+fn validate_feedback_endpoint(endpoint: &str) -> Result<(), String> {
+    if endpoint == APPROVED_FEEDBACK_ENDPOINT {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if endpoint.starts_with("http://127.0.0.1:") {
+        return Ok(());
+    }
+    Err("Only Draftr's approved feedback endpoint can be used.".to_owned())
+}
+
+pub(crate) fn submit_user_feedback(
+    payload: &FeedbackPayload,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    submit_user_feedback_to_url(APPROVED_FEEDBACK_ENDPOINT, payload, cancel, true)
+}
+
+pub(crate) fn submit_user_feedback_to_url(
+    endpoint: &str,
+    payload: &FeedbackPayload,
+    cancel: &std::sync::atomic::AtomicBool,
+    use_env_proxy: bool,
+) -> Result<(), String> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    validate_feedback_endpoint(endpoint)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("Stopped waiting — your comment is still here.".to_owned());
+    }
+
+    let mut builder = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(10))
+        .timeout(Duration::from_secs(12));
+    if use_env_proxy {
+        builder = builder.try_proxy_from_env(true);
+    }
+    let agent = builder.build();
+
+    let body = serde_json::json!({
+        "comment": payload.comment,
+        "version": payload.version,
+        "contact": payload.contact,
+    });
+    let ua = format!("draftr/{}", payload.version);
+
+    let res = agent
+        .post(endpoint)
+        .set("Accept", "application/json")
+        .set("X-Draftr-Client", "desktop-v1")
+        .set("User-Agent", &ua)
+        .send_json(body);
+
+    if cancel.load(Ordering::Acquire) {
+        return Err("Stopped waiting — your comment is still here.".to_owned());
+    }
+
+    match res {
+        Ok(resp) => {
+            if (200..=299).contains(&resp.status()) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Feedback service returned HTTP {} — your comment is still here.",
+                    resp.status()
+                ))
+            }
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let mut raw = Vec::new();
+            let _ = resp
+                .into_reader()
+                .take(MAX_FEEDBACK_ERROR_BODY_BYTES)
+                .read_to_end(&mut raw);
+            let server_msg = serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+                .map(|s| sanitize_single_line(&s, 200))
+                .filter(|s| !s.is_empty());
+            if let Some(msg) = server_msg {
+                return Err(msg);
+            }
+            match code {
+                429 => Err(
+                    "Too many comments sent recently. Please wait a few minutes and try again."
+                        .to_owned(),
+                ),
+                400 | 413 => {
+                    Err("Comment could not be accepted. Please shorten or edit it and try again.".to_owned())
+                }
+                _ => Err(format!(
+                    "Feedback service returned HTTP {code}. Please try again — your comment is still here."
+                )),
+            }
+        }
+        Err(ureq::Error::Transport(_)) => Err(
+            "Could not reach the feedback service. Check your internet connection — your comment is still here."
+                .to_owned(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +1188,183 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_redacts_modern_secrets_mixed_slashes_unc_and_caps_reads() {
+        let sample = concat!(
+            "eleven=sk_1234567890abcdef1234567890 ",
+            "url=https://generativelanguage.googleapis.com/v1?key=AIzaSySecret1234567890&api_key=tok_abc987654 ",
+            "aws=AKIAIOSFODNN7EXAMPLE ",
+            "slack=xoxb-1234567890-abcdef ",
+            "db=postgres://admin:supersecret@db.internal:5432/prod ",
+            "pem=-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBg\n-----END PRIVATE KEY----- ",
+            "mixed=C:\\Users/Alice/AppData/Draftr ",
+            "unc=\\\\fileserver\\private\\notes.txt"
+        );
+        let scrubbed = sanitize_diagnostic_text(sample);
+        for forbidden in [
+            "sk_1234567890abcdef1234567890",
+            "AIzaSySecret1234567890",
+            "tok_abc987654",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890-abcdef",
+            "supersecret",
+            "MIIEvAIBADANBg",
+            "Alice",
+            "fileserver",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "sanitize_diagnostic_text leaked {forbidden:?} in: {scrubbed}"
+            );
+        }
+
+        // Bounded read cap (64 KB) on diagnostics-log.txt & last-crash.txt.
+        let dir = std::env::temp_dir().join(format!("draftr-f12-s1-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = format!("{}END_MARKER", "A".repeat(80 * 1024));
+        std::fs::write(dir.join("last-crash.txt"), &big).unwrap();
+        let crash = read_latest_crash(&dir).expect("should read capped prefix");
+        assert!(crash.len() <= 64 * 1024 + 64, "crash len exceeded 64KB cap: {}", crash.len());
+        assert!(!crash.contains("END_MARKER"), "bytes past 64KB cap should not be read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feedback_submission_validates_bounds_rejects_secrets_and_posts_once() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. Endpoint pinning, bounds & secret validation
+        assert_eq!(
+            APPROVED_FEEDBACK_ENDPOINT,
+            "https://draftr-feedback.sczitzo.workers.dev/v1/feedback"
+        );
+        assert!(validate_feedback_payload("   \n\t ", "1.23.1", "").is_err());
+        let too_long = "é".repeat(MAX_FEEDBACK_COMMENT_CHARS + 1);
+        assert!(validate_feedback_payload(&too_long, "1.23.1", "").is_err());
+        let max_ok = "é".repeat(MAX_FEEDBACK_COMMENT_CHARS);
+        let ok_payload = validate_feedback_payload(&max_ok, "1.23.1", "cam@example.com")
+            .expect("2000 Unicode chars should be accepted");
+        assert_eq!(ok_payload.comment.chars().count(), MAX_FEEDBACK_COMMENT_CHARS);
+        assert_eq!(ok_payload.contact, "cam@example.com");
+
+        let long_contact = "a".repeat(MAX_FEEDBACK_CONTACT_CHARS + 1);
+        assert!(validate_feedback_payload("Nice app", "1.23.1", &long_contact).is_err());
+
+        for secret_note in [
+            "my key is sk-proj-1234567890abcdef",
+            "google key AIzaSyA123456789012345",
+            "token ghp_1234567890abcdef",
+            "-----BEGIN PRIVATE KEY-----\nabc",
+        ] {
+            let err = validate_feedback_payload(secret_note, "1.23.1", "").unwrap_err();
+            assert!(
+                err.to_ascii_lowercase().contains("secret")
+                    || err.to_ascii_lowercase().contains("api key"),
+                "expected secret warning, got {err}"
+            );
+        }
+
+        // Normal Windows paths and prose must NOT be falsely rejected as secrets.
+        assert!(
+            validate_feedback_payload(
+                "Installed Draftr in C:\\Users\\Cam\\Apps and dictation works great!",
+                "1.23.1",
+                "",
+            )
+            .is_ok()
+        );
+
+        // 2. Disallowed endpoint URL must be rejected before connecting.
+        let valid = validate_feedback_payload("Love the floating pill", "1.23.1", "@cam").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            submit_user_feedback_to_url("https://evil.example/v1/feedback", &valid, &cancel, false)
+                .is_err()
+        );
+
+        // 3. Mock 127.0.0.1 server verifying exact POST payload, header, 201 OK, 429 single-shot (0 retries), and pre-cancel.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for (idx, stream) in listener.incoming().take(2).enumerate() {
+                let mut stream = stream.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none() {
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdr = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                                    let cl = hdr
+                                        .lines()
+                                        .find_map(|l| l.strip_prefix("content-length:"))
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                        .unwrap_or(0);
+                                    expected_total = Some(pos + 4 + cl);
+                                }
+                            }
+                            if expected_total.is_some_and(|need| raw.len() >= need) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                captured.push(String::from_utf8_lossy(&raw).into_owned());
+                if idx == 0 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                } else {
+                    let body = b"{\"ok\":false,\"error\":\"Please wait a few minutes.\"}";
+                    let header = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+            captured
+        });
+
+        let url = format!("http://{addr}/v1/feedback");
+        // Pre-canceled must not hit the server at all.
+        let precanceled = AtomicBool::new(true);
+        assert!(submit_user_feedback_to_url(&url, &valid, &precanceled, false).is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 201 Created succeeds.
+        assert!(submit_user_feedback_to_url(&url, &valid, &cancel, false).is_ok());
+
+        // 429 surfaces server error and never retries.
+        let err_429 = submit_user_feedback_to_url(&url, &valid, &cancel, false).unwrap_err();
+        assert!(err_429.contains("Please wait a few minutes."), "got {err_429}");
+
+        let captured = server.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let first_req = &captured[0];
+        assert!(first_req.starts_with("POST /v1/feedback "));
+        assert!(first_req.to_ascii_lowercase().contains("x-draftr-client: desktop-v1"));
+        assert!(first_req.contains("\"comment\":\"Love the floating pill\""));
+        assert!(first_req.contains("\"version\":\"1.23.1\""));
+        assert!(first_req.contains("\"contact\":\"@cam\""));
     }
 }

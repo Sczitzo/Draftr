@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Milestone word thresholds for Voice Profile progress tracking.
 pub const VOICE_MILESTONES: [u64; 5] = [500, 2_000, 5_000, 10_000, 25_000];
-const CACHE_FILENAME: &str = "voice-profile-cache.json";
+pub(crate) const CACHE_FILENAME: &str = "voice-profile-cache.json";
 
 /// Ten deterministic voice personas derived from speaking rhythm, app context,
 /// utterance structure, and edit patterns.
@@ -167,7 +167,7 @@ fn is_stopword(word: &str) -> bool {
     formatting::is_english_stopword(word) || formatting::is_vocal_filler_word(word)
 }
 
-fn is_content_token(word: &str) -> bool {
+pub(crate) fn is_content_token(word: &str) -> bool {
     word.chars().count() >= 2
         && word.chars().any(char::is_alphabetic)
         && !is_stopword(word)
@@ -257,9 +257,32 @@ fn extract_diff_corrections(raw: &str, cleaned: &str) -> Vec<String> {
 
 /// Compute a deterministic [`VoiceProfile`] over `entries` plus optional `(wrong, right, hits)`
 /// dictionary correction tuples.
+#[cfg(test)]
 pub fn compute_voice_profile(
     entries: &[HistoryEntry],
     dictionary_pairs: &[(String, String, u32)],
+) -> VoiceProfile {
+    compute_voice_profile_with_cutoff(entries, dictionary_pairs, None)
+}
+
+/// Compute a deterministic [`VoiceProfile`] up to `now_when` / `now_unix`, skipping entries
+/// dated in the future relative to the caller's clock (matching `compute_insights_with_options`).
+pub fn compute_voice_profile_at(
+    entries: &[HistoryEntry],
+    dictionary_pairs: &[(String, String, u32)],
+    now_when: &str,
+    now_unix: u64,
+) -> VoiceProfile {
+    let today_days = parse_local_stamp(now_when, now_unix)
+        .map(|s| s.days_since_epoch)
+        .or_else(|| (now_unix > 0).then(|| (now_unix / 86_400) as i64));
+    compute_voice_profile_with_cutoff(entries, dictionary_pairs, today_days)
+}
+
+fn compute_voice_profile_with_cutoff(
+    entries: &[HistoryEntry],
+    dictionary_pairs: &[(String, String, u32)],
+    max_day: Option<i64>,
 ) -> VoiceProfile {
     let mut total_words: u64 = 0;
     let mut total_dictations: u64 = 0;
@@ -281,14 +304,23 @@ pub fn compute_voice_profile(
     let mut corrected_freq: HashMap<String, u32> = HashMap::new();
 
     for entry in entries {
+        let stamp = parse_local_stamp(&entry.when, entry.unix);
+        if let (Some(max_d), Some(st)) = (max_day, stamp) {
+            if st.days_since_epoch > max_d {
+                continue;
+            }
+        }
         if entry.kind == "command" {
             total_commands = total_commands.saturating_add(1);
+            continue;
+        }
+        if entry.is_non_dictation() {
             continue;
         }
 
         let text = entry.text().trim();
         let tokens = normalized_words(text);
-        let word_count = tokens.len() as u64;
+        let word_count = text.split_whitespace().count() as u64;
 
         total_dictations = total_dictations.saturating_add(1);
         total_words = total_words.saturating_add(word_count);
@@ -309,7 +341,7 @@ pub fn compute_voice_profile(
         }
 
         // Time rhythm histograms
-        if let Some(st) = parse_local_stamp(&entry.when, entry.unix) {
+        if let Some(st) = stamp {
             hourly_histogram[usize::from(st.hour)] =
                 hourly_histogram[usize::from(st.hour)].saturating_add(1);
             weekday_histogram[usize::from(st.weekday)] =
@@ -339,22 +371,11 @@ pub fn compute_voice_profile(
             }
         }
 
-        for win in tokens.windows(2) {
-            if is_content_token(&win[0]) && is_content_token(&win[1]) && win[0] != win[1] {
-                let phrase = format!("{} {}", win[0], win[1]);
-                *bigram_freq.entry(phrase).or_insert(0) += 1;
-            }
-        }
-        for win in tokens.windows(3) {
-            if is_content_token(&win[0])
-                && is_content_token(&win[2])
-                && win[1].chars().any(char::is_alphabetic)
-                && !(win[0] == win[1] && win[1] == win[2])
-            {
-                let phrase = format!("{} {} {}", win[0], win[1], win[2]);
-                *trigram_freq.entry(phrase).or_insert(0) += 1;
-            }
-        }
+        crate::insights::for_each_content_ngram(
+            &tokens,
+            |phrase| *bigram_freq.entry(phrase).or_insert(0) += 1,
+            |phrase| *trigram_freq.entry(phrase).or_insert(0) += 1,
+        );
 
         // Raw-vs-cleaned corrections
         let est = estimate_entry_corrections(&entry.raw, &entry.cleaned);
@@ -678,7 +699,6 @@ impl Default for VoiceProfileCache {
 impl VoiceProfileCache {
     /// Returns true if the cache has a non-empty blurb and still matches the current
     /// archetype without major word-count drift (`< 500` new words and `< 7` days old).
-    #[cfg(test)]
     pub fn is_fresh_for(&self, profile: &VoiceProfile, now_unix: u64) -> bool {
         if self.narrative.trim().is_empty() {
             return false;
@@ -697,6 +717,7 @@ pub fn load_cache() -> VoiceProfileCache {
 }
 
 pub fn save_cache(cache: &VoiceProfileCache) -> std::io::Result<()> {
+    let _lock = storage::DataWriteLock::acquire().map_err(std::io::Error::other)?;
     save_cache_to(&storage::data_dir().join(CACHE_FILENAME), cache)
 }
 

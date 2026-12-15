@@ -584,6 +584,29 @@ pub fn set_lantern_capture_exclusion(win_ptr: usize, exclude: bool) {
     });
 }
 
+pub fn is_primary_mouse_down() -> bool {
+    autoreleasepool(|_| unsafe {
+        let mask: usize = msg_send![class!(NSEvent), pressedMouseButtons];
+        (mask & 1) != 0
+    })
+}
+
+/// Resolves the Quartz `CGWindowID` (`NSWindow.windowNumber`) from a raw AppKit `NSView*`.
+pub fn window_number_from_ns_view(ns_view: *mut c_void) -> isize {
+    if ns_view.is_null() {
+        return 0;
+    }
+    autoreleasepool(|_| unsafe {
+        let view = ns_view.cast::<AnyObject>();
+        let win: *mut AnyObject = msg_send![view, window];
+        if win.is_null() {
+            return 0;
+        }
+        let num: isize = msg_send![win, windowNumber];
+        num.max(0)
+    })
+}
+
 pub fn position_and_show_lantern_window(
     info: &LanternWindowInfo,
     target_left: f32,
