@@ -3,16 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Draftr FAQ: System Requirements, Offline Speech, SmartScreen &amp; Comparisons</title>
-  <meta name="description" content="Verified answers for Draftr v1.23.1 on Windows 10 and 11: CPU/GPU requirements, Windows SmartScreen, offline Parakeet &amp; Whisper speech, local AI cleanup, privacy, CLI/MCP, and open-source comparisons.">
+  <title>Draftr FAQ: System Requirements, Offline Speech, SmartScreen, MCP and Comparisons</title>
+  <meta name="description" content="Verified answers for Draftr v1.23.1 on Windows 10 and 11: CPU/GPU requirements, Windows SmartScreen, offline Parakeet and Whisper speech, local AI cleanup, privacy, CLI/MCP, and open-source comparisons.">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <link rel="canonical" href="https://sczitzo.github.io/Draftr/faq.html">
   <link rel="icon" type="image/png" href="favicon.png">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Draftr">
-  <meta property="og:title" content="Draftr FAQ: System Requirements, Offline Speech, SmartScreen &amp; Comparisons">
-  <meta property="og:description" content="Verified answers for Draftr v1.23.1 on Windows 10 and 11: hardware specs, Vulkan GPU &amp; CPU fallback, Windows SmartScreen, portable tray behavior, CLI/MCP, and open-source comparisons.">
+  <meta property="og:title" content="Draftr FAQ: System Requirements, Offline Speech, SmartScreen, MCP and Comparisons">
+  <meta property="og:description" content="Verified answers for Draftr v1.23.1 on Windows 10 and 11: hardware specs, Vulkan GPU and CPU fallback, Windows SmartScreen, portable tray behavior, CLI/MCP, and open-source comparisons.">
   <meta property="og:url" content="https://sczitzo.github.io/Draftr/faq.html">
   <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
   <meta property="og:image:width" content="1280">
@@ -20,13 +20,9 @@
   <meta property="og:image:alt" content="Draftr v1.23.1 offline voice dictation and meeting notes for Windows">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Draftr FAQ: System Requirements, Offline Speech, SmartScreen &amp; Comparisons">
-  <meta name="twitter:description" content="Verified answers for Draftr v1.23.1 on Windows 10 and 11: offline speech, local AI GPU fallback, SmartScreen, portable tray lifecycle, and comparisons.">
+  <meta name="twitter:title" content="Draftr FAQ: System Requirements, Offline Speech, SmartScreen, MCP and Comparisons">
+  <meta name="twitter:description" content="Verified answers for Draftr v1.23.1 on Windows 10 and 11: offline speech, local AI GPU fallback, SmartScreen, portable tray lifecycle, CLI/MCP, and comparisons.">
   <meta name="twitter:image" content="https://sczitzo.github.io/Draftr/og-card.png">
-
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700&family=Fira+Code:wght@400;600&display=swap" rel="stylesheet">
 
   <script type="application/ld+json">
   {
@@ -40,7 +36,7 @@
     "mainEntity": {
       "@type": "SoftwareApplication",
       "name": "Draftr",
-      "description": "Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, Ask Screen, and Prompt Lab for 64-bit Windows 10 and 11.",
+      "description": "Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, local MCP/CLI automation, Ask Screen, and Prompt Lab for 64-bit Windows 10 and 11.",
       "url": "https://sczitzo.github.io/Draftr/",
       "codeRepository": "https://github.com/Sczitzo/Draftr",
       "softwareVersion": "1.23.1",
@@ -59,1226 +55,646 @@
       "author": {
         "@type": "Person",
         "name": "Cam",
-        "url": "https://github.com/Sczitzo"
+        "url": "https://sczitzo.github.io/Draftr/about.html"
       }
     }
   }
   </script>
 
-  <style>
-    :root {
-      --background: #0f1115;
-      --surface: #171a21;
-      --text: #e7e9ee;
-      --muted: #9198a6;
-      --primary: #38bdf8;
-      --primary-hover: #0ea5e9;
-      --on-primary: #07131c;
-      --accent: #fbbf24;
-      --border: #262a33;
-      --rounded-base: 10px;
-    }
-
-    *, *::before, *::after {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
-
-    html {
-      scroll-behavior: smooth;
-      scroll-padding-top: 84px;
-    }
-
-    body {
-      font-family: 'Manrope', 'Segoe UI', system-ui, -apple-system, sans-serif;
-      background-color: var(--background);
-      color: var(--text);
-      line-height: 1.75;
-      font-size: 1rem;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    a {
-      color: var(--primary);
-      text-underline-offset: 3px;
-    }
-
-    a:hover {
-      color: #7dd3fc;
-    }
-
-    :focus-visible {
-      outline: 2px solid var(--primary);
-      outline-offset: 2px;
-    }
-
-    .skip-link {
-      position: absolute;
-      left: -9999px;
-      top: 12px;
-      z-index: 500;
-      padding: 0.5rem 1rem;
-      background: var(--primary);
-      color: var(--on-primary);
-      border-radius: 6px;
-      font-weight: 700;
-      text-decoration: none;
-    }
-
-    .skip-link:focus-visible {
-      left: 16px;
-    }
-
-    /* Header */
-    header {
-      background-color: var(--surface);
-      border-bottom: 1px solid var(--border);
-      position: sticky;
-      top: 0;
-      z-index: 100;
-    }
-
-    nav.top-nav {
-      max-width: 1200px;
-      margin: 0 auto;
-      padding: 1rem 2rem;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 1.5rem;
-      flex-wrap: wrap;
-    }
-
-    .logo {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      text-decoration: none;
-      color: var(--text);
-      flex-shrink: 0;
-    }
-
-    .logo img {
-      width: 32px;
-      height: 32px;
-      border-radius: 8px;
-      display: block;
-    }
-
-    .logo-title {
-      font-size: 1.5rem;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-    }
-
-    .nav-links {
-      display: flex;
-      gap: 1.5rem;
-      list-style: none;
-      flex-wrap: wrap;
-      align-items: center;
-    }
-
-    .nav-links a {
-      color: var(--text);
-      text-decoration: none;
-      position: relative;
-      font-size: 0.95rem;
-      transition: color 0.2s;
-    }
-
-    .nav-links a::after {
-      content: '';
-      position: absolute;
-      bottom: -3px;
-      left: 0;
-      width: 0;
-      height: 2px;
-      background-color: var(--primary);
-      transition: width 0.2s;
-    }
-
-    .nav-links a:hover,
-    .nav-links a[aria-current="page"] {
-      color: var(--primary);
-    }
-
-    .nav-links a:hover::after,
-    .nav-links a[aria-current="page"]::after {
-      width: 100%;
-    }
-
-    /* Hero */
-    .hero {
-      max-width: 1200px;
-      margin: 0 auto;
-      padding: 4rem 2rem 1.5rem;
-      text-align: center;
-    }
-
-    .meta-eyebrow {
-      font-size: 0.85rem;
-      color: var(--muted);
-      margin-bottom: 0.85rem;
-    }
-
-    .meta-eyebrow strong {
-      color: var(--text);
-      font-weight: 600;
-    }
-
-    .hero h1 {
-      font-size: clamp(2.25rem, 5vw, 3.75rem);
-      font-weight: 700;
-      margin-bottom: 1.15rem;
-      line-height: 1.18;
-      letter-spacing: -0.02em;
-    }
-
-    .hero-description {
-      font-size: 1.2rem;
-      color: var(--muted);
-      margin: 0 auto 2rem;
-      max-width: 780px;
-    }
-
-    .hero-stats {
-      display: flex;
-      justify-content: center;
-      gap: 0.75rem;
-      margin-bottom: 1.75rem;
-      flex-wrap: wrap;
-    }
-
-    .stat-chip {
-      background-color: var(--surface);
-      border: 1px solid var(--border);
-      padding: 0.45rem 0.95rem;
-      border-radius: 20px;
-      font-family: 'Fira Code', 'Cascadia Mono', 'Consolas', monospace;
-      font-size: 0.85rem;
-      color: var(--primary);
-    }
-
-    .stat-chip.gold {
-      color: var(--accent);
-    }
-
-    .faq-controls {
-      max-width: 900px;
-      margin: 0 auto;
-      padding: 0.9rem 1.25rem;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--rounded-base);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 0.75rem 1.25rem;
-    }
-
-    .jump-links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.5rem 1rem;
-      font-size: 0.875rem;
-    }
-
-    .jump-links a {
-      color: var(--muted);
-      text-decoration: none;
-    }
-
-    .jump-links a:hover {
-      color: var(--primary);
-      text-decoration: underline;
-    }
-
-    .toggle-all-btn {
-      appearance: none;
-      background: transparent;
-      color: var(--primary);
-      border: 1px solid var(--primary);
-      border-radius: 6px;
-      padding: 0.4rem 0.95rem;
-      font-family: inherit;
-      font-size: 0.875rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background-color 0.2s, color 0.2s;
-      white-space: nowrap;
-    }
-
-    .toggle-all-btn:hover {
-      background-color: var(--primary);
-      color: var(--on-primary);
-    }
-
-    .toggle-all-btn[aria-expanded="true"] .label-expand,
-    .toggle-all-btn[aria-expanded="false"] .label-collapse {
-      display: none;
-    }
-
-    /* FAQ Section */
-    .faq-section {
-      max-width: 900px;
-      margin: 0 auto;
-      padding: 2.5rem 2rem 4rem;
-    }
-
-    .faq-category {
-      margin-bottom: 3rem;
-    }
-
-    .faq-category h2 {
-      font-size: 1.75rem;
-      font-weight: 700;
-      margin-bottom: 1.35rem;
-      color: var(--primary);
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 0.5rem;
-    }
-
-    details.faq-item {
-      background-color: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--rounded-base);
-      margin-bottom: 1rem;
-      overflow: hidden;
-    }
-
-    details.faq-item[open] {
-      border-color: rgba(56, 189, 248, 0.45);
-    }
-
-    details.faq-item > summary {
-      list-style: none;
-      padding: 1.15rem 1.25rem;
-      cursor: pointer;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 0.85rem;
-      font-size: 1.08rem;
-      font-weight: 600;
-      color: var(--text);
-      line-height: 1.45;
-      transition: background-color 0.2s;
-    }
-
-    details.faq-item > summary::-webkit-details-marker {
-      display: none;
-    }
-
-    details.faq-item > summary:hover {
-      background-color: rgba(56, 189, 248, 0.1);
-    }
-
-    .summary-label {
-      flex: 1;
-      min-width: 0;
-    }
-
-    .summary-actions {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.5rem;
-      flex-shrink: 0;
-    }
-
-    .anchor-link {
-      font-family: 'Fira Code', monospace;
-      font-size: 0.85rem;
-      color: var(--muted);
-      text-decoration: none;
-      padding: 0.1rem 0.4rem;
-      border-radius: 4px;
-    }
-
-    .anchor-link:hover {
-      color: var(--primary);
-      background: rgba(56, 189, 248, 0.15);
-    }
-
-    .faq-icon {
-      color: var(--primary);
-      flex-shrink: 0;
-      transition: transform 0.25s ease;
-    }
-
-    details.faq-item[open] > summary .faq-icon {
-      transform: rotate(180deg);
-    }
-
-    .faq-answer {
-      padding: 0.25rem 1.25rem 1.25rem;
-      border-top: 1px solid var(--border);
-      color: var(--muted);
-    }
-
-    .faq-answer p {
-      margin-top: 0.85rem;
-      line-height: 1.68;
-    }
-
-    .faq-answer p strong {
-      color: var(--text);
-    }
-
-    .faq-answer ul {
-      list-style-type: none;
-      padding-left: 0;
-      margin-top: 0.75rem;
-    }
-
-    .faq-answer ul li {
-      color: var(--muted);
-      margin-bottom: 0.55rem;
-      position: relative;
-      padding-left: 1.35rem;
-    }
-
-    .faq-answer ul li::before {
-      content: '▸';
-      position: absolute;
-      left: 0;
-      color: var(--primary);
-    }
-
-    .faq-answer ol {
-      margin-top: 0.75rem;
-      padding-left: 1.35rem;
-    }
-
-    .faq-answer ol li {
-      color: var(--muted);
-      margin-bottom: 0.5rem;
-    }
-
-    .faq-answer li strong {
-      color: var(--text);
-    }
-
-    .faq-answer code {
-      font-family: 'Fira Code', 'Cascadia Mono', 'Consolas', monospace;
-      background-color: var(--background);
-      color: var(--text);
-      padding: 0.15rem 0.4rem;
-      border-radius: 4px;
-      border: 1px solid var(--border);
-      font-size: 0.88em;
-    }
-
-    .faq-answer pre {
-      background-color: var(--background);
-      border: 1px solid var(--border);
-      padding: 1rem;
-      border-radius: var(--rounded-base);
-      overflow-x: auto;
-      margin-top: 0.85rem;
-    }
-
-    .faq-answer pre code {
-      background: none;
-      border: none;
-      padding: 0;
-    }
-
-    .benchmark-value {
-      font-family: 'Fira Code', 'Cascadia Mono', 'Consolas', monospace;
-      font-weight: 600;
-      color: var(--accent);
-      white-space: nowrap;
-    }
-
-    .table-wrap {
-      margin-top: 0.9rem;
-      overflow-x: auto;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--background);
-    }
-
-    .faq-answer table {
-      width: 100%;
-      border-collapse: collapse;
-      min-width: 520px;
-      font-size: 0.9rem;
-    }
-
-    .faq-answer th,
-    .faq-answer td {
-      padding: 0.7rem 0.85rem;
-      text-align: left;
-      border-bottom: 1px solid var(--border);
-      vertical-align: top;
-    }
-
-    .faq-answer th {
-      color: var(--primary);
-      font-weight: 600;
-      white-space: nowrap;
-    }
-
-    .faq-answer tr:last-child td {
-      border-bottom: none;
-    }
-
-    .table-caption {
-      margin-top: 0.65rem;
-      font-size: 0.85rem;
-      color: var(--muted);
-    }
-
-    .note-box {
-      margin-top: 0.9rem;
-      padding: 0.85rem 1rem;
-      background: var(--background);
-      border: 1px solid var(--border);
-      border-left: 3px solid var(--primary);
-      border-radius: 0 8px 8px 0;
-      font-size: 0.92rem;
-    }
-
-    /* Footer */
-    footer {
-      background-color: var(--surface);
-      border-top: 1px solid var(--border);
-      padding: 2rem;
-      margin-top: 2rem;
-    }
-
-    .footer-content {
-      max-width: 1200px;
-      margin: 0 auto;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 1rem 2rem;
-    }
-
-    .footer-meta {
-      color: var(--muted);
-      font-size: 0.9rem;
-    }
-
-    .footer-links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.75rem 1.25rem;
-      font-size: 0.9rem;
-    }
-
-    .footer-links a {
-      color: var(--primary);
-      text-decoration: none;
-    }
-
-    .footer-links a:hover {
-      text-decoration: underline;
-    }
-
-    @keyframes fadeIn {
-      from {
-        opacity: 0;
-        transform: translateY(16px);
-      }
-      to {
-        opacity: 1;
-        transform: translateY(0);
-      }
-    }
-
-    @media (prefers-reduced-motion: no-preference) {
-      .fade-in {
-        animation: fadeIn 0.4s ease-out both;
-      }
-
-      details.faq-item::details-content {
-        interpolate-size: allow-keywords;
-        overflow: clip;
-        contain: layout;
-        transition: block-size 0.25s ease, content-visibility 0.25s ease;
-        transition-behavior: allow-discrete;
-      }
-
-      details.faq-item:not([open])::details-content {
-        block-size: 0;
-      }
-    }
-
-    @media (max-width: 768px) {
-      nav.top-nav {
-        padding: 0.9rem 1.25rem;
-      }
-
-      .nav-links {
-        gap: 0.85rem 1.15rem;
-      }
-
-      .hero {
-        padding: 2.75rem 1.25rem 1rem;
-      }
-
-      .hero-description {
-        font-size: 1rem;
-      }
-
-      .faq-controls {
-        flex-direction: column;
-        align-items: stretch;
-        text-align: left;
-      }
-
-      .toggle-all-btn {
-        width: 100%;
-      }
-
-      .faq-section {
-        padding: 2rem 1.25rem 3rem;
-      }
-
-      .footer-content {
-        flex-direction: column;
-        text-align: center;
-      }
-
-      .footer-links {
-        justify-content: center;
-      }
-    }
-  </style>
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
 
-  <header>
-    <nav class="top-nav" aria-label="Primary">
-      <a href="./" class="logo">
-        <img src="images/draftr-icon.png" alt="" width="32" height="32">
-        <span class="logo-title">Draftr</span>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="./" class="brand-link" aria-label="Draftr home">
+        <img src="images/draftr-icon.png" alt="" width="30" height="30">
+        <span>Draft<span class="brand-accent">r</span></span>
       </a>
-      <ul class="nav-links">
-        <li><a href="./#features">Features</a></li>
-        <li><a href="./#benchmarks">Benchmarks</a></li>
-        <li><a href="./#windows-download-status">Download</a></li>
-        <li><a href="about.html">About</a></li>
-        <li><a href="faq.html" aria-current="page">FAQ</a></li>
-        <li><a href="https://github.com/Sczitzo/Draftr">GitHub</a></li>
-      </ul>
-    </nav>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="./#ai-memory">AI and MCP</a>
+        <a href="./#features">Workflows</a>
+        <a href="./#benchmarks">Benchmarks</a>
+        <a href="./#windows-download-status">Download</a>
+        <a href="about.html">About</a>
+        <a href="faq.html" aria-current="page">FAQ</a>
+        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
+      </nav>
+    </div>
   </header>
 
   <main id="main">
-    <section class="hero fade-in" aria-labelledby="page-title">
-      <p class="meta-eyebrow"><strong>Updated:</strong> December 14, 2026 · <strong>Release:</strong> Draftr v1.23.1 · <strong>Maintainer:</strong> <a href="about.html">Cam (@Sczitzo)</a></p>
-      <h1 id="page-title">Frequently Asked Questions</h1>
-      <p class="hero-description">Verified answers about Draftr for 64-bit Windows 10 and 11 — hardware requirements, GPU fallback, Windows SmartScreen, portable tray behavior, privacy, CLI/MCP, and open-source comparisons.</p>
+    <section class="hero" aria-labelledby="page-title">
+      <div class="container stack-md">
+        <h1 id="page-title">Frequently asked questions</h1>
+        <p class="lead">Verified answers for Draftr v1.23.1 on 64-bit Windows 10 and 11.</p>
+        <p class="hero-note">Updated December 14, 2026 by <a href="about.html">Cam (@Sczitzo)</a>. Covers hardware specs, SmartScreen, offline speech, bot-free meetings, local MCP and CLI tools, and comparisons.</p>
 
-      <div class="hero-stats" aria-label="Release highlights">
-        <span class="stat-chip">v1.23.1</span>
-        <span class="stat-chip">MIT License</span>
-        <span class="stat-chip">100% Pure Rust</span>
-        <span class="stat-chip">Windows 10/11 x64</span>
-        <span class="stat-chip gold">363 ms live CPU median</span>
-        <span class="stat-chip">0 MB idle GPU</span>
-      </div>
-
-      <div class="faq-controls">
-        <nav class="jump-links" aria-label="FAQ sections">
-          <a href="#getting-started">Getting Started</a>
-          <a href="#features">Features</a>
-          <a href="#performance">Performance</a>
-          <a href="#privacy-security">Privacy &amp; SmartScreen</a>
-          <a href="#technical">CLI, MCP &amp; Architecture</a>
-          <a href="#support-license">Support &amp; License</a>
-        </nav>
-        <button type="button" class="toggle-all-btn" id="toggle-all-faq" aria-expanded="false">
-          <span class="label-expand">Expand all</span>
-          <span class="label-collapse">Collapse all</span>
-        </button>
+        <div class="faq-controls">
+          <nav class="jump-links" aria-label="FAQ sections">
+            <a href="#getting-started">Getting started</a>
+            <a href="#features">Features</a>
+            <a href="#performance">Performance</a>
+            <a href="#privacy-security">Privacy and SmartScreen</a>
+            <a href="#technical">CLI, MCP, and architecture</a>
+            <a href="#support-license">Support and license</a>
+          </nav>
+          <button type="button" class="toggle-all-btn" id="toggle-all-faq" aria-expanded="false">
+            <span class="label-expand">Expand all</span>
+            <span class="label-collapse">Collapse all</span>
+          </button>
+        </div>
       </div>
     </section>
 
-    <div class="faq-section fade-in" id="faq-accordion-root">
-      <section class="faq-category" id="getting-started" aria-labelledby="cat-getting-started">
-        <h2 id="cat-getting-started">Getting Started &amp; Hardware</h2>
+    <div class="section-space" id="faq-accordion-root">
+      <div class="container">
+        <section class="faq-category" id="getting-started" aria-labelledby="cat-getting-started">
+          <h2 id="cat-getting-started">Getting started and hardware</h2>
 
-        <details class="faq-item" id="what-is-draftr" open>
-          <summary>
-            <span class="summary-label">What is Draftr?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#what-is-draftr" aria-label="Link to What is Draftr">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Draftr is a free, MIT-licensed 64-bit Windows 10 and 11 app for offline voice typing, local audio file transcription, and bot-free meeting notes.</strong></p>
-            <p>Its pure-Rust native interface bundles an offline English speech model (<code>Parakeet 0.6B</code>) that runs on your CPU immediately with no account, subscription, dedicated GPU, Python, or Node.js. Optional local AI cleanup, Prompt Lab, Rewrite text, Command Mode, and Ask Screen are available when you add a local model or your own cloud API key.</p>
-          </div>
-        </details>
-
-        <details class="faq-item" id="system-requirements">
-          <summary>
-            <span class="summary-label">What CPU, RAM, and disk space does Draftr need?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#system-requirements" aria-label="Link to CPU, RAM, and disk requirements">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Offline English dictation requires 64-bit Windows 10 or 11 (x64), a microphone, ~458–486 MiB of RAM for Draftr, and 2 GB of free disk space for the download and extraction.</strong></p>
-            <ul>
-              <li><strong>CPU &amp; memory (English speech):</strong> Bundled <code>Parakeet 0.6B</code> runs on CPU across up to 8 threads with <strong>0 MB GPU VRAM</strong> and <strong>458.1–485.9 MiB</strong> measured private memory across the desktop app and isolated speech worker. <strong>8 GB+ system RAM</strong> is recommended for comfortable Windows and browser multitasking. Latency on older 4-core laptops has not been benchmarked.</li>
-              <li><strong>Disk space:</strong> Allow <strong>2 GB free</strong> on the same drive to keep the <code>729 MB</code> ZIP and extract all <code>25 files</code> (<code>819.1 MB</code> extracted: <code>731.4 MB</code> English speech model, <code>27.2 MB</code> <code>Draftr.exe</code>, <code>3.7 MB</code> <code>draftr-cli.exe</code>, and <code>56.8 MB</code> runtime/docs).</li>
-              <li><strong>Building from source:</strong> Rust MSVC toolchain (<code>stable-x86_64-pc-windows-msvc</code>) and the Windows 10/11 SDK.</li>
-            </ul>
-          </div>
-        </details>
-
-        <details class="faq-item" id="gpu-requirements">
-          <summary>
-            <span class="summary-label">Do I need a GPU? How does Built-in AI behave on 4 GB GPUs or integrated graphics?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#gpu-requirements" aria-label="Link to GPU requirements and CPU fallback">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>No GPU is needed for offline speech recognition; optional Built-in AI cleanup starts at ~1.5 GB VRAM (fitting 4 GB GPUs) and falls back automatically to CPU and deterministic cleanup if Vulkan cannot run.</strong></p>
-            <ul>
-              <li><strong>Fast default (4 GB GPU friendly):</strong> <strong>Qwen 2.5 1.5B Instruct (Q4_K_M)</strong> — <code>986 MB</code> download, <code>~1.5 GB</code> VRAM.</li>
-              <li><strong>Balanced (6–8 GB+ GPUs):</strong> <strong>Qwen 3 4B (Q4_K_M)</strong> — <code>2.5 GB</code> download, <code>~3.3 GB</code> VRAM.</li>
-              <li><strong>Heavy (8 GB+ GPUs):</strong> <strong>Qwen 2.5 7B Instruct (Q4_K_M)</strong> — <code>4.7 GB</code> download, <code>~5.4 GB</code> VRAM.</li>
-              <li><strong>Automatic fallback &amp; zero idle VRAM:</strong> Built-in <code>llama-server.exe</code> loads on demand (<code>0 MB</code> startup VRAM), unloads back to <code>0 MB</code> after 3 minutes idle or when a fullscreen 3D game launches, retries automatically on CPU (<code>--n-gpu-layers 0</code>) if Vulkan fails, and enforces a <strong>15-second live dictation timeout</strong> falling back to instant deterministic filler and self-correction cleanup so dictation never hangs.</li>
-            </ul>
-          </div>
-        </details>
-
-        <details class="faq-item" id="install-and-updates">
-          <summary>
-            <span class="summary-label">How do I install and update Draftr?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#install-and-updates" aria-label="Link to installation and updates">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Download the v1.23.1 Windows ZIP (729 MB), verify its SHA-256 checksum, extract all 25 files, and open <code>Draftr.exe</code>.</strong></p>
-            <ol>
-              <li>Download <code>Draftr-v1.23.1-windows-x64.zip</code> from the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">GitHub Releases page</a>.</li>
-              <li>Compare its <code>SHA-256</code> hash with the checksum listed on that release page.</li>
-              <li>Extract the full ZIP folder (do not run <code>Draftr.exe</code> from inside a compressed archive; it needs the model and runtime alongside it).</li>
-              <li>Open <code>Draftr.exe</code>. Future normal in-app updates download only the updated executables (<code>~30 MB</code>), verify <code>SHA-256</code> + <code>Ed25519</code> signatures, and reuse your existing <code>731.4 MB</code> speech model.</li>
-            </ol>
-          </div>
-        </details>
-
-        <details class="faq-item" id="portable-tray-shortcuts">
-          <summary>
-            <span class="summary-label">Is Draftr portable? Does it minimize to the tray, launch at startup, or conflict with Right Ctrl?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#portable-tray-shortcuts" aria-label="Link to portable lifecycle, tray, startup, and Right Ctrl">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Draftr runs portably from its extracted folder, hides to the system tray when closed, never writes silent startup registry keys, and lets you rebind <code>Right Ctrl</code> in two clicks.</strong></p>
-            <ul>
-              <li><strong>Portable binaries + user profile split:</strong> Executables and the bundled English speech model live in your extracted folder, while settings, history, dictionary, notes, and optional downloaded models stay in <code>%APPDATA%\Draftr</code> (and runtimes in <code>%LOCALAPPDATA%\Draftr\runtimes</code>).</li>
-              <li><strong>System tray &amp; Windows startup:</strong> Clicking the window close button (<code>×</code>) hides Draftr to the system tray; right-click the tray icon and choose <strong>Quit</strong> to exit completely. Enable <strong>Start minimized to tray</strong> in <strong>Settings → General</strong>. Draftr never writes silent Windows startup entries—to launch at login, drop a shortcut to <code>Draftr.exe</code> into Windows <code>shell:startup</code>.</li>
-              <li><strong><code>Right Ctrl</code> &amp; VirtualBox/VMware:</strong> Default <code>Right Ctrl</code> uses a non-blocking key observer that immediately cancels recording if you press another key combo (like <code>Ctrl+C</code>). If VirtualBox, VMware, or your terminal uses <code>Right Ctrl</code>, rebind dictation in <strong>Settings → General</strong> to a chord (e.g., <code>Ctrl + Left</code>), mouse button, or Xbox-compatible controller.</li>
-            </ul>
-          </div>
-        </details>
-      </section>
-
-      <section class="faq-category" id="features" aria-labelledby="cat-features">
-        <h2 id="cat-features">Features &amp; Workflows</h2>
-
-        <details class="faq-item" id="languages">
-          <summary>
-            <span class="summary-label">What languages does Draftr support?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#languages" aria-label="Link to supported languages">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>English works offline out of the box with bundled <code>Parakeet 0.6B</code>, and 99+ additional languages are supported via optional in-app Whisper downloads.</strong></p>
-            <p>Open <strong>Settings → Voice &amp; AI</strong> to download a multilingual Whisper model (such as <code>Whisper Large v3 Turbo Q5_0</code>, <code>574 MB</code>) before going offline. Multilingual Whisper models run on CPU and are slower than the bundled English Parakeet engine.</p>
-          </div>
-        </details>
-
-        <details class="faq-item" id="ai-cleanup">
-          <summary>
-            <span class="summary-label">How does AI cleanup work, and is an LLM included in the initial ZIP?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#ai-cleanup" aria-label="Link to AI cleanup and model downloads">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>No LLM is bundled in the 729 MB ZIP—deterministic cleanup works out of the box, and optional local AI models download in one click inside Settings → Voice &amp; AI.</strong></p>
-            <ul>
-              <li><strong>Out-of-the-box local rules:</strong> Instant dictionary replacements, voice snippets, filler stripping, and conservative spoken self-correction rules work with zero extra download.</li>
-              <li><strong>Optional Built-in Local AI:</strong> Downloads MIT <code>llama-server.exe</code> plus your choice of Apache-2.0 GGUF model (fast default <strong>Qwen 2.5 1.5B</strong>, balanced <strong>Qwen 3 4B</strong>, or heavy <strong>Qwen 2.5 7B</strong>) to remove fillers, fix punctuation across pauses, resolve natural spoken self-corrections (e.g., <em>"text Jose at 3 PM — uh, actually, that's Sarah at 4 PM"</em>), and apply per-app writing tones.</li>
-              <li><strong>Ollama or Cloud BYOK:</strong> You can also point Draftr at local Ollama or opt-in cloud providers using your own environment-variable API keys.</li>
-            </ul>
-          </div>
-        </details>
-
-        <details class="faq-item" id="audio-file-transcription">
-          <summary>
-            <span class="summary-label">Can Draftr transcribe audio files offline?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#audio-file-transcription" aria-label="Link to audio file transcription">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Yes—Draftr transcribes WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks locally using Windows Media Foundation and your local speech engine.</strong></p>
-            <p>On <strong>Home</strong>, select <strong>Audio file</strong> and drop or browse for a recording. If an import stops early, Draftr clearly marks the partial text <strong>Incomplete</strong> across Scratchpad, Meetings, History, and copies so it is never mistaken for a finished transcript. See the <a href="guides/transcribe-mp3-offline.html">offline MP3 transcription guide</a>.</p>
-          </div>
-        </details>
-
-        <details class="faq-item" id="lantern-and-recovery">
-          <summary>
-            <span class="summary-label">What is the Lantern, and what happens if an app blocks pasting?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#lantern-and-recovery" aria-label="Link to Lantern and Recovery">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>The Lantern is Draftr's compact, non-focus-stealing floating status pill for both hold-to-talk and hands-free dictation, backed by a 3-item Recovery stack if delivery fails.</strong></p>
-            <ul>
-              <li><strong>Controls &amp; placement:</strong> Drag the six-dot handle to park the Lantern wherever you like (it stays stationary by default; enable optional <strong>Classic dodge</strong> cursor avoidance from its gear menu), click <strong>Finish</strong> or <strong>Discard</strong>, or press <code>Esc</code> to cancel.</li>
-              <li><strong>UIPI / Administrator apps &amp; Recovery:</strong> Windows blocks automated pasting into elevated (Administrator) apps unless Draftr matches elevation. If a paste cannot be confirmed, your text is never lost—Draftr stages it in <strong>Home → Kept → Review all</strong> and surfaces a clickable Lantern recovery card.</li>
-            </ul>
-          </div>
-        </details>
-
-        <details class="faq-item" id="meeting-notes">
-          <summary>
-            <span class="summary-label">How do bot-free meeting notes work?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#meeting-notes" aria-label="Link to bot-free meeting notes">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Open Meetings and click Start meeting to record your microphone and computer audio locally without inviting any bot into the call.</strong></p>
-            <p>Take notes in the <strong>Live Notepad</strong> while the transcript streams in, then review <strong>My Notes</strong> and <strong>Transcript</strong> afterward with folders, templates, Meeting Skills, grouped speaker selection with undoable renames, and unified <strong>Tasks</strong> tracking. Because Windows system audio mixes remote participants onto one track, verify speaker labels before sharing notes and always inform participants when recording. See the <a href="guides/transcribe-meeting-without-bot.html">bot-free meeting guide</a>.</p>
-          </div>
-        </details>
-
-        <details class="faq-item" id="prompt-lab">
-          <summary>
-            <span class="summary-label">What is Prompt Lab?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#prompt-lab" aria-label="Link to Prompt Lab">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Prompt Lab (Writing → Prompt Lab) is a local workspace to dictate, score, annotate, and refine AI prompts grounded in your own project folder.</strong></p>
-            <p>Use <strong>Add project folder</strong> to attach a local codebase (respecting nested <code>.gitignore</code> rules and scrubbing secrets automatically), inspect the 10-point rubric score and inline annotations, and run <strong>Engineer</strong>, <strong>Refine</strong>, or <strong>Check</strong> with your local model or configured cloud provider.</p>
-          </div>
-        </details>
-
-        <details class="faq-item" id="rewrite-vs-command-mode">
-          <summary>
-            <span class="summary-label">What is the difference between Rewrite text and Command Mode?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#rewrite-vs-command-mode" aria-label="Link to Rewrite text vs Command Mode">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Rewrite text edits highlighted passages inside Draftr using built-in or custom recipes, while Command Mode transforms highlighted text inside any Windows app using a spoken instruction.</strong></p>
-            <ul>
-              <li><strong>Rewrite text (<code>Writing → Rewrite text</code>):</strong> Highlight any passage, right-click (or click <strong>Edit selection</strong>), and run recipes inline with separate per-draft undo.</li>
-              <li><strong>Command Mode (system-wide):</strong> Assign a Command Mode hotkey in <strong>Settings → General</strong>, highlight text anywhere in Windows, hold the shortcut, and speak an instruction such as <em>"make this shorter"</em>.</li>
-            </ul>
-          </div>
-        </details>
-
-        <details class="faq-item" id="ask-screen">
-          <summary>
-            <span class="summary-label">How does Ask Screen work?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#ask-screen" aria-label="Link to Ask Screen">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Ask Screen captures the active window (or monitor) once on demand in RAM so you can ask a spoken or typed question about what is on your screen—with zero background screen recording.</strong></p>
-            <p>Use local Ollama vision models to keep captures completely offline on your PC, or optionally connect Gemini Live, Claude, or OpenAI with your own environment-variable API keys. Replies appear in a non-focus-stealing card and can be spoken aloud via free built-in Windows voice (SAPI), Gemini Live audio, or optional ElevenLabs.</p>
-          </div>
-        </details>
-      </section>
-
-      <section class="faq-category" id="performance" aria-labelledby="cat-performance">
-        <h2 id="cat-performance">Performance &amp; Comparisons</h2>
-
-        <details class="faq-item" id="cold-vs-warm-latency">
-          <summary>
-            <span class="summary-label">How fast is Draftr on cold start vs. warm dictation?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#cold-vs-warm-latency" aria-label="Link to cold start vs warm latency">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Bundled English speech warms at launch in ~1.1 s cold (~0.28 s cached) and pastes warm live speech in <span class="benchmark-value">363 ms</span> median on CPU (<span class="benchmark-value">502 ms</span> with Built-in Qwen 3 4B GPU cleanup).</strong></p>
-            <ul>
-              <li><strong>Live microphone warm latency (v1.23.1, Dec 14, 2026):</strong> Tested across 10 unique live spoken sentences on Windows 11 (Intel Core i5-14400F, 32 GB RAM, 8 GB RTX 4060). Physical key release to confirmed paste averaged <span class="benchmark-value">362 ms</span> (<span class="benchmark-value">363 ms</span> median, <code>277–411 ms</code>) for Plain CPU dictation and <span class="benchmark-value">503 ms</span> (<span class="benchmark-value">502 ms</span> median, <code>358–674 ms</code>) for Clean Dictation + Self-Correction with Built-in <code>Qwen3-4B Q4_K_M</code> on Vulkan GPU.</li>
-              <li><strong>Local AI cold first-use load:</strong> Built-in <code>Qwen3-4B</code> stays at <code>0 MB</code> VRAM at startup and takes about <strong>4.3 s</strong> on its first cold load (falling back to deterministic filler removal if you release early), then runs at ~0.5 s warm.</li>
-              <li><strong>Synthetic virtual-microphone benchmark (v1.20.1, Dec 11, 2026):</strong> Measured <span class="benchmark-value">34 ms median</span> (<code>15–356 ms</code>), <span class="benchmark-value">2.9% WER</span> (21 edits in 717 words, all in the technical prompt), <strong>15/15</strong> text delivery &amp; clipboard restoration, and <span class="benchmark-value">16.2× real time</span> offline batch throughput (101.81 s of audio in 6.30 s). <em>Why 34 ms differs from 363 ms:</em> Draftr transcribes while you speak, and the automated stopwatch held <code>Right Ctrl</code> for <code>350 ms</code> after playback ended before releasing, whereas the live-mic test measures natural human key release right after speaking. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md">Full v1.20.1 report</a>.</li>
-            </ul>
-          </div>
-        </details>
-
-        <details class="faq-item" id="compare-timed">
-          <summary>
-            <span class="summary-label">How did Draftr perform against Wispr Flow and Superwhisper in direct timing tests?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#compare-timed" aria-label="Link to direct timing comparison">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>In our November 30–December 1, 2026 synthetic 15-trial desktop comparison on Windows 11, Draftr delivered lower delay and memory usage than Wispr Flow and Superwhisper while restoring the clipboard 15/15 times.</strong></p>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>App and mode tested</th>
-                    <th>Median delay</th>
-                    <th>Word error rate</th>
-                    <th>Clipboard restored</th>
-                    <th>Post-run memory</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td><strong>Draftr v1.4.3 (local CPU)</strong></td>
-                    <td><span class="benchmark-value">36 ms</span></td>
-                    <td><span class="benchmark-value">3.8%</span></td>
-                    <td>15/15</td>
-                    <td>497.7 MiB</td>
-                  </tr>
-                  <tr>
-                    <td>Wispr Flow (free cloud + AI editing)</td>
-                    <td>1,398 ms</td>
-                    <td>5.9%</td>
-                    <td>15/15</td>
-                    <td>921.2 MiB</td>
-                  </tr>
-                  <tr>
-                    <td>Superwhisper v1.7.7 (local Turbo)</td>
-                    <td>318 ms</td>
-                    <td>3.6%</td>
-                    <td>0/15</td>
-                    <td>2,911.4 MiB</td>
-                  </tr>
-                  <tr>
-                    <td>Superwhisper v1.7.7 (S1-Voice cloud)</td>
-                    <td>120 ms</td>
-                    <td>1.3%</td>
-                    <td>0/15</td>
-                    <td>1,232.7 MiB</td>
-                  </tr>
-                </tbody>
-              </table>
+          <details class="faq-item" id="what-is-draftr" open>
+            <summary>
+              <span class="summary-label">What is Draftr?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Draftr is a free, MIT-licensed 64-bit Windows 10 and 11 app for offline voice typing, local audio file transcription, bot-free meeting notes, and local MCP/CLI agent access.</strong></p>
+              <p>Its pure-Rust native interface bundles an offline English speech model (<code>Parakeet 0.6B</code>) that runs on your CPU immediately with no account, subscription, dedicated GPU, Python, or Node.js. Optional local AI cleanup, Prompt Lab, Rewrite text, Command Mode, and Ask Screen are available when you add a local model or your own cloud API key.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#what-is-draftr" aria-label="Link to What is Draftr">Permalink to this answer</a></p>
             </div>
-            <p class="table-caption">Source: Directly tested on Windows 11 (Intel Core i5-14400F, 32 GB RAM) using five synthetic clips across three rounds with a 350 ms post-audio key hold (same method as v1.20.1, where Draftr measured 34 ms median). Wispr Flow and Superwhisper have not been retested since December 1, 2026. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv">Raw trial CSV</a>.</p>
-          </div>
-        </details>
+          </details>
 
-        <details class="faq-item" id="compare-open-source">
-          <summary>
-            <span class="summary-label">How does Draftr compare to open-source tools like Handy, OpenWhispr, and PipeVoice?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#compare-open-source" aria-label="Link to open-source peer comparison">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>All four are MIT-licensed local-first voice tools; Draftr focuses on a 100% pure-Rust native Windows experience with bundled offline English speech, built-in llama.cpp AI cleanup, Prompt Lab, bot-free meeting notes, and bundled CLI/MCP tools.</strong></p>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Capability</th>
-                    <th>Draftr (v1.23.1)</th>
-                    <th><a href="https://github.com/cjpais/Handy">Handy</a></th>
-                    <th><a href="https://github.com/OpenWhispr/openwhispr">OpenWhispr</a></th>
-                    <th><a href="https://github.com/SignalEngine/PipeVoice">PipeVoice</a></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td><strong>Platforms</strong></td>
-                    <td>Windows 10/11 x64</td>
-                    <td>Windows, macOS, Linux</td>
-                    <td>Windows, macOS, Linux</td>
-                    <td>Windows 10/11</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Desktop runtime</strong></td>
-                    <td>100% Pure Rust (<code>eframe</code>/Win32, <code>27.2 MB</code> exe)</td>
-                    <td>Tauri v2 + Rust + React</td>
-                    <td>Electron + React/TypeScript</td>
-                    <td>Native Windows tray utility</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Offline speech</strong></td>
-                    <td>Bundled Parakeet 0.6B CPU (<code>819 MB</code> extracted) + optional Whisper (<code>99+</code> langs)</td>
-                    <td>Local Parakeet &amp; Whisper (downloaded on setup)</td>
-                    <td>Local Whisper &amp; Parakeet + Cloud BYOK</td>
-                    <td>Local Whisper (<code>~150 MB</code>) + Deepgram / OpenAI BYOK</td>
-                  </tr>
-                  <tr>
-                    <td><strong>AI cleanup &amp; rewrites</strong></td>
-                    <td>Built-in <code>llama.cpp</code> (Qwen 1.5B/4B/7B) + Ollama + Cloud BYOK + Command Mode &amp; Prompt Lab</td>
-                    <td>Focused on raw speech-to-text</td>
-                    <td>Local &amp; Cloud BYOK cleanup, assistant &amp; translation</td>
-                    <td>Ollama or Gemini / OpenAI cleanup</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Bot-free meetings</strong></td>
-                    <td>Local mic + system audio, Live Notepad, speaker grouping &amp; Tasks</td>
-                    <td>No</td>
-                    <td>Call detection, dual audio &amp; local/cloud diarization</td>
-                    <td>Dual mic + system audio recorder &amp; AI notes</td>
-                  </tr>
-                  <tr>
-                    <td><strong>CLI &amp; MCP</strong></td>
-                    <td>Bundled <code>draftr-cli.exe</code> + local <code>Draftr.exe mcp</code> (read-only default)</td>
-                    <td>Community CLI offshoots</td>
-                    <td>Public API &amp; MCP server</td>
-                    <td>Focused on tray push-to-talk</td>
-                  </tr>
-                  <tr>
-                    <td><strong>License</strong></td>
-                    <td>MIT</td>
-                    <td>MIT</td>
-                    <td>MIT</td>
-                    <td>MIT</td>
-                  </tr>
-                </tbody>
-              </table>
+          <details class="faq-item" id="system-requirements">
+            <summary>
+              <span class="summary-label">What CPU, RAM, and disk space does Draftr need?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Offline English dictation requires 64-bit Windows 10 or 11 (x64), a microphone, 458 to 486 MiB of RAM for Draftr, and 2 GB of free disk space for the download and extraction.</strong></p>
+              <ul>
+                <li><strong>CPU and memory (English speech):</strong> Bundled <code>Parakeet 0.6B</code> runs on CPU across up to 8 threads with <strong>0 MB GPU VRAM</strong> and <strong>458.1 to 485.9 MiB</strong> measured private memory across the desktop app and isolated speech worker. <strong>8 GB+ system RAM</strong> is recommended for comfortable Windows and browser multitasking. Latency on older 4-core laptops has not been benchmarked.</li>
+                <li><strong>Disk space:</strong> Allow <strong>2 GB free</strong> on the same drive to keep the <code>729 MB</code> ZIP and extract all <code>25 files</code> (<code>819.1 MB</code> extracted: <code>731.4 MB</code> English speech model, <code>27.2 MB</code> <code>Draftr.exe</code>, <code>3.7 MB</code> <code>draftr-cli.exe</code>, and <code>56.8 MB</code> runtime/docs).</li>
+                <li><strong>Building from source:</strong> Rust MSVC toolchain (<code>stable-x86_64-pc-windows-msvc</code>) and the Windows 10/11 SDK.</li>
+              </ul>
+                          <p class="faq-permalink"><a class="anchor-link" href="#system-requirements" aria-label="Link to CPU, RAM, and disk requirements">Permalink to this answer</a></p>
             </div>
-            <p class="table-caption">Source: Published public GitHub repository documentation as of December 2026. Handy, OpenWhispr, and PipeVoice have not been run through Draftr's local 15-trial stopwatch benchmark; speed and accuracy depend on the model and hardware selected.</p>
-          </div>
-        </details>
+          </details>
 
-        <details class="faq-item" id="offline-support">
-          <summary>
-            <span class="summary-label">Does Draftr work completely offline without internet?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#offline-support" aria-label="Link to offline usage">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Yes—bundled English dictation, local audio file transcription, Scratchpad, Tasks, and bot-free meeting recording all run 100% offline.</strong></p>
-            <p>Internet access is only needed if you choose to download optional multilingual Whisper models, download a Built-in Local AI model once, use opt-in cloud API providers, or check GitHub Releases for app updates (which can be disabled in <strong>Settings → System</strong>).</p>
-          </div>
-        </details>
-      </section>
+          <details class="faq-item" id="gpu-requirements">
+            <summary>
+              <span class="summary-label">Do I need a GPU? How does Built-in AI behave on 4 GB GPUs or integrated graphics?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>No GPU is needed for offline speech recognition; optional Built-in AI cleanup starts at ~1.5 GB VRAM (fitting 4 GB GPUs) and falls back automatically to CPU and deterministic cleanup if Vulkan cannot run.</strong></p>
+              <ul>
+                <li><strong>Fast default (4 GB GPU friendly):</strong> <strong>Qwen 2.5 1.5B Instruct (Q4_K_M)</strong>: <code>986 MB</code> download, <code>~1.5 GB</code> VRAM.</li>
+                <li><strong>Balanced (6 to 8 GB+ GPUs):</strong> <strong>Qwen 3 4B (Q4_K_M)</strong>: <code>2.5 GB</code> download, <code>~3.3 GB</code> VRAM.</li>
+                <li><strong>Heavy (8 GB+ GPUs):</strong> <strong>Qwen 2.5 7B Instruct (Q4_K_M)</strong>: <code>4.7 GB</code> download, <code>~5.4 GB</code> VRAM.</li>
+                <li><strong>Automatic fallback and zero idle VRAM:</strong> Built-in <code>llama-server.exe</code> loads on demand (<code>0 MB</code> startup VRAM), unloads back to <code>0 MB</code> after 3 minutes idle or when a fullscreen 3D game launches, retries automatically on CPU (<code>--n-gpu-layers 0</code>) if Vulkan fails, and enforces a <strong>15-second live dictation timeout</strong> falling back to instant deterministic filler and self-correction cleanup so dictation never hangs.</li>
+              </ul>
+                          <p class="faq-permalink"><a class="anchor-link" href="#gpu-requirements" aria-label="Link to GPU requirements and CPU fallback">Permalink to this answer</a></p>
+            </div>
+          </details>
 
-      <section class="faq-category" id="privacy-security" aria-labelledby="cat-privacy">
-        <h2 id="cat-privacy">Privacy, SmartScreen &amp; Security</h2>
+          <details class="faq-item" id="install-and-updates">
+            <summary>
+              <span class="summary-label">How do I install and update Draftr?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Download the v1.23.1 Windows ZIP (729 MB), verify its SHA-256 checksum, extract all 25 files, and open <code>Draftr.exe</code>.</strong></p>
+              <ol>
+                <li>Download <code>Draftr-v1.23.1-windows-x64.zip</code> from the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">GitHub Releases page</a>.</li>
+                <li>Compare its <code>SHA-256</code> hash with the checksum listed on that release page.</li>
+                <li>Extract the full ZIP folder (do not run <code>Draftr.exe</code> from inside a compressed archive; it needs the model and runtime alongside it).</li>
+                <li>Open <code>Draftr.exe</code>. Future normal in-app updates download only the updated executables (<code>~30 MB</code>), verify <code>SHA-256</code> and <code>Ed25519</code> signatures, and reuse your existing <code>731.4 MB</code> speech model.</li>
+              </ol>
+                          <p class="faq-permalink"><a class="anchor-link" href="#install-and-updates" aria-label="Link to installation and updates">Permalink to this answer</a></p>
+            </div>
+          </details>
 
-        <details class="faq-item" id="windows-smartscreen">
-          <summary>
-            <span class="summary-label">Why does Windows SmartScreen warn me ("Windows protected your PC") on first launch?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#windows-smartscreen" aria-label="Link to Windows SmartScreen on first launch">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong><code>Draftr.exe</code> is not code-signed, so Windows SmartScreen will warn you (<em>"Windows protected your PC"</em>) on first launch of a fresh download.</strong></p>
-            <ol>
-              <li>Before running a fresh download, verify the ZIP's <code>SHA-256</code> checksum against the official <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">v1.23.1 GitHub Release page</a>.</li>
-              <li>If SmartScreen appears after the checksum matches, click <strong>More info → Run anyway</strong>.</li>
-              <li>Subsequent normal in-app updates (<code>~30 MB</code>) verify <code>SHA-256</code> hashes and an <code>Ed25519</code> signature on <code>update-manifest.json</code> before swapping binaries.</li>
-            </ol>
-          </div>
-        </details>
+          <details class="faq-item" id="portable-tray-shortcuts">
+            <summary>
+              <span class="summary-label">Is Draftr portable? Does it minimize to the tray, launch at startup, or conflict with Right Ctrl?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Draftr runs portably from its extracted folder, hides to the system tray when closed, never writes silent startup registry keys, and lets you rebind <code>Right Ctrl</code> in two clicks.</strong></p>
+              <ul>
+                <li><strong>Portable binaries plus user profile split:</strong> Executables and the bundled English speech model live in your extracted folder, while settings, history, dictionary, notes, and optional downloaded models stay in <code>%APPDATA%\Draftr</code> (with optional <code>whisper-cpp</code> runtimes in <code>%APPDATA%\Draftr\runtimes</code> and <code>llama-cpp</code> runtimes in <code>%LOCALAPPDATA%\Draftr\runtimes</code>).</li>
+                <li><strong>System tray and Windows startup:</strong> Clicking the window close button hides Draftr to the system tray; right-click the tray icon and choose <strong>Quit</strong> to exit completely. Enable <strong>Start minimized to tray</strong> in <strong>Settings, General</strong>. Draftr never writes silent Windows startup entries; to launch at login, drop a shortcut to <code>Draftr.exe</code> into Windows <code>shell:startup</code>.</li>
+                <li><strong><code>Right Ctrl</code> and VirtualBox/VMware:</strong> Default <code>Right Ctrl</code> uses a non-blocking key observer that immediately cancels recording if you press another key combo (like <code>Ctrl+C</code>). If VirtualBox, VMware, or your terminal uses <code>Right Ctrl</code>, rebind dictation in <strong>Settings, General</strong> to a chord (such as <code>Ctrl + Left</code>), mouse button, or Xbox-compatible controller.</li>
+              </ul>
+                          <p class="faq-permalink"><a class="anchor-link" href="#portable-tray-shortcuts" aria-label="Link to portable lifecycle, tray, startup, and Right Ctrl">Permalink to this answer</a></p>
+            </div>
+          </details>
+        </section>
 
-        <details class="faq-item" id="data-storage-privacy">
-          <summary>
-            <span class="summary-label">Where is my data stored, and does Draftr collect any telemetry?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#data-storage-privacy" aria-label="Link to data storage and zero telemetry">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Draftr has a zero-telemetry guarantee—all speech, transcripts, history, drafts, notes, dictionary rules, and settings stay locally in <code>%APPDATA%\Draftr</code>.</strong></p>
-            <ul>
-              <li><strong>Local files:</strong> Stored as readable JSON/JSONL files in <code>%APPDATA%\Draftr</code> (with downloaded runtimes in <code>%LOCALAPPDATA%\Draftr\runtimes</code>).</li>
-              <li><strong>Opt-in cloud keys only:</strong> Cloud requests happen only if you explicitly enable a cloud provider and set environment-variable API keys (<code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>ELEVENLABS_API_KEY</code>). Keys are never saved in plaintext settings or logs.</li>
-              <li><strong>Update checks:</strong> Automatic update checks contact GitHub Releases and can be disabled in <strong>Settings → System</strong>.</li>
-            </ul>
-          </div>
-        </details>
-      </section>
+        <section class="faq-category" id="features" aria-labelledby="cat-features">
+          <h2 id="cat-features">Features and workflows</h2>
 
-      <section class="faq-category" id="technical" aria-labelledby="cat-technical">
-        <h2 id="cat-technical">CLI, MCP &amp; Architecture</h2>
+          <details class="faq-item" id="languages">
+            <summary>
+              <span class="summary-label">What languages does Draftr support?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>English works offline out of the box with bundled <code>Parakeet 0.6B</code>, and 99+ additional languages are supported via optional in-app Whisper downloads.</strong></p>
+              <p>Open <strong>Settings, Voice &amp; AI</strong> to download a multilingual Whisper model (such as <code>Whisper Large v3 Turbo Q5_0</code>, <code>574 MB</code>) before going offline. Multilingual Whisper models run on CPU and are slower than the bundled English Parakeet engine.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#languages" aria-label="Link to supported languages">Permalink to this answer</a></p>
+            </div>
+          </details>
 
-        <details class="faq-item" id="architecture">
-          <summary>
-            <span class="summary-label">How is Draftr architected under the hood?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#architecture" aria-label="Link to technical architecture">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Draftr uses a 100% pure-Rust native GUI (<code>eframe</code>/Win32) isolated from native speech and LLM worker processes via Win32 Job Objects.</strong></p>
-            <ul>
-              <li><strong>UI process (<code>Draftr.exe</code>):</strong> Renders the desktop shell (10 WCAG AA-verified themes across 3 layouts) and floating Lantern with zero WebView2, Electron, Python, or Node.js runtime.</li>
-              <li><strong>Isolated speech worker (<code>--speech-worker</code> / <code>whisper-server.exe</code>):</strong> Runs native C/C++ speech libraries (<code>transcribe.dll</code> or <code>whisper.cpp</code>) out of process so inference threads never share memory heaps with OpenGL UI rendering.</li>
-              <li><strong>Isolated LLM supervisor (<code>llama-server.exe</code>):</strong> Bound to <code>127.0.0.1</code> on an ephemeral port with a per-launch random Bearer API key, Win32 Job Object cleanup on exit, and idle/fullscreen-game VRAM unloading.</li>
-            </ul>
-            <p>See <a href="https://github.com/Sczitzo/Draftr/blob/main/MECHANICS.md">MECHANICS.md</a> and the <a href="./#architecture">Architecture diagram</a> for details.</p>
-          </div>
-        </details>
+          <details class="faq-item" id="ai-cleanup">
+            <summary>
+              <span class="summary-label">How does AI cleanup work, and is an LLM included in the initial ZIP?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>No LLM is bundled in the 729 MB ZIP. Deterministic cleanup works out of the box, and optional local AI models download in one click inside Settings, Voice &amp; AI.</strong></p>
+              <ul>
+                <li><strong>Out-of-the-box local rules:</strong> Instant dictionary replacements, voice snippets, filler stripping, and conservative spoken self-correction rules work with zero extra download.</li>
+                <li><strong>Optional Built-in Local AI:</strong> Downloads MIT <code>llama-server.exe</code> plus your choice of Apache-2.0 GGUF model (fast default <strong>Qwen 2.5 1.5B</strong>, balanced <strong>Qwen 3 4B</strong>, or heavy <strong>Qwen 2.5 7B</strong>) to remove fillers, fix punctuation across pauses, resolve natural spoken self-corrections (for example, <em>“text Jose at 3 PM, uh, actually, that’s Sarah at 4 PM”</em>), and apply per-app writing tones.</li>
+                <li><strong>Ollama or Cloud BYOK:</strong> You can also point Draftr at local Ollama or opt-in cloud providers using your own environment-variable API keys.</li>
+              </ul>
+                          <p class="faq-permalink"><a class="anchor-link" href="#ai-cleanup" aria-label="Link to AI cleanup and model downloads">Permalink to this answer</a></p>
+            </div>
+          </details>
 
-        <details class="faq-item" id="cli-and-mcp">
-          <summary>
-            <span class="summary-label">What do draftr-cli.exe and the MCP server do?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#cli-and-mcp" aria-label="Link to CLI and MCP capabilities">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong><code>draftr-cli.exe</code> (3.7 MB) is a headless pure-Rust CLI for querying and automating your local Draftr workspace data—and generating ready-to-paste MCP configs for AI coding tools.</strong></p>
-            <ul>
-              <li><strong>Supported CLI commands:</strong> <code>dictations</code> (search/last), <code>meetings</code> (list/get/ask), <code>tasks</code> (list/add/toggle), <code>notes</code> (list/get/add), <code>insights</code>, <code>dict</code> (list/add), <code>snippets</code> (list/add), <code>transforms</code> (list/run in instant offline Tier-0 mode), and <code>mcp-config</code> (for Claude Desktop, Cursor, Antigravity, or VS Code).</li>
-              <li><strong>Flags &amp; safety:</strong> Supports <code>--json</code>, isolated <code>--data-dir &lt;path&gt;</code>, and read-only defaults (<code>--allow-writes</code> required to mutate when writes are disabled; <code>Draftr.exe mcp</code> defaults to read-only).</li>
-              <li><strong>Audio files:</strong> <code>draftr-cli.exe</code> intentionally omits audio/GUI libraries for speed—to transcribe WAV/MP3/M4A/FLAC/MP4 files, use <strong>Home → Audio file</strong> in the desktop app.</li>
-            </ul>
-            <pre><code>.\draftr-cli.exe --json dictations search --limit 5
+          <details class="faq-item" id="audio-file-transcription">
+            <summary>
+              <span class="summary-label">Can Draftr transcribe audio files offline?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Yes. Draftr transcribes WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks locally using Windows Media Foundation and your local speech engine.</strong></p>
+              <p>On <strong>Home</strong>, select <strong>Audio file</strong> and drop or browse for a recording. If an import stops early, Draftr clearly marks the partial text <strong>Incomplete</strong> across Scratchpad, Meetings, History, and copies so it is never mistaken for a finished transcript. See the <a href="guides/transcribe-mp3-offline.html">offline MP3 transcription guide</a>.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#audio-file-transcription" aria-label="Link to audio file transcription">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="lantern-and-recovery">
+            <summary>
+              <span class="summary-label">What is the Lantern, and what happens if an app blocks pasting?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>The Lantern is Draftr’s compact, non-focus-stealing floating status pill for both hold-to-talk and hands-free dictation, backed by a 3-item Recovery stack if delivery fails.</strong></p>
+              <ul>
+                <li><strong>Controls and placement:</strong> Drag the six-dot handle to park the Lantern wherever you like (it stays stationary by default; enable optional <strong>Classic dodge</strong> cursor avoidance from its gear menu), click <strong>Finish</strong> or <strong>Discard</strong>, or press <code>Esc</code> to cancel.</li>
+                <li><strong>UIPI, Administrator apps, and Recovery:</strong> Windows blocks automated pasting into Administrator apps unless Draftr runs with matching privileges. If a paste cannot be confirmed, your text is never lost: Draftr stages it in <strong>Home, Kept, Review all</strong> and surfaces a clickable Lantern recovery card.</li>
+              </ul>
+                          <p class="faq-permalink"><a class="anchor-link" href="#lantern-and-recovery" aria-label="Link to Lantern and Recovery">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="meeting-notes">
+            <summary>
+              <span class="summary-label">How do bot-free meeting notes work?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Open Meetings and click Start meeting to record your microphone and computer audio locally without inviting any bot into the call.</strong></p>
+              <p>Take notes in the <strong>Live Notepad</strong> while the transcript streams in, then review <strong>My Notes</strong> and <strong>Transcript</strong> afterward with folders, templates, Meeting Skills, grouped speaker selection with undoable renames, and unified <strong>Tasks</strong> tracking. Once saved, you can query your meeting notes and transcripts directly from your AI agent via MCP or CLI. Because Windows system audio mixes remote participants onto one track, verify speaker labels before sharing notes and always inform participants when recording. See the <a href="guides/transcribe-meeting-without-bot.html">bot-free meeting guide</a>.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#meeting-notes" aria-label="Link to bot-free meeting notes">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="prompt-lab">
+            <summary>
+              <span class="summary-label">What is Prompt Lab?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Prompt Lab (Writing, Prompt Lab) is a local workspace to dictate, score, annotate, and refine AI prompts grounded in your own project folder.</strong></p>
+              <p>Use <strong>Add project folder</strong> to attach a local codebase (respecting nested <code>.gitignore</code> rules and scrubbing secrets automatically), inspect the 10-point rubric score and inline annotations, and run <strong>Engineer</strong>, <strong>Refine</strong>, or <strong>Check</strong> with your local model or configured cloud provider.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#prompt-lab" aria-label="Link to Prompt Lab">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="rewrite-vs-command-mode">
+            <summary>
+              <span class="summary-label">What is the difference between Rewrite text and Command Mode?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Rewrite text edits highlighted passages inside Draftr using built-in or custom recipes, while Command Mode transforms highlighted text inside any Windows app using a spoken instruction.</strong></p>
+              <ul>
+                <li><strong>Rewrite text (Writing, Rewrite text):</strong> Highlight any passage, right-click (or click <strong>Edit selection</strong>), and run recipes inline with separate per-draft undo.</li>
+                <li><strong>Command Mode (system-wide):</strong> Assign a Command Mode hotkey in <strong>Settings, General</strong>, highlight text anywhere in Windows, hold the shortcut, and speak an instruction such as <em>“make this shorter”</em>.</li>
+              </ul>
+                          <p class="faq-permalink"><a class="anchor-link" href="#rewrite-vs-command-mode" aria-label="Link to Rewrite text vs Command Mode">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="ask-screen">
+            <summary>
+              <span class="summary-label">How does Ask Screen work?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Ask Screen captures the active window (or monitor) once on demand in RAM so you can ask a spoken or typed question about what is on your screen, with zero background screen recording.</strong></p>
+              <p>Use local Ollama vision models to keep captures completely offline on your PC, or optionally connect Gemini Live, Claude, or OpenAI with your own environment-variable API keys. Replies appear in a non-focus-stealing card and can be spoken aloud via free built-in Windows voice (SAPI), Gemini Live audio, or optional ElevenLabs.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#ask-screen" aria-label="Link to Ask Screen">Permalink to this answer</a></p>
+            </div>
+          </details>
+        </section>
+
+        <section class="faq-category" id="performance" aria-labelledby="cat-performance">
+          <h2 id="cat-performance">Performance and comparisons</h2>
+
+          <details class="faq-item" id="cold-vs-warm-latency">
+            <summary>
+              <span class="summary-label">How fast is Draftr on cold start vs. warm dictation?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Bundled English speech warms at launch in ~1.1 s cold (~0.28 s cached) and pastes warm live speech in <span class="benchmark-value">363 ms</span> median on CPU (<span class="benchmark-value">502 ms</span> with Built-in Qwen 3 4B GPU cleanup).</strong></p>
+              <ul>
+                <li><strong>Live microphone warm latency (v1.23.1, Dec 14, 2026):</strong> Tested across 10 unique live spoken sentences on Windows 11 (Intel Core i5-14400F, 32 GB RAM, 8 GB RTX 4060). Physical key release to confirmed paste averaged <span class="benchmark-value">362 ms</span> (<span class="benchmark-value">363 ms</span> median, <code>277 to 411 ms</code>) for Plain CPU dictation and <span class="benchmark-value">503 ms</span> (<span class="benchmark-value">502 ms</span> median, <code>358 to 674 ms</code>) for Clean Dictation plus Self-Correction with Built-in <code>Qwen3-4B Q4_K_M</code> on Vulkan GPU.</li>
+                <li><strong>Local AI cold first-use load:</strong> Built-in <code>Qwen3-4B</code> stays at <code>0 MB</code> VRAM at startup and takes about <strong>4.3 s</strong> on its first cold load (falling back to deterministic filler removal if you release early), then runs at ~0.5 s warm.</li>
+                <li><strong>Synthetic virtual-microphone benchmark (v1.20.1, Dec 11, 2026):</strong> Measured <span class="benchmark-value">34 ms median</span> (<code>15 to 356 ms</code>), <span class="benchmark-value">2.9% WER</span> (21 edits in 717 words, all in the technical prompt), <strong>15/15</strong> text delivery and clipboard restoration, and <span class="benchmark-value">16.2x real time</span> offline batch throughput (101.81 s of audio in 6.30 s). <em>Why 34 ms differs from 363 ms:</em> Draftr transcribes while you speak, and the automated stopwatch held <code>Right Ctrl</code> for <code>350 ms</code> after playback ended before releasing, whereas the live-mic test measures natural human key release right after speaking. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md">Full v1.20.1 report</a>.</li>
+              </ul>
+                          <p class="faq-permalink"><a class="anchor-link" href="#cold-vs-warm-latency" aria-label="Link to cold start vs warm latency">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="compare-timed">
+            <summary>
+              <span class="summary-label">How did Draftr perform against Wispr Flow and Superwhisper in direct timing tests?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>In our November 30 to December 1, 2026 synthetic 15-trial desktop comparison on Windows 11, Draftr delivered lower delay and memory usage than Wispr Flow and Superwhisper while restoring the clipboard 15/15 times.</strong></p>
+              <div class="table-scroll">
+                <table class="compare-table">
+                  <thead>
+                    <tr>
+                      <th>App and mode tested</th>
+                      <th>Median delay</th>
+                      <th>Word error rate</th>
+                      <th>Clipboard restored</th>
+                      <th>Post-run memory</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Draftr v1.4.3 (local CPU)</strong></td>
+                      <td class="num"><span class="benchmark-value">36 ms</span></td>
+                      <td class="num"><span class="benchmark-value">3.8%</span></td>
+                      <td class="num">15/15</td>
+                      <td class="num">497.7 MiB</td>
+                    </tr>
+                    <tr>
+                      <td>Wispr Flow (free cloud plus AI editing)</td>
+                      <td class="num">1,398 ms</td>
+                      <td class="num">5.9%</td>
+                      <td class="num">15/15</td>
+                      <td class="num">921.2 MiB</td>
+                    </tr>
+                    <tr>
+                      <td>Superwhisper v1.7.7 (local Turbo)</td>
+                      <td class="num">318 ms</td>
+                      <td class="num">3.6%</td>
+                      <td class="num">0/15</td>
+                      <td class="num">2,911.4 MiB</td>
+                    </tr>
+                    <tr>
+                      <td>Superwhisper v1.7.7 (S1-Voice cloud)</td>
+                      <td class="num">120 ms</td>
+                      <td class="num">1.3%</td>
+                      <td class="num">0/15</td>
+                      <td class="num">1,232.7 MiB</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="method-note">Source: Directly tested on Windows 11 (Intel Core i5-14400F, 32 GB RAM) using five synthetic clips across three rounds with a 350 ms post-audio key hold (same method as v1.20.1, where Draftr measured 34 ms median). Wispr Flow and Superwhisper have not been retested since December 1, 2026. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv">Raw trial CSV</a>.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#compare-timed" aria-label="Link to direct timing comparison">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="compare-open-source">
+            <summary>
+              <span class="summary-label">How does Draftr compare to open-source tools like Handy, OpenWhispr, and PipeVoice?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>All four are MIT-licensed local-first voice tools; Draftr focuses on a 100% pure-Rust native Windows experience with bundled offline English speech, built-in llama.cpp AI cleanup, Prompt Lab, bot-free meeting notes, and bundled CLI/MCP tools.</strong></p>
+              <div class="table-scroll">
+                <table class="compare-table">
+                  <thead>
+                    <tr>
+                      <th>Capability</th>
+                      <th>Draftr (v1.23.1)</th>
+                      <th><a href="https://github.com/cjpais/Handy">Handy</a></th>
+                      <th><a href="https://github.com/OpenWhispr/openwhispr">OpenWhispr</a></th>
+                      <th><a href="https://github.com/SignalEngine/PipeVoice">PipeVoice</a></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Platforms</strong></td>
+                      <td>Windows 10/11 x64</td>
+                      <td>Windows, macOS, Linux</td>
+                      <td>Windows, macOS, Linux</td>
+                      <td>Windows 10/11</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Desktop runtime</strong></td>
+                      <td>100% Pure Rust (<code>eframe</code>/Win32, <code>27.2 MB</code> exe)</td>
+                      <td>Tauri v2, Rust, and React</td>
+                      <td>Electron, React, and TypeScript</td>
+                      <td>Native Windows tray utility</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Offline speech</strong></td>
+                      <td>Bundled Parakeet 0.6B CPU (<code>819 MB</code> extracted) plus optional Whisper (<code>99+</code> langs)</td>
+                      <td>Local Parakeet and Whisper (downloaded on setup)</td>
+                      <td>Local Whisper and Parakeet plus Cloud BYOK</td>
+                      <td>Local Whisper (<code>~150 MB</code>) plus Deepgram / OpenAI BYOK</td>
+                    </tr>
+                    <tr>
+                      <td><strong>AI cleanup and rewrites</strong></td>
+                      <td>Built-in <code>llama.cpp</code> (Qwen 1.5B/4B/7B), Ollama, Cloud BYOK, Command Mode, and Prompt Lab</td>
+                      <td>Focused on raw speech-to-text</td>
+                      <td>Local and Cloud BYOK cleanup, assistant, and translation</td>
+                      <td>Ollama or Gemini / OpenAI cleanup</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Bot-free meetings</strong></td>
+                      <td>Local mic and system audio, Live Notepad, speaker grouping, and Tasks</td>
+                      <td>No</td>
+                      <td>Call detection, dual audio, and local/cloud diarization</td>
+                      <td>Dual mic and system audio recorder plus AI notes</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Command line and MCP</strong></td>
+                      <td>Bundled <code>draftr-cli.exe</code> plus local <code>Draftr.exe mcp</code> (read-only default)</td>
+                      <td>Community CLI offshoots</td>
+                      <td>Public API and MCP server</td>
+                      <td>Focused on tray push-to-talk</td>
+                    </tr>
+                    <tr>
+                      <td><strong>License</strong></td>
+                      <td>MIT license</td>
+                      <td>MIT license</td>
+                      <td>MIT license</td>
+                      <td>MIT license</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="method-note">Source: Published public GitHub repository documentation as of December 2026. Handy, OpenWhispr, and PipeVoice have not been run through Draftr’s local 15-trial stopwatch benchmark; speed and accuracy depend on the model and hardware selected.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#compare-open-source" aria-label="Link to open-source peer comparison">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="offline-support">
+            <summary>
+              <span class="summary-label">Does Draftr work completely offline without internet?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Yes. Bundled English dictation, local audio file transcription, Scratchpad, Tasks, and bot-free meeting recording all run 100% offline.</strong></p>
+              <p>Internet access is only needed if you choose to download optional multilingual Whisper models, download a Built-in Local AI model once, use opt-in cloud API providers, submit a voluntary note via <strong>Help, Leave a comment</strong>, or check GitHub Releases for app updates (which can be disabled in <strong>Settings, System</strong>).</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#offline-support" aria-label="Link to offline usage">Permalink to this answer</a></p>
+            </div>
+          </details>
+        </section>
+
+        <section class="faq-category" id="privacy-security" aria-labelledby="cat-privacy">
+          <h2 id="cat-privacy">Privacy, SmartScreen, and security</h2>
+
+          <details class="faq-item" id="windows-smartscreen">
+            <summary>
+              <span class="summary-label">Why does Windows SmartScreen warn me (“Windows protected your PC”) on first launch?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong><code>Draftr.exe</code> is not code-signed, so Windows SmartScreen will warn you (<em>“Windows protected your PC”</em>) on first launch of a fresh download.</strong></p>
+              <ol>
+                <li>Before running a fresh download, verify the ZIP’s <code>SHA-256</code> checksum against the official <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">v1.23.1 GitHub Release page</a>.</li>
+                <li>If SmartScreen appears after the checksum matches, click <strong>More info</strong> and <strong>Run anyway</strong>.</li>
+                <li>Subsequent normal in-app updates (<code>~30 MB</code>) verify <code>SHA-256</code> hashes and an <code>Ed25519</code> signature on <code>update-manifest.json</code> before swapping binaries.</li>
+              </ol>
+                          <p class="faq-permalink"><a class="anchor-link" href="#windows-smartscreen" aria-label="Link to Windows SmartScreen on first launch">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="data-storage-privacy">
+            <summary>
+              <span class="summary-label">Where is my data stored, and does Draftr collect any telemetry?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Draftr has a zero-telemetry guarantee: all speech, transcripts, history, drafts, notes, dictionary rules, and settings stay locally in <code>%APPDATA%\Draftr</code>.</strong></p>
+              <ul>
+                <li><strong>Local files:</strong> Stored as readable JSON/JSONL files in <code>%APPDATA%\Draftr</code> (with optional <code>whisper-cpp</code> runtimes in <code>%APPDATA%\Draftr\runtimes</code> and <code>llama-cpp</code> runtimes in <code>%LOCALAPPDATA%\Draftr\runtimes</code>).</li>
+                <li><strong>Opt-in cloud keys only:</strong> Cloud requests happen only if you explicitly enable a cloud provider and set environment-variable API keys (<code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>ELEVENLABS_API_KEY</code>). Keys are never saved in plaintext settings or logs.</li>
+                <li><strong>Update checks and voluntary comments:</strong> Automatic update checks contact GitHub Releases and can be disabled in <strong>Settings, System</strong>. Voluntary notes submitted via <strong>Help, Leave a comment</strong> send only when you click send.</li>
+              </ul>
+                          <p class="faq-permalink"><a class="anchor-link" href="#data-storage-privacy" aria-label="Link to data storage and zero telemetry">Permalink to this answer</a></p>
+            </div>
+          </details>
+        </section>
+
+        <section class="faq-category" id="technical" aria-labelledby="cat-technical">
+          <h2 id="cat-technical">CLI, MCP, and architecture</h2>
+
+          <details class="faq-item" id="architecture">
+            <summary>
+              <span class="summary-label">How is Draftr architected under the hood?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Draftr uses a 100% pure-Rust native GUI (<code>eframe</code>/Win32) isolated from native speech and LLM worker processes via Win32 Job Objects.</strong></p>
+              <ul>
+                <li><strong>UI process (<code>Draftr.exe</code>):</strong> Renders the desktop shell (10 WCAG AA-verified themes across 3 layouts) and floating Lantern with zero WebView2, Electron, Python, or Node.js runtime.</li>
+                <li><strong>Isolated speech worker (<code>--speech-worker</code> / <code>whisper-server.exe</code>):</strong> Runs native C/C++ speech libraries (<code>transcribe.dll</code> or <code>whisper.cpp</code>) out of process so inference threads never share memory heaps with OpenGL UI rendering.</li>
+                <li><strong>Isolated LLM supervisor (<code>llama-server.exe</code>):</strong> Bound to <code>127.0.0.1</code> on an ephemeral port with a per-launch random Bearer API key, Win32 Job Object cleanup on exit, and idle/fullscreen-game VRAM unloading.</li>
+              </ul>
+              <p>See <a href="https://github.com/Sczitzo/Draftr/blob/main/MECHANICS.md">MECHANICS.md</a> and the <a href="./#architecture">Architecture diagram</a> for details.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#architecture" aria-label="Link to technical architecture">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="cli-and-mcp">
+            <summary>
+              <span class="summary-label">What do draftr-cli.exe and the MCP server do?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong><code>Draftr.exe mcp</code> and <code>draftr-cli.exe</code> (3.7 MB) let your AI agent query saved meetings, Live Notepad notes, Scratchpad notes, dictations, and Tasks directly from <code>%APPDATA%\Draftr</code> without copy-pasting, even when the Draftr window is closed.</strong></p>
+              <ul>
+                <li><strong>All 10 built-in MCP tools:</strong> <code>list_meetings</code> (searches titles, summaries, transcripts, <code>my_notes</code>, and action items), <code>get_meeting</code> (returns <code>summary</code>, <code>my_notes</code>, <code>action_items</code>, and optional <code>[MM:SS]</code> speaker transcript), <code>ask_meetings</code> (grounded answers across meetings with <code>[MM:SS]</code> citations), <code>scratchpad</code> (list, read, or add notes), <code>search_dictations</code>, <code>get_last_dictation</code>, <code>list_tasks</code>, <code>manage_task</code> (add or toggle tasks), <code>get_insights</code>, and <code>manage_personalization</code> (dictionary, snippets, and transforms using local AI with deterministic Tier-0 fallback).</li>
+                <li><strong>One-click setup for AI clients:</strong> Open <strong>Settings, Integrations</strong> and click <strong>Copy Claude Desktop</strong>, <strong>Copy Cursor</strong>, <strong>Copy Antigravity</strong>, or <strong>Copy VS Code</strong> (Draftr fills in your extracted portable folder path automatically on your PC), or run <code>.\draftr-cli.exe mcp-config claude</code>.</li>
+                <li><strong>Timing, GPU safety, and read-only default:</strong> Meetings appear to your AI agent as soon as you finish and save the call (<code>meetings.json</code>). <code>draftr-cli.exe</code> runs in instant offline keyword and Tier-0 mode, and <code>Draftr.exe mcp</code> also falls back to instant offline excerpts whenever the running app or tray reserves Built-in GPU VRAM so a second GPU model never spawns. Both default to read-only access; enable <strong>Allow MCP write tools</strong> in <strong>Settings, Integrations</strong> (or pass <code>--allow-writes</code> in the CLI) to allow adding notes or toggling tasks. Zero remote mic, screen-capture, or delete-all tools exist.</li>
+                <li><strong>Audio files:</strong> <code>draftr-cli.exe</code> intentionally omits audio and GUI libraries for speed; to transcribe WAV, MP3, M4A, FLAC, or MP4 files, use <strong>Home, Audio file</strong> in the desktop app.</li>
+              </ul>
+              <pre class="code-block"><code>.\draftr-cli.exe --json meetings list
+.\draftr-cli.exe --json meetings get 101 --include-transcript
+.\draftr-cli.exe --json dictations search --limit 5
 .\draftr-cli.exe --json tasks list --status open
 .\draftr-cli.exe mcp-config claude</code></pre>
-            <p>See the <a href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">CLI &amp; MCP examples</a>.</p>
-          </div>
-        </details>
-
-        <details class="faq-item" id="supported-ai-models">
-          <summary>
-            <span class="summary-label">Which AI models are supported for cleanup, rewrites, and Prompt Lab?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#supported-ai-models" aria-label="Link to supported AI models">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>All AI models are optional; Draftr supports 3 one-click Built-in Apache-2.0 GGUF models, local Ollama models, and opt-in cloud APIs via environment variables.</strong></p>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Provider</th>
-                    <th>Models / options</th>
-                    <th>Disk / VRAM note</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td><strong>Built-in Local AI</strong> (<code>llama-server.exe</code>)</td>
-                    <td>Qwen 2.5 1.5B (fast default), Qwen 3 4B (balanced), Qwen 2.5 7B (heavy)</td>
-                    <td><code>986 MB–4.7 GB</code> disk · <code>~1.5–5.4 GB</code> VRAM (auto CPU fallback)</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Local Ollama</strong></td>
-                    <td>In-app catalog (Qwen 3.5 2B/4B/9B, Gemma 3 4B, Qwen 2.5 7B) or any installed Ollama model</td>
-                    <td><code>2.0–6.6 GB</code> per catalog model (vision supported for Ask Screen)</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Cloud APIs (opt-in BYOK)</strong></td>
-                    <td>Anthropic Claude, OpenAI, Google Gemini (including Gemini Live for Ask Screen), ElevenLabs voice</td>
-                    <td><code>0 MB</code> local VRAM · requires your own env-var API keys</td>
-                  </tr>
-                </tbody>
-              </table>
+              <p>See the <a href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">CLI and MCP examples</a>.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#cli-and-mcp" aria-label="Link to CLI and MCP capabilities">Permalink to this answer</a></p>
             </div>
-          </div>
-        </details>
+          </details>
 
-        <details class="faq-item" id="build-from-source">
-          <summary>
-            <span class="summary-label">How do I build Draftr from source?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#build-from-source" aria-label="Link to building from source">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Install the Rust MSVC toolchain and Windows 10/11 SDK, clone the repository, and run Cargo with <code>--locked</code>.</strong></p>
-            <pre><code>git clone https://github.com/Sczitzo/draftr.git
+          <details class="faq-item" id="supported-ai-models">
+            <summary>
+              <span class="summary-label">Which AI models are supported for cleanup, rewrites, and Prompt Lab?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>All AI models are optional; Draftr supports 3 one-click Built-in Apache-2.0 GGUF models, local Ollama models, and opt-in cloud APIs via environment variables.</strong></p>
+              <div class="table-scroll">
+                <table class="compare-table">
+                  <thead>
+                    <tr>
+                      <th>Provider</th>
+                      <th>Models and options</th>
+                      <th>Disk and VRAM note</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Built-in Local AI</strong> (<code>llama-server.exe</code>)</td>
+                      <td>Qwen 2.5 1.5B (fast default), Qwen 3 4B (balanced), Qwen 2.5 7B (heavy)</td>
+                      <td><code>986 MB to 4.7 GB</code> disk, <code>~1.5 to 5.4 GB</code> VRAM (auto CPU fallback)</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Local Ollama</strong></td>
+                      <td>In-app catalog (Qwen 3.5 2B/4B/9B, Gemma 3 4B, Qwen 2.5 7B) or any installed Ollama model</td>
+                      <td><code>2.0 to 6.6 GB</code> per catalog model (vision supported for Ask Screen)</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Cloud APIs (opt-in BYOK)</strong></td>
+                      <td>Anthropic Claude, OpenAI, Google Gemini (including Gemini Live for Ask Screen), ElevenLabs voice</td>
+                      <td><code>0 MB</code> local VRAM; requires your own env-var API keys</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+                          <p class="faq-permalink"><a class="anchor-link" href="#supported-ai-models" aria-label="Link to supported AI models">Permalink to this answer</a></p>
+            </div>
+          </details>
+
+          <details class="faq-item" id="build-from-source">
+            <summary>
+              <span class="summary-label">How do I build Draftr from source?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Install the Rust MSVC toolchain and Windows 10/11 SDK, clone the repository, and run Cargo with <code>--locked</code>.</strong></p>
+              <pre class="code-block"><code>git clone https://github.com/Sczitzo/draftr.git
 cd draftr
 cargo test --locked
 cargo build --release --locked</code></pre>
-            <p>Compiled binaries land in <code>target\release\</code>. See <a href="https://github.com/Sczitzo/Draftr/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a> for packaging, UI smoke tests, and permissive-license rules.</p>
-          </div>
-        </details>
-      </section>
+              <p>Compiled binaries land in <code>target\release\</code>. See <a href="https://github.com/Sczitzo/Draftr/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a> for packaging, UI smoke tests, and permissive-license rules.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#build-from-source" aria-label="Link to building from source">Permalink to this answer</a></p>
+            </div>
+          </details>
+        </section>
 
-      <section class="faq-category" id="support-license" aria-labelledby="cat-support">
-        <h2 id="cat-support">Support, License &amp; Voluntary Support</h2>
+        <section class="faq-category" id="support-license" aria-labelledby="cat-support">
+          <h2 id="cat-support">Support, license, and voluntary support</h2>
 
-        <details class="faq-item" id="get-help">
-          <summary>
-            <span class="summary-label">How do I report a bug or contribute?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#get-help" aria-label="Link to reporting bugs and contributing">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Use GitHub Issues for bug reports and feature requests, and check <code>good first issue</code> labels or <code>CONTRIBUTING.md</code> to contribute code or docs.</strong></p>
-            <ul>
-              <li><strong>Bug reports &amp; feature requests:</strong> <a href="https://github.com/Sczitzo/Draftr/issues/new/choose">Choose a GitHub issue template</a> (you can copy sanitized local diagnostics from Draftr's Help/Settings screen without leaking keys or drafts).</li>
-              <li><strong>Starter contributor tasks:</strong> Browse <a href="https://github.com/Sczitzo/Draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">good first issue</a> and <a href="https://github.com/Sczitzo/Draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22">help wanted</a>, and read <a href="https://github.com/Sczitzo/Draftr/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>.</li>
-            </ul>
-          </div>
-        </details>
+          <details class="faq-item" id="get-help">
+            <summary>
+              <span class="summary-label">How do I report a bug or contribute?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Use GitHub Issues for bug reports and feature requests, and check <code>good first issue</code> labels or <code>CONTRIBUTING.md</code> to contribute code or docs.</strong></p>
+              <ul>
+                <li><strong>Bug reports and feature requests:</strong> <a href="https://github.com/Sczitzo/Draftr/issues/new/choose">Choose a GitHub issue template</a> (you can copy sanitized local diagnostics from Draftr’s Help or Settings screen without leaking keys or drafts).</li>
+                <li><strong>Starter contributor tasks:</strong> Browse <a href="https://github.com/Sczitzo/Draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">good first issue</a> and <a href="https://github.com/Sczitzo/Draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22">help wanted</a>, and read <a href="https://github.com/Sczitzo/Draftr/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>.</li>
+              </ul>
+                          <p class="faq-permalink"><a class="anchor-link" href="#get-help" aria-label="Link to reporting bugs and contributing">Permalink to this answer</a></p>
+            </div>
+          </details>
 
-        <details class="faq-item" id="license-and-donations">
-          <summary>
-            <span class="summary-label">What is Draftr's license, and how can I support the project?</span>
-            <span class="summary-actions">
-              <a class="anchor-link" href="#license-and-donations" aria-label="Link to license and voluntary support">#</a>
-              <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </span>
-          </summary>
-          <div class="faq-answer">
-            <p><strong>Draftr is free and open-source under the MIT License, with optional voluntary PayPal support ("Buy Me a Taco").</strong></p>
-            <p>You are welcome to use, modify, and distribute Draftr under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. If you sell Draftr as-is or under your own name, please credit Cam (Sczitzo) and link back to <a href="https://github.com/Sczitzo/Draftr">github.com/Sczitzo/Draftr</a>; sharing a portion of commercial resale proceeds is voluntary and appreciated.</p>
-            <p>To support development directly, use the voluntary <a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">Buy Me a Taco (PayPal donation)</a> link. Draftr remains free and open-source regardless of donations.</p>
-          </div>
-        </details>
-      </section>
+          <details class="faq-item" id="license-and-donations">
+            <summary>
+              <span class="summary-label">What is Draftr’s license, and how can I support the project?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>Draftr is free and open-source under the MIT License, with optional voluntary PayPal support (“Buy Me a Taco”).</strong></p>
+              <p>You are welcome to use, modify, and distribute Draftr under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. If you sell Draftr as-is or under your own name, please credit Cam (Sczitzo) and link back to <a href="https://github.com/Sczitzo/Draftr">github.com/Sczitzo/Draftr</a>; sharing a portion of commercial resale proceeds is voluntary and appreciated.</p>
+              <p>To support development directly, use the voluntary <a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">Buy Me a Taco (PayPal donation)</a> link. Draftr remains free and open-source regardless of donations.</p>
+                          <p class="faq-permalink"><a class="anchor-link" href="#license-and-donations" aria-label="Link to license and voluntary support">Permalink to this answer</a></p>
+            </div>
+          </details>
+        </section>
+      </div>
     </div>
   </main>
 
-  <footer>
-    <div class="footer-content">
-      <div class="footer-meta">2026 · Built by <a href="about.html">Cam (@Sczitzo)</a> · MIT License</div>
-      <div class="footer-links">
+  <footer class="site-footer">
+    <div class="container footer-mast">
+      <div class="footer-brand">
+        <a href="./" class="brand-link" aria-label="Draftr home">
+          <img src="images/draftr-icon.png" alt="" width="30" height="30">
+          <span>Draft<span class="brand-accent">r</span></span>
+        </a>
+        <p>Built in 2026 by <a href="about.html">Cam (@Sczitzo)</a> under the MIT License.</p>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
         <a href="./">Home</a>
         <a href="about.html">About</a>
         <a href="faq.html">FAQ</a>
@@ -1289,7 +705,7 @@ cargo build --release --locked</code></pre>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security</a>
         <a href="llms.txt">llms.txt</a>
         <a href="sitemap.xml">sitemap.xml</a>
-      </div>
+      </nav>
     </div>
   </footer>
 
@@ -1324,7 +740,6 @@ cargo build --release --locked</code></pre>
       root.addEventListener("click", function (event) {
         const anchor = event.target.closest ? event.target.closest("a.anchor-link") : null;
         if (!anchor) return;
-        event.stopPropagation();
         const item = anchor.closest("details.faq-item");
         if (item) {
           item.open = true;

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Draftr: Free Offline Voice Dictation, File Transcription &amp; Meeting Notes for Windows</title>
-  <meta name="description" content="Free, MIT open-source Windows 10 and 11 voice dictation, offline audio file transcription, and bot-free meeting notes. Pure Rust with bundled CPU English speech.">
+  <title>Draftr: Offline Voice Dictation, Bot-Free Meetings and AI Memory for Windows</title>
+  <meta name="description" content="Free, MIT open-source Windows 10 and 11 voice dictation, offline audio file transcription, bot-free meeting notes, and local MCP/CLI memory for your AI agent.">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <meta name="google-site-verification" content="uj77vkNSHhR8TjN-8Lh4IgLlwMMSD7eW3CqRGJSi5cQ">
   <meta name="msvalidate.01" content="4AA13A27E1A04E354DC92D92626B0B25">
@@ -13,8 +13,8 @@
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Draftr">
-  <meta property="og:title" content="Draftr: Free Offline Voice Dictation, File Transcription &amp; Meeting Notes for Windows">
-  <meta property="og:description" content="Hold a key to type with your voice offline on CPU, transcribe audio files locally, or take meeting notes without inviting a bot. Free and open-source for Windows 10 and 11.">
+  <meta property="og:title" content="Draftr: Offline Voice Dictation, Bot-Free Meetings and AI Memory for Windows">
+  <meta property="og:description" content="Hold a key to type by voice offline on CPU, record bot-free meeting notes, and query your meetings and notes inside your AI agent without copy-pasting.">
   <meta property="og:url" content="https://sczitzo.github.io/Draftr/">
   <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
   <meta property="og:image:width" content="1280">
@@ -22,20 +22,16 @@
   <meta property="og:image:alt" content="Draftr v1.23.1 offline voice dictation, Prompt Lab, and bot-free meeting notes for Windows">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Draftr: Free Offline Voice Dictation &amp; Meeting Notes for Windows">
-  <meta name="twitter:description" content="Free, pure-Rust Windows voice typing, offline file transcription, and bot-free meeting notes. Bundled CPU English speech with 0 MB idle GPU.">
+  <meta name="twitter:title" content="Draftr: Offline Voice Dictation and Meeting Memory for Windows">
+  <meta name="twitter:description" content="Free, pure-Rust Windows voice typing, bot-free meeting notes, and local MCP/CLI agent memory. Bundled CPU English speech with 0 MB idle GPU.">
   <meta name="twitter:image" content="https://sczitzo.github.io/Draftr/og-card.png">
-
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700&family=Fira+Code:wght@400;600&display=swap" rel="stylesheet">
 
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "Draftr",
-    "description": "Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, Ask Screen, and Prompt Lab for 64-bit Windows 10 and 11.",
+    "description": "Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, local MCP/CLI workspace automation, Ask Screen, and Prompt Lab for 64-bit Windows 10 and 11.",
     "url": "https://sczitzo.github.io/Draftr/",
     "codeRepository": "https://github.com/Sczitzo/Draftr",
     "softwareVersion": "1.23.1",
@@ -59,835 +55,266 @@
   }
   </script>
 
-  <style>
-    :root {
-      --background: #0f1115;
-      --surface: #171a21;
-      --surface-elevated: #1d222c;
-      --text: #e7e9ee;
-      --muted: #9198a6;
-      --primary: #38bdf8;
-      --primary-hover: #0ea5e9;
-      --on-primary: #07131c;
-      --accent: #fbbf24;
-      --border: #262a33;
-      --rounded-base: 10px;
-    }
-
-    *, *::before, *::after {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
-
-    html {
-      scroll-behavior: smooth;
-      scroll-padding-top: 84px;
-    }
-
-    body {
-      font-family: 'Manrope', 'Segoe UI', system-ui, -apple-system, sans-serif;
-      background-color: var(--background);
-      color: var(--text);
-      line-height: 1.75;
-      font-size: 1rem;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    a {
-      color: var(--primary);
-      text-underline-offset: 3px;
-    }
-
-    a:hover {
-      color: #7dd3fc;
-    }
-
-    :focus-visible {
-      outline: 2px solid var(--primary);
-      outline-offset: 2px;
-    }
-
-    .skip-link {
-      position: absolute;
-      left: -9999px;
-      top: 12px;
-      z-index: 500;
-      padding: 0.5rem 1rem;
-      background: var(--primary);
-      color: var(--on-primary);
-      border-radius: 6px;
-      font-weight: 700;
-      text-decoration: none;
-    }
-
-    .skip-link:focus-visible {
-      left: 16px;
-    }
-
-    /* Header */
-    header {
-      background-color: var(--surface);
-      border-bottom: 1px solid var(--border);
-      position: sticky;
-      top: 0;
-      z-index: 100;
-    }
-
-    nav.top-nav {
-      max-width: 1200px;
-      margin: 0 auto;
-      padding: 1rem 2rem;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 1.5rem;
-      flex-wrap: wrap;
-    }
-
-    .logo {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      text-decoration: none;
-      color: var(--text);
-      flex-shrink: 0;
-    }
-
-    .logo img {
-      width: 32px;
-      height: 32px;
-      border-radius: 8px;
-      display: block;
-    }
-
-    .logo-title {
-      font-size: 1.5rem;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-    }
-
-    .nav-links {
-      display: flex;
-      gap: 1.5rem;
-      list-style: none;
-      flex-wrap: wrap;
-      align-items: center;
-    }
-
-    .nav-links a {
-      color: var(--text);
-      text-decoration: none;
-      position: relative;
-      font-size: 0.95rem;
-      transition: color 0.2s;
-    }
-
-    .nav-links a::after {
-      content: '';
-      position: absolute;
-      bottom: -3px;
-      left: 0;
-      width: 0;
-      height: 2px;
-      background-color: var(--primary);
-      transition: width 0.2s;
-    }
-
-    .nav-links a:hover,
-    .nav-links a[aria-current="page"] {
-      color: var(--primary);
-    }
-
-    .nav-links a:hover::after,
-    .nav-links a[aria-current="page"]::after {
-      width: 100%;
-    }
-
-    /* Hero */
-    .hero {
-      max-width: 1200px;
-      margin: 0 auto;
-      padding: 4rem 2rem 2.5rem;
-      text-align: center;
-    }
-
-    .hero h1 {
-      font-size: clamp(2.15rem, 4.8vw, 3.6rem);
-      font-weight: 700;
-      margin-bottom: 1.25rem;
-      line-height: 1.18;
-      letter-spacing: -0.02em;
-    }
-
-    .hero-description {
-      font-size: 1.2rem;
-      color: var(--muted);
-      margin: 0 auto 2rem;
-      max-width: 780px;
-    }
-
-    .hero-stats {
-      display: flex;
-      justify-content: center;
-      gap: 0.75rem;
-      margin-bottom: 2.25rem;
-      flex-wrap: wrap;
-    }
-
-    .stat-chip {
-      background-color: var(--surface);
-      border: 1px solid var(--border);
-      padding: 0.45rem 0.95rem;
-      border-radius: 20px;
-      font-family: 'Fira Code', 'Cascadia Mono', 'Consolas', monospace;
-      font-size: 0.85rem;
-      color: var(--primary);
-    }
-
-    .stat-chip.gold {
-      color: var(--accent);
-    }
-
-    .hero-demo {
-      margin: 2.25rem 0;
-      border-radius: var(--rounded-base);
-      border: 1px solid var(--border);
-      overflow: hidden;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-      background: var(--surface);
-    }
-
-    .hero-demo img {
-      width: 100%;
-      height: auto;
-      display: block;
-    }
-
-    .cta-buttons {
-      display: flex;
-      gap: 1rem;
-      justify-content: center;
-      margin-top: 2rem;
-      flex-wrap: wrap;
-    }
-
-    .cta-note {
-      margin: 0.95rem auto 0;
-      max-width: 680px;
-      font-size: 0.92rem;
-      color: var(--muted);
-      line-height: 1.55;
-    }
-
-    .btn {
-      padding: 0.75rem 1.5rem;
-      border-radius: 6px;
-      text-decoration: none;
-      font-weight: 600;
-      transition: all 0.2s;
-      border: 2px solid transparent;
-      cursor: pointer;
-      font-size: 1rem;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
-
-    .btn-primary {
-      background-color: var(--primary);
-      color: var(--on-primary);
-    }
-
-    .btn-primary:hover {
-      background-color: var(--primary-hover);
-      color: var(--on-primary);
-      transform: translateY(-2px);
-    }
-
-    .btn-secondary {
-      background-color: transparent;
-      color: var(--primary);
-      border-color: var(--primary);
-    }
-
-    .btn-secondary:hover {
-      background-color: var(--primary);
-      color: var(--on-primary);
-    }
-
-    /* Section containers */
-    .section-wrap {
-      max-width: 1200px;
-      margin: 4rem auto;
-      padding: 0 2rem;
-    }
-
-    .section-title {
-      font-size: clamp(1.65rem, 3vw, 2rem);
-      font-weight: 700;
-      margin-bottom: 0.75rem;
-      text-align: center;
-      letter-spacing: -0.015em;
-    }
-
-    .section-subtitle {
-      text-align: center;
-      color: var(--muted);
-      max-width: 760px;
-      margin: 0 auto 2.25rem;
-      font-size: 1rem;
-    }
-
-    /* Features Grid */
-    .feature-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-      gap: 1.75rem;
-    }
-
-    .feature-card {
-      background-color: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--rounded-base);
-      padding: 1.85rem;
-      transition: transform 0.2s, box-shadow 0.2s, border-color 0.2s;
-      display: flex;
-      flex-direction: column;
-      gap: 0.75rem;
-    }
-
-    .feature-card:hover {
-      transform: translateY(-4px);
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
-      border-color: rgba(56, 189, 248, 0.45);
-    }
-
-    .feature-icon {
-      width: 44px;
-      height: 44px;
-      color: var(--text);
-      margin-bottom: 0.25rem;
-    }
-
-    .feature-card h3 {
-      font-size: 1.25rem;
-      color: var(--primary);
-      font-weight: 700;
-    }
-
-    .feature-card p {
-      color: var(--muted);
-      line-height: 1.65;
-      font-size: 0.96rem;
-    }
-
-    .feature-links {
-      margin-top: auto;
-      padding-top: 0.5rem;
-      font-size: 0.9rem;
-    }
-
-    /* Benchmarks Surface Container */
-    .surface-panel {
-      background-color: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--rounded-base);
-      padding: 2rem;
-    }
-
-    .sub-heading {
-      font-size: 1.2rem;
-      font-weight: 700;
-      color: var(--text);
-      margin: 2.25rem 0 0.5rem;
-      text-align: center;
-    }
-
-    .sub-heading.first {
-      margin-top: 0.75rem;
-    }
-
-    .sub-note {
-      text-align: center;
-      color: var(--muted);
-      font-size: 0.92rem;
-      max-width: 780px;
-      margin: 0 auto 1.25rem;
-    }
-
-    .table-scroll {
-      width: 100%;
-      overflow-x: auto;
-      margin-bottom: 1.25rem;
-    }
-
-    .benchmark-table {
-      width: 100%;
-      border-collapse: collapse;
-      min-width: 520px;
-    }
-
-    .benchmark-table th,
-    .benchmark-table td {
-      padding: 0.9rem 1rem;
-      text-align: left;
-      border-bottom: 1px solid var(--border);
-      vertical-align: top;
-    }
-
-    .benchmark-table th {
-      font-weight: 600;
-      color: var(--primary);
-      white-space: nowrap;
-    }
-
-    .benchmark-table tr:last-child td {
-      border-bottom: none;
-    }
-
-    .benchmark-value {
-      font-family: 'Fira Code', 'Cascadia Mono', 'Consolas', monospace;
-      font-weight: 600;
-      color: var(--accent);
-      white-space: nowrap;
-    }
-
-    .comparison-table {
-      width: 100%;
-      border-collapse: collapse;
-      margin-top: 0.75rem;
-      min-width: 620px;
-    }
-
-    .comparison-table th,
-    .comparison-table td {
-      padding: 0.8rem 0.9rem;
-      text-align: left;
-      border: 1px solid var(--border);
-      vertical-align: top;
-      font-size: 0.93rem;
-    }
-
-    .comparison-table th {
-      background-color: var(--background);
-      font-weight: 600;
-      color: var(--primary);
-    }
-
-    .comparison-table td.num {
-      font-family: 'Fira Code', 'Cascadia Mono', 'Consolas', monospace;
-      white-space: nowrap;
-    }
-
-    .proof-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-      gap: 1.5rem;
-      margin: 1.5rem 0 2rem;
-    }
-
-    .proof-card {
-      background: var(--background);
-      border: 1px solid var(--border);
-      border-radius: var(--rounded-base);
-      overflow: hidden;
-    }
-
-    .proof-card img {
-      width: 100%;
-      height: auto;
-      display: block;
-    }
-
-    .proof-card figcaption {
-      padding: 0.85rem 1rem;
-      font-size: 0.9rem;
-      color: var(--muted);
-    }
-
-    .proof-card figcaption strong {
-      color: var(--accent);
-      font-family: 'Fira Code', monospace;
-    }
-
-    .method-note {
-      color: var(--muted);
-      font-size: 0.9rem;
-      margin-top: 0.75rem;
-      text-align: center;
-    }
-
-    /* Architecture */
-    .architecture-diagram {
-      background-color: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--rounded-base);
-      padding: 2rem;
-      margin-bottom: 1.75rem;
-      text-align: center;
-    }
-
-    .architecture-diagram p {
-      color: var(--muted);
-      font-size: 0.95rem;
-      margin-bottom: 1.25rem;
-    }
-
-    .architecture-diagram svg {
-      max-width: 100%;
-      height: auto;
-      display: block;
-      margin: 0 auto;
-    }
-
-    .repo-card {
-      background-color: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--rounded-base);
-      padding: 1.75rem;
-    }
-
-    .repo-card h3 {
-      font-size: 1.2rem;
-      margin-bottom: 1rem;
-      color: var(--primary);
-    }
-
-    .repo-card pre {
-      font-family: 'Fira Code', 'Cascadia Mono', 'Consolas', monospace;
-      font-size: 0.875rem;
-      color: var(--muted);
-      overflow-x: auto;
-      line-height: 1.65;
-    }
-
-    /* Quickstart & Download Status Grid */
-    .info-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-      gap: 1.75rem;
-    }
-
-    .info-card {
-      background-color: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--rounded-base);
-      padding: 1.85rem;
-    }
-
-    .info-card h3 {
-      font-size: 1.25rem;
-      color: var(--primary);
-      margin-bottom: 0.85rem;
-    }
-
-    .info-card p {
-      color: var(--muted);
-      font-size: 0.95rem;
-      margin-bottom: 0.85rem;
-    }
-
-    .info-card ul {
-      list-style: none;
-      margin-bottom: 0.85rem;
-    }
-
-    .info-card li {
-      color: var(--muted);
-      font-size: 0.95rem;
-      margin-bottom: 0.55rem;
-      padding-left: 1.25rem;
-      position: relative;
-    }
-
-    .info-card li::before {
-      content: '▸';
-      position: absolute;
-      left: 0;
-      color: var(--primary);
-    }
-
-    .info-card strong {
-      color: var(--text);
-    }
-
-    code {
-      font-family: 'Fira Code', 'Cascadia Mono', 'Consolas', monospace;
-      font-size: 0.88em;
-      background: var(--background);
-      color: var(--text);
-      padding: 0.15rem 0.4rem;
-      border-radius: 4px;
-      border: 1px solid var(--border);
-    }
-
-    /* Support */
-    .support-card {
-      background-color: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--rounded-base);
-      padding: 2.25rem;
-      text-align: center;
-    }
-
-    .support-card h2 {
-      font-size: 1.65rem;
-      margin-bottom: 0.85rem;
-    }
-
-    .support-card p {
-      color: var(--muted);
-      max-width: 720px;
-      margin: 0 auto 1rem;
-    }
-
-    .taco-wrap {
-      margin-top: 1.5rem;
-      display: inline-block;
-    }
-
-    /* Footer */
-    footer {
-      background-color: var(--surface);
-      border-top: 1px solid var(--border);
-      padding: 2rem;
-      margin-top: 4rem;
-    }
-
-    .footer-content {
-      max-width: 1200px;
-      margin: 0 auto;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 1rem 2rem;
-    }
-
-    .footer-meta {
-      color: var(--muted);
-      font-size: 0.9rem;
-    }
-
-    .footer-links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.75rem 1.25rem;
-      font-size: 0.9rem;
-    }
-
-    .footer-links a {
-      color: var(--primary);
-      text-decoration: none;
-    }
-
-    .footer-links a:hover {
-      text-decoration: underline;
-    }
-
-    /* Motion */
-    @keyframes fadeIn {
-      from {
-        opacity: 0;
-        transform: translateY(16px);
-      }
-      to {
-        opacity: 1;
-        transform: translateY(0);
-      }
-    }
-
-    @media (prefers-reduced-motion: no-preference) {
-      .fade-in {
-        animation: fadeIn 0.4s ease-out both;
-      }
-      .fade-in:nth-of-type(2) { animation-delay: 0.08s; }
-      .fade-in:nth-of-type(3) { animation-delay: 0.14s; }
-      .fade-in:nth-of-type(4) { animation-delay: 0.2s; }
-    }
-
-    @media (max-width: 768px) {
-      nav.top-nav {
-        padding: 0.9rem 1.25rem;
-      }
-
-      .nav-links {
-        gap: 0.85rem 1.15rem;
-      }
-
-      .hero {
-        padding: 2.75rem 1.25rem 2rem;
-      }
-
-      .hero-description {
-        font-size: 1rem;
-      }
-
-      .section-wrap {
-        padding: 0 1.25rem;
-        margin: 3rem auto;
-      }
-
-      .surface-panel,
-      .architecture-diagram,
-      .repo-card,
-      .info-card,
-      .support-card {
-        padding: 1.35rem;
-      }
-
-      .cta-buttons {
-        flex-direction: column;
-        width: 100%;
-      }
-
-      .btn {
-        width: 100%;
-      }
-
-      .footer-content {
-        flex-direction: column;
-        text-align: center;
-      }
-
-      .footer-links {
-        justify-content: center;
-      }
-    }
-  </style>
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
 
-  <header>
-    <nav class="top-nav" aria-label="Primary">
-      <a href="./" class="logo">
-        <img src="images/draftr-icon.png" alt="" width="32" height="32">
-        <span class="logo-title">Draftr</span>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="./" class="brand-link" aria-label="Draftr home">
+        <img src="images/draftr-icon.png" alt="" width="30" height="30">
+        <span>Draft<span class="brand-accent">r</span></span>
       </a>
-      <ul class="nav-links">
-        <li><a href="#features">Features</a></li>
-        <li><a href="#benchmarks">Benchmarks</a></li>
-        <li><a href="#windows-download-status">Download</a></li>
-        <li><a href="about.html">About</a></li>
-        <li><a href="faq.html">FAQ</a></li>
-        <li><a href="https://github.com/Sczitzo/Draftr">GitHub</a></li>
-      </ul>
-    </nav>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#ai-memory">AI and MCP</a>
+        <a href="#features">Workflows</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#windows-download-status">Download</a>
+        <a href="about.html">About</a>
+        <a href="faq.html">FAQ</a>
+        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
+      </nav>
+    </div>
   </header>
 
   <main id="main">
-    <section class="hero fade-in" aria-labelledby="hero-title">
-      <h1 id="hero-title">Free, open-source Windows dictation, file transcription and meeting notes</h1>
-      <p class="hero-description">English speech runs offline on CPU with zero dedicated GPU required. Hold a key to type with your voice, transcribe audio files, or take meeting notes without inviting a bot.</p>
-
-      <div class="hero-stats" aria-label="Release highlights">
-        <span class="stat-chip">v1.23.1</span>
-        <span class="stat-chip">MIT License</span>
-        <span class="stat-chip">100% Pure Rust</span>
-        <span class="stat-chip">729 MB ZIP · 819 MB extracted</span>
-        <span class="stat-chip gold">363 ms live CPU median</span>
-        <span class="stat-chip">0 MB idle GPU</span>
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <h1 id="hero-title">Voice typing and meeting memory for Windows</h1>
+          <p class="lead">Speak offline on CPU, record bot-free calls, and ask your AI directly.</p>
+          <div class="hero-actions">
+            <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1" class="btn-primary">Download for Windows</a>
+            <a href="https://github.com/Sczitzo/Draftr" class="btn-secondary">View on GitHub</a>
+          </div>
+          <p class="hero-note">Free MIT release v1.23.1: download <code>Draftr-v1.23.1-windows-x64.zip</code> (729 MB) and extract all 25 files (standalone <code>Draftr.exe</code> on GitHub is for in-app updates only). Because Draftr is an independent open-source app without a paid signing certificate, verify the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">SHA-256 checksum</a> first before clicking <strong>More info</strong> and <strong>Run anyway</strong> in Windows SmartScreen.</p>
+          <div class="hero-meta-row" aria-label="Verified highlights">
+            <span><strong>363 ms</strong> live CPU median</span>
+            <span><strong>0 MB</strong> idle GPU</span>
+            <span><strong>10</strong> local MCP tools</span>
+            <span><strong>729 MB</strong> offline ZIP</span>
+          </div>
+        </div>
+        <figure class="frame-media">
+          <picture>
+            <source srcset="images/dictation.webp" type="image/webp">
+            <img src="images/dictation.png" alt="Draftr v1.23.1 Home screen in Midnight beacon recording live offline dictation with the Listening card and Voice test monitor." width="1280" height="854" fetchpriority="high">
+          </picture>
+        </figure>
       </div>
-
-      <div class="hero-demo">
-        <img src="images/hero-demo.gif" alt="Draftr v1.23.1 animated tour showing live offline voice dictation with the floating Lantern, Prompt Lab with project-folder context, bot-free meeting notes, writing preferences, and Insights." width="1280" height="800">
-      </div>
-
-      <div class="cta-buttons">
-        <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1" class="btn btn-primary">Download for Windows (v1.23.1)</a>
-        <a href="https://github.com/Sczitzo/Draftr" class="btn btn-secondary">View on GitHub</a>
-      </div>
-      <p class="cta-note"><code>Draftr.exe</code> is not code-signed, so Windows SmartScreen will warn you on first launch — verify the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">SHA-256 checksum</a>, then click <strong>More info → Run anyway</strong>.</p>
     </section>
 
-    <section class="section-wrap fade-in" id="features" aria-labelledby="features-title">
-      <div id="workflows">
-        <h2 class="section-title" id="features-title">Powerful Features</h2>
-        <p class="section-subtitle">Built in pure Rust for 64-bit Windows 10 and 11 with 10 WCAG AA-verified themes across 3 layouts, instant offline speech, and bundled local CLI &amp; MCP automation.</p>
+    <section class="band" id="ai-memory" aria-labelledby="ai-memory-title">
+      <div class="container">
+        <div class="section-head">
+          <h2 id="ai-memory-title">Consult your AI without copy-pasting</h2>
+          <p class="lead">Connect your local meetings, notes, and tasks directly to your favorite AI assistant over Model Context Protocol (MCP, the local plugin standard) or the bundled CLI.</p>
+          <ul class="client-list" aria-label="Supported AI assistants">
+            <li class="client-tag">Claude Desktop</li>
+            <li class="client-tag">Cursor</li>
+            <li class="client-tag">Antigravity</li>
+            <li class="client-tag">VS Code</li>
+            <li class="client-tag">Codex</li>
+            <li class="client-tag">Claude Code</li>
+          </ul>
+        </div>
 
-        <div class="feature-grid">
-          <article class="feature-card">
-            <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
-              <line x1="12" y1="19" x2="12" y2="23"></line>
-              <line x1="8" y1="23" x2="16" y2="23"></line>
-            </svg>
-            <h3>Voice Typing &amp; Lantern</h3>
-            <p>Hold <code>Right Ctrl</code> (or tap for hands-free mode) to speak in any app. Stationary-by-default floating Lantern with optional Classic dodge, live self-correction cleanup, and a 3-item Recovery stack if pasting is blocked.</p>
+        <div class="usecase-grid">
+          <article class="usecase-card">
+            <h3>Search past calls</h3>
+            <dl class="usecase-dl">
+              <div class="usecase-field">
+                <dt class="usecase-label usecase-label--amber">Prompt</dt>
+                <dd class="usecase-prompt">“What did we agree about onboarding pricing across calls?”</dd>
+              </div>
+              <div class="usecase-field usecase-field--ruled">
+                <dt class="usecase-label usecase-label--blue">MCP tool</dt>
+                <dd class="tool-row"><code class="code-blue">ask_meetings</code></dd>
+              </div>
+              <div class="usecase-field usecase-field--ruled">
+                <dt class="usecase-label usecase-label--green">Result</dt>
+                <dd>Runs an instant offline keyword search across saved calls and returns grounded passages with <code class="code-ink">[MM:SS]</code> citations.</dd>
+              </div>
+            </dl>
           </article>
 
-          <article class="feature-card">
-            <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M9 18V5l12-2v13"></path>
-              <circle cx="6" cy="18" r="3"></circle>
-              <circle cx="18" cy="16" r="3"></circle>
-            </svg>
-            <h3>File Transcription</h3>
-            <p>Transcribe WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks offline via Windows Media Foundation. Interrupted imports stay clearly labeled <strong>Incomplete</strong> across Scratchpad, Meetings, History, and copies.</p>
-            <div class="feature-links">
-              <a href="guides/transcribe-mp3-offline.html">Read offline MP3 guide →</a>
+          <article class="usecase-card">
+            <h3>Read your own call notes</h3>
+            <dl class="usecase-dl">
+              <div class="usecase-field">
+                <dt class="usecase-label usecase-label--amber">Prompt</dt>
+                <dd class="usecase-prompt">“Read my Live Notepad notes and transcript from today’s call.”</dd>
+              </div>
+              <div class="usecase-field usecase-field--ruled">
+                <dt class="usecase-label usecase-label--blue">MCP tools</dt>
+                <dd class="tool-row"><code class="code-blue">list_meetings</code><code class="code-blue">get_meeting</code></dd>
+              </div>
+              <div class="usecase-field usecase-field--ruled">
+                <dt class="usecase-label usecase-label--green">Result</dt>
+                <dd>Returns your own <code class="code-ink">my_notes</code> alongside the summary, action items, and speaker turns.</dd>
+              </div>
+            </dl>
+          </article>
+
+          <article class="usecase-card">
+            <h3>Pull open tasks and voice notes</h3>
+            <dl class="usecase-dl">
+              <div class="usecase-field">
+                <dt class="usecase-label usecase-label--amber">Prompt</dt>
+                <dd class="usecase-prompt">“Show my open meeting tasks and recent voice notes.”</dd>
+              </div>
+              <div class="usecase-field usecase-field--ruled">
+                <dt class="usecase-label usecase-label--blue">MCP tools</dt>
+                <dd class="tool-row"><code class="code-blue">list_tasks</code><code class="code-blue">scratchpad</code><code class="code-blue">search_dictations</code></dd>
+              </div>
+              <div class="usecase-field usecase-field--ruled">
+                <dt class="usecase-label usecase-label--green">Result</dt>
+                <dd>Pulls open tasks, Scratchpad notes, and past dictations directly into your agent on demand.</dd>
+              </div>
+            </dl>
+          </article>
+        </div>
+
+        <div class="split-media-aside">
+          <div class="stack-md">
+            <figure class="frame-media">
+              <picture>
+                <source srcset="images/integrations.webp" type="image/webp">
+                <img src="images/integrations.png" alt="Draftr v1.23.1 Settings Integrations screen in Midnight beacon showing one-click Copy Config JSON buttons for Claude Desktop, Cursor, Antigravity, and VS Code alongside Read-only default and Local CLI." width="1280" height="854" loading="lazy">
+              </picture>
+              <figcaption class="frame-caption">Connect once in Settings, Integrations with one-click JSON copy (Draftr fills in your extracted portable folder path automatically on your PC) or run <code class="code-blue">draftr-cli.exe</code> in any terminal agent.</figcaption>
+            </figure>
+            <pre class="code-block"><code>.\draftr-cli.exe --json meetings list
+.\draftr-cli.exe --json tasks list --status open
+.\draftr-cli.exe mcp-config claude</code></pre>
+          </div>
+
+          <aside class="spec-box" aria-labelledby="mcp-specs-title">
+            <h3 id="mcp-specs-title">System and security specs</h3>
+            <dl class="spec-dl">
+              <div class="spec-item">
+                <dt class="spec-term spec-term--blue">Headless local binaries</dt>
+                <dd class="spec-detail"><code class="code-blue">Draftr.exe mcp</code> (local MCP server) and <code class="code-blue">draftr-cli.exe</code> (JSON CLI) read local history even when the Draftr window is closed.</dd>
+              </div>
+              <div class="spec-item">
+                <dt class="spec-term spec-term--blue">Saved-call indexing</dt>
+                <dd class="spec-detail">Meetings become queryable in <code class="code-blue">meetings.json</code> as soon as you finish and save the recording.</dd>
+              </div>
+              <div class="spec-item">
+                <dt class="spec-term spec-term--amber">Read-only by default</dt>
+                <dd class="spec-detail">Write actions stay locked until you turn on <strong>Allow MCP write tools</strong> in Settings or pass <code class="code-amber">--allow-writes</code>.</dd>
+              </div>
+              <div class="spec-item">
+                <dt class="spec-term spec-term--green">0 MB duplicate VRAM</dt>
+                <dd class="spec-detail">Uses <code class="code-green">0 MB</code> of extra GPU memory and returns instant offline keyword excerpts whenever the open app or tray holds Built-in GPU VRAM.</dd>
+              </div>
+              <div class="spec-item">
+                <dt class="spec-term spec-term--green">Hardened local scope</dt>
+                <dd class="spec-detail">Scoped strictly to local Draftr data with zero remote microphone, screen capture, or bulk delete-all access.</dd>
+              </div>
+            </dl>
+            <div class="spec-actions">
+              <a class="btn-secondary" href="faq.html#cli-and-mcp">See all 10 MCP tools and CLI commands</a>
+              <a class="btn-secondary" href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">Browse runnable PowerShell examples</a>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-space" id="features" aria-labelledby="features-title">
+      <div class="container" id="workflows">
+        <div class="section-head">
+          <h2 id="features-title">Built around four daily bottlenecks</h2>
+          <p class="lead">Native pure Rust for 64-bit Windows 10 and 11 with 10 WCAG AA-verified themes across 3 layouts, bundled offline English speech, and zero cloud lock-in.</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-tile bento-tile--lead" id="meetings">
+            <h3>Bot-free meeting notes</h3>
+            <p>Capture your microphone and Windows computer audio locally without inviting a bot into Zoom, Teams, or Meet. Jot priorities in <strong>Live Notepad</strong>, fix grouped speaker names with undo, and sync action items straight into <strong>Tasks</strong>.</p>
+            <figure class="frame-media">
+              <img src="images/draftr-meetings-saved-notes.png" alt="Draftr My Notes tab showing saved notes from an Apollo 11 podcast replay beside the Transcript tab." width="1284" height="946" loading="lazy">
+            </figure>
+            <div class="link-row">
+              <a href="guides/transcribe-meeting-without-bot.html">Read the bot-free meeting guide</a>
+              <a href="images/draftr-meetings-preview.gif">Watch the 8-second silent preview</a>
             </div>
           </article>
 
-          <article class="feature-card" id="meetings">
-            <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
-            </svg>
-            <h3>Meeting Notes</h3>
-            <p>Capture your microphone and computer audio locally without inviting a bot into the call. Take notes in <strong>Live Notepad</strong>, review grouped speaker turns with undoable renames, and sync action items to <strong>Tasks</strong>.</p>
-            <div class="feature-links">
-              <a href="guides/transcribe-meeting-without-bot.html">Read bot-free meeting guide →</a> · <a href="images/draftr-meetings-preview.gif">8s GIF</a>
-            </div>
+          <article class="bento-tile bento-tile--side">
+            <h3>Clean dictation, Lantern, and unified Tasks</h3>
+            <p>Hold <code>Right Ctrl</code> (or tap for hands-free mode) to resolve vocal fillers and spoken self-corrections locally while the stationary floating Lantern keeps a 3-item Recovery stack. Meeting action items and Scratchpad checklists flow automatically into one <strong>Tasks</strong> list with <strong>Open source</strong> links.</p>
+            <figure class="lantern-figure">
+              <img src="images/lantern.png" alt="Draftr v1.23.1 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, drag handle, and settings gear." width="711" height="396" loading="lazy">
+            </figure>
+            <figure class="frame-media">
+              <picture>
+                <source srcset="images/tasks.webp" type="image/webp">
+                <img src="images/tasks.png" alt="Draftr v1.23.1 Tasks screen in Midnight beacon showing unified manual, Scratchpad, and meeting action items with Open source buttons." width="1280" height="854" loading="lazy">
+              </picture>
+            </figure>
           </article>
 
-          <article class="feature-card">
-            <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-              <polyline points="14 2 14 8 20 8"></polyline>
-              <line x1="16" y1="13" x2="8" y2="13"></line>
-              <line x1="16" y1="17" x2="8" y2="17"></line>
-              <polyline points="10 9 9 9 8 9"></polyline>
-            </svg>
-            <h3>Prompt Lab</h3>
-            <p>Draft, dictate, score on a 10-point rubric, and refine prompts in place. Attach a local project folder respecting nested <code>.gitignore</code> rules and automatic secret scrubbing so rewrites stay grounded in real files.</p>
+          <article class="bento-tile bento-tile--half">
+            <h3>Repo-grounded Prompt Lab and Command Mode</h3>
+            <p>Attach a local repository in <strong>Prompt Lab</strong> (respecting nested <code>.gitignore</code> rules and scrubbing secrets) to score and refine coding prompts against real files. Rewrite highlighted passages inline, or press your system-wide <strong>Command Mode</strong> shortcut anywhere in Windows to speak an edit in place.</p>
+            <figure class="frame-media">
+              <picture>
+                <source srcset="images/prompt-lab.webp" type="image/webp">
+                <img src="images/prompt-lab.png" alt="Draftr v1.23.1 Prompt Lab in Midnight beacon showing a scored 8/10 draft, rubric breakdown popover, Add project folder bar, and Refine actions." width="1280" height="854" loading="lazy">
+              </picture>
+            </figure>
           </article>
 
-          <article class="feature-card">
-            <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
-              <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
-            </svg>
-            <h3>Rewrite Text &amp; Command Mode</h3>
-            <p>Highlight text inside Draftr for inline recipe rewrites with separate per-draft undo, or hold your system-wide Command Mode hotkey anywhere in Windows and speak an edit instruction in place.</p>
-          </article>
-
-          <article class="feature-card">
-            <svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
-              <line x1="8" y1="21" x2="16" y2="21"></line>
-              <line x1="12" y1="17" x2="12" y2="21"></line>
-            </svg>
-            <h3>Ask Screen &amp; CLI / MCP</h3>
-            <p>Capture the active window once on demand in RAM with local Ollama vision or opt-in cloud keys. Automate your local history, tasks, and notes via <code>draftr-cli.exe</code> and read-only-default <code>Draftr.exe mcp</code>.</p>
-            <div class="feature-links">
-              <a href="faq.html#cli-and-mcp">See CLI &amp; MCP commands →</a>
+          <article class="bento-tile bento-tile--half">
+            <h3>Offline file transcripts, Scratchpad, and Ask Screen</h3>
+            <p>Drop WAV, MP3, M4A, FLAC, WMA, AAC, or MP4 recordings onto Home to transcribe locally via Windows Media Foundation (interrupted imports stay clearly labeled <strong>Incomplete</strong>) and save them into editable <strong>Scratchpad</strong> notes with folders, checklists, and Markdown export. Or press <strong>Ask screen</strong> to query the active window once in RAM with local Ollama vision.</p>
+            <figure class="frame-media">
+              <picture>
+                <source srcset="images/scratchpad.webp" type="image/webp">
+                <img src="images/scratchpad.png" alt="Draftr v1.23.1 Scratchpad screen in Midnight beacon showing note search, All, Pinned, and folder filters, sample notes, and the checklist editor." width="1280" height="854" loading="lazy">
+              </picture>
+            </figure>
+            <div class="link-row">
+              <a href="guides/transcribe-mp3-offline.html">Read the offline MP3 transcription guide</a>
             </div>
           </article>
         </div>
       </div>
     </section>
 
-    <section class="section-wrap fade-in" id="benchmarks" aria-labelledby="benchmarks-title">
-      <div class="surface-panel">
-        <h2 class="section-title" id="benchmarks-title">Performance Benchmarks</h2>
+    <section class="section-space-lg" id="benchmarks" aria-labelledby="benchmarks-title">
+      <div class="container">
+        <div class="section-head">
+          <h2 id="benchmarks-title">Measured from key release to paste</h2>
+          <p class="lead">Live-microphone and synthetic Windows 11 timings on Intel Core i5-14400F, 32 GB RAM, and 8 GB RTX 4060.</p>
+        </div>
 
-        <h3 class="sub-heading first">Live microphone warm latency &amp; local AI cleanup (v1.23.1, December 14, 2026)</h3>
-        <p class="sub-note">Measured on Windows 11 (Intel Core i5-14400F, 32 GB RAM, 8 GB RTX 4060) across 10 unique live spoken sentences (5 Plain CPU, 5 messy sentences with fillers and spoken self-corrections, after 1 warm-up per mode) from physical key release to confirmed paste.</p>
+        <div class="stats-strip" aria-label="Measured v1.23.1 and v1.20.1 figures">
+          <div class="stat-item">
+            <span class="stat-num">363 ms</span>
+            <span class="stat-caption">Live CPU warm median (v1.23.1)</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-num">502 ms</span>
+            <span class="stat-caption">Clean Qwen3-4B GPU median (v1.23.1)</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-num">2.9%</span>
+            <span class="stat-caption">Synthetic word error rate (v1.20.1)</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-num">0 MB</span>
+            <span class="stat-caption">Startup and idle GPU VRAM</span>
+          </div>
+        </div>
+
+        <h3 class="sub-heading first">Live microphone warm latency and local AI cleanup (v1.23.1, December 14, 2026)</h3>
+        <p class="sub-note">Measured across 10 unique live spoken sentences (5 Plain CPU, 5 messy sentences with fillers and spoken self-corrections, after 1 warm-up per mode) from physical key release to confirmed paste.</p>
         <div class="table-scroll">
-          <table class="benchmark-table">
+          <table class="compare-table">
             <thead>
               <tr>
                 <th>Live dictation mode (warm)</th>
@@ -900,73 +327,98 @@
             <tbody>
               <tr>
                 <td><strong>Plain Dictation</strong> (Parakeet 0.6B on CPU)</td>
-                <td><span class="benchmark-value">362 ms</span></td>
-                <td><span class="benchmark-value">363 ms</span></td>
-                <td>277–411 ms</td>
-                <td>5/5</td>
+                <td class="num"><span class="benchmark-value">362 ms</span></td>
+                <td class="num"><span class="benchmark-value">363 ms</span></td>
+                <td class="num">277 to 411 ms</td>
+                <td class="num">5/5</td>
               </tr>
               <tr>
-                <td><strong>Clean Dictation + Self-Correction</strong> (Parakeet 0.6B CPU + Built-in Qwen3-4B Q4_K_M GPU)</td>
-                <td><span class="benchmark-value">503 ms</span></td>
-                <td><span class="benchmark-value">502 ms</span></td>
-                <td>358–674 ms</td>
-                <td>5/5</td>
+                <td><strong>Clean Dictation and Self-Correction</strong> (Parakeet 0.6B CPU plus Built-in Qwen3-4B Q4_K_M GPU)</td>
+                <td class="num"><span class="benchmark-value">503 ms</span></td>
+                <td class="num"><span class="benchmark-value">502 ms</span></td>
+                <td class="num">358 to 674 ms</td>
+                <td class="num">5/5</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p class="method-note"><strong>Cold start vs. warm:</strong> Bundled <code>Parakeet 0.6B</code> warms automatically at launch in <strong>~1.1 s cold</strong> (<code>0.27–0.29 s</code> cached). Built-in <code>Qwen3-4B</code> stays at <strong>0 MB</strong> startup VRAM, loads on first AI use in <strong>~4.3 s</strong> (falling back to deterministic cleanup if released early), and unloads back to 0 MB after 3 minutes idle or during fullscreen 3D games.</p>
+        <p class="method-note"><strong>Cold start versus warm:</strong> Bundled <code>Parakeet 0.6B</code> warms automatically at launch in <strong>~1.1 s cold</strong> (<code>0.27 to 0.29 s</code> cached). Built-in <code>Qwen3-4B</code> stays at <strong>0 MB</strong> startup VRAM, loads on first AI use in <strong>~4.3 s</strong> (falling back to deterministic cleanup if released early), and unloads back to 0 MB after 3 minutes idle or during fullscreen 3D games.</p>
 
-        <div class="proof-grid">
-          <figure class="proof-card">
-            <img src="images/proof-plain-speed.gif" alt="Draftr v1.23.1 uncut 1.0x plain dictation demo showing Ctrl + Left release pasting offline CPU speech into a target editor in 380 ms." width="960" height="342" loading="lazy">
-            <figcaption>Uncut 1.0× Plain Dictation on CPU: <strong>380 ms</strong> from key release to pasted text.</figcaption>
-          </figure>
-          <figure class="proof-card">
-            <img src="images/proof-clean-self-correction.gif" alt="Draftr v1.23.1 uncut 1.0x Clean Dictation demo showing Built-in Qwen3-4B local AI resolving a spoken self-correction and pasting in 418 ms." width="960" height="342" loading="lazy">
-            <figcaption>Uncut 1.0× Built-in Qwen3-4B Local AI: resolves fillers &amp; self-correction in <strong>418 ms</strong>.</figcaption>
-          </figure>
+        <div class="proof-stack">
+          <div class="proof-item">
+            <div class="proof-header">
+              <div class="proof-metric">
+                <span class="proof-ms">422 ms</span>
+                <span class="proof-unit">Key release to pasted text</span>
+              </div>
+              <div class="proof-summary">
+                <h4>Plain Dictation on offline CPU</h4>
+                <p>Bundled <strong>Parakeet 0.6B</strong> transcribes live speech on CPU with zero GPU VRAM and pastes cleanly in <strong>422 ms</strong> after key release.</p>
+              </div>
+            </div>
+            <figure class="frame-media">
+              <img src="images/proof-plain-speed.gif" alt="Draftr v1.23.1 uncut 1.0x live microphone capture showing Ctrl + Left release pasting offline CPU speech into a target editor in 422 ms." width="960" height="440" loading="lazy">
+              <figcaption class="frame-caption">Uncut 1.0x live microphone capture (zero mid-take edits): <strong>422 ms</strong> from key release to pasted text on CPU.</figcaption>
+            </figure>
+          </div>
+
+          <div class="proof-item">
+            <div class="proof-header">
+              <div class="proof-metric">
+                <span class="proof-ms">545 ms</span>
+                <span class="proof-unit">Cleaned and pasted locally</span>
+              </div>
+              <div class="proof-summary">
+                <h4>Clean Dictation and Self-Correction with Built-in Qwen3-4B</h4>
+                <p>Spoken: “Um, let’s text Jose at 3 PM, uh, actually, that’s Sarah at 4 PM so everyone has the notes.” Pasted in <strong>545 ms</strong>: <strong>“Let’s text Sarah at 4 PM. So everyone has the notes.”</strong></p>
+              </div>
+            </div>
+            <figure class="frame-media">
+              <img src="images/proof-clean-self-correction.gif" alt="Draftr v1.23.1 uncut 1.0x live microphone capture showing Built-in Qwen3-4B local AI stripping fillers and resolving a spoken self-correction in 545 ms." width="960" height="440" loading="lazy">
+              <figcaption class="frame-caption">Uncut 1.0x live microphone capture (zero mid-take edits): Built-in <strong>Qwen3-4B</strong> resolves fillers and self-correction in <strong>545 ms</strong>.</figcaption>
+            </figure>
+          </div>
         </div>
 
         <h3 class="sub-heading">Synthetic virtual-microphone benchmark (v1.20.1, December 11, 2026)</h3>
-        <p class="sub-note">Why <code>34 ms</code> differs from <code>363 ms</code> above: Draftr transcribes while you speak, and this automated stopwatch held <code>Right Ctrl</code> for <code>350 ms</code> after playback ended before releasing, whereas the live-mic test above measures natural human key release.</p>
+        <p class="sub-note">Why <code>34 ms</code> differs from <code>363 ms</code> above: Draftr transcribes while you speak, and this automated stopwatch held <code>Right Ctrl</code> for <code>350 ms</code> after playback ended before releasing, whereas the live-mic test measures natural human key release.</p>
         <div class="table-scroll">
-          <table class="benchmark-table">
+          <table class="compare-table">
             <thead>
               <tr>
-                <th>What we measured (5 synthetic clips × 3 rounds, AI cleanup off)</th>
+                <th>What we measured (5 synthetic clips across 3 rounds, AI cleanup off)</th>
                 <th>Result</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <td>Right Ctrl release to final text</td>
-                <td><span class="benchmark-value">34 ms median</span> (15–356 ms)</td>
+                <td class="num"><span class="benchmark-value">34 ms median</span> (15 to 356 ms)</td>
               </tr>
               <tr>
-                <td>Text reached the test box / Clipboard text restored</td>
-                <td>15/15 delivered · 15/15 restored</td>
+                <td>Text reached the test box and clipboard text restored</td>
+                <td class="num">15/15 delivered, 15/15 restored</td>
               </tr>
               <tr>
                 <td>Word error rate (717 scored words; all 21 edits in technical prompt)</td>
-                <td><span class="benchmark-value">2.9%</span></td>
+                <td class="num"><span class="benchmark-value">2.9%</span></td>
               </tr>
               <tr>
-                <td>Private committed memory at idle / after the long clip</td>
-                <td>458.1 / 483.4 MiB</td>
+                <td>Private committed memory at idle and after the long clip</td>
+                <td class="num">458.1 / 483.4 MiB</td>
               </tr>
               <tr>
                 <td>Offline batch speech engine throughput (101.81 s audio, 5 runs)</td>
-                <td><span class="benchmark-value">16.2× real time</span> (6.30 s median)</td>
+                <td class="num"><span class="benchmark-value">16.2x real time</span> (6.30 s median)</td>
               </tr>
             </tbody>
           </table>
         </div>
 
-        <h3 class="sub-heading">Directly tested desktop comparison (November 30–December 1, 2026)</h3>
+        <h3 class="sub-heading">Directly tested desktop comparison (November 30 to December 1, 2026)</h3>
         <p class="sub-note">Same PC and same 5 synthetic clips with a 350 ms post-audio hold. Wispr Flow and Superwhisper have not been retested since December 1, 2026.</p>
         <div class="table-scroll">
-          <table class="comparison-table">
+          <table class="compare-table">
             <thead>
               <tr>
                 <th>App and mode at the time</th>
@@ -1011,7 +463,7 @@
 
         <h3 class="sub-heading">Open-source peer capability comparison (published repo specs, December 2026)</h3>
         <div class="table-scroll">
-          <table class="comparison-table">
+          <table class="compare-table">
             <thead>
               <tr>
                 <th>Capability</th>
@@ -1032,153 +484,186 @@
               <tr>
                 <td><strong>Desktop runtime</strong></td>
                 <td>100% Pure Rust (<code>eframe</code>/Win32, 27.2 MB exe)</td>
-                <td>Tauri v2 + Rust + React</td>
-                <td>Electron + React/TypeScript</td>
+                <td>Tauri v2, Rust, and React</td>
+                <td>Electron, React, and TypeScript</td>
                 <td>Native Windows tray utility</td>
               </tr>
               <tr>
                 <td><strong>Offline speech</strong></td>
-                <td>Bundled Parakeet 0.6B CPU (819 MB extracted) + optional Whisper (99+ langs)</td>
-                <td>Local Parakeet &amp; Whisper (downloaded on setup)</td>
-                <td>Local Whisper &amp; Parakeet + Cloud BYOK</td>
-                <td>Local Whisper (~150 MB) + Deepgram / OpenAI BYOK</td>
+                <td>Bundled Parakeet 0.6B CPU (819 MB extracted) plus optional Whisper (99+ langs)</td>
+                <td>Local Parakeet and Whisper (downloaded on setup)</td>
+                <td>Local Whisper and Parakeet plus Cloud BYOK</td>
+                <td>Local Whisper (~150 MB) plus Deepgram / OpenAI BYOK</td>
               </tr>
               <tr>
-                <td><strong>AI cleanup &amp; rewrites</strong></td>
-                <td>Built-in <code>llama.cpp</code> (Qwen 1.5B/4B/7B) + Ollama + Cloud BYOK + Command Mode &amp; Prompt Lab</td>
+                <td><strong>AI cleanup and rewrites</strong></td>
+                <td>Built-in <code>llama.cpp</code> (Qwen 1.5B/4B/7B), Ollama, Cloud BYOK, Command Mode, and Prompt Lab</td>
                 <td>Focused on raw speech-to-text</td>
-                <td>Local &amp; Cloud BYOK cleanup, assistant &amp; translation</td>
+                <td>Local and Cloud BYOK cleanup, assistant, and translation</td>
                 <td>Ollama or Gemini / OpenAI cleanup</td>
               </tr>
               <tr>
                 <td><strong>Bot-free meetings</strong></td>
-                <td>Local mic + system audio, Live Notepad, speaker grouping &amp; Tasks</td>
+                <td>Local mic and system audio, Live Notepad, speaker grouping, and Tasks</td>
                 <td>No</td>
-                <td>Call detection, dual audio &amp; local/cloud diarization</td>
-                <td>Dual mic + system audio recorder &amp; AI notes</td>
+                <td>Call detection, dual audio, and local/cloud diarization</td>
+                <td>Dual mic and system audio recorder plus AI notes</td>
               </tr>
               <tr>
-                <td><strong>CLI &amp; MCP</strong></td>
-                <td>Bundled <code>draftr-cli.exe</code> + local <code>Draftr.exe mcp</code> (read-only default)</td>
+                <td><strong>Command line and MCP</strong></td>
+                <td>Bundled <code>draftr-cli.exe</code> plus local <code>Draftr.exe mcp</code> (read-only default)</td>
                 <td>Community CLI offshoots</td>
-                <td>Public API &amp; MCP server</td>
+                <td>Public API and MCP server</td>
                 <td>Focused on tray push-to-talk</td>
               </tr>
               <tr>
                 <td><strong>License</strong></td>
-                <td>MIT</td>
-                <td>MIT</td>
-                <td>MIT</td>
-                <td>MIT</td>
+                <td>MIT license</td>
+                <td>MIT license</td>
+                <td>MIT license</td>
+                <td>MIT license</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p class="method-note">Source: Published GitHub repository documentation as of December 2026. Handy, OpenWhispr, and PipeVoice have not been run through Draftr's local 15-trial stopwatch harness. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md">Full v1.20.1 report</a> · <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv">Trial data CSV</a> · <a href="benchmark-v1.16.0.md">Archived v1.16.0 report</a></p>
+        <p class="method-note">Source: Published GitHub repository documentation as of December 2026. Handy, OpenWhispr, and PipeVoice have not been run through Draftr’s local 15-trial stopwatch harness.</p>
+        <div class="link-row">
+          <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md">Full v1.20.1 report</a>
+          <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv">Trial data CSV</a>
+          <a href="benchmark-v1.16.0.md">Archived v1.16.0 report</a>
+        </div>
       </div>
     </section>
 
-    <section class="section-wrap fade-in" id="architecture" aria-labelledby="arch-title">
-      <h2 class="section-title" id="arch-title">Architecture &amp; Repository Structure</h2>
-      <div class="architecture-diagram">
-        <p>Draftr isolates native C/C++ speech libraries (<code>transcribe.dll</code> / <code>whisper-server.exe</code>) and local LLM runtimes (<code>llama-server.exe</code>) in child processes bound to Win32 Job Objects so OpenGL UI rendering never shares memory heaps with inference threads.</p>
-        <svg width="800" height="215" viewBox="0 0 800 215" role="img" aria-label="Draftr process architecture: Global Hotkey and Audio Capture flows to Isolated Speech Worker, then Optional Cleanup and Rewrites, then Target Paste and Recovery; speech and cleanup write to Local Storage in APPDATA, which feeds Pure-Rust UI and CLI/MCP Automation.">
-          <defs>
-            <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
-              <polygon points="0 0, 10 3.5, 0 7" fill="#38bdf8"></polygon>
-            </marker>
-          </defs>
-          <rect x="10" y="25" width="160" height="62" rx="8" fill="#0f1115" stroke="#262a33" stroke-width="1.5"></rect>
-          <text x="90" y="51" text-anchor="middle" fill="#e7e9ee" font-size="12" font-weight="600">Global Hotkey &amp;</text>
-          <text x="90" y="69" text-anchor="middle" fill="#9198a6" font-size="11">Audio Capture (cpal)</text>
+    <section class="band" id="architecture" aria-labelledby="arch-title">
+      <div class="container">
+        <div class="section-head">
+          <h2 id="arch-title">Isolated workers keep Windows responsive</h2>
+          <p class="lead">Native C/C++ speech and LLM runtimes live in child processes bound to Win32 Job Objects so OpenGL UI rendering never shares memory heaps with inference threads.</p>
+        </div>
 
-          <rect x="215" y="25" width="160" height="62" rx="8" fill="#0f1115" stroke="#38bdf8" stroke-width="1.5"></rect>
-          <text x="295" y="51" text-anchor="middle" fill="#e7e9ee" font-size="12" font-weight="600">Isolated Speech Worker</text>
-          <text x="295" y="69" text-anchor="middle" fill="#9198a6" font-size="11">Parakeet / whisper-server</text>
+        <div class="split-even">
+          <figure class="frame-media">
+            <svg class="arch-svg" width="800" height="215" viewBox="0 0 800 215" role="img" aria-label="Draftr process architecture diagram: Global Hotkey and Audio Capture flows to Isolated Speech Worker, then Optional AI Cleanup, then Target Paste and Clipboard Recovery; speech and cleanup write to Local Storage in APPDATA, which feeds Pure-Rust UI and CLI or MCP Automation.">
+              <defs>
+                <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+                  <polygon class="arch-arrow" points="0 0, 10 3.5, 0 7"></polygon>
+                </marker>
+              </defs>
+              <rect class="arch-box" x="10" y="25" width="160" height="62" rx="8"></rect>
+              <text class="arch-title" x="90" y="51" text-anchor="middle">Global Hotkey &amp;</text>
+              <text class="arch-sub" x="90" y="69" text-anchor="middle">Audio Capture (cpal)</text>
 
-          <rect x="420" y="25" width="165" height="62" rx="8" fill="#0f1115" stroke="#262a33" stroke-width="1.5"></rect>
-          <text x="502" y="51" text-anchor="middle" fill="#e7e9ee" font-size="12" font-weight="600">Optional AI Cleanup</text>
-          <text x="502" y="69" text-anchor="middle" fill="#9198a6" font-size="11">llama-server / Ollama / Cloud</text>
+              <rect class="arch-box-accent" x="215" y="25" width="160" height="62" rx="8"></rect>
+              <text class="arch-title" x="295" y="51" text-anchor="middle">Isolated Speech Worker</text>
+              <text class="arch-sub" x="295" y="69" text-anchor="middle">Parakeet / whisper-server</text>
 
-          <rect x="630" y="25" width="160" height="62" rx="8" fill="#0f1115" stroke="#262a33" stroke-width="1.5"></rect>
-          <text x="710" y="51" text-anchor="middle" fill="#e7e9ee" font-size="12" font-weight="600">Target Paste &amp;</text>
-          <text x="710" y="69" text-anchor="middle" fill="#9198a6" font-size="11">Clipboard Recovery</text>
+              <rect class="arch-box" x="420" y="25" width="165" height="62" rx="8"></rect>
+              <text class="arch-title" x="502" y="51" text-anchor="middle">Optional AI Cleanup</text>
+              <text class="arch-sub" x="502" y="69" text-anchor="middle">llama-server / Ollama / Cloud</text>
 
-          <path d="M 170 56 L 213 56" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arrowhead)"></path>
-          <path d="M 375 56 L 418 56" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arrowhead)"></path>
-          <path d="M 585 56 L 628 56" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arrowhead)"></path>
+              <rect class="arch-box" x="630" y="25" width="160" height="62" rx="8"></rect>
+              <text class="arch-title" x="710" y="51" text-anchor="middle">Target Paste &amp;</text>
+              <text class="arch-sub" x="710" y="69" text-anchor="middle">Clipboard Recovery</text>
 
-          <rect x="215" y="135" width="195" height="58" rx="8" fill="#0f1115" stroke="#262a33" stroke-width="1.5"></rect>
-          <text x="312" y="160" text-anchor="middle" fill="#e7e9ee" font-size="12" font-weight="600">Local Storage</text>
-          <text x="312" y="178" text-anchor="middle" fill="#9198a6" font-size="11">%APPDATA%\Draftr JSON/JSONL</text>
+              <path class="arch-line" d="M 170 56 L 213 56" marker-end="url(#arrowhead)"></path>
+              <path class="arch-line" d="M 375 56 L 418 56" marker-end="url(#arrowhead)"></path>
+              <path class="arch-line" d="M 585 56 L 628 56" marker-end="url(#arrowhead)"></path>
 
-          <rect x="465" y="135" width="225" height="58" rx="8" fill="#0f1115" stroke="#262a33" stroke-width="1.5"></rect>
-          <text x="577" y="160" text-anchor="middle" fill="#e7e9ee" font-size="12" font-weight="600">Pure-Rust UI &amp; Automation</text>
-          <text x="577" y="178" text-anchor="middle" fill="#9198a6" font-size="11">eframe / Lantern · draftr-cli · MCP</text>
+              <rect class="arch-box" x="215" y="135" width="195" height="58" rx="8"></rect>
+              <text class="arch-title" x="312" y="160" text-anchor="middle">Local Storage</text>
+              <text class="arch-sub" x="312" y="178" text-anchor="middle">%APPDATA%\Draftr JSON/JSONL</text>
 
-          <path d="M 295 87 L 295 133" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arrowhead)"></path>
-          <path d="M 465 87 L 380 133" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arrowhead)"></path>
-          <path d="M 410 164 L 463 164" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arrowhead)"></path>
-        </svg>
-      </div>
+              <rect class="arch-box-accent" x="465" y="135" width="225" height="58" rx="8"></rect>
+              <text class="arch-title" x="577" y="160" text-anchor="middle">Pure-Rust UI &amp; Automation</text>
+              <text class="arch-sub" x="577" y="178" text-anchor="middle">eframe / Lantern, draftr-cli, MCP</text>
 
-      <div class="repo-card">
-        <h3>Repository Structure</h3>
-        <pre>draftr/
+              <path class="arch-line" d="M 295 87 L 295 133" marker-end="url(#arrowhead)"></path>
+              <path class="arch-line" d="M 465 87 L 380 133" marker-end="url(#arrowhead)"></path>
+              <path class="arch-line" d="M 410 164 L 463 164" marker-end="url(#arrowhead)"></path>
+            </svg>
+            <figcaption class="frame-caption">Every local AI or speech child exits automatically when Draftr closes via Win32 Job Objects.</figcaption>
+          </figure>
+
+          <pre class="code-block"><code>draftr/
 ├── src/                # Pure-Rust app, Windows hooks, speech/LLM workers, UI, and unit tests
 │   ├── bin/            # draftr_cli.rs (headless CLI) and draftr_sign.rs (Ed25519 release signer)
 │   └── ui/             # Native egui screens, Prompt Lab, Settings, and 10 WCAG AA-verified themes
-├── examples/           # 3 self-contained PowerShell CLI &amp; MCP automation examples
-├── tools/              # Mechanics parity checker (check_mechanics.py) &amp; Windows benchmark harness
+├── examples/           # 3 self-contained PowerShell CLI and MCP automation examples
+├── tools/              # Mechanics parity checker (check_mechanics.py) and Windows benchmark harness
 ├── docs/images/readme/ # Refreshed v1.23.1 screenshots and animated GIFs
 ├── assets/             # App icons and bundled Sora-SemiBold brand font
-└── .github/            # CI workflow, PR template, and structured bug/feature issue forms</pre>
-      </div>
-    </section>
-
-    <section class="section-wrap fade-in" id="quickstart" aria-labelledby="download-status-title">
-      <div id="windows-download-status">
-        <h2 class="section-title" id="download-status-title">Quickstart, Hardware &amp; Windows Download</h2>
-        <p class="section-subtitle">Everything you need to check before downloading <code>Draftr-v1.23.1-windows-x64.zip</code> — exact file sizes, CPU/GPU fallback, and Windows SmartScreen.</p>
-
-        <div class="info-grid">
-          <article class="info-card">
-            <h3>Hardware Specs, GPU Fallback &amp; Portable Lifecycle</h3>
-            <ul>
-              <li><strong>Offline English speech (CPU):</strong> Windows 10/11 x64, microphone, <strong>~458–486 MiB</strong> RAM (<code>0 MB</code> VRAM, up to 8 CPU threads). <strong>8 GB+ system RAM</strong> recommended; older 4-core laptop speeds are untested.</li>
-              <li><strong>Optional Built-in Local AI (Vulkan + CPU fallback):</strong> One-click in <strong>Settings → Voice &amp; AI</strong>: <strong>Qwen 2.5 1.5B</strong> (<code>986 MB</code>, <code>~1.5 GB</code> VRAM — fast default for 4 GB GPUs), <strong>Qwen 3 4B</strong> (<code>2.5 GB</code>, <code>~3.3 GB</code> VRAM), or <strong>Qwen 2.5 7B</strong> (<code>4.7 GB</code>, <code>~5.4 GB</code> VRAM). Optional Ollama catalog models add <code>2.0–6.6 GB</code> each. Falls back to CPU (<code>--n-gpu-layers 0</code>) if Vulkan fails, caps live dictation at <strong>15 s</strong> with deterministic fallback, and unloads to 0 MB VRAM after 3 min idle or during fullscreen games.</li>
-              <li><strong>Portable folder, tray &amp; shortcuts:</strong> Executables run portably while user data stays in <code>%APPDATA%\Draftr</code>. Closing the window hides to the system tray (exit via Tray → <strong>Quit</strong>); supports <strong>Start minimized to tray</strong> with no silent startup registry keys (use <code>shell:startup</code> for login launch). Rebind <code>Right Ctrl</code> in <strong>Settings → General</strong> if VirtualBox/VMware uses it.</li>
-            </ul>
-            <p><a href="faq.html">Read all 20+ verified answers in the FAQ →</a></p>
-          </article>
-
-          <article class="info-card">
-            <h3>Windows Download &amp; SmartScreen</h3>
-            <p><strong>Current release:</strong> <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">Draftr v1.23.1 for Windows x64</a>. The ZIP is <strong>729 MB</strong> (allow <strong>2 GB free</strong> to download and extract all <strong>25 files</strong> / <strong>819 MB</strong> extracted: <strong>731.4 MB</strong> English speech model, <strong>27.2 MB</strong> <code>Draftr.exe</code>, <strong>3.7 MB</strong> <code>draftr-cli.exe</code>, and <strong>56.8 MB</strong> supporting files). Normal in-app updates download only ~30 MB and reuse your local speech model.</p>
-            <p><strong>Windows SmartScreen:</strong> <code>Draftr.exe</code> is not code-signed, so Windows SmartScreen will warn you (<em>"Windows protected your PC"</em>) on first launch. Compare the ZIP's <code>SHA-256</code> hash against the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">v1.23.1 release page</a> first, then click <strong>More info → Run anyway</strong>. Normal in-app updates verify <code>SHA-256</code> + <code>Ed25519</code> signatures automatically.</p>
-          </article>
+└── .github/            # CI workflow, PR template, and structured bug/feature issue forms</code></pre>
         </div>
       </div>
     </section>
 
-    <section class="section-wrap fade-in" id="credit-and-voluntary-support" aria-labelledby="support-title">
-      <div class="support-card">
-        <h2 id="support-title">Credit and Voluntary Support</h2>
-        <p>You're welcome to use Draftr for free under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. If you sell it as-is or under your own name, please credit Cam (Sczitzo) and <a href="https://github.com/Sczitzo/Draftr">link back to Draftr</a>.</p>
-        <p>This request applies to past, current, and future versions of Draftr. If you make money from those sales, sharing some of what you earn is voluntary and appreciated.</p>
-        <div class="taco-wrap">
-          <a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">
-            <img src="assets/donate-taco.svg" alt="Buy Me a Taco (PayPal donation)" width="244" height="62">
-          </a>
+    <section class="section-space" id="quickstart" aria-labelledby="download-status-title">
+      <div class="container" id="windows-download-status">
+        <div class="section-head">
+          <h2 id="download-status-title">Check your PC and download</h2>
+          <p class="lead">Exact file sizes, hardware specs, GPU fallback behavior, and Windows SmartScreen steps for <code>Draftr-v1.23.1-windows-x64.zip</code>.</p>
         </div>
+
+        <dl class="spec-rows">
+          <div class="spec-row">
+            <dt>Offline English speech (CPU)</dt>
+            <dd>
+              <p>64-bit Windows 10 or 11 (x64) and a microphone. Uses <strong>458 to 486 MiB</strong> private RAM (<code>0 MB</code> VRAM, up to 8 CPU threads). <strong>8 GB+ system RAM</strong> is recommended; older 4-core laptop speeds are untested.</p>
+            </dd>
+          </div>
+          <div class="spec-row">
+            <dt>Optional Built-in Local AI</dt>
+            <dd>
+              <p>One-click inside <strong>Settings, Voice &amp; AI</strong>: <strong>Qwen 2.5 1.5B</strong> (<code>986 MB</code>, <code>~1.5 GB</code> VRAM, fast default for 4 GB GPUs), <strong>Qwen 3 4B</strong> (<code>2.5 GB</code>, <code>~3.3 GB</code> VRAM), or <strong>Qwen 2.5 7B</strong> (<code>4.7 GB</code>, <code>~5.4 GB</code> VRAM). Optional Ollama catalog models add <code>2.0 to 6.6 GB</code> each.</p>
+              <p>Falls back to CPU (<code>--n-gpu-layers 0</code>) if Vulkan cannot start, caps live dictation at <strong>15 s</strong> with instant deterministic fallback, and unloads to 0 MB VRAM after 3 minutes idle or during fullscreen games.</p>
+            </dd>
+          </div>
+          <div class="spec-row">
+            <dt>Portable folder, tray, and shortcuts</dt>
+            <dd>
+              <p>Executables run portably from the extracted folder while user data stays in <code>%APPDATA%\Draftr</code>. Closing the window hides to the system tray (exit via Tray, <strong>Quit</strong>). Supports <strong>Start minimized to tray</strong> with zero silent startup registry keys (drop a shortcut into <code>shell:startup</code> for login launch). Rebind <code>Right Ctrl</code> in <strong>Settings, General</strong> if VirtualBox or VMware uses it.</p>
+            </dd>
+          </div>
+          <div class="spec-row">
+            <dt>Windows download and SmartScreen</dt>
+            <dd>
+              <p><strong>Current release:</strong> <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">Draftr v1.23.1 for Windows x64</a>. The ZIP is <strong>729 MB</strong> (allow <strong>2 GB free</strong> to download and extract all <strong>25 files</strong> / <strong>819 MB</strong> extracted: <strong>731.4 MB</strong> English speech model, <strong>27.2 MB</strong> <code>Draftr.exe</code>, <strong>3.7 MB</strong> <code>draftr-cli.exe</code>, and <strong>56.8 MB</strong> supporting files). Normal in-app updates download only ~30 MB and reuse your local speech model.</p>
+              <p><strong>Windows SmartScreen:</strong> <code>Draftr.exe</code> is not code-signed, so Windows SmartScreen will warn you (<em>“Windows protected your PC”</em>) on first launch. Compare the ZIP’s <code>SHA-256</code> hash against the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">v1.23.1 release page</a> first, then click <strong>More info</strong> and <strong>Run anyway</strong>. Normal in-app updates verify <code>SHA-256</code> and <code>Ed25519</code> signatures automatically.</p>
+              <div class="hero-actions">
+                <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1" class="btn-primary">Download for Windows</a>
+                <a href="faq.html" class="btn-secondary">Read all 25 verified FAQ answers</a>
+              </div>
+            </dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="band" id="credit-and-voluntary-support" aria-labelledby="support-title">
+      <div class="container support-block">
+        <div class="stack-md">
+          <h2 id="support-title">Credit and voluntary support</h2>
+          <p>You are welcome to use Draftr for free under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. If you sell it as-is or under your own name, please credit Cam (Sczitzo) and <a href="https://github.com/Sczitzo/Draftr">link back to Draftr</a>.</p>
+          <p>This request applies to past, current, and future versions of Draftr. If you make money from those sales, sharing some of what you earn is voluntary and appreciated.</p>
+        </div>
+        <a class="taco-link" href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">
+          <img src="assets/donate-taco.svg" alt="Buy Me a Taco (PayPal donation)" width="244" height="62" loading="lazy">
+        </a>
       </div>
     </section>
   </main>
 
-  <footer>
-    <div class="footer-content">
-      <div class="footer-meta">2026 · Built by <a href="about.html">Cam (@Sczitzo)</a> · MIT License</div>
-      <div class="footer-links">
+  <footer class="site-footer">
+    <div class="container footer-mast">
+      <div class="footer-brand">
+        <a href="./" class="brand-link" aria-label="Draftr home">
+          <img src="images/draftr-icon.png" alt="" width="30" height="30">
+          <span>Draft<span class="brand-accent">r</span></span>
+        </a>
+        <p>Built in 2026 by <a href="about.html">Cam (@Sczitzo)</a> under the MIT License.</p>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
         <a href="./">Home</a>
         <a href="about.html">About</a>
         <a href="faq.html">FAQ</a>
@@ -1189,7 +674,7 @@
         <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security</a>
         <a href="llms.txt">llms.txt</a>
         <a href="sitemap.xml">sitemap.xml</a>
-      </div>
+      </nav>
     </div>
   </footer>
 </body>
