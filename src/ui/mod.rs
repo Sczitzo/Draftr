@@ -989,6 +989,16 @@ pub struct SettingsUiState {
     pub custom_ollama_model_error: Option<String>,
 }
 
+impl SettingsUiState {
+    pub fn clear_api_key_drafts(&mut self) {
+        for input in &mut self.api_key_inputs {
+            input.clear();
+        }
+        self.api_key_reveal = [false; 4];
+        self.api_key_editor_open = [false; 4];
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ToneComparisonUiState {
     pub open: bool,

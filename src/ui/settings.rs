@@ -8638,9 +8638,12 @@ fn render_prompt_lab_cloud_card(
                     "Set"
                 };
                 if widgets::ghost_btn(ui, p, edit_lbl, true).clicked() {
-                    state.api_key_editor_open[idx] = !expanded;
                     if expanded {
+                        state.api_key_inputs[idx].clear();
+                        state.api_key_editor_open[idx] = false;
                         state.api_key_reveal[idx] = false;
+                    } else {
+                        state.api_key_editor_open[idx] = true;
                     }
                 }
                 if present && widgets::ghost_btn(ui, p, "Clear", true).clicked() {
@@ -15904,6 +15907,15 @@ mod tests {
                 );
             }
         }
+
+        // clear_api_key_drafts scrubs pasted keys, reveal toggles, and open flags.
+        state.api_key_inputs = ["a".into(), "b".into(), "c".into(), "d".into()];
+        state.api_key_reveal = [true; 4];
+        state.api_key_editor_open = [true; 4];
+        state.clear_api_key_drafts();
+        assert!(state.api_key_inputs.iter().all(String::is_empty));
+        assert_eq!(state.api_key_reveal, [false; 4]);
+        assert_eq!(state.api_key_editor_open, [false; 4]);
     }
 
     #[test]

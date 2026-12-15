@@ -359,6 +359,13 @@ fn build_llama_server_args(
             "q8_0".into(),
         ]);
     }
+    #[cfg(target_os = "macos")]
+    if cpu_fallback {
+        if let Some(perf) = crate::storage::apple_perf_core_count() {
+            let t = perf.to_string();
+            args.extend(["--threads".into(), t.clone(), "--threads-batch".into(), t]);
+        }
+    }
     if lookup_supported && !cpu_fallback && model_supports_prompt_lookup(model_path) {
         args.extend([
             "--spec-type", "ngram-simple",
@@ -1703,6 +1710,8 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
             assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
+            assert!(cpu_args.windows(2).any(|w| w[0] == "--threads"));
+            assert!(cpu_args.windows(2).any(|w| w[0] == "--threads-batch"));
         }
     }
 

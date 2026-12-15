@@ -793,7 +793,31 @@ fn cached_speech_model() -> String {
         .into_owned()
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn apple_perf_core_count() -> Option<i32> {
+    let mut count: i32 = 0;
+    let mut size = std::mem::size_of::<i32>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&mut count as *mut i32).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && count >= 1).then_some(count)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn apple_perf_core_count() -> Option<i32> {
+    None
+}
+
 fn default_speech_threads() -> i32 {
+    if let Some(perf) = apple_perf_core_count() {
+        return perf.clamp(1, 8);
+    }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get() as i32).max(1);
     (logical / 2).clamp(1, 8).max(logical.min(4))
 }
@@ -2829,6 +2853,11 @@ mod tests {
                 "macOS data_dir must use Application Support, got {s}"
             );
             assert_eq!(Settings::default().hotkey, Hotkey::RightAlt);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(apple_perf_core_count().is_some_and(|n| n >= 1));
+            assert!(default_speech_threads() >= 1);
         }
         #[cfg(windows)]
         assert_eq!(Settings::default().hotkey, Hotkey::RightCtrl);

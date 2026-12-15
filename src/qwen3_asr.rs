@@ -146,6 +146,9 @@ pub fn format_vocab_prompt(vocab: &str) -> String {
 }
 
 fn default_threads() -> i32 {
+    if let Some(perf) = crate::storage::apple_perf_core_count() {
+        return perf.clamp(1, 32);
+    }
     std::thread::available_parallelism()
         .map(|n| n.get() as i32)
         .unwrap_or(4)

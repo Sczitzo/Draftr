@@ -1755,7 +1755,7 @@ impl DraftrApp {
         if std::thread::Builder::new()
             .name("ollama-start".into())
             .spawn(move || {
-                let outcome = match cleanup::launch_ollama_service() {
+                let outcome = match cleanup::launch_ollama_service(&url) {
                     Ok(_) => {
                         let mut last = probe_local_models(&url);
                         for _ in 0..15 {
@@ -11528,6 +11528,7 @@ impl DraftrApp {
         self.cancel_active_lab_job();
         self.flush_all_debounced();
         self.persist();
+        self.settings_ui.clear_api_key_drafts();
         storage::flush_history_updates();
         let current_exe = match std::env::current_exe() {
             Ok(p) => p,
@@ -11595,6 +11596,7 @@ impl DraftrApp {
         self.cancel_active_lab_job();
         self.flush_all_debounced();
         self.persist();
+        self.settings_ui.clear_api_key_drafts();
         self.drain_events();
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
             return reject(&self.core, "Review kept text on Home. Save a copy, then remove temporary items before quitting.");
@@ -16970,6 +16972,9 @@ impl eframe::App for DraftrApp {
         } else {
             self.integrations_status_refreshed = false;
         }
+        if self.page != Page::Settings || self.settings_ui.section != SettingsSection::PromptLab {
+            self.settings_ui.clear_api_key_drafts();
+        }
         let busy = self.snap.phase != Phase::Idle
             || self.workspace.busy()
             || self.meeting_ui.active
@@ -17016,6 +17021,7 @@ impl eframe::App for DraftrApp {
         }
         self.flush_all_debounced();
         self.persist();
+        self.settings_ui.clear_api_key_drafts();
         self.installer.cancel();
         self.benchmarker.cancel();
         if let Some(cancel) = self.feedback_cancel.take() {

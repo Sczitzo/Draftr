@@ -2363,14 +2363,49 @@ pub fn api_key_storage_hint() -> &'static str {
     if cfg!(windows) {
         "Saved to your Windows user environment variables — never stored in Draftr settings or logs."
     } else if cfg!(target_os = "macos") {
-        "Saved to your macOS user environment (launchctl + login agent) — never stored in Draftr settings or logs."
+        "Saved to your macOS user environment (launchctl + private 0600 login agent plist) — never stored in Draftr settings or logs."
     } else {
         "Saved to ~/.config/environment.d — never stored in Draftr settings or logs."
     }
 }
 
+#[derive(Clone)]
+enum EnvOverride {
+    Set(String),
+    Cleared,
+}
+
+fn user_env_overrides() -> &'static Mutex<HashMap<String, EnvOverride>> {
+    static OVERRIDES: OnceLock<Mutex<HashMap<String, EnvOverride>>> = OnceLock::new();
+    OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn resolve_api_key_env_with(
+    name: &str,
+    process_env: impl Fn(&str) -> Option<String>,
+    user_env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let usable = |s: String| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    if let Some(entry) = lock_unpoisoned(user_env_overrides()).get(name).cloned() {
+        return match entry {
+            EnvOverride::Set(val) => usable(val),
+            EnvOverride::Cleared => user_env(name).and_then(usable),
+        };
+    }
+    process_env(name)
+        .and_then(usable)
+        .or_else(|| user_env(name).and_then(usable))
+}
+
+pub(crate) fn resolve_api_key_env(name: &str) -> Option<String> {
+    resolve_api_key_env_with(name, |k| std::env::var(k).ok(), windows_user_env)
+}
+
 pub fn provider_key(provider: PromptProvider) -> Option<String> {
-    provider_key_from(provider, |key| std::env::var(key).ok(), windows_user_env)
+    provider_key_from(provider, resolve_api_key_env, |_| None)
 }
 
 fn provider_key_from(
@@ -2622,30 +2657,46 @@ fn linux_env_d_path() -> Option<std::path::PathBuf> {
 #[cfg(unix)]
 fn write_private_file_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::sync::atomic::AtomicU64;
 
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to write API key environment file through a symlink.".to_owned());
+        }
+    }
     let parent = path
         .parent()
         .ok_or_else(|| "Invalid environment configuration path.".to_owned())?;
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("Could not create environment folder: {e}"))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".{}.tmp-{}",
+        ".{}.tmp-{}-{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("draftr-env"),
-        std::process::id()
+        std::process::id(),
+        seq,
     ));
     let mut file = std::fs::OpenOptions::new()
-        .create(true)
         .write(true)
-        .truncate(true)
+        .create_new(true)
+        .mode(0o600)
         .open(&tmp)
         .map_err(|e| format!("Could not write environment file: {e}"))?;
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    file.write_all(contents.as_bytes())
-        .map_err(|e| format!("Could not write environment file: {e}"))?;
-    let _ = file.sync_all();
+    if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not restrict environment file permissions: {e}"));
+    }
+    if let Err(e) = file.write_all(contents.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not write environment file: {e}"));
+    }
     drop(file);
     std::fs::rename(&tmp, path)
         .map_err(|e| {
@@ -2660,6 +2711,8 @@ pub fn invalidate_user_env_cache() {
     {
         lock_unpoisoned(macos_user_env_cache()).clear();
     }
+    lock_unpoisoned(user_env_overrides())
+        .retain(|_, v| matches!(v, EnvOverride::Cleared));
 }
 
 // A running launcher can have an older copy of the user's Windows environment.
@@ -2750,12 +2803,10 @@ pub fn set_user_env_var(name: &str, value: &str) -> Result<String, String> {
         return Err("Unsupported environment variable name.".into());
     }
     let clean = validate_api_key_value(value)?;
-    std::env::set_var(name, &clean);
-    invalidate_user_env_cache();
 
     #[cfg(windows)]
-    {
-        use std::ptr::null_mut;
+    let ok_msg = {
+        use std::ptr::{null, null_mut};
         use windows_sys::Win32::System::Registry::{
             RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
             REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -2766,10 +2817,10 @@ pub fn set_user_env_var(name: &str, value: &str) -> Result<String, String> {
                 HKEY_CURRENT_USER,
                 windows_sys::w!("Environment"),
                 0,
-                null_mut(),
+                null(),
                 REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
-                null_mut(),
+                null(),
                 &mut hkey,
                 null_mut(),
             )
@@ -2798,11 +2849,11 @@ pub fn set_user_env_var(name: &str, value: &str) -> Result<String, String> {
             return Err(format!("Could not save {name} to Windows user environment (error {set_rc})."));
         }
         broadcast_windows_env_change();
-        Ok(format!("Saved {name} to Windows user environment variables."))
-    }
+        format!("Saved {name} to Windows user environment variables.")
+    };
 
     #[cfg(target_os = "macos")]
-    {
+    let ok_msg = {
         let status = std::process::Command::new("/bin/launchctl")
             .args(["setenv", name, &clean])
             .status()
@@ -2815,15 +2866,15 @@ pub fn set_user_env_var(name: &str, value: &str) -> Result<String, String> {
                 .ok()
                 .map(|xml| parse_macos_launch_agent_plist(&xml))
                 .unwrap_or_default();
-            vars.insert(name.to_owned(), clean);
+            vars.insert(name.to_owned(), clean.clone());
             let plist = render_macos_launch_agent_plist(&vars);
             write_private_file_atomic(&plist_path, &plist)?;
         }
-        Ok(format!("Saved {name} to macOS user environment."))
-    }
+        format!("Saved {name} to macOS user environment.")
+    };
 
     #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
+    let ok_msg = {
         let path = linux_env_d_path()
             .ok_or_else(|| "Could not resolve ~/.config/environment.d path.".to_owned())?;
         let mut vars = std::fs::read_to_string(&path)
@@ -2835,20 +2886,22 @@ pub fn set_user_env_var(name: &str, value: &str) -> Result<String, String> {
         let _ = std::process::Command::new("systemctl")
             .args(["--user", "set-environment", &format!("{name}={clean}")])
             .status();
-        Ok(format!("Saved {name} to ~/.config/environment.d."))
-    }
+        format!("Saved {name} to ~/.config/environment.d.")
+    };
+
+    invalidate_user_env_cache();
+    lock_unpoisoned(user_env_overrides()).insert(name.to_owned(), EnvOverride::Set(clean));
+    Ok(ok_msg)
 }
 
 pub fn remove_user_env_var(name: &str) -> Result<String, String> {
     if !is_supported_api_key_env(name) {
         return Err("Unsupported environment variable name.".into());
     }
-    std::env::remove_var(name);
-    invalidate_user_env_cache();
 
     #[cfg(windows)]
-    {
-        use std::ptr::null_mut;
+    let ok_msg = {
+        use std::ptr::{null, null_mut};
         use windows_sys::Win32::System::Registry::{
             RegCloseKey, RegCreateKeyExW, RegDeleteValueW, HKEY_CURRENT_USER, KEY_SET_VALUE,
             REG_OPTION_NON_VOLATILE,
@@ -2859,10 +2912,10 @@ pub fn remove_user_env_var(name: &str) -> Result<String, String> {
                 HKEY_CURRENT_USER,
                 windows_sys::w!("Environment"),
                 0,
-                null_mut(),
+                null(),
                 REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
-                null_mut(),
+                null(),
                 &mut hkey,
                 null_mut(),
             )
@@ -2879,11 +2932,11 @@ pub fn remove_user_env_var(name: &str) -> Result<String, String> {
             return Err(format!("Could not clear {name} from Windows user environment (error {del_rc})."));
         }
         broadcast_windows_env_change();
-        Ok(format!("Cleared {name} from Windows user environment variables."))
-    }
+        format!("Cleared {name} from Windows user environment variables.")
+    };
 
     #[cfg(target_os = "macos")]
-    {
+    let ok_msg = {
         let _ = std::process::Command::new("/bin/launchctl")
             .args(["unsetenv", name])
             .status();
@@ -2892,17 +2945,23 @@ pub fn remove_user_env_var(name: &str) -> Result<String, String> {
                 let mut vars = parse_macos_launch_agent_plist(&xml);
                 vars.remove(name);
                 if vars.is_empty() {
+                    let uid = unsafe { libc::geteuid() };
+                    let _ = std::process::Command::new("/bin/launchctl")
+                        .arg("bootout")
+                        .arg(format!("gui/{uid}"))
+                        .arg(&plist_path)
+                        .status();
                     let _ = std::fs::remove_file(&plist_path);
                 } else {
                     write_private_file_atomic(&plist_path, &render_macos_launch_agent_plist(&vars))?;
                 }
             }
         }
-        Ok(format!("Cleared {name} from macOS user environment."))
-    }
+        format!("Cleared {name} from macOS user environment.")
+    };
 
     #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
+    let ok_msg = {
         if let Some(path) = linux_env_d_path() {
             if let Ok(txt) = std::fs::read_to_string(&path) {
                 let mut vars = parse_env_d_file(&txt);
@@ -2917,12 +2976,36 @@ pub fn remove_user_env_var(name: &str) -> Result<String, String> {
         let _ = std::process::Command::new("systemctl")
             .args(["--user", "unset-environment", name])
             .status();
-        Ok(format!("Cleared {name} from ~/.config/environment.d."))
-    }
+        format!("Cleared {name} from ~/.config/environment.d.")
+    };
+
+    invalidate_user_env_cache();
+    lock_unpoisoned(user_env_overrides()).insert(name.to_owned(), EnvOverride::Cleared);
+    Ok(ok_msg)
 }
 
-pub fn launch_ollama_service() -> Result<String, String> {
-    if ollama_models("http://127.0.0.1:11434").is_ok() {
+fn spawn_detached_reap(mut cmd: std::process::Command, err_prefix: &str) -> Result<(), String> {
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{err_prefix}: {e}"))?;
+    let _ = std::thread::Builder::new()
+        .name("ollama-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+pub fn launch_ollama_service(ollama_url: &str) -> Result<String, String> {
+    let base = if ollama_url.trim().is_empty() {
+        "http://127.0.0.1:11434"
+    } else {
+        local_ollama_url(ollama_url)?
+    };
+    if ollama_models(base).is_ok() {
         return Ok("Ollama is already running.".into());
     }
 
@@ -2937,14 +3020,9 @@ pub fn launch_ollama_service() -> Result<String, String> {
             );
         }
         if let Some(app_path) = app_candidates.into_iter().find(|p| p.exists()) {
-            std::process::Command::new("/usr/bin/open")
-                .arg("-a")
-                .arg(&app_path)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Could not launch Ollama.app: {e}"))?;
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            cmd.arg("-a").arg(&app_path);
+            spawn_detached_reap(cmd, "Could not launch Ollama.app")?;
             return Ok("Starting Ollama…".into());
         }
         let mut cli_candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -2954,13 +3032,9 @@ pub fn launch_ollama_service() -> Result<String, String> {
         cli_candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/ollama"));
         cli_candidates.push(std::path::PathBuf::from("/usr/local/bin/ollama"));
         if let Some(cli_path) = cli_candidates.into_iter().find(|p| p.is_file()) {
-            std::process::Command::new(&cli_path)
-                .arg("serve")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Could not start Ollama server: {e}"))?;
+            let mut cmd = std::process::Command::new(&cli_path);
+            cmd.arg("serve");
+            spawn_detached_reap(cmd, "Could not start Ollama server")?;
             return Ok("Starting Ollama server…".into());
         }
         return Err(
@@ -2974,41 +3048,27 @@ pub fn launch_ollama_service() -> Result<String, String> {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            let base = std::path::PathBuf::from(local_app_data)
+            let base_dir = std::path::PathBuf::from(local_app_data)
                 .join("Programs")
                 .join("Ollama");
-            let app_exe = base.join("ollama app.exe");
+            let app_exe = base_dir.join("ollama app.exe");
             if app_exe.is_file() {
-                std::process::Command::new(&app_exe)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("Could not launch Ollama: {e}"))?;
+                let cmd = std::process::Command::new(&app_exe);
+                spawn_detached_reap(cmd, "Could not launch Ollama")?;
                 return Ok("Starting Ollama…".into());
             }
-            let cli_exe = base.join("ollama.exe");
+            let cli_exe = base_dir.join("ollama.exe");
             if cli_exe.is_file() {
-                std::process::Command::new(&cli_exe)
-                    .arg("serve")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("Could not start Ollama server: {e}"))?;
+                let mut cmd = std::process::Command::new(&cli_exe);
+                cmd.arg("serve").creation_flags(CREATE_NO_WINDOW);
+                spawn_detached_reap(cmd, "Could not start Ollama server")?;
                 return Ok("Starting Ollama server…".into());
             }
         }
         if let Some(cli_exe) = crate::storage::find_system_exe("ollama.exe") {
-            std::process::Command::new(&cli_exe)
-                .arg("serve")
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Could not start Ollama server: {e}"))?;
+            let mut cmd = std::process::Command::new(&cli_exe);
+            cmd.arg("serve").creation_flags(CREATE_NO_WINDOW);
+            spawn_detached_reap(cmd, "Could not start Ollama server")?;
             return Ok("Starting Ollama server…".into());
         }
         return Err(
@@ -3026,13 +3086,9 @@ pub fn launch_ollama_service() -> Result<String, String> {
         cli_candidates.push(std::path::PathBuf::from("/usr/local/bin/ollama"));
         cli_candidates.push(std::path::PathBuf::from("/usr/bin/ollama"));
         if let Some(cli_path) = cli_candidates.into_iter().find(|p| p.is_file()) {
-            std::process::Command::new(&cli_path)
-                .arg("serve")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Could not start Ollama server: {e}"))?;
+            let mut cmd = std::process::Command::new(&cli_path);
+            cmd.arg("serve");
+            spawn_detached_reap(cmd, "Could not start Ollama server")?;
             return Ok("Starting Ollama server…".into());
         }
         Err(
@@ -5775,6 +5831,42 @@ mod local_tests {
         assert_eq!(parsed_env_d.get("ELEVENLABS_API_KEY").map(String::as_str), Some("xi_key_999"));
         assert_eq!(parsed_env_d.get("OPENAI_API_KEY").map(String::as_str), Some("sk-proj-abc"));
         assert!(!parsed_env_d.contains_key("OTHER_VAR"));
+
+        // Override map resolves Set & Cleared tombstones without touching process environ.
+        let test_var = "DRAFTR_TEST_OVERRIDE_ENV";
+        {
+            let mut ov = lock_unpoisoned(user_env_overrides());
+            ov.insert(test_var.to_owned(), EnvOverride::Set("  sk-override-1  ".to_owned()));
+        }
+        assert_eq!(
+            resolve_api_key_env_with(test_var, |_| Some("stale-proc".into()), |_| None).as_deref(),
+            Some("sk-override-1")
+        );
+        {
+            let mut ov = lock_unpoisoned(user_env_overrides());
+            ov.insert(test_var.to_owned(), EnvOverride::Cleared);
+        }
+        assert_eq!(
+            resolve_api_key_env_with(test_var, |_| Some("stale-proc".into()), |_| None),
+            None
+        );
+        lock_unpoisoned(user_env_overrides()).remove(test_var);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt as _};
+            let dir = std::env::temp_dir().join(format!("draftr-priv-write-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("env.plist");
+            write_private_file_atomic(&target, "secret=1\n").unwrap();
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let link = dir.join("link.plist");
+            symlink(&target, &link).unwrap();
+            assert!(write_private_file_atomic(&link, "evil").is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
