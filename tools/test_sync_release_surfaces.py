@@ -132,15 +132,34 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
     )
 
     # Pages fixture
-    (pages_root / "images" / "dictation.png").write_bytes(make_png(2565, 1710))
+    (pages_root / "og-card.png").write_bytes(make_png(1280, 640))
+    (pages_root / "images" / "dictation.png").write_bytes(make_png(1280, 854))
     (pages_root / "images" / "dictation.webp").write_bytes(make_webp())
     (pages_root / "images" / "lantern.png").write_bytes(make_png(711, 396))
-    (pages_root / "images" / "prompt-lab.png").write_bytes(make_png(2565, 1710))
+    (pages_root / "images" / "prompt-lab.png").write_bytes(make_png(1280, 854))
     (pages_root / "assets" / "donate-taco.svg").write_text("<svg/>", encoding="utf-8")
     (pages_root / "llms.txt").write_text(llms_text, encoding="utf-8")
     (pages_root / "sitemap.xml").write_text(
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<urlset><url><loc>https://sczitzo.github.io/Draftr/</loc><lastmod>2026-12-13</lastmod></url></urlset>\n',
+        encoding="utf-8",
+    )
+    (pages_root / "faq.html").write_text(
+        f'<!DOCTYPE html><html><head><script type="application/ld+json">'
+        f'{{"softwareVersion": "{version}", "fileSize": "729 MB", '
+        f'"downloadUrl": "https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-windows-x64.zip"}}'
+        f'</script></head><body>\n'
+        f'<a href="https://github.com/Sczitzo/Draftr/releases/tag/v{version}">Release v{version}</a>\n'
+        f'<p>729 MB ZIP · 818 MB extracted · 25 files · 731.4 MB · 26.5 MB · 3.7 MB</p>\n'
+        f'<p>24 WCAG AA-verified themes.</p>\n'
+        f'</body></html>\n',
+        encoding="utf-8",
+    )
+    (pages_root / "about.html").write_text(
+        f'<!DOCTYPE html><html><body>\n'
+        f'<p>Verified as of Draftr v{version}.</p>\n'
+        f'<a href="https://github.com/Sczitzo/Draftr/releases/tag/v{version}">Release v{version}</a>\n'
+        f'</body></html>\n',
         encoding="utf-8",
     )
     (pages_root / "index.html").write_text(
@@ -407,10 +426,12 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             self.assertIn("1yi0km2", brief)
 
     def test_prompt_lab_captures_seed_demo_score_tooltip(self):
-        for name, captures in (("README_CAPTURES", srs.README_CAPTURES), ("PAGES_CAPTURES", srs.PAGES_CAPTURES)):
-            by_file = dict(captures)
-            self.assertIn("prompt-lab.png", by_file, name)
-            self.assertIn("--demo-score-tooltip", by_file["prompt-lab.png"], name)
+        readme_by_file = dict(srs.README_CAPTURES)
+        self.assertIn("prompt-lab.webp", readme_by_file)
+        self.assertIn("--demo-score-tooltip", readme_by_file["prompt-lab.webp"])
+        pages_by_file = dict(srs.PAGES_CAPTURES)
+        self.assertIn("prompt-lab.png", pages_by_file)
+        self.assertIn("--demo-score-tooltip", pages_by_file["prompt-lab.png"])
 
     def test_parse_theme_count_prefers_curated_over_all(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -423,6 +444,59 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(srs.parse_theme_count(main_root), 10)
+
+    def test_captures_use_curated_midnight_beacon_and_include_mcp_screens(self):
+        readme_map = dict(srs.README_CAPTURES)
+        pages_map = dict(srs.PAGES_CAPTURES)
+        self.assertEqual(len(readme_map), 13)
+        self.assertIn("ask-screen.webp", readme_map)
+        self.assertEqual(
+            readme_map["ask-screen.webp"],
+            ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "home"),
+        )
+        self.assertEqual(srs.README_CROPS.get("ask-screen.webp"), "1965:600:540:60")
+        webp_readme = [k for k in readme_map if k.endswith(".webp")]
+        self.assertEqual(len(webp_readme), 12)
+        self.assertIn("lantern.png", readme_map)
+        for required_page in (
+            "dictation.png",
+            "lantern.png",
+            "prompt-lab.png",
+            "integrations.png",
+            "tasks.png",
+            "scratchpad.png",
+        ):
+            self.assertIn(required_page, pages_map)
+        for group_name, entries in (("README_CAPTURES", srs.README_CAPTURES), ("PAGES_CAPTURES", srs.PAGES_CAPTURES)):
+            for filename, args in entries:
+                self.assertIn("--theme", args, f"{group_name}/{filename}")
+                theme_idx = args.index("--theme") + 1
+                self.assertEqual(args[theme_idx], "midnight-beacon", f"{group_name}/{filename}")
+
+    def test_verify_checks_faq_about_and_og_card_dimensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+            metrics = srs.DistMetrics(
+                zip_mb=729,
+                extracted_mb=818,
+                extracted_mb_1dp="818.3",
+                file_count=25,
+                model_mb_1dp="731.4",
+                exe_mb_1dp="26.5",
+                cli_mb_1dp="3.7",
+            )
+            self.assertEqual(srs.verify_surfaces(main_root, pages_root=pages_root, dist_metrics=metrics), [])
+
+            faq = pages_root / "faq.html"
+            faq.write_text(faq.read_text(encoding="utf-8").replace("1.22.0", "1.21.0"), encoding="utf-8")
+            about = pages_root / "about.html"
+            about.write_text(about.read_text(encoding="utf-8").replace("1.22.0", "1.21.0"), encoding="utf-8")
+            (pages_root / "og-card.png").write_bytes(make_png(640, 320))
+
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root, dist_metrics=metrics)
+            self.assertTrue(any("faq.html" in e and "1.22.0" in e for e in errors), errors)
+            self.assertTrue(any("about.html" in e and "v1.22.0" in e for e in errors), errors)
+            self.assertTrue(any("og-card.png" in e and "1280x640" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

@@ -21,28 +21,37 @@ GIF_MAGICS = (b"GIF87a", b"GIF89a")
 DEFAULT_FFMPEG = pathlib.Path(r"C:\Apps\FFmpeg\bin\ffmpeg.exe")
 _RUST_STR_RE = r'"((?:[^"\\]|\\.)*)"'
 
-# Deterministic full-window + Lantern captures actively referenced in README.md (Classic blueprint).
-# Hand-recorded GIFs, crops, historical proof assets, and unreferenced PNGs are excluded.
+# Deterministic full-window + Lantern captures actively referenced in README.md (Midnight beacon).
+# Full-window captures are encoded to WebP (~20x smaller than textured PNGs) while lantern stays PNG.
 README_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("appearance.png", ("--screenshot", "{out}", "--theme", "atelier-obsidian", "--layout", "sidebar", "--page", "settings", "--settings-section", "appearance")),
-    ("command-mode.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "settings", "--settings-section", "general")),
-    ("dictation.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "home", "--demo-recording")),
-    ("dictionary.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "dictionary")),
-    ("insights.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "insights")),
-    ("integrations.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "settings", "--settings-section", "integrations")),
-    ("lantern.png", ("--screenshot-lantern", "{out}", "--theme", "blueprint")),
-    ("prompt-lab.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
-    ("scratchpad.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "scratchpad")),
-    ("tasks.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "tasks")),
-    ("transforms.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "transforms")),
-    ("writing-preferences.png", ("--screenshot", "{out}", "--theme", "blueprint", "--layout", "sidebar", "--page", "settings", "--settings-section", "voice-ai")),
+    ("appearance.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "settings", "--settings-section", "appearance")),
+    ("ask-screen.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "home")),
+    ("command-mode.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "settings", "--settings-section", "general")),
+    ("dictation.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "home", "--demo-recording")),
+    ("dictionary.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "dictionary")),
+    ("insights.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "insights")),
+    ("integrations.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "settings", "--settings-section", "integrations")),
+    ("lantern.png", ("--screenshot-lantern", "{out}", "--theme", "midnight-beacon")),
+    ("prompt-lab.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
+    ("scratchpad.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "scratchpad")),
+    ("tasks.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "tasks")),
+    ("transforms.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "transforms")),
+    ("writing-preferences.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "settings", "--settings-section", "voice-ai")),
 )
 
-# Deterministic captures actively referenced on the gh-pages website (Atelier obsidian).
+README_CROPS: dict[str, str] = {
+    "ask-screen.webp": "1965:600:540:60",
+}
+
+# Deterministic captures actively referenced on the gh-pages website (Midnight beacon).
+# Full-window entries output both 2565x1710 WebP + 1280x854 PNG fallback, plus og-card.png.
 PAGES_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("dictation.png", ("--screenshot", "{out}", "--theme", "atelier-obsidian", "--layout", "sidebar", "--page", "home", "--demo-recording")),
-    ("lantern.png", ("--screenshot-lantern", "{out}", "--theme", "atelier-obsidian")),
-    ("prompt-lab.png", ("--screenshot", "{out}", "--theme", "atelier-obsidian", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
+    ("dictation.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "home", "--demo-recording")),
+    ("integrations.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "settings", "--settings-section", "integrations")),
+    ("lantern.png", ("--screenshot-lantern", "{out}", "--theme", "midnight-beacon")),
+    ("prompt-lab.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
+    ("scratchpad.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "scratchpad")),
+    ("tasks.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "tasks")),
 )
 
 
@@ -361,6 +370,52 @@ def verify_surfaces(
             _check_component_sizes(index_html, "gh-pages/index.html", dist_metrics, errors)
         _check_local_media_files(pages_root, pages_root, "gh-pages/index.html", _find_relative_media_html(index_html), errors)
 
+        og_card_path = pages_root / "og-card.png"
+        if not og_card_path.is_file():
+            errors.append("gh-pages/og-card.png: file missing")
+        else:
+            try:
+                og_dims = read_png_dimensions(og_card_path)
+                if og_dims != (1280, 640):
+                    errors.append(f"gh-pages/og-card.png: expected 1280x640, found {og_dims[0]}x{og_dims[1]}")
+            except ValueError as exc:
+                errors.append(f"gh-pages/og-card.png: invalid PNG ({exc})")
+
+        faq_path = pages_root / "faq.html"
+        if faq_path.is_file():
+            faq_html = faq_path.read_text(encoding="utf-8")
+            if f'"softwareVersion": "{version}"' not in faq_html:
+                errors.append(f"gh-pages/faq.html: JSON-LD softwareVersion is not {version}")
+            if f"Draftr-{tag}-windows-x64.zip" not in faq_html:
+                errors.append(f"gh-pages/faq.html: downloadUrl does not reference {tag}")
+            if f"releases/tag/{tag}" not in faq_html:
+                errors.append(f"gh-pages/faq.html: missing release tag link for {tag}")
+            _check_alt_versions(faq_html, "gh-pages/faq.html", tag, errors)
+            _check_theme_counts(faq_path, "gh-pages/faq.html", expected_themes, errors)
+            if dist_metrics is not None:
+                zip_str = f"{dist_metrics.zip_mb} MB"
+                ext_str = f"{dist_metrics.extracted_mb} MB"
+                ext_1dp = f"{dist_metrics.extracted_mb_1dp} MB"
+                files_str = f"{dist_metrics.file_count} files"
+                if zip_str not in faq_html:
+                    errors.append(f"gh-pages/faq.html: missing ZIP size '{zip_str}'")
+                if ext_str not in faq_html and ext_1dp not in faq_html:
+                    errors.append(f"gh-pages/faq.html: missing extracted size '{ext_str}' / '{ext_1dp}'")
+                if files_str not in faq_html:
+                    errors.append(f"gh-pages/faq.html: missing extracted file count '{files_str}'")
+                _check_component_sizes(faq_html, "gh-pages/faq.html", dist_metrics, errors)
+            _check_local_media_files(pages_root, pages_root, "gh-pages/faq.html", _find_relative_media_html(faq_html), errors)
+
+        about_path = pages_root / "about.html"
+        if about_path.is_file():
+            about_html = about_path.read_text(encoding="utf-8")
+            if f"Draftr {tag}" not in about_html:
+                errors.append(f"gh-pages/about.html: missing current release reference 'Draftr {tag}'")
+            if f"releases/tag/{tag}" not in about_html:
+                errors.append(f"gh-pages/about.html: missing release tag link for {tag}")
+            _check_alt_versions(about_html, "gh-pages/about.html", tag, errors)
+            _check_local_media_files(pages_root, pages_root, "gh-pages/about.html", _find_relative_media_html(about_html), errors)
+
         pages_llms_path = pages_root / "llms.txt"
         if not pages_llms_path.is_file():
             errors.append("gh-pages/llms.txt: file missing")
@@ -424,53 +479,119 @@ def _park_windows_cursor():
             user32.SetCursorPos(orig.x, orig.y)
 
 
+def _encode_webp(
+    ffmpeg: pathlib.Path,
+    src_png: pathlib.Path,
+    dst_webp: pathlib.Path,
+    crop: str | None = None,
+) -> int:
+    cmd = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-i", str(src_png)]
+    if crop:
+        cmd.extend(["-vf", f"crop={crop}"])
+    cmd.extend(["-c:v", "libwebp", "-lossless", "0", "-q:v", "85", str(dst_webp)])
+    subprocess.run(cmd, check=True, timeout=30)
+    return validate_webp(dst_webp)
+
+
+def _scale_png(ffmpeg: pathlib.Path, src_png: pathlib.Path, dst_png: pathlib.Path, width: int = 1280) -> tuple[int, int]:
+    subprocess.run(
+        [
+            str(ffmpeg),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(src_png),
+            "-vf",
+            f"scale={width}:-2",
+            str(dst_png),
+        ],
+        check=True,
+        timeout=30,
+    )
+    return read_png_dimensions(dst_png)
+
+
+def _render_og_card(repo_root: pathlib.Path, dictation_png: pathlib.Path, output_path: pathlib.Path) -> tuple[int, int]:
+    ps_script = repo_root / "tools" / "render_og_card.ps1"
+    icon_path = repo_root / "assets" / "draftr-icon.png"
+    font_path = repo_root / "assets" / "fonts" / "Sora-SemiBold.ttf"
+    subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps_script),
+            "-OutputPath",
+            str(output_path),
+            "-IconPath",
+            str(icon_path),
+            "-FontPath",
+            str(font_path),
+            "-ScreenshotPath",
+            str(dictation_png),
+        ],
+        check=True,
+        timeout=45,
+    )
+    return read_png_dimensions(output_path)
+
+
 def _run_capture_batch(
     exe: pathlib.Path,
     captures: tuple[tuple[str, tuple[str, ...]], ...],
     dest_dir: pathlib.Path,
-    make_dictation_webp: bool = False,
+    crops: dict[str, str] | None = None,
+    make_pages_variants: bool = False,
+    repo_root: pathlib.Path | None = None,
     ffmpeg_path: pathlib.Path | None = None,
 ) -> list[tuple[str, str]]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     results: list[tuple[str, str]] = []
+    needs_ffmpeg = make_pages_variants or any(name.endswith(".webp") for name, _ in captures)
+    ffmpeg = _resolve_ffmpeg(ffmpeg_path) if needs_ffmpeg else None
+    crop_map = crops or {}
+
     with _park_windows_cursor(), tempfile.TemporaryDirectory(prefix="draftr-screens-") as tmp:
         tmp_dir = pathlib.Path(tmp)
         for filename, arg_template in captures:
-            tmp_out = tmp_dir / filename
-            cmd = [str(exe), *(a.format(out=str(tmp_out)) for a in arg_template)]
+            stem = pathlib.Path(filename).stem
+            raw_png = tmp_dir / f"{stem}.raw.png"
+            cmd = [str(exe), *(a.format(out=str(raw_png)) for a in arg_template)]
             subprocess.run(cmd, check=True, timeout=45)
-            w, h = read_png_dimensions(tmp_out)
-            final_path = dest_dir / filename
-            shutil.copy2(tmp_out, final_path)
-            results.append((filename, f"{w}x{h}"))
+            w, h = read_png_dimensions(raw_png)
 
-        if make_dictation_webp:
-            png_src = tmp_dir / "dictation.png"
-            webp_tmp = tmp_dir / "dictation.webp"
-            ffmpeg = _resolve_ffmpeg(ffmpeg_path)
-            subprocess.run(
-                [
-                    str(ffmpeg),
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-i",
-                    str(png_src),
-                    "-c:v",
-                    "libwebp",
-                    "-lossless",
-                    "0",
-                    "-q:v",
-                    "85",
-                    str(webp_tmp),
-                ],
-                check=True,
-                timeout=30,
-            )
-            size = validate_webp(webp_tmp)
-            shutil.copy2(webp_tmp, dest_dir / "dictation.webp")
-            results.append(("dictation.webp", f"{size} bytes"))
+            if filename.endswith(".webp"):
+                assert ffmpeg is not None
+                webp_tmp = tmp_dir / filename
+                size = _encode_webp(ffmpeg, raw_png, webp_tmp, crop=crop_map.get(filename))
+                shutil.copy2(webp_tmp, dest_dir / filename)
+                results.append((filename, f"{size} bytes"))
+            elif make_pages_variants and filename != "lantern.png":
+                assert ffmpeg is not None
+                webp_name = f"{stem}.webp"
+                webp_tmp = tmp_dir / webp_name
+                size = _encode_webp(ffmpeg, raw_png, webp_tmp)
+                shutil.copy2(webp_tmp, dest_dir / webp_name)
+                results.append((webp_name, f"{size} bytes"))
+
+                scaled_tmp = tmp_dir / filename
+                sw, sh = _scale_png(ffmpeg, raw_png, scaled_tmp, width=1280)
+                shutil.copy2(scaled_tmp, dest_dir / filename)
+                results.append((filename, f"{sw}x{sh}"))
+            else:
+                shutil.copy2(raw_png, dest_dir / filename)
+                results.append((filename, f"{w}x{h}"))
+
+        if make_pages_variants and repo_root is not None:
+            dictation_raw = tmp_dir / "dictation.raw.png"
+            if dictation_raw.is_file():
+                og_out = dest_dir.parent / "og-card.png"
+                ow, oh = _render_og_card(repo_root, dictation_raw, og_out)
+                results.append(("../og-card.png", f"{ow}x{oh}"))
     return results
 
 
@@ -524,8 +645,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_cap = sub.add_parser("capture-screens", help="Regenerate native Draftr screenshots without .profile sidecars")
     p_cap.add_argument("--exe", type=pathlib.Path, default=pathlib.Path("dist/Draftr/Draftr.exe"))
-    p_cap.add_argument("--readme-dir", type=pathlib.Path, help="Output folder for README Classic blueprint PNGs")
-    p_cap.add_argument("--pages-dir", type=pathlib.Path, help="Output folder for gh-pages Atelier obsidian images + dictation.webp")
+    p_cap.add_argument("--readme-dir", type=pathlib.Path, help="Output folder for README Midnight beacon WebP/PNG captures")
+    p_cap.add_argument("--pages-dir", type=pathlib.Path, help="Output folder for gh-pages Midnight beacon WebP+PNG images and og-card.png")
     p_cap.add_argument("--ffmpeg", type=pathlib.Path, help="Optional explicit path to ffmpeg.exe")
 
     p_ver = sub.add_parser("verify", help="Verify release specs, versions, themes, and media across GitHub and gh-pages")
@@ -543,8 +664,15 @@ def main(argv: list[str] | None = None) -> int:
         if not args.readme_dir and not args.pages_dir:
             parser.error("capture-screens requires at least one of --readme-dir or --pages-dir")
         exe = args.exe.resolve(strict=True)
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
         if args.readme_dir:
-            captured = _run_capture_batch(exe, README_CAPTURES, args.readme_dir)
+            captured = _run_capture_batch(
+                exe,
+                README_CAPTURES,
+                args.readme_dir,
+                crops=README_CROPS,
+                ffmpeg_path=args.ffmpeg,
+            )
             print(f"OK: captured {len(captured)} README screenshots into {args.readme_dir}")
             for name, info in captured:
                 print(f"  {name}: {info}")
@@ -553,7 +681,8 @@ def main(argv: list[str] | None = None) -> int:
                 exe,
                 PAGES_CAPTURES,
                 args.pages_dir,
-                make_dictation_webp=True,
+                make_pages_variants=True,
+                repo_root=repo_root,
                 ffmpeg_path=args.ffmpeg,
             )
             print(f"OK: captured {len(captured)} website images into {args.pages_dir}")

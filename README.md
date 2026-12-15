@@ -1,13 +1,13 @@
 # Draftr
 
-Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to type with your voice, transcribe audio files, or take meeting notes without inviting a bot. Speech recognition runs on your PC.
+Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to type with your voice, transcribe audio files, record bot-free meeting notes, and query your meetings, notes, and tasks straight from your AI agent via local MCP or CLI without copy-pasting. Speech recognition runs offline on your PC.
 
 [![CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml/badge.svg)](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Sczitzo/draftr)](https://github.com/Sczitzo/draftr/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#prerequisites)
 
-[Windows download](#windows-download) · [Official website](https://sczitzo.github.io/Draftr/) · [FAQ](https://sczitzo.github.io/Draftr/faq.html) · [About](https://sczitzo.github.io/Draftr/about.html) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
+[Windows download](#windows-download) · [Official website](https://sczitzo.github.io/Draftr/) · [FAQ](https://sczitzo.github.io/Draftr/faq.html) · [About](https://sczitzo.github.io/Draftr/about.html) · [Why Draftr](#why-draftr-is-useful-in-daily-work) · [Query from Your AI (MCP & CLI)](#query-meetings--notes-from-your-ai-agent-cli--mcp) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
 **Current release** [v1.23.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) · **729 MB** download · **819 MB** extracted, including offline English speech recognition
 
@@ -15,15 +15,29 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 ## Table of Contents
 
+- [Why Draftr Is Useful in Daily Work](#why-draftr-is-useful-in-daily-work)
 - [Quickstart](#quickstart)
 - [Benchmarks](#benchmarks)
 - [Compare Alternatives](#compare-alternatives)
-- [Minimal Working Example (CLI & MCP)](#minimal-working-example-cli--mcp)
+- [Query Meetings & Notes from Your AI Agent (CLI & MCP)](#query-meetings--notes-from-your-ai-agent-cli--mcp)
 - [Architecture & Repository Structure](#architecture--repository-structure)
 - [Feature Tour](#feature-tour)
 - [Limitations and Privacy](#limitations-and-privacy)
 - [Build from Source & Contributing](#build-from-source--contributing)
 - [Credit and Voluntary Support](#credit-and-voluntary-support)
+
+---
+
+## Why Draftr Is Useful in Daily Work
+
+Most voice tools stop at turning speech into a raw text dump. Draftr keeps your spoken words, meeting transcripts, notes, and tasks locally on your Windows PC so you spend less time typing, cleaning up, or copy-pasting between apps:
+
+| Everyday job | How Draftr saves real friction |
+| --- | --- |
+| **Consult your AI about meetings & notes with zero copy-pasting** | Record a call and jot notes in **Live Notepad** or **Scratchpad**, then ask **Claude Desktop**, **Cursor**, **Antigravity**, **VS Code**, **Codex**, or **Claude Code** directly — *"What did we decide about onboarding pricing across calls, what did I write in my notes, and what tasks are still open?"* Works over local **MCP** (*Model Context Protocol*, `Draftr.exe mcp`) or the bundled CLI (`draftr-cli.exe`) even when the Draftr window is closed. |
+| **Take meeting notes without inviting a bot** | Captures your microphone and Windows system audio directly on your PC so no *"Notetaker Bot"* joins Zoom, Teams, or Meet. Pairs your own **Live Notepad** notes with grouped speaker turns and synced **Tasks**. |
+| **Speak messy first drafts, paste clean sentences in ~0.36–0.50 s** | Hold **Right Ctrl** in any app, pause or correct yourself mid-thought (*"text Jose at 3 PM — uh, actually, that's Sarah at 4 PM"*), and paste clean text in **363 ms** (plain CPU) to **502 ms** (Built-in local GPU AI) while keeping your previous clipboard intact. |
+| **Edit text anywhere & ground coding prompts in real files** | Highlight text in any Windows app and speak an edit (**Command Mode**), ask about the active window (**Ask Screen**), or attach a local `.gitignore`-safe repo in **Prompt Lab** (with secret scrubbing) to score and refine prompts against real code. |
 
 ---
 
@@ -60,7 +74,7 @@ The desktop app needs the model and runtime alongside it. Normal in-app updates 
 
 #### Portable lifecycle, system tray & shortcuts
 
-- **Portable app + `%APPDATA%\Draftr` user data:** `Draftr.exe`, `draftr-cli.exe`, and the `731.4 MB` English speech model run portably from the extracted folder, while settings, history, dictionary, notes, and optional downloaded models live in `%APPDATA%\Draftr` (and runtimes in `%LOCALAPPDATA%\Draftr\runtimes`), so updates keep your workspace intact.
+- **Portable app + `%APPDATA%\Draftr` user data:** `Draftr.exe`, `draftr-cli.exe`, and the `731.4 MB` English speech model run portably from the extracted folder, while settings, history, dictionary, notes, and optional downloaded models live in `%APPDATA%\Draftr` (with optional `whisper-cpp` runtimes in `%APPDATA%\Draftr\runtimes` and `llama-cpp` runtimes in `%LOCALAPPDATA%\Draftr\runtimes`), so updates keep your workspace intact.
 - **System tray & Windows startup:** Clicking the window close button (`×`) hides Draftr to the system tray (right-click the tray icon and choose **Quit** to exit completely). Enable **Start minimized to tray** in **Settings → General**. Draftr never writes silent Windows registry auto-run entries; to launch at login, drop a shortcut to `Draftr.exe` into `shell:startup`.
 - **`Right Ctrl` & VirtualBox/VMware shortcuts:** Default `Right Ctrl` uses a non-blocking observer that cancels recording immediately if you press another key chord (`Ctrl+C`, etc.). If `Right Ctrl` is your VirtualBox/VMware Host key or a terminal shortcut, rebind dictation in **Settings → General** to a chord (`Ctrl + Left`), mouse button, or Xbox-compatible controller.
 
@@ -70,7 +84,7 @@ The desktop app needs the model and runtime alongside it. Normal in-app updates 
 2. **Pre-populated out-of-the-box tools:**
    - **Bundled speech model:** English speech recognition (`Parakeet 0.6B`) works offline immediately on CPU.
    - **Voice test monitor:** Click the microphone on **Home** to run a local voice test without leaving Draftr (choose **Finish** to save the test in History or **Discard** to cancel it). To dictate into another app, hold your global hotkey (`Right Ctrl`) while focused in that app.
-   - **Sample drafts & CLI fixtures:** Click **Try sample** in **Writing → Rewrite text** or **Try a sample prompt** in **Writing → Prompt Lab** to test formatting and rewrites immediately, or run [`examples/`](examples/README.md) against bundled sample JSON/JSONL data.
+   - **Sample drafts & CLI fixtures:** Click **Try sample** in **Writing → Rewrite text** or **Try a sample prompt** in **Writing → Prompt Lab** to test formatting and rewrites immediately, or run [`examples/`](examples/README.md) from a Git checkout against sample JSON/JSONL data.
 
 ---
 
@@ -89,9 +103,13 @@ Measured on Windows 11 (Intel Core i5-14400F, 32 GB RAM, 8 GB RTX 4060) across *
 - **Bundled speech (`Parakeet 0.6B` on CPU):** Warms automatically when Draftr launches in **~1.1 s cold** (`1,070 ms` on first process spawn; `0.27–0.29 s` when Windows file cache is warm), so your first dictation is ready by the time you switch apps.
 - **Built-in AI (`Qwen3-4B` on Vulkan GPU):** Stays at `0 MB` idle startup VRAM until first AI use. A cold first-use load takes about `4.3 s` to map weights into VRAM (or falls back to deterministic filler removal if you release early), after which warm takes run at the sub-second speeds above and unload back to `0 MB` after 3 minutes idle or during fullscreen 3D games.
 
-![Draftr v1.23.1 uncut 1.0x plain dictation demo showing Ctrl + Left release pasting offline CPU speech into a target editor in 380 ms.](docs/images/readme/proof-plain-speed.gif)
+**422 ms Plain Dictation (`Parakeet 0.6B` offline CPU, uncut 1.0× live microphone capture):**
 
-![Draftr v1.23.1 uncut 1.0x Clean Dictation demo showing Built-in Qwen3-4B local AI resolving a spoken self-correction and pasting in 418 ms.](docs/images/readme/proof-clean-self-correction.gif)
+![Draftr v1.23.1 uncut 1.0x live microphone capture showing Ctrl + Left release pasting offline CPU speech into a target editor in 422 ms.](docs/images/readme/proof-plain-speed.gif)
+
+**545 ms Clean Dictation & Self-Correction (Built-in `Qwen3-4B` local AI, uncut 1.0× live microphone capture):**
+
+![Draftr v1.23.1 uncut 1.0x live microphone capture showing Built-in Qwen3-4B local AI stripping fillers and resolving a spoken self-correction in 545 ms.](docs/images/readme/proof-clean-self-correction.gif)
 
 ### Synthetic virtual-microphone benchmark (v1.20.1, December 11, 2026)
 
@@ -150,18 +168,43 @@ Draftr offers free, open-source Windows dictation, local file transcription and 
 
 ---
 
-## Minimal Working Example (CLI & MCP)
+<a id="minimal-working-example-cli--mcp"></a>
+## Query Meetings & Notes from Your AI Agent (CLI & MCP)
 
-Every portable release ships `draftr-cli.exe` alongside `Draftr.exe` for headless automation. This short PowerShell snippet runs offline from a source checkout (or replace `$cli` with `.\Draftr\draftr-cli.exe` from the portable ZIP) against the repository's sample data without touching your personal profile:
+Every portable release bundles a silent local **MCP** (*Model Context Protocol*, the local plugin bridge built into Claude Desktop, Cursor, Antigravity, and VS Code) server (`Draftr.exe mcp`) and headless **CLI** (`draftr-cli.exe`) that read your local `%APPDATA%\Draftr` workspace directly — **even when the Draftr window is closed**.
+
+### The zero-copy-paste workflow in 3 steps
+
+1. **Capture locally:** Record a call in **Meetings** (taking your own notes in **Live Notepad** while the transcript streams in), dictate drafts, or jot ideas in **Scratchpad**.
+2. **Connect your AI once:** Open **Settings → Integrations** and click **Copy Claude Desktop**, **Copy Cursor**, **Copy Antigravity**, or **Copy VS Code** (or run `draftr-cli.exe` from Codex, Claude Code, or PowerShell).
+3. **Ask your agent directly (no `Ctrl+C` / `Ctrl+V`):**
+
+| What you ask your AI agent | Local MCP tool (`Draftr.exe mcp`) | Equivalent CLI (`draftr-cli.exe`) |
+| --- | --- | --- |
+| *"What did we decide about pricing across last week's calls?"* | `ask_meetings` (returns grounded `[MM:SS]` passages via offline BM25 search) | `meetings ask "pricing"` |
+| *"Read my Live Notepad notes, action items, and full transcript from meeting #101."* | `get_meeting` (returns `summary`, `my_notes`, `action_items`, and `[MM:SS]` speaker transcript) | `--json meetings get 101 --include-transcript` |
+| *"Find every meeting mentioning onboarding."* | `list_meetings` (searches titles, summaries, transcripts, `my_notes`, and action items) | `meetings list --query onboarding` |
+| *"What are my open meeting tasks, and check off the draft item?"* | `list_tasks` / `manage_task` | `tasks list --status open` / `tasks toggle <key>` |
+| *"Pull my Scratchpad notes or recent voice dictations about the release."* | `scratchpad` / `search_dictations` / `get_last_dictation` | `notes list` / `dictations search` / `dictations last` |
+| *"Show my weekly dictation stats or sync team dictionary terms."* | `get_insights` / `manage_personalization` | `insights` / `dict` / `snippets` / `transforms` |
+
+**Practical boundaries:**
+- **Saved meetings & GPU-safe excerpts:** A call becomes queryable as soon as you finish and save the meeting (`meetings.json`). `draftr-cli.exe` — and `Draftr.exe mcp` while Draftr is open or minimized to the tray reserving Built-in GPU VRAM — returns instant offline `[MM:SS]` keyword excerpts and Tier-0 formatting so it never loads a second GPU model.
+- **Safe read-only default:** MCP and CLI start read-only so agents can search and read right away without modifying your data. Turn on **Allow MCP write tools** in **Settings → Integrations** (or pass `--allow-writes` to `draftr-cli.exe`) to let an agent check off tasks or save new Scratchpad notes; zero remote mic, screen-capture, or delete-all tools exist.
+
+### Minimal working CLI example (offline sample data)
+
+This short PowerShell snippet runs offline from a source checkout (or replace `$cli` with `.\Draftr\draftr-cli.exe` from the portable ZIP) against the repository's sample data without touching your personal profile:
 
 ```powershell
 $cli = if (Test-Path ".\target\release\draftr-cli.exe") { ".\target\release\draftr-cli.exe" } else { ".\dist\Draftr\draftr-cli.exe" }
 $sample = ".\examples\daily-standup-digest\sample-data"
 
-# 1. Search dictations and open tasks as structured JSON
+# 1. Query saved meetings, dictations, and open tasks as structured JSON
+$meetings   = & $cli --data-dir $sample --json meetings list | ConvertFrom-Json
 $dictations = & $cli --data-dir $sample --json dictations search --limit 5 | ConvertFrom-Json
 $tasks      = & $cli --data-dir $sample --json tasks list --status open | ConvertFrom-Json
-"Found $($dictations.returned) dictations and $($tasks.open_count) open tasks."
+"Found $($meetings.returned) meeting, $($dictations.returned) dictations, and $($tasks.open_count) open tasks."
 
 # 2. Generate ready-to-paste MCP config for Claude Desktop, Cursor, Antigravity, or VS Code
 & $cli mcp-config claude
@@ -206,9 +249,11 @@ draftr/
 
 [Voice typing & Lantern](#voice-typing--lantern) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Rewrite text](#rewrite-text) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization & Workspace](#personalization-and-workspace) · [CLI & MCP Integrations](#cli--mcp-integrations) · [Themes & Layouts](#themes-and-layouts)
 
-The feature tour includes screenshots from Draftr `v1.23.1` in the **Classic blueprint** theme (and **Atelier obsidian** for Settings → Appearance) with sample data. The Meetings screenshot comes from a separate podcast replay.
+The feature tour includes screenshots from Draftr `v1.23.1` in the **Midnight beacon** theme with sample data. The earlier animated overview GIF, live-microphone proof GIFs, and Apollo 11 Meetings replay retain their original recorded themes.
 
 ### Voice typing & Lantern
+
+**Why it helps:** Speak messy first drafts into any Windows app faster than typing, without losing your clipboard or fighting a cursor-chasing popup.
 
 Hold **Right Ctrl** to speak. Supported text fields can show words as you speak. Other compatible fields receive the text when you release the key. Switch hotkeys (including mouse buttons or Xbox-compatible controllers), toggle **Quiet Mode** for soft speech, or enable media auto-pause while talking. Turn on clipboard restoration to keep your previous clipboard text after a paste.
 
@@ -218,15 +263,17 @@ To revise an older dictation without overwriting your current work, choose **Edi
 
 If Draftr says **Copied**, paste with **Ctrl+V**. If delivery is uncertain, check the original app first. To recover text, open **Home → Kept → Review all**. Copying leaves the item there. Save temporary text before quitting.
 
-The compact red **Lantern** stays where you put it during recording. Drag the six dots to move it, or enable **Classic dodge** from the gear.
+The compact **Lantern** stays where you put it during recording. Drag the six dots to move it, or enable **Classic dodge** from the gear.
 
-![Draftr Home screen recording live provisional dictation in Classic blueprint with the Listening status card and Voice test monitor.](docs/images/readme/dictation.png)
+![Draftr Home screen recording live provisional dictation in Midnight beacon with the Listening status card and Voice test monitor.](docs/images/readme/dictation.webp)
 
 <p align="center">
-  <img src="docs/images/readme/lantern.png" alt="Draftr v1.23.1 recording Lantern showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="252" />
+  <img src="docs/images/readme/lantern.png" alt="Draftr v1.23.1 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="280" />
 </p>
 
 ### File transcription
+
+**Why it helps:** Turn voice memos, interviews, or lecture recordings into searchable local notes without uploading private audio to cloud transcription services.
 
 On **Home**, select **Audio file**, then **Open audio file…** or drop a recording onto the panel. Draftr supports WAV, MP3, M4A, FLAC, WMA, AAC, and MP4 audio tracks decoded by Windows Media Foundation. Transcripts stay local. If an import stops early, Draftr clearly marks the partial result **Incomplete** across Scratchpad, Meetings, History, and copies so it is never mistaken for a finished transcript. You can copy the transcript, send it to **Prompt Lab**, or save it to **Meetings** or **Scratchpad**.
 
@@ -248,6 +295,8 @@ Draftr transcribed this 13-second sample project update with internet access blo
 
 ### Meeting notes
 
+**Why it helps:** Keep a searchable, timestamped memory of every call without an awkward bot joining the meeting — and once saved, query your transcript, **Live Notepad** notes, and action items straight from your AI agent via MCP or CLI.
+
 Open **Meetings** and select **Start meeting** to capture your mic and computer audio on your PC without inviting a bot into the call. Jot down what matters in the **Live Notepad** while the transcript comes in. Afterward, open **My Notes** to revisit what you saved or **Transcript** to review what was said, with grouped speaker selection and undoable speaker renames. You can also organize meetings in folders, use templates and Meeting Skills, and keep track of action items.
 
 ![Draftr’s My Notes tab shows an Apollo 11 replay with saved example notes and a separate Transcript tab.](docs/images/readme/draftr-meetings-saved-notes.png)
@@ -258,27 +307,35 @@ Open **Meetings** and select **Start meeting** to capture your mic and computer 
 
 ### Prompt Lab
 
+**Why it helps:** Turn a rough spoken idea into a high-clarity engineering prompt grounded in your real project files instead of manually pasting folder trees and coding conventions.
+
 Open **Writing → Prompt Lab** to draft, dictate, score, and refine prompts in place. Attach a local repository via **Add project folder** (respecting nested `.gitignore` rules and scrubbing secrets) so **Engineer**, **Refine**, and **Check** ground prompts in real project files, commands, and stack conventions.
 
-![Prompt Lab showing a scored 8/10 draft with rubric breakdown popover, Add project folder bar, Saved locally status, Annotations panel, and Copy and Refine buttons.](docs/images/readme/prompt-lab.png)
+![Prompt Lab showing a scored 8/10 draft with rubric breakdown popover, Add project folder bar, Saved locally status, Annotations panel, and Copy and Refine buttons.](docs/images/readme/prompt-lab.webp)
 
 ### Rewrite text
 
+**Why it helps:** Tighten, reformat, or change the tone of just one highlighted paragraph with your local model while keeping separate Undo history per draft.
+
 Open **Writing → Rewrite text**, paste text or click **Try sample**, highlight any passage, and right-click (or press **Edit selection**) to run built-in or custom rewrite recipes inline with your local model.
 
-![Rewrite text tab under Writing showing Edit selection, Manage recipes, and the Try sample banner above the draft editor.](docs/images/readme/transforms.png)
+![Rewrite text tab under Writing showing Edit selection, Manage recipes, and the Try sample banner above the draft editor.](docs/images/readme/transforms.webp)
 
 ### Command Mode
 
+**Why it helps:** Rewrite highlighted emails, chat replies, or docs in place across any Windows app by speaking a 3-word edit instead of switching to a chat window.
+
 Set a **Command Mode hotkey** in **Settings → General**. Highlight text anywhere in Windows, hold that shortcut, and speak an instruction such as *"make this shorter"* to transform the selection in place using your chosen AI model.
 
-![Settings General screen showing Dictation hotkey, Command Mode hotkey, Microphone, After dictation, and Behavior switches.](docs/images/readme/command-mode.png)
+![Settings General screen showing Dictation hotkey, Command Mode hotkey, Microphone, After dictation, and Behavior switches.](docs/images/readme/command-mode.webp)
 
 ### Ask Screen
 
+**Why it helps:** Ask a quick spoken question about an error dialog, chart, or webpage on your screen without taking screenshots or leaving background screen recording running.
+
 Click **Ask screen** on **Home** or press its dedicated hotkey to ask a spoken or typed question about the active window. Use local Ollama vision to keep screen captures on your PC, or optionally connect Gemini Live, Claude, or OpenAI.
 
-![Ready when you are card on Home highlighting the Right Ctrl dictation keycap and the Ask screen button.](docs/images/readme/ask-screen.png)
+![Cropped Draftr Home card in Midnight beacon highlighting the Right Ctrl keycap, Quiet Mode, Calibrate mic, Ask screen active-window toggle, Voice test, and Audio file.](docs/images/readme/ask-screen.webp)
 
 ### Personalization and workspace
 
@@ -286,33 +343,37 @@ Click **Ask screen** on **Home** or press its dedicated hotkey to ask a spoken o
 
 Open **Settings → Voice & AI → Dictionary & voice snippets** (or press `Ctrl+K`) to teach Draftr proper names, jargon, or exact replacements (`wrong → right`), or save spoken triggers such as *"my sign-off"* to expand multi-line plain, Markdown, or rich HTML templates while dictating.
 
-![Dictionary and snippets screen showing custom word replacement fields, search, sort pills, and Snippets tab.](docs/images/readme/dictionary.png)
+![Dictionary and snippets screen showing custom word replacement fields, search, sort pills, and Snippets tab.](docs/images/readme/dictionary.webp)
 
 #### Writing preferences (Voice & AI)
 
 Open **Settings → Voice & AI** to pick a tone per writing context (`Personal`, `Work`, `Email`, `Code`, `Other`), inspect instant local formatting highlights, expand **Compare all 5 with AI**, customize **Fine-tune** toggles and **Writing samples**, or set per-app rules.
 
-![Settings Voice and AI screen showing context tabs, live Neutral tone preview, Fine-tune disclosure, Writing samples, and Dictionary link.](docs/images/readme/writing-preferences.png)
+![Settings Voice and AI screen showing context tabs, live Neutral tone preview, Fine-tune disclosure, Writing samples, and Dictionary link.](docs/images/readme/writing-preferences.webp)
 
 #### Insights & History
 
 Open **Insights** to view a 2-tier KPI cockpit across `7d`, `30d`, or `All` (`Total Words`, `Dictation Speed`, `Clean Rate`, `Time Saved` plus an expandable **All 8 charts** view), click any chart bar, heatmap day, or fix badge to drill straight into **History**, review one-at-a-time **Vocabulary** suggestions (`Add` / `Ignore` / `Undo`), or inspect your **Voice Profile** and export an `800×450` PNG summary card.
 
-![Insights screen displaying the 2-tier Overview cockpit, 7d/30d/All range switcher, clickable histograms, 16-week activity heatmap, and one-at-a-time Vocabulary Triage card.](docs/images/readme/insights.png)
+![Insights screen displaying the 2-tier Overview cockpit, 7d/30d/All range switcher, clickable histograms, 16-week activity heatmap, and one-at-a-time Vocabulary Triage card.](docs/images/readme/insights.webp)
 
 #### Scratchpad & Tasks
 
+**Why it helps:** Keep rough voice thoughts, meeting action items, and checklists in one local workspace that both you and your connected AI agent can read without copy-pasting.
+
 Capture quick voice or text notes in **Scratchpad** with folders, pinning, and version history. Checklists from Scratchpad and action items from Meetings flow automatically into unified **Tasks** with source deep-links.
 
-![Scratchpad screen with note search, All and Pinned filters, folder creation, and Create First Note card.](docs/images/readme/scratchpad.png)
+![Scratchpad screen in Midnight beacon showing note search, All, Pinned, and folder filters, sample notes, and the checklist editor with Dictate here, Run Transform, To Prompt Lab, and Export .md actions.](docs/images/readme/scratchpad.webp)
 
-![Tasks screen showing quick task entry, priority pills, source filters, and meeting action items with Open source buttons.](docs/images/readme/tasks.png)
+![Tasks screen showing quick task entry, priority pills, source filters, and meeting action items with Open source buttons.](docs/images/readme/tasks.webp)
 
 ### CLI & MCP Integrations
 
-Open **Settings → Integrations** to copy one-click MCP configurations for **Claude Desktop**, **Cursor**, **Antigravity**, or **VS Code** (`Draftr.exe mcp`, read-only by default), test the MCP handshake, and inspect `draftr-cli.exe` commands.
+**Why it helps:** Turn your local Draftr meetings, Live Notepad notes, Scratchpad, dictations, and Tasks into live context your AI assistant can query directly — even when Draftr is closed, with zero copy-pasting.
 
-![Settings Integrations screen showing read-only default MCP server config buttons, Test MCP Handshake, and Local CLI examples.](docs/images/readme/integrations.png)
+Open **Settings → Integrations** to copy one-click MCP configurations for **Claude Desktop**, **Cursor**, **Antigravity**, or **VS Code** (`Draftr.exe mcp`, read-only by default until you turn on **Allow MCP write tools**), test the MCP handshake, and inspect `draftr-cli.exe` commands. On your PC, Draftr automatically fills in the exact folder where you extracted the portable ZIP (the screenshot below shows a redacted placeholder path).
+
+![Settings Integrations screen in Midnight beacon showing 1-click Copy Config JSON buttons for Claude Desktop, Cursor, Antigravity, and VS Code, Read-only default badge, Test MCP Handshake, Allow MCP write tools toggle, and Local CLI section.](docs/images/readme/integrations.webp)
 
 ### Themes and layouts
 
@@ -320,7 +381,7 @@ Choose from **10 WCAG AA-verified themes** in **Settings → Appearance** (`Atel
 
 ![Animated showcase wiping smoothly across Atelier obsidian, Midnight beacon, Kanagawa wave, Rosé pine, Prism trip, Flexoki paper, Woodcut parchment, and High contrast signature themes.](docs/images/readme/themes-showcase.gif)
 
-![Settings Appearance screen displaying all 10 curated signature color scheme jewels and the Writer's desk, Sidebar, and Compact layout selectors.](docs/images/readme/appearance.png)
+![Settings Appearance screen displaying all 10 curated signature color scheme jewels and the Writer's desk, Sidebar, and Compact layout selectors.](docs/images/readme/appearance.webp)
 
 ---
 
@@ -331,7 +392,7 @@ Choose from **10 WCAG AA-verified themes** in **Settings → Appearance** (`Atel
 - **UIPI & elevated windows:** Windows blocks automated pasting into apps running as Administrator unless Draftr matches elevation; blocked text stays safe in **Recovery**.
 - **Local AI setup:** Optional AI Cleanup, Rewrite text, Command Mode, Prompt Lab, and meeting summaries require either the built-in `llama-server` model download, local Ollama, or your own API key. Review AI rewrites before sending.
 - **Meeting audio:** System audio mixes remote participants on one track; verify speaker labels before sharing notes and inform participants when recording.
-- **Zero-telemetry guarantee:** Speech, transcription, recordings, history, drafts, and notes stay in `%APPDATA%\Draftr`. Cloud requests run only when you explicitly configure a cloud provider and supply environment-variable API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`). Automatic update checks contact GitHub Releases and verify `SHA-256` + `Ed25519` signatures before replacing binaries.
+- **Zero-telemetry guarantee:** Speech, transcription, recordings, history, drafts, and notes stay in `%APPDATA%\Draftr`. Outbound requests run only when you explicitly configure a cloud provider with environment-variable API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`), download an optional model, check GitHub Releases for updates (verifying `SHA-256` + `Ed25519` signatures before replacing binaries), or explicitly send a voluntary note via **Help → Leave a comment**.
 
 ---
 
