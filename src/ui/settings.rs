@@ -3,6 +3,7 @@
 
 use crate::app::Page;
 use crate::automation;
+use crate::cleanup;
 use crate::lantern_anim::VoicePalette;
 use crate::lantern_style::LanternStyle;
 use crate::local_llm::{self, LOCAL_LLM_CATALOG};
@@ -259,7 +260,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::PromptLab,
         title: "Allow paid cloud APIs",
         location: "Prompt Lab · Paid cloud APIs",
-        keywords: "cloud ai permission provider api key cost privacy internet online anthropic openai gemini elevenlabs",
+        keywords: "cloud ai permission provider api key cost privacy internet online anthropic openai gemini elevenlabs environment env global variable paste secret token",
         dictation_only_ok: false,
         target: SettingsSearchTarget::Tab,
         target_key: "prompt_lab.cloud",
@@ -3529,12 +3530,21 @@ fn render_general_screen_assistant_card(
                 view.api_keys_present,
             ) {
                 ui.add_space(4.0);
-                widgets::badge(
-                    ui,
-                    p,
-                    warn,
-                    Some(if is_missing_key { p.rec } else { p.amber }),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    widgets::badge(
+                        ui,
+                        p,
+                        warn,
+                        Some(if is_missing_key { p.rec } else { p.amber }),
+                    );
+                    if is_missing_key
+                        && !view.settings.dictation_only
+                        && widgets::ghost_btn(ui, p, "Set API keys", true).clicked()
+                    {
+                        actions.push(UiAction::OpenApiKeysSettings);
+                    }
+                });
             } else if is_live {
                 ui.add_space(4.0);
                 widgets::badge(
@@ -4437,6 +4447,11 @@ fn render_general_screen_assistant_card(
                                 "Set ELEVENLABS_API_KEY (falls back to Windows voice)",
                                 Some(p.amber),
                             );
+                            if !view.settings.dictation_only
+                                && widgets::ghost_btn(ui, p, "Set API keys", true).clicked()
+                            {
+                                actions.push(UiAction::OpenApiKeysSettings);
+                            }
                         } else {
                             widgets::badge(ui, p, "ELEVENLABS_API_KEY ready", Some(p.green));
                             let refresh_lbl = if state.elevenlabs_voices_loading {
@@ -5248,6 +5263,7 @@ fn render_ollama_offline_callout(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    models_refreshing: bool,
     actions: &mut Vec<UiAction>,
 ) {
     Frame::default()
@@ -5268,15 +5284,22 @@ fn render_ollama_offline_callout(
             };
             ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(p.fg)).wrap());
             ui.add_space(6.0);
+            let builtin_ready =
+                view.local_llm_status.runtime_installed && !view.installed_local_llm_ids.is_empty();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                if widgets::secondary_btn(ui, p, "Refresh Ollama", true).clicked() {
+                let start_clicked = if builtin_ready {
+                    widgets::secondary_btn(ui, p, "Start Ollama", !models_refreshing).clicked()
+                } else {
+                    widgets::primary_btn(ui, p, "Start Ollama", !models_refreshing).clicked()
+                };
+                if start_clicked {
+                    actions.push(UiAction::StartOllama);
+                }
+                if widgets::secondary_btn(ui, p, "Refresh Ollama", !models_refreshing).clicked() {
                     actions.push(UiAction::RefreshModels);
                 }
-                if view.local_llm_status.runtime_installed
-                    && !view.installed_local_llm_ids.is_empty()
-                    && widgets::primary_btn(ui, p, "Use Built-in AI instead", true).clicked()
-                {
+                if builtin_ready && widgets::primary_btn(ui, p, "Use Built-in AI instead", true).clicked() {
                     actions.push(UiAction::SetLocalAiBackend(LocalAiBackend::BuiltIn));
                 }
             });
@@ -5530,8 +5553,21 @@ fn render_voice_ai(
                         |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                if !ai.selected_builtin && !view.ollama_available && builtin_ready {
-                                    if widgets::primary_btn(ui, p, "Use Built-in", true).clicked() {
+                                if !ai.selected_builtin && !view.ollama_available {
+                                    if widgets::secondary_btn(
+                                        ui,
+                                        p,
+                                        "Start Ollama",
+                                        !state.models_refreshing,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::StartOllama);
+                                    }
+                                    if builtin_ready
+                                        && widgets::primary_btn(ui, p, "Use Built-in", true)
+                                            .clicked()
+                                    {
                                         actions.push(UiAction::SetLocalAiBackend(
                                             LocalAiBackend::BuiltIn,
                                         ));
@@ -6382,7 +6418,13 @@ fn render_voice_drilldown(
 
                             if !view.ollama_available && !ai.selected_builtin {
                                 ui.add_space(8.0);
-                                render_ollama_offline_callout(ui, p, view, actions);
+                                render_ollama_offline_callout(
+                                    ui,
+                                    p,
+                                    view,
+                                    state.models_refreshing,
+                                    actions,
+                                );
                             }
                             let install_in_ai = is_ai_install_kind(&ms.install_kind);
                             let install_target_visible =
@@ -6838,12 +6880,19 @@ fn render_voice_drilldown(
                                 }
 
                                 if !any_installed {
+                                    let is_ollama_mode =
+                                        view.settings.local_ai_backend == LocalAiBackend::Ollama;
                                     let (empty_title, empty_body) = if !view.ollama_available
-                                        && view.settings.local_ai_backend == LocalAiBackend::Ollama
+                                        && is_ollama_mode
                                     {
                                         (
                                             "Ollama unavailable",
                                             "Start Ollama on 127.0.0.1:11434 to check installed models, or switch to Built-in AI.",
+                                        )
+                                    } else if view.ollama_available && is_ollama_mode {
+                                        (
+                                            "No models installed",
+                                            "Download a local Ollama model below or pull any model tag in Download more.",
                                         )
                                     } else {
                                         (
@@ -6874,18 +6923,77 @@ fn render_voice_drilldown(
                                                 .wrap(),
                                             );
                                             ui.add_space(8.0);
-                                            if track_focus(widgets::primary_btn(
-                                                ui,
-                                                p,
-                                                "Install Qwen 2.5 1.5B (Recommended)",
-                                                !action_busy,
-                                            ))
-                                            .clicked()
-                                            {
-                                                actions.push(UiAction::InstallLocalLlm(
-                                                    "qwen2.5-1.5b".into(),
-                                                ));
-                                            }
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                                if is_ollama_mode && !view.ollama_available {
+                                                    if track_focus(widgets::primary_btn(
+                                                        ui,
+                                                        p,
+                                                        "Start Ollama",
+                                                        !state.models_refreshing,
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        actions.push(UiAction::StartOllama);
+                                                    }
+                                                    if track_focus(widgets::secondary_btn(
+                                                        ui,
+                                                        p,
+                                                        "Refresh Ollama",
+                                                        !state.models_refreshing,
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        actions.push(UiAction::RefreshModels);
+                                                    }
+                                                    if track_focus(widgets::ghost_btn(
+                                                        ui,
+                                                        p,
+                                                        "Install Qwen 2.5 1.5B (Built-in)",
+                                                        !action_busy,
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        actions.push(UiAction::InstallLocalLlm(
+                                                            "qwen2.5-1.5b".into(),
+                                                        ));
+                                                    }
+                                                } else if is_ollama_mode && view.ollama_available {
+                                                    if track_focus(widgets::primary_btn(
+                                                        ui,
+                                                        p,
+                                                        "Download Qwen 3.5 2B (Ollama)",
+                                                        !action_busy,
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        actions.push(UiAction::InstallCleanupModel(
+                                                            "qwen3.5:2b".into(),
+                                                        ));
+                                                    }
+                                                    if track_focus(widgets::secondary_btn(
+                                                        ui,
+                                                        p,
+                                                        "Pull any model",
+                                                        true,
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        state.voice_ai_tab = 1;
+                                                    }
+                                                } else if track_focus(widgets::primary_btn(
+                                                    ui,
+                                                    p,
+                                                    "Install Qwen 2.5 1.5B (Recommended)",
+                                                    !action_busy,
+                                                ))
+                                                .clicked()
+                                                {
+                                                    actions.push(UiAction::InstallLocalLlm(
+                                                        "qwen2.5-1.5b".into(),
+                                                    ));
+                                                }
+                                            });
                                         });
                                 }
                             } else {
@@ -7050,6 +7158,122 @@ fn render_voice_drilldown(
                                         .color(p.muted),
                                     );
                                 }
+                                ui.add_space(8.0);
+                                Frame::default()
+                                    .fill(p.bg)
+                                    .stroke(Stroke::new(1.0_f32, p.line_soft()))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+                                            ui.label(
+                                                RichText::new("Pull any Ollama model")
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(p.fg),
+                                            );
+                                            ui.label(
+                                                RichText::new(
+                                                    "Enter any model tag from ollama.com/library",
+                                                )
+                                                .size(11.5)
+                                                .color(p.muted),
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        let can_submit = view.ollama_available
+                                            && !action_busy
+                                            && !state.custom_ollama_model_input.trim().is_empty();
+                                        let mut trigger_pull = false;
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                            let input_w = (ui.available_width() - 100.0)
+                                                .clamp(150.0, 280.0);
+                                            let resp = ui.add(
+                                                TextEdit::singleline(
+                                                    &mut state.custom_ollama_model_input,
+                                                )
+                                                .id(Id::new("settings_custom_ollama_model_input"))
+                                                .desired_width(input_w)
+                                                .hint_text("e.g. llama3.2:3b, qwen2.5:3b, gemma3:4b")
+                                                .font(egui::TextStyle::Body),
+                                            );
+                                            if resp.changed() {
+                                                state.custom_ollama_model_error = None;
+                                            }
+                                            if resp.has_focus()
+                                                && ui.input(|i| i.key_pressed(Key::Enter))
+                                                && can_submit
+                                            {
+                                                trigger_pull = true;
+                                            }
+                                            let mut pull_btn = track_focus(widgets::secondary_btn(
+                                                ui,
+                                                p,
+                                                "Pull",
+                                                can_submit,
+                                            ));
+                                            if !view.ollama_available {
+                                                pull_btn = pull_btn.on_hover_text(
+                                                    "Start Ollama to pull models",
+                                                );
+                                            }
+                                            if pull_btn.clicked() {
+                                                trigger_pull = true;
+                                            }
+                                        });
+                                        if trigger_pull {
+                                            match models::validate_ollama_model_id(
+                                                &state.custom_ollama_model_input,
+                                            ) {
+                                                Ok(valid) => {
+                                                    state.custom_ollama_model_error = None;
+                                                    actions.push(UiAction::InstallCleanupModel(
+                                                        valid,
+                                                    ));
+                                                }
+                                                Err(err) => {
+                                                    state.custom_ollama_model_error = Some(err);
+                                                }
+                                            }
+                                        }
+                                        if !view.ollama_available {
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                                if track_focus(widgets::secondary_btn(
+                                                    ui,
+                                                    p,
+                                                    "Start Ollama",
+                                                    !state.models_refreshing,
+                                                ))
+                                                .clicked()
+                                                {
+                                                    actions.push(UiAction::StartOllama);
+                                                }
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Start Ollama to pull custom models",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(p.muted),
+                                                );
+                                            });
+                                        }
+                                        if let Some(err) =
+                                            state.custom_ollama_model_error.as_deref()
+                                        {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err).size(11.5).color(p.rec),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
                             }
                         });
                 }
@@ -8367,15 +8591,116 @@ fn render_prompt_lab_cloud_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        section_overline(ui, p, "Environment API keys");
-        ui.add_space(6.0);
-        let (has_anthropic, has_openai, has_gemini) = view.api_keys_present;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            render_env_key_badge(ui, p, "ANTHROPIC_API_KEY", has_anthropic);
-            render_env_key_badge(ui, p, "OPENAI_API_KEY", has_openai);
-            render_env_key_badge(ui, p, "GEMINI_API_KEY", has_gemini);
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            section_overline(ui, p, "Environment API keys");
+            if widgets::ghost_btn(ui, p, "Refresh", true).clicked() {
+                actions.push(UiAction::RefreshApiKeys);
+            }
         });
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(cleanup::api_key_storage_hint())
+                    .size(11.5)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        let (has_anthropic, has_openai, has_gemini) = view.api_keys_present;
+        let key_present = [
+            has_anthropic,
+            has_openai,
+            has_gemini,
+            view.elevenlabs_key_present,
+        ];
+        for (idx, &(var_name, _provider_label)) in cleanup::API_KEY_ENV_VARS.iter().enumerate() {
+            let present = key_present[idx];
+            let expanded =
+                state.api_key_editor_open[idx] || !state.api_key_inputs[idx].trim().is_empty();
+            if idx > 0 {
+                ui.add_space(4.0);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                render_env_key_badge(ui, p, var_name, present);
+                if widgets::secondary_btn(ui, p, "Paste", true).clicked() {
+                    actions.push(UiAction::PasteApiKeyEnv {
+                        var_name: var_name.to_owned(),
+                    });
+                }
+                let edit_lbl = if expanded {
+                    "Close"
+                } else if present {
+                    "Update"
+                } else {
+                    "Set"
+                };
+                if widgets::ghost_btn(ui, p, edit_lbl, true).clicked() {
+                    state.api_key_editor_open[idx] = !expanded;
+                    if expanded {
+                        state.api_key_reveal[idx] = false;
+                    }
+                }
+                if present && widgets::ghost_btn(ui, p, "Clear", true).clicked() {
+                    actions.push(UiAction::RemoveApiKeyEnv(var_name.to_owned()));
+                }
+            });
+            if expanded {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    let input_w = (ui.available_width() - 190.0).clamp(130.0, 260.0);
+                    let hint = if present {
+                        "Paste new key to replace…"
+                    } else {
+                        "Paste API key…"
+                    };
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut state.api_key_inputs[idx])
+                            .id(Id::new(("settings_api_key_input", var_name)))
+                            .password(!state.api_key_reveal[idx])
+                            .desired_width(input_w)
+                            .hint_text(hint)
+                            .font(egui::TextStyle::Body),
+                    );
+                    let can_save = !state.api_key_inputs[idx].trim().is_empty();
+                    let enter_save =
+                        resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && can_save;
+                    let reveal_lbl = if state.api_key_reveal[idx] {
+                        "Hide"
+                    } else {
+                        "Show"
+                    };
+                    if widgets::ghost_btn(ui, p, reveal_lbl, true).clicked() {
+                        state.api_key_reveal[idx] = !state.api_key_reveal[idx];
+                    }
+                    if widgets::primary_btn(ui, p, "Save", can_save).clicked() || enter_save {
+                        actions.push(UiAction::SaveApiKeyEnv {
+                            var_name: var_name.to_owned(),
+                            value: state.api_key_inputs[idx].clone(),
+                        });
+                    }
+                    if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                        state.api_key_inputs[idx].clear();
+                        state.api_key_editor_open[idx] = false;
+                        state.api_key_reveal[idx] = false;
+                    }
+                });
+            }
+        }
+        if let Some((msg, is_err)) = state.api_key_status.as_ref() {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(msg)
+                        .size(11.5)
+                        .color(if *is_err { p.rec } else { p.green }),
+                )
+                .wrap(),
+            );
+        }
 
         ui.add_space(10.0);
         widgets::hline_soft(ui, p);
@@ -15472,6 +15797,213 @@ mod tests {
         let (generic_msg, offer_generic) = empty_search_hint("zzzyyyxxx", true);
         assert!(!offer_generic);
         assert!(generic_msg.contains("Try a different search term"));
+    }
+
+    #[test]
+    fn prompt_lab_cloud_card_renders_all_four_env_key_editors_and_emits_actions() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings::default();
+        let view = UiView {
+            api_keys_present: (true, false, false),
+            elevenlabs_key_present: false,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let mut state = SettingsUiState::default();
+        state.api_key_inputs[1] = "sk-openai-test-value".into();
+        let mut actions = Vec::new();
+
+        for (w, h) in [(760.0_f32, 900.0_f32), (480.0_f32, 900.0_f32)] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_prompt_lab_cloud_card(ui, &p, &view, &mut state, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            out.shapes
+                .iter()
+                .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+            let joined: String = texts
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined.contains("ANTHROPIC_API_KEY: Set"), "w={w} got:\n{joined}");
+            assert!(joined.contains("OPENAI_API_KEY: Not set"), "w={w} got:\n{joined}");
+            assert!(joined.contains("GEMINI_API_KEY: Not set"), "w={w} got:\n{joined}");
+            assert!(joined.contains("ELEVENLABS_API_KEY: Not set"), "w={w} got:\n{joined}");
+            assert!(!joined.contains("sk-openai-test-value"), "Input must remain masked by default");
+        }
+
+        // Click Paste on first row (ANTHROPIC_API_KEY) and Clear on ANTHROPIC_API_KEY.
+        let mut rendered_texts = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1100.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_prompt_lab_cloud_card(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut rendered_texts));
+        let paste_pos = rendered_texts
+            .iter()
+            .find(|(t, _)| t == "Paste")
+            .map(|(_, r)| r.center())
+            .expect("Paste button must render");
+        let clear_pos = rendered_texts
+            .iter()
+            .find(|(t, _)| t == "Clear")
+            .map(|(_, r)| r.center())
+            .expect("Clear button must render for Set key");
+        for pos in [paste_pos, clear_pos] {
+            for pressed in [true, false] {
+                actions.clear();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 1100.0))),
+                        events: vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_prompt_lab_cloud_card(ui, &p, &view, &mut state, &mut actions);
+                        });
+                    },
+                );
+            }
+            if pos == paste_pos {
+                assert!(
+                    actions.iter().any(|a| matches!(a, UiAction::PasteApiKeyEnv { var_name } if var_name == "ANTHROPIC_API_KEY")),
+                    "Clicking Paste must emit PasteApiKeyEnv, got {actions:?}"
+                );
+            } else {
+                assert!(
+                    actions.iter().any(|a| matches!(a, UiAction::RemoveApiKeyEnv(v) if v == "ANTHROPIC_API_KEY")),
+                    "Clicking Clear must emit RemoveApiKeyEnv, got {actions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ollama_offline_callout_and_custom_pull_emit_start_and_install_actions() {
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings {
+            local_ai_backend: LocalAiBackend::Ollama,
+            ..Settings::default()
+        };
+        let offline_view = UiView {
+            ollama_available: false,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_ollama_offline_callout(ui, &p, &offline_view, false, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+        let start_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Start Ollama")
+            .map(|(_, r)| r.center())
+            .expect("Start Ollama button must render");
+        for pressed in [true, false] {
+            actions.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 600.0))),
+                    events: vec![
+                        Event::PointerMoved(start_pos),
+                        Event::PointerButton {
+                            pos: start_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_ollama_offline_callout(ui, &p, &offline_view, false, &mut actions);
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::StartOllama)),
+            "Clicking Start Ollama must emit UiAction::StartOllama, got {actions:?}"
+        );
+
+        // Custom Ollama model pull in Modal 2 Download more tab.
+        let online_view = UiView {
+            ollama_available: true,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 2,
+            voice_ai_tab: 1,
+            custom_ollama_model_input: "llama3.2:3b".into(),
+            ..Default::default()
+        };
+        let _ = run_modal2_pass(&ctx, &p, &online_view, &mut ui_state, vec2(760.0, 1400.0), vec![]);
+        let (dl_texts, _) =
+            run_modal2_pass(&ctx, &p, &online_view, &mut ui_state, vec2(760.0, 1400.0), vec![]);
+        let pull_pos = dl_texts
+            .iter()
+            .find(|(t, _)| t == "Pull")
+            .map(|(_, r)| r.center())
+            .expect("Pull button must render in Download more tab");
+        let pull_actions =
+            click_text_target(&ctx, &p, &online_view, &mut ui_state, vec2(760.0, 1400.0), pull_pos);
+        assert!(
+            pull_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::InstallCleanupModel(id) if id == "llama3.2:3b")),
+            "Clicking Pull with llama3.2:3b must emit InstallCleanupModel, got {pull_actions:?}"
+        );
+
+        ui_state.custom_ollama_model_input = "qwen3.5:cloud".into();
+        let _ = click_text_target(&ctx, &p, &online_view, &mut ui_state, vec2(760.0, 1400.0), pull_pos);
+        assert!(
+            ui_state
+                .custom_ollama_model_error
+                .as_deref()
+                .is_some_and(|e| e.contains("cloud")),
+            "Cloud model tag must populate validation error"
+        );
     }
 
     #[test]

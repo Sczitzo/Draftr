@@ -2334,6 +2334,41 @@ pub(crate) fn installed_ollama_models_on_disk_at(models_root: &std::path::Path) 
     out
 }
 
+pub const API_KEY_ENV_VARS: &[(&str, &str)] = &[
+    ("ANTHROPIC_API_KEY", "Anthropic (Claude)"),
+    ("OPENAI_API_KEY", "OpenAI"),
+    ("GEMINI_API_KEY", "Google Gemini"),
+    ("ELEVENLABS_API_KEY", "ElevenLabs"),
+];
+
+pub fn is_supported_api_key_env(name: &str) -> bool {
+    API_KEY_ENV_VARS.iter().any(|(k, _)| *k == name)
+}
+
+pub fn validate_api_key_value(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Paste or type an API key first.".into());
+    }
+    if trimmed.contains(['\r', '\n', '\0']) {
+        return Err("API key cannot contain line breaks or NUL characters.".into());
+    }
+    if trimmed.len() > 1024 {
+        return Err("API key is unexpectedly long.".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn api_key_storage_hint() -> &'static str {
+    if cfg!(windows) {
+        "Saved to your Windows user environment variables — never stored in Draftr settings or logs."
+    } else if cfg!(target_os = "macos") {
+        "Saved to your macOS user environment (launchctl + login agent) — never stored in Draftr settings or logs."
+    } else {
+        "Saved to ~/.config/environment.d — never stored in Draftr settings or logs."
+    }
+}
+
 pub fn provider_key(provider: PromptProvider) -> Option<String> {
     provider_key_from(provider, |key| std::env::var(key).ok(), windows_user_env)
 }
@@ -2350,6 +2385,281 @@ fn provider_key_from(
     provider.keys().iter().find_map(|key| {
         process_env(key).and_then(usable).or_else(|| user_env(key).and_then(usable))
     })
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn xml_unescape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[1..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn unquote_shell_single(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(inner.replace("'\\''", "'"))
+}
+
+pub(crate) fn render_macos_launch_agent_plist(
+    vars: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let script = vars
+        .iter()
+        .filter(|(k, v)| is_supported_api_key_env(k) && !v.trim().is_empty())
+        .map(|(k, v)| format!("/bin/launchctl setenv {} {}", k, shell_single_quote(v.trim())))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+            "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\">\n",
+            "<dict>\n",
+            "  <key>Label</key>\n",
+            "  <string>com.sczitzo.draftr.env</string>\n",
+            "  <key>ProgramArguments</key>\n",
+            "  <array>\n",
+            "    <string>/bin/sh</string>\n",
+            "    <string>-c</string>\n",
+            "    <string>{}</string>\n",
+            "  </array>\n",
+            "  <key>RunAtLoad</key>\n",
+            "  <true/>\n",
+            "</dict>\n",
+            "</plist>\n",
+        ),
+        xml_escape(&script)
+    )
+}
+
+pub(crate) fn parse_macos_launch_agent_plist(
+    xml: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let scope = xml
+        .find("<array>")
+        .and_then(|start| xml[start..].find("</array>").map(|end| &xml[start..start + end]))
+        .unwrap_or(xml);
+    let mut strings = Vec::new();
+    let mut rest = scope;
+    while let Some(open) = rest.find("<string>") {
+        let after_open = &rest[open + "<string>".len()..];
+        let Some(close) = after_open.find("</string>") else {
+            break;
+        };
+        strings.push(xml_unescape(&after_open[..close]));
+        rest = &after_open[close + "</string>".len()..];
+    }
+    let script_candidates: Vec<&str> = if strings.len() >= 3 {
+        vec![strings[2].as_str()]
+    } else {
+        strings.iter().map(String::as_str).collect()
+    };
+    for script in script_candidates {
+        for raw_line in script.lines() {
+            let line = raw_line.trim();
+            let Some(after_cmd) = line
+                .strip_prefix("/bin/launchctl setenv ")
+                .or_else(|| line.strip_prefix("launchctl setenv "))
+            else {
+                continue;
+            };
+            let after_cmd = after_cmd.trim_start();
+            let Some(space) = after_cmd.find(char::is_whitespace) else {
+                continue;
+            };
+            let name = after_cmd[..space].trim();
+            if !is_supported_api_key_env(name) {
+                continue;
+            }
+            let val_raw = after_cmd[space..].trim();
+            let val = unquote_shell_single(val_raw).unwrap_or_else(|| val_raw.to_owned());
+            if !val.trim().is_empty() {
+                out.insert(name.to_owned(), val.trim().to_owned());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn render_env_d_file(vars: &std::collections::BTreeMap<String, String>) -> String {
+    let mut out = String::from("# Managed by Draftr — global API key environment variables\n");
+    for (k, v) in vars {
+        if !is_supported_api_key_env(k) || v.trim().is_empty() {
+            continue;
+        }
+        let mut escaped = String::with_capacity(v.len());
+        for ch in v.trim().chars() {
+            match ch {
+                '\\' | '"' | '$' | '`' => {
+                    escaped.push('\\');
+                    escaped.push(ch);
+                }
+                other => escaped.push(other),
+            }
+        }
+        out.push_str(&format!("{k}=\"{escaped}\"\n"));
+    }
+    out
+}
+
+pub(crate) fn parse_env_d_file(contents: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if !is_supported_api_key_env(key) {
+            continue;
+        }
+        let val_trimmed = raw_val.trim();
+        let val = if let Some(inner) = val_trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            let mut decoded = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        decoded.push(next);
+                    }
+                } else {
+                    decoded.push(ch);
+                }
+            }
+            decoded
+        } else if let Some(inner) = unquote_shell_single(val_trimmed) {
+            inner
+        } else {
+            val_trimmed.to_owned()
+        };
+        if !val.trim().is_empty() {
+            out.insert(key.to_owned(), val.trim().to_owned());
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn macos_user_env_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_plist_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            std::path::PathBuf::from(home)
+                .join("Library")
+                .join("LaunchAgents")
+                .join("com.sczitzo.draftr.env.plist")
+        })
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn linux_env_d_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".config"))
+        })
+        .map(|cfg| cfg.join("environment.d").join("90-draftr-api-keys.conf"))
+}
+
+#[cfg(unix)]
+fn write_private_file_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid environment configuration path.".to_owned())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Could not create environment folder: {e}"))?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("draftr-env"),
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("Could not write environment file: {e}"))?;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    file.write_all(contents.as_bytes())
+        .map_err(|e| format!("Could not write environment file: {e}"))?;
+    let _ = file.sync_all();
+    drop(file);
+    std::fs::rename(&tmp, path)
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Could not finalize environment file: {e}")
+        })?;
+    Ok(())
+}
+
+pub fn invalidate_user_env_cache() {
+    #[cfg(target_os = "macos")]
+    {
+        lock_unpoisoned(macos_user_env_cache()).clear();
+    }
 }
 
 // A running launcher can have an older copy of the user's Windows environment.
@@ -2378,8 +2688,6 @@ pub(crate) fn windows_user_env(name: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn windows_user_env(name: &str) -> Option<String> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
     if name.is_empty()
         || !name
             .bytes()
@@ -2387,25 +2695,351 @@ pub(crate) fn windows_user_env(name: &str) -> Option<String> {
     {
         return None;
     }
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(name).cloned() {
+    let cache = macos_user_env_cache();
+    if let Some(hit) = lock_unpoisoned(cache).get(name).cloned() {
         return hit;
     }
-    let val = std::process::Command::new("/bin/launchctl")
+    let launchctl_val = std::process::Command::new("/bin/launchctl")
         .args(["getenv", name])
         .output()
         .ok()
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .filter(|s| !s.is_empty());
-    cache.lock().unwrap().insert(name.to_owned(), val.clone());
+    let val = launchctl_val.or_else(|| {
+        let path = macos_launch_agent_plist_path()?;
+        let xml = std::fs::read_to_string(path).ok()?;
+        parse_macos_launch_agent_plist(&xml).remove(name)
+    });
+    lock_unpoisoned(cache).insert(name.to_owned(), val.clone());
     val
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
-pub(crate) fn windows_user_env(_: &str) -> Option<String> {
-    None
+pub(crate) fn windows_user_env(name: &str) -> Option<String> {
+    if !is_supported_api_key_env(name) {
+        return None;
+    }
+    let path = linux_env_d_path()?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    parse_env_d_file(&contents).remove(name)
+}
+
+#[cfg(windows)]
+fn broadcast_windows_env_change() {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    let wide_env: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            wide_env.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            1000,
+            null_mut(),
+        );
+    }
+}
+
+pub fn set_user_env_var(name: &str, value: &str) -> Result<String, String> {
+    if !is_supported_api_key_env(name) {
+        return Err("Unsupported environment variable name.".into());
+    }
+    let clean = validate_api_key_value(value)?;
+    std::env::set_var(name, &clean);
+    invalidate_user_env_cache();
+
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
+            REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+        let mut hkey = null_mut();
+        let create_rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                windows_sys::w!("Environment"),
+                0,
+                null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null_mut(),
+                &mut hkey,
+                null_mut(),
+            )
+        };
+        if create_rc != 0 {
+            return Err(format!("Could not open Windows user environment registry key (error {create_rc})."));
+        }
+        let wide_name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let wide_val: Vec<u16> = clean.encode_utf16().chain([0]).collect();
+        let byte_len = u32::try_from(wide_val.len() * std::mem::size_of::<u16>())
+            .map_err(|_| "API key is too long.".to_owned())?;
+        let set_rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                0,
+                REG_SZ,
+                wide_val.as_ptr().cast(),
+                byte_len,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if set_rc != 0 {
+            return Err(format!("Could not save {name} to Windows user environment (error {set_rc})."));
+        }
+        broadcast_windows_env_change();
+        Ok(format!("Saved {name} to Windows user environment variables."))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/bin/launchctl")
+            .args(["setenv", name, &clean])
+            .status()
+            .map_err(|e| format!("Could not update macOS user environment via launchctl: {e}"))?;
+        if !status.success() {
+            return Err(format!("launchctl failed to set {name}."));
+        }
+        if let Some(plist_path) = macos_launch_agent_plist_path() {
+            let mut vars = std::fs::read_to_string(&plist_path)
+                .ok()
+                .map(|xml| parse_macos_launch_agent_plist(&xml))
+                .unwrap_or_default();
+            vars.insert(name.to_owned(), clean);
+            let plist = render_macos_launch_agent_plist(&vars);
+            write_private_file_atomic(&plist_path, &plist)?;
+        }
+        Ok(format!("Saved {name} to macOS user environment."))
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let path = linux_env_d_path()
+            .ok_or_else(|| "Could not resolve ~/.config/environment.d path.".to_owned())?;
+        let mut vars = std::fs::read_to_string(&path)
+            .ok()
+            .map(|txt| parse_env_d_file(&txt))
+            .unwrap_or_default();
+        vars.insert(name.to_owned(), clean.clone());
+        write_private_file_atomic(&path, &render_env_d_file(&vars))?;
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "set-environment", &format!("{name}={clean}")])
+            .status();
+        Ok(format!("Saved {name} to ~/.config/environment.d."))
+    }
+}
+
+pub fn remove_user_env_var(name: &str) -> Result<String, String> {
+    if !is_supported_api_key_env(name) {
+        return Err("Unsupported environment variable name.".into());
+    }
+    std::env::remove_var(name);
+    invalidate_user_env_cache();
+
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, HKEY_CURRENT_USER, KEY_SET_VALUE,
+            REG_OPTION_NON_VOLATILE,
+        };
+        let mut hkey = null_mut();
+        let open_rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                windows_sys::w!("Environment"),
+                0,
+                null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null_mut(),
+                &mut hkey,
+                null_mut(),
+            )
+        };
+        if open_rc != 0 {
+            return Err(format!("Could not open Windows user environment registry key (error {open_rc})."));
+        }
+        let wide_name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let del_rc = unsafe { RegDeleteValueW(hkey, wide_name.as_ptr()) };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if del_rc != 0 && del_rc != 2 {
+            return Err(format!("Could not clear {name} from Windows user environment (error {del_rc})."));
+        }
+        broadcast_windows_env_change();
+        Ok(format!("Cleared {name} from Windows user environment variables."))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/bin/launchctl")
+            .args(["unsetenv", name])
+            .status();
+        if let Some(plist_path) = macos_launch_agent_plist_path() {
+            if let Ok(xml) = std::fs::read_to_string(&plist_path) {
+                let mut vars = parse_macos_launch_agent_plist(&xml);
+                vars.remove(name);
+                if vars.is_empty() {
+                    let _ = std::fs::remove_file(&plist_path);
+                } else {
+                    write_private_file_atomic(&plist_path, &render_macos_launch_agent_plist(&vars))?;
+                }
+            }
+        }
+        Ok(format!("Cleared {name} from macOS user environment."))
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Some(path) = linux_env_d_path() {
+            if let Ok(txt) = std::fs::read_to_string(&path) {
+                let mut vars = parse_env_d_file(&txt);
+                vars.remove(name);
+                if vars.is_empty() {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    write_private_file_atomic(&path, &render_env_d_file(&vars))?;
+                }
+            }
+        }
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "unset-environment", name])
+            .status();
+        Ok(format!("Cleared {name} from ~/.config/environment.d."))
+    }
+}
+
+pub fn launch_ollama_service() -> Result<String, String> {
+    if ollama_models("http://127.0.0.1:11434").is_ok() {
+        return Ok("Ollama is already running.".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut app_candidates = vec![std::path::PathBuf::from("/Applications/Ollama.app")];
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            app_candidates.push(
+                std::path::PathBuf::from(home)
+                    .join("Applications")
+                    .join("Ollama.app"),
+            );
+        }
+        if let Some(app_path) = app_candidates.into_iter().find(|p| p.exists()) {
+            std::process::Command::new("/usr/bin/open")
+                .arg("-a")
+                .arg(&app_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not launch Ollama.app: {e}"))?;
+            return Ok("Starting Ollama…".into());
+        }
+        let mut cli_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(path_cli) = crate::storage::find_system_exe("ollama") {
+            cli_candidates.push(path_cli);
+        }
+        cli_candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/ollama"));
+        cli_candidates.push(std::path::PathBuf::from("/usr/local/bin/ollama"));
+        if let Some(cli_path) = cli_candidates.into_iter().find(|p| p.is_file()) {
+            std::process::Command::new(&cli_path)
+                .arg("serve")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not start Ollama server: {e}"))?;
+            return Ok("Starting Ollama server…".into());
+        }
+        return Err(
+            "Ollama does not appear to be installed. Download it from ollama.com and try again."
+                .into(),
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let base = std::path::PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("Ollama");
+            let app_exe = base.join("ollama app.exe");
+            if app_exe.is_file() {
+                std::process::Command::new(&app_exe)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Could not launch Ollama: {e}"))?;
+                return Ok("Starting Ollama…".into());
+            }
+            let cli_exe = base.join("ollama.exe");
+            if cli_exe.is_file() {
+                std::process::Command::new(&cli_exe)
+                    .arg("serve")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Could not start Ollama server: {e}"))?;
+                return Ok("Starting Ollama server…".into());
+            }
+        }
+        if let Some(cli_exe) = crate::storage::find_system_exe("ollama.exe") {
+            std::process::Command::new(&cli_exe)
+                .arg("serve")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not start Ollama server: {e}"))?;
+            return Ok("Starting Ollama server…".into());
+        }
+        return Err(
+            "Ollama does not appear to be installed. Download it from ollama.com and try again."
+                .into(),
+        );
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let mut cli_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(path_cli) = crate::storage::find_system_exe("ollama") {
+            cli_candidates.push(path_cli);
+        }
+        cli_candidates.push(std::path::PathBuf::from("/usr/local/bin/ollama"));
+        cli_candidates.push(std::path::PathBuf::from("/usr/bin/ollama"));
+        if let Some(cli_path) = cli_candidates.into_iter().find(|p| p.is_file()) {
+            std::process::Command::new(&cli_path)
+                .arg("serve")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not start Ollama server: {e}"))?;
+            return Ok("Starting Ollama server…".into());
+        }
+        Err(
+            "Ollama does not appear to be installed. Download it from ollama.com and try again."
+                .into(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -5102,6 +5736,48 @@ mod local_tests {
     }
 
     #[test]
+    fn api_key_validation_and_cross_platform_env_persistence_roundtrip() {
+        use std::collections::BTreeMap;
+
+        for (var_name, _) in API_KEY_ENV_VARS {
+            assert!(is_supported_api_key_env(var_name));
+        }
+        assert!(!is_supported_api_key_env("PATH"));
+        assert!(!is_supported_api_key_env(""));
+
+        assert_eq!(validate_api_key_value("  sk-test-123  ").unwrap(), "sk-test-123");
+        assert!(validate_api_key_value("   ").is_err());
+        let bad_secret = "secret-token\nline2";
+        let err = validate_api_key_value(bad_secret).unwrap_err();
+        assert!(!err.contains("secret-token"));
+        let too_long = "k".repeat(1025);
+        assert!(validate_api_key_value(&too_long).is_err());
+
+        let mut vars = BTreeMap::new();
+        vars.insert("ANTHROPIC_API_KEY".to_owned(), "sk-ant-'\"&<> $test".to_owned());
+        vars.insert("ELEVENLABS_API_KEY".to_owned(), "xi_key_999".to_owned());
+        vars.insert("UNRELATED_VAR".to_owned(), "ignored".to_owned());
+
+        let plist = render_macos_launch_agent_plist(&vars);
+        assert!(plist.contains("com.sczitzo.draftr.env"));
+        assert!(!plist.contains("UNRELATED_VAR"));
+        let parsed_plist = parse_macos_launch_agent_plist(&plist);
+        assert_eq!(parsed_plist.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-'\"&<> $test"));
+        assert_eq!(parsed_plist.get("ELEVENLABS_API_KEY").map(String::as_str), Some("xi_key_999"));
+        assert!(!parsed_plist.contains_key("UNRELATED_VAR"));
+
+        let env_d = render_env_d_file(&vars);
+        assert!(!env_d.contains("UNRELATED_VAR"));
+        let parsed_env_d = parse_env_d_file(&format!(
+            "# comment line\n\n{env_d}export OPENAI_API_KEY='sk-proj-abc'\nOTHER_VAR=nope\n"
+        ));
+        assert_eq!(parsed_env_d.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-'\"&<> $test"));
+        assert_eq!(parsed_env_d.get("ELEVENLABS_API_KEY").map(String::as_str), Some("xi_key_999"));
+        assert_eq!(parsed_env_d.get("OPENAI_API_KEY").map(String::as_str), Some("sk-proj-abc"));
+        assert!(!parsed_env_d.contains_key("OTHER_VAR"));
+    }
+
+    #[test]
     fn prompt_routes_are_independent_and_cloud_is_off_by_default() {
         let settings = Settings { prompt_engine: PromptProvider::OpenAi, judge_local_model: "sample local".into(), ..Settings::default() };
         assert_eq!(prompt_route(&settings, false), (PromptProvider::OpenAi, "gpt-5-mini"));
@@ -7764,6 +8440,8 @@ mod local_tests {
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
                 let _ = stream.shutdown(Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
             }
         });
         let ep = ResolvedLocalEndpoint::BuiltIn(crate::local_llm::LocalLlmEndpoint::for_test(
@@ -7913,6 +8591,8 @@ mod local_tests {
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
                 let _ = stream.shutdown(Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                while matches!(stream.read(&mut req), Ok(n) if n > 0) {}
             }
         });
 
@@ -7937,6 +8617,8 @@ mod local_tests {
                 let _ = stream.write_all(b"\r\n0\r\n\r\n");
                 let _ = stream.flush();
                 let _ = stream.shutdown(Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                while matches!(stream.read(&mut req), Ok(n) if n > 0) {}
             }
         });
 
