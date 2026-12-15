@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The current Windows release is [v1.23.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1). Compare the ZIP with the [published checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1). The [December 10 Defender review](https://sczitzo.github.io/Draftr/#windows-download-status) covered v1.18.0 only.
+The current Windows release is [v1.23.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1). `Draftr.exe` is not code-signed, so Windows SmartScreen will warn you on first launch — compare the ZIP with the [published checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) before choosing **More info → Run anyway**.
 
 | Version | Supported |
 | --- | --- |

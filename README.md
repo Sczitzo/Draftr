@@ -7,7 +7,7 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#prerequisites)
 
-[Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status) · [Official website](https://sczitzo.github.io/Draftr/) · [FAQ](https://sczitzo.github.io/Draftr/faq.html) · [About](https://sczitzo.github.io/Draftr/about.html) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
+[Windows download](#windows-download) · [Official website](https://sczitzo.github.io/Draftr/) · [FAQ](https://sczitzo.github.io/Draftr/faq.html) · [About](https://sczitzo.github.io/Draftr/about.html) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Minimal CLI Example](#minimal-working-example-cli--mcp) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
 **Current release** [v1.23.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) · **729 MB** download · **819 MB** extracted, including offline English speech recognition
 
@@ -46,7 +46,7 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 Download the Windows ZIP from [v1.23.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
 
-- **First launch & Windows SmartScreen:** `Draftr.exe` is open-source and does not carry a paid Microsoft EV Authenticode certificate, so Windows SmartScreen may show *"Windows protected your PC"* on a fresh browser download. Verify the `SHA-256` checksum on the [v1.23.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) first, then choose **More info → Run anyway**. Subsequent normal in-app updates (~30 MB) automatically verify `SHA-256` and `Ed25519` cryptographic signatures before replacing binaries.
+- **First launch & Windows SmartScreen:** `Draftr.exe` is not code-signed, so Windows SmartScreen will warn you (*"Windows protected your PC"*) on first launch. Verify the `SHA-256` checksum on the [v1.23.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) first, then choose **More info → Run anyway**. Subsequent normal in-app updates (~30 MB) automatically verify `SHA-256` and `Ed25519` cryptographic signatures before replacing binaries.
 
 | Inside the v1.23.1 Windows ZIP | Extracted size |
 | --- | ---: |
@@ -57,10 +57,6 @@ Download the Windows ZIP from [v1.23.1](https://github.com/Sczitzo/Draftr/releas
 | **Total for all 25 files** | **819.1 MB** |
 
 The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~30 MB) and reuse your local English speech model. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1)
-
-> [!NOTE]
-> **Earlier Windows verification for v1.18.0 only (December 10, 2026).** Microsoft removed the Defender detection for the submitted v1.18.0 executable. A separate offline scan of the published ZIP and all 23 extracted files found no threats. Draftr was not run for this check.
-> See the [Windows download status](https://sczitzo.github.io/Draftr/#windows-download-status). The [v1.15.0 warning](https://github.com/Sczitzo/Draftr/releases/tag/v1.15.0) is unchanged.
 
 #### Portable lifecycle, system tray & shortcuts
 
