@@ -278,9 +278,34 @@ fn usage_check(value: &str, parsed: Binding) -> Assessment {
     let Binding::Registered { modifiers, key } = parsed else {
         return ("clear", "");
     };
+    if matches!(value, "ctrl+c" | "cmd+c") {
+        return (
+            "warning",
+            "Overrides Copy and pauses Draftr Command Mode while bound.",
+        );
+    }
+    if matches!(value, "ctrl+space" | "cmd+space") {
+        return (
+            "warning",
+            "This shortcut is common on macOS (Spotlight or input source switching). Using it here can conflict.",
+        );
+    }
     if matches!(
         value,
-        "cmd+1" | "cmd+2" | "cmd+3" | "cmd+4" | "cmd+k" | "cmd+s" | "cmd+enter"
+        "cmd+1"
+            | "cmd+2"
+            | "cmd+3"
+            | "cmd+4"
+            | "cmd+k"
+            | "cmd+s"
+            | "cmd+enter"
+            | "ctrl+1"
+            | "ctrl+2"
+            | "ctrl+3"
+            | "ctrl+4"
+            | "ctrl+k"
+            | "ctrl+s"
+            | "ctrl+enter"
     ) {
         return (
             "warning",

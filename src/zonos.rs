@@ -13,8 +13,10 @@
 use crate::local_llm::{
     allocate_loopback_port, find_exe_in, generate_api_key, is_fullscreen_3d_app_active,
     is_valid_gguf_file, read_stderr_tail, should_unload_idle, sleep_cancellable, spawn_stderr_ring,
-    InFlightGuard, JobGuard,
+    InFlightGuard,
 };
+#[cfg(windows)]
+use crate::local_llm::JobGuard;
 use crate::storage::lock_unpoisoned;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -1055,6 +1057,7 @@ fn spawn_and_wait_ready(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not launch zonos3-server: {e}"))?;

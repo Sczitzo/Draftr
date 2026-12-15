@@ -12,6 +12,7 @@ fn main() {
     let hero_src = image::open("assets/draftr-icon.png")
         .expect("open assets/draftr-icon.png")
         .to_rgba8();
+    #[cfg(windows)]
     let small_src = image::open("assets/draftr-icon-small.png")
         .expect("open assets/draftr-icon-small.png")
         .to_rgba8();

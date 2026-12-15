@@ -2274,7 +2274,25 @@ pub fn now_stamp() -> (String, u64) {
         let s = format!("{:04}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
         (s, unix)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let t = unix as libc::time_t;
+        let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+        if ok {
+            let s = format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+            );
+            return (s, unix);
+        }
+        (format!("t+{unix}"), unix)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         (format!("t+{unix}"), unix)
     }

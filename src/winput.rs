@@ -189,6 +189,42 @@ pub fn hotkey_label(value: &str) -> String {
         .join(" + ")
 }
 
+pub(crate) fn is_autolearn_denylisted_app_name(exe_name: &str) -> bool {
+    let base = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".app"))
+        .unwrap_or(&lower);
+    matches!(
+        stem,
+        "1password"
+            | "bitwarden"
+            | "keepass"
+            | "keepassxc"
+            | "dashlane"
+            | "enpass"
+            | "lastpass"
+            | "nordpass"
+            | "roboform"
+            | "keeperpasswordmanager"
+            | "keeper"
+            | "protonpass"
+            | "credentialuibroker"
+            | "mstsc"
+            | "keychain access"
+            | "passwords"
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Binding {
     Legacy(Hotkey),
@@ -216,14 +252,20 @@ pub(crate) fn binding(value: &str) -> Option<Binding> {
             0
         } else {
             let mut bits = 0_u32;
+            let mut last_rank: Option<u8> = None;
             for part in prefix.split('+') {
-                match part {
-                    "alt" | "opt" | "option" => bits |= 1,
-                    "ctrl" => bits |= 2,
-                    "shift" => bits |= 4,
-                    "cmd" | "command" => bits |= 8,
+                let (rank, bit) = match part {
+                    "cmd" | "command" => (0, 8),
+                    "ctrl" => (1, 2),
+                    "alt" | "opt" | "option" => (2, 1),
+                    "shift" => (3, 4),
                     _ => return None,
+                };
+                if last_rank.is_some_and(|prev| rank <= prev) {
+                    return None;
                 }
+                last_rank = Some(rank);
+                bits |= bit;
             }
             bits
         }
@@ -3043,8 +3085,8 @@ mod imp {
         arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok())
     }
     #[allow(dead_code)]
-    pub(crate) fn is_autolearn_denylisted_exe(_exe_name: &str) -> bool {
-        false
+    pub(crate) fn is_autolearn_denylisted_exe(exe_name: &str) -> bool {
+        super::is_autolearn_denylisted_app_name(exe_name)
     }
     pub(crate) fn deliver_draft(
         text: &str,
@@ -3273,8 +3315,8 @@ mod imp {
         Err("typing into other apps only works on Windows and macOS".into())
     }
     #[allow(dead_code)]
-    pub(crate) fn is_autolearn_denylisted_exe(_exe_name: &str) -> bool {
-        false
+    pub(crate) fn is_autolearn_denylisted_exe(exe_name: &str) -> bool {
+        super::is_autolearn_denylisted_app_name(exe_name)
     }
     #[allow(dead_code)]
     pub fn spawn_post_paste_edit_observer<F>(

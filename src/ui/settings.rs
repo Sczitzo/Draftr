@@ -496,7 +496,13 @@ fn maybe_highlight_search_target(
     rect: egui::Rect,
 ) {
     if state.search_scroll_to_key.as_deref() == Some(key) {
-        ui.scroll_to_rect(rect.expand(12.0), Some(Align::Center));
+        let target_rect = rect.expand(12.0);
+        let align = if target_rect.height() > ui.clip_rect().height() {
+            Align::Min
+        } else {
+            Align::Center
+        };
+        ui.scroll_to_rect(target_rect, Some(align));
         state.search_scroll_to_key = None;
     }
     if state.search_highlight_key.as_deref() == Some(key) {
@@ -8516,7 +8522,6 @@ fn render_system(
                 },
                 |ui, state, actions| {
                     render_system_shortcuts_card(ui, p, view);
-                    #[cfg(windows)]
                     render_codex_live_setup(ui, p, view, actions);
                     ui.add_space(12.0);
                     render_system_diagnostics_card(ui, p, view.settings.dictation_only, state, actions);
@@ -8526,7 +8531,6 @@ fn render_system(
             render_system_updates_card(ui, p, view, actions);
             ui.add_space(12.0);
             render_system_shortcuts_card(ui, p, view);
-            #[cfg(windows)]
             render_codex_live_setup(ui, p, view, actions);
             ui.add_space(12.0);
             render_system_maintenance_card(ui, p, view, state, actions);
@@ -8825,6 +8829,31 @@ fn render_codex_live_setup(
     } else if matches!(status, SetupStatus::Ready { installed: false, .. }) && !configured {
         view.tour_registry.register("settings.needs_keys", setup.response.rect);
     }
+}
+
+#[cfg(not(windows))]
+fn render_codex_live_setup(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    _actions: &mut Vec<UiAction>,
+) {
+    ui.add_space(12.0);
+    let setup = ui.scope(|ui| {
+        widgets::frame_titled(ui, p, "Live dictation in text fields", None, false, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "In-field live typing is currently Windows-only (TSF input method). On macOS, Draftr pastes cleanly into the active app via Accessibility.",
+                    )
+                    .size(12.5)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+        })
+    });
+    view.tour_registry.track("settings.live_setup", &setup.response);
 }
 
 fn render_system_maintenance_card(

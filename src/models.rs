@@ -71,6 +71,7 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     SpeechCatalogEntry {
         id: APPLE_SPEECH_ID,
         filename: "",
+        sha256: "",
         name: "Apple SpeechAnalyzer",
         tag: "Built-in macOS · Neural Engine",
         size_mb: 0,
@@ -81,6 +82,7 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     SpeechCatalogEntry {
         id: QWEN3_ASR_ID,
         filename: "",
+        sha256: "",
         name: "Qwen3-ASR 0.6B",
         tag: "Best jargon · Multilingual",
         size_mb: 1794,
@@ -3585,14 +3587,18 @@ mod tests {
         );
 
         // 5. find_whisper_cli rejects custom UNC paths and non-.exe scripts.
-        let fake_bat = dir.join("payload.bat");
-        std::fs::write(&fake_bat, b"@echo off\r\n").unwrap();
         let mut bad_s = Settings::default();
         bad_s.whisper_cli = r"\\attacker\share\whisper-cli.exe".into();
-        if find_whisper_cli_in(&whisper_runtime_dir()).is_none() {
-            assert!(find_whisper_cli(&bad_s).is_none());
+        let default_whisper = find_whisper_cli(&Settings::default());
+        assert!(!crate::speech::is_safe_custom_whisper_exe(&bad_s.whisper_cli));
+        assert_eq!(find_whisper_cli(&bad_s), default_whisper);
+        #[cfg(windows)]
+        {
+            let fake_bat = dir.join("payload.bat");
+            std::fs::write(&fake_bat, b"@echo off\r\n").unwrap();
             bad_s.whisper_cli = fake_bat.to_string_lossy().into_owned();
-            assert!(find_whisper_cli(&bad_s).is_none());
+            assert!(!crate::speech::is_safe_custom_whisper_exe(&bad_s.whisper_cli));
+            assert_eq!(find_whisper_cli(&bad_s), default_whisper);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

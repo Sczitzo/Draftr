@@ -16489,8 +16489,11 @@ mod tests {
         assert_eq!(failure(&s, true, false), "Cloud AI is off");
         s.cloud_enabled = true;
         assert_eq!(failure(&s, false, false), "Assistant API key missing");
-        let missing = crate::screen_capture::capture_screen(None, false).unwrap_err();
-        assert_eq!(assistant_failure_outcome(&missing), "Focus another app first");
+        #[cfg(windows)]
+        {
+            let missing = crate::screen_capture::capture_screen(None, false).unwrap_err();
+            assert_eq!(assistant_failure_outcome(&missing), "Focus another app first");
+        }
         assert_eq!(assistant_failure_outcome("Windows could not copy pixels from the screen."), "Windows capture failed");
     }
 
