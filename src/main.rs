@@ -426,6 +426,9 @@ fn main() -> eframe::Result<()> {
         }
     }
     let native = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    #[cfg(target_os = "macos")]
+    let _macos_runloop_guard =
+        (!preview || interactive_preview).then(file_import::enter_macos_gui_runloop);
     let result = eframe::run_native(
         "Draftr",
         native,
