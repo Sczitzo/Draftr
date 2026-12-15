@@ -341,6 +341,8 @@ def verify_surfaces(
     readme = readme_path.read_text(encoding="utf-8")
     if f"[{tag}](https://github.com/Sczitzo/Draftr/releases/tag/{tag})" not in readme:
         errors.append(f"README.md: missing current release link for {tag}")
+    if f"Draftr-{tag}-macos-arm64.dmg" not in readme:
+        errors.append(f"README.md: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
     _check_release_url_versions(readme, "README.md", tag, errors)
     if f"Inside the {tag} Windows ZIP" not in readme:
         errors.append(f"README.md: download table header does not reference {tag}")
@@ -371,6 +373,8 @@ def verify_surfaces(
     llms = llms_path.read_text(encoding="utf-8")
     if f"Draftr {tag}" not in llms or f"Draftr-{tag}-windows-x64.zip" not in llms:
         errors.append(f"llms.txt: missing current release {tag} references")
+    if f"Draftr-{tag}-macos-arm64.dmg" not in llms:
+        errors.append(f"llms.txt: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
     _check_release_url_versions(llms, "llms.txt", tag, errors)
     _check_theme_counts(llms_path, "llms.txt", expected_themes, errors)
 
@@ -402,6 +406,8 @@ def verify_surfaces(
             errors.append(f"gh-pages/index.html: JSON-LD softwareVersion is not {version}")
         if f"Draftr-{tag}-windows-x64.zip" not in index_html:
             errors.append(f"gh-pages/index.html: downloadUrl does not reference {tag}")
+        if f"Draftr-{tag}-macos-arm64.dmg" not in index_html:
+            errors.append(f"gh-pages/index.html: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
         if f"releases/tag/{tag}" not in index_html:
             errors.append(f"gh-pages/index.html: missing release tag link for {tag}")
         _check_release_url_versions(index_html, "gh-pages/index.html", tag, errors)
@@ -446,6 +452,8 @@ def verify_surfaces(
                 errors.append(f"gh-pages/faq.html: JSON-LD softwareVersion is not {version}")
             if f"Draftr-{tag}-windows-x64.zip" not in faq_html:
                 errors.append(f"gh-pages/faq.html: downloadUrl does not reference {tag}")
+            if f"Draftr-{tag}-macos-arm64.dmg" not in faq_html:
+                errors.append(f"gh-pages/faq.html: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
             if f"releases/tag/{tag}" not in faq_html:
                 errors.append(f"gh-pages/faq.html: missing release tag link for {tag}")
             _check_release_url_versions(faq_html, "gh-pages/faq.html", tag, errors)

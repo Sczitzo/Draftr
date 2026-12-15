@@ -1,12 +1,18 @@
 # Contributing to Draftr
 
-Thank you for your interest in contributing to Draftr! Draftr is a 100% pure-Rust desktop application for 64-bit Windows 10 and 11.
+Thank you for your interest in contributing to Draftr! Draftr is a 100% pure-Rust desktop application for 64-bit Windows 10/11 and Apple Silicon macOS (14.2+).
 
 ## Prerequisites (Windows 10 / 11 x64)
 
 1. **Rust MSVC toolchain** (`stable-x86_64-pc-windows-msvc` via [rustup](https://rustup.rs/)).
 2. **Visual Studio Build Tools** with the **Desktop development with C++** workload and **Windows 10/11 SDK**.
 3. **Python 3** is optional for development. It runs the [mechanics checks](tools/check_mechanics.py) and [benchmark tools](tools/benchmark/README.md). Draftr itself does not require Python.
+
+## Prerequisites & Packaging (macOS 14.2+ Apple Silicon `arm64`)
+
+1. **Rust toolchain** (`stable-aarch64-apple-darwin` via [rustup](https://rustup.rs/)).
+2. **Xcode Command Line Tools** (`xcode-select --install`) and **CMake** (`brew install cmake`) for building the static Metal `draftr-whisper-worker`.
+3. Clear any shell `http_proxy`/`https_proxy` variables before running loopback tests (`cargo test --locked`), and run `bash scripts/build-mac.sh` to package `dist/Draftr.app` and `dist/Draftr-macos-arm64.dmg`.
 
 ## Development Setup & Verification
 
@@ -32,7 +38,7 @@ cargo build --release --locked
   Remove-Item -Recurse -Force "$env:TEMP\draftr-ui-check"
   ```
 
-  If you add new theme tokens or status/badge colors, verify `theme::tests::all_themes_meet_wcag_aa_contrast` passes across all 18 themes.
+  If you add new theme tokens or status/badge colors, verify `theme::tests::all_themes_meet_wcag_aa_contrast` passes across all 10 curated themes (and legacy saved palettes).
 
 - **Whisper speech changes:** Also run the live Whisper smoke test and confirm zero lingering `whisper-server` processes:
 

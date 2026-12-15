@@ -86,7 +86,7 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
     (main_root / "README.md").write_text(
         f"# Draftr\n\n"
         f"**Current release** [v{version}](https://github.com/Sczitzo/Draftr/releases/tag/v{version})"
-        f" · **729 MB** download · **818 MB** extracted\n\n"
+        f" · **729 MB** download · **818 MB** extracted · [Draftr-v{version}-macos-arm64.dmg](https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-macos-arm64.dmg)\n\n"
         f"| Inside the v{version} Windows ZIP | Extracted size |\n"
         f"| English speech model | 731.4 MB |\n"
         f"| Desktop app (`Draftr.exe`) | 26.5 MB |\n"
@@ -118,6 +118,7 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
         f"> Draftr v{version} is a free Windows app.\n"
         f"- [Draftr v{version}](https://github.com/Sczitzo/Draftr/releases/tag/v{version}) — "
         f"Download Draftr-v{version}-windows-x64.zip (729 MB). Extract all 25 files (818 MB).\n"
+        f"- macOS Apple Silicon: Download Draftr-v{version}-macos-arm64.dmg (14.7 MB).\n"
         f"- Includes the 731.4 MB speech model, 26.5 MB desktop app, and 3.7 MB command-line tool.\n"
         f"- Draftr v1.20.1 measurements, December 11, 2026.\n"
         f"- 24 WCAG AA-verified themes.\n"
@@ -152,6 +153,7 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
         f'"downloadUrl": "https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-windows-x64.zip"}}'
         f'</script></head><body>\n'
         f'<a href="https://github.com/Sczitzo/Draftr/releases/tag/v{version}">Release v{version}</a>\n'
+        f'<a href="https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-macos-arm64.dmg">macOS DMG</a>\n'
         f'<p>729 MB ZIP · 818 MB extracted · 25 files · 731.4 MB · 26.5 MB · 3.7 MB</p>\n'
         f'<p>24 WCAG AA-verified themes.</p>\n'
         f'</body></html>\n',
@@ -170,6 +172,7 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
         f'"downloadUrl": "https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-windows-x64.zip"}}'
         f'</script></head><body>\n'
         f'<a href="https://github.com/Sczitzo/Draftr/releases/tag/v{version}">v{version}</a>\n'
+        f'<a href="https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-macos-arm64.dmg">macOS DMG</a>\n'
         f'<p>729 MB download · 818 MB extracted · all 25 files · 731.4 MB · 26.5 MB · 3.7 MB</p>\n'
         f'<p>The review did not cover v{version}.</p>\n'
         f'<p>Switch across 24 WCAG AA-verified themes.</p>\n'
@@ -578,6 +581,26 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 srs.validate_pages_images_dir(pages_root)
             self.assertEqual(srs.validate_pages_images_dir(pages_root / "images"), (pages_root / "images").resolve())
+
+    def test_verify_catches_missing_macos_dmg_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+            for rel in (
+                main_root / "README.md",
+                main_root / "llms.txt",
+                pages_root / "index.html",
+                pages_root / "faq.html",
+            ):
+                rel.write_text(
+                    rel.read_text(encoding="utf-8").replace("Draftr-v1.22.0-macos-arm64.dmg", "REMOVED"),
+                    encoding="utf-8",
+                )
+            (pages_root / "llms.txt").write_text((main_root / "llms.txt").read_text(encoding="utf-8"), encoding="utf-8")
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("README.md" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
+            self.assertTrue(any("llms.txt" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
+            self.assertTrue(any("faq.html" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
 
 
 if __name__ == "__main__":
