@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Draftr</string>
+    <key>CFBundleExecutable</key>
+    <string>draftr</string>
+    <key>CFBundleIconFile</key>
+    <string>draftr.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.sczitzo.draftr</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Draftr</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>__VERSION__</string>
+    <key>CFBundleVersion</key>
+    <string>__VERSION__</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.2</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Draftr records your voice locally on your Mac to transcribe dictation and meeting notes.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Draftr uses Apple Events only when pausing or resuming Apple Music and Spotify during dictation.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Draftr captures a single on-demand screenshot when you trigger Ask Screen.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Draftr captures system audio during meetings so both sides of a call can be transcribed locally.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.sczitzo.draftr</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>draftr</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

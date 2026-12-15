@@ -2846,10 +2846,10 @@ fn capture_command_selection(
     let snap = crate::winput::snapshot_clipboard_for_command(restore_clipboard)
         .map_err(SelectionCaptureErr::Other)?;
     let seq_before = crate::winput::clipboard_sequence();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let copy_result =
         crate::command_mode::copy_selection_with_ctrl_c_checked(expected_hwnd, allow_modifier_wait);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let copy_result: Result<Option<String>, crate::command_mode::CopySelectionError> = {
         let _ = (expected_hwnd, allow_modifier_wait);
         Ok(None)
@@ -6512,9 +6512,14 @@ fn tone_preview_warning(source: &str, example: &str) -> Option<&'static str> {
 }
 
 fn is_ctrl_v_binding(hotkey: Option<&str>) -> bool {
+    let paste_shortcut = if cfg!(target_os = "macos") {
+        "cmd+v"
+    } else {
+        "ctrl+v"
+    };
     hotkey
         .map(str::trim)
-        .is_some_and(|raw| raw.eq_ignore_ascii_case("ctrl+v"))
+        .is_some_and(|raw| raw.eq_ignore_ascii_case(paste_shortcut))
 }
 
 fn allow_ctrl_v_for_settings(s: &Settings) -> bool {
@@ -9486,7 +9491,14 @@ fn save_and_deliver_with_store_and_fixes(
                 if !core.preview {
                     crate::diagnostics::record_event("delivery", &format!("{copy_reason} Copied to clipboard for manual paste."));
                 }
-                core.set_outcome("Copied · Press Ctrl+V", 3.0);
+                core.set_outcome(
+                    if cfg!(target_os = "macos") {
+                        "Copied · Press \u{2318}V"
+                    } else {
+                        "Copied · Press Ctrl+V"
+                    },
+                    3.0,
+                );
                 core.cue(Cue::DeliveryMissed);
                 "copied to clipboard".to_string()
             }
@@ -9678,7 +9690,11 @@ mod offline_flow {
         assert_eq!(outcome.as_deref(), Some("copied to clipboard"));
         assert_eq!(copies.get(), 1);
         assert_eq!(core.shared.lock().unwrap().outcome.as_ref().map(|(message, _)| message.as_str()),
-            Some("Copied · Press Ctrl+V"));
+            Some(if cfg!(target_os = "macos") {
+                "Copied · Press \u{2318}V"
+            } else {
+                "Copied · Press Ctrl+V"
+            }));
         let history = storage::load_history();
         assert_eq!(history.last().unwrap().outcome, "copied to clipboard");
         let events = crate::diagnostics::read_recent_events(&profile);
@@ -16406,26 +16422,30 @@ mod tests {
 
     #[test]
     fn allow_ctrl_v_checks_both_registered_and_clean_hotkey_and_preserves_restore_clipboard() {
+        let paste_lc = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
+        let paste_mixed = if cfg!(target_os = "macos") { "  Cmd+V  " } else { "  Ctrl+V  " };
+        let paste_shift = if cfg!(target_os = "macos") { "cmd+shift+v" } else { "ctrl+shift+v" };
+
         let mut s = Settings::default();
         s.registered_hotkey = None;
         s.clean_hotkey = None;
         assert!(allow_ctrl_v_for_settings(&s));
 
-        s.registered_hotkey = Some("ctrl+v".into());
+        s.registered_hotkey = Some(paste_lc.into());
         assert!(!allow_ctrl_v_for_settings(&s));
 
         s.registered_hotkey = Some("ctrl+space".into());
-        s.clean_hotkey = Some("ctrl+v".into());
-        assert!(!allow_ctrl_v_for_settings(&s), "clean_hotkey == ctrl+v must also disable synthetic Ctrl+V");
+        s.clean_hotkey = Some(paste_lc.into());
+        assert!(!allow_ctrl_v_for_settings(&s), "clean_hotkey == {paste_lc} must also disable synthetic paste");
 
-        s.clean_hotkey = Some("  Ctrl+V  ".into());
-        assert!(!allow_ctrl_v_for_settings(&s), "case-variant clean_hotkey Ctrl+V must also disable synthetic Ctrl+V");
+        s.clean_hotkey = Some(paste_mixed.into());
+        assert!(!allow_ctrl_v_for_settings(&s), "case-variant clean_hotkey {paste_mixed} must also disable synthetic paste");
 
-        s.clean_hotkey = Some("ctrl+shift+v".into());
+        s.clean_hotkey = Some(paste_shift.into());
         assert!(allow_ctrl_v_for_settings(&s));
 
-        // Verify QueuedDelivery preserves both allow_ctrl_v=false (when clean_hotkey="ctrl+v") and restore_clipboard.
-        s.clean_hotkey = Some("ctrl+v".into());
+        // Verify QueuedDelivery preserves both allow_ctrl_v=false (when clean_hotkey is paste) and restore_clipboard.
+        s.clean_hotkey = Some(paste_lc.into());
         s.restore_clipboard = false;
         let q_false = build_queued_delivery_settings_flags(&s);
         assert_eq!(q_false, (false, false));
