@@ -704,7 +704,40 @@ fn cached_speech_model() -> String {
         .into_owned()
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn apple_perf_core_count() -> Option<i32> {
+    extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+    let mut count: i32 = 0;
+    let mut size = std::mem::size_of::<i32>();
+    let rc = unsafe {
+        sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&mut count as *mut i32).cast(),
+            &mut size,
+            std::ptr::null(),
+            0,
+        )
+    };
+    (rc == 0 && count >= 1).then_some(count)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn apple_perf_core_count() -> Option<i32> {
+    None
+}
+
 fn default_speech_threads() -> i32 {
+    if let Some(perf) = apple_perf_core_count() {
+        return perf.clamp(1, 8);
+    }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get() as i32).max(1);
     (logical / 2).clamp(1, 8).max(logical.min(4))
 }
@@ -2952,5 +2985,14 @@ mod tests {
 
         let tr: crate::transforms::TransformStore = serde_json::from_str(s_raw).unwrap();
         assert_eq!(serde_json::to_value(&tr).unwrap()["future_v2_flag"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn apple_perf_core_count_and_speech_threads_are_valid() {
+        #[cfg(target_os = "macos")]
+        assert!(apple_perf_core_count().is_none_or(|n| n >= 1));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(apple_perf_core_count(), None);
+        assert!(default_speech_threads() >= 1);
     }
 }

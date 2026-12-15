@@ -932,11 +932,11 @@ impl ProjectFolderIndex {
         }
         let root_norm = trim_trailing_seps(&self.root_path);
         let req_norm = trim_trailing_seps(&self.requested_path);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             cand.eq_ignore_ascii_case(root_norm) || cand.eq_ignore_ascii_case(req_norm)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             cand == root_norm || cand == req_norm
         }
@@ -1354,6 +1354,7 @@ mod tests {
 
         // Trailing slash and case variants still match index.
         assert!(idx.matches_folder_path(&format!("{}\\", idx.root_path)));
+        #[cfg(any(windows, target_os = "macos"))]
         assert!(idx.matches_folder_path(&idx.root_path.to_ascii_lowercase()));
 
         let _ = fs::remove_dir_all(&dir);

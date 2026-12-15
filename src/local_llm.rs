@@ -307,6 +307,13 @@ fn build_llama_server_args(
         "1".into(),
         "--no-webui".into(),
     ];
+    #[cfg(target_os = "macos")]
+    if cpu_fallback {
+        if let Some(perf) = crate::storage::apple_perf_core_count() {
+            let t = perf.to_string();
+            args.extend(["--threads".into(), t.clone(), "--threads-batch".into(), t]);
+        }
+    }
     if lookup_supported && !cpu_fallback && model_supports_prompt_lookup(model_path) {
         args.extend([
             "--spec-type", "ngram-simple",
@@ -1605,6 +1612,10 @@ mod tests {
         assert!(cpu_args.windows(2).any(|w| w == ["--n-gpu-layers", "0"]));
         assert!(!cpu_args.iter().any(|a| a == "--ngl"));
         assert!(cpu_args.windows(2).any(|w| w == ["--flash-attn", "off"]));
+        if cfg!(target_os = "macos") && crate::storage::apple_perf_core_count().is_some() {
+            assert!(cpu_args.windows(2).any(|w| w[0] == "--threads"));
+            assert!(cpu_args.windows(2).any(|w| w[0] == "--threads-batch"));
+        }
     }
 
     #[test]
