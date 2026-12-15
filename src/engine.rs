@@ -5417,7 +5417,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 let _ = std::thread::Builder::new()
                     .name("meeting-finalize".into())
                     .spawn(move || {
-                        let s = fin_core.settings();
+                        let s = fin_core.settings().with_meetings_ai_override();
                         let dict_entries = {
                             let _io = fin_core.dictionary_io.lock().unwrap();
                             crate::dictionary::load().0.entries
@@ -5532,7 +5532,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 let _ = std::thread::Builder::new()
                     .name("meeting-resummarize".into())
                     .spawn(move || {
-                        let s = fin_core.settings();
+                        let s = fin_core.settings().with_meetings_ai_override();
                         let cancel_core = fin_core.clone();
                         let cancel_check = work_cancel.clone();
                         let summary_transcript = if incomplete {
@@ -5755,7 +5755,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     continue;
                 }
                 let c = core.clone();
-                let s = core.settings();
+                let s = core.settings().with_rewrite_ai_override();
                 let job = std::thread::Builder::new()
                     .name("run-transform".into())
                     .spawn(move || {
@@ -5806,7 +5806,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             }
             Cmd::AskMeeting { meeting_id, question } => {
                 let c = core.clone();
-                let s = core.settings();
+                let s = core.settings().with_meetings_ai_override();
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 if let Some(prev) = c
                     .meeting_qa_cancel

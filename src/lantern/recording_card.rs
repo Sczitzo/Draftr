@@ -6,6 +6,8 @@ use super::{
 const WIDTH: f32 = 252.0;
 const HEADER: f32 = 64.0;
 const CARD_HEIGHT: f32 = 112.0;
+const RICH_SETTINGS_HEADER: f32 = 108.0;
+const RICH_CARD_HEIGHT: f32 = 156.0;
 pub const RECORDING_CARD_WIDTH: f32 = WIDTH;
 pub const RECORDING_CARD_HEIGHT: f32 = CARD_HEIGHT;
 const ACTION_SIZE: Vec2 = vec2(72.0, 34.0);
@@ -25,8 +27,18 @@ pub(super) struct RecordingCard {
 }
 
 impl RecordingCard {
+    #[allow(dead_code)]
     pub(super) fn size(&self, work: Vec2) -> Vec2 {
-        vec2(WIDTH.min(work.x.max(1.0)), CARD_HEIGHT.min(work.y.max(1.0)))
+        self.size_for(work, false)
+    }
+
+    pub(super) fn size_for(&self, work: Vec2, rich_gear: bool) -> Vec2 {
+        let h = if rich_gear && self.settings_open {
+            RICH_CARD_HEIGHT
+        } else {
+            CARD_HEIGHT
+        };
+        vec2(WIDTH.min(work.x.max(1.0)), h.min(work.y.max(1.0)))
     }
 
     fn pin(&mut self, at: Pos2) {
@@ -161,6 +173,24 @@ impl State {
         self.draw_recording_card_inner(ctx, card, t, true)
     }
 
+    #[cfg(test)]
+    pub fn draw_recording_card_embedded(
+        &mut self,
+        ui: &mut egui::Ui,
+        card: &Card<'_>,
+        t: f64,
+    ) -> super::Action {
+        self.set_recording_card(true);
+        let h = if self.rich_gear && self.card_settings_open() {
+            RICH_CARD_HEIGHT
+        } else {
+            CARD_HEIGHT
+        };
+        let (rect, _) = ui.allocate_exact_size(vec2(WIDTH, h), egui::Sense::hover());
+        let ctx = ui.ctx().clone();
+        self.draw_recording_card_in_rect(&ctx, ui, rect, card, t, true)
+    }
+
     fn draw_recording_card_inner(
         &mut self,
         ctx: &egui::Context,
@@ -168,14 +198,6 @@ impl State {
         t: f64,
         demo: bool,
     ) -> super::Action {
-        let preview = self.recording_card.as_mut().expect("recording card state");
-        let pal = LanternPalette::resolve(self.theme_palette, self.high_contrast);
-        let mut voice = pal.voice_palette(self.theme_palette, self.high_contrast);
-        if !self.high_contrast {
-            voice.accent = self
-                .theme_palette
-                .map_or(Color32::from_rgb(252, 127, 126), |theme| theme.rec);
-        }
         let mut action = super::Action::None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -199,146 +221,273 @@ impl State {
                 } else {
                     full.shrink(1.0)
                 };
-                let dent = if demo { None } else { preview.motion.active_dent(rect) };
-                super::draw_card_surface(&painter, rect, dent, &pal);
-                let header_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER / 2.0);
-                let footer_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER + 24.0);
-                let dictation = (demo || !self.demo_mode)
-                    && !matches!(card.status, "Screen Assistant" | "Command Mode");
-                if preview.settings_open {
-                    painter.text(
-                        pos2(rect.left() + 17.0, rect.top() + 16.0),
-                        Align2::LEFT_CENTER,
-                        "Lantern settings",
-                        FontId::proportional(14.0),
-                        pal.text,
+                action = self.draw_recording_card_in_rect(ctx, ui, rect, card, t, demo);
+            });
+        action
+    }
+
+    fn draw_recording_card_in_rect(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        card: &Card<'_>,
+        t: f64,
+        demo: bool,
+    ) -> super::Action {
+        let preview = self.recording_card.as_mut().expect("recording card state");
+        let pal = LanternPalette::resolve(self.theme_palette, self.high_contrast);
+        let mut voice = pal.voice_palette(self.theme_palette, self.high_contrast);
+        if !self.high_contrast {
+            voice.accent = self
+                .theme_palette
+                .map_or(Color32::from_rgb(252, 127, 126), |theme| theme.rec);
+        }
+        let mut action = super::Action::None;
+        let painter = ui.painter().clone();
+        let dent = if demo { None } else { preview.motion.active_dent(rect) };
+        super::draw_card_surface(&painter, rect, dent, &pal);
+        let rich_open = self.rich_gear && preview.settings_open;
+        let header_h = if rich_open { RICH_SETTINGS_HEADER } else { HEADER };
+        let header_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER / 2.0);
+        let footer_center = rect.left_top() + vec2(rect.width() * 0.5, header_h + 24.0);
+        let dictation = (demo || !self.demo_mode)
+            && !matches!(card.status, "Screen Assistant" | "Command Mode");
+        if preview.settings_open {
+            painter.text(
+                pos2(rect.left() + 16.0, rect.top() + 16.0),
+                Align2::LEFT_CENTER,
+                "Lantern settings",
+                FontId::proportional(13.5),
+                pal.text,
+            );
+            if rich_open {
+                let mut dodge = preview.motion_enabled;
+                let mut quiet = self.quiet_mode;
+                let mut sounds = self.sounds;
+                let pad_x = 14.0;
+                let gap = 6.0;
+                let pill_w = ((rect.width() - pad_x * 2.0 - gap * 2.0) / 3.0).floor();
+                let pill_y = rect.top() + 30.0;
+                let pills = [
+                    ("Dodge", dodge, 0u8),
+                    ("Quiet", quiet, 1u8),
+                    ("Sounds", sounds, 2u8),
+                ];
+                for (idx, (lbl, on, kind)) in pills.into_iter().enumerate() {
+                    let r = Rect::from_min_size(
+                        pos2(rect.left() + pad_x + idx as f32 * (pill_w + gap), pill_y),
+                        vec2(pill_w, 28.0),
                     );
-                    let settings_rect = Rect::from_min_size(
-                        pos2(rect.left() + 16.0, rect.top() + 30.0),
-                        vec2(rect.width() - 32.0, 25.0),
-                    );
-                    let mut dodge = preview.motion_enabled;
-                    if ui
-                        .put(
-                            settings_rect,
-                            egui::Checkbox::new(
-                                &mut dodge,
-                                egui::RichText::new("Classic dodge").color(pal.text),
-                            ),
+                    let resp = ui
+                        .interact(r, ui.id().with(("lantern-rich-pill", kind)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Checkbox,
+                            true,
+                            format!("{lbl}: {}", if on { "On" } else { "Off" }),
                         )
-                        .on_hover_text(
-                            "Move aside and return like Draftr 1.18. Turn off for drag only.",
-                        )
-                        .changed()
-                    {
-                        preview.set_dodge(dodge);
-                        action = super::Action::SetLanternDodge(dodge);
-                    }
-                } else {
-                    self.anim.draw(
-                        &painter,
-                        header_center - vec2(if dictation { 96.0 } else { 54.0 }, 0.0),
-                        38.0,
-                        self.style,
-                        self.energy,
-                        t as f32,
-                        self.animated,
-                        &voice,
+                    });
+                    let bg = if on { pal.accent } else { pal.chip_bg };
+                    let fg = if on { pal.accent_fg } else { pal.text };
+                    painter.rect_filled(r, 7, bg);
+                    painter.rect_stroke(
+                        r,
+                        7,
+                        Stroke::new(1.0_f32, if resp.hovered() || resp.has_focus() { pal.text } else { pal.border }),
+                        egui::StrokeKind::Inside,
                     );
-                    let label = header_center - vec2(if dictation { 71.0 } else { 21.0 }, 0.0);
-                    painter.text(
-                        label - vec2(0.0, if dictation { 9.0 } else { 0.0 }),
-                        Align2::LEFT_CENTER,
-                        card.status,
-                        FontId::proportional(16.0),
-                        pal.text,
-                    );
-                    if dictation {
-                        let hint = if card.caption == "Tap hotkey to finish" {
-                            "Tap again to finish"
-                        } else {
-                            "Release to finish"
-                        };
-                        painter.text(
-                            label + vec2(0.0, 11.0),
-                            Align2::LEFT_CENTER,
-                            hint,
-                            FontId::proportional(12.0),
-                            pal.muted,
-                        );
-                        if recording_button(ui, finish_rect(rect), "Finish", card.generation, &pal)
-                        {
-                            action = super::Action::Finish;
+                    painter.text(r.center(), Align2::CENTER_CENTER, lbl, FontId::proportional(12.0), fg);
+                    if resp.clicked() {
+                        match kind {
+                            0 => {
+                                dodge = !dodge;
+                                preview.set_dodge(dodge);
+                                action = super::Action::SetLanternDodge(dodge);
+                            }
+                            1 => {
+                                quiet = !quiet;
+                                self.quiet_mode = quiet;
+                                action = super::Action::SetQuietMode(quiet);
+                            }
+                            _ => {
+                                sounds = !sounds;
+                                self.sounds = sounds;
+                                action = super::Action::SetSounds(sounds);
+                            }
                         }
                     }
                 }
-                painter.hline(
-                    rect.left() + 14.0..=rect.right() - 14.0,
-                    rect.top() + HEADER,
-                    Stroke::new(1.0_f32, pal.border),
+                // Row 2: Voice animation style stepper
+                let row_y = rect.top() + 66.0;
+                let step_w = 28.0;
+                let prev_r = Rect::from_min_size(pos2(rect.left() + pad_x, row_y), vec2(step_w, 28.0));
+                let next_r = Rect::from_min_size(pos2(rect.right() - pad_x - step_w, row_y), vec2(step_w, 28.0));
+                let mid_r = Rect::from_min_max(pos2(prev_r.right() + 6.0, row_y), pos2(next_r.left() - 6.0, row_y + 28.0));
+                painter.rect_filled(mid_r, 7, pal.chip_bg);
+                painter.text(
+                    mid_r.center(),
+                    Align2::CENTER_CENTER,
+                    self.style.label(),
+                    FontId::proportional(11.8),
+                    pal.text,
                 );
-                let grip_center = footer_center - vec2(rect.width() * 0.31, 0.0);
-                let gear_center = footer_center;
-                let stop_center = footer_center + vec2(rect.width() * 0.31, 0.0);
-                let grip = icon_button(ui, grip_center, "Drag Lantern", egui::Sense::drag());
-                if grip.drag_started_by(egui::PointerButton::Primary) {
-                    preview.start_drag = ui.input(|i| {
-                        i.events
-                            .iter()
-                            .find_map(|event| match event {
-                                egui::Event::PointerButton {
-                                    pos,
-                                    button: egui::PointerButton::Primary,
-                                    pressed: true,
-                                    ..
-                                } if grip.rect.contains(*pos) => Some(pos.to_vec2()),
-                                _ => None,
-                            })
-                            .or_else(|| i.pointer.press_origin().map(Pos2::to_vec2))
-                    });
-                }
-                for y in [-5.0, 0.0, 5.0] {
-                    for x in [-3.0, 3.0] {
-                        painter.circle_filled(grip_center + vec2(x, y), 1.5, pal.text);
+                for (r, dir, lbl) in [
+                    (prev_r, -1isize, "Previous animation style"),
+                    (next_r, 1isize, "Next animation style"),
+                ] {
+                    let resp = ui
+                        .interact(r, ui.id().with(("lantern-style-step", dir)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(lbl);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, lbl));
+                    painter.rect_filled(r, 7, pal.chip_bg);
+                    painter.rect_stroke(
+                        r,
+                        7,
+                        Stroke::new(1.0_f32, if resp.hovered() || resp.has_focus() { pal.accent } else { pal.border }),
+                        egui::StrokeKind::Inside,
+                    );
+                    let c = r.center();
+                    let s = Stroke::new(1.6_f32, pal.text);
+                    if dir < 0 {
+                        painter.line_segment([pos2(c.x + 2.0, c.y - 4.0), pos2(c.x - 2.5, c.y)], s);
+                        painter.line_segment([pos2(c.x - 2.5, c.y), pos2(c.x + 2.0, c.y + 4.0)], s);
+                    } else {
+                        painter.line_segment([pos2(c.x - 2.0, c.y - 4.0), pos2(c.x + 2.5, c.y)], s);
+                        painter.line_segment([pos2(c.x + 2.5, c.y), pos2(c.x - 2.0, c.y + 4.0)], s);
+                    }
+                    if resp.clicked() {
+                        action = super::Action::StepLanternStyle(dir);
                     }
                 }
-                let gear = icon_button(ui, gear_center, "Lantern settings", egui::Sense::click());
-                if gear.clicked() {
-                    preview.settings_open = !preview.settings_open;
-                }
-                if gear.hovered() || gear.has_focus() || preview.settings_open {
-                    painter.circle_filled(gear_center, 15.0, pal.chip_bg);
-                }
-                draw_gear(&painter, gear_center, &pal);
-
-                if dictation {
-                    let discard = Rect::from_center_size(stop_center, ACTION_SIZE);
-                    if recording_button(ui, discard, "Discard", card.generation, &pal) {
-                        action = super::Action::Cancel;
-                    }
-                    return;
-                }
-                let stop_label = if self.demo_mode {
-                    "Stop sample"
-                } else {
-                    "Cancel recording"
-                };
-                let stop = icon_button(ui, stop_center, stop_label, egui::Sense::click());
-                if stop.hovered() || stop.has_focus() {
-                    painter.circle_filled(stop_center, 15.0, pal.chip_bg);
-                }
-                painter.rect_stroke(
-                    Rect::from_center_size(stop_center, Vec2::splat(11.0)),
-                    2,
-                    Stroke::new(1.6_f32, voice.accent),
-                    egui::StrokeKind::Inside,
+            } else {
+                let settings_rect = Rect::from_min_size(
+                    pos2(rect.left() + 16.0, rect.top() + 30.0),
+                    vec2(rect.width() - 32.0, 25.0),
                 );
-                if (self.demo_mode && stop.clicked())
-                    || super::clicked_cancel_for_recording(ctx, ui, &stop, card.generation)
+                let mut dodge = preview.motion_enabled;
+                if ui
+                    .put(
+                        settings_rect,
+                        egui::Checkbox::new(
+                            &mut dodge,
+                            egui::RichText::new("Classic dodge").color(pal.text),
+                        ),
+                    )
+                    .on_hover_text(
+                        "Move aside and return like Draftr 1.18. Turn off for drag only.",
+                    )
+                    .changed()
                 {
-                    action = super::Action::Cancel;
+                    preview.set_dodge(dodge);
+                    action = super::Action::SetLanternDodge(dodge);
                 }
+            }
+        } else {
+            self.anim.draw(
+                &painter,
+                header_center - vec2(if dictation { 96.0 } else { 54.0 }, 0.0),
+                38.0,
+                self.style,
+                self.energy,
+                t as f32,
+                self.animated,
+                &voice,
+            );
+            let label = header_center - vec2(if dictation { 71.0 } else { 21.0 }, 0.0);
+            painter.text(
+                label - vec2(0.0, if dictation { 9.0 } else { 0.0 }),
+                Align2::LEFT_CENTER,
+                card.status,
+                FontId::proportional(16.0),
+                pal.text,
+            );
+            if dictation {
+                let hint = if card.caption == "Tap hotkey to finish" {
+                    "Tap again to finish"
+                } else {
+                    "Release to finish"
+                };
+                painter.text(
+                    label + vec2(0.0, 11.0),
+                    Align2::LEFT_CENTER,
+                    hint,
+                    FontId::proportional(12.0),
+                    pal.muted,
+                );
+                if recording_button(ui, finish_rect(rect), "Finish", card.generation, &pal) {
+                    action = super::Action::Finish;
+                }
+            }
+        }
+        painter.hline(
+            rect.left() + 14.0..=rect.right() - 14.0,
+            rect.top() + header_h,
+            Stroke::new(1.0_f32, pal.border),
+        );
+        let grip_center = footer_center - vec2(rect.width() * 0.31, 0.0);
+        let gear_center = footer_center;
+        let stop_center = footer_center + vec2(rect.width() * 0.31, 0.0);
+        let grip = icon_button(ui, grip_center, "Drag Lantern", egui::Sense::drag());
+        if grip.drag_started_by(egui::PointerButton::Primary) {
+            preview.start_drag = ui.input(|i| {
+                i.events
+                    .iter()
+                    .find_map(|event| match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        } if grip.rect.contains(*pos) => Some(pos.to_vec2()),
+                        _ => None,
+                    })
+                    .or_else(|| i.pointer.press_origin().map(Pos2::to_vec2))
             });
+        }
+        for y in [-5.0, 0.0, 5.0] {
+            for x in [-3.0, 3.0] {
+                painter.circle_filled(grip_center + vec2(x, y), 1.5, pal.text);
+            }
+        }
+        let gear = icon_button(ui, gear_center, "Lantern settings", egui::Sense::click());
+        if gear.clicked() {
+            preview.settings_open = !preview.settings_open;
+        }
+        if gear.hovered() || gear.has_focus() || preview.settings_open {
+            painter.circle_filled(gear_center, 15.0, pal.chip_bg);
+        }
+        draw_gear(&painter, gear_center, &pal);
+
+        if dictation {
+            let discard = Rect::from_center_size(stop_center, ACTION_SIZE);
+            if recording_button(ui, discard, "Discard", card.generation, &pal) {
+                action = super::Action::Cancel;
+            }
+            return action;
+        }
+        let stop_label = if self.demo_mode {
+            "Stop sample"
+        } else {
+            "Cancel recording"
+        };
+        let stop = icon_button(ui, stop_center, stop_label, egui::Sense::click());
+        if stop.hovered() || stop.has_focus() {
+            painter.circle_filled(stop_center, 15.0, pal.chip_bg);
+        }
+        painter.rect_stroke(
+            Rect::from_center_size(stop_center, Vec2::splat(11.0)),
+            2,
+            Stroke::new(1.6_f32, voice.accent),
+            egui::StrokeKind::Inside,
+        );
+        if (self.demo_mode && stop.clicked())
+            || super::clicked_cancel_for_recording(ctx, ui, &stop, card.generation)
+        {
+            action = super::Action::Cancel;
+        }
         action
     }
 }

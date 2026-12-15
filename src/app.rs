@@ -449,6 +449,11 @@ enum PCmd {
     GoInsightsTab(InsightsTab),
     GoDictionaryTab(ui::DictionaryTab),
     SettingsSection(SettingsSection),
+    JumpFeatureSetting {
+        window: ui::FeatureWindow,
+        home_tab: Option<ui::HomeOptionsTab>,
+        highlight: &'static str,
+    },
     Theme(ThemeId),
     Layout(LayoutId),
     ToggleSidebar,
@@ -752,7 +757,13 @@ pub struct DraftrApp {
     tour_registry: TourRegistry,
     tour_opener_id: Option<egui::Id>,
     tour_opener_origin: Option<(Page, SettingsSection)>,
-    tour_subview_sig: Option<(bool, u8, InsightsTab, std::mem::Discriminant<ui::HomeDrawer>)>,
+    tour_subview_sig: Option<(
+        bool,
+        u8,
+        InsightsTab,
+        std::mem::Discriminant<ui::HomeDrawer>,
+        Option<ui::FeatureWindow>,
+    )>,
     checklist: SetupChecklist,
     mic_quiz: MicQuizState,
     mic_quiz_monitor: Option<audio::MicLevelMonitor>,
@@ -800,6 +811,7 @@ pub struct DraftrApp {
     theme_preview_active: bool,
     theme_preview_lantern: bool,
     theme_preview_polish_started: Option<Instant>,
+    feature_options: ui::FeatureOptionsUiState,
     demo_score_tooltip: bool,
     lantern: lantern::State,
     lantern_animation: bool,
@@ -1498,6 +1510,7 @@ impl DraftrApp {
             theme_preview_active: opts.theme_preview.is_some(),
             theme_preview_lantern: false,
             theme_preview_polish_started: None,
+            feature_options: ui::FeatureOptionsUiState::default(),
             demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern_state,
             lantern_animation: lantern::animations_enabled(),
@@ -4026,6 +4039,7 @@ impl DraftrApp {
         self.settings_ui.screen_assistant_open = false;
         self.settings_ui.zonos_paths_open = false;
         self.settings_ui.compact_nav_open = false;
+        self.feature_options.close_all();
         if let Some(sec) = nav.settings_section {
             if self.settings.dictation_only && !SettingsSection::DICTATION_ONLY.contains(&sec) {
                 self.settings_ui.section = SettingsSection::General;
@@ -4037,13 +4051,18 @@ impl DraftrApp {
         if let Some(pg) = nav.page {
             self.switch_page(pg);
         }
-        self.tour_state.location = Some((
-            self.page,
-            (self.page == Page::Settings).then_some(self.settings_ui.section),
-        ));
         if let Some(target) = nav.reveal_target {
             match target {
                 "settings.reply_delay" => self.settings_ui.screen_assistant_open = !self.settings.dictation_only,
+                "settings.floating_card" | "settings.lantern_dodge" => {
+                    self.switch_page(Page::Dictate);
+                    self.feature_options.open_window = Some(ui::FeatureWindow::Home);
+                    self.feature_options.home_tab = ui::HomeOptionsTab::LanternScreen;
+                }
+                "settings.calls" if !self.settings.dictation_only => {
+                    self.switch_page(Page::Meetings);
+                    self.feature_options.open_window = Some(ui::FeatureWindow::Meetings);
+                }
                 "insights.overview" => self.insights_ui.tab = InsightsTab::Overview,
                 "insights.history" => self.insights_ui.tab = InsightsTab::History,
                 "insights.voice" => self.insights_ui.tab = InsightsTab::VoiceProfile,
@@ -4061,11 +4080,16 @@ impl DraftrApp {
             }
             self.tour_registry.request_reveal(target);
         }
+        self.tour_state.location = Some((
+            self.page,
+            (self.page == Page::Settings).then_some(self.settings_ui.section),
+        ));
         self.tour_subview_sig = Some((
             self.settings_ui.screen_assistant_open,
             self.settings_ui.voice_modal,
             self.insights_ui.tab,
             std::mem::discriminant(&self.dictate_ui.active_drawer),
+            self.feature_options.open_window,
         ));
     }
 
@@ -4567,6 +4591,7 @@ impl DraftrApp {
         }
         self.desk_more_open = false;
         self.compact_more_open = false;
+        self.feature_options.close_all();
         if self.page != next {
             if self.page == Page::Dictate {
                 self.dictate_ui.kept.open = false;
@@ -7218,6 +7243,89 @@ impl DraftrApp {
                 }
                 UiAction::HotkeyModalCancel => {
                     self.cancel_hotkey_modal();
+                }
+
+                // Per-window Feature Options & Shared Engine Quick-Switcher
+                UiAction::OpenFeatureOptions {
+                    window,
+                    home_tab,
+                    highlight,
+                } => {
+                    self.feature_options.engine_popover_open_for = None;
+                    self.feature_options.open_window = Some(window);
+                    if let Some(tab) = home_tab {
+                        self.feature_options.home_tab = tab;
+                    }
+                    if window == ui::FeatureWindow::PromptLab {
+                        if let Some(key) = highlight {
+                            self.feature_options.lab_tab = if key == "lab.vibe" {
+                                ui::LabOptionsTab::Coding
+                            } else {
+                                ui::LabOptionsTab::AiCloud
+                            };
+                        }
+                    }
+                }
+                UiAction::CloseFeatureOptions => {
+                    self.feature_options.open_window = None;
+                    self.feature_options.confirm_clear_history = false;
+                }
+                UiAction::ToggleEnginePopover(window) => {
+                    self.feature_options.open_window = None;
+                    if self.feature_options.engine_popover_open_for == Some(window) {
+                        self.feature_options.engine_popover_open_for = None;
+                    } else {
+                        self.feature_options.engine_popover_open_for = Some(window);
+                    }
+                }
+                UiAction::CloseEnginePopover => {
+                    self.feature_options.engine_popover_open_for = None;
+                }
+                UiAction::SetRewriteAiModelOverride(val) => {
+                    self.settings.rewrite_ai_model_override = val.clone();
+                    if let Some(id) = val {
+                        self.toast(format!("Pinned Rewrite AI model: {id}"));
+                    } else {
+                        self.toast("Rewrite now uses Draftr's shared AI model");
+                    }
+                }
+                UiAction::SetMeetingsAiModelOverride(val) => {
+                    self.settings.meetings_ai_model_override = val.clone();
+                    if let Some(id) = val {
+                        self.toast(format!("Pinned Meetings AI model: {id}"));
+                    } else {
+                        self.toast("Meetings now uses Draftr's shared AI model");
+                    }
+                }
+                UiAction::StepLanternStyle(delta) => {
+                    let next = self.settings.lantern_style.step(delta);
+                    self.settings.lantern_style = next;
+                    self.lantern.set_style(next);
+                    self.toast(format!("Lantern style: {}", next.label()));
+                }
+                UiAction::JumpToFeatureSetting {
+                    window,
+                    home_tab,
+                    highlight,
+                } => {
+                    let target_page = window.to_page();
+                    if self.settings.dictation_only && !Page::DICTATION_ONLY.contains(&target_page)
+                    {
+                        self.toast("Switch to Full Workspace to access this feature.");
+                    } else {
+                        self.switch_page(target_page);
+                        self.feature_options.open_window = Some(window);
+                        if let Some(tab) = home_tab {
+                            self.feature_options.home_tab = tab;
+                        }
+                        if window == ui::FeatureWindow::PromptLab {
+                            self.feature_options.lab_tab = if highlight == "lab.vibe" {
+                                ui::LabOptionsTab::Coding
+                            } else {
+                                ui::LabOptionsTab::AiCloud
+                            };
+                        }
+                    }
                 }
 
                 // Wave 3/4 Navigation
@@ -10598,12 +10706,13 @@ impl DraftrApp {
                 || self.lab_ui.show_project_popover
                 || self.lab_ui.score_breakdown_pinned
                 || self.lab_ui.show_diff);
-        let voice_modal_open = self.page == Page::Settings
-            && ((self.settings_ui.section == SettingsSection::VoiceAi
-                && self.settings_ui.voice_modal != 0)
-                || (self.settings_ui.section == SettingsSection::General
-                    && self.settings_ui.screen_assistant_open
-                    && !self.settings.dictation_only));
+        let on_shortcuts_engines = self.page == Page::Settings
+            && ui::feature_options::SlimPrefsTab::from_section(self.settings_ui.section)
+                == ui::feature_options::SlimPrefsTab::ShortcutsEngines;
+        let voice_modal_open = on_shortcuts_engines
+            && (self.settings_ui.voice_modal != 0
+                || (self.settings_ui.screen_assistant_open && !self.settings.dictation_only));
+        let feature_overlay_open = self.feature_options.any_open();
         let confirm_clear_open = full_ws
             && self.page == Page::Insights
             && self.insights_ui.tab == InsightsTab::History
@@ -10667,6 +10776,7 @@ impl DraftrApp {
             && !popup_open
             && (self.tasks_ui.editing_task_id.is_some() || !self.tasks_ui.search.is_empty());
         let handles_esc = self.tour_state.active
+            || (feature_overlay_open && !popup_open)
             || self.mic_quiz.open
             || (voice_modal_open && !popup_open)
             || (compact_settings_nav_open && !popup_open)
@@ -10722,6 +10832,7 @@ impl DraftrApp {
             || lab_singleline_focused
             || scratchpad_tasks_singleline_focused;
         let can_find = !self.tour_state.active
+            && !feature_overlay_open
             && !self.mic_quiz.open
             && !self.palette_open
             && !voice_modal_open
@@ -10740,6 +10851,7 @@ impl DraftrApp {
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         let overlay_open = self.tour_state.active
+            || feature_overlay_open
             || self.mic_quiz.open
             || voice_modal_open
             || self.desk_more_open
@@ -10778,6 +10890,7 @@ impl DraftrApp {
         ) = ctx.input_mut(|i| {
             let nav_ok = !any_text_input_focused
                 && !self.tour_state.active
+                && !feature_overlay_open
                 && !self.mic_quiz.open
                 && !self.palette_open
                 && !voice_modal_open;
@@ -10966,9 +11079,32 @@ impl DraftrApp {
             self.settings.layout = self.settings.layout.next();
             self.settings_ui.compact_nav_open = false;
         }
+        let ctrl_comma = ctx.input_mut(|i| {
+            !self.tour_state.active
+                && !self.mic_quiz.open
+                && !self.palette_open
+                && !voice_modal_open
+                && !self.hotkey_modal.open
+                && i.consume_key(Modifiers::COMMAND, Key::Comma)
+        });
+        if ctrl_comma {
+            if let Some(win) = ui::FeatureWindow::from_page(self.page) {
+                if self.feature_options.open_window == Some(win) {
+                    self.feature_options.close_all();
+                    self.switch_page(Page::Settings);
+                } else {
+                    self.feature_options.engine_popover_open_for = None;
+                    self.feature_options.open_window = Some(win);
+                }
+            } else {
+                self.switch_page(Page::Settings);
+            }
+        }
         if esc {
             if self.tour_state.active {
                 self.close_tour_and_restore_focus(ctx, false);
+            } else if self.feature_options.any_open() && !popup_open {
+                self.feature_options.close_all();
             } else if self.mic_quiz.open {
                 self.mic_quiz.close();
                 self.stop_mic_quiz_monitor();
@@ -14385,6 +14521,8 @@ impl DraftrApp {
             mic_quiz: &self.mic_quiz,
             stacked_in_flight: self.core.stacked_in_flight(),
             deeplink_os_registered: self.deeplink_os_registered,
+            feature_options_open: self.feature_options.open_window,
+            engine_popover_open: self.feature_options.engine_popover_open_for,
         };
 
         let lab_content_w = if self.settings.layout == LayoutId::Sidebar {
@@ -14550,18 +14688,45 @@ impl DraftrApp {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 12.0;
                                     ui::widgets::page_title(ui, p, "Writing");
-                                    ui::widgets::icon_tab_switch(
+                                    let res = ui::widgets::icon_tab_switch(
                                         ui,
                                         p,
                                         "writing_mode_tabs",
                                         &tab_items,
                                         selected_tab,
                                         false,
-                                    )
+                                    );
+                                    if self.page == Page::Transforms {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui::feature_options::render_feature_options_trigger(
+                                                ui,
+                                                p,
+                                                &view,
+                                                ui::FeatureWindow::Rewrite,
+                                                false,
+                                                actions,
+                                            );
+                                        });
+                                    }
+                                    res
                                 })
                                 .inner
                             } else {
-                                ui::widgets::page_title(ui, p, "Writing");
+                                ui.horizontal(|ui| {
+                                    ui::widgets::page_title(ui, p, "Writing");
+                                    if self.page == Page::Transforms {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui::feature_options::render_feature_options_trigger(
+                                                ui,
+                                                p,
+                                                &view,
+                                                ui::FeatureWindow::Rewrite,
+                                                true,
+                                                actions,
+                                            );
+                                        });
+                                    }
+                                });
                                 ui.add_space(6.0);
                                 ui::widgets::icon_tab_switch(
                                     ui,
@@ -14582,12 +14747,6 @@ impl DraftrApp {
                             }
                             ui.add_space(6.0);
                             if self.page == Page::Transforms {
-                                let ai_label = ui::personalize::rewrite_model_label(
-                                    view.settings,
-                                    view.local_llm_status,
-                                    view.installed_local_llm_ids,
-                                    view.ollama_available.then_some(view.models),
-                                );
                                 let (cmd_label, cmd_tint) = view
                                     .settings
                                     .command_hotkey
@@ -14597,26 +14756,20 @@ impl DraftrApp {
                                     );
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                                    let ai_btn = ui::widgets::clickable_dropdown_chip(
+                                    ui::feature_options::render_engine_quick_chips(
                                         ui,
                                         p,
-                                        ui::widgets::Icon::Sparkle,
-                                        &ai_label,
-                                        width,
-                                    )
-                                    .on_hover_text(format!(
-                                        "{ai_label}\nClick to open Voice & AI settings"
-                                    ));
-                                    if ai_btn.clicked() {
-                                        actions.push(UiAction::GoSettingsSection(
-                                            SettingsSection::VoiceAi,
-                                        ));
-                                    }
+                                        &view,
+                                        ui::FeatureWindow::Rewrite,
+                                        false,
+                                        true,
+                                        actions,
+                                    );
                                     let cmd_chip = ui::widgets::clickable_badge(
                                         ui, p, &cmd_label, cmd_tint,
                                     )
                                     .on_hover_text(
-                                        "Edit highlighted text in any app with your voice. Click to set or change the hotkey.",
+                                        "Edit highlighted text in any app with your voice. Click to configure Command Mode right here.",
                                     );
                                     cmd_chip.widget_info(|| {
                                         egui::WidgetInfo::labeled(
@@ -14626,9 +14779,11 @@ impl DraftrApp {
                                         )
                                     });
                                     if cmd_chip.clicked() {
-                                        actions.push(UiAction::GoSettingsSection(
-                                            SettingsSection::General,
-                                        ));
+                                        actions.push(UiAction::OpenFeatureOptions {
+                                            window: ui::FeatureWindow::Rewrite,
+                                            home_tab: None,
+                                            highlight: Some("rewrite.command"),
+                                        });
                                     }
                                 });
                                 self.transforms_ui.editor.render_controls(
@@ -14719,9 +14874,15 @@ impl DraftrApp {
                                     &mut self.dictionary_ui,
                                     actions,
                                 ),
-                                Page::Settings | Page::Style => ui::settings::render_settings(
-                                    ui, p, &view, &mut self.settings_ui, actions,
-                                ),
+                                Page::Settings | Page::Style => {
+                                    ui::feature_options::render_slim_app_preferences(
+                                        ui,
+                                        p,
+                                        &view,
+                                        &mut self.settings_ui,
+                                        actions,
+                                    );
+                                }
                                 Page::Help => ui::help::render_help(
                                     ui,
                                     p,
@@ -14734,6 +14895,18 @@ impl DraftrApp {
                     });
                 });
             });
+
+        // Render active per-window Options popover or Shared Engine Quick-Switcher popover
+        ui::feature_options::render_active_feature_overlay(
+            ctx,
+            p,
+            &view,
+            &mut self.feature_options,
+            &mut self.settings_ui,
+            &mut self.meeting_ui.include_system_audio,
+            self.hotkey_modal.open || self.tour_state.active,
+            actions,
+        );
 
         // Always call render_hotkey_modal so closing restores focus to hotkey_modal_opener_id.
         ui::settings::render_hotkey_modal(ctx, p, &mut self.hotkey_modal, actions);
@@ -14750,6 +14923,7 @@ impl DraftrApp {
                 self.settings_ui.voice_modal,
                 self.insights_ui.tab,
                 std::mem::discriminant(&self.dictate_ui.active_drawer),
+                self.feature_options.open_window,
             )
         });
         if self.tour_state.active
@@ -15252,6 +15426,73 @@ impl DraftrApp {
             cmds.push(("Go", "Writing preferences (samples, formatting, cleanup)".into(), PCmd::Go(Page::Style)));
         }
         cmds.push(("Go", "Settings".into(), PCmd::Go(Page::Settings)));
+        if let Some(cur_win) = ui::FeatureWindow::from_page(self.page) {
+            cmds.push((
+                "Options",
+                format!("{} (Ctrl+,)", cur_win.title()),
+                PCmd::JumpFeatureSetting {
+                    window: cur_win,
+                    home_tab: None,
+                    highlight: "palette.current",
+                },
+            ));
+        }
+        cmds.push((
+            "Options",
+            "Home · Capture, Tone & Lantern".into(),
+            PCmd::JumpFeatureSetting {
+                window: ui::FeatureWindow::Home,
+                home_tab: Some(ui::HomeOptionsTab::Capture),
+                highlight: "home.capture",
+            },
+        ));
+        cmds.push((
+            "Options",
+            "Dictionary · Auto-learn edits".into(),
+            PCmd::JumpFeatureSetting {
+                window: ui::FeatureWindow::Dictionary,
+                home_tab: None,
+                highlight: "dictionary.auto_learn",
+            },
+        ));
+        if !dict_only {
+            cmds.push((
+                "Options",
+                "Meetings · Call Auto-Detect".into(),
+                PCmd::JumpFeatureSetting {
+                    window: ui::FeatureWindow::Meetings,
+                    home_tab: None,
+                    highlight: "meetings.call_detect",
+                },
+            ));
+            cmds.push((
+                "Options",
+                "Prompt Lab · Paid cloud & @file Vibe Coding".into(),
+                PCmd::JumpFeatureSetting {
+                    window: ui::FeatureWindow::PromptLab,
+                    home_tab: None,
+                    highlight: "lab.cloud",
+                },
+            ));
+            cmds.push((
+                "Options",
+                "Rewrite · Command Mode & AI pin".into(),
+                PCmd::JumpFeatureSetting {
+                    window: ui::FeatureWindow::Rewrite,
+                    home_tab: None,
+                    highlight: "rewrite.command",
+                },
+            ));
+            cmds.push((
+                "Options",
+                "Insights · App tones & Clear history".into(),
+                PCmd::JumpFeatureSetting {
+                    window: ui::FeatureWindow::Insights,
+                    home_tab: None,
+                    highlight: "insights.history",
+                },
+            ));
+        }
         if !dict_only {
             cmds.push(("Go", "Help & Tour".into(), PCmd::Go(Page::Help)));
         }
@@ -15547,6 +15788,20 @@ impl DraftrApp {
                 }
                 PCmd::SettingsSection(sec) => {
                     self.handle_actions(ctx, vec![UiAction::OpenSettingsSection(sec)]);
+                }
+                PCmd::JumpFeatureSetting {
+                    window,
+                    home_tab,
+                    highlight,
+                } => {
+                    self.handle_actions(
+                        ctx,
+                        vec![UiAction::JumpToFeatureSetting {
+                            window,
+                            home_tab,
+                            highlight,
+                        }],
+                    );
                 }
                 PCmd::Theme(t) => {
                     self.handle_actions(ctx, vec![UiAction::SetTheme(t)]);
@@ -16115,6 +16370,8 @@ impl DraftrApp {
             })
             .flatten();
         let show_reply_card = recovery || assistant_answer.is_some();
+        self.lantern
+            .set_rich_gear(true, self.settings.quiet_mode, self.settings.sounds);
         if self.theme_preview_active {
             let preview_polishing = self.dictate_ui.polishing_active;
             if self.theme_preview_lantern || preview_polishing {
@@ -16374,6 +16631,13 @@ impl DraftrApp {
                 }
             }
             lantern::Action::SetLanternDodge(enabled) => self.settings.lantern_dodge = enabled,
+            lantern::Action::SetQuietMode(enabled) => self.settings.quiet_mode = enabled,
+            lantern::Action::SetSounds(enabled) => self.settings.sounds = enabled,
+            lantern::Action::StepLanternStyle(delta) => {
+                let next = self.settings.lantern_style.step(delta);
+                self.settings.lantern_style = next;
+                self.lantern.set_style(next);
+            }
             lantern::Action::AssistantSettings => {
                 if assistant_answer.is_some() && !self.settings.dictation_only {
                     self.open_screen_assistant_settings();
@@ -18902,6 +19166,7 @@ mod close_policy_tests {
             theme_preview_active: false,
             theme_preview_lantern: false,
             theme_preview_polish_started: None,
+            feature_options: crate::ui::FeatureOptionsUiState::default(),
             demo_score_tooltip: false,
             lantern: crate::lantern::State::default(),
             lantern_animation: false,
@@ -21010,34 +21275,34 @@ mod close_policy_tests {
             "Help search icon must sit to the left of hint {help_hint:?}; circles={help_circles:?}"
         );
 
-        // 5. Settings 6-tab rocker stays on 1 row at 920x720 Sidebar & filter icon sits left.
-        assert_eq!(crate::ui::SettingsSection::ALL.len(), 6);
+        // 5. Slim App Preferences 3-tab rocker stays on 1 row at 920x720 Sidebar & search icon sits left.
+        assert_eq!(crate::ui::SlimPrefsTab::ALL.len(), 3);
         let (set_boxes, set_circles) = run_sidebar_page(&mut app, super::Page::Settings, crate::ui::SettingsSection::General);
         let mut tab_ys = Vec::new();
-        for sec in crate::ui::SettingsSection::ALL {
-            let lbl = sec.label();
+        for tab in crate::ui::SlimPrefsTab::ALL {
+            let lbl = tab.label();
             let y = set_boxes
                 .iter()
                 .filter(|(r, t)| t == lbl && r.left() > 210.0 && r.top() < 180.0)
                 .map(|(r, _)| r.center().y)
                 .next()
-                .unwrap_or_else(|| panic!("Settings tab '{lbl}' missing in rocker"));
+                .unwrap_or_else(|| panic!("App Preferences tab '{lbl}' missing in rocker"));
             tab_ys.push(y);
         }
         let min_y = tab_ys.iter().copied().fold(f32::INFINITY, f32::min);
         let max_y = tab_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         assert!(
             (max_y - min_y) <= 4.0,
-            "Settings 6-tab rocker wrapped across multiple rows at 920x720 Sidebar: tab_ys={tab_ys:?}"
+            "App Preferences 3-tab rocker wrapped across multiple rows at 920x720 Sidebar: tab_ys={tab_ys:?}"
         );
         let set_hint = set_boxes
             .iter()
-            .find(|(_, t)| t.contains("Filter settings"))
+            .find(|(_, t)| t.contains("Find any setting"))
             .map(|(r, _)| *r)
-            .expect("Settings filter hint must render");
+            .expect("App Preferences search hint must render");
         assert!(
             set_circles.iter().any(|c| c.y >= set_hint.top() - 8.0 && c.y <= set_hint.bottom() + 8.0 && c.x < set_hint.left()),
-            "Settings filter search icon must sit to the left of hint {set_hint:?}; circles={set_circles:?}"
+            "App Preferences search icon must sit to the left of hint {set_hint:?}; circles={set_circles:?}"
         );
 
         // 3. The Proof sheet, Explore-five-AI-rewrites drawer, and Level bar render under Voice & AI
@@ -21538,7 +21803,7 @@ mod close_policy_tests {
         assert!(!app.settings.auto_pause_media);
         assert!(app.settings.auto_resume_media);
 
-        // Render Settings with filter "media" -> 1-click Jump-to result opens General Behavior at 920x960 Desk.
+        // Render App Preferences with filter "media" -> 1-click cross-window Jump opens Home > Options > Capture.
         app.settings.layout = crate::theme::LayoutId::Desk;
         app.page = super::Page::Settings;
         app.settings_ui.section = crate::ui::SettingsSection::Appearance;
@@ -21571,9 +21836,9 @@ mod close_policy_tests {
         }
         let jump_pos = pre_texts
             .iter()
-            .find(|(_, txt)| txt == "App mode, startup & behavior")
+            .find(|(_, txt)| txt == "Quiet / whisper mode, sound cues & media pause")
             .map(|(pos, _)| *pos + eframe::egui::vec2(12.0, 6.0))
-            .expect("Search jump-to list must show 'App mode, startup & behavior' for 'media'");
+            .expect("Search jump-to list must show 'Quiet / whisper mode, sound cues & media pause' for 'media'");
         for pressed in [true, false] {
             let _ = ctx.run(
                 eframe::egui::RawInput {
@@ -21593,56 +21858,48 @@ mod close_policy_tests {
                     ..Default::default()
                 },
                 |ctx| {
+                    let acts = app.render_shell(ctx, &p);
+                    app.handle_actions(ctx, acts);
+                },
+            );
+        }
+        for _ in 0..2 {
+            desk_out = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(920.0, 960.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
                     let _ = app.render_shell(ctx, &p);
                 },
             );
         }
-        desk_out = ctx.run(
-            eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(
-                    eframe::egui::Pos2::ZERO,
-                    eframe::egui::vec2(920.0, 960.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = app.render_shell(ctx, &p);
-            },
+        assert_eq!(
+            app.page,
+            super::Page::Dictate,
+            "1-click jump on 'media' result must switch to Home"
         );
         assert_eq!(
-            app.settings_ui.section,
-            crate::ui::SettingsSection::General,
-            "1-click jump on 'media' result must switch to SettingsSection::General"
+            app.feature_options.open_window,
+            Some(crate::ui::FeatureWindow::Home),
+            "1-click jump on 'media' result must open Home options"
         );
         let mut desk_texts = Vec::new();
         for clipped in &desk_out.shapes {
             collect_texts(&clipped.shape, &mut desk_texts);
         }
         assert!(
-            desk_texts
-                .iter()
-                .any(|(_, txt)| txt == "Pause playing media while dictating"),
-            "Desk General Settings must render 'Pause playing media while dictating'"
-        );
-        assert!(
-            desk_texts
-                .iter()
-                .any(|(_, txt)| txt == "Auto-resume when recording stops"),
-            "Desk General Settings must render 'Auto-resume when recording stops'"
+            desk_texts.iter().any(|(_, txt)| txt == "Pause media"),
+            "Home > Options > Capture must render 'Pause media'"
         );
 
-        // Render Settings -> General at 480x760 Compact and scroll through Behavior and Screen Assistant cards.
+        // Render Home > Options > Capture at 480x760 Compact without scrolling.
         app.settings.layout = crate::theme::LayoutId::Compact;
         let mut seen_texts = Vec::new();
-        for frame_idx in 0..8 {
-            let mut events = vec![eframe::egui::Event::PointerMoved(eframe::egui::pos2(240.0, 400.0))];
-            if frame_idx >= 1 && frame_idx <= 4 {
-                events.push(eframe::egui::Event::MouseWheel {
-                    unit: eframe::egui::MouseWheelUnit::Point,
-                    delta: eframe::egui::vec2(0.0, -300.0),
-                    modifiers: eframe::egui::Modifiers::NONE,
-                });
-            }
+        for frame_idx in 0..3 {
             let out = ctx.run(
                 eframe::egui::RawInput {
                     screen_rect: Some(eframe::egui::Rect::from_min_size(
@@ -21650,7 +21907,6 @@ mod close_policy_tests {
                         eframe::egui::vec2(480.0, 760.0),
                     )),
                     time: Some(1.0 + frame_idx as f64 * 0.1),
-                    events,
                     ..Default::default()
                 },
                 |ctx| {
@@ -21671,14 +21927,8 @@ mod close_policy_tests {
         assert!(
             texts
                 .iter()
-                .any(|(pos, txt)| txt == "Pause playing media while dictating" && pos.x < 460.0 && pos.y < 700.0),
-            "Compact 480x760 General Settings must render 'Pause playing media while dictating' cleanly"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|(pos, txt)| txt == "Auto-resume when recording stops" && pos.x < 460.0 && pos.y < 700.0),
-            "Compact 480x760 General Settings must render 'Auto-resume when recording stops' cleanly"
+                .any(|(pos, txt)| txt == "Pause media" && pos.x < 460.0 && pos.y < 700.0),
+            "Compact 480x760 Home > Options > Capture must render 'Pause media' cleanly without scrolling"
         );
 
         // Verify UI actions update both app.settings and core.settings via persist().
@@ -21754,35 +22004,23 @@ mod close_policy_tests {
 
         let mut sim_time = 0.0_f64;
 
-        for (layout, size, label, scroll_steps) in [
-            (crate::theme::LayoutId::Desk, eframe::egui::vec2(920.0, 960.0), "Desk 920x960", 1),
-            (crate::theme::LayoutId::Compact, eframe::egui::vec2(480.0, 760.0), "Compact 480x760", 6),
+        for (layout, size, label) in [
+            (crate::theme::LayoutId::Desk, eframe::egui::vec2(920.0, 960.0), "Desk 920x960"),
+            (crate::theme::LayoutId::Compact, eframe::egui::vec2(480.0, 760.0), "Compact 480x760"),
         ] {
             app.settings.layout = layout;
+            app.page = super::Page::Dictate;
+            app.feature_options.open_window = Some(crate::ui::FeatureWindow::Home);
+            app.feature_options.home_tab = crate::ui::HomeOptionsTab::Capture;
             let behavior_titles = [
-                "Live preview",
-                "Floating card",
-                "Classic dodge",
-                "Sound cues",
-                "Restore clipboard",
                 "Quiet / whisper mode",
-                "Pause playing media while dictating",
-                "Auto-resume when recording stops",
+                "Live word preview",
+                "Restore clipboard",
+                "Stacked queue",
             ];
             let mut seen_aligned = std::collections::HashMap::<&'static str, f32>::new();
 
-            for frame in 0..=scroll_steps {
-                let mut events = vec![eframe::egui::Event::PointerMoved(eframe::egui::pos2(
-                    size.x * 0.65,
-                    size.y * 0.5,
-                ))];
-                if frame >= 1 {
-                    events.push(eframe::egui::Event::MouseWheel {
-                        unit: eframe::egui::MouseWheelUnit::Point,
-                        delta: eframe::egui::vec2(0.0, -160.0),
-                        modifiers: eframe::egui::Modifiers::NONE,
-                    });
-                }
+            for _ in 0..2 {
                 let out = ctx.run(
                     eframe::egui::RawInput {
                         screen_rect: Some(eframe::egui::Rect::from_min_size(
@@ -21790,7 +22028,6 @@ mod close_policy_tests {
                             size,
                         )),
                         time: Some(sim_time),
-                        events,
                         ..Default::default()
                     },
                     |ctx| {
@@ -21839,30 +22076,24 @@ mod close_policy_tests {
                     "{label}: '{title}' never showed a right-aligned 42x20 toggle on the same row"
                 );
             }
-            let first_right = seen_aligned["Live preview"];
+            let first_right = seen_aligned["Live word preview"];
             for (title, right_edge) in &seen_aligned {
                 assert!(
                     (right_edge - first_right).abs() < 1.5,
-                    "{label}: '{title}' right edge {right_edge:.1} drifted from 'Live preview' {first_right:.1}"
+                    "{label}: '{title}' right edge {right_edge:.1} drifted from 'Live word preview' {first_right:.1}"
                 );
             }
         }
 
-        // Also check PromptLab's "Allow paid cloud APIs" toggle + warning badge layout.
+        // Also check PromptLab Options > AI & Cloud "Allow paid cloud APIs" toggle alignment at Compact 480x760.
         app.settings.layout = crate::theme::LayoutId::Compact;
-        app.settings_ui.section = crate::ui::SettingsSection::PromptLab;
+        app.page = super::Page::Lab;
+        app.feature_options.open_window = Some(crate::ui::FeatureWindow::PromptLab);
+        app.feature_options.lab_tab = crate::ui::LabOptionsTab::AiCloud;
         app.settings.cloud_enabled = false;
         app.settings.prompt_engine = crate::storage::PromptProvider::Anthropic;
         let mut cloud_verified = false;
-        for frame in 0..=4 {
-            let mut events = vec![eframe::egui::Event::PointerMoved(eframe::egui::pos2(240.0, 400.0))];
-            if frame >= 1 {
-                events.push(eframe::egui::Event::MouseWheel {
-                    unit: eframe::egui::MouseWheelUnit::Point,
-                    delta: eframe::egui::vec2(0.0, -240.0),
-                    modifiers: eframe::egui::Modifiers::NONE,
-                });
-            }
+        for _ in 0..2 {
             let out = ctx.run(
                 eframe::egui::RawInput {
                     screen_rect: Some(eframe::egui::Rect::from_min_size(
@@ -21870,7 +22101,6 @@ mod close_policy_tests {
                         eframe::egui::vec2(480.0, 760.0),
                     )),
                     time: Some(sim_time),
-                    events,
                     ..Default::default()
                 },
                 |ctx| {
@@ -21883,28 +22113,22 @@ mod close_policy_tests {
             for clipped in &out.shapes {
                 collect_texts_and_slots(&clipped.shape, &mut texts, &mut slots);
             }
-            if let (Some(title_pos), Some(badge_pos)) = (
-                texts.iter().find_map(|(pos, txt)| (txt == "Allow paid cloud APIs").then_some(*pos)),
-                texts
-                    .iter()
-                    .find_map(|(pos, txt)| (txt == "Required for selected cloud AI").then_some(*pos)),
-            ) {
+            if let Some(title_pos) = texts
+                .iter()
+                .find_map(|(pos, txt)| (txt == "Allow paid cloud APIs").then_some(*pos))
+            {
                 let aligned_slot = slots.iter().find(|r| {
                     r.min.x > title_pos.x + 80.0 && (r.min.y - title_pos.y).abs() < 12.0
                 });
                 assert!(
                     aligned_slot.is_some(),
-                    "Compact PromptLab: 'Allow paid cloud APIs' must have a right-aligned 42x20 toggle"
-                );
-                assert!(
-                    badge_pos.y > title_pos.y + 16.0,
-                    "Compact PromptLab: warning badge {badge_pos:?} must sit below toggle title {title_pos:?}"
+                    "Compact PromptLab Options: 'Allow paid cloud APIs' must have a right-aligned 42x20 toggle"
                 );
                 cloud_verified = true;
                 break;
             }
         }
-        assert!(cloud_verified, "Compact PromptLab: never observed 'Allow paid cloud APIs' + warning badge");
+        assert!(cloud_verified, "Compact PromptLab Options: never observed 'Allow paid cloud APIs' toggle");
 
         remove_test_profile(&path);
     }
@@ -22112,11 +22336,10 @@ mod close_policy_tests {
             }).collect();
             panic!("{label} is outside the Compact view: {positions:?}")
         }).center();
-        // Initial Voice & AI render puts Section 1 (Voice & AI core) at top above Writing preferences.
+        // Initial Shortcuts & Engines render puts Unified Global Hotkeys at top above Writing preferences.
         let initial_out = frame(&mut app, vec![]);
-        at(&initial_out, "Voice & AI");
-        at(&initial_out, "Voice recognition");
-        at(&initial_out, "In-app Dictate AI cleanup");
+        at(&initial_out, "All Global Hotkeys (Unified Conflict Map)");
+        at(&initial_out, "Dictate & Paste");
 
         // Trigger Writing preferences reveal (e.g., --page style / Ctrl+9 / History link) and settle Align::TOP scroll.
         app.tour_registry.request_reveal("settings.writing_preferences");
@@ -23378,7 +23601,7 @@ mod close_policy_tests {
             "Compact Home top bar must still show Listening when recording"
         );
         app.snap.phase = crate::engine::Phase::Idle;
-        app.page = Page::Lab;
+        app.page = super::Page::Lab;
         let lab_ready_texts = collect_compact_texts(&mut app);
         assert!(
             lab_ready_texts.iter().any(|t| t == "Ready"),
@@ -23977,7 +24200,7 @@ mod close_policy_tests {
 
     #[test]
     fn writing_header_shows_title_recessed_icon_tabs_and_clickable_ai_chip() {
-        use super::{Page, SettingsSection, UiAction};
+        use super::{Page, UiAction};
         use crate::theme::LayoutId;
         use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
 
@@ -24110,28 +24333,23 @@ mod close_policy_tests {
                 );
             }
 
-            let ai_label = super::ui::personalize::rewrite_model_label(
-                &app.settings,
-                &app.local_llm_status,
-                &app.installed_local_llm_ids,
-                app.ollama_available.then_some(app.models.as_slice()),
-            );
-            let ai_rects = text_rects(&out, &ai_label, false);
+            let ai_rects = text_rects(&out, "AI: ", false);
             let ai_rect = ai_rects
                 .first()
                 .copied()
-                .unwrap_or_else(|| panic!("{layout:?}: expected AI model chip text '{ai_label}'"));
+                .unwrap_or_else(|| panic!("{layout:?}: expected quick-switcher AI chip starting with 'AI: '"));
             assert!(
                 has_stroked_chip_around(&out.shapes, ai_rect.center(), win_w),
                 "{layout:?}: expected stroked chip around AI model label at {ai_rect:?}"
             );
             click(&mut app, ai_rect.center());
-            assert_eq!(app.page, Page::Settings, "{layout:?}: clicking AI chip opens Settings");
+            assert_eq!(app.page, Page::Transforms, "{layout:?}: clicking AI chip stays on Rewrite");
             assert_eq!(
-                app.settings_ui.section,
-                SettingsSection::VoiceAi,
-                "{layout:?}: clicking AI chip opens Voice & AI"
+                app.feature_options.engine_popover_open_for,
+                Some(crate::ui::FeatureWindow::Rewrite),
+                "{layout:?}: clicking AI chip opens Rewrite Mic & AI quick-switcher popover"
             );
+            app.feature_options.close_all();
 
             app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
             let out = frame(&mut app, vec![]);
@@ -24301,8 +24519,12 @@ mod close_policy_tests {
             .expect("Command Mode chip should be visible in compact Rewrite text header");
         assert!(label_at(&out, "Dictate edit").is_some());
         click(&mut app, cmd_pos);
-        assert_eq!(app.page, Page::Settings);
-        assert_eq!(app.settings_ui.section, SettingsSection::General);
+        assert_eq!(app.page, Page::Transforms);
+        assert_eq!(
+            app.feature_options.open_window,
+            Some(crate::ui::FeatureWindow::Rewrite)
+        );
+        app.feature_options.close_all();
 
         app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
         let _ = frame(&mut app, vec![]);
@@ -24981,7 +25203,7 @@ mod close_policy_tests {
                         "settings.floating_card" => "Floating card",
                         "settings.reply_delay" => "Hide reply after",
                         "settings.mcp_test" => "Test MCP Handshake",
-                        "settings.calls" => "Detect active video calls",
+                        "settings.calls" => "Call Auto-Detect",
                         "settings.updates" => "Check for updates",
                         "settings.update_library" => "Update library",
                         "settings.theme_deck" => "Color scheme",
@@ -25016,7 +25238,7 @@ mod close_policy_tests {
         let latest = crate::release_notes::current();
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
-            ["settings.theme_deck", "settings.dictation_keys", "settings.updates"]);
+            ["home.options", "settings.local_ai", "settings.header"]);
         let v1221 = crate::tour::release_tour_steps("1.22.1").unwrap();
         assert_eq!(v1221.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.updates", "insights.history"]);
@@ -25225,7 +25447,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.updates")));
+            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.header")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -25441,12 +25663,11 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::Appearance);
+        assert_eq!(app.page, super::Page::Dictate);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "settings.theme_deck"
+            "home.options"
         );
 
         // The release walkthrough instruction card must
@@ -25522,15 +25743,15 @@ mod close_policy_tests {
             "spotlight scrim (idx {scrim_i}) must paint BEFORE walkthrough instruction card (idx {title_i})"
         );
 
-        assert!(app.tour_registry.rect_of("settings.theme_deck").is_some());
+        assert!(app.tour_registry.rect_of("home.options").is_some());
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::VoiceAi);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.local_ai");
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.settings_ui.section, super::SettingsSection::General);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.dictation_keys");
-        app.handle_actions(&ctx, vec![UiAction::TourNext]);
-        assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::System);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.updates");
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.header");
 
         let library = app.tour_state.start_release_tour("1.20.2").unwrap();
         app.apply_tour_nav(library);
@@ -29045,24 +29266,29 @@ mod close_policy_tests {
             "Compact zoom-down must re-clamp width back to 480: {down_cmds:?}"
         );
 
-        // Prompt Lab local model dropdown adapts to active Built-in Local AI.
+        // Prompt Lab local model dropdown adapts to active Built-in Local AI inside Prompt Lab > Options.
         app.settings.local_ai_backend = crate::storage::LocalAiBackend::BuiltIn;
         app.settings.prompt_engine = crate::storage::PromptProvider::Local;
         app.settings.engine_local_model.clear();
-        app.settings_ui.section = crate::ui::SettingsSection::PromptLab;
-        let lab_out = ctx.run(
-            RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::pos2(0.0, 0.0),
-                    egui::vec2(960.0, 720.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                let p = app.settings.theme.palette();
-                let _ = app.render_shell(ctx, &p);
-            },
-        );
+        app.page = super::Page::Lab;
+        app.feature_options.open_window = Some(crate::ui::FeatureWindow::PromptLab);
+        app.feature_options.lab_tab = crate::ui::LabOptionsTab::AiCloud;
+        let mut lab_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            lab_out = ctx.run(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(960.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let p = app.settings.theme.palette();
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+        }
         let lab_text: String = lab_out
             .shapes
             .iter()
@@ -29073,8 +29299,8 @@ mod close_policy_tests {
             .collect::<Vec<_>>()
             .join(" | ");
         assert!(
-            lab_text.contains("Use active Built-in local AI"),
-            "Prompt Lab dropdown must reflect active Built-in local AI: {lab_text}"
+            lab_text.contains("Active Built-in AI"),
+            "Prompt Lab Options dropdown must reflect active Built-in AI: {lab_text}"
         );
 
         remove_test_profile(&path);
@@ -29934,13 +30160,13 @@ mod close_policy_tests {
             out
         };
 
-        // 1. Desktop Settings section tabs expose named SelectableLabel nodes in AccessKit.
+        // 1. Desktop App Preferences tabs expose named SelectableLabel nodes in AccessKit.
         let out = run_shell(&mut app, vec2(1140.0, 860.0), vec![]);
         let upd = out.platform_output.accesskit_update.expect("settings accesskit update");
-        for tab_name in ["General", "Voice & AI", "Appearance", "Prompt Lab", "System", "Integrations"] {
+        for tab_name in ["Look & Mode", "Shortcuts & Engines", "System & Connections"] {
             assert!(
                 upd.nodes.iter().any(|(_, n)| n.label() == Some(tab_name)),
-                "Desktop Settings tab {tab_name:?} must expose accessible name"
+                "Desktop App Preferences tab {tab_name:?} must expose accessible name"
             );
         }
 

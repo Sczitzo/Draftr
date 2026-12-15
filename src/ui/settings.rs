@@ -51,8 +51,8 @@ fn workbench_two_col(
         });
     });
 }
-const DEFAULT_MIC_LABEL: &str = "Use Windows default microphone";
-const SOUND_PACK_OPTIONS: &[(&str, &str)] = &[
+pub(crate) const DEFAULT_MIC_LABEL: &str = "Use Windows default microphone";
+pub(crate) const SOUND_PACK_OPTIONS: &[(&str, &str)] = &[
     ("default", "Default"),
     ("soft", "Soft"),
     ("crisp", "Crisp"),
@@ -620,7 +620,7 @@ fn close_active_drilldown(
     }
 }
 
-fn clear_drilldown_temp_state(ctx: &egui::Context, clear_voice: bool, clear_assistant: bool) {
+pub(crate) fn clear_drilldown_temp_state(ctx: &egui::Context, clear_voice: bool, clear_assistant: bool) {
     ctx.data_mut(|d| {
         if clear_voice {
             d.insert_temp(Id::new("voice_modal_prev_kind"), 0u8);
@@ -1069,6 +1069,7 @@ fn render_search_jump_results(
 }
 
 /// Render the Power Workbench Settings screen with border-inline titled cards.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_settings(
     ui: &mut Ui,
     p: &Palette,
@@ -1619,7 +1620,7 @@ fn render_integrations(
     }
 }
 
-fn render_integrations_mcp_card(
+pub(crate) fn render_integrations_mcp_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -1837,7 +1838,7 @@ fn render_integrations_mcp_card(
     view.tour_registry.track("settings.integrations", &scope.response);
 }
 
-fn render_integrations_cli_card(
+pub(crate) fn render_integrations_cli_card(
     ui: &mut Ui,
     p: &Palette,
     state: &SettingsUiState,
@@ -1942,7 +1943,7 @@ fn render_integrations_cli_card(
     });
 }
 
-fn render_integrations_deeplink_card(
+pub(crate) fn render_integrations_deeplink_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -2358,7 +2359,7 @@ fn setting_row_inner(
     }
 }
 
-fn setting_row(
+pub(crate) fn setting_row(
     ui: &mut Ui,
     p: &Palette,
     title: &str,
@@ -2380,7 +2381,7 @@ fn setting_status_row(
     setting_row_inner(ui, p, title, Some(status), help, control);
 }
 
-fn setting_toggle_row(
+pub(crate) fn setting_toggle_row(
     ui: &mut Ui,
     p: &Palette,
     title: &str,
@@ -2627,7 +2628,7 @@ fn render_desktop_breadcrumb(
     back_clicked
 }
 
-fn render_screen_assistant_summary_card(
+pub(crate) fn render_screen_assistant_summary_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -2676,13 +2677,18 @@ fn render_screen_assistant_summary_card(
     maybe_highlight_search_target(ui, p, state, "screen_assistant.tts", sc.response.rect);
 }
 
-fn render_general(
+/// Shared Screen Assistant drilldown handler used by both `SlimPrefsTab::ShortcutsEngines` and
+/// legacy `render_general`, keeping `Esc` focus-return and AccessKit parity in one place.
+/// Returns `true` when the full-tab Screen Assistant drilldown rendered and took over the body.
+pub(crate) fn render_screen_assistant_drilldown(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
     state: &mut SettingsUiState,
+    parent_label: &str,
+    show_compact_breadcrumb: bool,
     actions: &mut Vec<UiAction>,
-) {
+) -> bool {
     let avail_w = ui.available_width();
     let was_open_key = Id::new("screen_assistant_was_open");
     let focus_pending_key = Id::new("screen_assistant_focus_pending");
@@ -2714,26 +2720,26 @@ fn render_general(
         }
         if esc_closed {
             close_active_drilldown(ui.ctx(), state, actions);
-            return;
+            return true;
         }
-        if !compact
+        if (show_compact_breadcrumb || !compact)
             && render_desktop_breadcrumb(
                 ui,
                 p,
-                "General",
+                parent_label,
                 "Screen Assistant",
                 Some(crate::ui::SCREEN_ASSISTANT_BACK_BTN_ID),
                 request_back_focus,
             )
         {
             close_active_drilldown(ui.ctx(), state, actions);
-            return;
+            return true;
         }
         let sa_scope = ui.scope(|ui| {
             render_general_screen_assistant_card(ui, p, view, state, actions);
         });
         maybe_highlight_search_target(ui, p, state, "screen_assistant.tts", sa_scope.response.rect);
-        return;
+        return true;
     }
 
     let was_open = ui.ctx().data(|d| d.get_temp::<bool>(was_open_key).unwrap_or(false));
@@ -2750,6 +2756,20 @@ fn render_general(
         if let Some(id) = opener {
             restore_settings_focus(ui.ctx(), state, id);
         }
+    }
+    false
+}
+
+fn render_general(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let avail_w = ui.available_width();
+    if render_screen_assistant_drilldown(ui, p, view, state, "General", false, actions) {
+        return;
     }
 
     if avail_w >= WORKBENCH_TWO_COL_MIN_W {
@@ -2808,7 +2828,7 @@ pub(crate) fn secondary_hotkey_conflict_label(
     }
 }
 
-fn render_secondary_hotkey_combo(
+pub(crate) fn render_secondary_hotkey_combo(
     ui: &mut Ui,
     id_salt: &str,
     mut current: Option<Hotkey>,
@@ -4679,7 +4699,7 @@ pub(super) struct ActiveAiSummary {
     ollama_offline_warning: bool,
 }
 
-fn resolved_builtin_model_id<'a>(view: &'a UiView<'_>) -> &'a str {
+pub(crate) fn resolved_builtin_model_id<'a>(view: &'a UiView<'_>) -> &'a str {
     // Never silently switch to another Built-in model when settings.local_ai_model_id is missing.
     view.settings.local_ai_model_id.trim()
 }
@@ -4810,7 +4830,7 @@ pub(super) fn resolve_active_ai_summary(view: &UiView<'_>) -> ActiveAiSummary {
     }
 }
 
-fn active_speech_short_label(view: &UiView<'_>) -> &'static str {
+pub(crate) fn active_speech_short_label(view: &UiView<'_>) -> &'static str {
     models::find_speech_entry(&view.model_status.active_speech_id).map_or("Parakeet 0.6B", |e| {
         if e.id == PARAKEET_ID {
             "Parakeet 0.6B"
@@ -4820,7 +4840,7 @@ fn active_speech_short_label(view: &UiView<'_>) -> &'static str {
     })
 }
 
-fn pill_toggle_btn(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> egui::Response {
+pub(crate) fn pill_toggle_btn(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> egui::Response {
     let btn = egui::Button::new(
         RichText::new(label)
             .size(12.0)
@@ -5322,7 +5342,7 @@ fn render_writing_settings(
     view.tour_registry.track_rect(target, ui, rect);
 }
 
-fn render_voice_ai(
+pub(crate) fn render_voice_ai(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -7305,7 +7325,7 @@ fn next_shuffled_theme(current: ThemeId, pool: &[ThemeId], seed: usize) -> Theme
     }
 }
 
-fn render_appearance(
+pub(crate) fn render_appearance(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -8496,7 +8516,7 @@ fn render_cloud_model_selector(
     }
 }
 
-fn render_prompt_lab_cloud_card(
+pub(crate) fn render_prompt_lab_cloud_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -8818,7 +8838,7 @@ fn render_system(
     maybe_highlight_search_target(ui, p, state, "system.main", sc.response.rect);
 }
 
-fn render_system_updates_card(
+pub(crate) fn render_system_updates_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -8980,7 +9000,7 @@ fn render_system_updates_card(
     });
 }
 
-fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
+pub(crate) fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
     let card = ui.scope(|ui| widgets::frame_titled(ui, p, "Keyboard shortcuts", None, false, |ui| {
         let dictation_key = if view.hotkey_display.is_empty() {
             "Right Ctrl"
@@ -9045,7 +9065,7 @@ fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>) {
 }
 
 #[cfg(windows)]
-fn render_codex_live_setup(
+pub(crate) fn render_codex_live_setup(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -9098,7 +9118,7 @@ fn render_codex_live_setup(
     }
 }
 
-fn render_system_maintenance_card(
+pub(crate) fn render_system_maintenance_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
@@ -9200,7 +9220,7 @@ fn render_system_maintenance_card(
     });
 }
 
-fn render_system_diagnostics_card(
+pub(crate) fn render_system_diagnostics_card(
     ui: &mut Ui,
     p: &Palette,
     dictation_only: bool,

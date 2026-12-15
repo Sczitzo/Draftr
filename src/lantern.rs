@@ -36,6 +36,9 @@ pub enum Action {
     StopSpeech,
     AssistantSettings,
     SetLanternDodge(bool),
+    SetQuietMode(bool),
+    SetSounds(bool),
+    StepLanternStyle(isize),
     Dismiss,
 }
 
@@ -260,6 +263,9 @@ pub struct State {
     demo_mode: bool,
     polishing: bool,
     clean_stream: String,
+    rich_gear: bool,
+    quiet_mode: bool,
+    sounds: bool,
     #[cfg(windows)]
     applied_capture_exclusion: Option<bool>,
     #[cfg(windows)]
@@ -303,6 +309,13 @@ impl State {
     /// Returns true while the desktop cursor is positioned inside the floating Lantern window.
     pub fn is_hovered(&self) -> bool {
         self.hovered
+    }
+
+    /// Configures Lantern gear controls (`Classic dodge`, `Quiet mode`, `Sounds`, `Style`).
+    pub fn set_rich_gear(&mut self, enabled: bool, quiet_mode: bool, sounds: bool) {
+        self.rich_gear = enabled;
+        self.quiet_mode = quiet_mode;
+        self.sounds = sounds;
     }
 
     /// Toggles `WDA_EXCLUDEFROMCAPTURE` on the Lantern window (bypassed automatically in demo/screenshot mode).
@@ -443,7 +456,7 @@ impl State {
         let title = self.window_title();
         let work = work_area_size(ctx, anchor);
         let size = if let Some(edge) = &self.recording_card {
-            edge.size(work)
+            edge.size_for(work, self.rich_gear)
         } else {
             self.size(ctx, work, card)
         };

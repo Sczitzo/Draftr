@@ -8,6 +8,7 @@
 //! - `settings`: Direction A filterable split-pane Settings + interactive Hotkey Picker modal
 
 pub mod dictate_lab;
+pub mod feature_options;
 pub mod help;
 pub mod insights_view;
 pub mod meetings_history;
@@ -42,6 +43,10 @@ use crate::transforms::TransformStore;
 use crate::vibe_code::VibeIndexStats;
 use crate::voice_profile::{VoiceProfile, VoiceProfileCache};
 use std::collections::{HashSet, VecDeque};
+
+pub use feature_options::{FeatureOptionsUiState, FeatureWindow, HomeOptionsTab, LabOptionsTab};
+#[cfg(test)]
+pub use feature_options::SlimPrefsTab;
 
 /// Shared egui widget IDs for multiline editors across Wave 4 screens so global shortcuts
 /// (`Ctrl+B`, `Ctrl+K`, `Ctrl+Enter`, `Ctrl+1..9`) and in-app dictation routing stay guarded.
@@ -1091,6 +1096,8 @@ pub struct UiView<'a> {
     pub mic_quiz: &'a MicQuizState,
     pub stacked_in_flight: usize,
     pub deeplink_os_registered: bool,
+    pub feature_options_open: Option<FeatureWindow>,
+    pub engine_popover_open: Option<FeatureWindow>,
 }
 
 /// Convenience holder for unit tests constructing `UiView` snapshots.
@@ -1247,6 +1254,8 @@ pub(crate) fn make_test_view<'a>(page: Page, settings: &'a Settings) -> UiView<'
         mic_quiz: &stores.mic_quiz,
         stacked_in_flight: 0,
         deeplink_os_registered: false,
+        feature_options_open: None,
+        engine_popover_open: None,
     }
 }
 
@@ -1803,6 +1812,24 @@ pub enum UiAction {
     HotkeyModalApply(String),
     HotkeyModalClear,
     HotkeyModalCancel,
+
+    // Per-window Feature Options & Shared Engine Quick-Switcher
+    OpenFeatureOptions {
+        window: FeatureWindow,
+        home_tab: Option<HomeOptionsTab>,
+        highlight: Option<&'static str>,
+    },
+    CloseFeatureOptions,
+    ToggleEnginePopover(FeatureWindow),
+    CloseEnginePopover,
+    SetRewriteAiModelOverride(Option<String>),
+    SetMeetingsAiModelOverride(Option<String>),
+    StepLanternStyle(isize),
+    JumpToFeatureSetting {
+        window: FeatureWindow,
+        home_tab: Option<HomeOptionsTab>,
+        highlight: &'static str,
+    },
 }
 
 pub(crate) fn assistant_capture_disclosure(live: bool) -> &'static str {

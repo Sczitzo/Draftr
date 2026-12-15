@@ -73,6 +73,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.24.0",
+        date: "December 2026",
+        summary: "Zero-scroll per-window Options (Ctrl+,), quick Mic & AI switchers with per-window AI pins, and a calmer 3-tab App Preferences hub.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Zero-scroll per-window Options (Ctrl+,)",
+                detail: "Every feature window now owns a compact, zero-scroll Options inspector for its own settings — Capture, Tone, Lantern, Command Mode, Prompt Lab, Call Auto-Detect, Dictionary, and Insights.",
+            },
+            ReleaseHighlight {
+                title: "Quick Mic & AI switchers + richer Lantern gear",
+                detail: "Switch shared microphones or local AI models in place on Home, Rewrite, and Meetings, pin separate models for Rewrite or Meetings (0 MB idle GPU), and toggle Quiet or Sounds from Lantern's gear.",
+            },
+            ReleaseHighlight {
+                title: "Slim 3-tab App Preferences & cross-window jumper",
+                detail: "Settings is now 3 calm tabs (Look & Mode, Shortcuts & Engines, System & Connections) with a unified 4-hotkey conflict map and cross-window Find any setting search.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.23.1",
         date: "December 2026",
         summary: "Sub-second Built-in Qwen3-4B Clean Dictation (~503 ms warm), day-part & quantity self-corrections, and the Mycelium & Fractals Prism Trip sketchbook.",
@@ -800,13 +819,28 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.24.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsCompactHeaderAndSearch,
+            cta_label: "Show Options",
+            target: HighlightTarget::Feature("home.options"),
+        },
+        ("1.24.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsInPageDrillDowns,
+            cta_label: "Show AI models",
+            target: HighlightTarget::Feature("settings.local_ai"),
+        },
+        ("1.24.0", 2) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsCompactHeaderAndSearch,
+            cta_label: "Show App Preferences",
+            target: HighlightTarget::Feature("settings.header"),
+        },
         ("1.20.2", 1) => HighlightSpotlight {
             visual: HighlightVisual::UpdateLibrary,
             cta_label: "Show library button",

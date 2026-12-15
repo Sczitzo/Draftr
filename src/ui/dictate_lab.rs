@@ -1063,6 +1063,14 @@ fn render_home_utility_rail(
             render_left_rail_btns(ui, actions);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                crate::ui::feature_options::render_feature_options_trigger(
+                    ui,
+                    p,
+                    view,
+                    crate::ui::FeatureWindow::Home,
+                    false,
+                    actions,
+                );
                 render_audio_rail_toggle(ui, p, view, dictate_ui, audio_open, actions);
                 render_voice_rail_toggle(ui, p, view, dictate_ui, voice_open);
             });
@@ -1073,8 +1081,30 @@ fn render_home_utility_rail(
             render_left_rail_btns(ui, actions);
             render_voice_rail_toggle(ui, p, view, dictate_ui, voice_open);
             render_audio_rail_toggle(ui, p, view, dictate_ui, audio_open, actions);
+            crate::ui::feature_options::render_feature_options_trigger(
+                ui,
+                p,
+                view,
+                crate::ui::FeatureWindow::Home,
+                false,
+                actions,
+            );
         });
     }
+
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        crate::ui::feature_options::render_engine_quick_chips(
+            ui,
+            p,
+            view,
+            crate::ui::FeatureWindow::Home,
+            true,
+            true,
+            actions,
+        );
+    });
 
     if show_ask_screen {
         ui.label(RichText::new(format!("Ask screen - {}", screen_capture_notice(view))).size(11.5).color(p.muted));
@@ -1827,8 +1857,12 @@ pub fn render_dictate(
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    if widgets::secondary_btn(ui, p, "Open General Settings", true).clicked() {
-                        actions.push(UiAction::OpenSettingsSection(SettingsSection::General));
+                    if widgets::secondary_btn(ui, p, "Capture Options", true).clicked() {
+                        actions.push(UiAction::OpenFeatureOptions {
+                            window: crate::ui::FeatureWindow::Home,
+                            home_tab: Some(crate::ui::HomeOptionsTab::Capture),
+                            highlight: Some("home.capture"),
+                        });
                     }
                     if widgets::secondary_btn(ui, p, "Calibrate mic", true).clicked() {
                         actions.push(UiAction::MicQuizOpen);
@@ -4155,6 +4189,14 @@ fn render_lab_header_controls_rtl(
 
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
+        crate::ui::feature_options::render_feature_options_trigger(
+            ui,
+            p,
+            view,
+            crate::ui::FeatureWindow::PromptLab,
+            false,
+            actions,
+        );
         if widgets::secondary_btn(ui, p, "New draft", can_new_draft)
             .on_disabled_hover_text(if busy {
                 "Wait for the active pass to finish"
@@ -4577,12 +4619,16 @@ fn render_models_popover(
         let two_col_models = avail_w >= 580.0;
 
         let click_more = |ui: &mut Ui, state: &mut LabUiState, actions: &mut Vec<UiAction>| {
-            if widgets::secondary_btn(ui, p, "More settings…", true)
-                .on_hover_text("Open API keys and advanced Prompt Lab settings")
+            if widgets::secondary_btn(ui, p, "Prompt Lab Options...", true)
+                .on_hover_text("Open paid cloud toggle, API keys, and @file Vibe Coding settings")
                 .clicked()
             {
                 state.show_models_popover = false;
-                actions.push(UiAction::OpenSettingsSection(SettingsSection::PromptLab));
+                actions.push(UiAction::OpenFeatureOptions {
+                    window: crate::ui::FeatureWindow::PromptLab,
+                    home_tab: None,
+                    highlight: Some("lab.cloud"),
+                });
             }
         };
         let click_close = |ui: &mut Ui, state: &mut LabUiState| {
@@ -8985,6 +9031,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         state.status_note = "Pass kept v2 — rewrite scored lower (7.5 vs 8/10).".into();
@@ -9121,6 +9169,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
         let long_draft = (1..=18)
             .map(|i| format!("Line {i}: keep this detailed coding requirement intact in the draft."))
@@ -9352,6 +9402,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         let mut state = LabUiState {
@@ -9520,6 +9572,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         // 1. Right-click drag across the draft text highlights and opens floating_annotation on release.
@@ -9792,6 +9846,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
         let mut assessment = sample_assessment(Some(8.5));
         assessment.gaps = vec![
@@ -10094,6 +10150,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
         let mut dictate_ui = DictateUiState::default();
         let mut show_how = false;
@@ -10299,6 +10357,8 @@ mod tests {
                 mic_quiz: &crate::ui::test_stores().mic_quiz,
                 stacked_in_flight: 0,
                 deeplink_os_registered: false,
+                feature_options_open: None,
+                engine_popover_open: None,
             };
             let mut dictate_ui = DictateUiState::default();
             let mut show_how = false;
@@ -10428,6 +10488,8 @@ mod tests {
                 mic_quiz: &crate::ui::test_stores().mic_quiz,
                 stacked_in_flight: 0,
                 deeplink_os_registered: false,
+                feature_options_open: None,
+                engine_popover_open: None,
             }
         };
 
@@ -10748,6 +10810,8 @@ mod tests {
                 mic_quiz: quiz,
                 stacked_in_flight: 0,
                 deeplink_os_registered: false,
+                feature_options_open: None,
+                engine_popover_open: None,
             };
             let mut actions = Vec::new();
             let raw = egui::RawInput {
@@ -10879,6 +10943,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         // Home anchors (both wide and Compact, drawers closed and open)
@@ -11086,6 +11152,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         for (width, height) in [(920.0_f32, 720.0_f32), (480.0_f32, 760.0_f32)] {
@@ -11427,6 +11495,8 @@ mod tests {
                     mic_quiz: &crate::ui::test_stores().mic_quiz,
                     stacked_in_flight: 0,
                     deeplink_os_registered: false,
+                    feature_options_open: None,
+                    engine_popover_open: None,
                 }
             }
         }
@@ -11590,9 +11660,9 @@ mod tests {
             .expect("Coding segment painted rect");
         let more_pos = texts
             .iter()
-            .find(|(t, _)| t == "More settings…")
+            .find(|(t, _)| t == "Prompt Lab Options...")
             .map(|(_, r)| r.center())
-            .expect("More settings… painted rect");
+            .expect("Prompt Lab Options... painted rect");
 
         actions.clear();
         for pressed in [true, false] {
@@ -11675,12 +11745,16 @@ mod tests {
                 },
             );
         }
-        assert!(!state.show_models_popover, "More settings… must close popover");
+        assert!(!state.show_models_popover, "Prompt Lab Options... must close popover");
         assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, UiAction::OpenSettingsSection(SettingsSection::PromptLab))),
-            "Clicking More settings… must emit OpenSettingsSection(PromptLab), got {actions:?}"
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::OpenFeatureOptions {
+                    window: crate::ui::FeatureWindow::PromptLab,
+                    ..
+                }
+            )),
+            "Clicking Prompt Lab Options... must emit OpenFeatureOptions(PromptLab), got {actions:?}"
         );
 
         // 3. Non-vacuous header clamping test at both Compact (480 px) and Sidebar single-row (556 px).
@@ -12273,6 +12347,8 @@ mod tests {
                     mic_quiz: &crate::ui::test_stores().mic_quiz,
                     stacked_in_flight: 0,
                     deeplink_os_registered: false,
+                    feature_options_open: None,
+                    engine_popover_open: None,
                 }
             };
         }
@@ -12624,6 +12700,8 @@ mod tests {
                 mic_quiz: &crate::ui::test_stores().mic_quiz,
                 stacked_in_flight: 0,
                 deeplink_os_registered: false,
+                feature_options_open: None,
+                engine_popover_open: None,
             }
         }
 
@@ -12964,6 +13042,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         for width in [960.0_f32, 480.0_f32] {
@@ -13342,6 +13422,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
         let mut state = LabUiState {
             show_models_popover: true,

@@ -685,6 +685,29 @@ fn render_meetings_top_bar(
                         }
                     }
                 }
+
+                crate::ui::feature_options::render_feature_options_trigger(
+                    ui,
+                    p,
+                    view,
+                    crate::ui::FeatureWindow::Meetings,
+                    false,
+                    actions,
+                );
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                crate::ui::feature_options::render_engine_quick_chips(
+                    ui,
+                    p,
+                    view,
+                    crate::ui::FeatureWindow::Meetings,
+                    true,
+                    true,
+                    actions,
+                );
             });
 
             let status = state.status_text.trim();
@@ -4007,13 +4030,15 @@ fn render_history_entry_card(
                                     }
                                     if !view.settings.dictation_only {
                                         ui.separator();
-                                        if ui.selectable_label(false, "Manage in Voice & AI").clicked()
+                                        if ui
+                                            .selectable_label(false, "Manage app tones in Insights...")
+                                            .clicked()
                                         {
-                                            actions.push(UiAction::OpenStyleCategory(
-                                                crate::style_profile::StyleCategory::from_app(
-                                                    app, None,
-                                                ),
-                                            ));
+                                            actions.push(UiAction::OpenFeatureOptions {
+                                                window: crate::ui::FeatureWindow::Insights,
+                                                home_tab: None,
+                                                highlight: Some("insights.history"),
+                                            });
                                         }
                                     }
                                 })
@@ -4803,6 +4828,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
         let mut actions = Vec::new();
         let raw_input = egui::RawInput {
@@ -5082,6 +5109,8 @@ mod tests {
             mic_quiz: &crate::ui::test_stores().mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
         let mut hstate = HistoryUiState::default();
         let mut actions = Vec::new();
@@ -5206,11 +5235,11 @@ mod tests {
         );
         let manage_pos = popup_texts
             .iter()
-            .find(|(t, _)| t == "Manage in Voice & AI")
+            .find(|(t, _)| t == "Manage app tones in Insights...")
             .map(|(_, r)| r.center())
             .unwrap_or_else(|| {
                 panic!(
-                    "History tone menu must show 'Manage in Voice & AI' when !dictation_only; texts={:?}",
+                    "History tone menu must show 'Manage app tones in Insights...' when !dictation_only; texts={:?}",
                     popup_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
                 )
             });
@@ -5242,12 +5271,15 @@ mod tests {
         assert!(
             actions.iter().any(|a| matches!(
                 a,
-                UiAction::OpenStyleCategory(crate::style_profile::StyleCategory::PersonalMessages)
+                UiAction::OpenFeatureOptions {
+                    window: crate::ui::FeatureWindow::Insights,
+                    ..
+                }
             )),
-            "Clicking Manage in Voice & AI must emit OpenStyleCategory(PersonalMessages), got {actions:?}"
+            "Clicking Manage app tones in Insights... must emit OpenFeatureOptions(Insights), got {actions:?}"
         );
 
-        // When dictation_only == true, reopen popup and verify "Manage in Voice & AI" is hidden.
+        // When dictation_only == true, reopen popup and verify "Manage app tones in Insights..." is hidden.
         let click_pos = text_rect.center();
         let mut dict_only_settings = settings.clone();
         dict_only_settings.dictation_only = true;
@@ -5301,8 +5333,8 @@ mod tests {
         assert!(
             !dict_popup_texts
                 .iter()
-                .any(|(t, _)| t == "Manage in Voice & AI"),
-            "Manage in Voice & AI must be hidden when dictation_only == true"
+                .any(|(t, _)| t == "Manage app tones in Insights..."),
+            "Manage app tones in Insights... must be hidden when dictation_only == true"
         );
     }
 
@@ -5552,6 +5584,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         let mut state = MeetingUiState {
@@ -5721,6 +5755,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         let mut state = MeetingUiState {
@@ -5886,6 +5922,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
         let mut state = HistoryUiState {
             grouping: HistoryGrouping::App,
@@ -6149,6 +6187,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         let mut state = MeetingUiState {
@@ -6430,6 +6470,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0));
@@ -6673,6 +6715,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         let ctx = test_ctx_with_fonts();

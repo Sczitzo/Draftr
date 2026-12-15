@@ -328,10 +328,10 @@ pub const RELEASE_1_16_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1160-calls",
         target_id: "settings.calls",
-        page: Page::Settings,
-        settings_section: Some(SettingsSection::Integrations),
+        page: Page::Meetings,
+        settings_section: None,
         title: "Choose whether to detect calls",
-        body: "Use Detect active video calls to control whether Draftr offers to take notes when a call starts.",
+        body: "Use Call Auto-Detect in Meetings Options to control whether Draftr offers to take notes when a call starts.",
         sample_action: None,
     },
 ];
@@ -401,6 +401,36 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
         settings_section: None,
         title: "Find a recovered draft",
         body: "Open the three-dot menu. Recovery appears only when there is a rescued draft. Choose Load into draft to bring it back.",
+        sample_action: None,
+    },
+];
+
+const RELEASE_1_24_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1240-options",
+        target_id: "home.options",
+        page: Page::Dictate,
+        settings_section: None,
+        title: "Open per-window Options",
+        body: "Click Options (or press Ctrl+,) in any window to adjust Capture, Style, Lantern, Command Mode, Prompt Lab, Call Auto-Detect, or Dictionary without scrolling.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1240-ai-engines",
+        target_id: "settings.local_ai",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::VoiceAi),
+        title: "Quick Mic & AI switchers + per-window pins",
+        body: "Manage shared Built-in Local AI models here, or click Mic / AI chips on Home, Rewrite, and Meetings to switch in place or pin a separate model per window.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1240-app-prefs",
+        target_id: "settings.header",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::General),
+        title: "Slim 3-tab App Preferences & jumper",
+        body: "Settings is now 3 calm tabs with a unified 4-hotkey conflict map. Type in Find any setting to jump straight to any window's Options.",
         sample_action: None,
     },
 ];
@@ -544,17 +574,17 @@ const RELEASE_1_20_1_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1201-floating-card",
         target_id: "settings.floating_card",
-        page: Page::Settings,
-        settings_section: Some(SettingsSection::General),
+        page: Page::Dictate,
+        settings_section: None,
         title: "Move the compact Lantern",
-        body: "Turn on Floating card. While recording, drag the six dots to move the Lantern. Live words appear in supported text boxes.",
+        body: "Turn on Floating card in Home Options > Lantern. While recording, drag the six dots to move the Lantern. Live words appear in supported text boxes.",
         sample_action: None,
     },
     TourStep {
         id: "v1201-classic-dodge",
         target_id: "settings.lantern_dodge",
-        page: Page::Settings,
-        settings_section: Some(SettingsSection::General),
+        page: Page::Dictate,
+        settings_section: None,
         title: "Choose how the Lantern moves",
         body: "Leave Classic dodge off for drag only. Turn it on to let the Lantern move aside and return. The gear on the Lantern has the same switch.",
         sample_action: None,
@@ -565,10 +595,10 @@ const RELEASE_1_20_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1200-floating-card",
         target_id: "settings.floating_card",
-        page: Page::Settings,
-        settings_section: Some(SettingsSection::General),
+        page: Page::Dictate,
+        settings_section: None,
         title: "Show the Lantern while recording",
-        body: "Turn on Floating card. Drag the six dots to move the Lantern. Turn on Classic dodge from its gear if you want it to move aside and return.",
+        body: "Turn on Floating card in Home Options > Lantern. Drag the six dots to move the Lantern. Turn on Classic dodge from its gear if you want it to move aside and return.",
         sample_action: None,
     },
     TourStep {
@@ -585,10 +615,10 @@ const RELEASE_1_20_0_TOUR_STEPS: &[TourStep] = &[
 const RELEASE_1_19_1_TOUR_STEPS: &[TourStep] = &[TourStep {
     id: "v1191-lantern",
     target_id: "settings.floating_card",
-    page: Page::Settings,
-    settings_section: Some(SettingsSection::General),
+    page: Page::Dictate,
+    settings_section: None,
     title: "Try the red Lantern",
-    body: "Turn on Floating card to see the red Lantern during dictation. Drag the six dots to move it or open the gear to change how it moves.",
+    body: "Turn on Floating card in Home Options > Lantern to see the red Lantern during dictation. Drag the six dots to move it or open the gear to change how it moves.",
     sample_action: None,
 }];
 
@@ -616,6 +646,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.24.0" => Some(RELEASE_1_24_0_TOUR_STEPS),
         "1.23.1" => Some(RELEASE_1_23_1_TOUR_STEPS),
         "1.23.0" => Some(RELEASE_1_23_0_TOUR_STEPS),
         "1.22.1" => Some(RELEASE_1_22_1_TOUR_STEPS),
@@ -771,6 +802,13 @@ impl TourState {
                 None,
                 "Project context",
                 "Attach a local folder so Prompt Lab can ground edits in your real files.",
+            ),
+            "home.options" => (
+                Some("home.options"),
+                Some(Page::Dictate),
+                None,
+                "Per-window Options",
+                "Click Options (or press Ctrl+,) in any window to adjust that window's settings in a compact zero-scroll inspector.",
             ),
             "dictate.sandbox" => (
                 Some("dictate.sandbox"),
@@ -1664,7 +1702,8 @@ mod tests {
         assert_eq!(nav3.page, Some(Page::Meetings));
         assert_eq!(nav3.reveal_target, Some("meetings.reader"));
         let nav4 = tour.next().expect("call detection");
-        assert_eq!(nav4.settings_section, Some(SettingsSection::Integrations));
+        assert_eq!(nav4.page, Some(Page::Meetings));
+        assert_eq!(nav4.settings_section, None);
         assert_eq!(nav4.reveal_target, Some("settings.calls"));
 
         assert!(tour.next().is_none());

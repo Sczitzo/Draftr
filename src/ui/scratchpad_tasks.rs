@@ -142,6 +142,15 @@ pub fn render_scratchpad(
         };
         widgets::badge(ui, p, &count_lbl, None);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            crate::ui::feature_options::render_feature_options_trigger(
+                ui,
+                p,
+                view,
+                crate::ui::FeatureWindow::Scratchpad,
+                !wide,
+                actions,
+            );
             let create = widgets::primary_btn(ui, p, "+ New note", true);
             if state.selected_note_id.is_none() || (!wide && !state.compact_editor_open) {
                 view.tour_registry.track("scratchpad.dictate", &create);
@@ -1163,6 +1172,14 @@ pub fn render_tasks(
                 actions.push(UiAction::TasksClearCompleted);
             }
         }
+        crate::ui::feature_options::render_feature_options_trigger(
+            ui,
+            p,
+            view,
+            crate::ui::FeatureWindow::Tasks,
+            false,
+            actions,
+        );
     });
     ui.add_space(8.0);
 
@@ -2021,6 +2038,8 @@ mod tests {
                 mic_quiz: &stores.mic_quiz,
                 stacked_in_flight: 0,
                 deeplink_os_registered: false,
+                feature_options_open: None,
+                engine_popover_open: None,
             };
 
             let _ = ctx.run(
@@ -2371,6 +2390,8 @@ mod tests {
                 mic_quiz: &stores.mic_quiz,
                 stacked_in_flight: 0,
                 deeplink_os_registered: false,
+                feature_options_open: None,
+                engine_popover_open: None,
             };
             ctx.run(
                 egui::RawInput {
@@ -2590,6 +2611,8 @@ mod tests {
                 mic_quiz: &stores.mic_quiz,
                 stacked_in_flight: 0,
                 deeplink_os_registered: false,
+                feature_options_open: None,
+                engine_popover_open: None,
             };
             let out = ctx.run(
                 egui::RawInput {

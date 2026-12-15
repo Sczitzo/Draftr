@@ -4,6 +4,22 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.0] - 2026-12-15
+
+[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates)
+
+### Added
+
+- **Zero-scroll per-window Options (`Ctrl+,`):** Every feature window (`Home`, `Rewrite`, `Prompt Lab`, `Meetings`, `Scratchpad`, `Tasks`, `Dictionary`, and `Insights`) now owns a compact, zero-scroll Options inspector popover sized for both wide desktop and `480×760` Compact viewports (`Home` splits into `Capture`, `Style`, and `Lantern`; `Prompt Lab` splits into `AI & Cloud` and `Coding`).
+- **Quick `Mic` & `AI` switchers + per-window AI pins + richer Lantern gear:** Switch shared microphones or Built-in local AI models directly inside `Home`, `Rewrite`, and `Meetings`, optionally pin a dedicated local Built-in AI model for `Rewrite` or `Meetings` (`0 MB` idle GPU VRAM), and toggle `Classic dodge`, `Quiet mode`, `Sounds`, or cycle `Voice animation` directly from the floating Lantern's gear.
+- **Slim 3-tab App Preferences & cross-window jumper:** Streamlined **Settings** into 3 calm tabs (`Look & Mode`, `Shortcuts & Engines`, `System & Connections`) featuring a unified 4-hotkey conflict map + Microphone picker and a cross-window **Find any setting across Draftr...** search jumper (plus `Ctrl+K` quick-jumps to any window's Options).
+- **Zero-login private comment box in Help & Tour:** Send voluntary notes or bug reports directly from **Help & Tour → Leave a comment** with voice dictation support and automatic secret-token scrubbing.
+
+### Changed
+
+- Hardened local meeting action-item extraction and deduplication across `Qwen 2.5 1.5B` and `Qwen 3 4B` so spoken commitments extract reliably without echoing prompt templates or hallucinating past-status items.
+- Clicking **Auto-learn: ON/OFF** on **Dictionary** now toggles auto-learning directly in place instead of detouring to Settings, and clicking the **Command Mode** chip on **Rewrite** opens **Rewrite options** in place.
+
 ## [1.23.1] - 2026-12-14
 
 [Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) · 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates)

@@ -514,6 +514,10 @@ pub struct Settings {
     pub local_ai_backend: LocalAiBackend,
     #[serde(default = "default_local_ai_model_id")]
     pub local_ai_model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_ai_model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meetings_ai_model_override: Option<String>,
     #[serde(default = "default_local_ai_idle_unload_secs")]
     pub local_ai_idle_unload_secs: u64,
     #[serde(default)]
@@ -571,6 +575,36 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Clone settings with any optional per-window Rewrite AI model override applied.
+    pub fn with_rewrite_ai_override(&self) -> Self {
+        let mut s = self.clone();
+        if let Some(id) = self
+            .rewrite_ai_model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            s.local_ai_backend = LocalAiBackend::BuiltIn;
+            s.local_ai_model_id = id.to_owned();
+        }
+        s
+    }
+
+    /// Clone settings with any optional per-window Meetings AI model override applied.
+    pub fn with_meetings_ai_override(&self) -> Self {
+        let mut s = self.clone();
+        if let Some(id) = self
+            .meetings_ai_model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            s.local_ai_backend = LocalAiBackend::BuiltIn;
+            s.local_ai_model_id = id.to_owned();
+        }
+        s
+    }
+
     /// Effective dictation destination, forcing `LastApp` in Dictation Only mode.
     pub fn effective_destination(&self) -> Destination {
         if self.dictation_only {
@@ -832,6 +866,8 @@ impl Default for Settings {
             sidebar_collapsed: false,
             local_ai_backend: LocalAiBackend::Auto,
             local_ai_model_id: default_local_ai_model_id(),
+            rewrite_ai_model_override: None,
+            meetings_ai_model_override: None,
             local_ai_idle_unload_secs: default_local_ai_idle_unload_secs(),
             exclude_from_capture: false,
             call_auto_detect: true,

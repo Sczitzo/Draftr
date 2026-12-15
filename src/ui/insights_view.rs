@@ -88,24 +88,38 @@ pub fn render_insights(
             widgets::page_title(ui, p, "Insights");
             ui.add_space(4.0);
             render_tab_strip(ui, p, insights_ui, actions, false);
-            if show_export {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if export_png_button(ui, p).clicked() {
-                        actions.push(UiAction::InsightsExportCardPng);
-                    }
-                });
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                crate::ui::feature_options::render_feature_options_trigger(
+                    ui,
+                    p,
+                    view,
+                    crate::ui::FeatureWindow::Insights,
+                    false,
+                    actions,
+                );
+                if show_export && export_png_button(ui, p).clicked() {
+                    actions.push(UiAction::InsightsExportCardPng);
+                }
+            });
         });
     } else {
         ui.horizontal(|ui| {
             widgets::page_title(ui, p, "Insights");
-            if show_export {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if export_png_button(ui, p).clicked() {
-                        actions.push(UiAction::InsightsExportCardPng);
-                    }
-                });
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                crate::ui::feature_options::render_feature_options_trigger(
+                    ui,
+                    p,
+                    view,
+                    crate::ui::FeatureWindow::Insights,
+                    true,
+                    actions,
+                );
+                if show_export && export_png_button(ui, p).clicked() {
+                    actions.push(UiAction::InsightsExportCardPng);
+                }
+            });
         });
         ui.add_space(8.0);
         render_tab_strip(ui, p, insights_ui, actions, true);
@@ -3391,6 +3405,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         let mut insights_ui = InsightsUiState::default();
@@ -3669,6 +3685,8 @@ mod tests {
                 mic_quiz: &stores.mic_quiz,
                 stacked_in_flight: 0,
                 deeplink_os_registered: false,
+                feature_options_open: None,
+                engine_popover_open: None,
             };
             let mut ui_state = InsightsUiState {
                 show_all_kpis: true,
@@ -3813,6 +3831,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
         let mut ui_state = InsightsUiState::default();
         let mut actions = Vec::new();
@@ -4154,6 +4174,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         let ui_state = InsightsUiState {
@@ -4301,6 +4323,8 @@ mod tests {
             mic_quiz: &stores.mic_quiz,
             stacked_in_flight: 0,
             deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
         };
 
         let mut insights_ui = InsightsUiState::default();

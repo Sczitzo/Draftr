@@ -9,7 +9,7 @@ Draftr is a free, open-source app for 64-bit Windows 10 and 11. Hold a key to ty
 
 [Windows download](#windows-download) · [Official website](https://sczitzo.github.io/Draftr/) · [FAQ](https://sczitzo.github.io/Draftr/faq.html) · [About](https://sczitzo.github.io/Draftr/about.html) · [Why Draftr](#why-draftr-is-useful-in-daily-work) · [Query from Your AI (MCP & CLI)](#query-meetings--notes-from-your-ai-agent-cli--mcp) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
-**Current release** [v1.23.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) · **729 MB** download · **819 MB** extracted, including offline English speech recognition
+**Current release** [v1.24.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · **729 MB** download · **819 MB** extracted, including offline English speech recognition
 
 ![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
@@ -58,19 +58,19 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 
 ### Windows download
 
-Download the Windows ZIP from [v1.23.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
+Download the Windows ZIP from [v1.24.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
 
-- **First launch & Windows SmartScreen:** `Draftr.exe` is not code-signed, so Windows SmartScreen will warn you (*"Windows protected your PC"*) on first launch. Verify the `SHA-256` checksum on the [v1.23.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) first, then choose **More info → Run anyway**. Subsequent normal in-app updates (~30 MB) automatically verify `SHA-256` and `Ed25519` cryptographic signatures before replacing binaries.
+- **First launch & Windows SmartScreen:** `Draftr.exe` is not code-signed, so Windows SmartScreen will warn you (*"Windows protected your PC"*) on first launch. Verify the `SHA-256` checksum on the [v1.24.0 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) first, then choose **More info → Run anyway**. Subsequent normal in-app updates (~30 MB) automatically verify `SHA-256` and `Ed25519` cryptographic signatures before replacing binaries.
 
-| Inside the v1.23.1 Windows ZIP | Extracted size |
+| Inside the v1.24.0 Windows ZIP | Extracted size |
 | --- | ---: |
 | English speech model | 731.4 MB |
-| Desktop app (`Draftr.exe`) | 27.2 MB |
+| Desktop app (`Draftr.exe`) | 27.6 MB |
 | Command-line app (`draftr-cli.exe`) | 3.7 MB |
 | Speech runtime, setup files and documentation | 56.8 MB |
-| **Total for all 25 files** | **819.1 MB** |
+| **Total for all 25 files** | **819.5 MB** |
 
-The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~30 MB) and reuse your local English speech model. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1)
+The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~30 MB) and reuse your local English speech model. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0)
 
 #### Portable lifecycle, system tray & shortcuts
 
@@ -154,10 +154,10 @@ Draftr offers free, open-source Windows dictation, local file transcription and 
 
 ### 2. Open-source peer capability comparison (published repository specs, December 2026)
 
-| Capability | **Draftr (`v1.23.1`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
+| Capability | **Draftr (`v1.24.0`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
 | --- | --- | --- | --- | --- |
 | **Platforms** | Windows 10/11 x64 | Windows, macOS, Linux | Windows, macOS, Linux | Windows 10/11 |
-| **Desktop runtime** | 100% Pure Rust (`eframe`/Win32, `27.2 MB` exe) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
+| **Desktop runtime** | 100% Pure Rust (`eframe`/Win32, `27.6 MB` exe) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
 | **Offline speech engines** | Bundled Parakeet 0.6B CPU (`819 MB` extracted) + optional Whisper (`99+` langs) | Local Parakeet & Whisper (downloaded on setup) | Local Whisper & Parakeet + Cloud BYOK | Local Whisper (`~150 MB`) + Deepgram / OpenAI BYOK |
 | **Local AI cleanup & rewrites** | Built-in `llama.cpp` (`Qwen` 1.5B/4B/7B) + Ollama + Cloud BYOK + Command Mode & Prompt Lab | Focused on raw speech-to-text | Local & Cloud BYOK cleanup, assistant & translation | Ollama or Gemini / OpenAI cleanup |
 | **Bot-free meeting notes** | Local mic + system audio, Live Notepad, speaker grouping & Tasks | No | Call detection, dual audio & local/cloud diarization | Dual mic + system audio recorder & AI notes |
@@ -239,7 +239,7 @@ draftr/
 │   └── ui/             # Native egui screens, Prompt Lab, Settings, and 10 WCAG AA-verified themes
 ├── examples/           # 3 self-contained PowerShell CLI & MCP automation examples
 ├── tools/              # Mechanics parity checker (check_mechanics.py) & Windows benchmark harness
-├── docs/images/readme/ # Refreshed v1.23.1 screenshots and animated GIFs
+├── docs/images/readme/ # Refreshed v1.24.0 screenshots and animated GIFs
 ├── assets/             # App icons and bundled Sora-SemiBold brand font
 └── .github/            # CI workflow, PR template, and structured bug/feature issue forms
 ```
@@ -250,7 +250,7 @@ draftr/
 
 [Voice typing & Lantern](#voice-typing--lantern) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Rewrite text](#rewrite-text) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization & Workspace](#personalization-and-workspace) · [CLI & MCP Integrations](#cli--mcp-integrations) · [Themes & Layouts](#themes-and-layouts)
 
-The feature tour includes screenshots from Draftr `v1.23.1` in the **Midnight beacon** theme with sample data. The earlier animated overview GIF, `v1.18.0` MP3 transcription captures, and Apollo 11 Meetings replay retain their original recorded themes.
+The feature tour includes screenshots from Draftr `v1.24.0` in the **Midnight beacon** theme with sample data. The earlier animated overview GIF, `v1.18.0` MP3 transcription captures, and Apollo 11 Meetings replay retain their original recorded themes.
 
 ### Voice typing & Lantern
 
@@ -269,7 +269,7 @@ The compact **Lantern** stays where you put it during recording. Drag the six do
 ![Draftr Home screen recording live provisional dictation in Midnight beacon with the Listening status card and Recording transcript provisional preview.](docs/images/readme/dictation.webp)
 
 <p align="center">
-  <img src="docs/images/readme/lantern.png" alt="Draftr v1.23.1 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="280" />
+  <img src="docs/images/readme/lantern.png" alt="Draftr v1.24.0 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="280" />
 </p>
 
 ### File transcription
@@ -393,7 +393,7 @@ Choose from **10 WCAG AA-verified themes** in **Settings → Appearance** (`Atel
 - **UIPI & elevated windows:** Windows blocks automated pasting into apps running as Administrator unless Draftr matches elevation; blocked text stays safe in **Recovery**.
 - **Local AI setup:** Optional AI Cleanup, Rewrite text, Command Mode, Prompt Lab, and meeting summaries require either the built-in `llama-server` model download, local Ollama, or your own API key. Review AI rewrites before sending.
 - **Meeting audio:** System audio mixes remote participants on one track; verify speaker labels before sharing notes and inform participants when recording.
-- **Zero-telemetry guarantee:** Speech, transcription, recordings, history, drafts, and notes stay in `%APPDATA%\Draftr`. Outbound requests run only when you explicitly configure a cloud provider with environment-variable API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`), download an optional model, check GitHub Releases for updates (verifying `SHA-256` + `Ed25519` signatures before replacing binaries), or explicitly send a voluntary note via **Help & Tour → Leave a comment** *(added on `main` for `v1.23.2`)*.
+- **Zero-telemetry guarantee:** Speech, transcription, recordings, history, drafts, and notes stay in `%APPDATA%\Draftr`. Outbound requests run only when you explicitly configure a cloud provider with environment-variable API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`), download an optional model, check GitHub Releases for updates (verifying `SHA-256` + `Ed25519` signatures before replacing binaries), or explicitly send a voluntary note via **Help & Tour → Leave a comment**.
 
 ---
 

@@ -15,7 +15,7 @@ use crate::ui::scratchpad_tasks::{close_icon_btn, filter_chip, icon_toggle_btn};
 use crate::ui::widgets::{self, Icon};
 pub use crate::ui::DictionarySort;
 use crate::ui::{
-    DictionaryTab, DictionaryUiState, DictionaryUndoRecord, SettingsSection, StyleUiState,
+    DictionaryTab, DictionaryUiState, DictionaryUndoRecord, StyleUiState,
     ToneRuleSource, TransformsUiState, UiAction, UiView, DICT_SEARCH_ID,
     DICT_SNIPPET_EXPANSION_ID, SNIPPET_SEARCH_ID, STYLE_SAMPLE_ID, TONE_COMPARISON_INPUT_ID,
     TRANSFORMS_INPUT_ID,
@@ -274,6 +274,7 @@ pub fn snippet_format_label(fmt: SnippetFormat) -> &'static str {
 // 1. Transforms & Polish Screen
 // ===========================================================================
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rewrite_model_label(
     settings: &crate::storage::Settings,
     builtin_status: &crate::local_llm::LocalLlmStatus,
@@ -934,7 +935,18 @@ pub fn render_dictionary_and_snippets(
     };
 
     if compact {
-        widgets::page_title(ui, p, "Dictionary & snippets");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            widgets::page_title(ui, p, "Dictionary & snippets");
+            crate::ui::feature_options::render_feature_options_trigger(
+                ui,
+                p,
+                view,
+                crate::ui::FeatureWindow::Dictionary,
+                true,
+                actions,
+            );
+        });
         ui.add_space(6.0);
         render_tabs(ui, state);
     } else {
@@ -942,6 +954,15 @@ pub fn render_dictionary_and_snippets(
             ui.spacing_mut().item_spacing.x = 12.0;
             widgets::page_title(ui, p, "Dictionary & snippets");
             render_tabs(ui, state);
+            ui.add_space(4.0);
+            crate::ui::feature_options::render_feature_options_trigger(
+                ui,
+                p,
+                view,
+                crate::ui::FeatureWindow::Dictionary,
+                false,
+                actions,
+            );
         });
     }
 
@@ -964,12 +985,12 @@ pub fn render_dictionary_and_snippets(
             None
         };
         let auto_resp = widgets::clickable_badge(ui, p, auto_lbl, auto_tint)
-            .on_hover_text("Change Auto-learn dictionary edits in Settings -> General");
+            .on_hover_text("Click to toggle Auto-learn dictionary edits in place");
         auto_resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, auto_lbl)
         });
         if auto_resp.clicked() {
-            actions.push(UiAction::OpenSettingsSection(SettingsSection::General));
+            actions.push(UiAction::SetAutoLearnEdits(!view.settings.auto_learn_edits));
         }
     });
     ui.add_space(10.0);
@@ -4386,7 +4407,7 @@ mod tests {
             }
         }
 
-        // Clicking Auto-learn: ON opens Settings -> General.
+        // Clicking Auto-learn: ON toggles Auto-learn edits directly in place.
         let (texts_auto, _) = run_dict(&settings, &empty_dict, &mut state, 900.0, vec![]);
         let auto_pos = texts_auto
             .iter()
@@ -4397,8 +4418,8 @@ mod tests {
         assert!(
             auto_actions
                 .iter()
-                .any(|a| matches!(a, UiAction::OpenSettingsSection(SettingsSection::General))),
-            "Expected OpenSettingsSection(General), got {auto_actions:?}"
+                .any(|a| matches!(a, UiAction::SetAutoLearnEdits(false))),
+            "Expected SetAutoLearnEdits(false), got {auto_actions:?}"
         );
 
         // 2. Populated dictionary + pending suggestion + inline undo banner + inline edit + zero-match Clear filters.
