@@ -1241,9 +1241,18 @@ enum MeetingCmd {
     Cancel,
 }
 
+#[cfg(windows)]
+type LoopbackStream = cpal::Stream;
+
+#[cfg(target_os = "macos")]
+type LoopbackStream = mac_loopback::MacLoopbackStream;
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+type LoopbackStream = cpal::Stream;
+
 struct ActiveMeeting {
     _mic_stream: cpal::Stream,
-    _loopback_stream: Option<cpal::Stream>,
+    _loopback_stream: Option<LoopbackStream>,
 }
 
 /// Captures microphone + Windows WASAPI system-output loopback simultaneously on a dedicated thread,
@@ -1523,13 +1532,942 @@ fn open_loopback_stream(
     Ok((stream, label))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn open_loopback_stream(
+    _host: &cpal::Host,
+    mix: Arc<Mutex<MeetingMixBuffer>>,
+    levels: MeetingLevels,
+) -> Result<(LoopbackStream, String), String> {
+    mac_loopback::open_loopback_stream(mix, levels)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn open_loopback_stream(
     _host: &cpal::Host,
     _mix: Arc<Mutex<MeetingMixBuffer>>,
     _levels: MeetingLevels,
-) -> Result<(cpal::Stream, String), String> {
-    Err("System audio loopback on macOS is coming in Checkpoint 3 (mic recording works now).".into())
+) -> Result<(LoopbackStream, String), String> {
+    Err("System audio loopback is not supported on this OS.".into())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_loopback {
+    use super::{MeetingLevels, MeetingMixBuffer, StreamResampler, MAX_QPC_CALLBACK_LAG};
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    pub(super) const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    pub(super) const K_AUDIO_OBJECT_UNKNOWN: u32 = 0;
+    pub(super) const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+    pub(super) const K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
+    pub(super) const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    pub(super) const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = u32::from_be_bytes(*b"lnam");
+    pub(super) const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
+    pub(super) const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 =
+        u32::from_be_bytes(*b"dOut");
+    pub(super) const K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_PID_TO_PROCESS_OBJECT: u32 =
+        u32::from_be_bytes(*b"id2p");
+    pub(super) const K_AUDIO_DEVICE_PROPERTY_DEVICE_UID: u32 = u32::from_be_bytes(*b"uid ");
+    pub(super) const K_AUDIO_DEVICE_PROPERTY_STREAM_FORMAT: u32 = u32::from_be_bytes(*b"sfmt");
+    pub(super) const K_AUDIO_TAP_PROPERTY_UID: u32 = u32::from_be_bytes(*b"tuid");
+    pub(super) const K_AUDIO_TAP_PROPERTY_FORMAT: u32 = u32::from_be_bytes(*b"tfmt");
+    pub(super) const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
+    pub(super) const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+    pub(super) const K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN: u32 = 1 << 1;
+    pub(super) const K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
+    pub(super) const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
+    pub(super) const K_AUDIO_TIMESTAMP_HOST_TIME_VALID: u32 = 1 << 1;
+    pub(super) const MAX_TAP_CHANNELS: usize = 16;
+    const LOOPBACK_UID_PREFIX: &str = "com.sczitzo.draftr.loopback.";
+    const START_WAIT_MS: u64 = 150;
+
+    type AudioObjectID = u32;
+    type AudioDeviceIOProcID = *mut c_void;
+    type AudioDeviceIOProc = unsafe extern "C" fn(
+        in_device: AudioObjectID,
+        in_now: *const AudioTimeStamp,
+        in_input_data: *const AudioBufferList,
+        in_input_time: *const AudioTimeStamp,
+        out_output_data: *mut AudioBufferList,
+        in_output_time: *const AudioTimeStamp,
+        in_client_data: *mut c_void,
+    ) -> i32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct AudioObjectPropertyAddress {
+        pub m_selector: u32,
+        pub m_scope: u32,
+        pub m_element: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct AudioStreamBasicDescription {
+        pub m_sample_rate: f64,
+        pub m_format_id: u32,
+        pub m_format_flags: u32,
+        pub m_bytes_per_packet: u32,
+        pub m_frames_per_packet: u32,
+        pub m_bytes_per_frame: u32,
+        pub m_channels_per_frame: u32,
+        pub m_bits_per_channel: u32,
+        pub m_reserved: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct AudioBuffer {
+        pub m_number_channels: u32,
+        pub m_data_byte_size: u32,
+        pub m_data: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub(super) struct AudioBufferList {
+        pub m_number_buffers: u32,
+        pub m_buffers: [AudioBuffer; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct SMPTETime {
+        pub m_subframes: i16,
+        pub m_subframe_divisor: i16,
+        pub m_counter: u32,
+        pub m_type: u32,
+        pub m_flags: u32,
+        pub m_hours: i16,
+        pub m_minutes: i16,
+        pub m_seconds: i16,
+        pub m_frames: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct AudioTimeStamp {
+        pub m_sample_time: f64,
+        pub m_host_time: u64,
+        pub m_rate_scalar: f64,
+        pub m_word_clock_time: u64,
+        pub m_smpte_time: SMPTETime,
+        pub m_flags: u32,
+        pub m_reserved: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum TapSampleKind {
+        Float32,
+        Int16,
+        Int32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct TapPcmSpec {
+        pub sample_rate: u32,
+        pub channels: usize,
+        pub kind: TapSampleKind,
+        pub planar: bool,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "Foundation", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        pub(super) fn AudioConvertHostTimeToNanos(in_host_time: u64) -> u64;
+        fn AudioObjectGetPropertyDataSize(
+            in_object_id: AudioObjectID,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            out_data_size: *mut u32,
+        ) -> i32;
+        fn AudioObjectGetPropertyData(
+            in_object_id: AudioObjectID,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+        fn AudioHardwareCreateProcessTap(
+            in_description: *mut AnyObject,
+            out_tap_id: *mut AudioObjectID,
+        ) -> i32;
+        fn AudioHardwareDestroyProcessTap(in_tap_id: AudioObjectID) -> i32;
+        fn AudioHardwareCreateAggregateDevice(
+            in_description: *const c_void,
+            out_device_id: *mut AudioObjectID,
+        ) -> i32;
+        fn AudioHardwareDestroyAggregateDevice(in_device_id: AudioObjectID) -> i32;
+        fn AudioDeviceCreateIOProcID(
+            in_device: AudioObjectID,
+            in_proc: AudioDeviceIOProc,
+            in_client_data: *mut c_void,
+            out_io_proc_id: *mut AudioDeviceIOProcID,
+        ) -> i32;
+        fn AudioDeviceDestroyIOProcID(
+            in_device: AudioObjectID,
+            in_io_proc_id: AudioDeviceIOProcID,
+        ) -> i32;
+        fn AudioDeviceStart(in_device: AudioObjectID, in_proc_id: AudioDeviceIOProcID) -> i32;
+        fn AudioDeviceStop(in_device: AudioObjectID, in_proc_id: AudioDeviceIOProcID) -> i32;
+    }
+
+    pub(super) fn validate_tap_asbd(asbd: &AudioStreamBasicDescription) -> Result<TapPcmSpec, String> {
+        if asbd.m_format_id != K_AUDIO_FORMAT_LINEAR_PCM {
+            return Err("system audio tap returned a non-PCM format".into());
+        }
+        if (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN) != 0 {
+            return Err("system audio tap returned unsupported big-endian PCM".into());
+        }
+        if !asbd.m_sample_rate.is_finite() || !(4_000.0..=384_000.0).contains(&asbd.m_sample_rate) {
+            return Err(format!(
+                "system audio tap returned unsupported sample rate ({})",
+                asbd.m_sample_rate
+            ));
+        }
+        let channels = asbd.m_channels_per_frame as usize;
+        if !(1..=MAX_TAP_CHANNELS).contains(&channels) {
+            return Err(format!(
+                "system audio tap returned unsupported channel count ({channels})"
+            ));
+        }
+        let is_float = (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) != 0;
+        let is_signed = (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER) != 0;
+        let kind = match (is_float, is_signed, asbd.m_bits_per_channel) {
+            (true, _, 32) => TapSampleKind::Float32,
+            (false, true, 16) => TapSampleKind::Int16,
+            (false, true, 32) => TapSampleKind::Int32,
+            _ => {
+                return Err(format!(
+                    "system audio tap returned unsupported PCM bit depth ({}-bit, flags 0x{:x})",
+                    asbd.m_bits_per_channel, asbd.m_format_flags
+                ));
+            }
+        };
+        let planar = (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
+        Ok(TapPcmSpec {
+            sample_rate: asbd.m_sample_rate.round() as u32,
+            channels,
+            kind,
+            planar,
+        })
+    }
+
+    #[inline]
+    fn sample_bytes(kind: TapSampleKind) -> usize {
+        match kind {
+            TapSampleKind::Float32 | TapSampleKind::Int32 => 4,
+            TapSampleKind::Int16 => 2,
+        }
+    }
+
+    #[inline]
+    fn read_sample(bytes: &[u8], offset: usize, kind: TapSampleKind) -> f32 {
+        match kind {
+            TapSampleKind::Float32 => {
+                let s = f32::from_ne_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ]);
+                if s.is_finite() { s } else { 0.0 }
+            }
+            TapSampleKind::Int16 => {
+                let v = i16::from_ne_bytes([bytes[offset], bytes[offset + 1]]);
+                (v as f32) / 32_768.0
+            }
+            TapSampleKind::Int32 => {
+                let v = i32::from_ne_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ]);
+                ((v as f64) / 2_147_483_648.0) as f32
+            }
+        }
+    }
+
+    pub(super) fn decode_coreaudio_buffer_list_to_mono(
+        list: *const AudioBufferList,
+        spec: TapPcmSpec,
+        out_mono: &mut Vec<f32>,
+    ) {
+        out_mono.clear();
+        if list.is_null() {
+            return;
+        }
+        let n_bufs = unsafe { (*list).m_number_buffers as usize };
+        if n_bufs == 0 {
+            return;
+        }
+        // Derive provenance from `list: *const AudioBufferList` (never `&(*list).m_buffers[0]`)
+        // so indexing trailing buffers `1..n_bufs` at offset `8 + i * 16` is sound.
+        let first_buf = unsafe { std::ptr::addr_of!((*list).m_buffers).cast::<AudioBuffer>() };
+        let sb = sample_bytes(spec.kind);
+
+        if spec.planar {
+            let num_ch = n_bufs.min(spec.channels).min(MAX_TAP_CHANNELS);
+            if num_ch == 0 {
+                return;
+            }
+            let mut slices: [&[u8]; MAX_TAP_CHANNELS] = [&[]; MAX_TAP_CHANNELS];
+            let mut min_frames = usize::MAX;
+            for (i, slot) in slices.iter_mut().enumerate().take(num_ch) {
+                let buf = unsafe { *first_buf.add(i) };
+                if buf.m_data.is_null() || buf.m_data_byte_size == 0 {
+                    return;
+                }
+                let byte_len = buf.m_data_byte_size as usize;
+                let frames = byte_len / sb;
+                if frames == 0 {
+                    return;
+                }
+                min_frames = min_frames.min(frames);
+                *slot = unsafe { std::slice::from_raw_parts(buf.m_data.cast::<u8>(), byte_len) };
+            }
+            if min_frames == 0 || min_frames == usize::MAX {
+                return;
+            }
+            let inv_ch = 1.0 / (num_ch as f32);
+            out_mono.reserve(min_frames);
+            for frame in 0..min_frames {
+                let off = frame * sb;
+                let mut sum = 0.0f32;
+                for slice in slices.iter().take(num_ch) {
+                    sum += read_sample(slice, off, spec.kind);
+                }
+                let s = sum * inv_ch;
+                out_mono.push(if s.is_finite() { s } else { 0.0 });
+            }
+        } else {
+            let buf = unsafe { *first_buf };
+            if buf.m_data.is_null() || buf.m_data_byte_size == 0 {
+                return;
+            }
+            let ch = if buf.m_number_channels > 0 {
+                (buf.m_number_channels as usize).min(MAX_TAP_CHANNELS)
+            } else {
+                spec.channels.clamp(1, MAX_TAP_CHANNELS)
+            };
+            let frame_bytes = ch * sb;
+            let byte_len = buf.m_data_byte_size as usize;
+            let frames = byte_len / frame_bytes;
+            if frames == 0 {
+                return;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(buf.m_data.cast::<u8>(), byte_len) };
+            let inv_ch = 1.0 / (ch as f32);
+            out_mono.reserve(frames);
+            for frame in 0..frames {
+                let base = frame * frame_bytes;
+                let mut sum = 0.0f32;
+                for c in 0..ch {
+                    sum += read_sample(bytes, base + c * sb, spec.kind);
+                }
+                let s = sum * inv_ch;
+                out_mono.push(if s.is_finite() { s } else { 0.0 });
+            }
+        }
+    }
+
+    pub(super) fn host_time_to_nanos(ts: *const AudioTimeStamp) -> Option<u64> {
+        if ts.is_null() {
+            return None;
+        }
+        let (flags, host_time) = unsafe { ((*ts).m_flags, (*ts).m_host_time) };
+        if (flags & K_AUDIO_TIMESTAMP_HOST_TIME_VALID) == 0 || host_time == 0 {
+            return None;
+        }
+        Some(unsafe { AudioConvertHostTimeToNanos(host_time) })
+    }
+
+    pub(super) fn capture_lag_from_timestamps(
+        in_input_time: *const AudioTimeStamp,
+        in_now: *const AudioTimeStamp,
+    ) -> Option<Duration> {
+        let cap_ns = host_time_to_nanos(in_input_time)?;
+        let now_ns = host_time_to_nanos(in_now)?;
+        let diff = now_ns.checked_sub(cap_ns)?;
+        let lag = Duration::from_nanos(diff);
+        if lag <= MAX_QPC_CALLBACK_LAG {
+            Some(lag)
+        } else {
+            None
+        }
+    }
+
+    fn read_cf_string_property(obj_id: AudioObjectID, selector: u32, scope: u32) -> Option<String> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: selector,
+            m_scope: scope,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut cf_str: *const c_void = std::ptr::null();
+        let mut size = std::mem::size_of::<*const c_void>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                obj_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&mut cf_str as *mut *const c_void).cast::<c_void>(),
+            )
+        };
+        if status != 0 || cf_str.is_null() {
+            return None;
+        }
+        let out = autoreleasepool(|_| unsafe {
+            let cstr: *const c_char = msg_send![cf_str as *mut AnyObject, UTF8String];
+            if cstr.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(cstr).to_string_lossy().into_owned())
+            }
+        });
+        unsafe { CFRelease(cf_str) };
+        out
+    }
+
+    unsafe fn ns_string(s: &str) -> *mut AnyObject {
+        let clean = s.replace('\0', "");
+        let cstr = CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap());
+        msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()]
+    }
+
+    fn default_output_device_label() -> Result<String, String> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut dev_id: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
+        let mut size = std::mem::size_of::<AudioObjectID>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&mut dev_id as *mut AudioObjectID).cast::<c_void>(),
+            )
+        };
+        if status != 0 || dev_id == K_AUDIO_OBJECT_UNKNOWN {
+            return Err("no default speaker was found for system audio loopback".into());
+        }
+        Ok(
+            read_cf_string_property(dev_id, K_AUDIO_OBJECT_PROPERTY_NAME, K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "System audio".into()),
+        )
+    }
+
+    fn current_process_audio_object_id() -> Option<AudioObjectID> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_PID_TO_PROCESS_OBJECT,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let pid: i32 = unsafe { libc::getpid() };
+        let mut obj_id: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
+        let mut size = std::mem::size_of::<AudioObjectID>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                std::mem::size_of::<i32>() as u32,
+                (&pid as *const i32).cast::<c_void>(),
+                &mut size,
+                (&mut obj_id as *mut AudioObjectID).cast::<c_void>(),
+            )
+        };
+        if status == 0 && obj_id != K_AUDIO_OBJECT_UNKNOWN {
+            Some(obj_id)
+        } else {
+            None
+        }
+    }
+
+    fn read_asbd_property(
+        obj_id: AudioObjectID,
+        selector: u32,
+        scope: u32,
+    ) -> Option<AudioStreamBasicDescription> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: selector,
+            m_scope: scope,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut asbd = AudioStreamBasicDescription::default();
+        let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                obj_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&mut asbd as *mut AudioStreamBasicDescription).cast::<c_void>(),
+            )
+        };
+        if status == 0 && size == std::mem::size_of::<AudioStreamBasicDescription>() as u32 {
+            Some(asbd)
+        } else {
+            None
+        }
+    }
+
+    struct TapGuard(AudioObjectID);
+    impl TapGuard {
+        fn disarm(&mut self) -> AudioObjectID {
+            std::mem::replace(&mut self.0, K_AUDIO_OBJECT_UNKNOWN)
+        }
+    }
+    impl Drop for TapGuard {
+        fn drop(&mut self) {
+            if self.0 != K_AUDIO_OBJECT_UNKNOWN {
+                unsafe {
+                    let _ = AudioHardwareDestroyProcessTap(self.0);
+                }
+            }
+        }
+    }
+
+    struct AggregateDeviceGuard(AudioObjectID);
+    impl AggregateDeviceGuard {
+        fn disarm(&mut self) -> AudioObjectID {
+            std::mem::replace(&mut self.0, K_AUDIO_OBJECT_UNKNOWN)
+        }
+    }
+    impl Drop for AggregateDeviceGuard {
+        fn drop(&mut self) {
+            if self.0 != K_AUDIO_OBJECT_UNKNOWN {
+                unsafe {
+                    let _ = AudioHardwareDestroyAggregateDevice(self.0);
+                }
+            }
+        }
+    }
+
+    struct IoProcGuard {
+        dev: AudioObjectID,
+        proc_id: AudioDeviceIOProcID,
+    }
+    impl IoProcGuard {
+        fn disarm(&mut self) -> AudioDeviceIOProcID {
+            std::mem::replace(&mut self.proc_id, std::ptr::null_mut())
+        }
+    }
+    impl Drop for IoProcGuard {
+        fn drop(&mut self) {
+            if self.dev != K_AUDIO_OBJECT_UNKNOWN && !self.proc_id.is_null() {
+                unsafe {
+                    let _ = AudioDeviceDestroyIOProcID(self.dev, self.proc_id);
+                }
+            }
+        }
+    }
+
+    struct CtxGuard(*mut MacTapCallbackCtx);
+    impl CtxGuard {
+        fn disarm(&mut self) -> *mut MacTapCallbackCtx {
+            std::mem::replace(&mut self.0, std::ptr::null_mut())
+        }
+    }
+    impl Drop for CtxGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.0));
+                }
+            }
+        }
+    }
+
+    struct MacTapCallbackCtx {
+        spec: TapPcmSpec,
+        resampler: StreamResampler,
+        mono_scratch: Vec<f32>,
+        out_16k: Vec<f32>,
+        mix: Arc<Mutex<MeetingMixBuffer>>,
+        levels: MeetingLevels,
+        stopping: Arc<AtomicBool>,
+    }
+
+    unsafe extern "C" fn io_proc_cb(
+        _in_device: AudioObjectID,
+        in_now: *const AudioTimeStamp,
+        in_input_data: *const AudioBufferList,
+        in_input_time: *const AudioTimeStamp,
+        _out_output_data: *mut AudioBufferList,
+        _in_output_time: *const AudioTimeStamp,
+        in_client_data: *mut c_void,
+    ) -> i32 {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if in_client_data.is_null() || in_input_data.is_null() {
+                return;
+            }
+            let ctx = &mut *in_client_data.cast::<MacTapCallbackCtx>();
+            if ctx.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            decode_coreaudio_buffer_list_to_mono(in_input_data, ctx.spec, &mut ctx.mono_scratch);
+            if ctx.mono_scratch.is_empty() {
+                return;
+            }
+            let sum_sq: f32 = ctx.mono_scratch.iter().map(|&s| s * s).sum();
+            let rms = (sum_sq / ctx.mono_scratch.len() as f32).sqrt();
+            ctx.levels.update_loopback(rms);
+
+            ctx.out_16k.clear();
+            ctx.resampler.push(&ctx.mono_scratch, &mut ctx.out_16k);
+            if ctx.out_16k.is_empty() {
+                return;
+            }
+            let now = Instant::now();
+            let adjusted_now =
+                if let Some(hw_lag) = capture_lag_from_timestamps(in_input_time, in_now) {
+                    let packet_dur = Duration::from_secs_f64(
+                        ctx.out_16k.len() as f64 / crate::speech::SAMPLE_RATE as f64,
+                    );
+                    if hw_lag > packet_dur {
+                        now.checked_sub(hw_lag - packet_dur).unwrap_or(now)
+                    } else {
+                        now
+                    }
+                } else {
+                    now
+                };
+            if let Ok(mut guard) = ctx.mix.lock() {
+                guard.push_loop_with_clock(&ctx.out_16k, None, None, adjusted_now);
+            }
+        }));
+        0
+    }
+
+    pub(super) struct MacLoopbackStream {
+        tap_id: AudioObjectID,
+        agg_id: AudioObjectID,
+        io_proc_id: AudioDeviceIOProcID,
+        ctx_ptr: *mut MacTapCallbackCtx,
+        stopping: Arc<AtomicBool>,
+        started: Arc<AtomicBool>,
+        start_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MacLoopbackStream {
+        fn drop(&mut self) {
+            self.stopping.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = AudioDeviceStop(self.agg_id, self.io_proc_id);
+            }
+            if !self.started.load(Ordering::Acquire) {
+                // Unblock a pending `tapautostart` `AudioDeviceStart` before joining its thread.
+                unsafe {
+                    let _ = AudioHardwareDestroyAggregateDevice(self.agg_id);
+                }
+                if let Some(handle) = self.start_thread.take() {
+                    let _ = handle.join();
+                }
+                unsafe {
+                    let _ = AudioDeviceDestroyIOProcID(self.agg_id, self.io_proc_id);
+                }
+            } else {
+                if let Some(handle) = self.start_thread.take() {
+                    let _ = handle.join();
+                }
+                unsafe {
+                    let _ = AudioDeviceDestroyIOProcID(self.agg_id, self.io_proc_id);
+                    let _ = AudioHardwareDestroyAggregateDevice(self.agg_id);
+                }
+            }
+            unsafe {
+                let _ = AudioHardwareDestroyProcessTap(self.tap_id);
+                drop(Box::from_raw(self.ctx_ptr));
+            }
+        }
+    }
+
+    pub(super) fn open_loopback_stream(
+        mix: Arc<Mutex<MeetingMixBuffer>>,
+        levels: MeetingLevels,
+    ) -> Result<(MacLoopbackStream, String), String> {
+        let label = default_output_device_label()?;
+        let Some(tap_cls) = AnyClass::get(c"CATapDescription") else {
+            return Err(
+                "System audio capture requires macOS 14.2 or newer (recording microphone only)."
+                    .into(),
+            );
+        };
+
+        let own_proc_obj = current_process_audio_object_id();
+        let (tap_id, fallback_uuid) = autoreleasepool(|_| unsafe {
+            let exclude_arr: *mut AnyObject = if let Some(proc_obj) = own_proc_obj {
+                let num: *mut AnyObject =
+                    msg_send![class!(NSNumber), numberWithUnsignedInt: proc_obj];
+                msg_send![class!(NSArray), arrayWithObject: num]
+            } else {
+                msg_send![class!(NSArray), array]
+            };
+            let alloc: *mut AnyObject = msg_send![tap_cls, alloc];
+            let desc: *mut AnyObject =
+                msg_send![alloc, initMonoGlobalTapButExcludeProcesses: exclude_arr];
+            if desc.is_null() {
+                return Err("Could not create macOS CoreAudio process tap description.".to_string());
+            }
+            let ns_name = ns_string("Draftr Meeting System Audio");
+            let uuid: *mut AnyObject = msg_send![class!(NSUUID), UUID];
+            let uuid_ns: *mut AnyObject = msg_send![uuid, UUIDString];
+            let uuid_cstr: *const c_char = msg_send![uuid_ns, UTF8String];
+            let uuid_str = if uuid_cstr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(uuid_cstr).to_string_lossy().into_owned()
+            };
+            let _: () = msg_send![desc, setName: ns_name];
+            let _: () = msg_send![desc, setUUID: uuid];
+            let _: () = msg_send![desc, setPrivate: Bool::YES];
+            let _: () = msg_send![desc, setMuteBehavior: 0isize]; // CATapUnmuted
+
+            let mut out_tap: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
+            let status = AudioHardwareCreateProcessTap(desc, &mut out_tap);
+            let _: () = msg_send![desc, release];
+            if status != 0 || out_tap == K_AUDIO_OBJECT_UNKNOWN {
+                return Err(format!(
+                    "System audio capture isn't allowed or available (CoreAudio status {status}) — allow Draftr under System Settings → Privacy & Security → Screen & System Audio Recording (System Audio Recording Only)."
+                ));
+            }
+            Ok((out_tap, uuid_str))
+        })?;
+        let mut tap_guard = TapGuard(tap_id);
+
+        let tap_uid = read_cf_string_property(
+            tap_id,
+            K_AUDIO_TAP_PROPERTY_UID,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        )
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_uuid);
+        if tap_uid.is_empty() {
+            return Err("CoreAudio process tap returned an empty UID.".into());
+        }
+
+        let agg_id = autoreleasepool(|_| unsafe {
+            let ns_yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+            let sub_tap_keys = [ns_string("uid"), ns_string("drift")];
+            let sub_tap_vals = [ns_string(&tap_uid), ns_yes];
+            let sub_tap_dict: *mut AnyObject = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObjects: sub_tap_vals.as_ptr(),
+                forKeys: sub_tap_keys.as_ptr(),
+                count: 2usize
+            ];
+            let tap_list: *mut AnyObject =
+                msg_send![class!(NSArray), arrayWithObject: sub_tap_dict];
+
+            let agg_uid = format!("{LOOPBACK_UID_PREFIX}{tap_uid}");
+            let keys = [
+                ns_string("name"),
+                ns_string("uid"),
+                ns_string("private"),
+                ns_string("tapautostart"),
+                ns_string("taps"),
+            ];
+            let vals = [
+                ns_string("Draftr System Audio Tap"),
+                ns_string(&agg_uid),
+                ns_yes,
+                ns_yes,
+                tap_list,
+            ];
+            let agg_dict: *mut AnyObject = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObjects: vals.as_ptr(),
+                forKeys: keys.as_ptr(),
+                count: 5usize
+            ];
+
+            let mut out_agg: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
+            let status = AudioHardwareCreateAggregateDevice(agg_dict.cast::<c_void>(), &mut out_agg);
+            if status != 0 || out_agg == K_AUDIO_OBJECT_UNKNOWN {
+                return Err(format!(
+                    "Could not create private CoreAudio tap device (status {status})."
+                ));
+            }
+            Ok(out_agg)
+        })?;
+        let mut agg_guard = AggregateDeviceGuard(agg_id);
+
+        let asbd = read_asbd_property(
+            agg_id,
+            K_AUDIO_DEVICE_PROPERTY_STREAM_FORMAT,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT,
+        )
+        .or_else(|| {
+            read_asbd_property(
+                tap_id,
+                K_AUDIO_TAP_PROPERTY_FORMAT,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            )
+        })
+        .ok_or_else(|| "Could not read audio format from CoreAudio system tap.".to_string())?;
+        let spec = validate_tap_asbd(&asbd)?;
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let ctx_box = Box::new(MacTapCallbackCtx {
+            spec,
+            resampler: StreamResampler::new(spec.sample_rate, crate::speech::SAMPLE_RATE as u32),
+            mono_scratch: Vec::with_capacity(4096),
+            out_16k: Vec::with_capacity(2048),
+            mix,
+            levels,
+            stopping: stopping.clone(),
+        });
+        // LIFO drop order on any early return: io_guard -> ctx_guard -> agg_guard -> tap_guard.
+        let mut ctx_guard = CtxGuard(Box::into_raw(ctx_box));
+
+        let mut io_proc_id: AudioDeviceIOProcID = std::ptr::null_mut();
+        let create_io_status = unsafe {
+            AudioDeviceCreateIOProcID(
+                agg_id,
+                io_proc_cb,
+                ctx_guard.0.cast::<c_void>(),
+                &mut io_proc_id,
+            )
+        };
+        if create_io_status != 0 || io_proc_id.is_null() {
+            return Err(format!(
+                "Could not attach CoreAudio system-audio callback (status {create_io_status})."
+            ));
+        }
+        let mut io_guard = IoProcGuard {
+            dev: agg_id,
+            proc_id: io_proc_id,
+        };
+
+        let started = Arc::new(AtomicBool::new(false));
+        let started_bg = started.clone();
+        let stopping_bg = stopping.clone();
+        let proc_addr = io_proc_id as usize;
+        let (tx, rx) = mpsc::sync_channel::<Result<(), i32>>(1);
+        let start_thread = std::thread::Builder::new()
+            .name("macos-tap-start".into())
+            .spawn(move || {
+                if stopping_bg.load(Ordering::Acquire) {
+                    let _ = tx.send(Err(-1));
+                    return;
+                }
+                let st = unsafe { AudioDeviceStart(agg_id, proc_addr as AudioDeviceIOProcID) };
+                if st == 0 {
+                    started_bg.store(true, Ordering::Release);
+                    let _ = tx.send(Ok(()));
+                } else {
+                    let _ = tx.send(Err(st));
+                }
+            })
+            .map_err(|e| format!("Could not start macOS system-audio helper thread: {e}"))?;
+
+        match rx.recv_timeout(Duration::from_millis(START_WAIT_MS)) {
+            Ok(Ok(())) | Err(mpsc::RecvTimeoutError::Timeout) => Ok((
+                MacLoopbackStream {
+                    tap_id: tap_guard.disarm(),
+                    agg_id: agg_guard.disarm(),
+                    io_proc_id: io_guard.disarm(),
+                    ctx_ptr: ctx_guard.disarm(),
+                    stopping,
+                    started,
+                    start_thread: Some(start_thread),
+                },
+                label,
+            )),
+            Ok(Err(status)) => {
+                stopping.store(true, Ordering::SeqCst);
+                let _ = start_thread.join();
+                Err(format!(
+                    "System audio capture could not start (CoreAudio status {status}) — allow Draftr under System Settings → Privacy & Security → Screen & System Audio Recording (System Audio Recording Only)."
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                stopping.store(true, Ordering::SeqCst);
+                let _ = start_thread.join();
+                Err("System audio capture worker stopped unexpectedly.".into())
+            }
+        }
+    }
+
+    /// Defensively removes any stray `com.sczitzo.draftr.loopback.*` CoreAudio aggregate
+    /// device left behind by an abnormal termination. Uses standard HAL device enumeration
+    /// (never triggers Screen/Audio Recording TCC prompts).
+    pub(crate) fn sweep_orphaned_loopback_devices() {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut size: u32 = 0;
+        let st_size = unsafe {
+            AudioObjectGetPropertyDataSize(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+            )
+        };
+        let elem = std::mem::size_of::<AudioObjectID>() as u32;
+        if st_size != 0 || size < elem {
+            return;
+        }
+        let count = (size / elem) as usize;
+        let mut devices = vec![K_AUDIO_OBJECT_UNKNOWN; count];
+        let mut io_size = (count * std::mem::size_of::<AudioObjectID>()) as u32;
+        let st_data = unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut io_size,
+                devices.as_mut_ptr().cast::<c_void>(),
+            )
+        };
+        if st_data != 0 {
+            return;
+        }
+        let actual = (io_size / elem) as usize;
+        for &dev_id in devices.iter().take(actual) {
+            if dev_id == K_AUDIO_OBJECT_UNKNOWN {
+                continue;
+            }
+            if let Some(uid) = read_cf_string_property(
+                dev_id,
+                K_AUDIO_DEVICE_PROPERTY_DEVICE_UID,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            ) {
+                if uid.starts_with(LOOPBACK_UID_PREFIX) {
+                    unsafe {
+                        let _ = AudioHardwareDestroyAggregateDevice(dev_id);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2420,5 +3358,359 @@ mod tests {
         assert_eq!(muted_rms, 0.0);
         assert!(samples.iter().all(|&s| s == 0.0));
         assert_eq!(samples.len(), 4);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_loopback_tests {
+    use super::mac_loopback::*;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[repr(C)]
+    struct TwoBufferList {
+        m_number_buffers: u32,
+        m_buffers: [AudioBuffer; 2],
+    }
+
+    #[test]
+    fn coreaudio_ffi_struct_layouts_match_macos_sdk_abi() {
+        assert_eq!(std::mem::size_of::<AudioObjectPropertyAddress>(), 12);
+        assert_eq!(std::mem::size_of::<AudioStreamBasicDescription>(), 40);
+        assert_eq!(std::mem::offset_of!(AudioStreamBasicDescription, m_sample_rate), 0);
+        assert_eq!(std::mem::offset_of!(AudioStreamBasicDescription, m_format_id), 8);
+        assert_eq!(std::mem::offset_of!(AudioStreamBasicDescription, m_format_flags), 12);
+        assert_eq!(std::mem::offset_of!(AudioStreamBasicDescription, m_channels_per_frame), 28);
+        assert_eq!(std::mem::offset_of!(AudioStreamBasicDescription, m_bits_per_channel), 32);
+
+        assert_eq!(std::mem::size_of::<AudioBuffer>(), 16);
+        assert_eq!(std::mem::offset_of!(AudioBuffer, m_data), 8);
+
+        assert_eq!(std::mem::size_of::<AudioBufferList>(), 24);
+        assert_eq!(std::mem::offset_of!(AudioBufferList, m_buffers), 8);
+        assert_eq!(std::mem::offset_of!(TwoBufferList, m_buffers), 8);
+
+        assert_eq!(std::mem::size_of::<SMPTETime>(), 24);
+        assert_eq!(std::mem::size_of::<AudioTimeStamp>(), 64);
+        assert_eq!(std::mem::offset_of!(AudioTimeStamp, m_host_time), 8);
+        assert_eq!(std::mem::offset_of!(AudioTimeStamp, m_flags), 56);
+    }
+
+    #[test]
+    fn catap_description_objc_selectors_and_encodings_work_without_tcc() {
+        autoreleasepool(|_| unsafe {
+            let cls = AnyClass::get(c"CATapDescription").expect("CATapDescription class");
+            let empty_arr: *mut AnyObject = msg_send![class!(NSArray), array];
+            assert!(!empty_arr.is_null());
+
+            let alloc: *mut AnyObject = msg_send![cls, alloc];
+            let desc: *mut AnyObject =
+                msg_send![alloc, initMonoGlobalTapButExcludeProcesses: empty_arr];
+            assert!(!desc.is_null());
+
+            let name_bytes = c"Draftr Meeting System Audio";
+            let ns_name: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: name_bytes.as_ptr()];
+            let _: () = msg_send![desc, setName: ns_name];
+
+            let uuid: *mut AnyObject = msg_send![class!(NSUUID), UUID];
+            let _: () = msg_send![desc, setUUID: uuid];
+            let _: () = msg_send![desc, setPrivate: Bool::YES];
+            let _: () = msg_send![desc, setMuteBehavior: 0isize];
+
+            let is_mono: Bool = msg_send![desc, isMono];
+            let is_excl: Bool = msg_send![desc, isExclusive];
+            let is_priv: Bool = msg_send![desc, isPrivate];
+            let muted: isize = msg_send![desc, isMuted];
+            assert!(is_mono.as_bool());
+            assert!(is_excl.as_bool());
+            assert!(is_priv.as_bool());
+            assert_eq!(muted, 0);
+
+            let out_uuid: *mut AnyObject = msg_send![desc, UUID];
+            let uuid_ns: *mut AnyObject = msg_send![out_uuid, UUIDString];
+            let cstr: *const c_char = msg_send![uuid_ns, UTF8String];
+            let uuid_str = CStr::from_ptr(cstr).to_string_lossy();
+            assert_eq!(uuid_str.len(), 36, "UUID string should be 36 chars, got {uuid_str}");
+
+            let _: () = msg_send![desc, release];
+        });
+    }
+
+    #[test]
+    fn validate_tap_asbd_accepts_supported_pcm_and_rejects_invalid_formats() {
+        let base_f32 = AudioStreamBasicDescription {
+            m_sample_rate: 48_000.0,
+            m_format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+            m_format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT,
+            m_bytes_per_packet: 4,
+            m_frames_per_packet: 1,
+            m_bytes_per_frame: 4,
+            m_channels_per_frame: 1,
+            m_bits_per_channel: 32,
+            m_reserved: 0,
+        };
+        assert_eq!(
+            validate_tap_asbd(&base_f32).unwrap(),
+            TapPcmSpec {
+                sample_rate: 48_000,
+                channels: 1,
+                kind: TapSampleKind::Float32,
+                planar: false,
+            }
+        );
+
+        let planar_stereo_i16 = AudioStreamBasicDescription {
+            m_sample_rate: 44_100.0,
+            m_format_flags: K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER
+                | K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED,
+            m_channels_per_frame: 2,
+            m_bits_per_channel: 16,
+            ..base_f32
+        };
+        assert_eq!(
+            validate_tap_asbd(&planar_stereo_i16).unwrap(),
+            TapPcmSpec {
+                sample_rate: 44_100,
+                channels: 2,
+                kind: TapSampleKind::Int16,
+                planar: true,
+            }
+        );
+
+        let interleaved_i32 = AudioStreamBasicDescription {
+            m_format_flags: K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER,
+            m_channels_per_frame: 2,
+            m_bits_per_channel: 32,
+            ..base_f32
+        };
+        assert_eq!(validate_tap_asbd(&interleaved_i32).unwrap().kind, TapSampleKind::Int32);
+
+        // Reject invalid formats
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_format_id: u32::from_be_bytes(*b"aac "),
+            ..base_f32
+        })
+        .is_err());
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN,
+            ..base_f32
+        })
+        .is_err());
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_sample_rate: 0.0,
+            ..base_f32
+        })
+        .is_err());
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_sample_rate: f64::NAN,
+            ..base_f32
+        })
+        .is_err());
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_channels_per_frame: 0,
+            ..base_f32
+        })
+        .is_err());
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_channels_per_frame: 17,
+            ..base_f32
+        })
+        .is_err());
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_format_flags: K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER,
+            m_bits_per_channel: 24,
+            ..base_f32
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn decode_coreaudio_buffer_list_handles_mono_interleaved_planar_and_edge_cases() {
+        let mut out = Vec::new();
+
+        // 1. Mono f32 with NaN and Inf sanitization
+        let mut mono = [0.25f32, f32::NAN, -0.5, f32::INFINITY];
+        let mono_list = AudioBufferList {
+            m_number_buffers: 1,
+            m_buffers: [AudioBuffer {
+                m_number_channels: 1,
+                m_data_byte_size: (mono.len() * 4) as u32,
+                m_data: mono.as_mut_ptr().cast::<c_void>(),
+            }],
+        };
+        let mono_spec = TapPcmSpec {
+            sample_rate: 48_000,
+            channels: 1,
+            kind: TapSampleKind::Float32,
+            planar: false,
+        };
+        decode_coreaudio_buffer_list_to_mono(&mono_list, mono_spec, &mut out);
+        assert_eq!(out, vec![0.25, 0.0, -0.5, 0.0]);
+
+        // 2. Interleaved stereo f32
+        let mut interleaved = [0.8f32, 0.2, -0.6, 0.6];
+        let inter_list = AudioBufferList {
+            m_number_buffers: 1,
+            m_buffers: [AudioBuffer {
+                m_number_channels: 2,
+                m_data_byte_size: (interleaved.len() * 4) as u32,
+                m_data: interleaved.as_mut_ptr().cast::<c_void>(),
+            }],
+        };
+        let stereo_inter = TapPcmSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            kind: TapSampleKind::Float32,
+            planar: false,
+        };
+        decode_coreaudio_buffer_list_to_mono(&inter_list, stereo_inter, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert!((out[1] - 0.0).abs() < 1e-6);
+
+        // 3. Non-interleaved (planar) stereo f32 across 2 AudioBuffers
+        let mut left = [1.0f32, -0.4, 0.2];
+        let mut right = [0.0f32, 0.8, -0.2];
+        let planar_list = TwoBufferList {
+            m_number_buffers: 2,
+            m_buffers: [
+                AudioBuffer {
+                    m_number_channels: 1,
+                    m_data_byte_size: (left.len() * 4) as u32,
+                    m_data: left.as_mut_ptr().cast::<c_void>(),
+                },
+                AudioBuffer {
+                    m_number_channels: 1,
+                    m_data_byte_size: (right.len() * 4) as u32,
+                    m_data: right.as_mut_ptr().cast::<c_void>(),
+                },
+            ],
+        };
+        let stereo_planar = TapPcmSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            kind: TapSampleKind::Float32,
+            planar: true,
+        };
+        decode_coreaudio_buffer_list_to_mono(
+            (&planar_list as *const TwoBufferList).cast::<AudioBufferList>(),
+            stereo_planar,
+            &mut out,
+        );
+        assert_eq!(out.len(), 3);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert!((out[1] - 0.2).abs() < 1e-6);
+        assert!((out[2] - 0.0).abs() < 1e-6);
+
+        // 4. Interleaved stereo i16 + truncated trailing byte
+        let mut pcm16: [i16; 4] = [i16::MAX, 0, i16::MIN, i16::MIN];
+        let i16_list = AudioBufferList {
+            m_number_buffers: 1,
+            m_buffers: [AudioBuffer {
+                m_number_channels: 2,
+                m_data_byte_size: 7, // only 1 complete stereo frame (4 bytes), trailing 3 bytes ignored
+                m_data: pcm16.as_mut_ptr().cast::<c_void>(),
+            }],
+        };
+        let i16_spec = TapPcmSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            kind: TapSampleKind::Int16,
+            planar: false,
+        };
+        decode_coreaudio_buffer_list_to_mono(&i16_list, i16_spec, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.5).abs() < 1e-3);
+
+        // 5. Planar i32
+        let mut l32: [i32; 2] = [i32::MAX, 0];
+        let mut r32: [i32; 2] = [0, i32::MIN];
+        let i32_list = TwoBufferList {
+            m_number_buffers: 2,
+            m_buffers: [
+                AudioBuffer {
+                    m_number_channels: 1,
+                    m_data_byte_size: 8,
+                    m_data: l32.as_mut_ptr().cast::<c_void>(),
+                },
+                AudioBuffer {
+                    m_number_channels: 1,
+                    m_data_byte_size: 8,
+                    m_data: r32.as_mut_ptr().cast::<c_void>(),
+                },
+            ],
+        };
+        let i32_spec = TapPcmSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            kind: TapSampleKind::Int32,
+            planar: true,
+        };
+        decode_coreaudio_buffer_list_to_mono(
+            (&i32_list as *const TwoBufferList).cast::<AudioBufferList>(),
+            i32_spec,
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-4);
+        assert!((out[1] + 0.5).abs() < 1e-4);
+
+        // 6. Null list and null buffer data safely yield empty output
+        decode_coreaudio_buffer_list_to_mono(std::ptr::null(), mono_spec, &mut out);
+        assert!(out.is_empty());
+        let null_data = AudioBufferList {
+            m_number_buffers: 1,
+            m_buffers: [AudioBuffer {
+                m_number_channels: 1,
+                m_data_byte_size: 16,
+                m_data: std::ptr::null_mut(),
+            }],
+        };
+        decode_coreaudio_buffer_list_to_mono(&null_data, mono_spec, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn host_time_to_nanos_and_capture_lag_validate_flags_and_convert_ticks() {
+        extern "C" {
+            fn mach_absolute_time() -> u64;
+        }
+        assert!(host_time_to_nanos(std::ptr::null()).is_none());
+
+        let missing_flag = AudioTimeStamp {
+            m_host_time: 123_456,
+            m_flags: 0,
+            ..Default::default()
+        };
+        assert!(host_time_to_nanos(&missing_flag).is_none());
+
+        let zero_ticks = AudioTimeStamp {
+            m_host_time: 0,
+            m_flags: K_AUDIO_TIMESTAMP_HOST_TIME_VALID,
+            ..Default::default()
+        };
+        assert!(host_time_to_nanos(&zero_ticks).is_none());
+
+        let now_ticks = unsafe { mach_absolute_time() };
+        let valid = AudioTimeStamp {
+            m_host_time: now_ticks,
+            m_flags: K_AUDIO_TIMESTAMP_HOST_TIME_VALID,
+            ..Default::default()
+        };
+        let expected_nanos = unsafe { AudioConvertHostTimeToNanos(now_ticks) };
+        assert_eq!(host_time_to_nanos(&valid), Some(expected_nanos));
+
+        let earlier = AudioTimeStamp {
+            m_host_time: now_ticks.saturating_sub(240_000), // 10 ms at 24 MHz Apple Silicon tick clock
+            m_flags: K_AUDIO_TIMESTAMP_HOST_TIME_VALID,
+            ..Default::default()
+        };
+        let lag = capture_lag_from_timestamps(&earlier, &valid).expect("valid capture lag");
+        assert!(lag > std::time::Duration::ZERO && lag <= std::time::Duration::from_millis(1000));
+        // Reversed timestamps return None rather than underflowing
+        assert!(capture_lag_from_timestamps(&valid, &earlier).is_none());
     }
 }

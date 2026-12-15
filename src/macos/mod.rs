@@ -288,6 +288,7 @@ pub fn unregister_child_pid(pid: u32) {
 }
 
 pub fn sweep_orphaned_children() {
+    crate::audio::mac_loopback::sweep_orphaned_loopback_devices();
     let path = child_pids_file();
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return;
