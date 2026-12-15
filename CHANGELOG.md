@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Prompt-lookup speculative decoding (`--spec-type ngram-simple --spec-ngram-simple-size-n 4 --spec-ngram-simple-size-m 12`) for Built-in `Qwen3-4B` alongside cancelable once-per-spawn GPU KV system-prompt pre-warming (`0 MB` idle startup VRAM), cutting warm Clean Dictation latency to **503 ms mean / 502 ms median** (**362 ms mean / 363 ms median** Plain CPU) across 10 unique live spoken sentences.
 - Expanded deterministic spoken self-correction handling for period-split STT hesitations (*"actually. That's ..."*), compound `* make that` pivots (*"sorry, make that ..."*), `<Day> <PartOfDay>` spans (*"Tuesday morning ... Wednesday afternoon instead"*), unpunctuated Parakeet hesitations (`Uh`/`Um`), and adjective-preserving modified-quantity updates (*"twelve wireless headsets ... 16 headsets"* → *"16 wireless headsets"*).
-- Uncut `1.0×` silent proof GIFs (`380 ms` Plain CPU and `418 ms` Clean Local AI self-correction) and live-microphone warm latency tables in the README and website.
+- Uncut `1.0×` silent proof GIFs (`422 ms` Plain CPU and `545 ms` Clean Local AI self-correction) and live-microphone warm latency tables in the README and website.
 
 ### Changed
 
