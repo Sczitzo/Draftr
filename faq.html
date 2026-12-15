@@ -664,7 +664,7 @@
       <ul class="nav-links">
         <li><a href="./#features">Features</a></li>
         <li><a href="./#benchmarks">Benchmarks</a></li>
-        <li><a href="./#windows-download-status">Download Status</a></li>
+        <li><a href="./#windows-download-status">Download</a></li>
         <li><a href="about.html">About</a></li>
         <li><a href="faq.html" aria-current="page">FAQ</a></li>
         <li><a href="https://github.com/Sczitzo/Draftr">GitHub</a></li>
@@ -1098,22 +1098,19 @@
 
         <details class="faq-item" id="windows-smartscreen">
           <summary>
-            <span class="summary-label">Why does Windows SmartScreen show "Windows protected your PC," and what about antivirus?</span>
+            <span class="summary-label">Why does Windows SmartScreen warn me ("Windows protected your PC") on first launch?</span>
             <span class="summary-actions">
-              <a class="anchor-link" href="#windows-smartscreen" aria-label="Link to Windows SmartScreen and antivirus">#</a>
+              <a class="anchor-link" href="#windows-smartscreen" aria-label="Link to Windows SmartScreen on first launch">#</a>
               <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
             </span>
           </summary>
           <div class="faq-answer">
-            <p><strong>Draftr is a free open-source Windows executable without a paid Microsoft EV Authenticode certificate, so Windows SmartScreen often warns on first launch of a fresh download.</strong></p>
+            <p><strong><code>Draftr.exe</code> is not code-signed, so Windows SmartScreen will warn you (<em>"Windows protected your PC"</em>) on first launch of a fresh download.</strong></p>
             <ol>
               <li>Before running a fresh download, verify the ZIP's <code>SHA-256</code> checksum against the official <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1">v1.23.1 GitHub Release page</a>.</li>
               <li>If SmartScreen appears after the checksum matches, click <strong>More info → Run anyway</strong>.</li>
               <li>Subsequent normal in-app updates (<code>~30 MB</code>) verify <code>SHA-256</code> hashes and an <code>Ed25519</code> signature on <code>update-manifest.json</code> before swapping binaries.</li>
             </ol>
-            <div class="note-box">
-              <strong>Defender verification scope:</strong> Microsoft's December 10, 2026 Defender clearance and separate offline scan applied specifically to the submitted <code>v1.18.0</code> release files (not a blanket pre-clearance for later builds). If your antivirus ever flags a new build, stop and check the <a href="./#windows-download-status">Windows download status section</a> or inspect/build from source rather than blindly adding exclusions.
-            </div>
           </div>
         </details>
 
