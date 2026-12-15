@@ -614,6 +614,12 @@ pub(crate) struct LocalModelsRefreshResult {
 }
 
 pub(crate) fn probe_local_models(ollama_url: &str) -> LocalModelsRefreshResult {
+    probe_local_models_with(|| cleanup::ollama_models(ollama_url))
+}
+
+pub(crate) fn probe_local_models_with(
+    fetch_ollama: impl FnOnce() -> Result<Vec<String>, String>,
+) -> LocalModelsRefreshResult {
     // (a) Built-in local AI probe: invalidate 5 s runtime cache and inspect installed GGUF files only.
     // Never calls ensure_ready(), never downloads, and never spawns llama-server.
     local_llm::supervisor().invalidate_runtime_cache();
@@ -629,7 +635,7 @@ pub(crate) fn probe_local_models(ollama_url: &str) -> LocalModelsRefreshResult {
     };
 
     // (b) Ollama loopback-only GET /api/tags, falling back to disk manifests with available=false.
-    let (ollama_models, ollama_available) = match cleanup::ollama_models(ollama_url) {
+    let (ollama_models, ollama_available) = match fetch_ollama() {
         Ok(mut models) => {
             models.sort();
             models.dedup();
@@ -1690,7 +1696,7 @@ impl DraftrApp {
     }
 
     fn refresh_local_models_async(&mut self) {
-        if self.models_refresh_rx.is_some() {
+        if self.preview() || self.models_refresh_rx.is_some() {
             return;
         }
         let url = self.settings.ollama_url.clone();
@@ -27768,9 +27774,11 @@ mod close_policy_tests {
         assert_eq!(app.settings.local_ai_model_id, "qwen3-4b");
         assert_eq!(app.settings.local_model, "missing-model:latest");
 
-        // Wire-protocol check when 127.0.0.1:11434 is free: verify refresh ONLY sends GET /api/tags.
-        if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:11434") {
+        // Wire-protocol check on an isolated ephemeral loopback port: verify refresh ONLY sends GET /api/tags.
+        {
             use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
             let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let reqs_clone = std::sync::Arc::clone(&requests);
             let server = std::thread::spawn(move || {
@@ -27779,6 +27787,7 @@ mod close_policy_tests {
                     r#"{"models":[]}"#,
                 ] {
                     if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                         let mut buf = [0u8; 1024];
                         let n = stream.read(&mut buf).unwrap_or(0);
                         let line = String::from_utf8_lossy(&buf[..n])
@@ -27793,13 +27802,19 @@ mod close_policy_tests {
                             body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                 }
             });
-            let r1 = super::probe_local_models("http://127.0.0.1:11434");
+            let r1 = super::probe_local_models_with(|| {
+                crate::cleanup::ollama_models_at_base_url(&base_url)
+            });
             assert!(r1.ollama_available);
             assert_eq!(r1.ollama_models, vec!["qwen3.5:2b"]);
-            let r2 = super::probe_local_models("http://127.0.0.1:11434");
+            let r2 = super::probe_local_models_with(|| {
+                crate::cleanup::ollama_models_at_base_url(&base_url)
+            });
             assert!(r2.ollama_available);
             assert!(r2.ollama_models.is_empty());
             let _ = server.join();
