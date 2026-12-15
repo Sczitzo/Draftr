@@ -1261,14 +1261,7 @@ pub fn has_elevenlabs_key() -> bool {
 }
 
 pub(crate) fn elevenlabs_key() -> Option<String> {
-    let usable = |s: String| {
-        let trimmed = s.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    };
-    std::env::var(ELEVENLABS_ENV_VAR)
-        .ok()
-        .and_then(usable)
-        .or_else(|| crate::cleanup::windows_user_env(ELEVENLABS_ENV_VAR).and_then(usable))
+    crate::cleanup::resolve_api_key_env(ELEVENLABS_ENV_VAR)
 }
 
 /// Convert markdown-formatted assistant text into clean, natural plain text suitable for TTS,

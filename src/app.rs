@@ -592,6 +592,12 @@ pub(crate) struct LocalModelsRefreshResult {
 }
 
 pub(crate) fn probe_local_models(ollama_url: &str) -> LocalModelsRefreshResult {
+    probe_local_models_with(|| cleanup::ollama_models(ollama_url))
+}
+
+pub(crate) fn probe_local_models_with(
+    fetch_ollama: impl FnOnce() -> Result<Vec<String>, String>,
+) -> LocalModelsRefreshResult {
     // (a) Built-in local AI probe: invalidate 5 s runtime cache and inspect installed GGUF files only.
     // Never calls ensure_ready(), never downloads, and never spawns llama-server.
     local_llm::supervisor().invalidate_runtime_cache();
@@ -607,7 +613,7 @@ pub(crate) fn probe_local_models(ollama_url: &str) -> LocalModelsRefreshResult {
     };
 
     // (b) Ollama loopback-only GET /api/tags, falling back to disk manifests with available=false.
-    let (ollama_models, ollama_available) = match cleanup::ollama_models(ollama_url) {
+    let (ollama_models, ollama_available) = match fetch_ollama() {
         Ok(mut models) => {
             models.sort();
             models.dedup();
@@ -773,6 +779,7 @@ pub struct DraftrApp {
     models: Vec<String>,
     ollama_available: bool,
     models_refresh_rx: Option<Receiver<LocalModelsRefreshResult>>,
+    ollama_start_rx: Option<Receiver<Result<LocalModelsRefreshResult, String>>>,
     models_refreshing: bool,
     was_voice_ai_open: bool,
     was_voice_modal_2_open: bool,
@@ -1460,6 +1467,7 @@ impl DraftrApp {
             },
             ollama_available: preview,
             models_refresh_rx: None,
+            ollama_start_rx: None,
             models_refreshing: false,
             was_voice_ai_open: false,
             was_voice_modal_2_open: false,
@@ -1661,7 +1669,7 @@ impl DraftrApp {
     }
 
     fn refresh_local_models_async(&mut self) {
-        if self.models_refresh_rx.is_some() {
+        if self.preview() || self.models_refresh_rx.is_some() {
             return;
         }
         let url = self.settings.ollama_url.clone();
@@ -1681,6 +1689,17 @@ impl DraftrApp {
         }
     }
 
+    fn apply_local_models_refresh_result(&mut self, res: LocalModelsRefreshResult) {
+        let mut st = local_llm::supervisor().status();
+        st.runtime_installed = res.runtime_installed;
+        self.local_llm_status = st;
+        self.installed_local_llm_ids = res.installed_builtin_ids;
+        self.models = res.ollama_models;
+        self.ollama_available = res.ollama_available;
+        self.invalidate_model_cache();
+        self.cached_diagnostics_summary = None;
+    }
+
     fn poll_local_models_refresh(&mut self, ctx: &egui::Context) -> bool {
         let Some(rx) = &self.models_refresh_rx else {
             return false;
@@ -1688,20 +1707,85 @@ impl DraftrApp {
         match rx.try_recv() {
             Ok(res) => {
                 self.models_refresh_rx = None;
-                self.models_refreshing = false;
-                let mut st = local_llm::supervisor().status();
-                st.runtime_installed = res.runtime_installed;
-                self.local_llm_status = st;
-                self.installed_local_llm_ids = res.installed_builtin_ids;
-                self.models = res.ollama_models;
-                self.ollama_available = res.ollama_available;
-                self.invalidate_model_cache();
-                self.cached_diagnostics_summary = None;
+                self.models_refreshing = self.ollama_start_rx.is_some();
+                self.apply_local_models_refresh_result(res);
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.models_refresh_rx = None;
-                self.models_refreshing = false;
+                self.models_refreshing = self.ollama_start_rx.is_some();
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
+                false
+            }
+        }
+    }
+
+    fn start_ollama_async(&mut self) {
+        if self.ollama_start_rx.is_some() {
+            return;
+        }
+        let url = self.settings.ollama_url.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ollama_start_rx = Some(rx);
+        self.models_refreshing = true;
+        if std::thread::Builder::new()
+            .name("ollama-start".into())
+            .spawn(move || {
+                let outcome = match cleanup::launch_ollama_service(&url) {
+                    Ok(_) => {
+                        let mut last = probe_local_models(&url);
+                        for _ in 0..15 {
+                            if last.ollama_available {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(400));
+                            last = probe_local_models(&url);
+                        }
+                        Ok(last)
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(outcome);
+            })
+            .is_err()
+        {
+            self.ollama_start_rx = None;
+            self.models_refreshing = self.models_refresh_rx.is_some();
+            self.toast("Could not start Ollama background worker.");
+        }
+    }
+
+    fn poll_ollama_start(&mut self, ctx: &egui::Context) -> bool {
+        let Some(rx) = &self.ollama_start_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(res)) => {
+                self.ollama_start_rx = None;
+                self.models_refreshing = self.models_refresh_rx.is_some();
+                let available = res.ollama_available;
+                self.apply_local_models_refresh_result(res);
+                if available {
+                    self.toast("Ollama is online");
+                } else {
+                    self.toast(
+                        "Launched Ollama — wait a moment and click Refresh if models haven't appeared yet.",
+                    );
+                }
+                true
+            }
+            Ok(Err(msg)) => {
+                self.ollama_start_rx = None;
+                self.models_refreshing = self.models_refresh_rx.is_some();
+                self.toast(msg);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ollama_start_rx = None;
+                self.models_refreshing = self.models_refresh_rx.is_some();
                 false
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -2865,6 +2949,9 @@ impl DraftrApp {
     }
 
     fn refresh_api_keys(&mut self) {
+        if !self.preview() {
+            cleanup::invalidate_user_env_cache();
+        }
         let prev_gemini = self.cached_api_keys.2;
         self.cached_api_keys = compute_api_keys_present(self.preview());
         if self.cached_api_keys.2 && !prev_gemini {
@@ -3184,7 +3271,29 @@ impl DraftrApp {
         self.cached_model_status = None;
         self.insights_dirty = true;
         match install["kind"].as_str() {
-            Some("cleanup") => self.refresh_local_models_async(),
+            Some("cleanup") => {
+                self.refresh_local_models_async();
+                let no_err = install["error"].as_str().unwrap_or("").is_empty();
+                if no_err {
+                    if let Some(id) = install["id"].as_str().filter(|s| !s.is_empty()) {
+                        if self.settings_ui.custom_ollama_model_input.trim() == id {
+                            self.settings_ui.custom_ollama_model_input.clear();
+                            self.settings_ui.custom_ollama_model_error = None;
+                        }
+                        let cur = self.settings.local_model.trim();
+                        let cur_missing_on_disk = !self.preview()
+                            && crate::ui::settings::find_installed_ollama_model(&self.models, cur)
+                                .is_none();
+                        if cur.is_empty() || cur_missing_on_disk {
+                            self.settings.local_model = id.to_owned();
+                            if !self.preview() {
+                                self.persist();
+                            }
+                            self.toast(format!("Installed and selected Ollama model: {id}"));
+                        }
+                    }
+                }
+            }
             Some("local_llm") => {
                 self.refresh_local_llm_installed();
                 self.cached_diagnostics_summary = None;
@@ -3503,7 +3612,10 @@ impl DraftrApp {
 
     fn cancel_hotkey_modal(&mut self) {
         self.hotkey_lease = None;
-        *self.core.controller_capture.lock().unwrap() = None;
+        #[cfg(windows)]
+        {
+            *self.core.controller_capture.lock().unwrap() = None;
+        }
         *self.core.captured_registered_hotkey.lock().unwrap() = None;
         self.core.capture_paused.store(false, Ordering::Release);
         self.hotkey_modal.open = false;
@@ -7043,8 +7155,13 @@ impl DraftrApp {
                         self.hotkey_modal.warning_level = "blocked".into();
                         self.hotkey_modal.warning_message = "Connect an Xbox-compatible controller and try again.".into();
                     } else if let Some((token, _)) = &self.hotkey_lease {
-                        *self.core.controller_capture.lock().unwrap() =
-                            Some(crate::controller::Capture::new(token.clone(), connected));
+                        #[cfg(windows)]
+                        {
+                            *self.core.controller_capture.lock().unwrap() =
+                                Some(crate::controller::Capture::new(token.clone(), connected));
+                        }
+                        #[cfg(not(windows))]
+                        let _ = token;
                         self.hotkey_modal.controller_mode = true;
                         self.hotkey_modal.listening = false;
                         self.hotkey_modal.warning_level = "clear".into();
@@ -9344,6 +9461,120 @@ impl DraftrApp {
                     self.unload_running_local_ai();
                     self.toast("Local AI unloaded (0 MB VRAM)");
                 }
+                UiAction::StartOllama => {
+                    if self.preview() {
+                        self.toast("Starting Ollama is disabled in sample mode.");
+                    } else {
+                        self.toast("Starting Ollama…");
+                        self.start_ollama_async();
+                    }
+                }
+                UiAction::SaveApiKeyEnv { var_name, value } => {
+                    let Some(idx) = cleanup::API_KEY_ENV_VARS
+                        .iter()
+                        .position(|(k, _)| *k == var_name)
+                    else {
+                        continue;
+                    };
+                    if self.preview() {
+                        self.toast("API keys cannot be modified in sample mode.");
+                    } else {
+                        match cleanup::set_user_env_var(&var_name, &value) {
+                            Ok(msg) => {
+                                self.settings_ui.api_key_inputs[idx].clear();
+                                self.settings_ui.api_key_reveal[idx] = false;
+                                self.settings_ui.api_key_editor_open[idx] = false;
+                                self.settings_ui.api_key_status = Some((msg.clone(), false));
+                                self.refresh_api_keys();
+                                self.toast(msg);
+                            }
+                            Err(err) => {
+                                self.settings_ui.api_key_status = Some((err.clone(), true));
+                                self.toast(err);
+                            }
+                        }
+                    }
+                }
+                UiAction::PasteApiKeyEnv { var_name } => {
+                    let Some(idx) = cleanup::API_KEY_ENV_VARS
+                        .iter()
+                        .position(|(k, _)| *k == var_name)
+                    else {
+                        continue;
+                    };
+                    if self.preview() {
+                        self.toast("Clipboard paste is disabled in sample mode.");
+                    } else {
+                        let pasted = arboard::Clipboard::new()
+                            .ok()
+                            .and_then(|mut c| c.get_text().ok())
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty());
+                        match pasted {
+                            Some(text) => {
+                                self.settings_ui.api_key_inputs[idx] = text;
+                                self.settings_ui.api_key_editor_open[idx] = true;
+                                self.settings_ui.api_key_status = Some((
+                                    format!("Pasted into {var_name} — click Save to apply globally."),
+                                    false,
+                                ));
+                            }
+                            None => {
+                                let msg = "Clipboard is empty or has no text.".to_owned();
+                                self.settings_ui.api_key_status = Some((msg.clone(), true));
+                                self.toast(msg);
+                            }
+                        }
+                    }
+                }
+                UiAction::RemoveApiKeyEnv(var_name) => {
+                    let Some(idx) = cleanup::API_KEY_ENV_VARS
+                        .iter()
+                        .position(|(k, _)| *k == var_name)
+                    else {
+                        continue;
+                    };
+                    if self.preview() {
+                        self.toast("API keys cannot be modified in sample mode.");
+                    } else {
+                        match cleanup::remove_user_env_var(&var_name) {
+                            Ok(msg) => {
+                                self.settings_ui.api_key_inputs[idx].clear();
+                                self.settings_ui.api_key_reveal[idx] = false;
+                                self.settings_ui.api_key_editor_open[idx] = false;
+                                self.settings_ui.api_key_status = Some((msg.clone(), false));
+                                self.refresh_api_keys();
+                                self.toast(msg);
+                            }
+                            Err(err) => {
+                                self.settings_ui.api_key_status = Some((err.clone(), true));
+                                self.toast(err);
+                            }
+                        }
+                    }
+                }
+                UiAction::RefreshApiKeys => {
+                    self.refresh_api_keys();
+                    let msg = "Refreshed environment API keys.".to_owned();
+                    self.settings_ui.api_key_status = Some((msg.clone(), false));
+                    self.toast(msg);
+                }
+                UiAction::OpenApiKeysSettings => {
+                    if self.settings.dictation_only {
+                        self.toast(
+                            "Switch to Full Workspace in General · Behavior to manage cloud API keys.",
+                        );
+                    } else {
+                        self.page = Page::Settings;
+                        self.settings_ui.section = SettingsSection::PromptLab;
+                        self.settings_ui.screen_assistant_open = false;
+                        self.settings_ui.voice_modal = 0;
+                        self.settings_ui.search_highlight_key = Some("prompt_lab.cloud".into());
+                        self.settings_ui.search_highlight_until =
+                            ctx.input(|i| i.time) + 2.2;
+                        self.settings_ui.search_scroll_to_key = Some("prompt_lab.cloud".into());
+                    }
+                }
                 UiAction::SetExcludeFromCapture(v) => {
                     self.settings.exclude_from_capture = v;
                     self.apply_capture_exclusion();
@@ -9797,6 +10028,7 @@ impl DraftrApp {
             }
         }
         // Poll controller capture while hotkey modal is open
+        #[cfg(windows)]
         if self.hotkey_modal.open && self.hotkey_modal.controller_mode {
             let picked = self
                 .core
@@ -11243,6 +11475,7 @@ impl DraftrApp {
         self.cancel_active_lab_job();
         self.flush_all_debounced();
         self.persist();
+        self.settings_ui.clear_api_key_drafts();
         storage::flush_history_updates();
         let current_exe = match std::env::current_exe() {
             Ok(p) => p,
@@ -11310,6 +11543,7 @@ impl DraftrApp {
         self.cancel_active_lab_job();
         self.flush_all_debounced();
         self.persist();
+        self.settings_ui.clear_api_key_drafts();
         self.drain_events();
         if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
             return reject(&self.core, "Review kept text on Home. Save a copy, then remove temporary items before quitting.");
@@ -16490,6 +16724,7 @@ impl eframe::App for DraftrApp {
         self.drain_events();
         self.reconcile_assistant_reply_streaming();
         self.poll_local_models_refresh(ctx);
+        self.poll_ollama_start(ctx);
         if self.history.len() > prev_history_len && self.checklist.mark_done("first_dictation") {
             self.checklist.sync_to_settings(&mut self.settings);
         }
@@ -16676,6 +16911,9 @@ impl eframe::App for DraftrApp {
         } else {
             self.integrations_status_refreshed = false;
         }
+        if self.page != Page::Settings || self.settings_ui.section != SettingsSection::PromptLab {
+            self.settings_ui.clear_api_key_drafts();
+        }
         let busy = self.snap.phase != Phase::Idle
             || self.workspace.busy()
             || self.meeting_ui.active
@@ -16722,6 +16960,7 @@ impl eframe::App for DraftrApp {
         }
         self.flush_all_debounced();
         self.persist();
+        self.settings_ui.clear_api_key_drafts();
         self.installer.cancel();
         self.benchmarker.cancel();
         if let Some(cancel) = self.feedback_cancel.take() {
@@ -18632,6 +18871,7 @@ mod close_policy_tests {
             models: Vec::new(),
             ollama_available: false,
             models_refresh_rx: None,
+            ollama_start_rx: None,
             models_refreshing: false,
             was_voice_ai_open: false,
             was_voice_modal_2_open: false,
@@ -27407,9 +27647,11 @@ mod close_policy_tests {
         assert_eq!(app.settings.local_ai_model_id, "qwen3-4b");
         assert_eq!(app.settings.local_model, "missing-model:latest");
 
-        // Wire-protocol check when 127.0.0.1:11434 is free: verify refresh ONLY sends GET /api/tags.
-        if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:11434") {
+        // Wire-protocol check on an isolated ephemeral loopback port: verify refresh ONLY sends GET /api/tags.
+        {
             use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
             let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let reqs_clone = std::sync::Arc::clone(&requests);
             let server = std::thread::spawn(move || {
@@ -27418,6 +27660,7 @@ mod close_policy_tests {
                     r#"{"models":[]}"#,
                 ] {
                     if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                         let mut buf = [0u8; 1024];
                         let n = stream.read(&mut buf).unwrap_or(0);
                         let line = String::from_utf8_lossy(&buf[..n])
@@ -27432,13 +27675,19 @@ mod close_policy_tests {
                             body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                 }
             });
-            let r1 = super::probe_local_models("http://127.0.0.1:11434");
+            let r1 = super::probe_local_models_with(|| {
+                crate::cleanup::ollama_models_at_base_url(&base_url)
+            });
             assert!(r1.ollama_available);
             assert_eq!(r1.ollama_models, vec!["qwen3.5:2b"]);
-            let r2 = super::probe_local_models("http://127.0.0.1:11434");
+            let r2 = super::probe_local_models_with(|| {
+                crate::cleanup::ollama_models_at_base_url(&base_url)
+            });
             assert!(r2.ollama_available);
             assert!(r2.ollama_models.is_empty());
             let _ = server.join();
@@ -30454,5 +30703,80 @@ mod close_policy_tests {
         );
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn api_key_nav_preview_guards_and_ollama_install_completion_selection() {
+        use crate::ui::UiAction;
+        let profile = test_profile("api-key-nav-and-ollama-pull");
+        let mut app = make_test_app_on_page(&profile, super::Page::Settings);
+        let ctx = eframe::egui::Context::default();
+
+        // 1. OpenApiKeysSettings navigates to PromptLab Paid cloud APIs when in Full Workspace.
+        app.settings.dictation_only = false;
+        app.settings_ui.section = SettingsSection::General;
+        app.settings_ui.screen_assistant_open = true;
+        app.settings_ui.voice_modal = 2;
+        app.handle_actions(&ctx, vec![UiAction::OpenApiKeysSettings]);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, SettingsSection::PromptLab);
+        assert!(!app.settings_ui.screen_assistant_open);
+        assert_eq!(app.settings_ui.voice_modal, 0);
+        assert_eq!(
+            app.settings_ui.search_scroll_to_key.as_deref(),
+            Some("prompt_lab.cloud")
+        );
+
+        // Dictation Only blocks OpenApiKeysSettings without switching sections.
+        app.settings.dictation_only = true;
+        app.settings_ui.section = SettingsSection::General;
+        app.handle_actions(&ctx, vec![UiAction::OpenApiKeysSettings]);
+        assert_eq!(app.settings_ui.section, SettingsSection::General);
+
+        // 2. Preview mode blocks mutating env vars or launching Ollama.
+        for action in [
+            UiAction::StartOllama,
+            UiAction::SaveApiKeyEnv {
+                var_name: "OPENAI_API_KEY".into(),
+                value: "sk-test".into(),
+            },
+            UiAction::PasteApiKeyEnv {
+                var_name: "OPENAI_API_KEY".into(),
+            },
+            UiAction::RemoveApiKeyEnv("OPENAI_API_KEY".into()),
+        ] {
+            app.handle_actions(&ctx, vec![action]);
+            assert!(app.ollama_start_rx.is_none());
+            assert!(app.settings_ui.api_key_inputs[1].is_empty());
+        }
+
+        // 3. apply_model_install_completion selects newly pulled Ollama model when local_model is empty,
+        //    and leaves a valid existing local_model intact.
+        app.settings.local_model.clear();
+        app.settings_ui.custom_ollama_model_input = "llama3.2:3b".into();
+        app.settings_ui.custom_ollama_model_error = Some("old error".into());
+        app.apply_model_install_completion(&serde_json::json!({
+            "run_id": 10,
+            "done": true,
+            "kind": "cleanup",
+            "id": "llama3.2:3b",
+            "error": "",
+        }));
+        assert_eq!(app.settings.local_model, "llama3.2:3b");
+        assert!(app.settings_ui.custom_ollama_model_input.is_empty());
+        assert!(app.settings_ui.custom_ollama_model_error.is_none());
+
+        app.models_refresh_rx = None;
+        app.models_refreshing = false;
+        app.apply_model_install_completion(&serde_json::json!({
+            "run_id": 11,
+            "done": true,
+            "kind": "cleanup",
+            "id": "gemma3:4b",
+            "error": "",
+        }));
+        assert_eq!(app.settings.local_model, "llama3.2:3b");
+
+        remove_test_profile(&profile);
     }
 }

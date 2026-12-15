@@ -981,6 +981,22 @@ pub struct SettingsUiState {
     pub search_highlight_key: Option<String>,
     pub search_highlight_until: f64,
     pub search_scroll_to_key: Option<String>,
+    pub api_key_inputs: [String; 4],
+    pub api_key_reveal: [bool; 4],
+    pub api_key_editor_open: [bool; 4],
+    pub api_key_status: Option<(String, bool)>,
+    pub custom_ollama_model_input: String,
+    pub custom_ollama_model_error: Option<String>,
+}
+
+impl SettingsUiState {
+    pub fn clear_api_key_drafts(&mut self) {
+        for input in &mut self.api_key_inputs {
+            input.clear();
+        }
+        self.api_key_reveal = [false; 4];
+        self.api_key_editor_open = [false; 4];
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1746,6 +1762,17 @@ pub enum UiAction {
     SetLocalAiIdleUnloadSecs(u64),
     InstallLocalLlm(String),
     UnloadLocalAiNow,
+    StartOllama,
+    SaveApiKeyEnv {
+        var_name: String,
+        value: String,
+    },
+    PasteApiKeyEnv {
+        var_name: String,
+    },
+    RemoveApiKeyEnv(String),
+    RefreshApiKeys,
+    OpenApiKeysSettings,
     SetExcludeFromCapture(bool),
     SetCallAutoDetect(bool),
     SetVibeCodingEnabled(bool),

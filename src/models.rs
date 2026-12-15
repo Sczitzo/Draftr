@@ -156,6 +156,37 @@ pub fn find_cleanup_entry(id: &str) -> Option<&'static CleanupCatalogEntry> {
     CLEANUP_CATALOG.iter().find(|entry| entry.id == id)
 }
 
+pub fn validate_ollama_model_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter an Ollama model name, e.g. llama3.2:3b.".into());
+    }
+    if trimmed.len() > 128 {
+        return Err("Ollama model name is too long (maximum 128 characters).".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Ollama model name cannot contain spaces or control characters.".into());
+    }
+    if trimmed.contains("..") || trimmed.starts_with(['/', ':']) || trimmed.ends_with(['/', ':']) {
+        return Err("Enter a valid Ollama model name (e.g. llama3.2:3b or namespace/model:tag).".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains(":cloud") || lower.ends_with("-cloud") {
+        return Err("Choose a local Ollama model (cloud models are not used here).".into());
+    }
+    let first_ok = trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let all_ok = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'));
+    if !first_ok || !all_ok {
+        return Err("Enter a valid Ollama model name (letters, numbers, ., _, -, :, / only).".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
 pub fn find_whisper_cli_in(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join("whisper-cli.exe");
     if direct.is_file() {
@@ -433,13 +464,16 @@ impl InstallManager {
         if preview {
             return json!({"ok": false, "message": "Downloads are disabled in sample mode."});
         }
-        let label = match kind {
+        let (id_owned, label) = match kind {
             "cleanup" => match find_cleanup_entry(id) {
-                Some(entry) => entry.name.to_owned(),
-                None => return json!({"ok": false, "message": "Unknown formatting model."}),
+                Some(entry) => (entry.id.to_owned(), entry.name.to_owned()),
+                None => match validate_ollama_model_id(id) {
+                    Ok(valid) => (valid.clone(), valid),
+                    Err(msg) => return json!({"ok": false, "message": msg}),
+                },
             },
             "speech" => match find_speech_entry(id) {
-                Some(entry) if !entry.filename.is_empty() => entry.name.to_owned(),
+                Some(entry) if !entry.filename.is_empty() => (id.to_owned(), entry.name.to_owned()),
                 Some(entry) if entry.id == PARAKEET_ID => {
                     return json!({"ok": false, "message": "Parakeet is included in the full offline Windows ZIP release. Extract the full ZIP or install a Whisper model instead."})
                 }
@@ -448,7 +482,7 @@ impl InstallManager {
                 }
             },
             "local_llm" => match local_llm::find_catalog_entry(id) {
-                Some(entry) if entry.license == "Apache-2.0" => entry.name.to_owned(),
+                Some(entry) if entry.license == "Apache-2.0" => (id.to_owned(), entry.name.to_owned()),
                 _ => {
                     return json!({"ok": false, "message": "Unknown built-in local AI model."})
                 }
@@ -467,7 +501,7 @@ impl InstallManager {
                 run_id: next_id,
                 active: true,
                 kind: kind.to_owned(),
-                id: id.to_owned(),
+                id: id_owned.clone(),
                 label: label.clone(),
                 status: format!("Starting {label}…"),
                 downloaded: 0,
@@ -481,7 +515,6 @@ impl InstallManager {
 
         let mgr = Arc::clone(self);
         let kind_owned = kind.to_owned();
-        let id_owned = id.to_owned();
         let spawned = std::thread::Builder::new()
             .name("model-install".into())
             .spawn(move || {
@@ -2987,10 +3020,28 @@ mod tests {
     }
 
     #[test]
+    fn validate_ollama_model_id_accepts_local_tags_and_rejects_invalid_or_cloud() {
+        assert_eq!(validate_ollama_model_id("  llama3.2:3b ").unwrap(), "llama3.2:3b");
+        assert_eq!(validate_ollama_model_id("hf.co/user/model:q4_k_m").unwrap(), "hf.co/user/model:q4_k_m");
+        assert_eq!(validate_ollama_model_id("gemma3").unwrap(), "gemma3");
+        for bad in ["", "   ", "../evil", "bad model", "qwen3.5:cloud", "my-model-cloud", "/leading", "trailing:", "bad?name"] {
+            assert!(validate_ollama_model_id(bad).is_err(), "expected err for {bad:?}");
+        }
+    }
+
+    #[test]
     fn installer_and_benchmarker_reject_unknown_models_and_preview_mode() {
         let mgr = Arc::new(InstallManager::new());
         assert_eq!(
-            mgr.start("cleanup", "unlisted:99b", "http://127.0.0.1:11434".into(), false)["ok"],
+            mgr.start("local_llm", "unlisted:99b", "http://127.0.0.1:11434".into(), false)["ok"],
+            false
+        );
+        assert_eq!(
+            mgr.start("cleanup", "../evil", "http://127.0.0.1:11434".into(), false)["ok"],
+            false
+        );
+        assert_eq!(
+            mgr.start("cleanup", "qwen3.5:cloud", "http://127.0.0.1:11434".into(), false)["ok"],
             false
         );
         assert_eq!(
