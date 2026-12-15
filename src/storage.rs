@@ -1328,6 +1328,37 @@ pub(crate) fn is_named_mutex_held(name: &str) -> bool {
     }
 }
 
+/// Filename of the per-user Unix/macOS GUI single-instance `flock` lock inside `data_dir()`.
+#[cfg(any(unix, test))]
+pub(crate) const MACOS_INSTANCE_LOCK_FILENAME: &str = ".instance.lock";
+
+/// Returns `true` when the primary Draftr GUI single-instance lock is held in `dir`
+/// without creating the lock file or blocking concurrent readers.
+#[cfg(unix)]
+pub(crate) fn is_instance_lock_held_at(dir: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let lock_path = dir.join(MACOS_INSTANCE_LOCK_FILENAME);
+    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&lock_path) else {
+        return false;
+    };
+    for _ in 0..2 {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if rc == 0 {
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            return false;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => return true,
+            Some(code) if code == libc::EINTR => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Returns `true` when the primary Draftr GUI single-instance mutex (`Local\DraftrSingleInstance`)
 /// is currently held by a running Draftr window.
 #[cfg(windows)]
@@ -1335,7 +1366,12 @@ pub(crate) fn is_gui_single_instance_running() -> bool {
     is_named_mutex_held(SINGLE_INSTANCE_MUTEX_NAME)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub(crate) fn is_gui_single_instance_running() -> bool {
+    is_instance_lock_held_at(&data_dir())
+}
+
+#[cfg(not(any(windows, unix)))]
 pub(crate) fn is_gui_single_instance_running() -> bool {
     false
 }
@@ -3195,5 +3231,69 @@ mod tests {
 
         let tr: crate::transforms::TransformStore = serde_json::from_str(s_raw).unwrap();
         assert_eq!(serde_json::to_value(&tr).unwrap()["future_v2_flag"], serde_json::json!(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_lock_probe_handles_missing_unlocked_shared_and_exclusive_states() {
+        use std::os::fd::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-instance-lock-probe-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join(MACOS_INSTANCE_LOCK_FILENAME);
+
+        // 1. Missing lock file returns false and must not create the file.
+        assert!(!is_instance_lock_held_at(&dir));
+        assert!(
+            !lock_path.exists(),
+            "read-only probe must not create a missing .instance.lock file"
+        );
+
+        // 2. Existing unlocked file and concurrent shared-lock reader both report false.
+        let unlocked = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        assert!(!is_instance_lock_held_at(&dir));
+        let rc_sh = unsafe { libc::flock(unlocked.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        assert_eq!(rc_sh, 0, "LOCK_SH on unlocked file should succeed");
+        assert!(
+            !is_instance_lock_held_at(&dir),
+            "concurrent LOCK_SH probe must not falsely report GUI running"
+        );
+        unsafe { libc::flock(unlocked.as_raw_fd(), libc::LOCK_UN) };
+        drop(unlocked);
+
+        // 3. Exclusive lock holder (GUI single_instance) is detected, even from the same process.
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        let rc_ex = unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc_ex, 0, "LOCK_EX should succeed");
+        assert!(
+            is_instance_lock_held_at(&dir),
+            "probe must detect active LOCK_EX GUI holder"
+        );
+
+        // 4. Releasing the exclusive holder clears detection immediately.
+        drop(holder);
+        assert!(
+            !is_instance_lock_held_at(&dir),
+            "probe must report false immediately after LOCK_EX holder exits"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

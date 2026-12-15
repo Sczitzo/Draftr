@@ -129,7 +129,8 @@ pub fn single_instance() -> bool {
     use std::os::fd::AsRawFd;
 
     let dir = crate::storage::data_dir();
-    let lock_path = dir.join(".instance.lock");
+    let _ = std::fs::create_dir_all(&dir);
+    let lock_path = dir.join(crate::storage::MACOS_INSTANCE_LOCK_FILENAME);
     let sock_path = dir.join("draftr.sock");
 
     let Ok(file) = OpenOptions::new()
@@ -142,8 +143,24 @@ pub fn single_instance() -> bool {
         return true;
     };
 
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
+    // Retry briefly on EWOULDBLOCK so a microsecond LOCK_SH probe from `draftr mcp`
+    // can never cause a simultaneously launching GUI window to misdetect contention.
+    let mut locked = false;
+    for attempt in 0..6 {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            locked = true;
+            break;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
+            Some(code) if (code == libc::EWOULDBLOCK || code == libc::EAGAIN) && attempt < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            _ => break,
+        }
+    }
+    if !locked {
         if let Ok(mut stream) = UnixStream::connect(&sock_path) {
             let _ = stream.write_all(b"SHOW\n");
         }
