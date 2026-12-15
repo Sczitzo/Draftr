@@ -748,6 +748,22 @@ impl<T: ClockPoint> QpcTimeline<T> {
 
         (chosen_elapsed.as_secs_f64() * crate::speech::SAMPLE_RATE as f64).round() as u64
     }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn resolve_wall_capture_16k(
+        &mut self,
+        sample_count: usize,
+        hw_lag: Option<Duration>,
+        now: Instant,
+    ) -> u64 {
+        let lag = hw_lag.unwrap_or_else(|| {
+            Duration::from_secs_f64(sample_count as f64 / crate::speech::SAMPLE_RATE as f64)
+        });
+        let wall_capture = now.checked_sub(lag).unwrap_or(now);
+        let wall_origin = *self.wall_origin.get_or_insert(wall_capture);
+        let wall_elapsed = wall_capture.saturating_duration_since(wall_origin);
+        (wall_elapsed.as_secs_f64() * crate::speech::SAMPLE_RATE as f64).round() as u64
+    }
 }
 
 struct MeetingMixBuffer<T: ClockPoint = cpal::StreamInstant> {
@@ -938,6 +954,32 @@ impl<T: ClockPoint> MeetingMixBuffer<T> {
         let target_start =
             self.sync
                 .resolve_packet_start_16k(true, samples.len(), qpc_capture, qpc_callback, now);
+        let max_pending = self.max_buffered_samples.saturating_add(MEETING_SYNC_LAG_16K * 2);
+        Self::append_aligned(
+            &mut self.loop_pending,
+            self.base_sample_16k,
+            target_start,
+            max_pending,
+            samples,
+        );
+        self.flush_ready_at(now);
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn push_loop_with_wall_lag(
+        &mut self,
+        samples: &[f32],
+        hw_lag: Option<Duration>,
+        now: Instant,
+    ) {
+        if samples.is_empty() {
+            return;
+        }
+        if !self.loopback_active {
+            self.set_loopback_active(true);
+        }
+        self.last_loop_push = Some(now);
+        let target_start = self.sync.resolve_wall_capture_16k(samples.len(), hw_lag, now);
         let max_pending = self.max_buffered_samples.saturating_add(MEETING_SYNC_LAG_16K * 2);
         Self::append_aligned(
             &mut self.loop_pending,
@@ -1241,13 +1283,10 @@ enum MeetingCmd {
     Cancel,
 }
 
-#[cfg(windows)]
-type LoopbackStream = cpal::Stream;
-
 #[cfg(target_os = "macos")]
 type LoopbackStream = mac_loopback::MacLoopbackStream;
 
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 type LoopbackStream = cpal::Stream;
 
 struct ActiveMeeting {
@@ -1558,7 +1597,7 @@ pub(crate) mod mac_loopback {
     use objc2::{class, msg_send};
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     pub(super) const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
@@ -1567,7 +1606,6 @@ pub(crate) mod mac_loopback {
     pub(super) const K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
     pub(super) const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
     pub(super) const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = u32::from_be_bytes(*b"lnam");
-    pub(super) const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
     pub(super) const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 =
         u32::from_be_bytes(*b"dOut");
     pub(super) const K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_PID_TO_PROCESS_OBJECT: u32 =
@@ -1581,10 +1619,11 @@ pub(crate) mod mac_loopback {
     pub(super) const K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN: u32 = 1 << 1;
     pub(super) const K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
     pub(super) const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
+    pub(super) const K_LINEAR_PCM_FORMAT_FLAGS_SAMPLE_FRACTION_MASK: u32 = 0x3F << 7;
     pub(super) const K_AUDIO_TIMESTAMP_HOST_TIME_VALID: u32 = 1 << 1;
     pub(super) const MAX_TAP_CHANNELS: usize = 16;
+    pub(super) const MAX_CALLBACK_FRAMES: usize = 65_536;
     const LOOPBACK_UID_PREFIX: &str = "com.sczitzo.draftr.loopback.";
-    const START_WAIT_MS: u64 = 150;
 
     type AudioObjectID = u32;
     type AudioDeviceIOProcID = *mut c_void;
@@ -1597,6 +1636,9 @@ pub(crate) mod mac_loopback {
         in_output_time: *const AudioTimeStamp,
         in_client_data: *mut c_void,
     ) -> i32;
+    type CreateProcessTapFn =
+        unsafe extern "C" fn(in_description: *mut AnyObject, out_tap_id: *mut AudioObjectID) -> i32;
+    type DestroyProcessTapFn = unsafe extern "C" fn(in_tap_id: AudioObjectID) -> i32;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
@@ -1686,13 +1728,6 @@ pub(crate) mod mac_loopback {
     #[link(name = "CoreAudio", kind = "framework")]
     extern "C" {
         pub(super) fn AudioConvertHostTimeToNanos(in_host_time: u64) -> u64;
-        fn AudioObjectGetPropertyDataSize(
-            in_object_id: AudioObjectID,
-            in_address: *const AudioObjectPropertyAddress,
-            in_qualifier_data_size: u32,
-            in_qualifier_data: *const c_void,
-            out_data_size: *mut u32,
-        ) -> i32;
         fn AudioObjectGetPropertyData(
             in_object_id: AudioObjectID,
             in_address: *const AudioObjectPropertyAddress,
@@ -1701,11 +1736,6 @@ pub(crate) mod mac_loopback {
             io_data_size: *mut u32,
             out_data: *mut c_void,
         ) -> i32;
-        fn AudioHardwareCreateProcessTap(
-            in_description: *mut AnyObject,
-            out_tap_id: *mut AudioObjectID,
-        ) -> i32;
-        fn AudioHardwareDestroyProcessTap(in_tap_id: AudioObjectID) -> i32;
         fn AudioHardwareCreateAggregateDevice(
             in_description: *const c_void,
             out_device_id: *mut AudioObjectID,
@@ -1725,12 +1755,40 @@ pub(crate) mod mac_loopback {
         fn AudioDeviceStop(in_device: AudioObjectID, in_proc_id: AudioDeviceIOProcID) -> i32;
     }
 
+    /// Resolve macOS 14.2+ CoreAudio Process Tap symbols dynamically so older macOS
+    /// versions never crash at `dyld` startup before our runtime version check runs.
+    pub(super) fn resolve_process_tap_fns() -> Option<(CreateProcessTapFn, DestroyProcessTapFn)> {
+        let create_sym = unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT, c"AudioHardwareCreateProcessTap".as_ptr())
+        };
+        let destroy_sym = unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT, c"AudioHardwareDestroyProcessTap".as_ptr())
+        };
+        if create_sym.is_null() || destroy_sym.is_null() {
+            return None;
+        }
+        // SAFETY: Both symbol signatures are verified against MacOSX.sdk
+        // `CoreAudio/AudioHardwareTapping.h` (`API_AVAILABLE(macos(14.2))`).
+        let create_fn: CreateProcessTapFn = unsafe { std::mem::transmute(create_sym) };
+        let destroy_fn: DestroyProcessTapFn = unsafe { std::mem::transmute(destroy_sym) };
+        Some((create_fn, destroy_fn))
+    }
+
     pub(super) fn validate_tap_asbd(asbd: &AudioStreamBasicDescription) -> Result<TapPcmSpec, String> {
         if asbd.m_format_id != K_AUDIO_FORMAT_LINEAR_PCM {
             return Err("system audio tap returned a non-PCM format".into());
         }
         if (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN) != 0 {
             return Err("system audio tap returned unsupported big-endian PCM".into());
+        }
+        if (asbd.m_format_flags & K_LINEAR_PCM_FORMAT_FLAGS_SAMPLE_FRACTION_MASK) != 0 {
+            return Err("system audio tap returned unsupported fixed-point PCM".into());
+        }
+        if asbd.m_frames_per_packet != 1 {
+            return Err(format!(
+                "system audio tap returned unsupported frames-per-packet ({})",
+                asbd.m_frames_per_packet
+            ));
         }
         if !asbd.m_sample_rate.is_finite() || !(4_000.0..=384_000.0).contains(&asbd.m_sample_rate) {
             return Err(format!(
@@ -1758,6 +1816,14 @@ pub(crate) mod mac_loopback {
             }
         };
         let planar = (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
+        let sb = sample_bytes(kind);
+        let expected_bpf = if planar { sb } else { channels * sb };
+        if asbd.m_bytes_per_frame != 0 && asbd.m_bytes_per_frame as usize != expected_bpf {
+            return Err(format!(
+                "system audio tap returned unpacked PCM stride ({} bytes/frame, expected {expected_bpf})",
+                asbd.m_bytes_per_frame
+            ));
+        }
         Ok(TapPcmSpec {
             sample_rate: asbd.m_sample_rate.round() as u32,
             channels,
@@ -1802,7 +1868,13 @@ pub(crate) mod mac_loopback {
         }
     }
 
-    pub(super) fn decode_coreaudio_buffer_list_to_mono(
+    /// Decodes a CoreAudio `AudioBufferList` into finite mono `f32` samples in `out_mono`.
+    ///
+    /// # Safety
+    /// If `list` is non-null, it must be properly aligned and point to a valid `AudioBufferList`
+    /// with at least `(*list).m_number_buffers` initialized `AudioBuffer` entries whose non-null
+    /// `m_data` pointers remain valid for `m_data_byte_size` bytes for the duration of this call.
+    pub(super) unsafe fn decode_coreaudio_buffer_list_to_mono(
         list: *const AudioBufferList,
         spec: TapPcmSpec,
         out_mono: &mut Vec<f32>,
@@ -1811,37 +1883,34 @@ pub(crate) mod mac_loopback {
         if list.is_null() {
             return;
         }
-        let n_bufs = unsafe { (*list).m_number_buffers as usize };
+        let n_bufs = (*list).m_number_buffers as usize;
         if n_bufs == 0 {
             return;
         }
         // Derive provenance from `list: *const AudioBufferList` (never `&(*list).m_buffers[0]`)
         // so indexing trailing buffers `1..n_bufs` at offset `8 + i * 16` is sound.
-        let first_buf = unsafe { std::ptr::addr_of!((*list).m_buffers).cast::<AudioBuffer>() };
+        let first_buf = std::ptr::addr_of!((*list).m_buffers).cast::<AudioBuffer>();
         let sb = sample_bytes(spec.kind);
 
         if spec.planar {
-            let num_ch = n_bufs.min(spec.channels).min(MAX_TAP_CHANNELS);
-            if num_ch == 0 {
+            if n_bufs < spec.channels || spec.channels == 0 || spec.channels > MAX_TAP_CHANNELS {
                 return;
             }
+            let num_ch = spec.channels;
             let mut slices: [&[u8]; MAX_TAP_CHANNELS] = [&[]; MAX_TAP_CHANNELS];
             let mut min_frames = usize::MAX;
             for (i, slot) in slices.iter_mut().enumerate().take(num_ch) {
-                let buf = unsafe { *first_buf.add(i) };
-                if buf.m_data.is_null() || buf.m_data_byte_size == 0 {
+                let buf = *first_buf.add(i);
+                if buf.m_number_channels != 1 || buf.m_data.is_null() || buf.m_data_byte_size == 0 {
                     return;
                 }
                 let byte_len = buf.m_data_byte_size as usize;
                 let frames = byte_len / sb;
-                if frames == 0 {
+                if frames == 0 || frames > MAX_CALLBACK_FRAMES {
                     return;
                 }
                 min_frames = min_frames.min(frames);
-                *slot = unsafe { std::slice::from_raw_parts(buf.m_data.cast::<u8>(), byte_len) };
-            }
-            if min_frames == 0 || min_frames == usize::MAX {
-                return;
+                *slot = std::slice::from_raw_parts(buf.m_data.cast::<u8>(), byte_len);
             }
             let inv_ch = 1.0 / (num_ch as f32);
             out_mono.reserve(min_frames);
@@ -1855,22 +1924,29 @@ pub(crate) mod mac_loopback {
                 out_mono.push(if s.is_finite() { s } else { 0.0 });
             }
         } else {
-            let buf = unsafe { *first_buf };
+            if n_bufs != 1 {
+                return;
+            }
+            let buf = *first_buf;
             if buf.m_data.is_null() || buf.m_data_byte_size == 0 {
                 return;
             }
             let ch = if buf.m_number_channels > 0 {
-                (buf.m_number_channels as usize).min(MAX_TAP_CHANNELS)
+                let reported = buf.m_number_channels as usize;
+                if reported > MAX_TAP_CHANNELS {
+                    return;
+                }
+                reported
             } else {
                 spec.channels.clamp(1, MAX_TAP_CHANNELS)
             };
             let frame_bytes = ch * sb;
             let byte_len = buf.m_data_byte_size as usize;
             let frames = byte_len / frame_bytes;
-            if frames == 0 {
+            if frames == 0 || frames > MAX_CALLBACK_FRAMES {
                 return;
             }
-            let bytes = unsafe { std::slice::from_raw_parts(buf.m_data.cast::<u8>(), byte_len) };
+            let bytes = std::slice::from_raw_parts(buf.m_data.cast::<u8>(), byte_len);
             let inv_ch = 1.0 / (ch as f32);
             out_mono.reserve(frames);
             for frame in 0..frames {
@@ -1885,18 +1961,27 @@ pub(crate) mod mac_loopback {
         }
     }
 
-    pub(super) fn host_time_to_nanos(ts: *const AudioTimeStamp) -> Option<u64> {
+    /// Converts a CoreAudio `AudioTimeStamp` host-time field to nanoseconds.
+    ///
+    /// # Safety
+    /// If `ts` is non-null, it must be properly aligned and point to a valid `AudioTimeStamp`.
+    pub(super) unsafe fn host_time_to_nanos(ts: *const AudioTimeStamp) -> Option<u64> {
         if ts.is_null() {
             return None;
         }
-        let (flags, host_time) = unsafe { ((*ts).m_flags, (*ts).m_host_time) };
+        let (flags, host_time) = ((*ts).m_flags, (*ts).m_host_time);
         if (flags & K_AUDIO_TIMESTAMP_HOST_TIME_VALID) == 0 || host_time == 0 {
             return None;
         }
-        Some(unsafe { AudioConvertHostTimeToNanos(host_time) })
+        Some(AudioConvertHostTimeToNanos(host_time))
     }
 
-    pub(super) fn capture_lag_from_timestamps(
+    /// Computes CoreAudio capture latency (`in_now - in_input_time`), bounded by `MAX_QPC_CALLBACK_LAG`.
+    ///
+    /// # Safety
+    /// Any non-null pointer passed for `in_input_time` or `in_now` must be properly aligned and
+    /// point to a valid `AudioTimeStamp`.
+    pub(super) unsafe fn capture_lag_from_timestamps(
         in_input_time: *const AudioTimeStamp,
         in_now: *const AudioTimeStamp,
     ) -> Option<Duration> {
@@ -1911,25 +1996,42 @@ pub(crate) mod mac_loopback {
         }
     }
 
-    fn read_cf_string_property(obj_id: AudioObjectID, selector: u32, scope: u32) -> Option<String> {
+    fn get_audio_property<T: Copy + Default>(
+        obj_id: AudioObjectID,
+        selector: u32,
+        scope: u32,
+        qualifier: Option<(*const c_void, u32)>,
+    ) -> Option<T> {
         let addr = AudioObjectPropertyAddress {
             m_selector: selector,
             m_scope: scope,
             m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
         };
-        let mut cf_str: *const c_void = std::ptr::null();
-        let mut size = std::mem::size_of::<*const c_void>() as u32;
+        let (q_ptr, q_size) = qualifier.unwrap_or((std::ptr::null(), 0));
+        let mut out = T::default();
+        let expected = std::mem::size_of::<T>() as u32;
+        let mut size = expected;
         let status = unsafe {
             AudioObjectGetPropertyData(
                 obj_id,
                 &addr,
-                0,
-                std::ptr::null(),
+                q_size,
+                q_ptr,
                 &mut size,
-                (&mut cf_str as *mut *const c_void).cast::<c_void>(),
+                (&mut out as *mut T).cast::<c_void>(),
             )
         };
-        if status != 0 || cf_str.is_null() {
+        if status == 0 && size == expected {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn read_cf_string_property(obj_id: AudioObjectID, selector: u32, scope: u32) -> Option<String> {
+        let raw_ptr = get_audio_property::<usize>(obj_id, selector, scope, None)?;
+        let cf_str = raw_ptr as *const c_void;
+        if cf_str.is_null() {
             return None;
         }
         let out = autoreleasepool(|_| unsafe {
@@ -1944,160 +2046,54 @@ pub(crate) mod mac_loopback {
         out
     }
 
-    unsafe fn ns_string(s: &str) -> *mut AnyObject {
-        let clean = s.replace('\0', "");
-        let cstr = CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap());
-        msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()]
+    unsafe fn ns_cstr(c: &CStr) -> Option<*mut AnyObject> {
+        let ptr: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()];
+        (!ptr.is_null()).then_some(ptr)
     }
 
-    fn default_output_device_label() -> Result<String, String> {
-        let addr = AudioObjectPropertyAddress {
-            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-        };
-        let mut dev_id: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
-        let mut size = std::mem::size_of::<AudioObjectID>() as u32;
-        let status = unsafe {
-            AudioObjectGetPropertyData(
-                K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                &addr,
-                0,
-                std::ptr::null(),
-                &mut size,
-                (&mut dev_id as *mut AudioObjectID).cast::<c_void>(),
-            )
-        };
-        if status != 0 || dev_id == K_AUDIO_OBJECT_UNKNOWN {
-            return Err("no default speaker was found for system audio loopback".into());
-        }
-        Ok(
-            read_cf_string_property(dev_id, K_AUDIO_OBJECT_PROPERTY_NAME, K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "System audio".into()),
+    unsafe fn ns_string(s: &str) -> Option<*mut AnyObject> {
+        let clean = s.replace('\0', "");
+        let cstr = CString::new(clean).ok()?;
+        ns_cstr(&cstr)
+    }
+
+    fn default_output_device_info() -> Result<(String, Option<String>), String> {
+        let dev_id = get_audio_property::<AudioObjectID>(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            None,
         )
+        .filter(|&id| id != K_AUDIO_OBJECT_UNKNOWN)
+        .ok_or_else(|| "no default speaker was found for system audio loopback".to_string())?;
+        let label = read_cf_string_property(
+            dev_id,
+            K_AUDIO_OBJECT_PROPERTY_NAME,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        )
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "System audio".into());
+        let uid = read_cf_string_property(
+            dev_id,
+            K_AUDIO_DEVICE_PROPERTY_DEVICE_UID,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        )
+        .filter(|s| !s.trim().is_empty());
+        Ok((label, uid))
     }
 
     fn current_process_audio_object_id() -> Option<AudioObjectID> {
-        let addr = AudioObjectPropertyAddress {
-            m_selector: K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_PID_TO_PROCESS_OBJECT,
-            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-        };
         let pid: i32 = unsafe { libc::getpid() };
-        let mut obj_id: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
-        let mut size = std::mem::size_of::<AudioObjectID>() as u32;
-        let status = unsafe {
-            AudioObjectGetPropertyData(
-                K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                &addr,
-                std::mem::size_of::<i32>() as u32,
+        get_audio_property::<AudioObjectID>(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_PID_TO_PROCESS_OBJECT,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            Some((
                 (&pid as *const i32).cast::<c_void>(),
-                &mut size,
-                (&mut obj_id as *mut AudioObjectID).cast::<c_void>(),
-            )
-        };
-        if status == 0 && obj_id != K_AUDIO_OBJECT_UNKNOWN {
-            Some(obj_id)
-        } else {
-            None
-        }
-    }
-
-    fn read_asbd_property(
-        obj_id: AudioObjectID,
-        selector: u32,
-        scope: u32,
-    ) -> Option<AudioStreamBasicDescription> {
-        let addr = AudioObjectPropertyAddress {
-            m_selector: selector,
-            m_scope: scope,
-            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-        };
-        let mut asbd = AudioStreamBasicDescription::default();
-        let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
-        let status = unsafe {
-            AudioObjectGetPropertyData(
-                obj_id,
-                &addr,
-                0,
-                std::ptr::null(),
-                &mut size,
-                (&mut asbd as *mut AudioStreamBasicDescription).cast::<c_void>(),
-            )
-        };
-        if status == 0 && size == std::mem::size_of::<AudioStreamBasicDescription>() as u32 {
-            Some(asbd)
-        } else {
-            None
-        }
-    }
-
-    struct TapGuard(AudioObjectID);
-    impl TapGuard {
-        fn disarm(&mut self) -> AudioObjectID {
-            std::mem::replace(&mut self.0, K_AUDIO_OBJECT_UNKNOWN)
-        }
-    }
-    impl Drop for TapGuard {
-        fn drop(&mut self) {
-            if self.0 != K_AUDIO_OBJECT_UNKNOWN {
-                unsafe {
-                    let _ = AudioHardwareDestroyProcessTap(self.0);
-                }
-            }
-        }
-    }
-
-    struct AggregateDeviceGuard(AudioObjectID);
-    impl AggregateDeviceGuard {
-        fn disarm(&mut self) -> AudioObjectID {
-            std::mem::replace(&mut self.0, K_AUDIO_OBJECT_UNKNOWN)
-        }
-    }
-    impl Drop for AggregateDeviceGuard {
-        fn drop(&mut self) {
-            if self.0 != K_AUDIO_OBJECT_UNKNOWN {
-                unsafe {
-                    let _ = AudioHardwareDestroyAggregateDevice(self.0);
-                }
-            }
-        }
-    }
-
-    struct IoProcGuard {
-        dev: AudioObjectID,
-        proc_id: AudioDeviceIOProcID,
-    }
-    impl IoProcGuard {
-        fn disarm(&mut self) -> AudioDeviceIOProcID {
-            std::mem::replace(&mut self.proc_id, std::ptr::null_mut())
-        }
-    }
-    impl Drop for IoProcGuard {
-        fn drop(&mut self) {
-            if self.dev != K_AUDIO_OBJECT_UNKNOWN && !self.proc_id.is_null() {
-                unsafe {
-                    let _ = AudioDeviceDestroyIOProcID(self.dev, self.proc_id);
-                }
-            }
-        }
-    }
-
-    struct CtxGuard(*mut MacTapCallbackCtx);
-    impl CtxGuard {
-        fn disarm(&mut self) -> *mut MacTapCallbackCtx {
-            std::mem::replace(&mut self.0, std::ptr::null_mut())
-        }
-    }
-    impl Drop for CtxGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    drop(Box::from_raw(self.0));
-                }
-            }
-        }
+                std::mem::size_of::<i32>() as u32,
+            )),
+        )
+        .filter(|&id| id != K_AUDIO_OBJECT_UNKNOWN)
     }
 
     struct MacTapCallbackCtx {
@@ -2141,65 +2137,54 @@ pub(crate) mod mac_loopback {
                 return;
             }
             let now = Instant::now();
-            let adjusted_now =
-                if let Some(hw_lag) = capture_lag_from_timestamps(in_input_time, in_now) {
-                    let packet_dur = Duration::from_secs_f64(
-                        ctx.out_16k.len() as f64 / crate::speech::SAMPLE_RATE as f64,
-                    );
-                    if hw_lag > packet_dur {
-                        now.checked_sub(hw_lag - packet_dur).unwrap_or(now)
-                    } else {
-                        now
-                    }
-                } else {
-                    now
-                };
+            let hw_lag = capture_lag_from_timestamps(in_input_time, in_now);
             if let Ok(mut guard) = ctx.mix.lock() {
-                guard.push_loop_with_clock(&ctx.out_16k, None, None, adjusted_now);
+                guard.push_loop_with_wall_lag(&ctx.out_16k, hw_lag, now);
             }
         }));
         0
     }
 
     pub(super) struct MacLoopbackStream {
+        destroy_tap_fn: DestroyProcessTapFn,
         tap_id: AudioObjectID,
         agg_id: AudioObjectID,
         io_proc_id: AudioDeviceIOProcID,
         ctx_ptr: *mut MacTapCallbackCtx,
         stopping: Arc<AtomicBool>,
-        started: Arc<AtomicBool>,
-        start_thread: Option<std::thread::JoinHandle<()>>,
+        started: bool,
     }
 
     impl Drop for MacLoopbackStream {
         fn drop(&mut self) {
             self.stopping.store(true, Ordering::SeqCst);
-            unsafe {
-                let _ = AudioDeviceStop(self.agg_id, self.io_proc_id);
+            let mut safe_to_free_ctx = true;
+            if self.started && self.agg_id != K_AUDIO_OBJECT_UNKNOWN && !self.io_proc_id.is_null() {
+                unsafe {
+                    let _ = AudioDeviceStop(self.agg_id, self.io_proc_id);
+                }
             }
-            if !self.started.load(Ordering::Acquire) {
-                // Unblock a pending `tapautostart` `AudioDeviceStart` before joining its thread.
+            if self.agg_id != K_AUDIO_OBJECT_UNKNOWN && !self.io_proc_id.is_null() {
+                let st = unsafe { AudioDeviceDestroyIOProcID(self.agg_id, self.io_proc_id) };
+                if self.started && st != 0 {
+                    // Never risk UAF if CoreAudio refuses to unregister a started IOProc.
+                    safe_to_free_ctx = false;
+                }
+            }
+            if self.agg_id != K_AUDIO_OBJECT_UNKNOWN {
                 unsafe {
                     let _ = AudioHardwareDestroyAggregateDevice(self.agg_id);
                 }
-                if let Some(handle) = self.start_thread.take() {
-                    let _ = handle.join();
-                }
+            }
+            if self.tap_id != K_AUDIO_OBJECT_UNKNOWN {
                 unsafe {
-                    let _ = AudioDeviceDestroyIOProcID(self.agg_id, self.io_proc_id);
-                }
-            } else {
-                if let Some(handle) = self.start_thread.take() {
-                    let _ = handle.join();
-                }
-                unsafe {
-                    let _ = AudioDeviceDestroyIOProcID(self.agg_id, self.io_proc_id);
-                    let _ = AudioHardwareDestroyAggregateDevice(self.agg_id);
+                    let _ = (self.destroy_tap_fn)(self.tap_id);
                 }
             }
-            unsafe {
-                let _ = AudioHardwareDestroyProcessTap(self.tap_id);
-                drop(Box::from_raw(self.ctx_ptr));
+            if safe_to_free_ctx && !self.ctx_ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.ctx_ptr));
+                }
             }
         }
     }
@@ -2208,7 +2193,13 @@ pub(crate) mod mac_loopback {
         mix: Arc<Mutex<MeetingMixBuffer>>,
         levels: MeetingLevels,
     ) -> Result<(MacLoopbackStream, String), String> {
-        let label = default_output_device_label()?;
+        let (label, output_uid) = default_output_device_info()?;
+        let Some((create_tap_fn, destroy_tap_fn)) = resolve_process_tap_fns() else {
+            return Err(
+                "System audio capture requires macOS 14.2 or newer (recording microphone only)."
+                    .into(),
+            );
+        };
         let Some(tap_cls) = AnyClass::get(c"CATapDescription") else {
             return Err(
                 "System audio capture requires macOS 14.2 or newer (recording microphone only)."
@@ -2216,29 +2207,58 @@ pub(crate) mod mac_loopback {
             );
         };
 
+        let stopping = Arc::new(AtomicBool::new(false));
+        // Build `MacLoopbackStream` incrementally so a single `Drop` cleans up any partial step.
+        let mut stream = MacLoopbackStream {
+            destroy_tap_fn,
+            tap_id: K_AUDIO_OBJECT_UNKNOWN,
+            agg_id: K_AUDIO_OBJECT_UNKNOWN,
+            io_proc_id: std::ptr::null_mut(),
+            ctx_ptr: std::ptr::null_mut(),
+            stopping: stopping.clone(),
+            started: false,
+        };
+
         let own_proc_obj = current_process_audio_object_id();
         let (tap_id, fallback_uuid) = autoreleasepool(|_| unsafe {
             let exclude_arr: *mut AnyObject = if let Some(proc_obj) = own_proc_obj {
                 let num: *mut AnyObject =
                     msg_send![class!(NSNumber), numberWithUnsignedInt: proc_obj];
+                if num.is_null() {
+                    return Err("Could not allocate CoreAudio process ID wrapper.".to_string());
+                }
                 msg_send![class!(NSArray), arrayWithObject: num]
             } else {
                 msg_send![class!(NSArray), array]
             };
+            if exclude_arr.is_null() {
+                return Err("Could not allocate CoreAudio exclusion list.".to_string());
+            }
             let alloc: *mut AnyObject = msg_send![tap_cls, alloc];
             let desc: *mut AnyObject =
                 msg_send![alloc, initMonoGlobalTapButExcludeProcesses: exclude_arr];
             if desc.is_null() {
                 return Err("Could not create macOS CoreAudio process tap description.".to_string());
             }
-            let ns_name = ns_string("Draftr Meeting System Audio");
+            let _: *mut AnyObject = msg_send![desc, autorelease];
+
+            let Some(ns_name) = ns_cstr(c"Draftr Meeting System Audio") else {
+                return Err("Could not allocate CoreAudio tap name.".to_string());
+            };
             let uuid: *mut AnyObject = msg_send![class!(NSUUID), UUID];
+            if uuid.is_null() {
+                return Err("Could not allocate CoreAudio tap UUID.".to_string());
+            }
             let uuid_ns: *mut AnyObject = msg_send![uuid, UUIDString];
-            let uuid_cstr: *const c_char = msg_send![uuid_ns, UTF8String];
-            let uuid_str = if uuid_cstr.is_null() {
+            let uuid_str = if uuid_ns.is_null() {
                 String::new()
             } else {
-                CStr::from_ptr(uuid_cstr).to_string_lossy().into_owned()
+                let uuid_cstr: *const c_char = msg_send![uuid_ns, UTF8String];
+                if uuid_cstr.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(uuid_cstr).to_string_lossy().into_owned()
+                }
             };
             let _: () = msg_send![desc, setName: ns_name];
             let _: () = msg_send![desc, setUUID: uuid];
@@ -2246,8 +2266,7 @@ pub(crate) mod mac_loopback {
             let _: () = msg_send![desc, setMuteBehavior: 0isize]; // CATapUnmuted
 
             let mut out_tap: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
-            let status = AudioHardwareCreateProcessTap(desc, &mut out_tap);
-            let _: () = msg_send![desc, release];
+            let status = create_tap_fn(desc, &mut out_tap);
             if status != 0 || out_tap == K_AUDIO_OBJECT_UNKNOWN {
                 return Err(format!(
                     "System audio capture isn't allowed or available (CoreAudio status {status}) — allow Draftr under System Settings → Privacy & Security → Screen & System Audio Recording (System Audio Recording Only)."
@@ -2255,7 +2274,7 @@ pub(crate) mod mac_loopback {
             }
             Ok((out_tap, uuid_str))
         })?;
-        let mut tap_guard = TapGuard(tap_id);
+        stream.tap_id = tap_id;
 
         let tap_uid = read_cf_string_property(
             tap_id,
@@ -2270,66 +2289,133 @@ pub(crate) mod mac_loopback {
 
         let agg_id = autoreleasepool(|_| unsafe {
             let ns_yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
-            let sub_tap_keys = [ns_string("uid"), ns_string("drift")];
-            let sub_tap_vals = [ns_string(&tap_uid), ns_yes];
+            let ns_no: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::NO];
+            let (Some(k_uid), Some(k_drift), Some(v_tap_uid)) =
+                (ns_cstr(c"uid"), ns_cstr(c"drift"), ns_string(&tap_uid))
+            else {
+                return Err("Could not allocate CoreAudio sub-tap dictionary keys.".to_string());
+            };
+            if ns_yes.is_null() || ns_no.is_null() {
+                return Err("Could not allocate CoreAudio boolean wrapper.".to_string());
+            }
+            let sub_tap_keys = [k_uid, k_drift];
+            let sub_tap_vals = [v_tap_uid, ns_yes];
             let sub_tap_dict: *mut AnyObject = msg_send![
                 class!(NSDictionary),
                 dictionaryWithObjects: sub_tap_vals.as_ptr(),
                 forKeys: sub_tap_keys.as_ptr(),
                 count: 2usize
             ];
+            if sub_tap_dict.is_null() {
+                return Err("Could not build CoreAudio sub-tap dictionary.".to_string());
+            }
             let tap_list: *mut AnyObject =
                 msg_send![class!(NSArray), arrayWithObject: sub_tap_dict];
+            if tap_list.is_null() {
+                return Err("Could not build CoreAudio tap list.".to_string());
+            }
 
             let agg_uid = format!("{LOOPBACK_UID_PREFIX}{tap_uid}");
-            let keys = [
-                ns_string("name"),
-                ns_string("uid"),
-                ns_string("private"),
-                ns_string("tapautostart"),
-                ns_string("taps"),
-            ];
-            let vals = [
-                ns_string("Draftr System Audio Tap"),
+            let (
+                Some(k_name),
+                Some(k_priv),
+                Some(k_stacked),
+                Some(k_autostart),
+                Some(k_taps),
+                Some(k_clock),
+                Some(v_name),
+                Some(v_agg_uid),
+            ) = (
+                ns_cstr(c"name"),
+                ns_cstr(c"private"),
+                ns_cstr(c"stacked"),
+                ns_cstr(c"tapautostart"),
+                ns_cstr(c"taps"),
+                ns_cstr(c"clock"),
+                ns_cstr(c"Draftr System Audio Tap"),
                 ns_string(&agg_uid),
-                ns_yes,
-                ns_yes,
-                tap_list,
-            ];
-            let agg_dict: *mut AnyObject = msg_send![
-                class!(NSDictionary),
-                dictionaryWithObjects: vals.as_ptr(),
-                forKeys: keys.as_ptr(),
-                count: 5usize
-            ];
+            )
+            else {
+                return Err("Could not allocate CoreAudio aggregate dictionary keys.".to_string());
+            };
 
-            let mut out_agg: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
-            let status = AudioHardwareCreateAggregateDevice(agg_dict.cast::<c_void>(), &mut out_agg);
-            if status != 0 || out_agg == K_AUDIO_OBJECT_UNKNOWN {
-                return Err(format!(
-                    "Could not create private CoreAudio tap device (status {status})."
-                ));
+            let create_agg = |clock_uid: Option<&str>| -> Result<AudioObjectID, i32> {
+                let mut keys = [
+                    k_name,
+                    k_uid,
+                    k_priv,
+                    k_stacked,
+                    k_autostart,
+                    k_taps,
+                    std::ptr::null_mut(),
+                ];
+                let mut vals = [
+                    v_name,
+                    v_agg_uid,
+                    ns_yes,
+                    ns_no,
+                    ns_yes,
+                    tap_list,
+                    std::ptr::null_mut(),
+                ];
+                let mut count = 6usize;
+                if let Some(uid_str) = clock_uid {
+                    if let Some(v_clock) = ns_string(uid_str) {
+                        // Use `clock` (not `subdevices`) so AirPods/headset mic inputs are never
+                        // opened or prepended to `inInputData`.
+                        keys[count] = k_clock;
+                        vals[count] = v_clock;
+                        count += 1;
+                    }
+                }
+                let agg_dict: *mut AnyObject = msg_send![
+                    class!(NSDictionary),
+                    dictionaryWithObjects: vals.as_ptr(),
+                    forKeys: keys.as_ptr(),
+                    count: count
+                ];
+                if agg_dict.is_null() {
+                    return Err(-1);
+                }
+                let mut out_agg: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
+                let status =
+                    AudioHardwareCreateAggregateDevice(agg_dict.cast::<c_void>(), &mut out_agg);
+                if status == 0 && out_agg != K_AUDIO_OBJECT_UNKNOWN {
+                    Ok(out_agg)
+                } else {
+                    Err(status)
+                }
+            };
+
+            match output_uid.as_deref() {
+                Some(uid_str) => create_agg(Some(uid_str)).or_else(|_| create_agg(None)),
+                None => create_agg(None),
             }
-            Ok(out_agg)
+            .map_err(|status| {
+                format!("Could not create private CoreAudio tap device (status {status}).")
+            })
         })?;
-        let mut agg_guard = AggregateDeviceGuard(agg_id);
+        stream.agg_id = agg_id;
 
-        let asbd = read_asbd_property(
-            agg_id,
-            K_AUDIO_DEVICE_PROPERTY_STREAM_FORMAT,
-            K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT,
+        // Query the tap's own format first because `tap_id` always knows its PCM format
+        // immediately, even before `tapautostart` receives its first audio packet.
+        let asbd = get_audio_property::<AudioStreamBasicDescription>(
+            tap_id,
+            K_AUDIO_TAP_PROPERTY_FORMAT,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            None,
         )
         .or_else(|| {
-            read_asbd_property(
-                tap_id,
-                K_AUDIO_TAP_PROPERTY_FORMAT,
-                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            get_audio_property::<AudioStreamBasicDescription>(
+                agg_id,
+                K_AUDIO_DEVICE_PROPERTY_STREAM_FORMAT,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT,
+                None,
             )
         })
         .ok_or_else(|| "Could not read audio format from CoreAudio system tap.".to_string())?;
         let spec = validate_tap_asbd(&asbd)?;
 
-        let stopping = Arc::new(AtomicBool::new(false));
         let ctx_box = Box::new(MacTapCallbackCtx {
             spec,
             resampler: StreamResampler::new(spec.sample_rate, crate::speech::SAMPLE_RATE as u32),
@@ -2337,17 +2423,16 @@ pub(crate) mod mac_loopback {
             out_16k: Vec::with_capacity(2048),
             mix,
             levels,
-            stopping: stopping.clone(),
+            stopping,
         });
-        // LIFO drop order on any early return: io_guard -> ctx_guard -> agg_guard -> tap_guard.
-        let mut ctx_guard = CtxGuard(Box::into_raw(ctx_box));
+        stream.ctx_ptr = Box::into_raw(ctx_box);
 
         let mut io_proc_id: AudioDeviceIOProcID = std::ptr::null_mut();
         let create_io_status = unsafe {
             AudioDeviceCreateIOProcID(
                 agg_id,
                 io_proc_cb,
-                ctx_guard.0.cast::<c_void>(),
+                stream.ctx_ptr.cast::<c_void>(),
                 &mut io_proc_id,
             )
         };
@@ -2356,117 +2441,16 @@ pub(crate) mod mac_loopback {
                 "Could not attach CoreAudio system-audio callback (status {create_io_status})."
             ));
         }
-        let mut io_guard = IoProcGuard {
-            dev: agg_id,
-            proc_id: io_proc_id,
-        };
+        stream.io_proc_id = io_proc_id;
 
-        let started = Arc::new(AtomicBool::new(false));
-        let started_bg = started.clone();
-        let stopping_bg = stopping.clone();
-        let proc_addr = io_proc_id as usize;
-        let (tx, rx) = mpsc::sync_channel::<Result<(), i32>>(1);
-        let start_thread = std::thread::Builder::new()
-            .name("macos-tap-start".into())
-            .spawn(move || {
-                if stopping_bg.load(Ordering::Acquire) {
-                    let _ = tx.send(Err(-1));
-                    return;
-                }
-                let st = unsafe { AudioDeviceStart(agg_id, proc_addr as AudioDeviceIOProcID) };
-                if st == 0 {
-                    started_bg.store(true, Ordering::Release);
-                    let _ = tx.send(Ok(()));
-                } else {
-                    let _ = tx.send(Err(st));
-                }
-            })
-            .map_err(|e| format!("Could not start macOS system-audio helper thread: {e}"))?;
-
-        match rx.recv_timeout(Duration::from_millis(START_WAIT_MS)) {
-            Ok(Ok(())) | Err(mpsc::RecvTimeoutError::Timeout) => Ok((
-                MacLoopbackStream {
-                    tap_id: tap_guard.disarm(),
-                    agg_id: agg_guard.disarm(),
-                    io_proc_id: io_guard.disarm(),
-                    ctx_ptr: ctx_guard.disarm(),
-                    stopping,
-                    started,
-                    start_thread: Some(start_thread),
-                },
-                label,
-            )),
-            Ok(Err(status)) => {
-                stopping.store(true, Ordering::SeqCst);
-                let _ = start_thread.join();
-                Err(format!(
-                    "System audio capture could not start (CoreAudio status {status}) — allow Draftr under System Settings → Privacy & Security → Screen & System Audio Recording (System Audio Recording Only)."
-                ))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                stopping.store(true, Ordering::SeqCst);
-                let _ = start_thread.join();
-                Err("System audio capture worker stopped unexpectedly.".into())
-            }
+        let start_status = unsafe { AudioDeviceStart(agg_id, io_proc_id) };
+        if start_status != 0 {
+            return Err(format!(
+                "System audio capture could not start (CoreAudio status {start_status}) — allow Draftr under System Settings → Privacy & Security → Screen & System Audio Recording (System Audio Recording Only)."
+            ));
         }
-    }
-
-    /// Defensively removes any stray `com.sczitzo.draftr.loopback.*` CoreAudio aggregate
-    /// device left behind by an abnormal termination. Uses standard HAL device enumeration
-    /// (never triggers Screen/Audio Recording TCC prompts).
-    pub(crate) fn sweep_orphaned_loopback_devices() {
-        let addr = AudioObjectPropertyAddress {
-            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
-            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-        };
-        let mut size: u32 = 0;
-        let st_size = unsafe {
-            AudioObjectGetPropertyDataSize(
-                K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                &addr,
-                0,
-                std::ptr::null(),
-                &mut size,
-            )
-        };
-        let elem = std::mem::size_of::<AudioObjectID>() as u32;
-        if st_size != 0 || size < elem {
-            return;
-        }
-        let count = (size / elem) as usize;
-        let mut devices = vec![K_AUDIO_OBJECT_UNKNOWN; count];
-        let mut io_size = (count * std::mem::size_of::<AudioObjectID>()) as u32;
-        let st_data = unsafe {
-            AudioObjectGetPropertyData(
-                K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                &addr,
-                0,
-                std::ptr::null(),
-                &mut io_size,
-                devices.as_mut_ptr().cast::<c_void>(),
-            )
-        };
-        if st_data != 0 {
-            return;
-        }
-        let actual = (io_size / elem) as usize;
-        for &dev_id in devices.iter().take(actual) {
-            if dev_id == K_AUDIO_OBJECT_UNKNOWN {
-                continue;
-            }
-            if let Some(uid) = read_cf_string_property(
-                dev_id,
-                K_AUDIO_DEVICE_PROPERTY_DEVICE_UID,
-                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            ) {
-                if uid.starts_with(LOOPBACK_UID_PREFIX) {
-                    unsafe {
-                        let _ = AudioHardwareDestroyAggregateDevice(dev_id);
-                    }
-                }
-            }
-        }
+        stream.started = true;
+        Ok((stream, label))
     }
 }
 
@@ -3466,6 +3450,7 @@ mod mac_loopback_tests {
             m_sample_rate: 44_100.0,
             m_format_flags: K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER
                 | K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED,
+            m_bytes_per_frame: 2,
             m_channels_per_frame: 2,
             m_bits_per_channel: 16,
             ..base_f32
@@ -3482,13 +3467,14 @@ mod mac_loopback_tests {
 
         let interleaved_i32 = AudioStreamBasicDescription {
             m_format_flags: K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER,
+            m_bytes_per_frame: 8,
             m_channels_per_frame: 2,
             m_bits_per_channel: 32,
             ..base_f32
         };
         assert_eq!(validate_tap_asbd(&interleaved_i32).unwrap().kind, TapSampleKind::Int32);
 
-        // Reject invalid formats
+        // Reject invalid formats, unpacked stride, fixed-point flags, and non-1 frames/packet
         assert!(validate_tap_asbd(&AudioStreamBasicDescription {
             m_format_id: u32::from_be_bytes(*b"aac "),
             ..base_f32
@@ -3496,6 +3482,25 @@ mod mac_loopback_tests {
         .is_err());
         assert!(validate_tap_asbd(&AudioStreamBasicDescription {
             m_format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN,
+            ..base_f32
+        })
+        .is_err());
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_format_flags: K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER | (1 << 7),
+            m_bits_per_channel: 16,
+            m_bytes_per_frame: 2,
+            ..base_f32
+        })
+        .is_err());
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_frames_per_packet: 2,
+            ..base_f32
+        })
+        .is_err());
+        assert!(validate_tap_asbd(&AudioStreamBasicDescription {
+            m_format_flags: K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER,
+            m_bits_per_channel: 16,
+            m_bytes_per_frame: 4, // unpacked 16-in-32
             ..base_f32
         })
         .is_err());
@@ -3528,6 +3533,14 @@ mod mac_loopback_tests {
     }
 
     #[test]
+    fn process_tap_dlsym_symbols_resolve_on_macos_14_2_plus() {
+        assert!(
+            resolve_process_tap_fns().is_some(),
+            "CoreAudio Process Tap symbols should resolve via dlsym on macOS 14.2+"
+        );
+    }
+
+    #[test]
     fn decode_coreaudio_buffer_list_handles_mono_interleaved_planar_and_edge_cases() {
         let mut out = Vec::new();
 
@@ -3547,7 +3560,7 @@ mod mac_loopback_tests {
             kind: TapSampleKind::Float32,
             planar: false,
         };
-        decode_coreaudio_buffer_list_to_mono(&mono_list, mono_spec, &mut out);
+        unsafe { decode_coreaudio_buffer_list_to_mono(&mono_list, mono_spec, &mut out) };
         assert_eq!(out, vec![0.25, 0.0, -0.5, 0.0]);
 
         // 2. Interleaved stereo f32
@@ -3566,7 +3579,7 @@ mod mac_loopback_tests {
             kind: TapSampleKind::Float32,
             planar: false,
         };
-        decode_coreaudio_buffer_list_to_mono(&inter_list, stereo_inter, &mut out);
+        unsafe { decode_coreaudio_buffer_list_to_mono(&inter_list, stereo_inter, &mut out) };
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.5).abs() < 1e-6);
         assert!((out[1] - 0.0).abs() < 1e-6);
@@ -3595,11 +3608,13 @@ mod mac_loopback_tests {
             kind: TapSampleKind::Float32,
             planar: true,
         };
-        decode_coreaudio_buffer_list_to_mono(
-            (&planar_list as *const TwoBufferList).cast::<AudioBufferList>(),
-            stereo_planar,
-            &mut out,
-        );
+        unsafe {
+            decode_coreaudio_buffer_list_to_mono(
+                (&planar_list as *const TwoBufferList).cast::<AudioBufferList>(),
+                stereo_planar,
+                &mut out,
+            );
+        }
         assert_eq!(out.len(), 3);
         assert!((out[0] - 0.5).abs() < 1e-6);
         assert!((out[1] - 0.2).abs() < 1e-6);
@@ -3611,7 +3626,7 @@ mod mac_loopback_tests {
             m_number_buffers: 1,
             m_buffers: [AudioBuffer {
                 m_number_channels: 2,
-                m_data_byte_size: 7, // only 1 complete stereo frame (4 bytes), trailing 3 bytes ignored
+                m_data_byte_size: 7,
                 m_data: pcm16.as_mut_ptr().cast::<c_void>(),
             }],
         };
@@ -3621,7 +3636,7 @@ mod mac_loopback_tests {
             kind: TapSampleKind::Int16,
             planar: false,
         };
-        decode_coreaudio_buffer_list_to_mono(&i16_list, i16_spec, &mut out);
+        unsafe { decode_coreaudio_buffer_list_to_mono(&i16_list, i16_spec, &mut out) };
         assert_eq!(out.len(), 1);
         assert!((out[0] - 0.5).abs() < 1e-3);
 
@@ -3649,17 +3664,77 @@ mod mac_loopback_tests {
             kind: TapSampleKind::Int32,
             planar: true,
         };
-        decode_coreaudio_buffer_list_to_mono(
-            (&i32_list as *const TwoBufferList).cast::<AudioBufferList>(),
-            i32_spec,
-            &mut out,
-        );
+        unsafe {
+            decode_coreaudio_buffer_list_to_mono(
+                (&i32_list as *const TwoBufferList).cast::<AudioBufferList>(),
+                i32_spec,
+                &mut out,
+            );
+        }
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.5).abs() < 1e-4);
         assert!((out[1] + 0.5).abs() < 1e-4);
 
-        // 6. Null list and null buffer data safely yield empty output
-        decode_coreaudio_buffer_list_to_mono(std::ptr::null(), mono_spec, &mut out);
+        // 6. Guard mismatched buffer shapes, > MAX_TAP_CHANNELS, > MAX_CALLBACK_FRAMES, and nulls
+        let too_many_ch = AudioBufferList {
+            m_number_buffers: 1,
+            m_buffers: [AudioBuffer {
+                m_number_channels: (MAX_TAP_CHANNELS + 1) as u32,
+                m_data_byte_size: 256,
+                m_data: mono.as_mut_ptr().cast::<c_void>(),
+            }],
+        };
+        unsafe { decode_coreaudio_buffer_list_to_mono(&too_many_ch, stereo_inter, &mut out) };
+        assert!(out.is_empty(), "interleaved > MAX_TAP_CHANNELS must be rejected");
+
+        // Interleaved spec with 2 buffers must be rejected instead of dropping buffer 1
+        unsafe {
+            decode_coreaudio_buffer_list_to_mono(
+                (&planar_list as *const TwoBufferList).cast::<AudioBufferList>(),
+                stereo_inter,
+                &mut out,
+            );
+        }
+        assert!(out.is_empty(), "interleaved mode with n_bufs != 1 must be rejected");
+
+        // Planar spec where buffer claims 2 channels must be rejected
+        let bad_planar = TwoBufferList {
+            m_number_buffers: 2,
+            m_buffers: [
+                AudioBuffer {
+                    m_number_channels: 2,
+                    m_data_byte_size: 12,
+                    m_data: left.as_mut_ptr().cast::<c_void>(),
+                },
+                AudioBuffer {
+                    m_number_channels: 1,
+                    m_data_byte_size: 12,
+                    m_data: right.as_mut_ptr().cast::<c_void>(),
+                },
+            ],
+        };
+        unsafe {
+            decode_coreaudio_buffer_list_to_mono(
+                (&bad_planar as *const TwoBufferList).cast::<AudioBufferList>(),
+                stereo_planar,
+                &mut out,
+            );
+        }
+        assert!(out.is_empty(), "planar buffer with m_number_channels != 1 must be rejected");
+
+        // Oversized callback byte count (> MAX_CALLBACK_FRAMES) must not allocate
+        let huge_list = AudioBufferList {
+            m_number_buffers: 1,
+            m_buffers: [AudioBuffer {
+                m_number_channels: 1,
+                m_data_byte_size: ((MAX_CALLBACK_FRAMES + 1) * 4) as u32,
+                m_data: mono.as_mut_ptr().cast::<c_void>(),
+            }],
+        };
+        unsafe { decode_coreaudio_buffer_list_to_mono(&huge_list, mono_spec, &mut out) };
+        assert!(out.is_empty(), "oversized callback frame count must be rejected");
+
+        unsafe { decode_coreaudio_buffer_list_to_mono(std::ptr::null(), mono_spec, &mut out) };
         assert!(out.is_empty());
         let null_data = AudioBufferList {
             m_number_buffers: 1,
@@ -3669,7 +3744,7 @@ mod mac_loopback_tests {
                 m_data: std::ptr::null_mut(),
             }],
         };
-        decode_coreaudio_buffer_list_to_mono(&null_data, mono_spec, &mut out);
+        unsafe { decode_coreaudio_buffer_list_to_mono(&null_data, mono_spec, &mut out) };
         assert!(out.is_empty());
     }
 
@@ -3678,21 +3753,21 @@ mod mac_loopback_tests {
         extern "C" {
             fn mach_absolute_time() -> u64;
         }
-        assert!(host_time_to_nanos(std::ptr::null()).is_none());
+        assert!(unsafe { host_time_to_nanos(std::ptr::null()) }.is_none());
 
         let missing_flag = AudioTimeStamp {
             m_host_time: 123_456,
             m_flags: 0,
             ..Default::default()
         };
-        assert!(host_time_to_nanos(&missing_flag).is_none());
+        assert!(unsafe { host_time_to_nanos(&missing_flag) }.is_none());
 
         let zero_ticks = AudioTimeStamp {
             m_host_time: 0,
             m_flags: K_AUDIO_TIMESTAMP_HOST_TIME_VALID,
             ..Default::default()
         };
-        assert!(host_time_to_nanos(&zero_ticks).is_none());
+        assert!(unsafe { host_time_to_nanos(&zero_ticks) }.is_none());
 
         let now_ticks = unsafe { mach_absolute_time() };
         let valid = AudioTimeStamp {
@@ -3701,16 +3776,41 @@ mod mac_loopback_tests {
             ..Default::default()
         };
         let expected_nanos = unsafe { AudioConvertHostTimeToNanos(now_ticks) };
-        assert_eq!(host_time_to_nanos(&valid), Some(expected_nanos));
+        assert_eq!(unsafe { host_time_to_nanos(&valid) }, Some(expected_nanos));
 
         let earlier = AudioTimeStamp {
-            m_host_time: now_ticks.saturating_sub(240_000), // 10 ms at 24 MHz Apple Silicon tick clock
+            m_host_time: now_ticks.saturating_sub(240_000),
             m_flags: K_AUDIO_TIMESTAMP_HOST_TIME_VALID,
             ..Default::default()
         };
-        let lag = capture_lag_from_timestamps(&earlier, &valid).expect("valid capture lag");
+        let lag = unsafe { capture_lag_from_timestamps(&earlier, &valid) }.expect("valid capture lag");
         assert!(lag > std::time::Duration::ZERO && lag <= std::time::Duration::from_millis(1000));
-        // Reversed timestamps return None rather than underflowing
-        assert!(capture_lag_from_timestamps(&valid, &earlier).is_none());
+        assert!(unsafe { capture_lag_from_timestamps(&valid, &earlier) }.is_none());
+    }
+
+    #[test]
+    fn push_loop_with_wall_lag_preserves_alignment_without_false_stall() {
+        use super::{MeetingMixBuffer, MEETING_MAX_SAMPLES_16K};
+        use std::time::{Duration, Instant};
+
+        let mut buf: MeetingMixBuffer = MeetingMixBuffer::new(MEETING_MAX_SAMPLES_16K);
+        buf.reset_for_gen(1);
+        buf.set_loopback_active(true);
+
+        let t0 = Instant::now();
+        let pkt = vec![0.25f32; 1_600]; // 100 ms at 16 kHz
+
+        // 1. Typical short CoreAudio lag (4 ms < 100 ms packet duration)
+        buf.push_loop_with_wall_lag(&pkt, Some(Duration::from_millis(4)), t0 + Duration::from_millis(100));
+        assert!(!buf.loop_is_stalled(t0 + Duration::from_millis(150)));
+
+        // 2. High HAL lag (600 ms > 500 ms MEETING_MIC_STALL_TIMEOUT): last_loop_push must stay on
+        // unmodified `now` so a concurrent mic packet never mistakes loopback as stalled.
+        let t_late = t0 + Duration::from_millis(800);
+        buf.push_loop_with_wall_lag(&pkt, Some(Duration::from_millis(600)), t_late);
+        assert!(
+            !buf.loop_is_stalled(t_late + Duration::from_millis(10)),
+            "high capture lag must not backdate last_loop_push into a false stall"
+        );
     }
 }

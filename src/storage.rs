@@ -1329,17 +1329,22 @@ pub(crate) fn is_named_mutex_held(name: &str) -> bool {
 }
 
 /// Filename of the per-user Unix/macOS GUI single-instance `flock` lock inside `data_dir()`.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) const MACOS_INSTANCE_LOCK_FILENAME: &str = ".instance.lock";
 
 /// Returns `true` when the primary Draftr GUI single-instance lock is held in `dir`
-/// without creating the lock file or blocking concurrent readers.
+/// without creating the lock file, following symlinks, or blocking concurrent readers.
 #[cfg(unix)]
 pub(crate) fn is_instance_lock_held_at(dir: &Path) -> bool {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let lock_path = dir.join(MACOS_INSTANCE_LOCK_FILENAME);
-    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&lock_path) else {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&lock_path)
+    else {
         return false;
     };
     for _ in 0..2 {
@@ -3293,6 +3298,27 @@ mod tests {
             !is_instance_lock_held_at(&dir),
             "probe must report false immediately after LOCK_EX holder exits"
         );
+
+        // 5. Symlink at .instance.lock must be refused without following (O_NOFOLLOW).
+        let target_path = dir.join("real-target.lock");
+        let target_holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&target_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(target_holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let _ = std::fs::remove_file(&lock_path);
+        std::os::unix::fs::symlink(&target_path, &lock_path).unwrap();
+        assert!(
+            !is_instance_lock_held_at(&dir),
+            "probe must not follow a symlinked .instance.lock"
+        );
+        drop(target_holder);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

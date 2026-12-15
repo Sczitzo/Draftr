@@ -127,6 +127,7 @@ pub fn open_system_settings(pane: &str) -> Result<(), String> {
 /// If another instance is already running, asks it to reveal its window via `draftr.sock` and returns `false`.
 pub fn single_instance() -> bool {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let dir = crate::storage::data_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -138,6 +139,7 @@ pub fn single_instance() -> bool {
         .read(true)
         .write(true)
         .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
     else {
         return true;
@@ -288,7 +290,6 @@ pub fn unregister_child_pid(pid: u32) {
 }
 
 pub fn sweep_orphaned_children() {
-    crate::audio::mac_loopback::sweep_orphaned_loopback_devices();
     let path = child_pids_file();
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return;
