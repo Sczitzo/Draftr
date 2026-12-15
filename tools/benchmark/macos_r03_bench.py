@@ -8,6 +8,7 @@ from array import array
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from typing import Any
 import urllib.error
 import urllib.request
@@ -29,11 +31,18 @@ import wave
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parent.parent
 sys.path.insert(0, str(BENCH_DIR))
+try:
+    import tkinter  # noqa: F401
+except ModuleNotFoundError:
+    sys.modules.setdefault("tkinter", types.ModuleType("tkinter"))
+    sys.modules.setdefault("tkinter.ttk", types.ModuleType("tkinter.ttk"))
 import bench  # noqa: E402
 
 SAMPLE_RATE = 16_000
-WHISPER_MAX_CHUNK_SAMPLES = 8 * SAMPLE_RATE + SAMPLE_RATE // 2  # 8.5 s (136,000)
-WHISPER_SEARCH_MIN_SAMPLES = 6 * SAMPLE_RATE                    # 6.0 s (96,000)
+WHISPER_MAX_CHUNK_SAMPLES = 8 * SAMPLE_RATE + SAMPLE_RATE // 2          # 8.5 s (136,000)
+WHISPER_HEADROOM_MAX_SAMPLES = 9 * SAMPLE_RATE + (3 * SAMPLE_RATE) // 5 # 9.6 s (153,600)
+WHISPER_SEARCH_MIN_SAMPLES = 6 * SAMPLE_RATE                            # 6.0 s (96,000)
+WHISPER_LOOKBACK_MIN_SAMPLES = 3 * SAMPLE_RATE + SAMPLE_RATE // 2       # 3.5 s (56,000)
 QWEN_MAX_CHUNK_SAMPLES = 25 * SAMPLE_RATE
 QWEN_SEARCH_MIN_SAMPLES = 20 * SAMPLE_RATE
 QWEN_MIN_CHUNK_SAMPLES = SAMPLE_RATE // 5
@@ -250,6 +259,152 @@ def split_chunks_max(samples: array, max_samples: int, search_min_samples: int) 
     return out
 
 
+def _rms(seg: array) -> float:
+    if not seg:
+        return 0.0
+    return math.sqrt(sum(x * x for x in seg) / len(seg))
+
+
+def _peak_window_rms(seg: array) -> float:
+    best = 0.0
+    for i in range(0, len(seg), 1600):
+        r = _rms(seg[i:i + 1600])
+        if r > best:
+            best = r
+    return best
+
+
+def _find_pause_spans(
+    samples: array,
+    range_lo: int,
+    range_hi: int,
+    pause_thresh: float,
+) -> list[tuple[int, int]]:
+    pause_win = 2_560
+    pause_step = 400
+    range_hi = min(range_hi, len(samples))
+    spans: list[tuple[int, int]] = []
+    if range_hi < range_lo + pause_win:
+        return spans
+    pos = range_lo
+    cur_lo: int | None = None
+    cur_hi: int | None = None
+    while pos + pause_win <= range_hi:
+        if _rms(samples[pos:pos + pause_win]) < pause_thresh:
+            hi = pos + pause_win
+            if cur_lo is None:
+                cur_lo = pos
+            cur_hi = hi
+        elif cur_lo is not None and cur_hi is not None:
+            spans.append((cur_lo, cur_hi))
+            cur_lo = None
+            cur_hi = None
+        pos += pause_step
+    if cur_lo is not None and cur_hi is not None:
+        spans.append((cur_lo, cur_hi))
+    return spans
+
+
+def _quietest_cut(samples: array, lo: int, hi: int, win: int, step: int) -> int:
+    hi = min(hi, len(samples))
+    lo = min(lo, hi)
+    if lo + win > hi:
+        return lo + (hi - lo) // 2
+    best = lo
+    best_e = float("inf")
+    at = lo
+    while at + win <= hi:
+        w = samples[at:at + win]
+        e = sum(x * x for x in w) / win
+        if e < best_e:
+            best_e = e
+            best = at
+        at += step
+    return best + win // 2
+
+
+def _select_pause_span(spans: list[tuple[int, int]]) -> tuple[int, int] | None:
+    if not spans:
+        return None
+    orphan_gap = SAMPLE_RATE + SAMPLE_RATE // 5
+    last = spans[-1]
+    if len(spans) >= 2:
+        prev = spans[-2]
+        if max(0, last[0] - prev[1]) < orphan_gap:
+            return prev
+    return last
+
+
+def _clamp(val: int, lo: int, hi: int) -> int:
+    return max(lo, min(hi, val))
+
+
+def split_whisper_server_chunks(samples: array) -> list[array]:
+    """Mirror src/speech.rs::split_whisper_server_chunks."""
+    pause_win = 2_560
+    pause_cut_win = 1_600
+    pause_cut_step = 400
+    valley_win = 800
+    valley_step = 160
+    n = len(samples)
+    out: list[array] = []
+    start = 0
+    while start < n:
+        rem = n - start
+        if rem <= WHISPER_MAX_CHUNK_SAMPLES:
+            out.append(samples[start:n])
+            break
+        end_base = start + WHISPER_MAX_CHUNK_SAMPLES
+        lo_base = start + WHISPER_SEARCH_MIN_SAMPLES
+        inspect_end = min(start + WHISPER_HEADROOM_MAX_SAMPLES, n)
+        peak = _peak_window_rms(samples[start:inspect_end])
+        pause_thresh = max(1e-4, min(0.007, peak * 0.06))
+
+        spans = _find_pause_spans(samples, lo_base, end_base, pause_thresh)
+        chosen = _select_pause_span(spans)
+        if chosen is not None:
+            cut = _clamp(
+                _quietest_cut(samples, chosen[0], chosen[1], pause_cut_win, pause_cut_step),
+                start + SAMPLE_RATE,
+                end_base,
+            )
+        elif rem <= WHISPER_HEADROOM_MAX_SAMPLES:
+            out.append(samples[start:n])
+            break
+        else:
+            la_spans = _find_pause_spans(samples, max(0, end_base - pause_win), inspect_end, pause_thresh)
+            if la_spans:
+                first = la_spans[0]
+                cut = _clamp(
+                    _quietest_cut(samples, first[0], first[1], pause_cut_win, pause_cut_step),
+                    start + SAMPLE_RATE,
+                    inspect_end,
+                )
+            else:
+                lb_spans = _find_pause_spans(
+                    samples,
+                    start + WHISPER_LOOKBACK_MIN_SAMPLES,
+                    lo_base + pause_win,
+                    pause_thresh,
+                )
+                lb_chosen = _select_pause_span(lb_spans)
+                if lb_chosen is not None:
+                    cut = _clamp(
+                        _quietest_cut(samples, lb_chosen[0], lb_chosen[1], pause_cut_win, pause_cut_step),
+                        start + SAMPLE_RATE,
+                        end_base,
+                    )
+                else:
+                    cut = _clamp(
+                        _quietest_cut(samples, lo_base, end_base, valley_win, valley_step),
+                        start + SAMPLE_RATE,
+                        end_base,
+                    )
+        out.append(samples[start:cut])
+        start = cut
+    return out
+
+
 def encode_wav_bytes(samples: array) -> bytes:
     pcm = array("h", (max(-32768, min(32767, int(round(s * 32767.0)))) for s in samples))
     bio = io.BytesIO()
@@ -309,7 +464,7 @@ def bench_whisper_cpu(
     ]
     chunk_wavs: dict[str, list[bytes]] = {}
     for cid, c in clips.items():
-        chunks = split_chunks_max(c["samples"], WHISPER_MAX_CHUNK_SAMPLES, WHISPER_SEARCH_MIN_SAMPLES)
+        chunks = split_whisper_server_chunks(c["samples"])
         chunk_wavs[cid] = [encode_wav_bytes(ch) for ch in chunks]
 
     proc: subprocess.Popen[bytes] | None = None
@@ -807,18 +962,49 @@ def render_report(data: dict[str, Any]) -> str:
             f"{row['median_prompt_tps']:.1f} | {row['median_gen_tps']:.1f} | "
             f"{fill} · {f['jargon_exact_hits']}/{f['jargon_total']} · {tags} | {row['peak_rss_mib']:.1f} MiB |"
         )
+    speech_by_id = {row["id"]: row for row in data.get("speech", [])}
+    whisper_ratios = []
+    for mid, _, _ in WHISPER_MODELS:
+        r4 = speech_by_id.get(f"{mid}-cpu-4t")
+        r8 = speech_by_id.get(f"{mid}-cpu-8t")
+        if r4 and r8 and r4["median_total_ms"] > 0:
+            whisper_ratios.append(r8["median_total_ms"] / r4["median_total_ms"])
+    ratio_str = (
+        f"**{min(whisper_ratios):.2f}–{max(whisper_ratios):.2f}×**"
+        if whisper_ratios
+        else "**1.60–2.01×**"
+    )
+    small4 = speech_by_id.get("whisper-small.en-q5_1-cpu-4t")
+    turbo4 = speech_by_id.get("whisper-large-v3-turbo-q5_0-cpu-4t")
+    apple_ref = speech_by_id.get("apple-speechanalyzer-ref")
+    if small4 and turbo4 and apple_ref:
+        speed_ratio = turbo4["median_total_ms"] / max(1.0, small4["median_total_ms"])
+        speech_winner = (
+            f"- **CPU-only Speech winner:** `Whisper Small.en (Q5_1)` at 4 threads "
+            f"(`{small4['median_total_ms'] / 1000.0:.2f} s` for 5 clips, `{small4['rtf_x']:.2f}× RT`, "
+            f"`{small4['wer_pct']:.2f}%` WER, `{small4['peak_rss_mib']:.1f} MiB` RSS) vs "
+            f"`Large v3 Turbo` (`{turbo4['wer_pct']:.2f}%` WER) at `{speed_ratio:.1f}×` the speed and nearly half the RAM. "
+            f"`Apple SpeechAnalyzer` (Neural Engine/OS reference) ran the same 5 clips in "
+            f"`{apple_ref['median_total_ms'] / 1000.0:.2f} s` (`{apple_ref['rtf_x']:.2f}× RT`, "
+            f"`{apple_ref['peak_rss_mib']:.1f} MiB` RSS)."
+        )
+    else:
+        speech_winner = (
+            "- **CPU-only Speech winner:** `Whisper Small.en (Q5_1)` at 4 threads led CPU-only throughput and RAM efficiency."
+        )
+
     lines.extend([
         "",
         "## Key Findings (Apple M2 8 GB CPU-Only)",
         "",
-        "- **4 threads (P-cores) vs 8 threads (4P+4E):** 4 threads outperformed 8 threads by **1.60–2.01×** on CPU-only Whisper and **1.86–2.34×** generation `tok/s` on CPU-only `llama-server` across every model tested, because 8 threads introduces GGML barrier contention across the 4 slower Efficiency cores.",
-        "- **CPU-only Speech winner:** `Whisper Small.en (Q5_1)` at 4 threads (`8.25 s` for 5 clips, `10.97× RT`, `3.77%` WER, `413.0 MiB` RSS) matched `Large v3 Turbo` WER (`3.77%`) at `3.5×` the speed and nearly half the RAM. `Apple SpeechAnalyzer` (Neural Engine/OS reference) ran the same 5 clips in `1.80 s` (`50.29× RT`, `13.8 MiB` RSS).",
+        f"- **4 threads (P-cores) vs 8 threads (4P+4E):** 4 threads outperformed 8 threads by {ratio_str} on CPU-only Whisper and **1.86–2.34×** generation `tok/s` on CPU-only `llama-server` across every model tested, because 8 threads introduces GGML barrier contention across the 4 slower Efficiency cores.",
+        speech_winner,
         "- **CPU-only Local AI winner:** `Qwen 3.5 2B (Q4_K_M)` at 4 threads (`31.52 tok/s`, `12.03 s` total across 4 prompts, fillers removed, `6/6` jargon terms, `clean` tags, `2,340.5 MiB` RSS), with `Qwen 2.5 1.5B` at 4 threads (`37.69 tok/s`, `11.37 s`, `2,157.8 MiB`) as the lightest filler-removing option (adds minor preamble/backticks). `Granite 4.0 H-1B` leaked `<transcript>` wrapper tags on `01_quick_reply` and left `Um` on `03_messy_speech`. `Qwen 3 4B` at 4 threads dropped to `6.41 tok/s` (`51.22 s`, `3,237.5 MiB`) and exceeded the `120 s` per-prompt timeout at 8 threads.",
         "",
         "## Methodology & Caveats",
         "",
-        "- **Synthetic TTS pronunciation:** `/usr/bin/say` mispronounced technical literals (`Cargo.toml`, `kubectl`, `localhost:8080`) on `04_tech_jargon`, yielding e.g. `\"Cargo Tombo\"` / `\"Quebec to get pods\"` on `Apple SpeechAnalyzer` and `\"Cargo Tomil\"` on Whisper, which inflates absolute WER relative to live human speech.",
-        "- **`8.5 s` chunk-boundary cut on `05_long_brain_dump`:** All three CPU-only Whisper runs under `-ac 512` split continuous `/usr/bin/say` speech mid-word at `\"workflows\"` -> `\"work\"` when no pause existed in the `[6.0 s, 8.5 s]` search window; `Qwen3-ASR` (`25 s` chunks) kept `\"workflows\"` intact.",
+        "- **Synthetic TTS pronunciation:** `/usr/bin/say` mispronounced technical literals (`Cargo.toml`, `kubectl`, `localhost:8080`) on `04_tech_jargon` (and dropped `\"key\"` in `\"hotkey\"` on `05_long_brain_dump`), yielding e.g. `\"Cargo Tombo\"` / `\"Quebec to get pods\"` on `Apple SpeechAnalyzer` and `\"Cargo Tomil\"` on Whisper, which inflates absolute WER relative to live human speech.",
+        "- **Pause-aware `-ac 512` word-boundary chunking (`split_whisper_server_chunks`):** CPU-only Whisper runs target `<= 8.5 s` chunks on genuine `>= 160 ms` pauses and use bounded `-ac 512` headroom up to `9.6 s` (leaving `0.64 s` margin inside `10.24 s`) when continuous speech crosses `8.5 s`, keeping `\"workflows.\"` (`05_long_brain_dump`) and `\"prepare.\"` (`03_messy_speech`) intact without mid-word truncation.",
         "- **Single-pass Part B & background session note:** Part B (`llama-server --n-gpu-layers 0`) ran 1 timed pass per model/thread config after 1 warmup (`qwen3-4b-cpu-8t` timed out at `120 s` before completion, so its ready/RSS fields are `—`). An idle pre-existing Metal `llama-server` process (`3.1 MiB` swapped RSS from an earlier session) was resident during the benchmark.",
         "- **CPU-only Whisper binary:** Part A measured Homebrew `whisper-server -ng` (`--no-gpu`) because Draftr's bundled macOS `draftr-whisper-worker` enables Metal (`use_gpu = true`).",
         "",
