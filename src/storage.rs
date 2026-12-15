@@ -240,14 +240,13 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
-#[cfg(any(not(windows), test))]
 fn find_exe_in_dirs(exe_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter()
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(exe_name))
         .find(|candidate| candidate.is_file())
 }
 
-#[cfg(not(windows))]
 pub fn find_system_exe(exe_name: &str) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(target_os = "macos")]
@@ -3010,6 +3009,12 @@ mod tests {
         let found = find_exe_in_dirs("whisper-server", &[dir_a.clone(), dir_b, dir_c.clone()]);
         assert_eq!(found, Some(exe_b));
         assert_eq!(find_exe_in_dirs("missing-bin", &[dir_a, dir_c]), None);
+        assert_eq!(
+            find_exe_in_dirs("Cargo.toml", &[PathBuf::new(), PathBuf::from(".")]),
+            None,
+            "empty or relative PATH entries must never match files in CWD"
+        );
+        assert_eq!(find_system_exe("draftr-nonexistent-test-bin-99999"), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
