@@ -99,7 +99,7 @@
         <figure class="frame-media">
           <picture>
             <source srcset="images/dictation.webp" type="image/webp">
-            <img src="images/dictation.png" alt="Draftr v1.23.1 Home screen in Midnight beacon recording live offline dictation with the Listening card and Voice test monitor." width="1280" height="854" fetchpriority="high">
+            <img src="images/dictation.png" alt="Draftr v1.23.1 Home screen in Midnight beacon recording live offline dictation with the Listening card and Recording transcript provisional preview." width="1280" height="854" fetchpriority="high">
           </picture>
         </figure>
       </div>
@@ -207,7 +207,7 @@
               </div>
               <div class="spec-item">
                 <dt class="spec-term spec-term--green">0 MB duplicate VRAM</dt>
-                <dd class="spec-detail">Uses <code class="code-green">0 MB</code> of extra GPU memory and returns instant offline keyword excerpts whenever the open app or tray holds Built-in GPU VRAM.</dd>
+                <dd class="spec-detail">Never spawns a second Built-in GPU model while the open app or tray holds VRAM — using <code class="code-green">0 MB</code> instant offline keyword excerpts unless local Ollama is running.</dd>
               </div>
               <div class="spec-item">
                 <dt class="spec-term spec-term--green">Hardened local scope</dt>
@@ -357,7 +357,7 @@
               </div>
             </div>
             <figure class="frame-media">
-              <img src="images/proof-plain-speed.gif" alt="Draftr v1.23.1 uncut 1.0x live microphone capture showing Ctrl + Left release pasting offline CPU speech into a target editor in 422 ms." width="960" height="440" loading="lazy">
+              <img src="images/proof-plain-speed.gif" alt="Draftr uncut 1.0x live microphone capture showing Ctrl + Left release pasting offline CPU speech into a target editor in 422 ms." width="960" height="440" loading="lazy">
               <figcaption class="frame-caption">Uncut 1.0x live microphone capture (zero mid-take edits): <strong>422 ms</strong> from key release to pasted text on CPU.</figcaption>
             </figure>
           </div>
@@ -374,7 +374,7 @@
               </div>
             </div>
             <figure class="frame-media">
-              <img src="images/proof-clean-self-correction.gif" alt="Draftr v1.23.1 uncut 1.0x live microphone capture showing Built-in Qwen3-4B local AI stripping fillers and resolving a spoken self-correction in 545 ms." width="960" height="440" loading="lazy">
+              <img src="images/proof-clean-self-correction.gif" alt="Draftr uncut 1.0x live microphone capture showing Built-in Qwen3-4B local AI stripping fillers and resolving a spoken self-correction in 545 ms." width="960" height="440" loading="lazy">
               <figcaption class="frame-caption">Uncut 1.0x live microphone capture (zero mid-take edits): Built-in <strong>Qwen3-4B</strong> resolves fillers and self-correction in <strong>545 ms</strong>.</figcaption>
             </figure>
           </div>
@@ -530,7 +530,7 @@
         <div class="link-row">
           <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md">Full v1.20.1 report</a>
           <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv">Trial data CSV</a>
-          <a href="benchmark-v1.16.0.md">Archived v1.16.0 report</a>
+          <a href="benchmark-v1.16.0.md">Archived v1.16.0 report (Markdown)</a>
         </div>
       </div>
     </section>
