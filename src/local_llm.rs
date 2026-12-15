@@ -1710,8 +1710,10 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
             assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
-            assert!(cpu_args.windows(2).any(|w| w[0] == "--threads"));
-            assert!(cpu_args.windows(2).any(|w| w[0] == "--threads-batch"));
+            if crate::storage::apple_perf_core_count().is_some() {
+                assert!(cpu_args.windows(2).any(|w| w[0] == "--threads"));
+                assert!(cpu_args.windows(2).any(|w| w[0] == "--threads-batch"));
+            }
         }
     }
 

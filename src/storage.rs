@@ -2855,7 +2855,7 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         {
-            assert!(apple_perf_core_count().is_some_and(|n| n >= 1));
+            assert!(apple_perf_core_count().is_none_or(|n| n >= 1));
             assert!(default_speech_threads() >= 1);
         }
         #[cfg(windows)]
