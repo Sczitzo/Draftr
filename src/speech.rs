@@ -14,9 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: usize = 16_000;
-/// Maximum audio slice per `whisper-server.exe` request (8.5 s leaves ~1.74 s headroom inside fixed `-ac 512`).
+/// Target audio slice per `whisper-server` request (`8.5 s`), with a `9.6 s` pause-lookahead
+/// ceiling leaving `0.64 s` headroom inside fixed `-ac 512` (`10.24 s` = `163,840` samples).
 pub const WHISPER_SERVER_MAX_CHUNK_SAMPLES: usize = 8 * SAMPLE_RATE + SAMPLE_RATE / 2;
+pub const WHISPER_SERVER_HEADROOM_MAX_SAMPLES: usize = 9 * SAMPLE_RATE + (3 * SAMPLE_RATE) / 5;
 pub const WHISPER_SERVER_SEARCH_MIN_SAMPLES: usize = 6 * SAMPLE_RATE;
+const WHISPER_SERVER_LOOKBACK_MIN_SAMPLES: usize = 3 * SAMPLE_RATE + SAMPLE_RATE / 2;
 const WHISPER_SERVER_AUDIO_CTX: usize = 512;
 #[cfg(target_os = "macos")]
 const WHISPER_SERVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -100,7 +103,7 @@ impl Speech {
         match self {
             Speech::Dll(_) => (18 * SAMPLE_RATE, 15 * SAMPLE_RATE),
             Speech::WhisperServer(_) | Speech::Cli { .. } => {
-                (WHISPER_SERVER_MAX_CHUNK_SAMPLES, WHISPER_SERVER_SEARCH_MIN_SAMPLES)
+                (WHISPER_SERVER_HEADROOM_MAX_SAMPLES, WHISPER_SERVER_SEARCH_MIN_SAMPLES)
             }
             #[cfg(target_os = "macos")]
             Speech::PipeWorker(_) => (18 * SAMPLE_RATE, 15 * SAMPLE_RATE),
@@ -242,6 +245,135 @@ pub fn split_chunks_max(s: &[f32], max_samples: usize, search_min_samples: usize
 /// 100 ms window in the last 3 s before the limit, with no overlap.
 pub fn split_chunks(s: &[f32]) -> Vec<&[f32]> {
     split_chunks_max(s, 20 * SAMPLE_RATE, 15 * SAMPLE_RATE)
+}
+
+fn find_pause_spans(
+    s: &[f32],
+    range_lo: usize,
+    range_hi: usize,
+    pause_thresh: f32,
+) -> Vec<(usize, usize)> {
+    const PAUSE_WIN: usize = 2_560; // 160 ms at 16 kHz
+    const PAUSE_STEP: usize = 400; // 25 ms at 16 kHz
+    let range_hi = range_hi.min(s.len());
+    let mut spans = Vec::new();
+    if range_hi < range_lo.saturating_add(PAUSE_WIN) {
+        return spans;
+    }
+    let mut pos = range_lo;
+    let mut cur: Option<(usize, usize)> = None;
+    while pos + PAUSE_WIN <= range_hi {
+        if rms(&s[pos..pos + PAUSE_WIN]) < pause_thresh {
+            let hi = pos + PAUSE_WIN;
+            match &mut cur {
+                Some((_, span_hi)) => *span_hi = hi,
+                None => cur = Some((pos, hi)),
+            }
+        } else if let Some(span) = cur.take() {
+            spans.push(span);
+        }
+        pos += PAUSE_STEP;
+    }
+    if let Some(span) = cur {
+        spans.push(span);
+    }
+    spans
+}
+
+fn quietest_cut(s: &[f32], lo: usize, hi: usize, win: usize, step: usize) -> usize {
+    let hi = hi.min(s.len());
+    let lo = lo.min(hi);
+    if lo.saturating_add(win) > hi {
+        return lo + (hi - lo) / 2;
+    }
+    let (mut best, mut best_e) = (lo, f64::INFINITY);
+    let mut at = lo;
+    while at + win <= hi {
+        let w = &s[at..at + win];
+        let e = w.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>() / win as f64;
+        if e < best_e {
+            best_e = e;
+            best = at;
+        }
+        at += step;
+    }
+    best + win / 2
+}
+
+fn select_pause_span(spans: &[(usize, usize)]) -> Option<(usize, usize)> {
+    const ORPHAN_GAP: usize = SAMPLE_RATE + SAMPLE_RATE / 5; // 1.20 s
+    let (&last, rest) = spans.split_last()?;
+    if let Some(&prev) = rest.last() {
+        if last.0.saturating_sub(prev.1) < ORPHAN_GAP {
+            return Some(prev);
+        }
+    }
+    Some(last)
+}
+
+/// Pause-aware word-boundary chunker for `WhisperServerEngine` under fixed `-ac 512` (`10.24 s`).
+/// Targets `<= 8.5 s` chunks on genuine `>= 160 ms` pauses; when continuous speech crosses `8.5 s`,
+/// uses bounded `-ac 512` headroom up to `9.6 s` (or a `3.5..6.16 s` clause pause / `50 ms` valley
+/// fallback) so words are not sliced mid-syllable.
+pub fn split_whisper_server_chunks(s: &[f32]) -> Vec<&[f32]> {
+    const PAUSE_WIN: usize = 2_560; // 160 ms
+    const PAUSE_CUT_WIN: usize = 1_600; // 100 ms
+    const PAUSE_CUT_STEP: usize = 400; // 25 ms
+    const VALLEY_WIN: usize = 800; // 50 ms
+    const VALLEY_STEP: usize = 160; // 10 ms
+    let n = s.len();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < n {
+        let rem = n - start;
+        if rem <= WHISPER_SERVER_MAX_CHUNK_SAMPLES {
+            out.push(&s[start..n]);
+            break;
+        }
+        let end_base = start + WHISPER_SERVER_MAX_CHUNK_SAMPLES;
+        let lo_base = start + WHISPER_SERVER_SEARCH_MIN_SAMPLES;
+        let inspect_end = (start + WHISPER_SERVER_HEADROOM_MAX_SAMPLES).min(n);
+        let peak = peak_window_rms(&s[start..inspect_end]);
+        let pause_thresh = 1e-4_f32.max((peak * 0.06).min(0.007));
+
+        // Step A: Prefer genuine >= 160 ms pauses inside [6.0 s .. 8.5 s].
+        let spans = find_pause_spans(s, lo_base, end_base, pause_thresh);
+        let cut = if let Some(chosen) = select_pause_span(&spans) {
+            quietest_cut(s, chosen.0, chosen.1, PAUSE_CUT_WIN, PAUSE_CUT_STEP)
+                .clamp(start + SAMPLE_RATE, end_base)
+        } else if rem <= WHISPER_SERVER_HEADROOM_MAX_SAMPLES {
+            // Step B0: Remaining audio fits inside 9.6 s (-ac 512 headroom); keep phrase intact.
+            out.push(&s[start..n]);
+            break;
+        } else {
+            // Step B1: Look ahead in [8.34 s .. 9.6 s] for earliest >= 160 ms pause finishing word/clause.
+            let la_spans =
+                find_pause_spans(s, end_base.saturating_sub(PAUSE_WIN), inspect_end, pause_thresh);
+            if let Some(&first) = la_spans.first() {
+                quietest_cut(s, first.0, first.1, PAUSE_CUT_WIN, PAUSE_CUT_STEP)
+                    .clamp(start + SAMPLE_RATE, inspect_end)
+            } else {
+                // Step B2: Look back in [3.5 s .. 6.16 s] (full PAUSE_WIN overlap across 6.0 s seam).
+                let lb_spans = find_pause_spans(
+                    s,
+                    start + WHISPER_SERVER_LOOKBACK_MIN_SAMPLES,
+                    lo_base + PAUSE_WIN,
+                    pause_thresh,
+                );
+                if let Some(chosen) = select_pause_span(&lb_spans) {
+                    quietest_cut(s, chosen.0, chosen.1, PAUSE_CUT_WIN, PAUSE_CUT_STEP)
+                        .clamp(start + SAMPLE_RATE, end_base)
+                } else {
+                    // Step B3: Unbroken nonstop speech across [3.5 s .. 9.6 s]: fine 50 ms valley in [6.0..8.5 s].
+                    quietest_cut(s, lo_base, end_base, VALLEY_WIN, VALLEY_STEP)
+                        .clamp(start + SAMPLE_RATE, end_base)
+                }
+            }
+        };
+        out.push(&s[start..cut]);
+        start = cut;
+    }
+    out
 }
 
 /// Resolves the Whisper `-l` flag: English-only (`*.en*`) models always force `"en"`, while
@@ -1697,11 +1829,7 @@ impl WhisperServerEngine {
         let is_canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         let prompt = bounded_whisper_prompt(vocab);
         let mut parts = Vec::new();
-        for chunk in split_chunks_max(
-            samples,
-            WHISPER_SERVER_MAX_CHUNK_SAMPLES,
-            WHISPER_SERVER_SEARCH_MIN_SAMPLES,
-        ) {
+        for chunk in split_whisper_server_chunks(samples) {
             if is_canceled() {
                 return Err("Cancelled.".into());
             }
@@ -2426,6 +2554,166 @@ mod tests {
         assert_eq!(total, audio.len());
         for c in chunks {
             assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+        }
+    }
+
+    #[test]
+    fn split_whisper_server_chunks_uses_headroom_to_avoid_mid_word_cut_near_8_5s() {
+        // 15.0 s active speech with an 80 ms stop-consonant dip at 8.12..8.20 s ("wor[k]flows")
+        // and a genuine 240 ms sentence silence at 8.56..8.80 s.
+        let mut audio = vec![0.20f32; 15 * SAMPLE_RATE];
+        let dip_lo = 8 * SAMPLE_RATE + (12 * SAMPLE_RATE) / 100;
+        let dip_hi = 8 * SAMPLE_RATE + (20 * SAMPLE_RATE) / 100;
+        audio[dip_lo..dip_hi].fill(0.004);
+        let pause_lo = 8 * SAMPLE_RATE + (56 * SAMPLE_RATE) / 100;
+        let pause_hi = 8 * SAMPLE_RATE + (80 * SAMPLE_RATE) / 100;
+        audio[pause_lo..pause_hi].fill(0.0);
+
+        let chunks = split_whisper_server_chunks(&audio);
+        assert_eq!(chunks.len(), 2, "expected 2 sentence-aligned chunks, got {}", chunks.len());
+        let cut = chunks[0].len();
+        assert_eq!(cut, 137_840, "Rust/Python parity cut offset for 8.56..8.80 s pause");
+        assert!(
+            !(dip_lo..=dip_hi).contains(&cut),
+            "must not cut inside 80 ms stop-consonant dip [{dip_lo}, {dip_hi}], got {cut}"
+        );
+        assert!(
+            (pause_lo..=pause_hi).contains(&cut),
+            "expected cut inside 8.56..8.80 s sentence silence [{pause_lo}, {pause_hi}], got {cut}"
+        );
+        let mut rejoined = Vec::with_capacity(audio.len());
+        for c in &chunks {
+            assert!(c.len() <= WHISPER_SERVER_HEADROOM_MAX_SAMPLES);
+            rejoined.extend_from_slice(c);
+        }
+        assert_eq!(rejoined, audio);
+
+        // 8.97 s clip with active speech through 8.76 s and only a 60 ms consonant dip at 8.42 s
+        // ("pre[p]are" in 03_messy_speech): must stay 1 single chunk inside 9.6 s headroom.
+        let mut messy = vec![0.20f32; 143_520];
+        let p_dip_lo = 8 * SAMPLE_RATE + (42 * SAMPLE_RATE) / 100;
+        let p_dip_hi = p_dip_lo + (6 * SAMPLE_RATE) / 100;
+        messy[p_dip_lo..p_dip_hi].fill(0.004);
+        messy[8 * SAMPLE_RATE + (76 * SAMPLE_RATE) / 100..].fill(0.0);
+
+        let messy_chunks = split_whisper_server_chunks(&messy);
+        assert_eq!(
+            messy_chunks.len(),
+            1,
+            "8.97 s clip with no pause in [6.0..8.5 s] should stay 1 chunk, got {}",
+            messy_chunks.len()
+        );
+        assert_eq!(messy_chunks[0].len(), messy.len());
+    }
+
+    #[test]
+    fn split_whisper_server_chunks_prefers_earlier_sentence_pause_over_short_orphan_opener() {
+        // Case A: two pauses inside [6.0..8.5 s] separated by 0.42 s (< 1.20 s, e.g. ". Worse, ...").
+        let mut orphan = vec![0.20f32; 16 * SAMPLE_RATE];
+        let p1_lo = 7 * SAMPLE_RATE + (40 * SAMPLE_RATE) / 100;
+        let p1_hi = 7 * SAMPLE_RATE + (66 * SAMPLE_RATE) / 100;
+        let p2_lo = 8 * SAMPLE_RATE + (8 * SAMPLE_RATE) / 100;
+        let p2_hi = 8 * SAMPLE_RATE + (28 * SAMPLE_RATE) / 100;
+        orphan[p1_lo..p1_hi].fill(0.0);
+        orphan[p2_lo..p2_hi].fill(0.0);
+        let chunks_a = split_whisper_server_chunks(&orphan);
+        let cut_a = chunks_a[0].len();
+        assert_eq!(cut_a, 119_200, "Rust/Python parity cut offset for earlier sentence pause");
+        assert!(
+            (p1_lo..=p1_hi).contains(&cut_a),
+            "expected earlier sentence pause [{p1_lo}, {p1_hi}], got {cut_a} (second pause [{p2_lo}, {p2_hi}])"
+        );
+
+        // Case B: continuous speech across [4.84..12.0 s], with a 240 ms clause pause at 4.60..4.84 s.
+        let mut lookback = vec![0.20f32; 16 * SAMPLE_RATE];
+        let lb_lo = 4 * SAMPLE_RATE + (60 * SAMPLE_RATE) / 100;
+        let lb_hi = 4 * SAMPLE_RATE + (84 * SAMPLE_RATE) / 100;
+        lookback[lb_lo..lb_hi].fill(0.0);
+        let chunks_b = split_whisper_server_chunks(&lookback);
+        let cut_b = chunks_b[0].len();
+        assert_eq!(cut_b, 74_400, "Rust/Python parity cut offset for lookback clause pause");
+        assert!(
+            (lb_lo..=lb_hi).contains(&cut_b),
+            "expected lookback clause pause [{lb_lo}, {lb_hi}], got {cut_b}"
+        );
+
+        // Case B2 (6.00 s seam): a 240 ms room-floor pause (0.003 < 0.007) straddling 6.00 s
+        // (5.91..6.15 s) must be caught by Step B2 instead of falling through the Step A / Step B2
+        // boundary into Step B3 and slicing a brief 80 ms stop-consonant dip (0.0) at 7.50..7.58 s.
+        let mut seam = vec![0.20f32; 16 * SAMPLE_RATE];
+        let seam_lo = 5 * SAMPLE_RATE + (91 * SAMPLE_RATE) / 100; // 94_560
+        let seam_hi = 6 * SAMPLE_RATE + (15 * SAMPLE_RATE) / 100; // 98_400
+        seam[seam_lo..seam_hi].fill(0.003);
+        let seam_dip_lo = 7 * SAMPLE_RATE + (50 * SAMPLE_RATE) / 100;
+        let seam_dip_hi = seam_dip_lo + (8 * SAMPLE_RATE) / 100;
+        seam[seam_dip_lo..seam_dip_hi].fill(0.0);
+        let chunks_seam = split_whisper_server_chunks(&seam);
+        let cut_seam = chunks_seam[0].len();
+        assert!(
+            (seam_lo..=seam_hi).contains(&cut_seam),
+            "expected 6.00 s seam pause [{seam_lo}, {seam_hi}], got {cut_seam}"
+        );
+
+        // Case A2 (select_pause_span negative branch): two pauses >= 1.20 s apart (6.20..6.40 s and
+        // 8.00..8.20 s, 1.60 s gap) must select the later pause to keep chunks full.
+        let mut spaced = vec![0.20f32; 16 * SAMPLE_RATE];
+        let s1_lo = 6 * SAMPLE_RATE + (20 * SAMPLE_RATE) / 100;
+        let s1_hi = 6 * SAMPLE_RATE + (40 * SAMPLE_RATE) / 100;
+        let s2_lo = 8 * SAMPLE_RATE;
+        let s2_hi = 8 * SAMPLE_RATE + (20 * SAMPLE_RATE) / 100;
+        spaced[s1_lo..s1_hi].fill(0.0);
+        spaced[s2_lo..s2_hi].fill(0.0);
+        let chunks_spaced = split_whisper_server_chunks(&spaced);
+        let cut_spaced = chunks_spaced[0].len();
+        assert!(
+            (s2_lo..=s2_hi).contains(&cut_spaced),
+            "expected later spaced pause [{s2_lo}, {s2_hi}], got {cut_spaced}"
+        );
+
+        // Case H (headroom boundary): exact 9.6 s (153_600) stays 1 chunk; 9.6 s + 1 (153_601) splits.
+        let exact_headroom = vec![0.20f32; WHISPER_SERVER_HEADROOM_MAX_SAMPLES];
+        assert_eq!(split_whisper_server_chunks(&exact_headroom).len(), 1);
+        let over_headroom = vec![0.20f32; WHISPER_SERVER_HEADROOM_MAX_SAMPLES + 1];
+        let over_chunks = split_whisper_server_chunks(&over_headroom);
+        assert_eq!(over_chunks.len(), 2);
+        for c in &over_chunks {
+            assert!(c.len() <= WHISPER_SERVER_HEADROOM_MAX_SAMPLES);
+        }
+
+        // Case C: unbroken nonstop speech across 0..22 s with a 50 ms valley at 7.20..7.25 s.
+        let mut nonstop = vec![0.20f32; 22 * SAMPLE_RATE];
+        let v_lo = 7 * SAMPLE_RATE + (20 * SAMPLE_RATE) / 100;
+        let v_hi = 7 * SAMPLE_RATE + (25 * SAMPLE_RATE) / 100;
+        nonstop[v_lo..v_hi].fill(0.03);
+        let chunks_c = split_whisper_server_chunks(&nonstop);
+        let cut_c = chunks_c[0].len();
+        assert!(
+            (v_lo..=v_hi).contains(&cut_c),
+            "expected 50 ms valley cut inside [{v_lo}, {v_hi}], got {cut_c}"
+        );
+        for (idx, c) in chunks_c.iter().enumerate() {
+            assert!(c.len() <= WHISPER_SERVER_HEADROOM_MAX_SAMPLES);
+            if idx + 1 < chunks_c.len() {
+                assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+            }
+        }
+        assert_eq!(chunks_c.iter().map(|c| c.len()).sum::<usize>(), nonstop.len());
+
+        // Case D: empty, pure silence (22 s), constant tone (22 s), and non-finite NaN/Inf samples.
+        assert!(split_whisper_server_chunks(&[]).is_empty());
+        for flat in [
+            vec![0.0f32; 22 * SAMPLE_RATE],
+            vec![0.05f32; 22 * SAMPLE_RATE],
+            vec![f32::NAN; 22 * SAMPLE_RATE],
+            vec![f32::INFINITY; 22 * SAMPLE_RATE],
+        ] {
+            let chunks = split_whisper_server_chunks(&flat);
+            assert!(chunks.len() >= 3);
+            assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), flat.len());
+            for c in chunks {
+                assert!(!c.is_empty());
+                assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+            }
         }
     }
 
