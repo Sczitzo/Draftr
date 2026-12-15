@@ -36,11 +36,13 @@ README_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("scratchpad.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "scratchpad")),
     ("tasks.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "tasks")),
     ("transforms.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "transforms")),
-    ("writing-preferences.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "settings", "--settings-section", "voice-ai")),
+    ("writing-preferences.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "style")),
 )
 
-README_CROPS: dict[str, str] = {
-    "ask-screen.webp": "1965:600:540:60",
+# Proportional crop specs (w_frac, h_frac, x_frac, y_frac) scaled to actual PNG dimensions so
+# capture-screens works across any Windows display DPI (100%-225%+).
+README_CROPS: dict[str, tuple[float, float, float, float]] = {
+    "ask-screen.webp": (1974 / 2565, 650 / 1710, 520 / 2565, 60 / 1710),
 }
 
 # Deterministic captures actively referenced on the gh-pages website (Midnight beacon).
@@ -78,9 +80,36 @@ def read_png_dimensions(path: pathlib.Path) -> tuple[int, int]:
 
 def validate_webp(path: pathlib.Path) -> int:
     data = path.read_bytes()
-    if len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+    if len(data) < 24 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
         raise ValueError(f"{path} is not a valid WebP file")
+    riff_size = struct.unpack("<I", data[4:8])[0]
+    if riff_size + 8 != len(data):
+        raise ValueError(f"{path} has mismatched RIFF size ({riff_size + 8} != {len(data)})")
+    chunk_tag = data[12:16]
+    if chunk_tag not in (b"VP8 ", b"VP8L", b"VP8X"):
+        raise ValueError(f"{path} has unrecognized WebP chunk tag {chunk_tag!r}")
+    chunk_size = struct.unpack("<I", data[16:20])[0]
+    if chunk_size <= 0 or chunk_size > len(data) - 20:
+        raise ValueError(f"{path} has invalid WebP chunk size ({chunk_size})")
     return len(data)
+
+
+def resolve_crop_pixels(fracs: tuple[float, float, float, float], width: int, height: int) -> str:
+    w_frac, h_frac, x_frac, y_frac = fracs
+    cx = max(0, min(width - 1, round(width * x_frac)))
+    cy = max(0, min(height - 1, round(height * y_frac)))
+    cw = max(1, min(width - cx, round(width * w_frac)))
+    ch = max(1, min(height - cy, round(height * h_frac)))
+    return f"{cw}:{ch}:{cx}:{cy}"
+
+
+def validate_pages_images_dir(pages_dir: pathlib.Path) -> pathlib.Path:
+    resolved = pages_dir.resolve()
+    if resolved.parent == resolved or (resolved / "index.html").is_file():
+        raise ValueError(
+            "Pass <gh-pages>/images to --pages-dir, not the gh-pages root containing index.html"
+        )
+    return resolved
 
 
 def read_gif_dimensions(path: pathlib.Path) -> tuple[int, int]:
@@ -112,7 +141,7 @@ def parse_theme_count(main_root: pathlib.Path) -> int:
 
 
 def _unescape_rust_str(raw: str) -> str:
-    return raw.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+    return re.sub(r'\\(["\\n])', lambda m: "\n" if m.group(1) == "n" else m.group(1), raw)
 
 
 def parse_latest_release_entry(main_root: pathlib.Path) -> tuple[str, str, list[tuple[str, str]]]:
@@ -204,6 +233,10 @@ def _find_relative_media_html(text: str) -> list[str]:
             val = _strip_query_fragment(parts[0])
             if val and not _is_external_ref(val):
                 refs.append(val)
+    for match in re.finditer(r'<a\b[^>]*\bhref="([^"]+)"', text, re.IGNORECASE):
+        val = _strip_query_fragment(match.group(1).strip())
+        if val and not _is_external_ref(val) and pathlib.Path(val).suffix.lower() in (".png", ".webp", ".gif", ".svg"):
+            refs.append(val)
     return refs
 
 
@@ -243,18 +276,37 @@ def _check_local_media_files(
 
 def _check_theme_counts(path: pathlib.Path, label: str, expected_themes: int, errors: list[str]) -> None:
     text = path.read_text(encoding="utf-8")
-    for match in re.finditer(r"\b(\d+)\s+(?:WCAG\s+AA-verified\s+)?themes\b", text, re.IGNORECASE):
+    pattern = r"\b(\d+)\s+(?:curated\s+)?(?:signature\s+)?(?:WCAG\s+AA(?:-verified)?\s+)?(?:themes|color\s+scheme\s+jewels)\b"
+    for match in re.finditer(pattern, text, re.IGNORECASE):
         found = int(match.group(1))
         if found != expected_themes:
             errors.append(f"{label}: mentions '{match.group(0)}' but src/theme.rs defines {expected_themes} themes")
 
 
 def _check_alt_versions(text: str, label: str, tag: str, errors: list[str]) -> None:
-    for m in re.finditer(r'alt="([^"]*\bv\d+\.\d+\.\d+\b[^"]*)"', text):
-        alt_text = m.group(1)
-        for ver_hit in re.findall(r"v\d+\.\d+\.\d+", alt_text):
-            if ver_hit != tag:
-                errors.append(f"{label}: stale UI screenshot alt version '{ver_hit}' in alt=\"{alt_text}\"")
+    patterns = (
+        r'alt="([^"]*\bv\d+\.\d+\.\d+\b[^"]*)"',
+        r'<meta\b[^>]*\b(?:property|name)="(?:og|twitter):image:alt"[^>]*\bcontent="([^"]*\bv\d+\.\d+\.\d+\b[^"]*)"',
+        r'<meta\b[^>]*\bcontent="([^"]*\bv\d+\.\d+\.\d+\b[^"]*)"[^>]*\b(?:property|name)="(?:og|twitter):image:alt"',
+        r"!\[([^\]]*\bv\d+\.\d+\.\d+\b[^\]]*)\]",
+    )
+    for pat in patterns:
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            alt_text = m.group(1)
+            for ver_hit in re.findall(r"v\d+\.\d+\.\d+", alt_text):
+                if ver_hit != tag:
+                    errors.append(f"{label}: stale UI screenshot alt version '{ver_hit}' in alt=\"{alt_text}\"")
+
+
+def _check_release_url_versions(text: str, label: str, tag: str, errors: list[str]) -> None:
+    for m in re.finditer(r"releases/(?:tag|download)/(v\d+\.\d+\.\d+)", text, re.IGNORECASE):
+        found = m.group(1)
+        if found != tag:
+            errors.append(f"{label}: stale release URL tag '{found}' (expected {tag})")
+    for m in re.finditer(r"Draftr\s*\(`?(v\d+\.\d+\.\d+)`?\)", text):
+        found = m.group(1)
+        if found != tag:
+            errors.append(f"{label}: stale comparison header version '{found}' (expected {tag})")
 
 
 def _check_component_sizes(text: str, label: str, dist_metrics: DistMetrics, errors: list[str]) -> None:
@@ -289,6 +341,7 @@ def verify_surfaces(
     readme = readme_path.read_text(encoding="utf-8")
     if f"[{tag}](https://github.com/Sczitzo/Draftr/releases/tag/{tag})" not in readme:
         errors.append(f"README.md: missing current release link for {tag}")
+    _check_release_url_versions(readme, "README.md", tag, errors)
     if f"Inside the {tag} Windows ZIP" not in readme:
         errors.append(f"README.md: download table header does not reference {tag}")
     for m in re.finditer(r"(?:Refreshed\s+|screenshots from Draftr\s+`?)(v\d+\.\d+\.\d+)`?", readme):
@@ -311,12 +364,14 @@ def verify_surfaces(
     security = (main_root / "SECURITY.md").read_text(encoding="utf-8")
     if f"[{tag}]" not in security or f"| `{version}` |" not in security:
         errors.append(f"SECURITY.md: current supported version does not match {version}")
+    _check_release_url_versions(security, "SECURITY.md", tag, errors)
 
     # 4. llms.txt
     llms_path = main_root / "llms.txt"
     llms = llms_path.read_text(encoding="utf-8")
     if f"Draftr {tag}" not in llms or f"Draftr-{tag}-windows-x64.zip" not in llms:
         errors.append(f"llms.txt: missing current release {tag} references")
+    _check_release_url_versions(llms, "llms.txt", tag, errors)
     _check_theme_counts(llms_path, "llms.txt", expected_themes, errors)
 
     # 5. AGENTS.md
@@ -349,6 +404,7 @@ def verify_surfaces(
             errors.append(f"gh-pages/index.html: downloadUrl does not reference {tag}")
         if f"releases/tag/{tag}" not in index_html:
             errors.append(f"gh-pages/index.html: missing release tag link for {tag}")
+        _check_release_url_versions(index_html, "gh-pages/index.html", tag, errors)
         if "The review did not cover" in index_html and f"The review did not cover {tag}." not in index_html:
             errors.append(f"gh-pages/index.html: Defender review caveat does not reference {tag}")
         if TACO_DONATION_ID not in index_html:
@@ -382,7 +438,9 @@ def verify_surfaces(
                 errors.append(f"gh-pages/og-card.png: invalid PNG ({exc})")
 
         faq_path = pages_root / "faq.html"
-        if faq_path.is_file():
+        if not faq_path.is_file():
+            errors.append("gh-pages/faq.html: file missing")
+        else:
             faq_html = faq_path.read_text(encoding="utf-8")
             if f'"softwareVersion": "{version}"' not in faq_html:
                 errors.append(f"gh-pages/faq.html: JSON-LD softwareVersion is not {version}")
@@ -390,6 +448,7 @@ def verify_surfaces(
                 errors.append(f"gh-pages/faq.html: downloadUrl does not reference {tag}")
             if f"releases/tag/{tag}" not in faq_html:
                 errors.append(f"gh-pages/faq.html: missing release tag link for {tag}")
+            _check_release_url_versions(faq_html, "gh-pages/faq.html", tag, errors)
             _check_alt_versions(faq_html, "gh-pages/faq.html", tag, errors)
             _check_theme_counts(faq_path, "gh-pages/faq.html", expected_themes, errors)
             if dist_metrics is not None:
@@ -407,12 +466,15 @@ def verify_surfaces(
             _check_local_media_files(pages_root, pages_root, "gh-pages/faq.html", _find_relative_media_html(faq_html), errors)
 
         about_path = pages_root / "about.html"
-        if about_path.is_file():
+        if not about_path.is_file():
+            errors.append("gh-pages/about.html: file missing")
+        else:
             about_html = about_path.read_text(encoding="utf-8")
             if f"Draftr {tag}" not in about_html:
                 errors.append(f"gh-pages/about.html: missing current release reference 'Draftr {tag}'")
             if f"releases/tag/{tag}" not in about_html:
                 errors.append(f"gh-pages/about.html: missing release tag link for {tag}")
+            _check_release_url_versions(about_html, "gh-pages/about.html", tag, errors)
             _check_alt_versions(about_html, "gh-pages/about.html", tag, errors)
             _check_local_media_files(pages_root, pages_root, "gh-pages/about.html", _find_relative_media_html(about_html), errors)
 
@@ -429,6 +491,8 @@ def verify_surfaces(
                 g_label = f"gh-pages/guides/{guide_file.name}"
                 if f"releases/tag/{tag}" not in g_text or f"Draftr {tag}" not in g_text:
                     errors.append(f"{g_label}: missing current release notice for {tag}")
+                _check_release_url_versions(g_text, g_label, tag, errors)
+                _check_alt_versions(g_text, g_label, tag, errors)
                 if dist_metrics is not None:
                     if f"{dist_metrics.zip_mb} MB" not in g_text:
                         errors.append(f"{g_label}: missing current ZIP size '{dist_metrics.zip_mb} MB'")
@@ -544,7 +608,7 @@ def _run_capture_batch(
     exe: pathlib.Path,
     captures: tuple[tuple[str, tuple[str, ...]], ...],
     dest_dir: pathlib.Path,
-    crops: dict[str, str] | None = None,
+    crops: dict[str, tuple[float, float, float, float]] | None = None,
     make_pages_variants: bool = False,
     repo_root: pathlib.Path | None = None,
     ffmpeg_path: pathlib.Path | None = None,
@@ -567,7 +631,8 @@ def _run_capture_batch(
             if filename.endswith(".webp"):
                 assert ffmpeg is not None
                 webp_tmp = tmp_dir / filename
-                size = _encode_webp(ffmpeg, raw_png, webp_tmp, crop=crop_map.get(filename))
+                crop_str = resolve_crop_pixels(crop_map[filename], w, h) if filename in crop_map else None
+                size = _encode_webp(ffmpeg, raw_png, webp_tmp, crop=crop_str)
                 shutil.copy2(webp_tmp, dest_dir / filename)
                 results.append((filename, f"{size} bytes"))
             elif make_pages_variants and filename != "lantern.png":
@@ -646,7 +711,17 @@ def main(argv: list[str] | None = None) -> int:
     p_cap = sub.add_parser("capture-screens", help="Regenerate native Draftr screenshots without .profile sidecars")
     p_cap.add_argument("--exe", type=pathlib.Path, default=pathlib.Path("dist/Draftr/Draftr.exe"))
     p_cap.add_argument("--readme-dir", type=pathlib.Path, help="Output folder for README Midnight beacon WebP/PNG captures")
-    p_cap.add_argument("--pages-dir", type=pathlib.Path, help="Output folder for gh-pages Midnight beacon WebP+PNG images and og-card.png")
+    p_cap.add_argument(
+        "--pages-dir",
+        type=pathlib.Path,
+        help="Output <gh-pages>/images folder for website WebP+PNG captures (writes og-card.png to parent)",
+    )
+    p_cap.add_argument(
+        "--only",
+        nargs="+",
+        metavar="FILENAME",
+        help="Optional subset of capture filenames to regenerate",
+    )
     p_cap.add_argument("--ffmpeg", type=pathlib.Path, help="Optional explicit path to ffmpeg.exe")
 
     p_ver = sub.add_parser("verify", help="Verify release specs, versions, themes, and media across GitHub and gh-pages")
@@ -665,29 +740,53 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("capture-screens requires at least one of --readme-dir or --pages-dir")
         exe = args.exe.resolve(strict=True)
         repo_root = pathlib.Path(__file__).resolve().parent.parent
+        only_set = set(args.only) if args.only else None
+        if only_set is not None:
+            valid_names = set()
+            if args.readme_dir:
+                valid_names.update(name for name, _ in README_CAPTURES)
+            if args.pages_dir:
+                valid_names.update(name for name, _ in PAGES_CAPTURES)
+            unknown = sorted(only_set - valid_names)
+            if unknown:
+                raise ValueError(f"Unknown --only capture filename(s): {', '.join(unknown)}")
         if args.readme_dir:
-            captured = _run_capture_batch(
-                exe,
-                README_CAPTURES,
-                args.readme_dir,
-                crops=README_CROPS,
-                ffmpeg_path=args.ffmpeg,
+            readme_dir = args.readme_dir.resolve()
+            readme_batch = (
+                tuple(item for item in README_CAPTURES if item[0] in only_set)
+                if only_set is not None
+                else README_CAPTURES
             )
-            print(f"OK: captured {len(captured)} README screenshots into {args.readme_dir}")
-            for name, info in captured:
-                print(f"  {name}: {info}")
+            if readme_batch:
+                captured = _run_capture_batch(
+                    exe,
+                    readme_batch,
+                    readme_dir,
+                    crops=README_CROPS,
+                    ffmpeg_path=args.ffmpeg,
+                )
+                print(f"OK: captured {len(captured)} README screenshots into {readme_dir}")
+                for name, info in captured:
+                    print(f"  {name}: {info}")
         if args.pages_dir:
-            captured = _run_capture_batch(
-                exe,
-                PAGES_CAPTURES,
-                args.pages_dir,
-                make_pages_variants=True,
-                repo_root=repo_root,
-                ffmpeg_path=args.ffmpeg,
+            pages_dir = validate_pages_images_dir(args.pages_dir)
+            pages_batch = (
+                tuple(item for item in PAGES_CAPTURES if item[0] in only_set)
+                if only_set is not None
+                else PAGES_CAPTURES
             )
-            print(f"OK: captured {len(captured)} website images into {args.pages_dir}")
-            for name, info in captured:
-                print(f"  {name}: {info}")
+            if pages_batch:
+                captured = _run_capture_batch(
+                    exe,
+                    pages_batch,
+                    pages_dir,
+                    make_pages_variants=True,
+                    repo_root=repo_root,
+                    ffmpeg_path=args.ffmpeg,
+                )
+                print(f"OK: captured {len(captured)} website images into {pages_dir}")
+                for name, info in captured:
+                    print(f"  {name}: {info}")
         return 0
 
     if args.command == "verify":

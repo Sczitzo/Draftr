@@ -23,8 +23,10 @@ def make_png(width: int = 16, height: int = 12) -> bytes:
     )
 
 
-def make_webp() -> bytes:
-    return b"RIFF" + struct.pack("<I", 12) + b"WEBP" + b"VP8 " + b"\x00\x00\x00\x00"
+def make_webp(width: int = 16, height: int = 12) -> bytes:
+    payload = struct.pack("<I", 0) + (width - 1).to_bytes(3, "little") + (height - 1).to_bytes(3, "little")
+    chunk = b"VP8X" + struct.pack("<I", len(payload)) + payload
+    return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
 
 
 def make_gif(width: int = 32, height: int = 24) -> bytes:
@@ -224,6 +226,16 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 srs.validate_webp(bad_webp)
 
+            mismatch_webp = p / "mismatch.webp"
+            mismatch_webp.write_bytes(b"RIFF" + struct.pack("<I", 999) + b"WEBP" + b"VP8X" + struct.pack("<I", 10) + b"\x00" * 10)
+            with self.assertRaises(ValueError):
+                srs.validate_webp(mismatch_webp)
+
+            empty_chunk_webp = p / "empty_chunk.webp"
+            empty_chunk_webp.write_bytes(b"RIFF" + struct.pack("<I", 12) + b"WEBP" + b"VP8 " + b"\x00\x00\x00\x00")
+            with self.assertRaises(ValueError):
+                srs.validate_webp(empty_chunk_webp)
+
     def test_gif_validator_and_surface_media_check(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = pathlib.Path(tmp)
@@ -403,6 +415,10 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             self.assertIn('"Actually"', summary)
             self.assertEqual(len(highlights), 1)
             self.assertIn('"that\'s Sarah"', highlights[0][1])
+            self.assertEqual(
+                srs._unescape_rust_str(r'C:\\new\\notes and \"hi\"'),
+                'C:\\new\\notes and "hi"',
+            )
 
     def test_reddit_brief_includes_specs_highlights_and_watched_posts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -454,7 +470,17 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             readme_map["ask-screen.webp"],
             ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "home"),
         )
-        self.assertEqual(srs.README_CROPS.get("ask-screen.webp"), "1965:600:540:60")
+        self.assertEqual(
+            readme_map["writing-preferences.webp"],
+            ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "style"),
+        )
+        crop_spec = srs.README_CROPS["ask-screen.webp"]
+        for width, height in ((2565, 1710), (1140, 760)):
+            cw, ch, cx, cy = (int(v) for v in srs.resolve_crop_pixels(crop_spec, width, height).split(":"))
+            self.assertGreater(cw, 0)
+            self.assertGreater(ch, 0)
+            self.assertLessEqual(cx + cw, width)
+            self.assertLessEqual(cy + ch, height)
         webp_readme = [k for k in readme_map if k.endswith(".webp")]
         self.assertEqual(len(webp_readme), 12)
         self.assertIn("lantern.png", readme_map)
@@ -497,6 +523,61 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             self.assertTrue(any("faq.html" in e and "1.22.0" in e for e in errors), errors)
             self.assertTrue(any("about.html" in e and "v1.22.0" in e for e in errors), errors)
             self.assertTrue(any("og-card.png" in e and "1280x640" in e for e in errors), errors)
+
+    def test_verify_catches_secondary_stale_links_md_alts_og_alt_missing_pages_and_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+
+            # Secondary stale release link alongside a valid current link
+            for rel, extra in (
+                (main_root / "README.md", "\n[Old](https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0)\n"
+                                           "![Draftr v1.20.1 Settings screen](docs/images/readme/dictation.png)\n"
+                                           "18 signature themes and 18 curated signature color scheme jewels.\n"),
+                (main_root / "SECURITY.md", "\nSee [old](https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0).\n"),
+                (main_root / "llms.txt", "\n- [Old](https://github.com/Sczitzo/Draftr/releases/download/v1.21.0/Draftr-v1.21.0-windows-x64.zip)\n"),
+            ):
+                rel.write_text(rel.read_text(encoding="utf-8") + extra, encoding="utf-8")
+            (pages_root / "llms.txt").write_text((main_root / "llms.txt").read_text(encoding="utf-8"), encoding="utf-8")
+
+            index = pages_root / "index.html"
+            index.write_text(
+                index.read_text(encoding="utf-8")
+                .replace("</head>", '<meta property="og:image:alt" content="Draftr v1.20.1 preview"></head>')
+                .replace(
+                    "</body>",
+                    '<a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0">old</a>'
+                    '<a href="images/missing-preview.gif">Watch</a></body>',
+                ),
+                encoding="utf-8",
+            )
+            guide = pages_root / "guides" / "transcribe-mp3-offline.html"
+            guide.write_text(
+                guide.read_text(encoding="utf-8").replace(
+                    "</body>",
+                    '<a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.21.0">old</a></body>',
+                ),
+                encoding="utf-8",
+            )
+            (pages_root / "faq.html").unlink()
+            (pages_root / "about.html").unlink()
+
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("README.md" in e and "v1.21.0" in e for e in errors), errors)
+            self.assertTrue(any("README.md" in e and "v1.20.1" in e for e in errors), errors)
+            self.assertTrue(any("README.md" in e and "18 signature themes" in e for e in errors), errors)
+            self.assertTrue(any("README.md" in e and "18 curated signature color scheme jewels" in e for e in errors), errors)
+            self.assertTrue(any("SECURITY.md" in e and "v1.21.0" in e for e in errors), errors)
+            self.assertTrue(any("llms.txt" in e and "v1.21.0" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "v1.21.0" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "v1.20.1" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "missing-preview.gif" in e for e in errors), errors)
+            self.assertTrue(any("transcribe-mp3-offline.html" in e and "v1.21.0" in e for e in errors), errors)
+            self.assertTrue(any("gh-pages/faq.html: file missing" in e for e in errors), errors)
+            self.assertTrue(any("gh-pages/about.html: file missing" in e for e in errors), errors)
+
+            with self.assertRaises(ValueError):
+                srs.validate_pages_images_dir(pages_root)
+            self.assertEqual(srs.validate_pages_images_dir(pages_root / "images"), (pages_root / "images").resolve())
 
 
 if __name__ == "__main__":

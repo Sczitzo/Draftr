@@ -105,11 +105,11 @@ Measured on Windows 11 (Intel Core i5-14400F, 32 GB RAM, 8 GB RTX 4060) across *
 
 **422 ms Plain Dictation (`Parakeet 0.6B` offline CPU, uncut 1.0× live microphone capture):**
 
-![Draftr v1.23.1 uncut 1.0x live microphone capture showing Ctrl + Left release pasting offline CPU speech into a target editor in 422 ms.](docs/images/readme/proof-plain-speed.gif)
+![Draftr uncut 1.0x live microphone capture showing Ctrl + Left release pasting offline CPU speech into a target editor in 422 ms.](docs/images/readme/proof-plain-speed.gif)
 
 **545 ms Clean Dictation & Self-Correction (Built-in `Qwen3-4B` local AI, uncut 1.0× live microphone capture):**
 
-![Draftr v1.23.1 uncut 1.0x live microphone capture showing Built-in Qwen3-4B local AI stripping fillers and resolving a spoken self-correction in 545 ms.](docs/images/readme/proof-clean-self-correction.gif)
+![Draftr uncut 1.0x live microphone capture showing Built-in Qwen3-4B local AI stripping fillers and resolving a spoken self-correction in 545 ms.](docs/images/readme/proof-clean-self-correction.gif)
 
 ### Synthetic virtual-microphone benchmark (v1.20.1, December 11, 2026)
 
@@ -186,18 +186,19 @@ Every portable release bundles a silent local **MCP** (*Model Context Protocol*,
 | *"Find every meeting mentioning onboarding."* | `list_meetings` (searches titles, summaries, transcripts, `my_notes`, and action items) | `meetings list --query onboarding` |
 | *"What are my open meeting tasks, and check off the draft item?"* | `list_tasks` / `manage_task` | `tasks list --status open` / `tasks toggle <key>` |
 | *"Pull my Scratchpad notes or recent voice dictations about the release."* | `scratchpad` / `search_dictations` / `get_last_dictation` | `notes list` / `dictations search` / `dictations last` |
-| *"Show my weekly dictation stats or sync team dictionary terms."* | `get_insights` / `manage_personalization` | `insights` / `dict` / `snippets` / `transforms` |
+| *"Show my weekly dictation stats or sync team dictionary terms."* | `get_insights` / `manage_personalization` | `insights` / `dict list` / `snippets list` / `transforms list` |
 
 **Practical boundaries:**
-- **Saved meetings & GPU-safe excerpts:** A call becomes queryable as soon as you finish and save the meeting (`meetings.json`). `draftr-cli.exe` — and `Draftr.exe mcp` while Draftr is open or minimized to the tray reserving Built-in GPU VRAM — returns instant offline `[MM:SS]` keyword excerpts and Tier-0 formatting so it never loads a second GPU model.
+- **Saved meetings & GPU-safe excerpts:** A call becomes queryable as soon as you finish and save the meeting (`meetings.json`). `draftr-cli.exe` always runs in instant offline keyword/Tier-0 mode, and while Draftr is open or minimized to the tray reserving Built-in GPU VRAM, `Draftr.exe mcp` never spawns a second Built-in GPU model — using local Ollama if running, or instant `0 MB` offline `[MM:SS]` keyword excerpts and Tier-0 formatting.
 - **Safe read-only default:** MCP and CLI start read-only so agents can search and read right away without modifying your data. Turn on **Allow MCP write tools** in **Settings → Integrations** (or pass `--allow-writes` to `draftr-cli.exe`) to let an agent check off tasks or save new Scratchpad notes; zero remote mic, screen-capture, or delete-all tools exist.
 
 ### Minimal working CLI example (offline sample data)
 
-This short PowerShell snippet runs offline from a source checkout (or replace `$cli` with `.\Draftr\draftr-cli.exe` from the portable ZIP) against the repository's sample data without touching your personal profile:
+This short PowerShell snippet runs offline from a repository checkout (which includes `examples\daily-standup-digest\sample-data`) using a built `draftr-cli.exe` — or point `$cli` to `draftr-cli.exe` from your extracted portable ZIP — without touching your personal profile:
 
 ```powershell
 $cli = if (Test-Path ".\target\release\draftr-cli.exe") { ".\target\release\draftr-cli.exe" } else { ".\dist\Draftr\draftr-cli.exe" }
+if (-not (Test-Path $cli)) { throw "Build first with 'cargo build --release --locked' or set `$cli to your extracted Draftr\draftr-cli.exe path." }
 $sample = ".\examples\daily-standup-digest\sample-data"
 
 # 1. Query saved meetings, dictations, and open tasks as structured JSON
@@ -249,7 +250,7 @@ draftr/
 
 [Voice typing & Lantern](#voice-typing--lantern) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Rewrite text](#rewrite-text) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization & Workspace](#personalization-and-workspace) · [CLI & MCP Integrations](#cli--mcp-integrations) · [Themes & Layouts](#themes-and-layouts)
 
-The feature tour includes screenshots from Draftr `v1.23.1` in the **Midnight beacon** theme with sample data. The earlier animated overview GIF, live-microphone proof GIFs, and Apollo 11 Meetings replay retain their original recorded themes.
+The feature tour includes screenshots from Draftr `v1.23.1` in the **Midnight beacon** theme with sample data. The earlier animated overview GIF, `v1.18.0` MP3 transcription captures, and Apollo 11 Meetings replay retain their original recorded themes.
 
 ### Voice typing & Lantern
 
@@ -259,13 +260,13 @@ Hold **Right Ctrl** to speak. Supported text fields can show words as you speak.
 
 Tap your shortcut to start hands-free recording and tap again to finish. You can also choose **Finish** or **Discard** on Home or the Lantern. Press **Esc** to discard while recording. With AI cleanup on, custom dictionary rules pre-clean sentence-by-sentence while you speak, live edits animate in place beside the **Amber Spark** jewel on the Lantern and Home with zero paste delay, and natural spoken self-corrections such as *"I need to text Jose at 3 PM — uh, actually, that's Sarah at 4 PM"* resolve automatically while preserving negations, questions, and numeric IDs.
 
-To revise an older dictation without overwriting your current work, choose **Edit a copy** from **Home → Recent** or **History** — Undo stays separate per draft and you can return to your previous draft in one click.
+To revise an older dictation without overwriting your current work, choose **To Writing** (*Edit a copy in Rewrite*) from **Home → Recent** or **History** — Undo stays separate per draft and you can return to your previous draft in one click.
 
 If Draftr says **Copied**, paste with **Ctrl+V**. If delivery is uncertain, check the original app first. To recover text, open **Home → Kept → Review all**. Copying leaves the item there. Save temporary text before quitting.
 
 The compact **Lantern** stays where you put it during recording. Drag the six dots to move it, or enable **Classic dodge** from the gear.
 
-![Draftr Home screen recording live provisional dictation in Midnight beacon with the Listening status card and Voice test monitor.](docs/images/readme/dictation.webp)
+![Draftr Home screen recording live provisional dictation in Midnight beacon with the Listening status card and Recording transcript provisional preview.](docs/images/readme/dictation.webp)
 
 <p align="center">
   <img src="docs/images/readme/lantern.png" alt="Draftr v1.23.1 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="280" />
@@ -327,7 +328,7 @@ Open **Writing → Rewrite text**, paste text or click **Try sample**, highlight
 
 Set a **Command Mode hotkey** in **Settings → General**. Highlight text anywhere in Windows, hold that shortcut, and speak an instruction such as *"make this shorter"* to transform the selection in place using your chosen AI model.
 
-![Settings General screen showing Dictation hotkey, Command Mode hotkey, Microphone, After dictation, and Behavior switches.](docs/images/readme/command-mode.webp)
+![Settings General screen showing Dictate & Paste hotkey, Command Mode hotkey, Microphone, After dictation, and Behavior switches.](docs/images/readme/command-mode.webp)
 
 ### Ask Screen
 
@@ -335,7 +336,7 @@ Set a **Command Mode hotkey** in **Settings → General**. Highlight text anywhe
 
 Click **Ask screen** on **Home** or press its dedicated hotkey to ask a spoken or typed question about the active window. Use local Ollama vision to keep screen captures on your PC, or optionally connect Gemini Live, Claude, or OpenAI.
 
-![Cropped Draftr Home card in Midnight beacon highlighting the Right Ctrl keycap, Quiet Mode, Calibrate mic, Ask screen active-window toggle, Voice test, and Audio file.](docs/images/readme/ask-screen.webp)
+![Cropped Draftr Home card in Midnight beacon highlighting the Right Ctrl keycap, Quiet Mode, Calibrate mic, Ask screen button and Active window status, Voice test, and Audio file.](docs/images/readme/ask-screen.webp)
 
 ### Personalization and workspace
 
@@ -347,9 +348,9 @@ Open **Settings → Voice & AI → Dictionary & voice snippets** (or press `Ctrl
 
 #### Writing preferences (Voice & AI)
 
-Open **Settings → Voice & AI** to pick a tone per writing context (`Personal`, `Work`, `Email`, `Code`, `Other`), inspect instant local formatting highlights, expand **Compare all 5 with AI**, customize **Fine-tune** toggles and **Writing samples**, or set per-app rules.
+Open **Settings → Voice & AI** to pick a tone per writing context (`Personal`, `Work`, `Email`, `Code`, `Other`), inspect instant local formatting highlights, expand **Explore five AI rewrites**, customize **Fine-tune** toggles and **Writing samples**, or set per-app rules.
 
-![Settings Voice and AI screen showing context tabs, live Neutral tone preview, Fine-tune disclosure, Writing samples, and Dictionary link.](docs/images/readme/writing-preferences.webp)
+![Settings Voice and AI Writing preferences view in Midnight beacon showing context tabs, live Neutral tone preview, Explore five AI rewrites, tone selector, Fine-tune, Writing samples, and App exceptions.](docs/images/readme/writing-preferences.webp)
 
 #### Insights & History
 
@@ -377,9 +378,9 @@ Open **Settings → Integrations** to copy one-click MCP configurations for **Cl
 
 ### Themes and layouts
 
-Choose from **10 WCAG AA-verified themes** in **Settings → Appearance** (`Atelier obsidian`, `Midnight beacon`, `Kanagawa wave`, `Rosé pine`, `Mocha velvet`, the psychedelic `Prism trip` paired with the new **Kaleidoscope Liquid Light** Lantern, `Flexoki paper`, `Woodcut parchment`, `Rosé dawn`, and `High contrast`; saved classic palettes remain supported) across 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **Settings → General**.
+Choose from **10 WCAG AA-verified themes** in **Settings → Appearance** (`Atelier obsidian`, `Midnight beacon`, `Kanagawa wave`, `Rose pine`, `Mocha velvet`, the psychedelic `Prism trip` paired with the new **Kaleidoscope Liquid Light** Lantern, `Flexoki paper`, `Woodcut parchment`, `Rose dawn`, and `High contrast`; saved classic palettes remain supported) across 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **Settings → General**.
 
-![Animated showcase wiping smoothly across Atelier obsidian, Midnight beacon, Kanagawa wave, Rosé pine, Prism trip, Flexoki paper, Woodcut parchment, and High contrast signature themes.](docs/images/readme/themes-showcase.gif)
+![Animated showcase wiping smoothly across Atelier obsidian, Midnight beacon, Kanagawa wave, Rose pine, Prism trip, Flexoki paper, Woodcut parchment, and High contrast signature themes.](docs/images/readme/themes-showcase.gif)
 
 ![Settings Appearance screen displaying all 10 curated signature color scheme jewels and the Writer's desk, Sidebar, and Compact layout selectors.](docs/images/readme/appearance.webp)
 
@@ -392,7 +393,7 @@ Choose from **10 WCAG AA-verified themes** in **Settings → Appearance** (`Atel
 - **UIPI & elevated windows:** Windows blocks automated pasting into apps running as Administrator unless Draftr matches elevation; blocked text stays safe in **Recovery**.
 - **Local AI setup:** Optional AI Cleanup, Rewrite text, Command Mode, Prompt Lab, and meeting summaries require either the built-in `llama-server` model download, local Ollama, or your own API key. Review AI rewrites before sending.
 - **Meeting audio:** System audio mixes remote participants on one track; verify speaker labels before sharing notes and inform participants when recording.
-- **Zero-telemetry guarantee:** Speech, transcription, recordings, history, drafts, and notes stay in `%APPDATA%\Draftr`. Outbound requests run only when you explicitly configure a cloud provider with environment-variable API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`), download an optional model, check GitHub Releases for updates (verifying `SHA-256` + `Ed25519` signatures before replacing binaries), or explicitly send a voluntary note via **Help → Leave a comment**.
+- **Zero-telemetry guarantee:** Speech, transcription, recordings, history, drafts, and notes stay in `%APPDATA%\Draftr`. Outbound requests run only when you explicitly configure a cloud provider with environment-variable API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`), download an optional model, check GitHub Releases for updates (verifying `SHA-256` + `Ed25519` signatures before replacing binaries), or explicitly send a voluntary note via **Help & Tour → Leave a comment** *(added on `main` for `v1.23.2`)*.
 
 ---
 
