@@ -182,6 +182,8 @@ In a separate offline test, the speech engine processed **101.81 seconds of prep
 
 Measured on an **8 GB Apple M2 MacBook Pro** (4 Performance + 4 Efficiency cores) across **5 synthetic clips totaling 90.47 s** (`3` rounds for speech; `1` timed pass after warmup for local AI) with GPU offload intentionally disabled (`-ng` / `--n-gpu-layers 0`) to establish a worst-case CPU-only laptop baseline. Normal macOS `Draftr.app` builds also enable **Apple Metal GPU** acceleration for `draftr-whisper-worker` and Built-in `llama-server`.
 
+![3D benchmark comparison chart of Windows 11 Desktop PC in Cobalt Blue versus 8 GB Apple M2 MacBook Pro in Warm Amber across Offline Speech Speed, AI Cleanup Wait Time, and Peak Memory Footprint.](docs/images/readme/pc-vs-mac-benchmarks.svg)
+
 | Model & mode (Apple M2 8 GB, 4 P-core threads) | Speed | Accuracy / Quality | Peak RSS |
 | --- | ---: | --- | ---: |
 | **Whisper Small.en (`Q5_1`, CPU-only 4t)** | **7.02 s** (**12.88× real time**) | **2.51% WER** (6/239 edits) | 416.5 MiB |
