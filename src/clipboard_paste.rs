@@ -2,7 +2,7 @@
 //! restoration of the user's previous clipboard. Modeled on the desktop voice dictation workflow's
 //! `paste_windows.py` and `multiline_delivery.py`.
 
-use super::{Delivery, DeliveryError, Target};
+use super::{Delivery, DeliveryError, PasteFlightTelemetry, Target};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
@@ -155,6 +155,15 @@ static OWNER: Mutex<Option<OwnerState>> = Mutex::new(None);
 static PRIVACY_FORMATS: OnceLock<Option<[u32; 3]>> = OnceLock::new();
 static CF_HTML_FORMAT: OnceLock<Option<u32>> = OnceLock::new();
 static OBSERVER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_PASTE_TELEMETRY: Mutex<Option<PasteFlightTelemetry>> = Mutex::new(None);
+
+pub(super) fn record_paste_telemetry(t: PasteFlightTelemetry) {
+    *LAST_PASTE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+}
+
+pub(super) fn take_last_paste_telemetry() -> Option<PasteFlightTelemetry> {
+    LAST_PASTE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 fn cf_html_format() -> Option<u32> {
     *CF_HTML_FORMAT.get_or_init(|| {
@@ -1574,22 +1583,56 @@ fn deliver_with_html(
     restore_clipboard: bool,
     ready: impl Fn() -> Result<(), DeliveryError>,
 ) -> Result<Delivery, DeliveryError> {
+    let route = if html_fragment.is_some() {
+        "clipboard_rich_html"
+    } else {
+        "clipboard_ctrl_v"
+    };
+    let mut telemetry = PasteFlightTelemetry {
+        route,
+        had_html: html_fragment.is_some(),
+        restore_clipboard_enabled: restore_clipboard,
+        failure_code: "none",
+        ..Default::default()
+    };
     let _tx_guard = TRANSACTION_LOCK.lock().unwrap();
     *LAST_SELF_RESTORE_SEQ.lock().unwrap() = None;
-    let owner = ensure_owner().ok_or_else(|| {
-        DeliveryError::NotSent("Windows clipboard helper is unavailable. Your text is saved in Draftr.".into())
-    })?;
-    let privacy = privacy_formats().ok_or_else(|| {
-        DeliveryError::NotSent("Windows clipboard privacy formats are unavailable. Your text is saved in Draftr.".into())
-    })?;
+    let owner = match ensure_owner() {
+        Some(owner) => owner,
+        None => {
+            telemetry.failure_code = "clipboard_helper_unavailable";
+            record_paste_telemetry(telemetry);
+            return Err(DeliveryError::NotSent(
+                "Windows clipboard helper is unavailable. Your text is saved in Draftr.".into(),
+            ));
+        }
+    };
+    let privacy = match privacy_formats() {
+        Some(privacy) => privacy,
+        None => {
+            telemetry.failure_code = "privacy_formats_unavailable";
+            record_paste_telemetry(telemetry);
+            return Err(DeliveryError::NotSent(
+                "Windows clipboard privacy formats are unavailable. Your text is saved in Draftr."
+                    .into(),
+            ));
+        }
+    };
 
-    ready()?;
+    if let Err(err) = ready() {
+        telemetry.failure_code = "target_not_ready";
+        record_paste_telemetry(telemetry);
+        return Err(err);
+    }
     let active = build_active_full(text, html_fragment, target, false);
     let has_html = html_fragment.is_some() && active.html.is_some();
+    telemetry.had_html = has_html;
 
     // Phase 1: snapshot existing clipboard and publish delayed text formats + privacy markers.
     let (phase1, had_carried) = {
         let Some(clip) = OpenClip::acquire(owner) else {
+            telemetry.failure_code = "clipboard_busy";
+            record_paste_telemetry(telemetry);
             return Err(DeliveryError::NotSentKeepClipboard(
                 "Clipboard is busy right now. Your text is saved in Draftr.".into(),
             ));
@@ -1622,7 +1665,16 @@ fn deliver_with_html(
                 match snapshot_open_clipboard(owner) {
                     Ok(snap) => Some(snap),
                     Err(SnapshotError::Unsupported(_)) if !restore_clipboard => None,
-                    Err(SnapshotError::Protected | SnapshotError::Unsupported(_)) => {
+                    Err(SnapshotError::Protected) => {
+                        telemetry.failure_code = "protected_clipboard";
+                        record_paste_telemetry(telemetry);
+                        return Err(DeliveryError::NotSentKeepClipboard(
+                            "Draftr kept your current clipboard untouched. Copy your text from Draftr.".into(),
+                        ));
+                    }
+                    Err(SnapshotError::Unsupported(_)) => {
+                        telemetry.failure_code = "unsupported_clipboard";
+                        record_paste_telemetry(telemetry);
                         // Keep the user's protected/exotic/large clipboard untouched; do not let copy_fallback overwrite it.
                         return Err(DeliveryError::NotSentKeepClipboard(
                             "Draftr kept your current clipboard untouched. Copy your text from Draftr.".into(),
@@ -1651,6 +1703,8 @@ fn deliver_with_html(
                                 unsafe { GetClipboardOwner() } == owner,
                             );
                             record_pending(saved, seq);
+                            telemetry.failure_code = "lost_focus_restore_pending";
+                            record_paste_telemetry(telemetry);
                             return Err(DeliveryError::NotSentKeepClipboard(
                                 "The original destination lost focus. Resolve clipboard recovery in Draftr.".into(),
                             ));
@@ -1658,12 +1712,14 @@ fn deliver_with_html(
                     }
                 }
             }
+            telemetry.failure_code = "lost_focus";
             Err(DeliveryError::NotSent(
                 "The original destination lost focus. Your text was kept in Draftr.".into(),
             ))
         } else {
             let saved = if restore_clipboard { saved } else { None };
             if publish_delayed_clipboard_open(owner, privacy, active, &saved).is_err() {
+                telemetry.failure_code = "stage_clipboard_failed";
                 Err(DeliveryError::NotSentKeepClipboard(
                     "Draftr could not stage your dictation on the clipboard. It is saved in Draftr.".into(),
                 ))
@@ -1679,6 +1735,7 @@ fn deliver_with_html(
             if had_carried && matches!(err, DeliveryError::NotSent(_)) {
                 *LAST_SELF_RESTORE_SEQ.lock().unwrap() = Some(unsafe { GetClipboardSequenceNumber() });
             }
+            record_paste_telemetry(telemetry);
             return Err(err);
         }
     };
@@ -1768,6 +1825,14 @@ fn deliver_with_html(
             record_pending(saved, seq);
         }
         let reason = "Automatic paste could not fire because focus or keys changed. Your text is saved in Draftr.".to_owned();
+        telemetry.sent_keys = 0;
+        telemetry.clipboard_restored = restored_clean;
+        telemetry.failure_code = if can_send {
+            "send_input_blocked"
+        } else {
+            "focus_or_keys_changed"
+        };
+        record_paste_telemetry(telemetry);
         if restored_clean {
             *LAST_SELF_RESTORE_SEQ.lock().unwrap() = Some(unsafe { GetClipboardSequenceNumber() });
             return Err(DeliveryError::NotSent(reason));
@@ -1779,6 +1844,8 @@ fn deliver_with_html(
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
     let mut first_read_at: Option<Instant> = None;
     let mut pre_rendered_sent = false;
+    let mut observed_null_reader = false;
+    let mut observed_pre_rendered = false;
     let consumed = loop {
         let (read, null_read_at, error, pre_rendered) = {
             let guard = ACTIVE.lock().unwrap();
@@ -1786,6 +1853,8 @@ fn deliver_with_html(
                 (d.target_read, d.null_reader_read_at, d.render_error, d.pre_paste_rendered)
             })
         };
+        observed_null_reader |= null_read_at.is_some();
+        observed_pre_rendered |= pre_rendered;
         if error {
             break false;
         }
@@ -1824,6 +1893,12 @@ fn deliver_with_html(
         }
         std::thread::sleep(Duration::from_millis(3));
     };
+
+    telemetry.sent_keys = sent_count;
+    telemetry.target_read_clipboard = consumed;
+    telemetry.null_window_reader = observed_null_reader;
+    telemetry.pre_paste_rendered = observed_pre_rendered;
+    telemetry.receipt_wait_ms = paste_sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
     // Phase 4: restore previous clipboard or preserve pending recovery if unconfirmed.
     if sent_count == 4 && (consumed || pre_rendered_sent) {
@@ -1880,14 +1955,23 @@ fn deliver_with_html(
                     *ACTIVE.lock().unwrap() = None;
                 }
                 if restored_ok || snap.is_empty() {
+                    telemetry.clipboard_restored = restored_ok;
+                    telemetry.failure_code = "none";
+                    record_paste_telemetry(telemetry);
                     return Ok(success_delivery);
                 }
                 record_pending(Some(snap), recovery_seq);
+                telemetry.clipboard_restored = false;
+                telemetry.failure_code = "restore_pending";
+                record_paste_telemetry(telemetry);
                 return Err(DeliveryError::Uncertain(
                     "Text was pasted, but Draftr could not restore your previous clipboard yet. Resolve clipboard recovery in Draftr.".into(),
                 ));
             }
             *ACTIVE.lock().unwrap() = None;
+            telemetry.clipboard_restored = true;
+            telemetry.failure_code = "none";
+            record_paste_telemetry(telemetry);
             return Ok(success_delivery);
         } else {
             // restore_clipboard == false: materialize all formats so ACTIVE can be cleared safely.
@@ -1902,6 +1986,9 @@ fn deliver_with_html(
             if cleared {
                 *ACTIVE.lock().unwrap() = None;
             }
+            telemetry.clipboard_restored = false;
+            telemetry.failure_code = "none";
+            record_paste_telemetry(telemetry);
             return Ok(success_delivery);
         }
     }
@@ -1930,6 +2017,13 @@ fn deliver_with_html(
     if restore_clipboard {
         record_pending(saved, recovery_seq);
     }
+    telemetry.clipboard_restored = false;
+    telemetry.failure_code = if sent_count != 4 {
+        "partial_send_input"
+    } else {
+        "receipt_timeout"
+    };
+    record_paste_telemetry(telemetry);
     let reason = if sent_count != 4 {
         "Windows only sent part of the paste shortcut. Check the original app before pasting again."
     } else {

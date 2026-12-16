@@ -3963,6 +3963,12 @@ fn render_history_entry_card(
                         actions.push(UiAction::SendRecentToWriting(crate::file_import::history_copy(entry, main_text)));
                     }
                 }
+                let report_a11y = history_button_a11y_label("Report a problem", main_text);
+                let report_resp =
+                    widgets::report_icon_btn(ui, p, p.card_composite_bg(), &report_a11y);
+                if report_resp.clicked() {
+                    actions.push(UiAction::OpenProblemReportForHistory(orig_idx));
+                }
             });
             if !app.is_empty() {
                 ui.horizontal(|ui| {
@@ -6840,5 +6846,121 @@ mod tests {
             btn_labels.contains(&"Copy original: uh ship windows updater today"),
             "missing contextual Copy original label for row 1: {btn_labels:?}"
         );
+        assert!(
+            btn_labels.contains(&"Report a problem: Ship Windows updater today."),
+            "missing contextual Report a problem label for row 1: {btn_labels:?}"
+        );
+    }
+
+    #[test]
+    fn history_entry_card_renders_accessible_report_icon_and_emits_action_at_desk_and_compact() {
+        let p = crate::theme::ThemeId::AtelierObsidian.palette();
+        let settings = crate::storage::Settings::default();
+        let entry = HistoryEntry {
+            when: "2026-12-16 11:04".into(),
+            unix: 1_700_000_050,
+            raw: "Ship the fix".into(),
+            cleaned: "Ship the fix.".into(),
+            seconds: 1.8,
+            processing_secs: 0.25,
+            engine: "Parakeet".into(),
+            outcome: "paste confirmed".into(),
+            app_name: "Slack".into(),
+            ..Default::default()
+        };
+        let mut view = crate::ui::make_test_view(crate::app::Page::Insights, &settings);
+        let entries = vec![entry.clone()];
+        view.history = &entries;
+
+        for (w, h) in [(900.0_f32, 600.0_f32), (480.0, 760.0)] {
+            let ctx = test_ctx_with_fonts();
+            ctx.enable_accesskit();
+            crate::theme::apply(&ctx, &p, 1.0);
+            let mut open_ids = std::collections::HashSet::new();
+            let icon_map = std::collections::HashMap::new();
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_history_entry_card(
+                            ui,
+                            &p,
+                            &view,
+                            &entry,
+                            7,
+                            &icon_map,
+                            true,
+                            false,
+                            &mut open_ids,
+                            &mut actions,
+                        );
+                    });
+                },
+            );
+            let upd = out
+                .platform_output
+                .accesskit_update
+                .expect("accesskit update");
+            let report_node = upd
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == egui::accesskit::Role::Button
+                        && n.label() == Some("Report a problem: Ship the fix.")
+                })
+                .map(|(_, n)| n.bounds().expect("report button bounds"))
+                .expect("Report a problem icon button must exist in AccessKit tree");
+            let click_pos = pos2(
+                ((report_node.x0 + report_node.x1) * 0.5) as f32,
+                ((report_node.y0 + report_node.y1) * 0.5) as f32,
+            );
+            assert!(
+                report_node.x1 <= f64::from(w) && report_node.y1 <= f64::from(h),
+                "{w}x{h}: Report icon button bounds {report_node:?} clipped"
+            );
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                        events: vec![
+                            egui::Event::PointerMoved(click_pos),
+                            egui::Event::PointerButton {
+                                pos: click_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_history_entry_card(
+                                ui,
+                                &p,
+                                &view,
+                                &entry,
+                                7,
+                                &icon_map,
+                                true,
+                                false,
+                                &mut open_ids,
+                                &mut actions,
+                            );
+                        });
+                    },
+                );
+            }
+            assert!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, UiAction::OpenProblemReportForHistory(7))),
+                "{w}x{h}: clicking Report icon button must emit OpenProblemReportForHistory(7), got {actions:?}"
+            );
+        }
     }
 }

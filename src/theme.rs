@@ -1560,6 +1560,13 @@ mod tests {
                     "{name}: modal {kind} banner fg vs fill = {cr:.2} (< 4.5)"
                 );
             }
+            // History report-issue hover amber stroke against card_composite_bg
+            let rep_fg = Palette::ensure_text_aa(p.amber, p.card_composite_bg(), p.fg);
+            let rep_cr = contrast_ratio(rep_fg, p.card_composite_bg());
+            assert!(
+                rep_cr >= 4.5,
+                "{name}: report icon amber fg vs card_composite_bg = {rep_cr:.2} (< 4.5)"
+            );
 
             for (tag_label, is_you, slot) in [
                 ("thread_you", true, 0u8),

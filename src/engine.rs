@@ -9450,7 +9450,9 @@ fn save_and_deliver_with_store_and_fixes(
     } else {
         core.shared.lock().unwrap().paste_waiting = true;
         core.repaint();
+        let _ = crate::winput::take_last_paste_telemetry();
         let result = deliver(&text, target);
+        let paste_telemetry = crate::winput::take_last_paste_telemetry();
         core.shared.lock().unwrap().paste_waiting = false;
         let mut copy_reason = "Automatic insertion unavailable.";
         let result = match result {
@@ -9464,7 +9466,7 @@ fn save_and_deliver_with_store_and_fixes(
             }
             result => result,
         };
-        match result {
+        let delivery_outcome = match result {
             Ok(Delivery::Confirmed) => {
                 core.set_outcome("Paste confirmed", 1.5);
                 "paste confirmed".to_string()
@@ -9499,7 +9501,57 @@ fn save_and_deliver_with_store_and_fixes(
                 core.cue(Cue::DeliveryMissed);
                 "kept in Draftr".to_string()
             }
+        };
+        if !core.preview && !cfg!(test) {
+            let (window_class, focus_class) = target
+                .map(Target::target_window_classes)
+                .unwrap_or_default();
+            let cross_pid_focus = target.is_some_and(Target::has_cross_pid_focus);
+            let t = paste_telemetry.unwrap_or_default();
+            let route = if delivery_outcome == "copied to clipboard" {
+                "copy_fallback"
+            } else if !t.route.is_empty() {
+                t.route
+            } else if target.is_some_and(Target::is_ours) {
+                "in_app"
+            } else {
+                "unknown"
+            };
+            let formatting_mode = {
+                let s = core.settings.lock().unwrap();
+                if !s.cleanup {
+                    "Off".to_owned()
+                } else {
+                    format!("{:?}", s.local_ai_backend)
+                }
+            };
+            let receipt = crate::diagnostics::DeliveryFlightReceipt {
+                unix: entry.unix,
+                app_name: entry.app_name.clone(),
+                window_class,
+                focus_class,
+                cross_pid_focus,
+                recording_mode: if is_command { "command" } else { "dictation" }.to_owned(),
+                route: route.to_owned(),
+                reported_outcome: delivery_outcome.clone(),
+                failure_code: if t.failure_code.is_empty() { "none" } else { t.failure_code }.to_owned(),
+                sent_keys: t.sent_keys,
+                target_read_clipboard: t.target_read_clipboard,
+                null_window_reader: t.null_window_reader,
+                pre_paste_rendered: t.pre_paste_rendered,
+                had_html: t.had_html,
+                clipboard_restored: t.clipboard_restored,
+                char_bucket: crate::diagnostics::char_len_bucket(text.chars().count()).to_owned(),
+                multiline: text.contains('\n'),
+                audio_ms: (entry.seconds.max(0.0) * 1000.0).round() as u32,
+                processing_ms: (entry.processing_secs.max(0.0) * 1000.0).round() as u32,
+                receipt_wait_ms: t.receipt_wait_ms,
+                speech_engine: entry.engine.clone(),
+                formatting_mode,
+            };
+            crate::diagnostics::record_delivery_receipt(&receipt);
         }
+        delivery_outcome
     };
 
     if matches!(

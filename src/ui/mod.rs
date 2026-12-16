@@ -13,6 +13,7 @@ pub mod help;
 pub mod insights_view;
 pub mod meetings_history;
 pub mod personalize;
+pub mod report_modal;
 pub(crate) mod transform_editor;
 pub mod scratchpad_tasks;
 pub mod settings;
@@ -45,6 +46,7 @@ use crate::voice_profile::{VoiceProfile, VoiceProfileCache};
 use std::collections::{HashSet, VecDeque};
 
 pub use feature_options::{FeatureOptionsUiState, FeatureWindow, HomeOptionsTab, LabOptionsTab};
+pub use report_modal::ReportModalState;
 #[cfg(test)]
 pub use feature_options::SlimPrefsTab;
 
@@ -72,6 +74,8 @@ pub const SETTINGS_SEARCH_ID: &str = "draftr-settings-search";
 pub const HELP_SEARCH_ID: &str = "draftr-help-search";
 pub const HELP_FEEDBACK_INPUT_ID: &str = "draftr-help-feedback-input";
 pub const HELP_FEEDBACK_CONTACT_ID: &str = "draftr-help-feedback-contact";
+pub const REPORT_PROBLEM_NOTE_ID: &str = "draftr-report-problem-note";
+pub const REPORT_PROBLEM_CONTACT_ID: &str = "draftr-report-problem-contact";
 pub const TOUR_PRIMARY_BTN_ID: &str = "draftr-tour-primary-btn";
 pub const VOICE_REC_CHANGE_BTN_ID: &str = "draftr-voice-rec-change-btn";
 pub const AI_MODEL_CHANGE_BTN_ID: &str = "draftr-ai-model-change-btn";
@@ -92,6 +96,15 @@ pub fn clear_transforms_text_edit_state(ctx: &eframe::egui::Context) {
 pub fn clear_help_feedback_text_edit_state(ctx: &eframe::egui::Context) {
     ctx.data_mut(|data| {
         for id in [HELP_FEEDBACK_INPUT_ID, HELP_FEEDBACK_CONTACT_ID] {
+            data.remove::<eframe::egui::text_edit::TextEditState>(eframe::egui::Id::new(id));
+        }
+    });
+}
+
+/// Clear native egui `TextEditState` (Undo/selection) for the Report a problem modal fields.
+pub fn clear_report_problem_text_edit_state(ctx: &eframe::egui::Context) {
+    ctx.data_mut(|data| {
+        for id in [REPORT_PROBLEM_NOTE_ID, REPORT_PROBLEM_CONTACT_ID] {
             data.remove::<eframe::egui::text_edit::TextEditState>(eframe::egui::Id::new(id));
         }
     });
@@ -1743,6 +1756,13 @@ pub enum UiAction {
     CopyDiagnosticsReport,
     OpenBugReport,
     OpenCrashReport,
+    OpenProblemReportLatest,
+    OpenProblemReportForHistory(usize),
+    OpenCrashProblemReport,
+    SubmitProblemReport,
+    CancelProblemReport,
+    CloseProblemReport,
+    CopyProblemReceipt,
     OpenFeatureFeedback,
     FocusHelpFeedback,
     SubmitHelpFeedback,

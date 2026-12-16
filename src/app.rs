@@ -432,6 +432,8 @@ enum FocusedDraftrField {
     MeetingTemplateInstructions,
     HelpFeedback,
     HelpFeedbackContact,
+    ReportProblemNote,
+    ReportProblemContact,
 }
 
 struct ScratchpadTransform {
@@ -777,6 +779,10 @@ pub struct DraftrApp {
     feedback_rx: Option<Receiver<(u64, Result<(), String>)>>,
     feedback_gen: u64,
     feedback_cancel: Option<Arc<AtomicBool>>,
+    report_modal: ui::ReportModalState,
+    report_rx: Option<Receiver<(u64, Result<(), String>)>>,
+    report_gen: u64,
+    report_cancel: Option<Arc<AtomicBool>>,
     call_detect_shared: Arc<Mutex<CallDetectShared>>,
     call_detect_stop: Arc<AtomicBool>,
 
@@ -1463,6 +1469,10 @@ impl DraftrApp {
             feedback_rx: None,
             feedback_gen: 0,
             feedback_cancel: None,
+            report_modal: ui::ReportModalState::default(),
+            report_rx: None,
+            report_gen: 0,
+            report_cancel: None,
             call_detect_shared,
             call_detect_stop,
             draft_change_stamp: 0,
@@ -4555,6 +4565,215 @@ impl DraftrApp {
         }
     }
 
+    fn clear_report_modal_receipt_state(&mut self) {
+        if let Some(cancel) = self.report_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.report_rx = None;
+        self.report_gen = self.report_gen.wrapping_add(1);
+        self.report_modal.sending = false;
+        self.report_modal.receipt = None;
+        self.report_modal.crash_stamp = None;
+        self.report_modal.kind = crate::diagnostics::ReportKind::Bug;
+        self.report_modal.fingerprint.clear();
+        if self.report_modal.open {
+            let ctx_diag = self.build_diagnostic_context(false);
+            self.report_modal.context_badge =
+                format!("General problem · Draftr v{}", env!("CARGO_PKG_VERSION"));
+            self.report_modal.diagnostics_preview =
+                crate::diagnostics::format_problem_report_preview(
+                    crate::diagnostics::ReportKind::Bug,
+                    &ctx_diag,
+                    None,
+                    "",
+                );
+        } else {
+            self.report_modal.context_badge.clear();
+            self.report_modal.diagnostics_preview.clear();
+            self.report_modal.status = None;
+        }
+    }
+
+    fn open_problem_report_modal(
+        &mut self,
+        ctx: &egui::Context,
+        kind: crate::diagnostics::ReportKind,
+        entry: Option<&HistoryEntry>,
+    ) {
+        if self.report_modal.sending {
+            self.report_modal.open = true;
+            return;
+        }
+        let opener = if self.report_modal.open {
+            self.report_modal.opener_id
+        } else {
+            ctx.memory(|m| m.focused())
+        };
+        let ctx_diag = self.build_diagnostic_context(true);
+        let dir = storage::data_dir();
+        let receipt = match kind {
+            crate::diagnostics::ReportKind::DeliveryIssue => {
+                if let Some(e) = entry {
+                    if self.preview() {
+                        Some(crate::diagnostics::DeliveryFlightReceipt {
+                            unix: e.unix,
+                            app_name: e.app_name.clone(),
+                            recording_mode: if e.kind == "command" { "command" } else { "dictation" }.to_owned(),
+                            route: "sample_preview".to_owned(),
+                            reported_outcome: e.outcome.clone(),
+                            failure_code: "none".to_owned(),
+                            char_bucket: crate::diagnostics::char_len_bucket(e.text().chars().count()).to_owned(),
+                            multiline: e.text().contains('\n'),
+                            audio_ms: (e.seconds.max(0.0) * 1000.0).round() as u32,
+                            processing_ms: (e.processing_secs.max(0.0) * 1000.0).round() as u32,
+                            speech_engine: e.engine.clone(),
+                            formatting_mode: ctx_diag.formatting_mode.clone(),
+                            ..Default::default()
+                        })
+                    } else {
+                        Some(crate::diagnostics::find_or_synthesize_receipt_for_history(
+                            &dir,
+                            e,
+                            &ctx_diag.formatting_mode,
+                        ))
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let effective_kind = if kind == crate::diagnostics::ReportKind::DeliveryIssue && receipt.is_none() {
+            crate::diagnostics::ReportKind::Bug
+        } else {
+            kind
+        };
+        let crash_ref = if effective_kind == crate::diagnostics::ReportKind::Crash {
+            self.pending_crash.as_ref()
+        } else {
+            None
+        };
+        let fp = crate::diagnostics::compute_report_fingerprint(
+            effective_kind,
+            receipt.as_ref(),
+            crash_ref,
+        );
+        let context_badge = match effective_kind {
+            crate::diagnostics::ReportKind::DeliveryIssue => {
+                let r = receipt.as_ref().unwrap();
+                let app = if r.app_name.is_empty() {
+                    "Last paste".to_owned()
+                } else {
+                    r.app_name.clone()
+                };
+                let outcome = if r.reported_outcome.is_empty() {
+                    "unknown outcome".to_owned()
+                } else {
+                    r.reported_outcome.clone()
+                };
+                if let Some(e) = entry {
+                    let hhmm = e.when.split_whitespace().last().unwrap_or("").trim();
+                    if !hhmm.is_empty() {
+                        format!("{app} · Reported \"{outcome}\" · {hhmm}")
+                    } else {
+                        format!("{app} · Reported \"{outcome}\"")
+                    }
+                } else {
+                    format!("{app} · Reported \"{outcome}\"")
+                }
+            }
+            crate::diagnostics::ReportKind::Crash => {
+                if let Some(c) = crash_ref.filter(|c| !c.source.is_empty() && c.source != "unknown") {
+                    format!("Crash · {} · {}", c.role, c.source)
+                } else {
+                    "Crash report · previous session".to_owned()
+                }
+            }
+            _ => format!("General problem · Draftr v{}", env!("CARGO_PKG_VERSION")),
+        };
+        let preview = crate::diagnostics::format_problem_report_preview(
+            effective_kind,
+            &ctx_diag,
+            receipt.as_ref(),
+            &fp,
+        );
+        self.report_modal = ui::ReportModalState {
+            open: true,
+            kind: effective_kind,
+            context_badge,
+            selected_tag: None,
+            note: String::new(),
+            contact: self.report_modal.contact.clone(),
+            receipt,
+            crash_stamp: crash_ref.map(|c| c.stamp.clone()),
+            fingerprint: fp,
+            diagnostics_preview: preview,
+            preview_open: false,
+            sending: false,
+            status: None,
+            focus_note_requested: true,
+            opener_id: opener,
+        };
+        ui::clear_report_problem_text_edit_state(ctx);
+    }
+
+    fn cancel_problem_report(&mut self) {
+        if let Some(cancel) = self.report_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.report_rx = None;
+        self.report_gen = self.report_gen.wrapping_add(1);
+        self.report_modal.sending = false;
+        self.report_modal.status =
+            Some(Err("Stopped waiting — your report is still here.".into()));
+    }
+
+    fn poll_report_rx(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.report_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((gen, Ok(()))) => {
+                if gen != self.report_gen {
+                    return;
+                }
+                self.report_rx = None;
+                self.report_cancel = None;
+                self.report_modal.sending = false;
+                if let Some(stamp) = self.report_modal.crash_stamp.take() {
+                    if !self.preview() {
+                        crate::diagnostics::mark_crash_seen(&storage::data_dir(), &stamp);
+                        self.diagnostics_disk_dirty = true;
+                    }
+                    if self.pending_crash.as_ref().is_some_and(|c| c.stamp == stamp) {
+                        self.pending_crash = None;
+                    }
+                }
+                self.report_modal.note.clear();
+                self.report_modal.selected_tag = None;
+                ui::clear_report_problem_text_edit_state(ctx);
+                self.report_modal.status =
+                    Some(Ok("Report sent privately — thank you.".into()));
+                self.toast("Problem report sent privately");
+            }
+            Ok((gen, Err(err))) => {
+                if gen != self.report_gen {
+                    return;
+                }
+                self.report_rx = None;
+                self.report_cancel = None;
+                self.report_modal.sending = false;
+                self.report_modal.status = Some(Err(err));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.report_rx = None;
+                self.report_cancel = None;
+                self.report_modal.sending = false;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     fn open_writing_preferences(&mut self) {
         if self.settings.dictation_only {
             return;
@@ -6137,6 +6356,7 @@ impl DraftrApp {
                         self.history_ui.cached_icon_sig = (0, 0, 0);
                         self.invalidate_history_cache();
                         self.invalidate_vocab_cache();
+                        self.clear_report_modal_receipt_state();
                         self.toast("History cleared");
                     }
                 }
@@ -6907,6 +7127,7 @@ impl DraftrApp {
                     self.cached_diagnostics_summary = None;
                     self.diagnostics_disk_dirty = true;
                     self.settings_ui.confirm_clear_logs = false;
+                    self.clear_report_modal_receipt_state();
                     match clear_res {
                         Ok(()) => self.toast("App logs cleared"),
                         Err(err) => self.toast(err),
@@ -6954,6 +7175,119 @@ impl DraftrApp {
                             },
                             Err(err) => self.toast(err),
                         }
+                    }
+                }
+                UiAction::OpenProblemReportLatest => {
+                    let latest = self
+                        .history
+                        .iter()
+                        .rev()
+                        .find(|e| !e.is_non_dictation())
+                        .or_else(|| self.history.last())
+                        .cloned();
+                    let kind = if latest.is_some() {
+                        crate::diagnostics::ReportKind::DeliveryIssue
+                    } else {
+                        crate::diagnostics::ReportKind::Bug
+                    };
+                    self.open_problem_report_modal(ctx, kind, latest.as_ref());
+                }
+                UiAction::OpenProblemReportForHistory(idx) => {
+                    let entry = self.history.get(idx).cloned();
+                    let kind = if entry.is_some() {
+                        crate::diagnostics::ReportKind::DeliveryIssue
+                    } else {
+                        crate::diagnostics::ReportKind::Bug
+                    };
+                    self.open_problem_report_modal(ctx, kind, entry.as_ref());
+                }
+                UiAction::OpenCrashProblemReport => {
+                    self.open_problem_report_modal(
+                        ctx,
+                        crate::diagnostics::ReportKind::Crash,
+                        None,
+                    );
+                }
+                UiAction::SubmitProblemReport => {
+                    if self.report_modal.sending {
+                        continue;
+                    }
+                    if self.preview() {
+                        self.report_modal.status =
+                            Some(Err("Sample mode skips sending online reports.".into()));
+                    } else {
+                        let (tag_code, tag_label) = self
+                            .report_modal
+                            .selected_tag
+                            .map_or(("", ""), |t| (t.code(), t.label()));
+                        match crate::diagnostics::validate_problem_report_payload(
+                            self.report_modal.kind,
+                            tag_code,
+                            tag_label,
+                            &self.report_modal.note,
+                            env!("CARGO_PKG_VERSION"),
+                            &self.report_modal.contact,
+                            &self.report_modal.fingerprint,
+                            &self.report_modal.diagnostics_preview,
+                        ) {
+                            Err(err) => {
+                                self.report_modal.status = Some(Err(err));
+                            }
+                            Ok(payload) => {
+                                if let Some(prev) = self.report_cancel.take() {
+                                    prev.store(true, Ordering::Release);
+                                }
+                                self.report_gen = self.report_gen.wrapping_add(1);
+                                let my_gen = self.report_gen;
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                let cancel_worker = Arc::clone(&cancel);
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                self.report_cancel = Some(cancel);
+                                self.report_rx = Some(rx);
+                                self.report_modal.sending = true;
+                                self.report_modal.status = None;
+                                let repaint_ctx = ctx.clone();
+                                if std::thread::Builder::new()
+                                    .name("problem-report".into())
+                                    .spawn(move || {
+                                        let res = crate::diagnostics::submit_problem_report(
+                                            &payload,
+                                            &cancel_worker,
+                                        );
+                                        let _ = tx.send((my_gen, res));
+                                        repaint_ctx.request_repaint();
+                                    })
+                                    .is_err()
+                                {
+                                    self.report_rx = None;
+                                    self.report_cancel = None;
+                                    self.report_modal.sending = false;
+                                    self.report_modal.status = Some(Err(
+                                        "Could not start report send thread — your report is still here."
+                                            .into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                UiAction::CancelProblemReport => {
+                    if self.report_modal.sending {
+                        self.cancel_problem_report();
+                    }
+                }
+                UiAction::CloseProblemReport => {
+                    if !self.report_modal.sending {
+                        self.report_modal.open = false;
+                        self.report_modal.status = None;
+                        ui::clear_report_problem_text_edit_state(ctx);
+                    }
+                }
+                UiAction::CopyProblemReceipt => {
+                    let payload = self.report_modal.diagnostics_preview.clone();
+                    match self.copy_diagnostics_report(payload) {
+                        Ok(()) => self.toast("Copied scrubbed technical receipt"),
+                        Err(msg) => self.toast(msg),
                     }
                 }
                 UiAction::OpenFeatureFeedback => {
@@ -10687,7 +11021,12 @@ impl DraftrApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.hotkey_modal.open || self.show_mode_picker || self.show_whats_new || self.scratchpad_transform.is_some() {
+        if self.hotkey_modal.open
+            || self.report_modal.open
+            || self.show_mode_picker
+            || self.show_whats_new
+            || self.scratchpad_transform.is_some()
+        {
             return;
         }
         let full_ws = !self.settings.dictation_only;
@@ -11346,7 +11685,7 @@ impl DraftrApp {
         }
         let Some(tray) = self.tray.as_mut() else { return };
         for a in tray.poll() {
-            if matches!(a, TrayAction::Open | TrayAction::Settings)
+            if matches!(a, TrayAction::Open | TrayAction::Settings | TrayAction::ReportProblem)
                 || (matches!(a, TrayAction::PromptLab) && !self.settings.dictation_only)
             {
                 winput::show_window(self.hwnd);
@@ -11362,6 +11701,9 @@ impl DraftrApp {
                 TrayAction::CopyLastDictation => self.copy_last_dictation(|text| {
                     arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok()
                 }),
+                TrayAction::ReportProblem => {
+                    self.handle_actions(ctx, vec![UiAction::OpenProblemReportLatest]);
+                }
                 TrayAction::ToggleMeeting => {
                     if !self.settings.dictation_only {
                         let act = if self.meeting_ui.active {
@@ -11550,8 +11892,8 @@ impl DraftrApp {
         {
             return Some("Wait for the active AI or project task to finish first.");
         }
-        if self.feedback_rx.is_some() {
-            return Some("Wait for your feedback comment to finish sending first.");
+        if self.feedback_rx.is_some() || self.report_rx.is_some() {
+            return Some("Wait for your feedback or problem report to finish sending first.");
         }
         if self.file_picker_rx.is_some()
             || self.toolbox_file_picker_rx.is_some()
@@ -14904,12 +15246,15 @@ impl DraftrApp {
             &mut self.feature_options,
             &mut self.settings_ui,
             &mut self.meeting_ui.include_system_audio,
-            self.hotkey_modal.open || self.tour_state.active,
+            self.hotkey_modal.open || self.report_modal.open || self.tour_state.active,
             actions,
         );
 
         // Always call render_hotkey_modal so closing restores focus to hotkey_modal_opener_id.
         ui::settings::render_hotkey_modal(ctx, p, &mut self.hotkey_modal, actions);
+
+        // Always call render_report_problem_modal so closing restores focus cleanly.
+        ui::report_modal::render_report_problem_modal(ctx, p, &mut self.report_modal, actions);
 
         if self.mic_quiz.open {
             ui::dictate_lab::render_mic_quiz_modal(ctx, p, &view, actions);
@@ -15011,6 +15356,24 @@ impl DraftrApp {
             self.core.set_in_app_dictation_target(false);
             return;
         }
+        if self.report_modal.open {
+            let focused = ctx.memory(|m| m.focused());
+            let next = if self.report_modal.sending {
+                FocusedDraftrField::None
+            } else if focused == Some(egui::Id::new(ui::REPORT_PROBLEM_CONTACT_ID)) {
+                FocusedDraftrField::ReportProblemContact
+            } else {
+                FocusedDraftrField::ReportProblemNote
+            };
+            self.focused_draftr_field = next;
+            let kind = if next != FocusedDraftrField::None {
+                crate::engine::InAppDictationKind::OtherInApp
+            } else {
+                crate::engine::InAppDictationKind::None
+            };
+            self.core.set_in_app_dictation_kind(kind);
+            return;
+        }
         let focused = ctx.memory(|m| m.focused());
         // Bind the note now, including when the editor itself has no keyboard focus.
         let note_target = match (self.page, self.scratchpad_ui.selected_note_id) {
@@ -15091,6 +15454,10 @@ impl DraftrApp {
             FocusedDraftrField::HelpFeedback
         } else if self.page == Page::Help && fid == egui::Id::new(ui::HELP_FEEDBACK_CONTACT_ID) {
             FocusedDraftrField::HelpFeedbackContact
+        } else if self.report_modal.open && fid == egui::Id::new(ui::REPORT_PROBLEM_NOTE_ID) {
+            FocusedDraftrField::ReportProblemNote
+        } else if self.report_modal.open && fid == egui::Id::new(ui::REPORT_PROBLEM_CONTACT_ID) {
+            FocusedDraftrField::ReportProblemContact
         } else if !ctx.wants_keyboard_input() {
             note_target
         } else {
@@ -15375,6 +15742,36 @@ impl DraftrApp {
                     self.retained.push((
                         trimmed.to_owned(),
                         "Help reply field closed or busy before dictation finished. Copy your note here."
+                            .into(),
+                    ));
+                }
+                return true;
+            }
+            FocusedDraftrField::ReportProblemNote => {
+                if self.report_modal.open && !self.report_modal.sending {
+                    append_block_text(&mut self.report_modal.note, trimmed);
+                    if matches!(self.report_modal.status, Some(Ok(_))) {
+                        self.report_modal.status = None;
+                    }
+                } else {
+                    self.retained.push((
+                        trimmed.to_owned(),
+                        "Report dialog closed or busy before dictation finished. Copy your note here."
+                            .into(),
+                    ));
+                }
+                return true;
+            }
+            FocusedDraftrField::ReportProblemContact => {
+                if self.report_modal.open && !self.report_modal.sending {
+                    append_inline_text(&mut self.report_modal.contact, trimmed);
+                    if matches!(self.report_modal.status, Some(Ok(_))) {
+                        self.report_modal.status = None;
+                    }
+                } else {
+                    self.retained.push((
+                        trimmed.to_owned(),
+                        "Report contact field closed or busy before dictation finished. Copy your note here."
                             .into(),
                     ));
                 }
@@ -15892,7 +16289,7 @@ impl DraftrApp {
                     self.show_whats_new = true;
                 }
                 PCmd::ReportBug => {
-                    self.handle_actions(ctx, vec![UiAction::OpenBugReport]);
+                    self.handle_actions(ctx, vec![UiAction::OpenProblemReportLatest]);
                 }
                 PCmd::ShareFeedback => {
                     self.handle_actions(ctx, vec![UiAction::FocusHelpFeedback]);
@@ -16972,6 +17369,7 @@ impl eframe::App for DraftrApp {
         }
         self.poll_narrative_rx();
         self.poll_feedback_rx(ctx);
+        self.poll_report_rx(ctx);
         self.poll_export_md_rx();
 
         // Feed live RMS level to Mic Quiz while sampling, and immediately release hardware mic
@@ -17853,7 +18251,7 @@ fn render_crash_recovery_banner(
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui::widgets::primary_btn(ui, p, "Report crash", true).clicked() {
-                        actions.push(UiAction::OpenCrashReport);
+                        actions.push(UiAction::OpenCrashProblemReport);
                     }
                     if ui::widgets::secondary_btn(ui, p, "Copy report", true).clicked() {
                         actions.push(UiAction::CopyDiagnosticsReport);
@@ -17872,7 +18270,7 @@ fn render_crash_recovery_banner(
                             actions.push(UiAction::CopyDiagnosticsReport);
                         }
                         if ui::widgets::primary_btn(ui, p, "Report crash", true).clicked() {
-                            actions.push(UiAction::OpenCrashReport);
+                            actions.push(UiAction::OpenCrashProblemReport);
                         }
                         let text_w = (ui.available_width() - 8.0).max(120.0);
                         ui.allocate_ui_with_layout(
@@ -19121,6 +19519,10 @@ mod close_policy_tests {
             feedback_rx: None,
             feedback_gen: 0,
             feedback_cancel: None,
+            report_modal: crate::ui::ReportModalState::default(),
+            report_rx: None,
+            report_gen: 0,
+            report_cancel: None,
             call_detect_shared: std::sync::Arc::new(std::sync::Mutex::new(
                 super::CallDetectShared::default(),
             )),
@@ -31002,6 +31404,115 @@ mod close_policy_tests {
             "error": "",
         }));
         assert_eq!(app.settings.local_model, "llama3.2:3b");
+
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn problem_report_modal_lifecycle_dictation_routing_and_three_layer_clear() {
+        use crate::diagnostics::ReportKind;
+        use crate::ui::report_modal::IssueQuickTag;
+        use crate::ui::UiAction;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let profile = test_profile("problem-report-modal-lifecycle");
+        let mut app = make_test_app_on_page(&profile, super::Page::Dictate);
+        let ctx = eframe::egui::Context::default();
+
+        // 1. OpenProblemReportLatest attaches scrubbed metadata for latest History entry without leaking words.
+        app.history.push(crate::storage::HistoryEntry {
+            when: "2026-12-16 11:04".into(),
+            unix: 1_700_000_099,
+            raw: "CANARY_PRIVATE_DICTATED_PHRASE".into(),
+            cleaned: "CANARY_PRIVATE_DICTATED_PHRASE".into(),
+            seconds: 2.0,
+            processing_secs: 0.3,
+            engine: "Parakeet".into(),
+            outcome: "paste confirmed".into(),
+            app_name: "Slack".into(),
+            ..Default::default()
+        });
+        app.handle_actions(&ctx, vec![UiAction::OpenProblemReportLatest]);
+        assert!(app.report_modal.open);
+        assert_eq!(app.report_modal.kind, ReportKind::DeliveryIssue);
+        assert!(app.report_modal.context_badge.contains("Slack"));
+        assert!(app.report_modal.context_badge.contains("paste confirmed"));
+        assert!(!app.report_modal.diagnostics_preview.contains("CANARY_PRIVATE_DICTATED_PHRASE"));
+        assert!(app.report_modal.receipt.is_some());
+
+        // 2. Focused in-app dictation routes straight into report_modal.note.
+        app.focused_draftr_field = super::FocusedDraftrField::ReportProblemNote;
+        assert!(app.route_focused_in_app_dictation("Slack box stayed empty."));
+        assert_eq!(app.report_modal.note, "Slack box stayed empty.");
+
+        // 3. Stale gen is ignored, Err preserves note, Ok clears note + tag + pending_crash.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        app.report_gen = 3;
+        app.report_cancel = Some(Arc::clone(&cancel_flag));
+        app.report_rx = Some(stale_rx);
+        app.report_modal.sending = true;
+        app.report_modal.selected_tag = Some(IssueQuickTag::NothingPasted);
+
+        app.handle_actions(&ctx, vec![UiAction::CancelProblemReport]);
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(!app.report_modal.sending);
+        assert_eq!(app.report_modal.note, "Slack box stayed empty.");
+
+        let _ = stale_tx.send((3, Ok(())));
+        let (late_tx, late_rx) = std::sync::mpsc::channel();
+        let _ = late_tx.send((3, Ok(())));
+        app.report_rx = Some(late_rx);
+        app.poll_report_rx(&ctx);
+        assert_eq!(app.report_modal.note, "Slack box stayed empty.");
+
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        app.report_gen = 7;
+        app.report_modal.sending = true;
+        let _ = err_tx.send((7, Err("Offline".into())));
+        app.report_rx = Some(err_rx);
+        app.poll_report_rx(&ctx);
+        assert!(!app.report_modal.sending);
+        assert_eq!(app.report_modal.note, "Slack box stayed empty.");
+        assert!(matches!(app.report_modal.status, Some(Err(_))));
+
+        app.pending_crash = Some(crate::diagnostics::PendingCrashReport {
+            stamp: "1700000777".into(),
+            role: "ui".into(),
+            source: "src/app.rs:1".into(),
+        });
+        app.report_modal.crash_stamp = Some("1700000777".into());
+        let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+        app.report_gen = 8;
+        app.report_modal.sending = true;
+        let _ = ok_tx.send((8, Ok(())));
+        app.report_rx = Some(ok_rx);
+        app.poll_report_rx(&ctx);
+        assert!(!app.report_modal.sending);
+        assert!(app.report_modal.note.is_empty());
+        assert!(app.report_modal.selected_tag.is_none());
+        assert!(app.pending_crash.is_none());
+        assert!(matches!(app.report_modal.status, Some(Ok(_))));
+
+        // 4. Three-layer reset: ClearLogs and ClearHistory cancel in-flight sends and clear receipt state.
+        app.handle_actions(&ctx, vec![UiAction::OpenProblemReportLatest]);
+        assert!(app.report_modal.receipt.is_some());
+        let inflight_cancel = Arc::new(AtomicBool::new(false));
+        app.report_cancel = Some(Arc::clone(&inflight_cancel));
+        app.report_modal.sending = true;
+        app.handle_actions(&ctx, vec![UiAction::ClearLogs]);
+        assert!(inflight_cancel.load(Ordering::Acquire));
+        assert!(!app.report_modal.sending);
+        assert!(app.report_modal.receipt.is_none());
+        assert_eq!(app.report_modal.kind, ReportKind::Bug);
+
+        app.handle_actions(&ctx, vec![UiAction::OpenProblemReportLatest]);
+        app.report_modal.open = false;
+        app.handle_actions(&ctx, vec![UiAction::ClearHistory]);
+        assert!(app.report_modal.receipt.is_none());
+        assert!(app.report_modal.diagnostics_preview.is_empty());
+        assert!(app.history.is_empty());
 
         remove_test_profile(&profile);
     }

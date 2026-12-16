@@ -63,6 +63,7 @@ pub enum Icon {
     HalfCircle,
     Shuffle,
     Grid,
+    ReportIssue,
 }
 
 #[allow(dead_code)]
@@ -599,6 +600,42 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                     );
                 }
             }
+        }
+        Icon::ReportIssue => {
+            // Rounded speech bubble with bottom-left tail and an interior "!"
+            // positioned with generous clearance so the exclamation mark never
+            // touches the bubble border even at 14-16 px.
+            let bubble_sw = (1.35 * s).clamp(1.1, 2.0);
+            let bubble_st = Stroke::new(bubble_sw, color);
+            let left = c.x - 6.1 * s;
+            let right = c.x + 6.1 * s;
+            let top = c.y - 6.3 * s;
+            let bottom = c.y + 4.1 * s;
+            let r = (2.1 * s).max(1.4);
+            let mut pts = Vec::with_capacity(24);
+            let push_arc = |pts: &mut Vec<Pos2>, center: Pos2, a0: f32, a1: f32| {
+                for i in 0..=4 {
+                    let a = a0 + (a1 - a0) * (i as f32 / 4.0);
+                    pts.push(pos2(center.x + a.cos() * r, center.y + a.sin() * r));
+                }
+            };
+            // Top-left -> Top-right -> Bottom-right -> tail -> Bottom-left
+            push_arc(&mut pts, pos2(left + r, top + r), std::f32::consts::PI, 1.5 * std::f32::consts::PI);
+            push_arc(&mut pts, pos2(right - r, top + r), 1.5 * std::f32::consts::PI, std::f32::consts::TAU);
+            push_arc(&mut pts, pos2(right - r, bottom - r), 0.0, std::f32::consts::FRAC_PI_2);
+            pts.push(pos2(left + 4.2 * s, bottom));
+            pts.push(pos2(left + 1.5 * s, bottom + 2.2 * s));
+            pts.push(pos2(left + 1.8 * s, bottom));
+            push_arc(&mut pts, pos2(left + r, bottom - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI);
+            painter.add(Shape::closed_line(pts, bubble_st));
+
+            let excl_st = Stroke::new((1.4 * s).clamp(1.15, 2.1), color);
+            painter.line_segment(
+                [pos2(c.x, c.y - 3.7 * s), pos2(c.x, c.y - 0.8 * s)],
+                excl_st,
+            );
+            let dot_r = (0.72 * s).clamp(0.65, 1.3);
+            painter.circle_filled(pos2(c.x, c.y + 1.35 * s), dot_r, color);
         }
     }
 }
@@ -2715,6 +2752,51 @@ pub fn icon_action_btn(
         resp = resp.on_disabled_hover_text(label);
     }
     resp
+}
+
+pub(crate) fn report_icon_btn_colors(
+    p: &Palette,
+    card_bg: Color32,
+    hovered: bool,
+) -> (Color32, Color32, Stroke) {
+    if hovered {
+        let fill = blend(card_bg, p.amber, if p.dark { 0.16 } else { 0.10 });
+        let fg = Palette::ensure_text_aa(p.amber, fill, p.fg);
+        let border = blend(p.line, p.amber, 0.75);
+        (fg, fill, Stroke::new(1.25_f32, border))
+    } else {
+        let fill = card_bg;
+        let fg = Palette::ensure_text_aa(p.muted, fill, p.fg);
+        (fg, fill, Stroke::new(1.0_f32, p.line_soft()))
+    }
+}
+
+/// Compact square "Report a problem" vector-icon button (Speech Bubble + `!`) with amber hover
+/// highlight, `"Report a problem"` tooltip, and explicit Windows UIA / AccessKit button label.
+pub fn report_icon_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    card_bg: Color32,
+    a11y_label: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, a11y_label));
+    let hovered = resp.hovered() || resp.has_focus();
+    let (fg, fill, stroke) = report_icon_btn_colors(p, card_bg, hovered);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
+    painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    draw_icon(painter, rect.shrink(6.0), Icon::ReportIssue, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Report a problem")
 }
 
 pub(crate) fn badge_colors(
@@ -5620,6 +5702,7 @@ mod tests {
             Icon::HalfCircle,
             Icon::Shuffle,
             Icon::Grid,
+            Icon::ReportIssue,
         ];
         let mut cta_hits = 0usize;
         let mut dismiss_hits = 0usize;
@@ -7254,6 +7337,114 @@ mod tests {
                 assert!(
                     mesh_count >= 2,
                     "{}: expected cached GPU motif + grain tile meshes (>= 2), got {mesh_count}",
+                    theme.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn report_issue_icon_keeps_exclamation_clear_of_bubble_walls_across_sizes() {
+        fn inspect_shapes(
+            shape: &egui::Shape,
+            bubble_paths: &mut Vec<(Vec<Pos2>, f32)>,
+            segments: &mut Vec<([Pos2; 2], f32)>,
+            circles: &mut Vec<(Pos2, f32)>,
+        ) {
+            match shape {
+                egui::Shape::Path(path) => {
+                    if path.closed && path.points.len() >= 10 {
+                        bubble_paths.push((path.points.clone(), path.stroke.width));
+                    }
+                }
+                egui::Shape::LineSegment { points, stroke } => {
+                    segments.push((*points, stroke.width));
+                }
+                egui::Shape::Circle(c) => {
+                    circles.push((c.center, c.radius));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        inspect_shapes(s, bubble_paths, segments, circles);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let p = ThemeId::AtelierObsidian.palette();
+        for size in [14.0_f32, 16.0, 20.0, 48.0] {
+            let mut bubble_paths = Vec::new();
+            let mut segments = Vec::new();
+            let mut circles = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(120.0, 120.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(size, size));
+                        draw_icon(ui.painter(), rect, Icon::ReportIssue, p.fg);
+                    });
+                },
+            );
+            for clipped in &out.shapes {
+                inspect_shapes(&clipped.shape, &mut bubble_paths, &mut segments, &mut circles);
+            }
+            assert_eq!(bubble_paths.len(), 1, "size={size}: expected 1 closed bubble path");
+            assert_eq!(segments.len(), 1, "size={size}: expected 1 exclamation stem segment");
+            assert_eq!(circles.len(), 1, "size={size}: expected 1 exclamation dot circle");
+
+            let (pts, bubble_sw) = &bubble_paths[0];
+            let ([stem_a, stem_b], _stem_sw) = segments[0];
+            let (dot_center, dot_r) = circles[0];
+
+            let bubble_top = pts.iter().map(|pt| pt.y).fold(f32::INFINITY, f32::min);
+            // Main bottom wall is the horizontal floor above the pointer tail.
+            let max_y = pts.iter().map(|pt| pt.y).fold(f32::NEG_INFINITY, f32::max);
+            let bubble_floor = pts
+                .iter()
+                .map(|pt| pt.y)
+                .filter(|&y| (max_y - y) > 0.5)
+                .fold(f32::NEG_INFINITY, f32::max);
+
+            let inner_top = bubble_top + bubble_sw * 0.5;
+            let inner_floor = bubble_floor - bubble_sw * 0.5;
+            let stem_top = stem_a.y.min(stem_b.y);
+            let stem_bot = stem_a.y.max(stem_b.y);
+            let dot_top = dot_center.y - dot_r;
+            let dot_bot = dot_center.y + dot_r;
+
+            let top_gap = stem_top - inner_top;
+            let mid_gap = dot_top - stem_bot;
+            let bot_gap = inner_floor - dot_bot;
+
+            let min_expected = if size >= 16.0 { 1.15 } else { 0.95 };
+            assert!(
+                top_gap >= min_expected,
+                "size={size}: top_gap={top_gap:.3} < {min_expected} (stem touches top of bubble)"
+            );
+            assert!(
+                mid_gap >= min_expected,
+                "size={size}: mid_gap={mid_gap:.3} < {min_expected} (dot touches stem)"
+            );
+            assert!(
+                bot_gap >= min_expected,
+                "size={size}: bot_gap={bot_gap:.3} < {min_expected} (dot touches bottom of bubble)"
+            );
+        }
+
+        for theme in ThemeId::ALL {
+            let tp = theme.palette();
+            let card_bg = tp.card_composite_bg();
+            for hovered in [false, true] {
+                let (fg, fill, _) = report_icon_btn_colors(&tp, card_bg, hovered);
+                let ratio = crate::theme::contrast_ratio(fg, fill);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: report_icon_btn contrast (hovered={hovered}) = {ratio:.2} (< 4.5)",
                     theme.label()
                 );
             }

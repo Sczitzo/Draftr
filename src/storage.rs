@@ -2082,6 +2082,7 @@ mod history_tests {
             dir.join("history.1.jsonl"),
             dir.join(APP_ICONS_FILE),
             dir.join(crate::voice_profile::CACHE_FILENAME),
+            dir.join(crate::diagnostics::FLIGHT_RECORDER_FILE),
         ];
         for f in &files {
             std::fs::write(f, b"{\"sample\":true}\n").unwrap();
@@ -2118,6 +2119,7 @@ pub(crate) fn clear_history_in(dir: &Path) -> std::io::Result<()> {
         "history.1.jsonl",
         APP_ICONS_FILE,
         crate::voice_profile::CACHE_FILENAME,
+        crate::diagnostics::FLIGHT_RECORDER_FILE,
     ] {
         if let Err(err) = remove_history_file(&dir.join(name)) {
             if first_err.is_none() {

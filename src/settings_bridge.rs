@@ -275,6 +275,7 @@ pub(crate) fn clear_log_files(dir: &std::path::Path) -> Result<(), String> {
         "last-crash.txt",
         "diagnostics-log.txt",
         "last-crash-seen.txt",
+        crate::diagnostics::FLIGHT_RECORDER_FILE,
     ] {
         if let Err(error) = std::fs::remove_file(dir.join(name)) {
             if error.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
@@ -322,17 +323,20 @@ mod tests {
         let crash_log = dir.join("last-crash.txt");
         let ring_log = dir.join("diagnostics-log.txt");
         let seen_log = dir.join("last-crash-seen.txt");
+        let flight_log = dir.join("flight-recorder.jsonl");
         let keep = dir.join("settings.json");
         std::fs::write(&err_log, b"err").unwrap();
         std::fs::write(&crash_log, b"crash").unwrap();
         std::fs::write(&ring_log, b"ring").unwrap();
         std::fs::write(&seen_log, b"123").unwrap();
+        std::fs::write(&flight_log, b"{}\n").unwrap();
         std::fs::write(&keep, b"{}").unwrap();
         assert!(clear_log_files(&dir).is_ok());
         assert!(!err_log.exists());
         assert!(!crash_log.exists());
         assert!(!ring_log.exists());
         assert!(!seen_log.exists());
+        assert!(!flight_log.exists());
         assert!(keep.exists());
         // Calling a second time when all log files are missing still succeeds.
         assert!(clear_log_files(&dir).is_ok());

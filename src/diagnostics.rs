@@ -1,7 +1,12 @@
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+pub(crate) const FLIGHT_RECORDER_FILE: &str = "flight-recorder.jsonl";
+const MAX_FLIGHT_RECEIPTS: usize = 25;
+const MAX_FLIGHT_BYTES: usize = 24_576;
+pub(crate) const MAX_PROBLEM_DIAGNOSTICS_CHARS: usize = 6_000;
 const MAX_DIAG_LOG_ENTRIES: usize = 20;
 const MAX_DIAG_LOG_BYTES: usize = 16_384;
 const MAX_EVENT_CHARS: usize = 240;
@@ -23,6 +28,75 @@ pub(crate) struct FeedbackPayload {
     pub comment: String,
     pub version: String,
     pub contact: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ReportKind {
+    #[default]
+    Comment,
+    DeliveryIssue,
+    Bug,
+    Crash,
+}
+
+impl ReportKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Comment => "comment",
+            Self::DeliveryIssue => "delivery_issue",
+            Self::Bug => "bug",
+            Self::Crash => "crash",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Comment => "Comment",
+            Self::DeliveryIssue => "Paste / delivery issue",
+            Self::Bug => "Bug report",
+            Self::Crash => "Crash report",
+        }
+    }
+}
+
+/// Scrubbed on-device technical receipt for one dictation or command delivery.
+/// Never stores dictated words, window titles, URLs, or clipboard text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DeliveryFlightReceipt {
+    pub unix: u64,
+    pub app_name: String,
+    pub window_class: String,
+    pub focus_class: String,
+    pub cross_pid_focus: bool,
+    pub recording_mode: String,
+    pub route: String,
+    pub reported_outcome: String,
+    pub failure_code: String,
+    pub sent_keys: u32,
+    pub target_read_clipboard: bool,
+    pub null_window_reader: bool,
+    pub pre_paste_rendered: bool,
+    pub had_html: bool,
+    pub clipboard_restored: bool,
+    pub char_bucket: String,
+    pub multiline: bool,
+    pub audio_ms: u32,
+    pub processing_ms: u32,
+    pub receipt_wait_ms: u32,
+    pub speech_engine: String,
+    pub formatting_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProblemReportPayload {
+    pub kind: ReportKind,
+    pub issue_tag: String,
+    pub comment: String,
+    pub version: String,
+    pub contact: String,
+    pub fingerprint: String,
+    pub diagnostics: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1009,6 +1083,487 @@ pub(crate) fn submit_user_feedback_to_url(
     }
 }
 
+pub(crate) fn char_len_bucket(char_count: usize) -> &'static str {
+    match char_count {
+        0 => "0",
+        1..=40 => "1-40",
+        41..=200 => "41-200",
+        201..=1_000 => "201-1000",
+        _ => "1000+",
+    }
+}
+
+fn sanitize_delivery_receipt(raw: &DeliveryFlightReceipt) -> DeliveryFlightReceipt {
+    DeliveryFlightReceipt {
+        unix: raw.unix,
+        app_name: sanitize_single_line(&raw.app_name, 64),
+        window_class: sanitize_single_line(&raw.window_class, 64),
+        focus_class: sanitize_single_line(&raw.focus_class, 64),
+        cross_pid_focus: raw.cross_pid_focus,
+        recording_mode: sanitize_single_line(&raw.recording_mode, 24),
+        route: sanitize_single_line(&raw.route, 32),
+        reported_outcome: sanitize_single_line(&raw.reported_outcome, 64),
+        failure_code: sanitize_single_line(&raw.failure_code, 48),
+        sent_keys: raw.sent_keys,
+        target_read_clipboard: raw.target_read_clipboard,
+        null_window_reader: raw.null_window_reader,
+        pre_paste_rendered: raw.pre_paste_rendered,
+        had_html: raw.had_html,
+        clipboard_restored: raw.clipboard_restored,
+        char_bucket: sanitize_single_line(&raw.char_bucket, 16),
+        multiline: raw.multiline,
+        audio_ms: raw.audio_ms,
+        processing_ms: raw.processing_ms,
+        receipt_wait_ms: raw.receipt_wait_ms,
+        speech_engine: sanitize_single_line(&raw.speech_engine, 64),
+        formatting_mode: sanitize_single_line(&raw.formatting_mode, 64),
+    }
+}
+
+pub(crate) fn record_delivery_receipt(receipt: &DeliveryFlightReceipt) {
+    record_delivery_receipt_at(&crate::storage::data_dir(), receipt);
+}
+
+pub(crate) fn record_delivery_receipt_at(profile: &Path, receipt: &DeliveryFlightReceipt) {
+    let _guard = match diag_log_lock().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let path = profile.join(FLIGHT_RECORDER_FILE);
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let clean = sanitize_delivery_receipt(receipt);
+    let Ok(new_line) = serde_json::to_string(&clean) else {
+        return;
+    };
+    let existing = read_bounded_diag_file(&path).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    lines.push(new_line);
+    if lines.len() > MAX_FLIGHT_RECEIPTS {
+        let drop_n = lines.len() - MAX_FLIGHT_RECEIPTS;
+        lines.drain(..drop_n);
+    }
+    while lines.len() > 1 {
+        let total_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+        if total_bytes <= MAX_FLIGHT_BYTES {
+            break;
+        }
+        lines.remove(0);
+    }
+    let body = format!("{}\n", lines.join("\n"));
+    let _ = crate::storage::atomic_write(&path, body.as_bytes());
+}
+
+pub(crate) fn read_delivery_receipts(profile: &Path) -> Vec<DeliveryFlightReceipt> {
+    let _guard = match diag_log_lock().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(raw) = read_bounded_diag_file(&profile.join(FLIGHT_RECORDER_FILE)) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter_map(|line| serde_json::from_str::<DeliveryFlightReceipt>(line).ok())
+        .map(|r| sanitize_delivery_receipt(&r))
+        .collect()
+}
+
+pub(crate) fn find_or_synthesize_receipt_for_history(
+    profile: &Path,
+    entry: &crate::storage::HistoryEntry,
+    formatting_mode: &str,
+) -> DeliveryFlightReceipt {
+    let receipts = read_delivery_receipts(profile);
+    let entry_app = sanitize_single_line(&entry.app_name, 64);
+    if let Some(found) = receipts.into_iter().rev().find(|r| {
+        r.unix.abs_diff(entry.unix) <= 2
+            && (entry_app.is_empty()
+                || r.app_name.is_empty()
+                || r.app_name.eq_ignore_ascii_case(&entry_app))
+    }) {
+        return found;
+    }
+    let text = entry.text();
+    let audio_ms = (entry.seconds.max(0.0) * 1000.0).round() as u32;
+    let processing_ms = (entry.processing_secs.max(0.0) * 1000.0).round() as u32;
+    let mode = if entry.kind.eq_ignore_ascii_case("command") {
+        "command"
+    } else {
+        "dictation"
+    };
+    sanitize_delivery_receipt(&DeliveryFlightReceipt {
+        unix: entry.unix,
+        app_name: entry_app,
+        window_class: String::new(),
+        focus_class: String::new(),
+        cross_pid_focus: false,
+        recording_mode: mode.to_owned(),
+        route: "history_metadata_only".to_owned(),
+        reported_outcome: entry.outcome.clone(),
+        failure_code: "none".to_owned(),
+        sent_keys: 0,
+        target_read_clipboard: entry.outcome.eq_ignore_ascii_case("paste confirmed"),
+        null_window_reader: false,
+        pre_paste_rendered: false,
+        had_html: false,
+        clipboard_restored: false,
+        char_bucket: char_len_bucket(text.chars().count()).to_owned(),
+        multiline: text.contains('\n'),
+        audio_ms,
+        processing_ms,
+        receipt_wait_ms: 0,
+        speech_engine: entry.engine.clone(),
+        formatting_mode: formatting_mode.to_owned(),
+    })
+}
+
+pub(crate) fn compute_report_fingerprint(
+    kind: ReportKind,
+    receipt: Option<&DeliveryFlightReceipt>,
+    crash: Option<&PendingCrashReport>,
+) -> String {
+    let key = match kind {
+        ReportKind::DeliveryIssue => {
+            let Some(r) = receipt else {
+                return String::new();
+            };
+            format!(
+                "delivery|{}|{}|{}|{}|{}|{}",
+                r.app_name.trim().to_ascii_lowercase(),
+                r.window_class.trim().to_ascii_lowercase(),
+                r.focus_class.trim().to_ascii_lowercase(),
+                r.route.trim().to_ascii_lowercase(),
+                r.reported_outcome.trim().to_ascii_lowercase(),
+                r.failure_code.trim().to_ascii_lowercase(),
+            )
+        }
+        ReportKind::Crash => {
+            let Some(c) = crash.filter(|c| !c.source.trim().is_empty() && c.source.trim() != "unknown") else {
+                return String::new();
+            };
+            format!(
+                "crash|{}|{}",
+                c.role.trim().to_ascii_lowercase(),
+                c.source.trim().to_ascii_lowercase(),
+            )
+        }
+        ReportKind::Bug | ReportKind::Comment => return String::new(),
+    };
+    let hash = fnv1a_hex(key.as_bytes());
+    hash.replacen("fnv-", "fp-", 1)
+}
+
+pub(crate) fn format_problem_report_preview(
+    kind: ReportKind,
+    ctx: &DiagnosticContext,
+    receipt: Option<&DeliveryFlightReceipt>,
+    fingerprint: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Report type: {} | Fingerprint: {}\n",
+        kind.label(),
+        sanitize_single_line(fingerprint, 40)
+    ));
+    out.push_str(&format!(
+        "Draftr v{} | {} ({})\n",
+        sanitize_single_line(&ctx.version, 32),
+        sanitize_single_line(&ctx.os_label, 64),
+        sanitize_single_line(&ctx.arch, 16)
+    ));
+    out.push_str(&format!(
+        "Speech: {} | Formatting: {} | Layout: {}\n",
+        sanitize_single_line(&ctx.speech_engine, 64),
+        sanitize_single_line(&ctx.formatting_mode, 64),
+        sanitize_single_line(&ctx.layout_label, 24),
+    ));
+    if let Some(r) = receipt {
+        let app = if r.app_name.is_empty() { "Unknown app" } else { &r.app_name };
+        let classes = match (r.window_class.is_empty(), r.focus_class.is_empty()) {
+            (true, true) => "n/a".to_owned(),
+            (false, true) => r.window_class.clone(),
+            (true, false) => r.focus_class.clone(),
+            (false, false) if r.window_class == r.focus_class => r.window_class.clone(),
+            (false, false) => format!("{} -> {}", r.window_class, r.focus_class),
+        };
+        out.push_str("\nDelivery receipt (no dictated words):\n");
+        out.push_str(&format!(
+            "- Target: {app} | Classes: {classes} | Cross-PID focus: {}\n",
+            r.cross_pid_focus
+        ));
+        out.push_str(&format!(
+            "- Mode: {} | Route: {} | Reported: {} | Code: {}\n",
+            if r.recording_mode.is_empty() { "dictation" } else { &r.recording_mode },
+            if r.route.is_empty() { "unknown" } else { &r.route },
+            if r.reported_outcome.is_empty() { "unknown" } else { &r.reported_outcome },
+            if r.failure_code.is_empty() { "none" } else { &r.failure_code },
+        ));
+        out.push_str(&format!(
+            "- Paste signals: keys={} target_read={} null_reader={} pre_rendered={} html={} restored={}\n",
+            r.sent_keys,
+            r.target_read_clipboard,
+            r.null_window_reader,
+            r.pre_paste_rendered,
+            r.had_html,
+            r.clipboard_restored,
+        ));
+        out.push_str(&format!(
+            "- Shape & timing: chars={} multiline={} audio={}ms proc={}ms wait={}ms\n",
+            if r.char_bucket.is_empty() { "0" } else { &r.char_bucket },
+            r.multiline,
+            r.audio_ms,
+            r.processing_ms,
+            r.receipt_wait_ms,
+        ));
+    }
+    if !ctx.recent_events.is_empty() {
+        out.push_str("\nRecent scrubbed events:\n");
+        let start = ctx.recent_events.len().saturating_sub(6);
+        for line in &ctx.recent_events[start..] {
+            out.push_str("- ");
+            out.push_str(&sanitize_single_line(line, MAX_EVENT_CHARS));
+            out.push('\n');
+        }
+    }
+    if let Some(crash) = &ctx.latest_crash {
+        out.push_str("\nLatest crash:\n");
+        let mut chars = 0usize;
+        for line in crash.lines().take(14) {
+            let clean = sanitize_diagnostic_text(line);
+            if chars + clean.len() > 1_200 {
+                break;
+            }
+            out.push_str(&clean);
+            out.push('\n');
+            chars += clean.len() + 1;
+        }
+    }
+    let clean = sanitize_diagnostic_text(&out);
+    if clean.chars().count() <= MAX_PROBLEM_DIAGNOSTICS_CHARS {
+        clean
+    } else {
+        let mut cut: String = clean
+            .chars()
+            .take(MAX_PROBLEM_DIAGNOSTICS_CHARS.saturating_sub(16))
+            .collect();
+        cut.push_str("\n[truncated]");
+        cut
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_problem_report_payload(
+    kind: ReportKind,
+    issue_tag_raw: &str,
+    issue_tag_label: &str,
+    note_raw: &str,
+    version_raw: &str,
+    contact_raw: &str,
+    fingerprint_raw: &str,
+    diagnostics_raw: &str,
+) -> Result<ProblemReportPayload, String> {
+    let issue_tag: String = issue_tag_raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(48)
+        .collect();
+    let note = clean_feedback_text(note_raw, true);
+    let tag_label = clean_feedback_text(issue_tag_label, false);
+
+    // Ensure `comment` is always non-empty (compatible with both legacy and upgraded Worker)
+    // when either a quick tag or a crash report is submitted without typing extra prose.
+    let comment = if !note.is_empty() {
+        if !tag_label.is_empty() && kind == ReportKind::DeliveryIssue {
+            format!("[{tag_label}] {note}")
+        } else {
+            note
+        }
+    } else if !tag_label.is_empty() {
+        format!("[{}] {tag_label}", kind.label())
+    } else if kind == ReportKind::Crash {
+        format!("[{}] User reported previous session crash.", kind.label())
+    } else {
+        return Err("Pick a quick issue tag or write a brief note before sending.".to_owned());
+    };
+
+    let comment_chars = comment.chars().count();
+    if comment_chars > MAX_FEEDBACK_COMMENT_CHARS {
+        return Err(format!(
+            "Note must be {MAX_FEEDBACK_COMMENT_CHARS} characters or fewer (currently {comment_chars})."
+        ));
+    }
+
+    let contact = clean_feedback_text(contact_raw, false);
+    if contact.chars().count() > MAX_FEEDBACK_CONTACT_CHARS {
+        return Err(format!(
+            "Optional reply contact must be {MAX_FEEDBACK_CONTACT_CHARS} characters or fewer."
+        ));
+    }
+
+    let diagnostics = {
+        let cleaned = sanitize_diagnostic_text(diagnostics_raw).trim().to_owned();
+        if cleaned.chars().count() > MAX_PROBLEM_DIAGNOSTICS_CHARS {
+            let mut cut: String = cleaned
+                .chars()
+                .take(MAX_PROBLEM_DIAGNOSTICS_CHARS.saturating_sub(16))
+                .collect();
+            cut.push_str("\n[truncated]");
+            cut
+        } else {
+            cleaned
+        }
+    };
+
+    if contains_secret_token(&comment)
+        || contains_secret_token(&contact)
+        || contains_secret_token(&diagnostics)
+    {
+        return Err(
+            "Your report looks like it contains an API key or secret token. Remove secrets before sending."
+                .to_owned(),
+        );
+    }
+
+    let version: String = version_raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        .take(32)
+        .collect();
+    let version = if version.is_empty() {
+        "unknown".to_owned()
+    } else {
+        version
+    };
+
+    let fingerprint: String = fingerprint_raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(40)
+        .collect();
+
+    Ok(ProblemReportPayload {
+        kind,
+        issue_tag,
+        comment,
+        version,
+        contact,
+        fingerprint,
+        diagnostics,
+    })
+}
+
+pub(crate) fn submit_problem_report(
+    payload: &ProblemReportPayload,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    submit_problem_report_to_url(APPROVED_FEEDBACK_ENDPOINT, payload, cancel, true)
+}
+
+pub(crate) fn submit_problem_report_to_url(
+    endpoint: &str,
+    payload: &ProblemReportPayload,
+    cancel: &std::sync::atomic::AtomicBool,
+    use_env_proxy: bool,
+) -> Result<(), String> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    validate_feedback_endpoint(endpoint)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("Stopped waiting — your report is still here.".to_owned());
+    }
+
+    let mut builder = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(10))
+        .timeout(Duration::from_secs(12));
+    if use_env_proxy {
+        builder = builder.try_proxy_from_env(true);
+    }
+    let agent = builder.build();
+
+    let body = serde_json::json!({
+        "comment": payload.comment,
+        "version": payload.version,
+        "contact": payload.contact,
+        "kind": payload.kind.as_str(),
+        "issue_tag": payload.issue_tag,
+        "fingerprint": payload.fingerprint,
+        "diagnostics": payload.diagnostics,
+    });
+    let ua = format!("draftr/{}", payload.version);
+
+    let res = agent
+        .post(endpoint)
+        .set("Accept", "application/json")
+        .set("X-Draftr-Client", "desktop-v1")
+        .set("User-Agent", &ua)
+        .send_json(body);
+
+    if cancel.load(Ordering::Acquire) {
+        return Err("Stopped waiting — your report is still here.".to_owned());
+    }
+
+    match res {
+        Ok(resp) => {
+            if (200..=299).contains(&resp.status()) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Report service returned HTTP {} — your report is still here.",
+                    resp.status()
+                ))
+            }
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let mut raw = Vec::new();
+            let _ = resp
+                .into_reader()
+                .take(MAX_FEEDBACK_ERROR_BODY_BYTES)
+                .read_to_end(&mut raw);
+            let server_msg = serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+                .map(|s| sanitize_single_line(&s, 200))
+                .filter(|s| !s.is_empty());
+            if let Some(msg) = server_msg {
+                return Err(msg);
+            }
+            match code {
+                429 => Err(
+                    "Too many reports sent recently. Please wait a few minutes and try again."
+                        .to_owned(),
+                ),
+                400 | 413 => Err(
+                    "Report could not be accepted. Please shorten your note and try again."
+                        .to_owned(),
+                ),
+                _ => Err(format!(
+                    "Report service returned HTTP {code}. Please try again — your report is still here."
+                )),
+            }
+        }
+        Err(ureq::Error::Transport(_)) => Err(
+            "Could not reach the report service. Check your internet connection — your report is still here."
+                .to_owned(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,5 +1888,249 @@ mod tests {
         assert!(first_req.contains("\"comment\":\"Love the floating pill\""));
         assert!(first_req.contains("\"version\":\"1.23.1\""));
         assert!(first_req.contains("\"contact\":\"@cam\""));
+    }
+
+    #[test]
+    fn flight_recorder_stores_bounded_scrubbed_receipts_with_zero_dictated_words() {
+        let dir = temp_profile("flight_recorder");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for i in 0..30u64 {
+            let r = DeliveryFlightReceipt {
+                unix: 1_700_000_000 + i,
+                app_name: if i == 29 { "Slack".into() } else { format!("App{i}") },
+                window_class: "Chrome_WidgetWin_1".into(),
+                focus_class: "Chrome_RenderWidgetHostHWND".into(),
+                cross_pid_focus: false,
+                recording_mode: "dictation".into(),
+                route: "clipboard_ctrl_v".into(),
+                reported_outcome: "paste confirmed".into(),
+                failure_code: "none".into(),
+                sent_keys: 4,
+                target_read_clipboard: true,
+                null_window_reader: true,
+                pre_paste_rendered: false,
+                had_html: false,
+                clipboard_restored: true,
+                char_bucket: char_len_bucket(42).into(),
+                multiline: false,
+                audio_ms: 1400,
+                processing_ms: 320,
+                receipt_wait_ms: 48,
+                speech_engine: "Parakeet".into(),
+                formatting_mode: "qwen3-4b (Built-in AI)".into(),
+            };
+            record_delivery_receipt_at(&dir, &r);
+        }
+
+        let loaded = read_delivery_receipts(&dir);
+        assert_eq!(loaded.len(), MAX_FLIGHT_RECEIPTS);
+        assert_eq!(loaded.first().unwrap().unix, 1_700_000_005);
+        assert_eq!(loaded.last().unwrap().app_name, "Slack");
+
+        let matching_entry = crate::storage::HistoryEntry {
+            when: "2026-12-16 11:04".into(),
+            unix: 1_700_000_029,
+            raw: "CANARY_SECRET_SPOKEN_WORDS_DO_NOT_LEAK".into(),
+            cleaned: "CANARY_SECRET_SPOKEN_WORDS_DO_NOT_LEAK".into(),
+            seconds: 1.4,
+            processing_secs: 0.32,
+            engine: "Parakeet".into(),
+            outcome: "paste confirmed".into(),
+            app_name: "Slack".into(),
+            ..Default::default()
+        };
+        let matched = find_or_synthesize_receipt_for_history(&dir, &matching_entry, "Off");
+        assert_eq!(matched.window_class, "Chrome_WidgetWin_1");
+        assert_eq!(matched.route, "clipboard_ctrl_v");
+        assert!(matched.null_window_reader);
+
+        let older_entry = crate::storage::HistoryEntry {
+            when: "2026-12-01 09:00".into(),
+            unix: 1_600_000_000,
+            raw: "CANARY_OLDER_PRIVATE_TEXT".into(),
+            cleaned: "CANARY_OLDER_PRIVATE_TEXT".into(),
+            seconds: 2.5,
+            processing_secs: 0.4,
+            engine: "Whisper".into(),
+            outcome: "paste confirmed".into(),
+            app_name: "Notepad".into(),
+            ..Default::default()
+        };
+        let synth = find_or_synthesize_receipt_for_history(&dir, &older_entry, "Off");
+        assert_eq!(synth.route, "history_metadata_only");
+        assert_eq!(synth.app_name, "Notepad");
+        assert_eq!(synth.char_bucket, "1-40");
+
+        let raw_file = std::fs::read_to_string(dir.join(FLIGHT_RECORDER_FILE)).unwrap();
+        assert!(!raw_file.contains("CANARY_SECRET_SPOKEN_WORDS_DO_NOT_LEAK"));
+        assert!(!raw_file.contains("CANARY_OLDER_PRIVATE_TEXT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_groups_identical_false_positive_pastes_across_sessions() {
+        let a = DeliveryFlightReceipt {
+            unix: 1_700_000_100,
+            app_name: "Slack".into(),
+            window_class: "Chrome_WidgetWin_1".into(),
+            focus_class: "Chrome_RenderWidgetHostHWND".into(),
+            route: "clipboard_ctrl_v".into(),
+            reported_outcome: "paste confirmed".into(),
+            failure_code: "none".into(),
+            audio_ms: 900,
+            ..Default::default()
+        };
+        let b = DeliveryFlightReceipt {
+            unix: 1_700_999_999,
+            app_name: "slack".into(),
+            window_class: "Chrome_WidgetWin_1".into(),
+            focus_class: "Chrome_RenderWidgetHostHWND".into(),
+            route: "clipboard_ctrl_v".into(),
+            reported_outcome: "paste confirmed".into(),
+            failure_code: "none".into(),
+            audio_ms: 4200,
+            ..Default::default()
+        };
+        let c = DeliveryFlightReceipt {
+            app_name: "Notepad".into(),
+            window_class: "Notepad".into(),
+            focus_class: "RichEditD2DPT".into(),
+            ..a.clone()
+        };
+        let fp_a = compute_report_fingerprint(ReportKind::DeliveryIssue, Some(&a), None);
+        let fp_b = compute_report_fingerprint(ReportKind::DeliveryIssue, Some(&b), None);
+        let fp_c = compute_report_fingerprint(ReportKind::DeliveryIssue, Some(&c), None);
+        assert!(fp_a.starts_with("fp-"));
+        assert_eq!(fp_a, fp_b);
+        assert_ne!(fp_a, fp_c);
+        // General Bug/Comment and missing-receipt/unknown-crash reports must not share a constant fingerprint.
+        assert!(compute_report_fingerprint(ReportKind::Bug, None, None).is_empty());
+        assert!(compute_report_fingerprint(ReportKind::Comment, None, None).is_empty());
+        assert!(compute_report_fingerprint(ReportKind::DeliveryIssue, None, None).is_empty());
+        assert!(compute_report_fingerprint(ReportKind::Crash, None, None).is_empty());
+    }
+
+    #[test]
+    fn problem_report_validation_and_loopback_post_handles_tag_only_secrets_and_429() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Empty tag + empty note on bug/delivery fails.
+        assert!(validate_problem_report_payload(
+            ReportKind::DeliveryIssue,
+            "",
+            "",
+            "   ",
+            "1.24.0",
+            "",
+            "fp-1234",
+            "diag",
+        )
+        .is_err());
+
+        // Tag-only submission synthesizes a non-empty comment for worker compatibility.
+        let tag_only = validate_problem_report_payload(
+            ReportKind::DeliveryIssue,
+            "nothing_pasted",
+            "Nothing pasted",
+            "",
+            "1.24.0",
+            "",
+            "fp-abc12345",
+            "Target: Slack",
+        )
+        .unwrap();
+        assert!(tag_only.comment.contains("Nothing pasted"));
+        assert_eq!(tag_only.kind, ReportKind::DeliveryIssue);
+        assert_eq!(tag_only.issue_tag, "nothing_pasted");
+        assert_eq!(tag_only.fingerprint, "fp-abc12345");
+
+        // Secret inside note or diagnostics is rejected.
+        assert!(validate_problem_report_payload(
+            ReportKind::DeliveryIssue,
+            "nothing_pasted",
+            "Nothing pasted",
+            "My key sk-proj-1234567890abcdef failed",
+            "1.24.0",
+            "",
+            "fp-abc12345",
+            "Target: Slack",
+        )
+        .is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for (idx, stream) in listener.incoming().take(2).enumerate() {
+                let mut stream = stream.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none() {
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdr = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                                    let cl = hdr
+                                        .lines()
+                                        .find_map(|l| l.strip_prefix("content-length:"))
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                        .unwrap_or(0);
+                                    expected_total = Some(pos + 4 + cl);
+                                }
+                            }
+                            if expected_total.is_some_and(|need| raw.len() >= need) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                captured.push(String::from_utf8_lossy(&raw).into_owned());
+                if idx == 0 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                } else {
+                    let body = b"{\"ok\":false,\"error\":\"Rate limited for reports.\"}";
+                    let header = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+            captured
+        });
+
+        let url = format!("http://{addr}/v1/feedback");
+        let cancel = AtomicBool::new(false);
+        assert!(submit_problem_report_to_url(&url, &tag_only, &cancel, false).is_ok());
+        let err = submit_problem_report_to_url(&url, &tag_only, &cancel, false).unwrap_err();
+        assert!(err.contains("Rate limited for reports."), "got {err}");
+
+        let captured = server.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let first = &captured[0];
+        assert!(first.contains("\"kind\":\"delivery_issue\""));
+        assert!(first.contains("\"issue_tag\":\"nothing_pasted\""));
+        assert!(first.contains("\"fingerprint\":\"fp-abc12345\""));
+        assert!(first.contains("\"diagnostics\":\"Target: Slack\""));
     }
 }

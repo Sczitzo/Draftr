@@ -261,6 +261,22 @@ pub(crate) enum Delivery {
     Copied,
 }
 
+/// Scrubbed technical telemetry captured from the most recent Windows paste transaction.
+/// Contains zero dictated words, window titles, or clipboard text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PasteFlightTelemetry {
+    pub route: &'static str,
+    pub sent_keys: u32,
+    pub target_read_clipboard: bool,
+    pub null_window_reader: bool,
+    pub pre_paste_rendered: bool,
+    pub had_html: bool,
+    pub restore_clipboard_enabled: bool,
+    pub clipboard_restored: bool,
+    pub receipt_wait_ms: u32,
+    pub failure_code: &'static str,
+}
+
 impl From<&str> for DeliveryError {
     fn from(message: &str) -> Self {
         Self::NotSent(message.into())
@@ -300,6 +316,22 @@ impl Target {
 
     pub fn is_ours(self) -> bool {
         self.pid == std::process::id()
+    }
+
+    pub fn has_cross_pid_focus(self) -> bool {
+        self.focus_pid != 0 && self.focus_pid != self.pid
+    }
+
+    /// Reads the target top-level and focused Win32 window class names (e.g. `Chrome_WidgetWin_1`)
+    /// strictly for scrubbed delivery diagnostics. Never reads window titles or text contents.
+    pub fn target_window_classes(self) -> (String, String) {
+        if self.is_ours() {
+            return ("draftr".to_owned(), "draftr".to_owned());
+        }
+        #[cfg(windows)]
+        { imp::target_window_classes(self) }
+        #[cfg(not(windows))]
+        { (String::new(), String::new()) }
     }
 
     pub fn history_app(self) -> Option<(String, Option<String>)> {
@@ -1210,6 +1242,48 @@ mod imp {
     pub(super) fn app_name(target: Target) -> Option<String> {
         let path = target_executable(target)?;
         super::app_label(&path)
+    }
+
+    fn read_hwnd_class_ascii(hwnd: HWND) -> String {
+        if hwnd.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 128];
+        let count = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if count <= 0 {
+            return String::new();
+        }
+        let raw = String::from_utf16_lossy(&buf[..(count as usize).min(buf.len())]);
+        raw.trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect()
+    }
+
+    pub(super) fn target_window_classes(target: Target) -> (String, String) {
+        if target.window == 0 {
+            return (String::new(), String::new());
+        }
+        let hwnd = target.window as HWND;
+        let mut pid = 0u32;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if thread != target.thread || pid != target.pid {
+            return (String::new(), String::new());
+        }
+        let top = read_hwnd_class_ascii(hwnd);
+        let focus = if target.focus != 0 && target.focus != target.window {
+            let mut fpid = 0u32;
+            let fthread = unsafe { GetWindowThreadProcessId(target.focus as HWND, &mut fpid) };
+            if fthread != 0 && fpid != 0 && (target.focus_pid == 0 || fpid == target.focus_pid) {
+                read_hwnd_class_ascii(target.focus as HWND)
+            } else {
+                String::new()
+            }
+        } else {
+            top.clone()
+        };
+        (top, focus)
     }
 
     pub(super) fn browser_tone_title(target: Target) -> Option<String> {
@@ -2410,8 +2484,24 @@ mod imp {
 
         // Tier 1: Direct verified edit in classic Win32 Edit or plain-text Unicode RichEdit.
         match super::multiline::try_deliver(text, target, &ready) {
-            super::multiline::DirectResult::Confirmed => return Ok(Delivery::Confirmed),
-            super::multiline::DirectResult::Failed(error) => return Err(error),
+            super::multiline::DirectResult::Confirmed => {
+                super::clipboard_paste::record_paste_telemetry(super::PasteFlightTelemetry {
+                    route: "direct_win32_edit",
+                    restore_clipboard_enabled: restore_clipboard,
+                    failure_code: "none",
+                    ..Default::default()
+                });
+                return Ok(Delivery::Confirmed);
+            }
+            super::multiline::DirectResult::Failed(error) => {
+                super::clipboard_paste::record_paste_telemetry(super::PasteFlightTelemetry {
+                    route: "direct_win32_edit",
+                    restore_clipboard_enabled: restore_clipboard,
+                    failure_code: "direct_edit_failed",
+                    ..Default::default()
+                });
+                return Err(error);
+            }
             super::multiline::DirectResult::Unsupported => {}
         }
 
@@ -2425,7 +2515,14 @@ mod imp {
                     // Clipboard held an unsnapshottable format (e.g. Office GDI/huge image)
                     // before anything was staged; fall back to direct Unicode typing so
                     // single-line dictation still lands without touching the clipboard.
-                    return send_unicode(text, target, &ready);
+                    let res = send_unicode(text, target, &ready);
+                    super::clipboard_paste::record_paste_telemetry(super::PasteFlightTelemetry {
+                        route: "unicode_fallback",
+                        restore_clipboard_enabled: restore_clipboard,
+                        failure_code: if res.is_ok() { "none" } else { "unicode_fallback_failed" },
+                        ..Default::default()
+                    });
+                    return res;
                 }
                 other => return other,
             }
@@ -2434,7 +2531,14 @@ mod imp {
         // Tier 3 (fallback when Ctrl+V is bound as the dictation hotkey): Single-line BMP
         // text via direct Unicode keystrokes so dictation still works without Ctrl+V.
         if can_send_unicode(text) {
-            return send_unicode(text, target, &ready);
+            let res = send_unicode(text, target, &ready);
+            super::clipboard_paste::record_paste_telemetry(super::PasteFlightTelemetry {
+                route: "unicode_keystrokes",
+                restore_clipboard_enabled: restore_clipboard,
+                failure_code: if res.is_ok() { "none" } else { "unicode_send_failed" },
+                ..Default::default()
+            });
+            return res;
         }
         Err("Automatic Ctrl+V is paused while Ctrl+V is your dictation shortcut. Your text is saved in Draftr.".into())
     }
@@ -2539,6 +2643,10 @@ mod imp {
 
     pub(crate) fn read_clipboard_text_safely() -> Option<String> {
         super::clipboard_paste::read_clipboard_text_safely()
+    }
+
+    pub(crate) fn take_last_paste_telemetry() -> Option<super::PasteFlightTelemetry> {
+        super::clipboard_paste::take_last_paste_telemetry()
     }
 
     pub(crate) fn is_escape_down() -> bool {
@@ -3026,6 +3134,10 @@ mod imp {
     #[allow(dead_code)]
     pub(crate) fn is_autolearn_denylisted_exe(_exe_name: &str) -> bool {
         false
+    }
+    #[allow(dead_code)]
+    pub(crate) fn take_last_paste_telemetry() -> Option<super::PasteFlightTelemetry> {
+        None
     }
     #[allow(dead_code)]
     pub fn spawn_post_paste_edit_observer<F>(

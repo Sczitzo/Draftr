@@ -1,7 +1,11 @@
-const MAX_BODY_BYTES = 16_384;
+const MAX_BODY_BYTES = 32_768;
 const MAX_COMMENT_CHARS = 2_000;
 const MAX_CONTACT_CHARS = 160;
 const MAX_VERSION_CHARS = 32;
+const MAX_ISSUE_TAG_CHARS = 48;
+const MAX_FINGERPRINT_CHARS = 40;
+const MAX_DIAGNOSTICS_CHARS = 6_000;
+const ALLOWED_KINDS = new Set(["comment", "delivery_issue", "bug", "crash"]);
 
 const RATE_LIMIT_10M_WINDOW_SECS = 600;
 const RATE_LIMIT_10M_MAX = 3;
@@ -49,6 +53,17 @@ function sanitizeVersion(raw) {
   if (typeof raw !== "string") return "unknown";
   const cleaned = raw.replace(/[^A-Za-z0-9._+-]/g, "").slice(0, MAX_VERSION_CHARS);
   return cleaned || "unknown";
+}
+
+function sanitizeKind(raw) {
+  if (typeof raw !== "string") return "comment";
+  const cleaned = raw.trim().toLowerCase();
+  return ALLOWED_KINDS.has(cleaned) ? cleaned : "comment";
+}
+
+function sanitizeTokenField(raw, maxChars) {
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/[^A-Za-z0-9_-]/g, "").slice(0, maxChars);
 }
 
 function containsSecretToken(text) {
@@ -189,16 +204,28 @@ export default {
       return jsonResponse({ ok: false, error: "JSON object expected." }, 400);
     }
     if (typeof parsed.comment !== "string") {
-      return jsonResponse({ ok: false, error: "Please write a comment before sending." }, 400);
+      return jsonResponse({ ok: false, error: "Please write a note before sending." }, 400);
     }
     if (parsed.contact !== undefined && typeof parsed.contact !== "string") {
       return jsonResponse({ ok: false, error: "Optional contact must be text." }, 400);
+    }
+    if (parsed.kind !== undefined && typeof parsed.kind !== "string") {
+      return jsonResponse({ ok: false, error: "Report kind must be text." }, 400);
+    }
+    if (parsed.issue_tag !== undefined && typeof parsed.issue_tag !== "string") {
+      return jsonResponse({ ok: false, error: "Issue tag must be text." }, 400);
+    }
+    if (parsed.fingerprint !== undefined && typeof parsed.fingerprint !== "string") {
+      return jsonResponse({ ok: false, error: "Fingerprint must be text." }, 400);
+    }
+    if (parsed.diagnostics !== undefined && typeof parsed.diagnostics !== "string") {
+      return jsonResponse({ ok: false, error: "Diagnostics must be text." }, 400);
     }
 
     const comment = stripControlChars(parsed.comment, true);
     const commentChars = [...comment].length;
     if (commentChars === 0) {
-      return jsonResponse({ ok: false, error: "Please write a comment before sending." }, 400);
+      return jsonResponse({ ok: false, error: "Please write a note before sending." }, 400);
     }
     if (commentChars > MAX_COMMENT_CHARS) {
       return jsonResponse(
@@ -216,7 +243,23 @@ export default {
       );
     }
 
-    if (containsSecretToken(comment) || containsSecretToken(contact)) {
+    const diagnostics =
+      typeof parsed.diagnostics === "string" ? stripControlChars(parsed.diagnostics, true) : "";
+    if ([...diagnostics].length > MAX_DIAGNOSTICS_CHARS) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: `Technical diagnostics must be ${MAX_DIAGNOSTICS_CHARS} characters or fewer.`,
+        },
+        400,
+      );
+    }
+
+    if (
+      containsSecretToken(comment) ||
+      containsSecretToken(contact) ||
+      containsSecretToken(diagnostics)
+    ) {
       return jsonResponse(
         { ok: false, error: "Please remove API keys or secret tokens before sending feedback." },
         400,
@@ -224,6 +267,9 @@ export default {
     }
 
     const version = sanitizeVersion(parsed.version);
+    const kind = sanitizeKind(parsed.kind);
+    const issueTag = sanitizeTokenField(parsed.issue_tag, MAX_ISSUE_TAG_CHARS);
+    const fingerprint = sanitizeTokenField(parsed.fingerprint, MAX_FINGERPRINT_CHARS);
 
     if (!env.DB || !env.RATE_LIMIT_SALT) {
       console.error(JSON.stringify({ event: "feedback_misconfigured" }));
@@ -241,11 +287,14 @@ export default {
     try {
       // Single atomic SQLite conditional INSERT prevents concurrent TOCTOU rate-limit bypasses.
       const insertRes = await env.DB.prepare(
-        `INSERT INTO feedback (created_unix, created_iso, version, comment, contact, ip_hash)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6
-         WHERE (SELECT COUNT(*) FROM feedback WHERE ip_hash = ?6 AND created_unix >= ?7) < ?10
-           AND (SELECT COUNT(*) FROM feedback WHERE ip_hash = ?6 AND created_unix >= ?8) < ?11
-           AND (SELECT COUNT(*) FROM feedback WHERE created_unix >= ?9) < ?12`,
+        `INSERT INTO feedback (
+           created_unix, created_iso, version, comment, contact, ip_hash,
+           kind, issue_tag, fingerprint, diagnostics, triage_status, triage_ref
+         )
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'new', ''
+         WHERE (SELECT COUNT(*) FROM feedback WHERE ip_hash = ?6 AND created_unix >= ?11) < ?14
+           AND (SELECT COUNT(*) FROM feedback WHERE ip_hash = ?6 AND created_unix >= ?12) < ?15
+           AND (SELECT COUNT(*) FROM feedback WHERE created_unix >= ?13) < ?16`,
       )
         .bind(
           nowUnix,
@@ -254,6 +303,10 @@ export default {
           comment,
           contact,
           ipHash,
+          kind,
+          issueTag,
+          fingerprint,
+          diagnostics,
           cutoff10m,
           cutoff24h,
           cutoffGlobal1h,
@@ -308,7 +361,11 @@ export default {
         JSON.stringify({
           event: "feedback_saved",
           version,
+          kind,
+          issue_tag: issueTag,
+          fingerprint,
           chars: commentChars,
+          diag_chars: [...diagnostics].length,
           has_contact: contact.length > 0,
         }),
       );

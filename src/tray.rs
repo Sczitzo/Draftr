@@ -17,6 +17,7 @@ pub enum TrayAction {
     Open,
     PromptLab,
     CopyLastDictation,
+    ReportProblem,
     ToggleMeeting,
     ToggleQuietMode,
     UnloadLocalAi,
@@ -72,6 +73,14 @@ fn fav_label(f: &Favorite) -> String {
     format!("{name}  ({})", f.uses)
 }
 
+pub(crate) fn report_problem_menu_label(has_last_dictation: bool) -> &'static str {
+    if has_last_dictation {
+        "Report problem with last paste…"
+    } else {
+        "Report a problem…"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_menu(
     favs: &[Favorite],
@@ -92,6 +101,12 @@ fn build_menu(
         "copy_last",
         "Copy last dictation",
         has_last_dictation,
+        None,
+    ));
+    let _ = menu.append(&MenuItem::with_id(
+        "report_problem",
+        report_problem_menu_label(has_last_dictation),
+        true,
         None,
     ));
     if !dictation_only {
@@ -160,6 +175,7 @@ impl Tray {
                     "open" => Some(TrayAction::Open),
                     "lab" => Some(TrayAction::PromptLab),
                     "copy_last" => Some(TrayAction::CopyLastDictation),
+                    "report_problem" => Some(TrayAction::ReportProblem),
                     "toggle_meeting" => Some(TrayAction::ToggleMeeting),
                     "toggle_quiet" => Some(TrayAction::ToggleQuietMode),
                     "unload_local_ai" => Some(TrayAction::UnloadLocalAi),
@@ -306,6 +322,7 @@ mod tests {
                 "open",
                 "lab",
                 "copy_last",
+                "report_problem",
                 "toggle_meeting",
                 "toggle_quiet",
                 "unload_local_ai",
@@ -330,6 +347,7 @@ mod tests {
             vec![
                 "open",
                 "copy_last",
+                "report_problem",
                 "toggle_quiet",
                 "unload_local_ai",
                 "toggle_capture_exclude",
@@ -338,5 +356,34 @@ mod tests {
             ]
         );
         assert!(!dict_items.iter().any(|item| matches!(item, MenuItemKind::Submenu(_))));
+    }
+
+    #[test]
+    fn tray_menu_exposes_report_problem_item_and_updates_label_with_last_dictation() {
+        assert_eq!(
+            report_problem_menu_label(true),
+            "Report problem with last paste…"
+        );
+        assert_eq!(report_problem_menu_label(false), "Report a problem…");
+
+        let with_last = build_menu(&[], true, false, false, false, false, false, false);
+        let report_with = with_last.items().into_iter().find_map(|item| match item {
+            MenuItemKind::MenuItem(m) if m.id().0 == "report_problem" => Some((m.text(), m.is_enabled())),
+            _ => None,
+        });
+        assert_eq!(
+            report_with,
+            Some(("Report problem with last paste…".to_owned(), true))
+        );
+
+        let without_last = build_menu(&[], false, false, false, false, false, false, true);
+        let report_without = without_last.items().into_iter().find_map(|item| match item {
+            MenuItemKind::MenuItem(m) if m.id().0 == "report_problem" => Some((m.text(), m.is_enabled())),
+            _ => None,
+        });
+        assert_eq!(
+            report_without,
+            Some(("Report a problem…".to_owned(), true))
+        );
     }
 }

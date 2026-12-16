@@ -38,6 +38,8 @@ mod theme {
 mod lantern_style;
 
 mod diagnostics {
+    #[allow(dead_code)]
+    pub(crate) const FLIGHT_RECORDER_FILE: &str = "flight-recorder.jsonl";
     pub fn error(_msg: &str) {}
 }
 
