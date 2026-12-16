@@ -88,7 +88,8 @@ impl ReportModalState {
         {
             return false;
         }
-        note_chars > 0 || self.selected_tag.is_some() || self.kind == ReportKind::Crash
+        let has_delivery_tag = self.kind == ReportKind::DeliveryIssue && self.selected_tag.is_some();
+        note_chars > 0 || has_delivery_tag || self.kind == ReportKind::Crash
     }
 }
 
@@ -225,12 +226,29 @@ pub fn render_report_problem_modal(
                 .show(ui, |ui| {
                     if !state.context_badge.is_empty() {
                         ui.add_space(6.0);
-                        let badge_tint = if state.kind == ReportKind::Crash {
-                            Some(p.rec)
+                        let tint = if state.kind == ReportKind::Crash {
+                            p.rec
                         } else {
-                            Some(p.amber)
+                            p.amber
                         };
-                        widgets::badge(ui, p, &state.context_badge, badge_tint);
+                        let bg = blend(p.surface, tint, if p.dark { 0.16 } else { 0.12 });
+                        let fg = Palette::ensure_text_aa(tint, bg, p.fg);
+                        Frame::default()
+                            .fill(bg)
+                            .stroke(Stroke::new(1.0_f32, blend(p.line, tint, 0.32)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.set_max_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&state.context_badge)
+                                            .font(FontId::proportional(11.5))
+                                            .color(fg),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                     }
 
                     // Quick issue tags for false-positive paste / delivery reports
@@ -593,7 +611,7 @@ mod tests {
         let mut full_state = ReportModalState {
             open: true,
             kind: ReportKind::DeliveryIssue,
-            context_badge: "Slack · Reported \"paste confirmed\" · 11:04".into(),
+            context_badge: "Microsoft Edge · Reported \"sent to Windows · paste not confirmed\" · 11:04".into(),
             selected_tag: Some(IssueQuickTag::ClipboardIssue),
             note: "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6".into(),
             diagnostics_preview: "Target: Slack\nClasses: Chrome_WidgetWin_1\n".repeat(12),
@@ -601,6 +619,14 @@ mod tests {
             status: Some(Err("Could not reach the report service. Please check your connection.".into())),
             ..Default::default()
         };
+        // Downgrading to ReportKind::Bug must not allow empty submission via stale selected_tag.
+        let downgraded = ReportModalState {
+            open: true,
+            kind: ReportKind::Bug,
+            selected_tag: Some(IssueQuickTag::NothingPasted),
+            ..Default::default()
+        };
+        assert!(!downgraded.can_submit());
         let mut full_actions = Vec::new();
         let mut full_out = egui::FullOutput::default();
         for _ in 0..2 {

@@ -4615,6 +4615,7 @@ impl DraftrApp {
         self.report_modal.receipt = None;
         self.report_modal.crash_stamp = None;
         self.report_modal.kind = crate::diagnostics::ReportKind::Bug;
+        self.report_modal.selected_tag = None;
         self.report_modal.fingerprint.clear();
         if self.report_modal.open {
             let ctx_diag = self.build_diagnostic_context(false);
@@ -4644,6 +4645,9 @@ impl DraftrApp {
             self.report_modal.open = true;
             return;
         }
+        self.palette_open = false;
+        self.hotkey_modal.open = false;
+        self.mic_quiz.open = false;
         let opener = if self.report_modal.open {
             self.report_modal.opener_id
         } else {
@@ -7256,10 +7260,14 @@ impl DraftrApp {
                         self.report_modal.status =
                             Some(Err("Sample mode skips sending online reports.".into()));
                     } else {
-                        let (tag_code, tag_label) = self
-                            .report_modal
-                            .selected_tag
-                            .map_or(("", ""), |t| (t.code(), t.label()));
+                        let (tag_code, tag_label) =
+                            if self.report_modal.kind == crate::diagnostics::ReportKind::DeliveryIssue {
+                                self.report_modal
+                                    .selected_tag
+                                    .map_or(("", ""), |t| (t.code(), t.label()))
+                            } else {
+                                ("", "")
+                            };
                         match crate::diagnostics::validate_problem_report_payload(
                             self.report_modal.kind,
                             tag_code,
@@ -11047,6 +11055,7 @@ impl DraftrApp {
                 || selected_meeting_id.is_some_and(|id| m.has_focus(egui::Id::new(("meeting_my_notes", id))))
                 || m.has_focus(egui::Id::new(crate::ui::DICT_SNIPPET_EXPANSION_ID))
                 || m.has_focus(egui::Id::new(crate::ui::HELP_FEEDBACK_INPUT_ID))
+                || m.has_focus(egui::Id::new(crate::ui::REPORT_PROBLEM_NOTE_ID))
         })
     }
 
@@ -15521,10 +15530,6 @@ impl DraftrApp {
             FocusedDraftrField::HelpFeedback
         } else if self.page == Page::Help && fid == egui::Id::new(ui::HELP_FEEDBACK_CONTACT_ID) {
             FocusedDraftrField::HelpFeedbackContact
-        } else if self.report_modal.open && fid == egui::Id::new(ui::REPORT_PROBLEM_NOTE_ID) {
-            FocusedDraftrField::ReportProblemNote
-        } else if self.report_modal.open && fid == egui::Id::new(ui::REPORT_PROBLEM_CONTACT_ID) {
-            FocusedDraftrField::ReportProblemContact
         } else if !ctx.wants_keyboard_input() {
             note_target
         } else {

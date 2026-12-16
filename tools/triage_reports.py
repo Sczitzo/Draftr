@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -23,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKER_DIR = REPO_ROOT / "tools" / "feedback-worker"
 D1_DATABASE_NAME = "draftr-feedback"
 
-CRASH_SOURCE_RE = re.compile(r"(?:^|\n)\s*Source:\s*(src/[A-Za-z0-9_/-]+\.rs:\d+)", re.IGNORECASE)
+CRASH_SOURCE_RE = re.compile(r"(?:^|\n)\s*Source:\s*(src[/\\][A-Za-z0-9_/\\-]+\.rs:\d+)", re.IGNORECASE)
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9_.:/#-]{1,80}$")
 
 
@@ -261,8 +262,9 @@ def fetch_d1_untriaged_rows(limit: int = 100) -> list[dict[str, Any]]:
         "triage_status, triage_ref, comment, diagnostics, contact "
         f"FROM feedback WHERE triage_status = 'new' ORDER BY created_unix DESC LIMIT {int(limit)};"
     )
+    npx_bin = shutil.which("npx") or "npx"
     proc = subprocess.run(
-        ["npx", "wrangler", "d1", "execute", D1_DATABASE_NAME, "--remote", "--command", sql, "--json"],
+        [npx_bin, "wrangler", "d1", "execute", D1_DATABASE_NAME, "--remote", "--command", sql, "--json"],
         cwd=str(WORKER_DIR),
         capture_output=True,
         text=True,

@@ -77,11 +77,15 @@ class TriageReportsTests(unittest.TestCase):
             clusters[0].candidate_modules,
             ["src/clipboard_paste.rs", "src/winput.rs", "src/engine.rs"],
         )
-        # Crash maps directly to parsed Source: file:line + diagnostics.rs
+        # Crash maps directly to parsed Source: file:line + diagnostics.rs (both POSIX and Windows backslashes)
         self.assertEqual(clusters[1].key, "fp-crash01")
         self.assertEqual(
             clusters[1].candidate_modules,
             ["src/app.rs:412", "src/diagnostics.rs"],
+        )
+        self.assertEqual(
+            tr.map_candidate_modules("crash", "Source: src\\ui\\report_modal.rs:42:5\n"),
+            ["src/ui/report_modal.rs:42", "src/diagnostics.rs"],
         )
 
     def test_neutralizes_prompt_injection_closing_tags(self):
