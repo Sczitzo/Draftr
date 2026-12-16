@@ -2847,7 +2847,7 @@ fn render_unified_hotkeys_card(
     widgets::frame_titled(
         ui,
         p,
-        "All Global Hotkeys (Unified Conflict Map)",
+        "Global Hotkeys (Conflict Map)",
         Some("4 slots"),
         false,
         |ui| {

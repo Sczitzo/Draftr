@@ -22465,7 +22465,7 @@ mod close_policy_tests {
         }).center();
         // Initial Shortcuts & Engines render puts Unified Global Hotkeys at top above Writing preferences.
         let initial_out = frame(&mut app, vec![]);
-        at(&initial_out, "All Global Hotkeys (Unified Conflict Map)");
+        at(&initial_out, "Global Hotkeys (Conflict Map)");
         at(&initial_out, "Dictate & Paste");
 
         // Trigger Writing preferences reveal (e.g., --page style / Ctrl+9 / History link) and settle Align::TOP scroll.
