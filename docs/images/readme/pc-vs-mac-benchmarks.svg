@@ -1,0 +1,313 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 624" width="960" height="624" role="img" aria-labelledby="chart-title chart-desc">
+  <title id="chart-title">Draftr Benchmarks: Windows 11 Desktop PC vs. 8 GB Apple M2 MacBook Pro</title>
+  <desc id="chart-desc">Three-panel 3D bar comparison of Draftr on a Windows 11 desktop PC (Intel Core i5-14400F, 32 GB RAM, RTX 4060 in Cobalt Blue) versus an 8 GB Apple M2 MacBook Pro in CPU-only mode (Warm Amber) across Offline Speech Speed, AI Cleanup Wait Time, and Peak Memory Footprint.</desc>
+  <defs>
+    <!-- Outer Midnight Beacon machined board -->
+    <linearGradient id="bg-chassis" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#172238"/>
+      <stop offset="50%" stop-color="#111a2c"/>
+      <stop offset="100%" stop-color="#0b111e"/>
+    </linearGradient>
+
+    <!-- Inner elevated sub-panel -->
+    <linearGradient id="bg-panel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b2842"/>
+      <stop offset="100%" stop-color="#131d31"/>
+    </linearGradient>
+
+    <!-- Recessed milled bar well -->
+    <linearGradient id="bg-well" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#070c16"/>
+      <stop offset="40%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#111a2c"/>
+    </linearGradient>
+
+    <!-- 3D Cylindrical Cobalt Blue (Windows 11 PC) -->
+    <linearGradient id="bar-pc" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9bd0ff"/>
+      <stop offset="18%" stop-color="#6eb2fb"/>
+      <stop offset="54%" stop-color="#3a86e2"/>
+      <stop offset="100%" stop-color="#1d56a8"/>
+    </linearGradient>
+
+    <!-- 3D Cylindrical Warm Amber (8 GB M2 Mac) -->
+    <linearGradient id="bar-mac" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffe19e"/>
+      <stop offset="18%" stop-color="#f6c462"/>
+      <stop offset="54%" stop-color="#de9b28"/>
+      <stop offset="100%" stop-color="#9e650d"/>
+    </linearGradient>
+
+    <!-- 3D Ribbed Warm Amber Pattern (Heavy on 8 GB CPU-only) -->
+    <pattern id="bar-mac-strained" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+      <rect width="12" height="12" fill="#5e3d0a"/>
+      <rect x="0" y="0" width="6" height="12" fill="#e5a637"/>
+      <rect x="0" y="0" width="2" height="12" fill="#ffd98a" opacity="0.55"/>
+    </pattern>
+
+    <!-- Subtle top sheen overlay for 3D bars -->
+    <linearGradient id="bar-sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.42"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="75%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.32"/>
+    </linearGradient>
+
+    <!-- Drop shadows -->
+    <filter id="shadow-panel" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#02050c" flood-opacity="0.58"/>
+    </filter>
+    <filter id="shadow-bar" x="-4%" y="-30%" width="110%" height="190%">
+      <feDropShadow dx="1" dy="2.5" stdDeviation="2.2" flood-color="#02060f" flood-opacity="0.65"/>
+    </filter>
+    <filter id="shadow-pill" x="-8%" y="-20%" width="116%" height="160%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="1.2" flood-color="#02060f" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+
+  <style>
+    .title { font-family: "Sora", "Avenir Next", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-weight: 600; fill: #f5f1e6; letter-spacing: -0.4px; }
+    .panel-title { font-family: "Sora", "Avenir Next", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-weight: 600; fill: #f5f1e6; font-size: 15.5px; letter-spacing: -0.25px; }
+    .panel-sub { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; font-weight: 400; fill: #9fb0cc; font-size: 11.5px; }
+    .model { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; font-weight: 600; fill: #eff3fa; font-size: 13px; }
+    .meta { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; font-weight: 400; fill: #97a8c4; font-size: 11.2px; }
+    .val { font-family: "Sora", "Avenir Next", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-weight: 600; fill: #f7f4ec; font-size: 13.5px; }
+    .unit { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; font-weight: 500; fill: #9fb0cc; font-size: 11px; }
+    .tag-pc { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-weight: 700; fill: #a7d4ff; font-size: 9.5px; letter-spacing: 0.4px; }
+    .tag-mac { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-weight: 700; fill: #ffdf9a; font-size: 9.5px; letter-spacing: 0.4px; }
+    .legend { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-weight: 500; fill: #cdd7e6; font-size: 11.5px; }
+    .footnote { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-weight: 400; fill: #94a5c2; font-size: 11.5px; }
+  </style>
+
+  <!-- Outer 3D double-bezel chassis -->
+  <rect x="6" y="6" width="948" height="612" rx="16" fill="url(#bg-chassis)" stroke="#2c3e5e" stroke-width="1.2"/>
+  <rect x="7.5" y="7.5" width="945" height="609" rx="14.5" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1"/>
+  <line x1="26" y1="7.5" x2="934" y2="7.5" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1"/>
+
+  <!-- Top Header -->
+  <text x="28" y="40" class="title" font-size="19.5">Windows 11 Desktop PC vs. 8 GB Apple M2 MacBook Pro</text>
+  <text x="28" y="60" class="panel-sub">Verified Draftr benchmarks · Blue = Windows 11 PC (i5-14400F, 32 GB, RTX 4060) · Amber = 8 GB M2 Mac (CPU-only test)</text>
+
+  <!-- 3D Legend Swatches (top right) -->
+  <g transform="translate(550, 26)" filter="url(#shadow-pill)">
+    <rect x="0" y="0" width="14" height="10" rx="3" fill="url(#bar-pc)"/>
+    <text x="20" y="9" class="legend">WIN PC</text>
+
+    <rect x="86" y="0" width="14" height="10" rx="3" fill="url(#bar-mac)"/>
+    <text x="106" y="9" class="legend">M2 MAC</text>
+
+    <rect x="176" y="0" width="16" height="10" rx="3" fill="url(#bar-mac-strained)" stroke="#e5a637" stroke-width="1" stroke-dasharray="3 2"/>
+    <text x="198" y="9" class="legend">Heavy on 8 GB CPU</text>
+  </g>
+
+  <!-- ================= PANEL A: OFFLINE SPEECH SPEED (Top Left) ================= -->
+  <g transform="translate(24, 78)" filter="url(#shadow-panel)">
+    <rect x="0" y="0" width="444" height="260" rx="12" fill="url(#bg-panel)" stroke="#2c3e5e" stroke-width="1"/>
+    <line x1="14" y1="1" x2="430" y2="1" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+  </g>
+  <g transform="translate(24, 78)">
+    <text x="18" y="28" class="panel-title">Offline Speech Speed</text>
+    <text x="18" y="45" class="panel-sub">Times faster than real speech — longer bar is faster</text>
+
+    <!-- Row 1: Apple SpeechAnalyzer (50.29 / 55 = 91.4% of 408 = 373) -->
+    <g transform="translate(18, 62)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="55" y="0" class="model">Apple SpeechAnalyzer</text>
+      <text x="408" y="0" text-anchor="end" class="val">50.3× <tspan class="unit">RT</tspan></text>
+      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="1.5" y="8.5" width="371" height="9" rx="4.5" fill="url(#bar-mac)"/>
+        <rect x="1.5" y="8.5" width="371" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="0" y="32" class="meta">macOS Neural Engine · 8.8% errors on code terms · 14 MiB</text>
+    </g>
+
+    <!-- Row 2: Parakeet 0.6B (16.2 / 55 = 29.5% of 408 = 120) -->
+    <g transform="translate(18, 110)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#3a86e2" fill-opacity="0.2" stroke="#6eb2fb" stroke-opacity="0.5" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-pc">WIN PC</text>
+      <text x="55" y="0" class="model">Parakeet 0.6B (bundled)</text>
+      <text x="408" y="0" text-anchor="end" class="val">16.2× <tspan class="unit">RT</tspan></text>
+      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="1.5" y="8.5" width="120" height="9" rx="4.5" fill="url(#bar-pc)"/>
+        <rect x="1.5" y="8.5" width="120" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="0" y="32" class="meta">8 CPU threads · 2.9% word errors · 483 MiB</text>
+    </g>
+
+    <!-- Row 3: Whisper Small.en (12.88 / 55 = 23.4% of 408 = 95) -->
+    <g transform="translate(18, 158)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="55" y="0" class="model">Whisper Small.en · Best Mac pick</text>
+      <text x="408" y="0" text-anchor="end" class="val">12.9× <tspan class="unit">RT</tspan></text>
+      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="1.5" y="8.5" width="96" height="9" rx="4.5" fill="url(#bar-mac)"/>
+        <rect x="1.5" y="8.5" width="96" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="0" y="32" class="meta">4 P-cores (GPU off) · 2.5% word errors · 417 MiB</text>
+    </g>
+
+    <!-- Row 4: Whisper Large v3 Turbo (3.78 / 55 = 6.9% of 408 = 28) -->
+    <g transform="translate(18, 206)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="55" y="0" class="model">Whisper Large v3 Turbo</text>
+      <text x="408" y="0" text-anchor="end" class="val">3.8× <tspan class="unit">RT</tspan></text>
+      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="1.5" y="8.5" width="28" height="9" rx="4.5" fill="url(#bar-mac)"/>
+        <rect x="1.5" y="8.5" width="28" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="0" y="32" class="meta">4 P-cores (GPU off) · 2.9% word errors · 808 MiB</text>
+    </g>
+  </g>
+
+  <!-- ================= PANEL B: AI CLEANUP WAIT TIME (Top Right) ================= -->
+  <g transform="translate(492, 78)" filter="url(#shadow-panel)">
+    <rect x="0" y="0" width="444" height="260" rx="12" fill="url(#bg-panel)" stroke="#2c3e5e" stroke-width="1"/>
+    <line x1="14" y1="1" x2="430" y2="1" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+  </g>
+  <g transform="translate(492, 78)">
+    <text x="18" y="28" class="panel-title">AI Cleanup Wait Time</text>
+    <text x="18" y="45" class="panel-sub">Wait on a short reply — shorter bar is faster</text>
+
+    <!-- Row 1: Win PC Qwen 3 4B (0.502 / 4.4 = 11.4% of 408 = 47) -->
+    <g transform="translate(18, 62)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#3a86e2" fill-opacity="0.2" stroke="#6eb2fb" stroke-opacity="0.5" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-pc">WIN PC</text>
+      <text x="55" y="0" class="model">Qwen 3 4B · Fastest overall</text>
+      <text x="408" y="0" text-anchor="end" class="val">0.50 <tspan class="unit">s</tspan></text>
+      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="1.5" y="8.5" width="47" height="9" rx="4.5" fill="url(#bar-pc)"/>
+        <rect x="1.5" y="8.5" width="47" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="0" y="32" class="meta">RTX 4060 8 GB GPU · 502 ms live key-release to paste</text>
+    </g>
+
+    <!-- Row 2: M2 Mac Qwen 2.5 1.5B (0.771 / 4.4 = 17.5% of 408 = 71) -->
+    <g transform="translate(18, 110)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="55" y="0" class="model">Qwen 2.5 1.5B · Fastest Mac AI</text>
+      <text x="408" y="0" text-anchor="end" class="val">0.77 <tspan class="unit">s</tspan></text>
+      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="1.5" y="8.5" width="71" height="9" rx="4.5" fill="url(#bar-mac)"/>
+        <rect x="1.5" y="8.5" width="71" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="0" y="32" class="meta">4 P-cores (GPU off) · 37.7 tok/s · fillers removed cleanly</text>
+    </g>
+
+    <!-- Row 3: M2 Mac Qwen 3.5 2B (0.963 / 4.4 = 21.9% of 408 = 89) -->
+    <g transform="translate(18, 158)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="55" y="0" class="model">Qwen 3.5 2B</text>
+      <text x="408" y="0" text-anchor="end" class="val">0.96 <tspan class="unit">s</tspan></text>
+      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="1.5" y="8.5" width="89" height="9" rx="4.5" fill="url(#bar-mac)"/>
+        <rect x="1.5" y="8.5" width="89" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="0" y="32" class="meta">4 P-cores (GPU off) · 31.5 tok/s · best 8 GB balance</text>
+    </g>
+
+    <!-- Row 4: M2 Mac Qwen 3 4B (4.027 / 4.4 = 91.5% of 408 = 373) -->
+    <g transform="translate(18, 206)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="55" y="0" class="model">Qwen 3 4B (CPU-only)</text>
+      <text x="408" y="0" text-anchor="end" class="val">4.03 <tspan class="unit">s</tspan></text>
+      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="1.5" y="8.5" width="372" height="9" rx="4.5" fill="url(#bar-mac-strained)" stroke="#e5a637" stroke-width="1.1" stroke-dasharray="4 2.5"/>
+        <rect x="1.5" y="8.5" width="372" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="0" y="32" class="meta">4 P-cores (GPU off) · 6.4 tok/s · too heavy for 8 GB CPU-only</text>
+    </g>
+  </g>
+
+  <!-- ================= PANEL C: PEAK MEMORY FOOTPRINT (Bottom Full-Width) ================= -->
+  <g transform="translate(24, 356)" filter="url(#shadow-panel)">
+    <rect x="0" y="0" width="912" height="224" rx="12" fill="url(#bg-panel)" stroke="#2c3e5e" stroke-width="1"/>
+    <line x1="14" y1="1" x2="898" y2="1" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+  </g>
+  <g transform="translate(24, 356)">
+    <text x="18" y="27" class="panel-title">Peak Memory Footprint (RAM)</text>
+    <text x="252" y="27" class="panel-sub">Shorter bar = lighter alongside macOS &amp; browser on an 8 GB Mac</text>
+
+    <!-- Max 3500 MiB across 510px bar track (x=280..790), value at x=894 -->
+    <!-- Row 1: Apple SpeechAnalyzer (13.8 MiB -> min 12px) -->
+    <g transform="translate(18, 56)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="56" y="0" class="model">Apple SpeechAnalyzer helper</text>
+      <rect x="262" y="-9" width="510" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="263.5" y="-7.5" width="12" height="9" rx="4.5" fill="url(#bar-mac)"/>
+        <rect x="263.5" y="-7.5" width="12" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="876" y="1" text-anchor="end" class="val">14 <tspan class="unit">MiB</tspan></text>
+    </g>
+
+    <!-- Row 2: Whisper Small.en (416.5 / 3500 = 11.9% of 510 = 61) -->
+    <g transform="translate(18, 88)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="56" y="0" class="model">Whisper Small.en (speech)</text>
+      <rect x="262" y="-9" width="510" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="263.5" y="-7.5" width="61" height="9" rx="4.5" fill="url(#bar-mac)"/>
+        <rect x="263.5" y="-7.5" width="61" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="876" y="1" text-anchor="end" class="val">417 <tspan class="unit">MiB</tspan></text>
+    </g>
+
+    <!-- Row 3: Parakeet 0.6B (483.4 / 3500 = 13.8% of 510 = 70) -->
+    <g transform="translate(18, 120)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#3a86e2" fill-opacity="0.2" stroke="#6eb2fb" stroke-opacity="0.5" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-pc">WIN PC</text>
+      <text x="56" y="0" class="model">Parakeet 0.6B (speech, 0 VRAM)</text>
+      <rect x="262" y="-9" width="510" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="263.5" y="-7.5" width="70" height="9" rx="4.5" fill="url(#bar-pc)"/>
+        <rect x="263.5" y="-7.5" width="70" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="876" y="1" text-anchor="end" class="val">483 <tspan class="unit">MiB</tspan></text>
+    </g>
+
+    <!-- Row 4: Qwen 2.5 1.5B (2157.8 / 3500 = 61.6% of 510 = 314) -->
+    <g transform="translate(18, 152)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="56" y="0" class="model">Qwen 2.5 1.5B (AI cleanup)</text>
+      <rect x="262" y="-9" width="510" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="263.5" y="-7.5" width="314" height="9" rx="4.5" fill="url(#bar-mac)"/>
+        <rect x="263.5" y="-7.5" width="314" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="876" y="1" text-anchor="end" class="val">2,158 <tspan class="unit">MiB</tspan></text>
+    </g>
+
+    <!-- Row 5: Qwen 3 4B (3237.5 / 3500 = 92.5% of 510 = 472) -->
+    <g transform="translate(18, 184)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
+      <text x="56" y="0" class="model">Qwen 3 4B (AI cleanup, tight)</text>
+      <rect x="262" y="-9" width="510" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="263.5" y="-7.5" width="470" height="9" rx="4.5" fill="url(#bar-mac-strained)" stroke="#e5a637" stroke-width="1.1" stroke-dasharray="4 2.5"/>
+        <rect x="263.5" y="-7.5" width="470" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="876" y="1" text-anchor="end" class="val">3,238 <tspan class="unit">MiB</tspan></text>
+    </g>
+  </g>
+
+  <!-- Bottom Footnote -->
+  <text x="28" y="603" class="footnote">Mac bars reflect worst-case CPU-only testing (GPU off, 4 Performance cores); normal Draftr.app on macOS also enables Apple Metal GPU acceleration.</text>
+</svg>
