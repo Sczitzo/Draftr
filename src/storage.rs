@@ -208,7 +208,33 @@ pub fn validate_gemini_model(model: &str) -> Result<String, String> {
 }
 
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Draftr");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(xdg).join("Draftr");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(home).join(".local").join("share").join("Draftr");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("Draftr");
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -241,10 +267,33 @@ pub enum Hotkey {
     RightAlt,
     Pause,
     ScrollLock,
+    RightCommand,
+    FnKey,
+    LeftCtrl,
 }
 
 impl Hotkey {
     pub const ALL: [Hotkey; 5] = [Hotkey::RightCtrl, Hotkey::RightShift, Hotkey::RightAlt, Hotkey::Pause, Hotkey::ScrollLock];
+    #[cfg(target_os = "macos")]
+    pub const MAC_ALL: [Hotkey; 5] = [
+        Hotkey::RightAlt,
+        Hotkey::RightCommand,
+        Hotkey::RightShift,
+        Hotkey::FnKey,
+        Hotkey::LeftCtrl,
+    ];
+
+    pub fn platform_all() -> &'static [Hotkey] {
+        #[cfg(target_os = "macos")]
+        {
+            &Self::MAC_ALL
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &Self::ALL
+        }
+    }
+
     pub const fn id(self) -> &'static str {
         match self {
             Hotkey::RightCtrl => "ctrl_r",
@@ -252,15 +301,27 @@ impl Hotkey {
             Hotkey::RightAlt => "alt_r",
             Hotkey::Pause => "pause",
             Hotkey::ScrollLock => "scroll_lock",
+            Hotkey::RightCommand => "cmd_r",
+            Hotkey::FnKey => "fn_key",
+            Hotkey::LeftCtrl => "ctrl_l",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Hotkey::RightCtrl => "Right Ctrl",
             Hotkey::RightShift => "Right Shift",
-            Hotkey::RightAlt => "Right Alt",
+            Hotkey::RightAlt => {
+                if cfg!(target_os = "macos") {
+                    "Right Option (\u{2325})"
+                } else {
+                    "Right Alt"
+                }
+            }
             Hotkey::Pause => "Pause",
             Hotkey::ScrollLock => "Scroll Lock",
+            Hotkey::RightCommand => "Right Command (\u{2318})",
+            Hotkey::FnKey => "Fn / Globe",
+            Hotkey::LeftCtrl => "Left Control (\u{2303})",
         }
     }
 }
@@ -276,6 +337,8 @@ pub enum SpeechChoice {
     Auto,
     Transcribe,
     WhisperCli,
+    AppleSpeech,
+    Qwen3Asr,
 }
 
 impl SpeechChoice {
@@ -284,6 +347,8 @@ impl SpeechChoice {
             SpeechChoice::Auto => "Automatic",
             SpeechChoice::Transcribe => "Parakeet (transcribe runtime)",
             SpeechChoice::WhisperCli => "whisper.cpp program",
+            SpeechChoice::AppleSpeech => "Apple SpeechAnalyzer",
+            SpeechChoice::Qwen3Asr => "Qwen3-ASR 0.6B",
         }
     }
 }
@@ -746,6 +811,9 @@ pub fn default_speech_model() -> String {
 }
 
 fn cached_speech_model() -> String {
+    #[cfg(unix)]
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    #[cfg(not(unix))]
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
     home.join(".cache")
         .join("huggingface")
@@ -760,23 +828,14 @@ fn cached_speech_model() -> String {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn apple_perf_core_count() -> Option<i32> {
-    extern "C" {
-        fn sysctlbyname(
-            name: *const std::ffi::c_char,
-            oldp: *mut std::ffi::c_void,
-            oldlenp: *mut usize,
-            newp: *const std::ffi::c_void,
-            newlen: usize,
-        ) -> std::ffi::c_int;
-    }
     let mut count: i32 = 0;
     let mut size = std::mem::size_of::<i32>();
     let rc = unsafe {
-        sysctlbyname(
+        libc::sysctlbyname(
             c"hw.perflevel0.physicalcpu".as_ptr(),
             (&mut count as *mut i32).cast(),
             &mut size,
-            std::ptr::null(),
+            std::ptr::null_mut(),
             0,
         )
     };
@@ -800,7 +859,11 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             schema_version: CURRENT_SCHEMA_VERSION,
-            hotkey: Hotkey::RightCtrl,
+            hotkey: if cfg!(target_os = "macos") {
+                Hotkey::RightAlt
+            } else {
+                Hotkey::RightCtrl
+            },
             registered_hotkey: None,
             clean_hotkey: None,
             command_hotkey: None,
@@ -1172,24 +1235,23 @@ pub(crate) fn normalized_paths_equal(a: &Path, b: &Path) -> bool {
 /// directory as `own_exe` (matching `Draftr.exe` or an in-flight `Draftr.exe.old*` update image).
 #[cfg(any(windows, test))]
 pub(crate) fn is_verified_sibling_draftr_exe(own_exe: &Path, candidate_exe: &Path) -> bool {
-    let norm = |p: &Path| -> PathBuf {
+    let split_dir_name = |p: &Path| -> Option<(String, String)> {
         let s = strip_verbatim_prefix(&p.to_string_lossy()).replace('/', "\\");
-        PathBuf::from(s)
+        let trimmed = s.trim_end_matches('\\');
+        let (dir, name) = trimmed.rsplit_once('\\')?;
+        if dir.is_empty() || name.is_empty() {
+            return None;
+        }
+        Some((dir.to_owned(), name.to_owned()))
     };
-    let own_norm = norm(own_exe);
-    let cand_norm = norm(candidate_exe);
-    let (Some(own_dir), Some(cand_dir)) = (own_norm.parent(), cand_norm.parent()) else {
+    let (Some((own_dir, _)), Some((cand_dir, fname))) =
+        (split_dir_name(own_exe), split_dir_name(candidate_exe))
+    else {
         return false;
     };
-    if !own_dir
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&cand_dir.to_string_lossy())
-    {
+    if !own_dir.eq_ignore_ascii_case(&cand_dir) {
         return false;
     }
-    let Some(fname) = cand_norm.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
     let lower = fname.to_ascii_lowercase();
     lower == "draftr.exe"
         || lower == "draftr.exe.old"
@@ -1302,6 +1364,42 @@ pub(crate) fn is_named_mutex_held(name: &str) -> bool {
     }
 }
 
+/// Filename of the per-user Unix/macOS GUI single-instance `flock` lock inside `data_dir()`.
+#[cfg(unix)]
+pub(crate) const MACOS_INSTANCE_LOCK_FILENAME: &str = ".instance.lock";
+
+/// Returns `true` when the primary Draftr GUI single-instance lock is held in `dir`
+/// without creating the lock file, following symlinks, or blocking concurrent readers.
+#[cfg(unix)]
+pub(crate) fn is_instance_lock_held_at(dir: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock_path = dir.join(MACOS_INSTANCE_LOCK_FILENAME);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    for _ in 0..2 {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if rc == 0 {
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            return false;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => return true,
+            Some(code) if code == libc::EINTR => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Returns `true` when the primary Draftr GUI single-instance mutex (`Local\DraftrSingleInstance`)
 /// is currently held by a running Draftr window.
 #[cfg(windows)]
@@ -1309,16 +1407,25 @@ pub(crate) fn is_gui_single_instance_running() -> bool {
     is_named_mutex_held(SINGLE_INSTANCE_MUTEX_NAME)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub(crate) fn is_gui_single_instance_running() -> bool {
+    is_instance_lock_held_at(&data_dir())
+}
+
+#[cfg(not(any(windows, unix)))]
 pub(crate) fn is_gui_single_instance_running() -> bool {
     false
 }
 
-/// RAII guard holding the cross-process `Local\DraftrDataWriteLock` mutex.
+/// RAII guard holding the cross-process `Local\DraftrDataWriteLock` mutex (Win32 mutex / Unix `flock`).
 pub struct DataWriteLock {
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    _file: Option<std::fs::File>,
+    #[cfg(unix)]
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+    #[cfg(not(any(windows, unix)))]
     _guard: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
@@ -1361,7 +1468,62 @@ impl DataWriteLock {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let depth = NON_WIN_LOCK_DEPTH.with(|d| d.get());
+            if depth > 0 {
+                NON_WIN_LOCK_DEPTH.with(|d| d.set(depth.saturating_add(1)));
+                return Ok(Self {
+                    _file: None,
+                    _guard: None,
+                });
+            }
+            let guard = LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let dir = data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let lock_path = dir.join(".write.lock");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| format!("Could not open Draftr cross-process data write lock: {e}"))?;
+            let fd = file.as_raw_fd();
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(u64::from(LOCK_TIMEOUT_MS));
+            loop {
+                let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    NON_WIN_LOCK_DEPTH.with(|d| d.set(depth.saturating_add(1)));
+                    return Ok(Self {
+                        _file: Some(file),
+                        _guard: Some(guard),
+                    });
+                }
+                let err = std::io::Error::last_os_error();
+                let raw = err.raw_os_error();
+                if raw == Some(libc::EINTR) {
+                    continue;
+                }
+                if raw != Some(libc::EWOULDBLOCK) && raw != Some(libc::EAGAIN) {
+                    return Err(format!("Failed to acquire Draftr data write lock: {err}"));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(
+                        "Timed out waiting 3s for Draftr data write lock (.write.lock). Please retry."
+                            .into(),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
             let depth = NON_WIN_LOCK_DEPTH.with(|d| d.get());
@@ -2212,7 +2374,25 @@ pub fn now_stamp() -> (String, u64) {
         let s = format!("{:04}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
         (s, unix)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let t = unix as libc::time_t;
+        let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+        if ok {
+            let s = format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+            );
+            return (s, unix);
+        }
+        (format!("t+{unix}"), unix)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         (format!("t+{unix}"), unix)
     }
@@ -2738,6 +2918,29 @@ mod tests {
     }
 
     #[test]
+    fn data_dir_and_platform_hotkeys_are_valid() {
+        let dir = data_dir();
+        assert!(dir.ends_with("Draftr"));
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("HOME").is_some_and(|v| !v.is_empty()) {
+            let s = dir.to_string_lossy();
+            assert!(
+                s.contains("Library/Application Support/Draftr"),
+                "macOS data_dir must use Application Support, got {s}"
+            );
+            assert_eq!(Settings::default().hotkey, Hotkey::RightAlt);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(apple_perf_core_count().is_none_or(|n| n >= 1));
+            assert!(default_speech_threads() >= 1);
+        }
+        #[cfg(windows)]
+        assert_eq!(Settings::default().hotkey, Hotkey::RightCtrl);
+        assert!(!Hotkey::platform_all().is_empty());
+    }
+
+    #[test]
     fn speech_language_defaults_to_en_and_normalizes() {
         let legacy: Settings = serde_json::from_str(r#"{"schema_version":1}"#).unwrap();
         assert_eq!(legacy.speech_language, "en");
@@ -2862,6 +3065,34 @@ mod tests {
         assert!(empty_warn.is_none());
         assert!(!empty_fresh);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_exe_in_dirs_picks_first_existing_file_in_order() {
+        let root = std::env::temp_dir().join(format!("draftr-find-exe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let dir_c = root.join("c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        let exe_b = dir_b.join("whisper-server");
+        let exe_c = dir_c.join("whisper-server");
+        std::fs::write(&exe_b, b"b").unwrap();
+        std::fs::write(&exe_c, b"c").unwrap();
+
+        let found = find_exe_in_dirs("whisper-server", &[dir_a.clone(), dir_b, dir_c.clone()]);
+        assert_eq!(found, Some(exe_b));
+        assert_eq!(find_exe_in_dirs("missing-bin", &[dir_a, dir_c]), None);
+        assert_eq!(
+            find_exe_in_dirs("Cargo.toml", &[PathBuf::new(), PathBuf::from(".")]),
+            None,
+            "empty or relative PATH entries must never match files in CWD"
+        );
+        assert_eq!(find_system_exe("draftr-nonexistent-test-bin-99999"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3043,40 +3274,88 @@ mod tests {
         assert_eq!(serde_json::to_value(&tr).unwrap()["future_v2_flag"], serde_json::json!(true));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn apple_perf_core_count_and_speech_threads_are_valid() {
-        #[cfg(target_os = "macos")]
-        assert!(apple_perf_core_count().is_none_or(|n| n >= 1));
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(apple_perf_core_count(), None);
-        assert!(default_speech_threads() >= 1);
-    }
+    fn instance_lock_probe_handles_missing_unlocked_shared_and_exclusive_states() {
+        use std::os::fd::AsRawFd;
 
-    #[test]
-    fn find_exe_in_dirs_picks_first_existing_file_in_order() {
-        let root = std::env::temp_dir().join(format!("draftr-find-exe-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir_a = root.join("a");
-        let dir_b = root.join("b");
-        let dir_c = root.join("c");
-        std::fs::create_dir_all(&dir_a).unwrap();
-        std::fs::create_dir_all(&dir_b).unwrap();
-        std::fs::create_dir_all(&dir_c).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-instance-lock-probe-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join(MACOS_INSTANCE_LOCK_FILENAME);
 
-        let exe_b = dir_b.join("whisper-server");
-        let exe_c = dir_c.join("whisper-server");
-        std::fs::write(&exe_b, b"b").unwrap();
-        std::fs::write(&exe_c, b"c").unwrap();
-
-        let found = find_exe_in_dirs("whisper-server", &[dir_a.clone(), dir_b, dir_c.clone()]);
-        assert_eq!(found, Some(exe_b));
-        assert_eq!(find_exe_in_dirs("missing-bin", &[dir_a, dir_c]), None);
-        assert_eq!(
-            find_exe_in_dirs("Cargo.toml", &[PathBuf::new(), PathBuf::from(".")]),
-            None,
-            "empty or relative PATH entries must never match files in CWD"
+        // 1. Missing lock file returns false and must not create the file.
+        assert!(!is_instance_lock_held_at(&dir));
+        assert!(
+            !lock_path.exists(),
+            "read-only probe must not create a missing .instance.lock file"
         );
-        assert_eq!(find_system_exe("draftr-nonexistent-test-bin-99999"), None);
-        let _ = std::fs::remove_dir_all(&root);
+
+        // 2. Existing unlocked file and concurrent shared-lock reader both report false.
+        let unlocked = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        assert!(!is_instance_lock_held_at(&dir));
+        let rc_sh = unsafe { libc::flock(unlocked.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        assert_eq!(rc_sh, 0, "LOCK_SH on unlocked file should succeed");
+        assert!(
+            !is_instance_lock_held_at(&dir),
+            "concurrent LOCK_SH probe must not falsely report GUI running"
+        );
+        unsafe { libc::flock(unlocked.as_raw_fd(), libc::LOCK_UN) };
+        drop(unlocked);
+
+        // 3. Exclusive lock holder (GUI single_instance) is detected, even from the same process.
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        let rc_ex = unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc_ex, 0, "LOCK_EX should succeed");
+        assert!(
+            is_instance_lock_held_at(&dir),
+            "probe must detect active LOCK_EX GUI holder"
+        );
+
+        // 4. Releasing the exclusive holder clears detection immediately.
+        drop(holder);
+        assert!(
+            !is_instance_lock_held_at(&dir),
+            "probe must report false immediately after LOCK_EX holder exits"
+        );
+
+        // 5. Symlink at .instance.lock must be refused without following (O_NOFOLLOW).
+        let target_path = dir.join("real-target.lock");
+        let target_holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&target_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(target_holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let _ = std::fs::remove_file(&lock_path);
+        std::os::unix::fs::symlink(&target_path, &lock_path).unwrap();
+        assert!(
+            !is_instance_lock_held_at(&dir),
+            "probe must not follow a symlinked .instance.lock"
+        );
+        drop(target_holder);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

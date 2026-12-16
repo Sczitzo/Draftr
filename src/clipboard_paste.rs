@@ -2351,34 +2351,7 @@ pub(crate) fn prewarm_owner() {
 }
 
 pub(crate) fn is_autolearn_denylisted_exe(exe_name: &str) -> bool {
-    let base = exe_name
-        .trim()
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    if base.is_empty() {
-        return false;
-    }
-    let lower = base.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    matches!(
-        stem,
-        "1password"
-            | "bitwarden"
-            | "keepass"
-            | "keepassxc"
-            | "dashlane"
-            | "enpass"
-            | "lastpass"
-            | "nordpass"
-            | "roboform"
-            | "keeperpasswordmanager"
-            | "keeper"
-            | "protonpass"
-            | "credentialuibroker"
-            | "mstsc"
-    )
+    crate::winput::is_autolearn_denylisted_app_name(exe_name)
 }
 
 fn is_pid_autolearn_denylisted(pid: u32) -> bool {

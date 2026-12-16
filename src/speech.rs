@@ -14,10 +14,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: usize = 16_000;
-/// Maximum audio slice per `whisper-server.exe` request (8.5 s leaves ~1.74 s headroom inside fixed `-ac 512`).
+/// Target audio slice per `whisper-server` request (`8.5 s`), with a `9.6 s` pause-lookahead
+/// ceiling leaving `0.64 s` headroom inside fixed `-ac 512` (`10.24 s` = `163,840` samples).
 pub const WHISPER_SERVER_MAX_CHUNK_SAMPLES: usize = 8 * SAMPLE_RATE + SAMPLE_RATE / 2;
+pub const WHISPER_SERVER_HEADROOM_MAX_SAMPLES: usize = 9 * SAMPLE_RATE + (3 * SAMPLE_RATE) / 5;
 pub const WHISPER_SERVER_SEARCH_MIN_SAMPLES: usize = 6 * SAMPLE_RATE;
+const WHISPER_SERVER_LOOKBACK_MIN_SAMPLES: usize = 3 * SAMPLE_RATE + SAMPLE_RATE / 2;
 const WHISPER_SERVER_AUDIO_CTX: usize = 512;
+#[cfg(target_os = "macos")]
+const WHISPER_SERVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(target_os = "macos"))]
 const WHISPER_SERVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 const WHISPER_SERVER_INFER_TIMEOUT: Duration = Duration::from_secs(60);
 const WHISPER_STDERR_CAP: usize = 8 * 1024;
@@ -26,6 +32,12 @@ pub enum Speech {
     Dll(DllEngine),
     WhisperServer(WhisperServerEngine),
     Cli { exe: PathBuf, model: PathBuf, threads: i32, language: String },
+    #[cfg(target_os = "macos")]
+    PipeWorker(WhisperPipeWorker),
+    #[cfg(target_os = "macos")]
+    AppleSpeech(crate::macos_speech::AppleSpeechEngine),
+    #[cfg(target_os = "macos")]
+    Qwen3Asr(crate::qwen3_asr::Qwen3AsrEngine),
 }
 
 impl Speech {
@@ -40,17 +52,50 @@ impl Speech {
                 "whisper.cpp · {}",
                 model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             ),
+            #[cfg(target_os = "macos")]
+            Speech::PipeWorker(w) => format!("whisper.cpp · Metal · {}", w.model_label()),
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(e) => e.label(),
+            #[cfg(target_os = "macos")]
+            Speech::Qwen3Asr(e) => e.label(),
         }
     }
 
     /// Whether `live_preview` can commit incremental finalized pieces while speaking.
     pub fn supports_live_preview(&self) -> bool {
-        matches!(self, Speech::Dll(_) | Speech::WhisperServer(_))
+        #[cfg(target_os = "macos")]
+        {
+            matches!(
+                self,
+                Speech::Dll(_)
+                    | Speech::WhisperServer(_)
+                    | Speech::PipeWorker(_)
+                    | Speech::AppleSpeech(_)
+                    | Speech::Qwen3Asr(_)
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            matches!(self, Speech::Dll(_) | Speech::WhisperServer(_))
+        }
     }
 
     /// Whether `live_preview` should also run speculative mid-sentence tail transcription.
     pub fn supports_speculative_tail(&self) -> bool {
-        matches!(self, Speech::Dll(_))
+        #[cfg(target_os = "macos")]
+        {
+            matches!(
+                self,
+                Speech::Dll(_)
+                    | Speech::WhisperServer(_)
+                    | Speech::PipeWorker(_)
+                    | Speech::AppleSpeech(_)
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            matches!(self, Speech::Dll(_))
+        }
     }
 
     /// `(max_chunk_samples, search_min_samples)` used by `live_preview` commit cuts.
@@ -58,8 +103,12 @@ impl Speech {
         match self {
             Speech::Dll(_) => (18 * SAMPLE_RATE, 15 * SAMPLE_RATE),
             Speech::WhisperServer(_) | Speech::Cli { .. } => {
-                (WHISPER_SERVER_MAX_CHUNK_SAMPLES, WHISPER_SERVER_SEARCH_MIN_SAMPLES)
+                (WHISPER_SERVER_HEADROOM_MAX_SAMPLES, WHISPER_SERVER_SEARCH_MIN_SAMPLES)
             }
+            #[cfg(target_os = "macos")]
+            Speech::PipeWorker(_) => (18 * SAMPLE_RATE, 15 * SAMPLE_RATE),
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(_) | Speech::Qwen3Asr(_) => (15 * SAMPLE_RATE, 12 * SAMPLE_RATE),
         }
     }
 
@@ -70,6 +119,12 @@ impl Speech {
             Speech::Dll(_) => {}
             Speech::WhisperServer(srv) => srv.language = normalized,
             Speech::Cli { language: lang, .. } => *lang = normalized,
+            #[cfg(target_os = "macos")]
+            Speech::PipeWorker(w) => w.set_language(&normalized),
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(e) => e.set_language(&normalized),
+            #[cfg(target_os = "macos")]
+            Speech::Qwen3Asr(e) => e.set_language(&normalized),
         }
     }
 
@@ -107,6 +162,37 @@ impl Speech {
                     return Err("Cancelled.".into());
                 }
                 run_cli(exe, model, *threads, language, samples, vocab)
+            }
+            #[cfg(target_os = "macos")]
+            Speech::PipeWorker(w) => {
+                let mut parts = Vec::new();
+                for chunk in split_chunks(samples) {
+                    if is_canceled() {
+                        return Err("Cancelled.".into());
+                    }
+                    if rms(chunk) < 1e-4 {
+                        continue;
+                    }
+                    let t = w.run(chunk, vocab)?;
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
+                }
+                Ok(parts.join(" "))
+            }
+            #[cfg(target_os = "macos")]
+            Speech::AppleSpeech(e) => {
+                if is_canceled() {
+                    return Err("Cancelled.".into());
+                }
+                e.transcribe(samples, vocab)
+            }
+            #[cfg(target_os = "macos")]
+            Speech::Qwen3Asr(e) => {
+                if is_canceled() {
+                    return Err("Cancelled.".into());
+                }
+                e.transcribe(samples, vocab)
             }
         }
     }
@@ -161,6 +247,135 @@ pub fn split_chunks(s: &[f32]) -> Vec<&[f32]> {
     split_chunks_max(s, 20 * SAMPLE_RATE, 15 * SAMPLE_RATE)
 }
 
+fn find_pause_spans(
+    s: &[f32],
+    range_lo: usize,
+    range_hi: usize,
+    pause_thresh: f32,
+) -> Vec<(usize, usize)> {
+    const PAUSE_WIN: usize = 2_560; // 160 ms at 16 kHz
+    const PAUSE_STEP: usize = 400; // 25 ms at 16 kHz
+    let range_hi = range_hi.min(s.len());
+    let mut spans = Vec::new();
+    if range_hi < range_lo.saturating_add(PAUSE_WIN) {
+        return spans;
+    }
+    let mut pos = range_lo;
+    let mut cur: Option<(usize, usize)> = None;
+    while pos + PAUSE_WIN <= range_hi {
+        if rms(&s[pos..pos + PAUSE_WIN]) < pause_thresh {
+            let hi = pos + PAUSE_WIN;
+            match &mut cur {
+                Some((_, span_hi)) => *span_hi = hi,
+                None => cur = Some((pos, hi)),
+            }
+        } else if let Some(span) = cur.take() {
+            spans.push(span);
+        }
+        pos += PAUSE_STEP;
+    }
+    if let Some(span) = cur {
+        spans.push(span);
+    }
+    spans
+}
+
+fn quietest_cut(s: &[f32], lo: usize, hi: usize, win: usize, step: usize) -> usize {
+    let hi = hi.min(s.len());
+    let lo = lo.min(hi);
+    if lo.saturating_add(win) > hi {
+        return lo + (hi - lo) / 2;
+    }
+    let (mut best, mut best_e) = (lo, f64::INFINITY);
+    let mut at = lo;
+    while at + win <= hi {
+        let w = &s[at..at + win];
+        let e = w.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>() / win as f64;
+        if e < best_e {
+            best_e = e;
+            best = at;
+        }
+        at += step;
+    }
+    best + win / 2
+}
+
+fn select_pause_span(spans: &[(usize, usize)]) -> Option<(usize, usize)> {
+    const ORPHAN_GAP: usize = SAMPLE_RATE + SAMPLE_RATE / 5; // 1.20 s
+    let (&last, rest) = spans.split_last()?;
+    if let Some(&prev) = rest.last() {
+        if last.0.saturating_sub(prev.1) < ORPHAN_GAP {
+            return Some(prev);
+        }
+    }
+    Some(last)
+}
+
+/// Pause-aware word-boundary chunker for `WhisperServerEngine` under fixed `-ac 512` (`10.24 s`).
+/// Targets `<= 8.5 s` chunks on genuine `>= 160 ms` pauses; when continuous speech crosses `8.5 s`,
+/// uses bounded `-ac 512` headroom up to `9.6 s` (or a `3.5..6.16 s` clause pause / `50 ms` valley
+/// fallback) so words are not sliced mid-syllable.
+pub fn split_whisper_server_chunks(s: &[f32]) -> Vec<&[f32]> {
+    const PAUSE_WIN: usize = 2_560; // 160 ms
+    const PAUSE_CUT_WIN: usize = 1_600; // 100 ms
+    const PAUSE_CUT_STEP: usize = 400; // 25 ms
+    const VALLEY_WIN: usize = 800; // 50 ms
+    const VALLEY_STEP: usize = 160; // 10 ms
+    let n = s.len();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < n {
+        let rem = n - start;
+        if rem <= WHISPER_SERVER_MAX_CHUNK_SAMPLES {
+            out.push(&s[start..n]);
+            break;
+        }
+        let end_base = start + WHISPER_SERVER_MAX_CHUNK_SAMPLES;
+        let lo_base = start + WHISPER_SERVER_SEARCH_MIN_SAMPLES;
+        let inspect_end = (start + WHISPER_SERVER_HEADROOM_MAX_SAMPLES).min(n);
+        let peak = peak_window_rms(&s[start..inspect_end]);
+        let pause_thresh = 1e-4_f32.max((peak * 0.06).min(0.007));
+
+        // Step A: Prefer genuine >= 160 ms pauses inside [6.0 s .. 8.5 s].
+        let spans = find_pause_spans(s, lo_base, end_base, pause_thresh);
+        let cut = if let Some(chosen) = select_pause_span(&spans) {
+            quietest_cut(s, chosen.0, chosen.1, PAUSE_CUT_WIN, PAUSE_CUT_STEP)
+                .clamp(start + SAMPLE_RATE, end_base)
+        } else if rem <= WHISPER_SERVER_HEADROOM_MAX_SAMPLES {
+            // Step B0: Remaining audio fits inside 9.6 s (-ac 512 headroom); keep phrase intact.
+            out.push(&s[start..n]);
+            break;
+        } else {
+            // Step B1: Look ahead in [8.34 s .. 9.6 s] for earliest >= 160 ms pause finishing word/clause.
+            let la_spans =
+                find_pause_spans(s, end_base.saturating_sub(PAUSE_WIN), inspect_end, pause_thresh);
+            if let Some(&first) = la_spans.first() {
+                quietest_cut(s, first.0, first.1, PAUSE_CUT_WIN, PAUSE_CUT_STEP)
+                    .clamp(start + SAMPLE_RATE, inspect_end)
+            } else {
+                // Step B2: Look back in [3.5 s .. 6.16 s] (full PAUSE_WIN overlap across 6.0 s seam).
+                let lb_spans = find_pause_spans(
+                    s,
+                    start + WHISPER_SERVER_LOOKBACK_MIN_SAMPLES,
+                    lo_base + PAUSE_WIN,
+                    pause_thresh,
+                );
+                if let Some(chosen) = select_pause_span(&lb_spans) {
+                    quietest_cut(s, chosen.0, chosen.1, PAUSE_CUT_WIN, PAUSE_CUT_STEP)
+                        .clamp(start + SAMPLE_RATE, end_base)
+                } else {
+                    // Step B3: Unbroken nonstop speech across [3.5 s .. 9.6 s]: fine 50 ms valley in [6.0..8.5 s].
+                    quietest_cut(s, lo_base, end_base, VALLEY_WIN, VALLEY_STEP)
+                        .clamp(start + SAMPLE_RATE, end_base)
+                }
+            }
+        };
+        out.push(&s[start..cut]);
+        start = cut;
+    }
+    out
+}
+
 /// Resolves the Whisper `-l` flag: English-only (`*.en*`) models always force `"en"`, while
 /// multilingual models use the normalized configured language (defaulting to `"en"`).
 pub fn effective_whisper_language(model: &Path, configured: &str) -> String {
@@ -172,6 +387,40 @@ pub fn effective_whisper_language(model: &Path, configured: &str) -> String {
         return "en".into();
     }
     crate::storage::normalize_speech_language(configured)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn try_auto_macos<T>(
+    explicit_whisper: bool,
+    whisper: impl FnOnce() -> Result<T, String>,
+    apple: impl FnOnce() -> Result<T, String>,
+    qwen: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut errs = Vec::new();
+    if explicit_whisper {
+        match whisper() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+        match apple() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+    } else {
+        match apple() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+        match whisper() {
+            Ok(v) => return Ok(v),
+            Err(e) => errs.push(e),
+        }
+    }
+    match qwen() {
+        Ok(v) => return Ok(v),
+        Err(e) => errs.push(e),
+    }
+    Err(errs.join("; "))
 }
 
 pub(crate) fn is_safe_custom_whisper_exe(raw: &str) -> bool {
@@ -199,32 +448,105 @@ pub(crate) fn is_safe_custom_speech_file(raw: &str) -> bool {
 
 /// Check that an engine's files are there, without loading anything.
 pub fn probe(s: &Settings) -> Result<String, String> {
-    let dll_ok = || -> Result<String, String> {
-        let dir = crate::storage::effective_transcribe_dir(&s.transcribe_dir);
-        if !dir.join("transcribe.dll").is_file() {
-            return Err("transcribe.dll wasn't found".into());
+    #[cfg(target_os = "macos")]
+    {
+        if s.speech_engine == SpeechChoice::Transcribe {
+            return Err("Parakeet is Windows-only. Choose a macOS speech engine in Settings.".into());
         }
-        if !crate::storage::effective_speech_model(&s.speech_model).is_file() {
-            return Err("the Parakeet model file wasn't found".into());
-        }
-        Ok("Parakeet 0.6B · CPU".into())
-    };
-    let cli_ok = || -> Result<String, String> {
-        if is_safe_custom_whisper_exe(&s.whisper_cli)
-            && is_safe_custom_speech_file(&s.whisper_model)
-            && Path::new(s.whisper_cli.trim()).is_file()
-            && Path::new(s.whisper_model.trim()).is_file()
-        {
-            Ok("whisper.cpp".into())
-        } else {
-            Err("no whisper.cpp program is set".into())
-        }
-    };
-    match s.speech_engine {
-        SpeechChoice::Transcribe => dll_ok(),
-        SpeechChoice::WhisperCli => cli_ok(),
-        SpeechChoice::Auto => dll_ok().or_else(|a| cli_ok().map_err(|b| format!("{a}; {b}"))),
+        let whisper_ok = || -> Result<String, String> {
+            let has_worker = crate::models::find_whisper_pipe_worker().is_some();
+            let managed_model = resolve_macos_whisper_model(s);
+            let cli_exe = if is_safe_custom_whisper_exe(&s.whisper_cli)
+                && Path::new(s.whisper_cli.trim()).is_file()
+            {
+                Some(PathBuf::from(s.whisper_cli.trim()))
+            } else {
+                crate::models::find_whisper_cli(s)
+            };
+            if s.speech_engine == SpeechChoice::WhisperCli
+                && cli_exe.as_ref().is_some_and(|p| p.is_file())
+                && managed_model.is_some()
+            {
+                return Ok("whisper.cpp · Metal".into());
+            }
+            if (has_worker || cli_exe.as_ref().is_some_and(|p| p.is_file()))
+                && managed_model.is_some()
+            {
+                return Ok("whisper.cpp · Metal".into());
+            }
+            if !has_worker && cli_exe.is_none() {
+                return Err("draftr-whisper-worker or whisper.cpp was not found.".into());
+            }
+            Err("Download a Whisper speech model in Settings → Voice & AI.".into())
+        };
+        return match s.speech_engine {
+            SpeechChoice::Transcribe => unreachable!(),
+            SpeechChoice::WhisperCli => whisper_ok(),
+            SpeechChoice::AppleSpeech => {
+                crate::macos_speech::AppleSpeechEngine::probe(&s.speech_language)
+            }
+            SpeechChoice::Qwen3Asr => crate::qwen3_asr::Qwen3AsrEngine::probe(),
+            SpeechChoice::Auto => {
+                let explicit_whisper = is_safe_custom_speech_file(&s.whisper_model)
+                    && Path::new(s.whisper_model.trim()).is_file();
+                try_auto_macos(
+                    explicit_whisper,
+                    whisper_ok,
+                    || crate::macos_speech::AppleSpeechEngine::probe(&s.speech_language),
+                    crate::qwen3_asr::Qwen3AsrEngine::probe,
+                )
+            }
+        };
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dll_ok = || -> Result<String, String> {
+            let dir = crate::storage::effective_transcribe_dir(&s.transcribe_dir);
+            if !dir.join("transcribe.dll").is_file() {
+                return Err("transcribe.dll wasn't found".into());
+            }
+            if !crate::storage::effective_speech_model(&s.speech_model).is_file() {
+                return Err("the Parakeet model file wasn't found".into());
+            }
+            Ok("Parakeet 0.6B · CPU".into())
+        };
+        let cli_ok = || -> Result<String, String> {
+            if is_safe_custom_whisper_exe(&s.whisper_cli)
+                && is_safe_custom_speech_file(&s.whisper_model)
+                && Path::new(s.whisper_cli.trim()).is_file()
+                && Path::new(s.whisper_model.trim()).is_file()
+            {
+                Ok("whisper.cpp".into())
+            } else {
+                Err("no whisper.cpp program is set".into())
+            }
+        };
+        match s.speech_engine {
+            SpeechChoice::Transcribe => dll_ok(),
+            SpeechChoice::WhisperCli => cli_ok(),
+            SpeechChoice::AppleSpeech => Err("Apple SpeechAnalyzer is only available on macOS.".into()),
+            SpeechChoice::Qwen3Asr => Err("Qwen3-ASR 0.6B is only available on macOS.".into()),
+            SpeechChoice::Auto => dll_ok().or_else(|a| cli_ok().map_err(|b| format!("{a}; {b}"))),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_whisper_model(s: &Settings) -> Option<PathBuf> {
+    if !s.whisper_model.is_empty() {
+        let p = PathBuf::from(&s.whisper_model);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let dir = crate::models::speech_models_dir();
+    for entry in crate::models::installed_managed_whisper_models(&dir) {
+        let p = dir.join(entry.filename);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn load_whisper_backend(exe: PathBuf, model: PathBuf, threads: i32, language: String) -> Speech {
@@ -243,42 +565,131 @@ fn load_whisper_backend(exe: PathBuf, model: PathBuf, threads: i32, language: St
 }
 
 pub fn load(s: &Settings) -> Result<Speech, String> {
-    let dll = || {
-        DllEngine::load(
-            &crate::storage::effective_transcribe_dir(&s.transcribe_dir),
-            &crate::storage::effective_speech_model(&s.speech_model),
-            s.speech_threads.clamp(1, 32),
-        )
-            .map(Speech::Dll)
-    };
-    let cli = || {
-        if !is_safe_custom_whisper_exe(&s.whisper_cli)
-            || !is_safe_custom_speech_file(&s.whisper_model)
-        {
-            return Err("no whisper.cpp program and model are set".to_string());
+    #[cfg(target_os = "macos")]
+    {
+        if s.speech_engine == SpeechChoice::Transcribe {
+            return Err("Parakeet is Windows-only. Choose a macOS speech engine in Settings.".into());
         }
-        let exe = PathBuf::from(s.whisper_cli.trim());
-        let model = PathBuf::from(s.whisper_model.trim());
-        if exe.is_file() && model.is_file() {
-            Ok(load_whisper_backend(
-                exe,
-                model,
+        let threads = s.speech_threads.clamp(1, 32);
+        let load_whisper = || -> Result<Speech, String> {
+            let model = resolve_macos_whisper_model(s)
+                .ok_or_else(|| "Download a Whisper speech model in Settings → Voice & AI.".to_owned())?;
+            if let Some(worker_exe) = crate::models::find_whisper_pipe_worker() {
+                return Ok(Speech::PipeWorker(WhisperPipeWorker::start(
+                    worker_exe,
+                    model,
+                    threads,
+                    &s.speech_language,
+                )?));
+            }
+            let cli_exe = if is_safe_custom_whisper_exe(&s.whisper_cli)
+                && Path::new(s.whisper_cli.trim()).is_file()
+            {
+                Some(PathBuf::from(s.whisper_cli.trim()))
+            } else {
+                crate::models::find_whisper_cli(s)
+            };
+            if let Some(exe) = cli_exe {
+                return Ok(load_whisper_backend(
+                    exe,
+                    model,
+                    threads,
+                    crate::storage::normalize_speech_language(&s.speech_language),
+                ));
+            }
+            Err("draftr-whisper-worker or whisper-cli was not found.".into())
+        };
+        return match s.speech_engine {
+            SpeechChoice::Transcribe => unreachable!(),
+            SpeechChoice::WhisperCli => load_whisper(),
+            SpeechChoice::AppleSpeech => {
+                crate::macos_speech::AppleSpeechEngine::spawn(&s.speech_language)
+                    .map(Speech::AppleSpeech)
+            }
+            SpeechChoice::Qwen3Asr => {
+                crate::qwen3_asr::Qwen3AsrEngine::spawn(&s.speech_language).map(Speech::Qwen3Asr)
+            }
+            SpeechChoice::Auto => {
+                let explicit_whisper = is_safe_custom_speech_file(&s.whisper_model)
+                    && Path::new(s.whisper_model.trim()).is_file();
+                try_auto_macos(
+                    explicit_whisper,
+                    load_whisper,
+                    || {
+                        crate::macos_speech::AppleSpeechEngine::spawn(&s.speech_language)
+                            .map(Speech::AppleSpeech)
+                    },
+                    || {
+                        crate::qwen3_asr::Qwen3AsrEngine::spawn(&s.speech_language)
+                            .map(Speech::Qwen3Asr)
+                    },
+                )
+            }
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dll = || {
+            DllEngine::load(
+                &crate::storage::effective_transcribe_dir(&s.transcribe_dir),
+                &crate::storage::effective_speech_model(&s.speech_model),
                 s.speech_threads.clamp(1, 32),
-                crate::storage::normalize_speech_language(&s.speech_language),
-            ))
-        } else {
-            Err("no whisper.cpp program and model are set".to_string())
+            )
+                .map(Speech::Dll)
+        };
+        let cli = || {
+            if !is_safe_custom_whisper_exe(&s.whisper_cli)
+                || !is_safe_custom_speech_file(&s.whisper_model)
+            {
+                return Err("no whisper.cpp program and model are set".to_string());
+            }
+            let exe = PathBuf::from(s.whisper_cli.trim());
+            let model = PathBuf::from(s.whisper_model.trim());
+            if exe.is_file() && model.is_file() {
+                Ok(load_whisper_backend(
+                    exe,
+                    model,
+                    s.speech_threads.clamp(1, 32),
+                    crate::storage::normalize_speech_language(&s.speech_language),
+                ))
+            } else {
+                Err("no whisper.cpp program and model are set".to_string())
+            }
+        };
+        match s.speech_engine {
+            SpeechChoice::Transcribe => dll(),
+            SpeechChoice::WhisperCli => cli(),
+            SpeechChoice::AppleSpeech => Err("Apple SpeechAnalyzer is only available on macOS.".into()),
+            SpeechChoice::Qwen3Asr => Err("Qwen3-ASR 0.6B is only available on macOS.".into()),
+            SpeechChoice::Auto => dll().or_else(|a| cli().map_err(|b| format!("{a}; {b}"))),
         }
-    };
-    match s.speech_engine {
-        SpeechChoice::Transcribe => dll(),
-        SpeechChoice::WhisperCli => cli(),
-        SpeechChoice::Auto => dll().or_else(|a| cli().map_err(|b| format!("{a}; {b}"))),
     }
 }
 
-/// Loads a specific catalog speech model (`PARAKEET_ID` or `whisper:*`) without mutating settings.
+/// Loads a specific catalog speech model (`PARAKEET_ID`, `whisper:*`, or macOS native backends) without mutating settings.
 pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech, String> {
+    if speech_id == crate::models::APPLE_SPEECH_ID {
+        #[cfg(target_os = "macos")]
+        {
+            return crate::macos_speech::AppleSpeechEngine::spawn(&settings.speech_language)
+                .map(Speech::AppleSpeech);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("Apple SpeechAnalyzer is only available on macOS.".into());
+        }
+    }
+    if speech_id == crate::models::QWEN3_ASR_ID {
+        #[cfg(target_os = "macos")]
+        {
+            return crate::qwen3_asr::Qwen3AsrEngine::spawn(&settings.speech_language)
+                .map(Speech::Qwen3Asr);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("Qwen3-ASR 0.6B is only available on macOS.".into());
+        }
+    }
     if speech_id == crate::models::PARAKEET_ID {
         return DllEngine::load(
             &crate::storage::effective_transcribe_dir(&settings.transcribe_dir),
@@ -290,15 +701,24 @@ pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech
     let Some(entry) = crate::models::find_speech_entry(speech_id) else {
         return Err(format!("Unknown speech model: {speech_id}"));
     };
-    let Some(exe) = crate::models::find_whisper_cli(settings) else {
-        return Err("whisper.cpp runtime is not installed.".into());
-    };
     let Some(model) = crate::models::managed_whisper_model_path(entry) else {
         return Err(format!("{} has no managed model file.", entry.name));
     };
     if !model.is_file() {
         return Err(format!("{} is not installed.", entry.name));
     }
+    #[cfg(target_os = "macos")]
+    if let Some(worker_exe) = crate::models::find_whisper_pipe_worker() {
+        return Ok(Speech::PipeWorker(WhisperPipeWorker::start(
+            worker_exe,
+            model,
+            settings.speech_threads.clamp(1, 32),
+            &settings.speech_language,
+        )?));
+    }
+    let Some(exe) = crate::models::find_whisper_cli(settings) else {
+        return Err("whisper.cpp runtime is not installed.".into());
+    };
     Ok(load_whisper_backend(
         exe,
         model,
@@ -1081,7 +1501,7 @@ pub fn build_whisper_server_args(
     language: &str,
 ) -> Vec<String> {
     let eff_lang = effective_whisper_language(model, language);
-    vec![
+    let mut args = vec![
         "-m".into(),
         model.to_string_lossy().into_owned(),
         "--host".into(),
@@ -1098,10 +1518,13 @@ pub fn build_whisper_server_args(
         "1".into(),
         "-nf".into(),
         "-nt".into(),
-        "-ng".into(),
-        "-ac".into(),
-        WHISPER_SERVER_AUDIO_CTX.to_string(),
-    ]
+    ];
+    if !cfg!(target_os = "macos") {
+        args.push("-ng".into());
+    }
+    args.push("-ac".into());
+    args.push(WHISPER_SERVER_AUDIO_CTX.to_string());
+    args
 }
 
 /// Builds an RFC 7578 `multipart/form-data` request body for `whisper-server.exe /inference`.
@@ -1272,6 +1695,8 @@ impl WhisperServerEngine {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("couldn't start whisper-server: {e}"))?;
+        #[cfg(target_os = "macos")]
+        crate::winput::register_child_pid(child.id());
 
         #[cfg(windows)]
         let job = {
@@ -1314,7 +1739,7 @@ impl WhisperServerEngine {
             }
             if let Ok(resp) = agent.get(&health_url).timeout(Duration::from_secs(1)).call() {
                 if resp.status() == 200 {
-                    return Ok(Self {
+                    let srv = Self {
                         server_exe: server_exe.to_path_buf(),
                         model: model.to_path_buf(),
                         threads: threads.clamp(1, 32),
@@ -1324,7 +1749,13 @@ impl WhisperServerEngine {
                         #[cfg(windows)]
                         _job: job,
                         agent,
-                    });
+                    };
+                    #[cfg(target_os = "macos")]
+                    {
+                        let warm = vec![0.0f32; SAMPLE_RATE / 4];
+                        let _ = srv.infer_chunk(&warm, "");
+                    }
+                    return Ok(srv);
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1398,11 +1829,7 @@ impl WhisperServerEngine {
         let is_canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         let prompt = bounded_whisper_prompt(vocab);
         let mut parts = Vec::new();
-        for chunk in split_chunks_max(
-            samples,
-            WHISPER_SERVER_MAX_CHUNK_SAMPLES,
-            WHISPER_SERVER_SEARCH_MIN_SAMPLES,
-        ) {
+        for chunk in split_whisper_server_chunks(samples) {
             if is_canceled() {
                 return Err("Cancelled.".into());
             }
@@ -1442,15 +1869,25 @@ impl WhisperServerEngine {
     }
 
     fn shutdown_child(&mut self) {
+        #[cfg(target_os = "macos")]
+        let pid = self.child.id();
         let _ = self.child.kill();
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => {
+                    #[cfg(target_os = "macos")]
+                    crate::winput::unregister_child_pid(pid);
+                    return;
+                }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                _ => return,
+                _ => {
+                    #[cfg(target_os = "macos")]
+                    crate::winput::unregister_child_pid(pid);
+                    return;
+                }
             }
         }
     }
@@ -1516,6 +1953,379 @@ fn run_cli(
     Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "))
 }
 
+#[allow(dead_code)]
+const PIPE_FRAME_MAGIC: u32 = 0x4452_5731;
+#[allow(dead_code)]
+const PIPE_MAX_VOCAB_BYTES: usize = 4096;
+#[allow(dead_code)]
+const PIPE_IDLE_UNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+#[allow(dead_code)]
+pub(crate) fn should_pipe_idle_unload(
+    in_flight: usize,
+    idle_elapsed: std::time::Duration,
+    timeout: std::time::Duration,
+) -> bool {
+    in_flight == 0 && idle_elapsed >= timeout
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_pipe_whisper_req(
+    w: &mut impl Write,
+    vocab: &str,
+    samples: &[f32],
+) -> io::Result<()> {
+    if samples.len() > MAX_CHUNK_SAMPLES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audio chunk exceeded max sample count",
+        ));
+    }
+    let prompt_bytes = vocab.as_bytes();
+    let bounded_len = prompt_bytes.len().min(PIPE_MAX_VOCAB_BYTES);
+    let mut end = bounded_len;
+    while end > 0 && !vocab.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &prompt_bytes[..end];
+    w.write_all(&PIPE_FRAME_MAGIC.to_le_bytes())?;
+    w.write_all(&(slice.len() as u32).to_le_bytes())?;
+    w.write_all(slice)?;
+    w.write_all(&(samples.len() as u32).to_le_bytes())?;
+    for &s in samples {
+        let clean = if s.is_finite() { s } else { 0.0 };
+        w.write_all(&clean.to_le_bytes())?;
+    }
+    w.flush()
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_pipe_whisper_shutdown(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(&PIPE_FRAME_MAGIC.to_le_bytes())?;
+    w.write_all(&0u32.to_le_bytes())?;
+    w.write_all(&0u32.to_le_bytes())?;
+    w.flush()
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_pipe_whisper_req(
+    r: &mut impl Read,
+) -> io::Result<Option<(String, Vec<f32>)>> {
+    let mut magic_b = [0u8; 4];
+    match r.read_exact(&mut magic_b) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let magic = u32::from_le_bytes(magic_b);
+    if magic != PIPE_FRAME_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid whisper pipe frame magic",
+        ));
+    }
+    let read_u32_le = |reader: &mut dyn Read| -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        reader.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let vocab_len = read_u32_le(r)? as usize;
+    if vocab_len > PIPE_MAX_VOCAB_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "whisper pipe vocab frame too large",
+        ));
+    }
+    let mut vocab_buf = vec![0u8; vocab_len];
+    r.read_exact(&mut vocab_buf)?;
+    let vocab = String::from_utf8(vocab_buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let sample_count = read_u32_le(r)? as usize;
+    if sample_count == 0 {
+        return Ok(None);
+    }
+    if sample_count > MAX_CHUNK_SAMPLES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "whisper pipe sample count exceeded limit",
+        ));
+    }
+    let mut samples = Vec::with_capacity(sample_count);
+    let mut raw = [0u8; 4];
+    for _ in 0..sample_count {
+        r.read_exact(&mut raw)?;
+        let f = f32::from_le_bytes(raw);
+        samples.push(if f.is_finite() { f } else { 0.0 });
+    }
+    Ok(Some((vocab, samples)))
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_pipe_whisper_reply(
+    w: &mut impl Write,
+    res: Result<&str, &str>,
+) -> io::Result<()> {
+    write_status_reply(w, res)
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_pipe_whisper_reply(r: &mut impl Read) -> io::Result<Result<String, String>> {
+    read_status_reply(r)
+}
+
+#[cfg(target_os = "macos")]
+struct PipeChildHandle {
+    child: std::process::Child,
+    stdin: BufWriter<std::process::ChildStdin>,
+    stdout: BufReader<std::process::ChildStdout>,
+    last_used: std::time::Instant,
+}
+
+#[cfg(target_os = "macos")]
+fn terminate_pipe_child(mut handle: PipeChildHandle) {
+    let pid = handle.child.id();
+    let _ = write_pipe_whisper_shutdown(&mut handle.stdin);
+    drop(handle.stdin);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match handle.child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = handle.child.kill();
+                let _ = handle.child.wait();
+                break;
+            }
+        }
+    }
+    crate::winput::unregister_child_pid(pid);
+}
+
+#[cfg(target_os = "macos")]
+struct PipeWorkerInner {
+    exe: PathBuf,
+    model: PathBuf,
+    threads: i32,
+    lang: std::sync::Mutex<String>,
+    child: std::sync::Mutex<Option<PipeChildHandle>>,
+    in_flight: std::sync::atomic::AtomicUsize,
+    shutdown: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl PipeWorkerInner {
+    fn spawn_child(&self) -> Result<PipeChildHandle, String> {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let lang = self.lang.lock().unwrap().clone();
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg("--model")
+            .arg(&self.model)
+            .arg("--threads")
+            .arg(self.threads.to_string())
+            .arg("--lang")
+            .arg(&lang)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not launch draftr-whisper-worker: {e}"))?;
+        let pid = child.id();
+        crate::winput::register_child_pid(pid);
+        let kill_and_unregister = |child: &mut std::process::Child| {
+            let _ = child.kill();
+            let _ = child.wait();
+            crate::winput::unregister_child_pid(pid);
+        };
+        let Some(stdin) = child.stdin.take() else {
+            kill_and_unregister(&mut child);
+            return Err("draftr-whisper-worker stdin unavailable".to_owned());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            kill_and_unregister(&mut child);
+            return Err("draftr-whisper-worker stdout unavailable".to_owned());
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        if let Err(e) = reader.read_line(&mut line) {
+            kill_and_unregister(&mut child);
+            return Err(format!("draftr-whisper-worker failed during Metal init: {e}"));
+        }
+        let trimmed = line.trim();
+        if trimmed != "READY" {
+            kill_and_unregister(&mut child);
+            let detail = trimmed.strip_prefix("ERR ").unwrap_or(trimmed);
+            return Err(if detail.is_empty() {
+                "draftr-whisper-worker exited before becoming ready.".into()
+            } else {
+                format!("draftr-whisper-worker init failed: {detail}")
+            });
+        }
+        Ok(PipeChildHandle {
+            child,
+            stdin: BufWriter::new(stdin),
+            stdout: reader,
+            last_used: std::time::Instant::now(),
+        })
+    }
+
+    fn run_once(&self, samples: &[f32], prompt: &str) -> Result<String, String> {
+        let mut guard = self.child.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(self.spawn_child()?);
+        }
+        let handle = guard.as_mut().unwrap();
+        let res = (|| -> io::Result<Result<String, String>> {
+            write_pipe_whisper_req(&mut handle.stdin, prompt, samples)?;
+            read_pipe_whisper_reply(&mut handle.stdout)
+        })();
+        match res {
+            Ok(inner) => {
+                handle.last_used = std::time::Instant::now();
+                inner
+            }
+            Err(err) => {
+                if let Some(mut dead) = guard.take() {
+                    let pid = dead.child.id();
+                    let _ = dead.child.kill();
+                    let _ = dead.child.wait();
+                    crate::winput::unregister_child_pid(pid);
+                }
+                Err(format!("whisper worker pipe error: {err}"))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub struct WhisperPipeWorker {
+    inner: std::sync::Arc<PipeWorkerInner>,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+impl WhisperPipeWorker {
+    pub fn start(
+        exe: PathBuf,
+        model: PathBuf,
+        threads: i32,
+        language: &str,
+    ) -> Result<Self, String> {
+        let lang = effective_whisper_language(&model, language);
+        let inner = std::sync::Arc::new(PipeWorkerInner {
+            exe,
+            model,
+            threads: threads.clamp(1, 32),
+            lang: std::sync::Mutex::new(lang),
+            child: std::sync::Mutex::new(None),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+        });
+        // Warm immediately on load so first dictation has zero model-load latency.
+        let initial = inner.spawn_child()?;
+        *inner.child.lock().unwrap() = Some(initial);
+
+        let watch_inner = std::sync::Arc::clone(&inner);
+        let watchdog = std::thread::Builder::new()
+            .name("draftr-whisper-idle".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                if watch_inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let idle_handle = {
+                    let mut guard = watch_inner.child.lock().unwrap();
+                    let in_flight = watch_inner
+                        .in_flight
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let expired = guard.as_ref().is_some_and(|h| {
+                        should_pipe_idle_unload(
+                            in_flight,
+                            h.last_used.elapsed(),
+                            PIPE_IDLE_UNLOAD_TIMEOUT,
+                        )
+                    });
+                    if expired {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(handle) = idle_handle {
+                    terminate_pipe_child(handle);
+                }
+            })
+            .ok();
+
+        Ok(Self { inner, watchdog })
+    }
+
+    pub fn set_language(&self, language: &str) {
+        let next = effective_whisper_language(&self.inner.model, language);
+        let mut lang_guard = self.inner.lang.lock().unwrap();
+        if *lang_guard == next {
+            return;
+        }
+        *lang_guard = next;
+        drop(lang_guard);
+        if let Some(handle) = self.inner.child.lock().unwrap().take() {
+            terminate_pipe_child(handle);
+        }
+    }
+
+    pub fn model_label(&self) -> String {
+        self.inner
+            .model
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn run(&self, samples: &[f32], vocab: &str) -> Result<String, String> {
+        struct Flight<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Flight<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.inner
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _flight = Flight(&self.inner.in_flight);
+        let prompt_words = crate::storage::vocab_words(vocab).join(", ");
+        let prompt: String = prompt_words.chars().take(500).collect();
+
+        match self.inner.run_once(samples, &prompt) {
+            Ok(text) => Ok(text),
+            Err(first_err) => {
+                // Retry once by respawning a fresh worker after an unexpected crash.
+                if first_err.starts_with("whisper worker pipe error:") {
+                    self.inner.run_once(samples, &prompt)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WhisperPipeWorker {
+    fn drop(&mut self) {
+        self.inner
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.inner.child.lock().unwrap().take() {
+            terminate_pipe_child(handle);
+        }
+        let _ = self.watchdog.take();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1540,6 +2350,47 @@ mod tests {
         assert_eq!(read_status_reply(&mut cur).unwrap(), Ok(String::new()));
         assert_eq!(read_status_reply(&mut cur).unwrap(), Ok("Hello world".into()));
         assert_eq!(read_status_reply(&mut cur).unwrap(), Err("model missing".into()));
+    }
+
+    #[test]
+    fn try_auto_macos_orders_fallbacks_by_explicit_whisper_preference() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let res = try_auto_macos(
+            false,
+            || {
+                order.borrow_mut().push("whisper");
+                Ok("whisper")
+            },
+            || {
+                order.borrow_mut().push("apple");
+                Err("apple missing".into())
+            },
+            || {
+                order.borrow_mut().push("qwen");
+                Ok("qwen")
+            },
+        );
+        assert_eq!(res.unwrap(), "whisper");
+        assert_eq!(*order.borrow(), vec!["apple", "whisper"]);
+
+        let order2 = std::cell::RefCell::new(Vec::new());
+        let res2 = try_auto_macos(
+            true,
+            || {
+                order2.borrow_mut().push("whisper");
+                Err("whisper missing".into())
+            },
+            || {
+                order2.borrow_mut().push("apple");
+                Err("apple missing".into())
+            },
+            || {
+                order2.borrow_mut().push("qwen");
+                Ok("qwen")
+            },
+        );
+        assert_eq!(res2.unwrap(), "qwen");
+        assert_eq!(*order2.borrow(), vec!["whisper", "apple", "qwen"]);
     }
 
     #[test]
@@ -1586,6 +2437,44 @@ mod tests {
     }
 
     #[test]
+    fn pipe_whisper_framing_round_trips_and_handles_idle_unload() {
+        let mut wire = Vec::new();
+        write_pipe_whisper_req(&mut wire, "Draftr, Parakeet", &[0.125, f32::NAN, -0.25]).unwrap();
+        write_pipe_whisper_shutdown(&mut wire).unwrap();
+
+        let mut cur = Cursor::new(&wire);
+        let (vocab, samples) = read_pipe_whisper_req(&mut cur)
+            .unwrap()
+            .expect("expected request frame");
+        assert_eq!(vocab, "Draftr, Parakeet");
+        assert_eq!(samples, vec![0.125, 0.0, -0.25]);
+        assert_eq!(read_pipe_whisper_req(&mut cur).unwrap(), None);
+
+        let mut replies = Vec::new();
+        write_pipe_whisper_reply(&mut replies, Ok("Hello macOS")).unwrap();
+        write_pipe_whisper_reply(&mut replies, Err("metal error")).unwrap();
+        let mut rcur = Cursor::new(&replies);
+        assert_eq!(read_pipe_whisper_reply(&mut rcur).unwrap(), Ok("Hello macOS".into()));
+        assert_eq!(read_pipe_whisper_reply(&mut rcur).unwrap(), Err("metal error".into()));
+
+        assert!(!should_pipe_idle_unload(
+            1,
+            std::time::Duration::from_secs(300),
+            PIPE_IDLE_UNLOAD_TIMEOUT,
+        ));
+        assert!(!should_pipe_idle_unload(
+            0,
+            std::time::Duration::from_secs(179),
+            PIPE_IDLE_UNLOAD_TIMEOUT,
+        ));
+        assert!(should_pipe_idle_unload(
+            0,
+            std::time::Duration::from_secs(180),
+            PIPE_IDLE_UNLOAD_TIMEOUT,
+        ));
+    }
+
+    #[test]
     fn whisper_cli_args_default_en_greedy_and_dynamic_ac() {
         let turbo = Path::new(r"C:\models\ggml-large-v3-turbo-q5_0.bin");
         let en_model = Path::new(r"C:\models\ggml-small.en-q5_1.bin");
@@ -1623,7 +2512,11 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-bs", "1"]));
         assert!(args.contains(&"-nf".to_string()));
         assert!(args.contains(&"-nt".to_string()));
-        assert!(args.contains(&"-ng".to_string()));
+        if cfg!(target_os = "macos") {
+            assert!(!args.contains(&"-ng".to_string()));
+        } else {
+            assert!(args.contains(&"-ng".to_string()));
+        }
         assert!(args.windows(2).any(|w| w == ["-ac", "512"]));
     }
 
@@ -1661,6 +2554,166 @@ mod tests {
         assert_eq!(total, audio.len());
         for c in chunks {
             assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+        }
+    }
+
+    #[test]
+    fn split_whisper_server_chunks_uses_headroom_to_avoid_mid_word_cut_near_8_5s() {
+        // 15.0 s active speech with an 80 ms stop-consonant dip at 8.12..8.20 s ("wor[k]flows")
+        // and a genuine 240 ms sentence silence at 8.56..8.80 s.
+        let mut audio = vec![0.20f32; 15 * SAMPLE_RATE];
+        let dip_lo = 8 * SAMPLE_RATE + (12 * SAMPLE_RATE) / 100;
+        let dip_hi = 8 * SAMPLE_RATE + (20 * SAMPLE_RATE) / 100;
+        audio[dip_lo..dip_hi].fill(0.004);
+        let pause_lo = 8 * SAMPLE_RATE + (56 * SAMPLE_RATE) / 100;
+        let pause_hi = 8 * SAMPLE_RATE + (80 * SAMPLE_RATE) / 100;
+        audio[pause_lo..pause_hi].fill(0.0);
+
+        let chunks = split_whisper_server_chunks(&audio);
+        assert_eq!(chunks.len(), 2, "expected 2 sentence-aligned chunks, got {}", chunks.len());
+        let cut = chunks[0].len();
+        assert_eq!(cut, 137_840, "Rust/Python parity cut offset for 8.56..8.80 s pause");
+        assert!(
+            !(dip_lo..=dip_hi).contains(&cut),
+            "must not cut inside 80 ms stop-consonant dip [{dip_lo}, {dip_hi}], got {cut}"
+        );
+        assert!(
+            (pause_lo..=pause_hi).contains(&cut),
+            "expected cut inside 8.56..8.80 s sentence silence [{pause_lo}, {pause_hi}], got {cut}"
+        );
+        let mut rejoined = Vec::with_capacity(audio.len());
+        for c in &chunks {
+            assert!(c.len() <= WHISPER_SERVER_HEADROOM_MAX_SAMPLES);
+            rejoined.extend_from_slice(c);
+        }
+        assert_eq!(rejoined, audio);
+
+        // 8.97 s clip with active speech through 8.76 s and only a 60 ms consonant dip at 8.42 s
+        // ("pre[p]are" in 03_messy_speech): must stay 1 single chunk inside 9.6 s headroom.
+        let mut messy = vec![0.20f32; 143_520];
+        let p_dip_lo = 8 * SAMPLE_RATE + (42 * SAMPLE_RATE) / 100;
+        let p_dip_hi = p_dip_lo + (6 * SAMPLE_RATE) / 100;
+        messy[p_dip_lo..p_dip_hi].fill(0.004);
+        messy[8 * SAMPLE_RATE + (76 * SAMPLE_RATE) / 100..].fill(0.0);
+
+        let messy_chunks = split_whisper_server_chunks(&messy);
+        assert_eq!(
+            messy_chunks.len(),
+            1,
+            "8.97 s clip with no pause in [6.0..8.5 s] should stay 1 chunk, got {}",
+            messy_chunks.len()
+        );
+        assert_eq!(messy_chunks[0].len(), messy.len());
+    }
+
+    #[test]
+    fn split_whisper_server_chunks_prefers_earlier_sentence_pause_over_short_orphan_opener() {
+        // Case A: two pauses inside [6.0..8.5 s] separated by 0.42 s (< 1.20 s, e.g. ". Worse, ...").
+        let mut orphan = vec![0.20f32; 16 * SAMPLE_RATE];
+        let p1_lo = 7 * SAMPLE_RATE + (40 * SAMPLE_RATE) / 100;
+        let p1_hi = 7 * SAMPLE_RATE + (66 * SAMPLE_RATE) / 100;
+        let p2_lo = 8 * SAMPLE_RATE + (8 * SAMPLE_RATE) / 100;
+        let p2_hi = 8 * SAMPLE_RATE + (28 * SAMPLE_RATE) / 100;
+        orphan[p1_lo..p1_hi].fill(0.0);
+        orphan[p2_lo..p2_hi].fill(0.0);
+        let chunks_a = split_whisper_server_chunks(&orphan);
+        let cut_a = chunks_a[0].len();
+        assert_eq!(cut_a, 119_200, "Rust/Python parity cut offset for earlier sentence pause");
+        assert!(
+            (p1_lo..=p1_hi).contains(&cut_a),
+            "expected earlier sentence pause [{p1_lo}, {p1_hi}], got {cut_a} (second pause [{p2_lo}, {p2_hi}])"
+        );
+
+        // Case B: continuous speech across [4.84..12.0 s], with a 240 ms clause pause at 4.60..4.84 s.
+        let mut lookback = vec![0.20f32; 16 * SAMPLE_RATE];
+        let lb_lo = 4 * SAMPLE_RATE + (60 * SAMPLE_RATE) / 100;
+        let lb_hi = 4 * SAMPLE_RATE + (84 * SAMPLE_RATE) / 100;
+        lookback[lb_lo..lb_hi].fill(0.0);
+        let chunks_b = split_whisper_server_chunks(&lookback);
+        let cut_b = chunks_b[0].len();
+        assert_eq!(cut_b, 74_400, "Rust/Python parity cut offset for lookback clause pause");
+        assert!(
+            (lb_lo..=lb_hi).contains(&cut_b),
+            "expected lookback clause pause [{lb_lo}, {lb_hi}], got {cut_b}"
+        );
+
+        // Case B2 (6.00 s seam): a 240 ms room-floor pause (0.003 < 0.007) straddling 6.00 s
+        // (5.91..6.15 s) must be caught by Step B2 instead of falling through the Step A / Step B2
+        // boundary into Step B3 and slicing a brief 80 ms stop-consonant dip (0.0) at 7.50..7.58 s.
+        let mut seam = vec![0.20f32; 16 * SAMPLE_RATE];
+        let seam_lo = 5 * SAMPLE_RATE + (91 * SAMPLE_RATE) / 100; // 94_560
+        let seam_hi = 6 * SAMPLE_RATE + (15 * SAMPLE_RATE) / 100; // 98_400
+        seam[seam_lo..seam_hi].fill(0.003);
+        let seam_dip_lo = 7 * SAMPLE_RATE + (50 * SAMPLE_RATE) / 100;
+        let seam_dip_hi = seam_dip_lo + (8 * SAMPLE_RATE) / 100;
+        seam[seam_dip_lo..seam_dip_hi].fill(0.0);
+        let chunks_seam = split_whisper_server_chunks(&seam);
+        let cut_seam = chunks_seam[0].len();
+        assert!(
+            (seam_lo..=seam_hi).contains(&cut_seam),
+            "expected 6.00 s seam pause [{seam_lo}, {seam_hi}], got {cut_seam}"
+        );
+
+        // Case A2 (select_pause_span negative branch): two pauses >= 1.20 s apart (6.20..6.40 s and
+        // 8.00..8.20 s, 1.60 s gap) must select the later pause to keep chunks full.
+        let mut spaced = vec![0.20f32; 16 * SAMPLE_RATE];
+        let s1_lo = 6 * SAMPLE_RATE + (20 * SAMPLE_RATE) / 100;
+        let s1_hi = 6 * SAMPLE_RATE + (40 * SAMPLE_RATE) / 100;
+        let s2_lo = 8 * SAMPLE_RATE;
+        let s2_hi = 8 * SAMPLE_RATE + (20 * SAMPLE_RATE) / 100;
+        spaced[s1_lo..s1_hi].fill(0.0);
+        spaced[s2_lo..s2_hi].fill(0.0);
+        let chunks_spaced = split_whisper_server_chunks(&spaced);
+        let cut_spaced = chunks_spaced[0].len();
+        assert!(
+            (s2_lo..=s2_hi).contains(&cut_spaced),
+            "expected later spaced pause [{s2_lo}, {s2_hi}], got {cut_spaced}"
+        );
+
+        // Case H (headroom boundary): exact 9.6 s (153_600) stays 1 chunk; 9.6 s + 1 (153_601) splits.
+        let exact_headroom = vec![0.20f32; WHISPER_SERVER_HEADROOM_MAX_SAMPLES];
+        assert_eq!(split_whisper_server_chunks(&exact_headroom).len(), 1);
+        let over_headroom = vec![0.20f32; WHISPER_SERVER_HEADROOM_MAX_SAMPLES + 1];
+        let over_chunks = split_whisper_server_chunks(&over_headroom);
+        assert_eq!(over_chunks.len(), 2);
+        for c in &over_chunks {
+            assert!(c.len() <= WHISPER_SERVER_HEADROOM_MAX_SAMPLES);
+        }
+
+        // Case C: unbroken nonstop speech across 0..22 s with a 50 ms valley at 7.20..7.25 s.
+        let mut nonstop = vec![0.20f32; 22 * SAMPLE_RATE];
+        let v_lo = 7 * SAMPLE_RATE + (20 * SAMPLE_RATE) / 100;
+        let v_hi = 7 * SAMPLE_RATE + (25 * SAMPLE_RATE) / 100;
+        nonstop[v_lo..v_hi].fill(0.03);
+        let chunks_c = split_whisper_server_chunks(&nonstop);
+        let cut_c = chunks_c[0].len();
+        assert!(
+            (v_lo..=v_hi).contains(&cut_c),
+            "expected 50 ms valley cut inside [{v_lo}, {v_hi}], got {cut_c}"
+        );
+        for (idx, c) in chunks_c.iter().enumerate() {
+            assert!(c.len() <= WHISPER_SERVER_HEADROOM_MAX_SAMPLES);
+            if idx + 1 < chunks_c.len() {
+                assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+            }
+        }
+        assert_eq!(chunks_c.iter().map(|c| c.len()).sum::<usize>(), nonstop.len());
+
+        // Case D: empty, pure silence (22 s), constant tone (22 s), and non-finite NaN/Inf samples.
+        assert!(split_whisper_server_chunks(&[]).is_empty());
+        for flat in [
+            vec![0.0f32; 22 * SAMPLE_RATE],
+            vec![0.05f32; 22 * SAMPLE_RATE],
+            vec![f32::NAN; 22 * SAMPLE_RATE],
+            vec![f32::INFINITY; 22 * SAMPLE_RATE],
+        ] {
+            let chunks = split_whisper_server_chunks(&flat);
+            assert!(chunks.len() >= 3);
+            assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), flat.len());
+            for c in chunks {
+                assert!(!c.is_empty());
+                assert!(c.len() <= WHISPER_SERVER_MAX_CHUNK_SAMPLES);
+            }
         }
     }
 
@@ -1728,8 +2781,13 @@ mod tests {
         assert!(!is_safe_custom_whisper_exe(r"\\attacker\share\whisper-cli.exe"));
         assert!(!is_safe_custom_whisper_exe("//attacker/share/whisper-cli.exe"));
         assert!(!is_safe_custom_whisper_exe(r"\\.\pipe\evil.exe"));
-        assert!(!is_safe_custom_whisper_exe(r"C:\tools\payload.bat"));
-        assert!(!is_safe_custom_whisper_exe(r"C:\tools\payload.cmd"));
+        #[cfg(windows)]
+        {
+            assert!(!is_safe_custom_whisper_exe(r"C:\tools\payload.bat"));
+            assert!(!is_safe_custom_whisper_exe(r"C:\tools\payload.cmd"));
+        }
+        #[cfg(not(windows))]
+        assert!(is_safe_custom_whisper_exe("/opt/homebrew/bin/whisper-cli"));
         assert!(is_safe_custom_whisper_exe(r"G:\Apps\Draftr\runtime\whisper-cli.exe"));
         assert!(!is_safe_custom_speech_file(r"\\attacker\share\ggml-small.bin"));
         assert!(!is_safe_custom_speech_file(r"\\?\UNC\attacker\share\model.bin"));

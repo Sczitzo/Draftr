@@ -4,9 +4,9 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.24.0] - 2026-12-15
+## [1.24.0] - 2026-12-16
 
-[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates)
+[Windows & macOS downloads and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · **Windows x64:** 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates) · **macOS Apple Silicon (14.2+):** 14.7 MB DMG (`Draftr-v1.24.0-macos-arm64.dmg`)
 
 ### Added
 
@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.23.1] - 2026-12-14
 
-[Windows download and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) · 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates)
+[Windows & macOS downloads and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.23.1) · **Windows x64:** 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates) · **macOS Apple Silicon (14.2+):** 14.7 MB DMG (`Draftr-v1.23.1-macos-arm64.dmg`)
 
 ### Added
 
@@ -39,6 +39,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Persist `pre_prism_lantern_style` across restarts so switching away from **`Prism trip`** reliably restores your previous Lantern visualizer style.
 - Fixed the `480×760` Compact Home live-polishing header overlap so status controls stay crisp and readable at narrow widths.
+
+### Added — macOS Apple Silicon (`arm64`, macOS 14.2+, 2026-12-15)
+
+- Published `Draftr-v1.23.1-macos-arm64.dmg` (**14.7 MB**, Apple Silicon M1/M2/M3/M4) alongside the signed Windows `v1.23.1` assets: pure-Rust desktop app (`Draftr.app`), Metal-accelerated `draftr-whisper-worker`, bundled `draftr-cli` and `draftr mcp`, and optional Apple `SpeechAnalyzer` helper (`draftr-apple-speech` on macOS 26+).
+- Native macOS UX & capture: non-activating borderless `NSPanel` Lantern overlay (floats over fullscreen Spaces, hidden from screen share), Menu Bar / Smart Dock mode (`Cmd+Q` to quit), `CGEventTap` global hotkeys (**Right Option `⌥`** default) + `NSPasteboard` transient/Universal-Clipboard-safe restore, native Cocoa open/save/folder dialogs, and 7-format `AVAssetReader` streaming audio/video file import (`.wav`, `.mp3`, `.m4a`, `.mp4`, `.mov`, `.flac`, `.aac`).
+- Bot-free macOS meeting audio & 8 GB unified-memory safety: native macOS 14.2+ CoreAudio Process Tap system-audio loopback (`AudioHardwareCreateProcessTap`), pause-aware `-ac 512` Whisper chunking, Apple Silicon P-core CPU thread caps (`tools/benchmark/r03-macos-m2.md`), and cross-process `.instance.lock` single-instance detection to prevent duplicate local LLM loads.
 
 ## [1.23.0] - 2026-12-13
 

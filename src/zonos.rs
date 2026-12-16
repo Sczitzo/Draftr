@@ -54,15 +54,23 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
     }
 }
 
-/// `%LOCALAPPDATA%\Draftr\runtimes\zonos3` (or non-empty `DRAFTR_ZONOS_RUNTIME_DIR`).
+/// `%LOCALAPPDATA%\Draftr\runtimes\zonos3` or `~/Library/Application Support/Draftr/runtimes/zonos3`
+/// (or non-empty `DRAFTR_ZONOS_RUNTIME_DIR`).
 pub(crate) fn runtime_dir() -> PathBuf {
     if let Some(custom) = non_empty_env_path("DRAFTR_ZONOS_RUNTIME_DIR") {
         return custom;
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("Draftr").join("runtimes").join("zonos3")
+    #[cfg(target_os = "macos")]
+    {
+        crate::storage::data_dir().join("runtimes").join("zonos3")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("Draftr").join("runtimes").join("zonos3")
+    }
 }
 
 /// `%APPDATA%\Draftr\models\zonos3` (or non-empty `DRAFTR_ZONOS_MODELS_DIR`).

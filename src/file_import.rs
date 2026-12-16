@@ -1,5 +1,6 @@
-//! Local streaming audio/video file decoding (pure-Rust WAV + Windows Media Foundation)
-//! and chunked local transcription without loading multi-hour recordings into memory.
+//! Local streaming audio/video file decoding (pure-Rust WAV + Windows Media Foundation /
+//! macOS `AVAssetReader`) and chunked local transcription without loading multi-hour recordings
+//! into memory.
 
 use crate::audio::StreamResampler;
 use crate::meeting::split_next_quiet_chunk_16k;
@@ -24,6 +25,10 @@ pub fn history_copy(entry: &crate::storage::HistoryEntry, text: &str) -> String 
 }
 
 /// Extensions highlighted in the file picker and drag-and-drop hints.
+#[cfg(target_os = "macos")]
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "mp4", "mov", "flac", "aac"];
+/// Extensions highlighted in the file picker and drag-and-drop hints.
+#[cfg(not(target_os = "macos"))]
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "mp4", "flac", "wma", "aac"];
 
 /// Human-readable comma-separated extension list derived from [`SUPPORTED_EXTENSIONS`].
@@ -414,7 +419,12 @@ fn decode_audio_stream(
                     let _ = reason;
                     return win_mf::decode_mf_stream(path, cancel, on_samples);
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = reason;
+                    return mac_av::decode_av_stream(path, cancel, on_samples);
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
                 return Err(reason);
             }
         }
@@ -423,7 +433,11 @@ fn decode_audio_stream(
     {
         win_mf::decode_mf_stream(path, cancel, on_samples)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        mac_av::decode_av_stream(path, cancel, on_samples)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Err("Only WAV files are supported on this platform.".into())
     }
@@ -572,12 +586,33 @@ pub fn transcribe_file_streaming(
     })
 }
 
+#[cfg(target_os = "macos")]
+pub struct MacosGuiRunloopGuard(());
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosGuiRunloopGuard {
+    fn drop(&mut self) {
+        mac_av::set_gui_runloop_active(false);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn enter_macos_gui_runloop() -> MacosGuiRunloopGuard {
+    mac_av::set_gui_runloop_active(true);
+    MacosGuiRunloopGuard(())
+}
+
 #[cfg(windows)]
 pub fn pick_audio_file_for_owner(owner_hwnd: Option<isize>) -> Option<PathBuf> {
     win_mf::pick_audio_file_sta(owner_hwnd)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn pick_audio_file_for_owner(_owner_hwnd: Option<isize>) -> Option<PathBuf> {
+    mac_av::pick_audio_file()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn pick_audio_file_for_owner(_owner_hwnd: Option<isize>) -> Option<PathBuf> {
     None
 }
@@ -587,7 +622,12 @@ pub fn pick_text_file_for_owner(owner_hwnd: Option<isize>) -> Option<PathBuf> {
     win_mf::pick_text_file_sta(owner_hwnd)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn pick_text_file_for_owner(_owner_hwnd: Option<isize>) -> Option<PathBuf> {
+    mac_av::pick_text_file()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn pick_text_file_for_owner(_owner_hwnd: Option<isize>) -> Option<PathBuf> {
     None
 }
@@ -598,7 +638,13 @@ pub fn pick_audio_file() -> Option<PathBuf> {
     win_mf::pick_audio_file_sta(None)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn pick_audio_file() -> Option<PathBuf> {
+    mac_av::pick_audio_file()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 #[allow(dead_code)]
 pub fn pick_audio_file() -> Option<PathBuf> {
     None
@@ -609,7 +655,12 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
     win_mf::pick_folder_sta(title)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    mac_av::pick_folder(title)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn pick_folder(_title: &str) -> Option<PathBuf> {
     None
 }
@@ -700,7 +751,15 @@ pub fn save_markdown_file_for_owner(
     win_mf::save_markdown_file_sta(suggested_filename, owner_hwnd)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn save_markdown_file_for_owner(
+    suggested_filename: &str,
+    _owner_hwnd: Option<isize>,
+) -> Option<PathBuf> {
+    mac_av::save_markdown_file(suggested_filename)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn save_markdown_file_for_owner(
     _suggested_filename: &str,
     _owner_hwnd: Option<isize>,
@@ -711,12 +770,12 @@ pub fn save_markdown_file_for_owner(
 /// Decode an audio file (e.g. `.mp3` voice preview sample) into 24 kHz mono signed 16-bit LE PCM,
 /// capped at 6 MB so remote preview downloads stay bounded.
 pub(crate) fn decode_audio_to_pcm24k_mono(path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
-    const MAX_PCM_BYTES: usize = 6 * 1024 * 1024;
-    const CAP_SENTINEL: &str = "__draftr_pcm_cap_reached__";
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
+        const MAX_PCM_BYTES: usize = 6 * 1024 * 1024;
+        const CAP_SENTINEL: &str = "__draftr_pcm_cap_reached__";
         let mut pcm = Vec::new();
-        let res = win_mf::decode_mf_stream_at_rate(path, 24_000, cancel, |samples, _, _| {
+        let mut on_samples = |samples: &[f32], _: f32, _: u64| -> Result<(), String> {
             for &s in samples {
                 if pcm.len() + 2 > MAX_PCM_BYTES {
                     return Err(CAP_SENTINEL.to_owned());
@@ -726,7 +785,11 @@ pub(crate) fn decode_audio_to_pcm24k_mono(path: &Path, cancel: &AtomicBool) -> R
                 pcm.extend_from_slice(&sample.to_le_bytes());
             }
             Ok(())
-        });
+        };
+        #[cfg(windows)]
+        let res = win_mf::decode_mf_stream_at_rate(path, 24_000, cancel, &mut on_samples);
+        #[cfg(target_os = "macos")]
+        let res = mac_av::decode_av_stream_at_rate(path, 24_000, cancel, &mut on_samples);
         match res {
             Ok(_) => {}
             Err(e) if e == CAP_SENTINEL => {}
@@ -737,10 +800,10 @@ pub(crate) fn decode_audio_to_pcm24k_mono(path: &Path, cancel: &AtomicBool) -> R
         }
         Ok(pcm)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (path, cancel);
-        Err("Audio preview decoding requires Windows Media Foundation.".into())
+        Err("Audio preview decoding is not supported on this platform.".into())
     }
 }
 
@@ -1338,6 +1401,723 @@ mod win_mf {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mac_av {
+    use super::{
+        decode_frames_to_mono, AtomicBool, MAX_AUDIO_SAMPLE_RATE, MAX_WAV_BATCH_BYTES,
+        MIN_AUDIO_SAMPLE_RATE, Ordering, Path, PathBuf, SampleEncoding, SAMPLE_RATE,
+        SUPPORTED_EXTENSIONS,
+    };
+    use objc2::encode::{Encode, Encoding, RefEncode};
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    const NS_MODAL_RESPONSE_OK: isize = 1;
+    const K_AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6C70_636D; // 'lpcm'
+    const AV_ASSET_READER_STATUS_UNKNOWN: isize = 0;
+    const AV_ASSET_READER_STATUS_READING: isize = 1;
+    const AV_ASSET_READER_STATUS_COMPLETED: isize = 2;
+    const AV_ASSET_READER_STATUS_CANCELLED: isize = 4;
+    const AV_ASSET_REFERENCE_RESTRICTION_FORBID_ALL: usize = 0xFFFF;
+    const MAX_CONTAINER_DURATION_SECS: f64 = 7.0 * 86_400.0;
+
+    const K_CMTIME_FLAGS_VALID: u32 = 1 << 0;
+    // Bit 1 (`1 << 1`) is `kCMTimeFlags_HasBeenRounded`, which is still numeric and valid.
+    const K_CMTIME_FLAGS_POSITIVE_INFINITY: u32 = 1 << 2;
+    const K_CMTIME_FLAGS_NEGATIVE_INFINITY: u32 = 1 << 3;
+    const K_CMTIME_FLAGS_INDEFINITE: u32 = 1 << 4;
+
+    static MAIN_RUNLOOP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    struct OpaqueCMSampleBuffer {
+        _private: [u8; 0],
+    }
+
+    // SAFETY: Matches CoreMedia's `typedef struct opaqueCMSampleBuffer *CMSampleBufferRef;`
+    // ObjC runtime encoding `^{opaqueCMSampleBuffer=}` returned by `copyNextSampleBuffer`.
+    unsafe impl RefEncode for OpaqueCMSampleBuffer {
+        const ENCODING_REF: Encoding =
+            Encoding::Pointer(&Encoding::Struct("opaqueCMSampleBuffer", &[]));
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CMTime {
+        value: i64,
+        timescale: i32,
+        flags: u32,
+        epoch: i64,
+    }
+
+    // SAFETY: Matches `<CoreMedia/CMTime.h>` `CMTime` C layout and `@encode(CMTime) == "{?=qiIq}"`.
+    unsafe impl Encode for CMTime {
+        const ENCODING: Encoding = Encoding::Struct(
+            "?",
+            &[i64::ENCODING, i32::ENCODING, u32::ENCODING, i64::ENCODING],
+        );
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "UniformTypeIdentifiers", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreMedia", kind = "framework")]
+    extern "C" {
+        fn CMTimeGetSeconds(time: CMTime) -> f64;
+        fn CMSampleBufferGetDataBuffer(sbuf: *mut c_void) -> *mut c_void;
+        fn CMSampleBufferGetPresentationTimeStamp(sbuf: *mut c_void) -> CMTime;
+        fn CMSampleBufferInvalidate(sbuf: *mut c_void) -> i32;
+        fn CMBlockBufferGetDataLength(the_buffer: *mut c_void) -> usize;
+        fn CMBlockBufferCopyDataBytes(
+            the_source_buffer: *mut c_void,
+            offset_to_data: usize,
+            data_length: usize,
+            destination: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    extern "C" {
+        static AVURLAssetReferenceRestrictionsKey: *const AnyObject;
+        static AVMediaTypeAudio: *const AnyObject;
+        static AVFormatIDKey: *const AnyObject;
+        static AVSampleRateKey: *const AnyObject;
+        static AVNumberOfChannelsKey: *const AnyObject;
+        static AVLinearPCMBitDepthKey: *const AnyObject;
+        static AVLinearPCMIsBigEndianKey: *const AnyObject;
+        static AVLinearPCMIsFloatKey: *const AnyObject;
+        static AVLinearPCMIsNonInterleaved: *const AnyObject;
+    }
+
+    extern "C" {
+        fn pthread_main_np() -> libc::c_int;
+        static _dispatch_main_q: c_void;
+        fn dispatch_sync_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+    }
+
+    struct CfGuard(*const c_void);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned (+1) CoreFoundation object retained for this guard.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct SampleBufGuard(*mut c_void);
+    impl Drop for SampleBufGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned (+1) `CMSampleBufferRef` from `copyNextSampleBuffer`.
+                unsafe {
+                    let _ = CMSampleBufferInvalidate(self.0);
+                    CFRelease(self.0.cast());
+                }
+            }
+        }
+    }
+
+    struct ReaderCancelGuard(*mut AnyObject);
+    impl Drop for ReaderCancelGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid autoreleased `AVAssetReader` living inside the
+                // enclosing `autoreleasepool`, which outlives this guard in reverse drop order.
+                unsafe {
+                    let status: isize = msg_send![self.0, status];
+                    if status == AV_ASSET_READER_STATUS_READING {
+                        let _: () = msg_send![self.0, cancelReading];
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_gui_runloop_active(active: bool) {
+        MAIN_RUNLOOP_ACTIVE.store(active, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_gui_runloop_active() -> bool {
+        MAIN_RUNLOOP_ACTIVE.load(Ordering::Acquire)
+    }
+
+    fn run_on_main_thread_if_active<F, T>(f: F) -> Option<T>
+    where
+        F: FnOnce() -> T + Send,
+        T: Send,
+    {
+        if !MAIN_RUNLOOP_ACTIVE.load(Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: `pthread_main_np` is a thread-safe Darwin syscall wrapper with no preconditions.
+        if unsafe { pthread_main_np() } != 0 {
+            return Some(autoreleasepool(|_| f()));
+        }
+
+        struct MainCall<F, T> {
+            func: Option<F>,
+            out: Option<std::thread::Result<T>>,
+        }
+
+        unsafe extern "C" fn trampoline<F, T>(ctx: *mut c_void)
+        where
+            F: FnOnce() -> T + Send,
+            T: Send,
+        {
+            // SAFETY: `ctx` points to the caller's live stack `MainCall<F, T>`, which outlives
+            // synchronous `dispatch_sync_f` execution; `catch_unwind` prevents Rust panics from
+            // unwinding across the `extern "C"` boundary.
+            let state = &mut *ctx.cast::<MainCall<F, T>>();
+            if let Some(func) = state.func.take() {
+                let res = catch_unwind(AssertUnwindSafe(|| autoreleasepool(|_| func())));
+                state.out = Some(res);
+            }
+        }
+
+        let mut call = MainCall {
+            func: Some(f),
+            out: None,
+        };
+        // SAFETY: `dispatch_sync_f` blocks until `trampoline` returns, keeping `&mut call` valid
+        // for the full callback duration; `_dispatch_main_q` is GCD's static main queue symbol.
+        unsafe {
+            dispatch_sync_f(
+                std::ptr::addr_of!(_dispatch_main_q),
+                (&mut call as *mut MainCall<F, T>).cast(),
+                trampoline::<F, T>,
+            );
+        }
+        match call.out {
+            Some(Ok(val)) => Some(val),
+            Some(Err(payload)) => resume_unwind(payload),
+            None => None,
+        }
+    }
+
+    unsafe fn ns_string(s: &str) -> *mut AnyObject {
+        let Ok(cstr) = CString::new(s) else {
+            return std::ptr::null_mut();
+        };
+        msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()]
+    }
+
+    unsafe fn ns_string_to_rust(obj: *mut AnyObject) -> Option<String> {
+        if obj.is_null() {
+            return None;
+        }
+        let cptr: *const c_char = msg_send![obj, UTF8String];
+        if cptr.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(cptr).to_string_lossy().into_owned())
+    }
+
+    unsafe fn ns_error_message(err: *mut AnyObject) -> Option<String> {
+        if err.is_null() {
+            return None;
+        }
+        let desc: *mut AnyObject = msg_send![err, localizedDescription];
+        ns_string_to_rust(desc)
+    }
+
+    unsafe fn reader_error_message(reader: *mut AnyObject) -> String {
+        let err: *mut AnyObject = msg_send![reader, error];
+        ns_error_message(err)
+            .map(|msg| format!("Could not decode this audio file ({msg})."))
+            .unwrap_or_else(|| "Could not decode this audio file.".into())
+    }
+
+    unsafe fn uttypes_for_extensions(exts: &[&str]) -> *mut AnyObject {
+        let arr: *mut AnyObject = msg_send![class!(NSMutableArray), arrayWithCapacity: exts.len()];
+        if arr.is_null() {
+            return std::ptr::null_mut();
+        }
+        for ext in exts {
+            let trimmed = ext.trim().trim_start_matches('.');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ns_ext = ns_string(trimmed);
+            if ns_ext.is_null() {
+                continue;
+            }
+            let ut: *mut AnyObject =
+                msg_send![class!(UTType), typeWithFilenameExtension: ns_ext];
+            if ut.is_null() {
+                continue;
+            }
+            // Keep dynamic UTTypes too (`.md`/`.markdown` resolve dynamically on stock macOS
+            // without third-party Markdown apps); deduplicate identical UTTypes before adding.
+            let already: Bool = msg_send![arr, containsObject: ut];
+            if !already.as_bool() {
+                let _: () = msg_send![arr, addObject: ut];
+            }
+        }
+        arr
+    }
+
+    #[cfg(test)]
+    pub(super) fn uttype_identifiers_for_extensions(exts: &[&str]) -> Vec<String> {
+        autoreleasepool(|_| unsafe {
+            let arr = uttypes_for_extensions(exts);
+            if arr.is_null() {
+                return Vec::new();
+            }
+            let count: usize = msg_send![arr, count];
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let ut: *mut AnyObject = msg_send![arr, objectAtIndex: i];
+                if ut.is_null() {
+                    continue;
+                }
+                let id: *mut AnyObject = msg_send![ut, identifier];
+                if let Some(s) = ns_string_to_rust(id) {
+                    out.push(s);
+                }
+            }
+            out
+        })
+    }
+
+    unsafe fn panel_selected_path(panel: *mut AnyObject) -> Option<PathBuf> {
+        let url: *mut AnyObject = msg_send![panel, URL];
+        if url.is_null() {
+            return None;
+        }
+        let is_file: Bool = msg_send![url, isFileURL];
+        if !is_file.as_bool() {
+            return None;
+        }
+        let fs_rep: *const c_char = msg_send![url, fileSystemRepresentation];
+        if fs_rep.is_null() {
+            return None;
+        }
+        let bytes = CStr::from_ptr(fs_rep).to_bytes();
+        (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+
+    fn show_open_panel(
+        title: &str,
+        choose_files: bool,
+        choose_dirs: bool,
+        extensions: &'static [&'static str],
+    ) -> Option<PathBuf> {
+        let title_owned = title.to_owned();
+        run_on_main_thread_if_active(move || {
+            // SAFETY: Executed on the active Cocoa main thread inside an `autoreleasepool`;
+            // all ObjC objects are +0 autoreleased and validated non-null before messaging.
+            unsafe {
+                let panel: *mut AnyObject = msg_send![class!(NSOpenPanel), openPanel];
+                if panel.is_null() {
+                    return None;
+                }
+                let ns_title = ns_string(&title_owned);
+                if !ns_title.is_null() {
+                    let _: () = msg_send![panel, setTitle: ns_title];
+                    let _: () = msg_send![panel, setMessage: ns_title];
+                }
+                let _: () = msg_send![panel, setCanChooseFiles: Bool::new(choose_files)];
+                let _: () = msg_send![panel, setCanChooseDirectories: Bool::new(choose_dirs)];
+                let _: () = msg_send![panel, setCanCreateDirectories: Bool::new(choose_dirs)];
+                let _: () = msg_send![panel, setAllowsMultipleSelection: Bool::NO];
+                let _: () = msg_send![panel, setResolvesAliases: Bool::YES];
+                if !extensions.is_empty() {
+                    let types = uttypes_for_extensions(extensions);
+                    if !types.is_null() {
+                        let count: usize = msg_send![types, count];
+                        if count > 0 {
+                            let _: () = msg_send![panel, setAllowedContentTypes: types];
+                        }
+                    }
+                }
+                crate::macos::activate_app();
+                let resp: isize = msg_send![panel, runModal];
+                if resp == NS_MODAL_RESPONSE_OK {
+                    panel_selected_path(panel)
+                } else {
+                    None
+                }
+            }
+        })
+        .flatten()
+    }
+
+    pub(super) fn pick_audio_file() -> Option<PathBuf> {
+        show_open_panel(
+            "Open audio or video file to transcribe",
+            true,
+            false,
+            SUPPORTED_EXTENSIONS,
+        )
+    }
+
+    pub(super) fn pick_text_file() -> Option<PathBuf> {
+        show_open_panel(
+            "Select Toolbox Markdown or Text File",
+            true,
+            false,
+            &["md", "markdown", "txt"],
+        )
+    }
+
+    pub(super) fn pick_folder(title: &str) -> Option<PathBuf> {
+        show_open_panel(title, false, true, &[])
+    }
+
+    pub(super) fn save_markdown_file(suggested_filename: &str) -> Option<PathBuf> {
+        let suggested = suggested_filename.to_owned();
+        run_on_main_thread_if_active(move || {
+            // SAFETY: Executed on the active Cocoa main thread inside an `autoreleasepool`;
+            // all ObjC objects are +0 autoreleased and validated non-null before messaging.
+            unsafe {
+                let panel: *mut AnyObject = msg_send![class!(NSSavePanel), savePanel];
+                if panel.is_null() {
+                    return None;
+                }
+                let ns_title = ns_string("Export Scratchpad note as Markdown");
+                if !ns_title.is_null() {
+                    let _: () = msg_send![panel, setTitle: ns_title];
+                    let _: () = msg_send![panel, setMessage: ns_title];
+                }
+                let ns_name = ns_string(&suggested);
+                if !ns_name.is_null() {
+                    let _: () = msg_send![panel, setNameFieldStringValue: ns_name];
+                }
+                let _: () = msg_send![panel, setCanCreateDirectories: Bool::YES];
+                let types = uttypes_for_extensions(&["md"]);
+                if !types.is_null() {
+                    let count: usize = msg_send![types, count];
+                    if count > 0 {
+                        let _: () = msg_send![panel, setAllowedContentTypes: types];
+                    }
+                }
+                crate::macos::activate_app();
+                let resp: isize = msg_send![panel, runModal];
+                if resp == NS_MODAL_RESPONSE_OK {
+                    panel_selected_path(panel)
+                } else {
+                    None
+                }
+            }
+        })
+        .flatten()
+    }
+
+    fn cmtime_valid_seconds(t: CMTime) -> Option<f64> {
+        let invalid_bits = K_CMTIME_FLAGS_POSITIVE_INFINITY
+            | K_CMTIME_FLAGS_NEGATIVE_INFINITY
+            | K_CMTIME_FLAGS_INDEFINITE;
+        if (t.flags & K_CMTIME_FLAGS_VALID) == 0 || (t.flags & invalid_bits) != 0 || t.timescale <= 0
+        {
+            return None;
+        }
+        let secs = unsafe { CMTimeGetSeconds(t) };
+        (secs.is_finite() && secs >= 0.0).then_some(secs)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cmtime_valid_seconds_for_test(
+        value: i64,
+        timescale: i32,
+        flags: u32,
+    ) -> Option<f64> {
+        cmtime_valid_seconds(CMTime {
+            value,
+            timescale,
+            flags,
+            epoch: 0,
+        })
+    }
+
+    pub(super) fn decode_av_stream(
+        path: &Path,
+        cancel: &AtomicBool,
+        on_samples: impl FnMut(&[f32], f32, u64) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        decode_av_stream_at_rate(path, SAMPLE_RATE as u32, cancel, on_samples)
+    }
+
+    pub(super) fn decode_av_stream_at_rate(
+        path: &Path,
+        target_rate: u32,
+        cancel: &AtomicBool,
+        mut on_samples: impl FnMut(&[f32], f32, u64) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled.".into());
+        }
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("Could not open audio file: {e}"))?;
+        if !meta.is_file() {
+            return Err("Audio path is not a regular file.".into());
+        }
+        let path_bytes = path.as_os_str().as_bytes();
+        if path_bytes.is_empty() || path_bytes.contains(&0) {
+            return Err("Invalid audio file path.".into());
+        }
+        let target_rate = target_rate.clamp(MIN_AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLE_RATE);
+
+        // SAFETY: All +1 CoreFoundation/CoreMedia handles (`cf_url`, `sbuf`) are wrapped in RAII
+        // guards (`CfGuard`, `SampleBufGuard`), all +0 autoreleased ObjC objects live inside the
+        // outer/inner `autoreleasepool`s, and every AVFoundation precondition (`hasProtectedContent`,
+        // `isReadable`, audio `mediaType`, non-null linear-PCM settings, `status == Unknown`,
+        // `canAddOutput:`) is checked before invoking methods that document ObjC exceptions.
+        autoreleasepool(|_| unsafe {
+            let cf_url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                path_bytes.as_ptr(),
+                path_bytes.len() as isize,
+                0,
+            );
+            if cf_url.is_null() {
+                return Err("Could not build file URL for audio asset.".into());
+            }
+            let _url_guard = CfGuard(cf_url);
+
+            if AVURLAssetReferenceRestrictionsKey.is_null() {
+                return Err("Could not load AVFoundation asset restriction key.".into());
+            }
+            let restrict_val: *mut AnyObject = msg_send![
+                class!(NSNumber),
+                numberWithUnsignedInteger: AV_ASSET_REFERENCE_RESTRICTION_FORBID_ALL
+            ];
+            if restrict_val.is_null() {
+                return Err("Could not allocate AVFoundation asset restriction value.".into());
+            }
+            let asset_keys = [AVURLAssetReferenceRestrictionsKey];
+            let asset_vals = [restrict_val.cast_const()];
+            let asset_opts: *mut AnyObject = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObjects: asset_vals.as_ptr(),
+                forKeys: asset_keys.as_ptr(),
+                count: asset_keys.len()
+            ];
+            if asset_opts.is_null() {
+                return Err("Could not allocate AVFoundation asset options.".into());
+            }
+
+            let asset: *mut AnyObject = msg_send![
+                class!(AVURLAsset),
+                URLAssetWithURL: cf_url.cast::<AnyObject>(),
+                options: asset_opts
+            ];
+            if asset.is_null() {
+                return Err("Could not open audio file with AVFoundation.".into());
+            }
+            let has_drm: Bool = msg_send![asset, hasProtectedContent];
+            if has_drm.as_bool() {
+                return Err("This audio file is DRM-protected and cannot be imported.".into());
+            }
+            let readable: Bool = msg_send![asset, isReadable];
+            if !readable.as_bool() {
+                return Err("Could not decode this audio file.".into());
+            }
+
+            let tracks: *mut AnyObject = msg_send![asset, tracksWithMediaType: AVMediaTypeAudio];
+            let track_count: usize = if tracks.is_null() {
+                0
+            } else {
+                msg_send![tracks, count]
+            };
+            if track_count == 0 {
+                return Err("No audio track found in this file.".into());
+            }
+            let track: *mut AnyObject = msg_send![tracks, objectAtIndex: 0usize];
+            if track.is_null() {
+                return Err("No readable audio track found in this file.".into());
+            }
+            let track_media_type: *mut AnyObject = msg_send![track, mediaType];
+            let is_audio_track: Bool = if track_media_type.is_null() || AVMediaTypeAudio.is_null() {
+                Bool::NO
+            } else {
+                msg_send![track_media_type, isEqualToString: AVMediaTypeAudio]
+            };
+            if !is_audio_track.as_bool() {
+                return Err("No readable audio track found in this file.".into());
+            }
+
+            let duration_cm: CMTime = msg_send![asset, duration];
+            let duration_f64 =
+                cmtime_valid_seconds(duration_cm).filter(|&s| s > 0.0 && s <= MAX_CONTAINER_DURATION_SECS);
+            let duration_secs_est = duration_f64.map(|s| s.floor() as u64).unwrap_or(0);
+
+            let mut ns_err: *mut AnyObject = std::ptr::null_mut();
+            let reader: *mut AnyObject = msg_send![
+                class!(AVAssetReader),
+                assetReaderWithAsset: asset,
+                error: &mut ns_err
+            ];
+            if reader.is_null() {
+                return Err(ns_error_message(ns_err)
+                    .map(|m| format!("Could not initialize audio reader ({m})."))
+                    .unwrap_or_else(|| "Could not initialize audio reader.".into()));
+            }
+            let _reader_guard = ReaderCancelGuard(reader);
+
+            let v_fmt: *mut AnyObject =
+                msg_send![class!(NSNumber), numberWithUnsignedInt: K_AUDIO_FORMAT_LINEAR_PCM];
+            let v_rate: *mut AnyObject =
+                msg_send![class!(NSNumber), numberWithDouble: f64::from(target_rate)];
+            let v_ch: *mut AnyObject = msg_send![class!(NSNumber), numberWithInt: 1i32];
+            let v_bits: *mut AnyObject = msg_send![class!(NSNumber), numberWithInt: 32i32];
+            let v_yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+            let v_no: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::NO];
+            let keys = [
+                AVFormatIDKey,
+                AVSampleRateKey,
+                AVNumberOfChannelsKey,
+                AVLinearPCMBitDepthKey,
+                AVLinearPCMIsFloatKey,
+                AVLinearPCMIsBigEndianKey,
+                AVLinearPCMIsNonInterleaved,
+            ];
+            let vals = [
+                v_fmt.cast_const(),
+                v_rate.cast_const(),
+                v_ch.cast_const(),
+                v_bits.cast_const(),
+                v_yes.cast_const(),
+                v_no.cast_const(),
+                v_no.cast_const(),
+            ];
+            if keys.iter().any(|p| p.is_null()) || vals.iter().any(|p| p.is_null()) {
+                return Err("Could not build AVFoundation audio output settings.".into());
+            }
+            let settings: *mut AnyObject = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObjects: vals.as_ptr(),
+                forKeys: keys.as_ptr(),
+                count: keys.len()
+            ];
+            if settings.is_null() {
+                return Err("Could not allocate AVFoundation output settings.".into());
+            }
+
+            let output: *mut AnyObject = msg_send![
+                class!(AVAssetReaderTrackOutput),
+                assetReaderTrackOutputWithTrack: track,
+                outputSettings: settings
+            ];
+            if output.is_null() {
+                return Err("Could not create AVFoundation audio track output.".into());
+            }
+            let _: () = msg_send![output, setAlwaysCopiesSampleData: Bool::NO];
+
+            let status0: isize = msg_send![reader, status];
+            let can_add: Bool = msg_send![reader, canAddOutput: output];
+            if status0 != AV_ASSET_READER_STATUS_UNKNOWN || !can_add.as_bool() {
+                return Err("AVFoundation could not attach audio track reader output.".into());
+            }
+            let _: () = msg_send![reader, addOutput: output];
+
+            let started: Bool = msg_send![reader, startReading];
+            if !started.as_bool() {
+                return Err(reader_error_message(reader));
+            }
+
+            let batch_cap = (MAX_WAV_BATCH_BYTES / 4) * 4;
+            let mut raw = vec![0u8; batch_cap];
+            let mut mono = Vec::with_capacity(batch_cap / 4);
+            let mut total_samples_out = 0u64;
+
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Cancelled.".into());
+                }
+                if !autoreleasepool(|_| -> Result<bool, String> {
+                    let sbuf: *mut OpaqueCMSampleBuffer = msg_send![output, copyNextSampleBuffer];
+                    if sbuf.is_null() {
+                        return Ok(false);
+                    }
+                    let sbuf_raw = sbuf.cast::<c_void>();
+                    let _sbuf_guard = SampleBufGuard(sbuf_raw);
+                    let progress = match duration_f64 {
+                        Some(dur) => cmtime_valid_seconds(CMSampleBufferGetPresentationTimeStamp(sbuf_raw))
+                            .map(|pts| (pts / dur).clamp(0.0, 1.0) as f32)
+                            .unwrap_or(0.0),
+                        None => 0.0,
+                    };
+                    let block = CMSampleBufferGetDataBuffer(sbuf_raw);
+                    if !block.is_null() {
+                        let total_bytes = CMBlockBufferGetDataLength(block);
+                        let usable_total = (total_bytes / 4) * 4;
+                        let mut offset = 0usize;
+                        while offset < usable_total {
+                            if cancel.load(Ordering::Acquire) {
+                                return Err("Cancelled.".into());
+                            }
+                            let take = (usable_total - offset).min(batch_cap);
+                            let os_status = CMBlockBufferCopyDataBytes(
+                                block,
+                                offset,
+                                take,
+                                raw.as_mut_ptr().cast(),
+                            );
+                            if os_status != 0 {
+                                return Err(format!(
+                                    "Could not read decoded audio samples (OSStatus {os_status})."
+                                ));
+                            }
+                            decode_frames_to_mono(
+                                &raw[..take],
+                                SampleEncoding::Float32,
+                                1,
+                                4,
+                                &mut mono,
+                            );
+                            if !mono.is_empty() {
+                                total_samples_out += mono.len() as u64;
+                                let dur_secs =
+                                    duration_secs_est.max(total_samples_out / target_rate as u64);
+                                on_samples(&mono, progress, dur_secs)?;
+                            }
+                            offset += take;
+                        }
+                    }
+                    Ok(true)
+                })? {
+                    break;
+                }
+            }
+
+            let final_status: isize = msg_send![reader, status];
+            if final_status == AV_ASSET_READER_STATUS_COMPLETED {
+                Ok(total_samples_out / target_rate as u64)
+            } else if final_status == AV_ASSET_READER_STATUS_CANCELLED
+                || cancel.load(Ordering::Acquire)
+            {
+                Err("Cancelled.".into())
+            } else {
+                Err(reader_error_message(reader))
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,6 +2181,8 @@ mod tests {
         assert!(is_supported_audio_path(Path::new("call.m4a")));
         assert!(is_supported_audio_path(Path::new("video.Mp4")));
         assert!(is_supported_audio_path(Path::new("song.flac")));
+        #[cfg(target_os = "macos")]
+        assert!(is_supported_audio_path(Path::new("screen.MOV")));
         assert!(!is_supported_audio_path(Path::new("notes.txt")));
     }
 
@@ -1770,8 +2552,17 @@ mod tests {
         assert_eq!(format_duration_brief(900), "15m 00s");
         assert_eq!(format_duration_brief(3912), "1h 05m 12s");
         assert_eq!(format_duration_brief(3600), "1h 00m");
-        assert!(supported_extensions_display().contains(".wma, .aac"));
-        assert!(supported_extensions_glob().contains("*.wma;*.aac"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(supported_extensions_display().contains(".mov, .flac, .aac"));
+            assert!(!supported_extensions_display().contains(".wma"));
+            assert!(supported_extensions_glob().contains("*.mov;*.flac;*.aac"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(supported_extensions_display().contains(".wma, .aac"));
+            assert!(supported_extensions_glob().contains("*.wma;*.aac"));
+        }
     }
 
     #[test]
@@ -1862,5 +2653,202 @@ mod tests {
         assert_eq!(sanitize_markdown_filename("lpt9.txt"), "_lpt9.txt.md");
         assert_eq!(sanitize_markdown_filename("Release Notes.MD"), "Release Notes.md");
         assert_eq!(sanitize_markdown_filename("safe\u{202E}fdp.exe\u{0085}ok"), "safe fdp.exe ok.md");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_av_asset_reader_streams_m4a_mp4_mov_flac_aac_ulaw_wav_and_pcm24k() {
+        let pid = std::process::id();
+        let src_wav = std::env::temp_dir().join(format!("draftr_av_src_{pid}.wav"));
+        let _g_src = TempFileGuard(src_wav.clone());
+        // 1-second stereo 48 kHz 440 Hz sine wave.
+        let mut pcm = Vec::with_capacity(48_000 * 4);
+        for i in 0..48_000 {
+            let v = ((i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin() * 0.4 * 32767.0) as i16;
+            pcm.extend_from_slice(&v.to_le_bytes());
+            pcm.extend_from_slice(&(v / 2).to_le_bytes());
+        }
+        write_wav_bytes(&src_wav, 1, 2, 48_000, 16, None, &pcm);
+
+        let run_afconvert = |fmt: &str, data_fmt: &str, out: &Path| {
+            let status = std::process::Command::new("/usr/bin/afconvert")
+                .args(["-f", fmt, "-d", data_fmt])
+                .arg(&src_wav)
+                .arg(out)
+                .status()
+                .expect("spawn /usr/bin/afconvert");
+            assert!(status.success(), "afconvert failed for {} ({fmt}/{data_fmt})", out.display());
+        };
+
+        let m4a = std::env::temp_dir().join(format!("draftr_av_{pid}.m4a"));
+        let mp4 = std::env::temp_dir().join(format!("draftr_av_{pid}.mp4"));
+        let mov = std::env::temp_dir().join(format!("draftr_av_{pid}.mov"));
+        let flac = std::env::temp_dir().join(format!("draftr_av_{pid}.flac"));
+        let aac = std::env::temp_dir().join(format!("draftr_av_{pid}.aac"));
+        let ulaw = std::env::temp_dir().join(format!("draftr_av_ulaw_{pid}.wav"));
+        let _guards = [
+            TempFileGuard(m4a.clone()),
+            TempFileGuard(mp4.clone()),
+            TempFileGuard(mov.clone()),
+            TempFileGuard(flac.clone()),
+            TempFileGuard(aac.clone()),
+            TempFileGuard(ulaw.clone()),
+        ];
+
+        run_afconvert("m4af", "aac", &m4a);
+        run_afconvert("mp4f", "aac", &mp4);
+        std::fs::copy(&mp4, &mov).unwrap();
+        run_afconvert("flac", "flac", &flac);
+        run_afconvert("adts", "aac", &aac);
+        run_afconvert("WAVE", "ulaw", &ulaw);
+
+        let cancel = AtomicBool::new(false);
+        for fixture in [&m4a, &mp4, &mov, &flac, &aac, &ulaw] {
+            let outcome = transcribe_file_streaming(
+                fixture,
+                &cancel,
+                |chunk| {
+                    assert!(
+                        peak_window_rms(chunk) > 0.05,
+                        "expected audible signal from {}, got peak={}",
+                        fixture.display(),
+                        peak_window_rms(chunk)
+                    );
+                    Ok("Decoded ok.".into())
+                },
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("failed decoding {}: {e}", fixture.display()));
+            assert_eq!(outcome.text, "Decoded ok.", "for {}", fixture.display());
+            assert!(!outcome.partial, "for {}", fixture.display());
+            assert!(!outcome.cancelled, "for {}", fixture.display());
+            assert!(outcome.duration_secs >= 1, "for {}", fixture.display());
+        }
+
+        // 24 kHz mono PCM preview helper used by ElevenLabs voice preview.
+        let pcm24 = decode_audio_to_pcm24k_mono(&m4a, &cancel).expect("24kHz PCM decode");
+        assert!(pcm24.len() >= 40_000, "expected ~48,000 bytes (1s @ 24kHz i16), got {}", pcm24.len());
+        let max_sample = pcm24
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(max_sample > 2_000, "expected audible 24kHz PCM, max={max_sample}");
+
+        // Unhappy paths: corrupt media, directory, and missing file must return Err cleanly.
+        let corrupt = std::env::temp_dir().join(format!("draftr_av_corrupt_{pid}.m4a"));
+        let _g_corrupt = TempFileGuard(corrupt.clone());
+        std::fs::write(&corrupt, b"NOT_A_VALID_MEDIA_FILE_12345").unwrap();
+        assert!(decode_audio_stream(&corrupt, &cancel, |_, _, _| Ok(())).is_err());
+        assert!(decode_audio_stream(&std::env::temp_dir(), &cancel, |_, _, _| Ok(())).is_err());
+        let missing = std::env::temp_dir().join(format!("draftr_av_missing_{pid}.m4a"));
+        assert!(decode_audio_stream(&missing, &cancel, |_, _, _| Ok(())).is_err());
+
+        // Mid-stream cancellation on a 3-second encoded M4A must stop cleanly and report cancelled.
+        let src_3s = std::env::temp_dir().join(format!("draftr_av_src3s_{pid}.wav"));
+        let m4a_3s = std::env::temp_dir().join(format!("draftr_av_3s_{pid}.m4a"));
+        let _g3s = [TempFileGuard(src_3s.clone()), TempFileGuard(m4a_3s.clone())];
+        let mut pcm3 = Vec::with_capacity(48_000 * 3 * 2);
+        for i in 0..(48_000 * 3) {
+            let v = ((i as f32 * 0.06).sin() * 0.35 * 32767.0) as i16;
+            pcm3.extend_from_slice(&v.to_le_bytes());
+        }
+        write_wav_bytes(&src_3s, 1, 1, 48_000, 16, None, &pcm3);
+        let status = std::process::Command::new("/usr/bin/afconvert")
+            .args(["-f", "m4af", "-d", "aac"])
+            .arg(&src_3s)
+            .arg(&m4a_3s)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let cancel_mid = AtomicBool::new(false);
+        let err = decode_audio_stream(&m4a_3s, &cancel_mid, |_s, _, _| {
+            cancel_mid.store(true, Ordering::Release);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err, "Cancelled.");
+
+        let cancel_stream = AtomicBool::new(true);
+        let out_cancelled =
+            transcribe_file_streaming(&m4a_3s, &cancel_stream, |_| Ok("x".into()), |_| {}).unwrap();
+        assert!(out_cancelled.cancelled);
+        assert!(out_cancelled.text.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cmtime_flags_accept_rounded_and_reject_implied_values() {
+        let valid = 1u32 << 0;
+        let has_been_rounded = 1u32 << 1;
+        let pos_inf = 1u32 << 2;
+        let neg_inf = 1u32 << 3;
+        let indefinite = 1u32 << 4;
+
+        let rounded =
+            mac_av::cmtime_valid_seconds_for_test(1500, 1000, valid | has_been_rounded);
+        assert_eq!(
+            rounded,
+            Some(1.5),
+            "kCMTimeFlags_HasBeenRounded (1<<1) must remain valid"
+        );
+        assert_eq!(mac_av::cmtime_valid_seconds_for_test(1500, 1000, valid), Some(1.5));
+        assert_eq!(mac_av::cmtime_valid_seconds_for_test(1500, 1000, 0), None);
+        assert_eq!(mac_av::cmtime_valid_seconds_for_test(1500, 1000, valid | pos_inf), None);
+        assert_eq!(mac_av::cmtime_valid_seconds_for_test(1500, 1000, valid | neg_inf), None);
+        assert_eq!(mac_av::cmtime_valid_seconds_for_test(1500, 1000, valid | indefinite), None);
+        assert_eq!(mac_av::cmtime_valid_seconds_for_test(-100, 1000, valid), None);
+        assert_eq!(mac_av::cmtime_valid_seconds_for_test(100, 0, valid), None);
+        assert_eq!(mac_av::cmtime_valid_seconds_for_test(100, -1000, valid), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_panel_uttypes_and_headless_nonblocking_guard() {
+        let audio_utis = mac_av::uttype_identifiers_for_extensions(SUPPORTED_EXTENSIONS);
+        assert_eq!(audio_utis.len(), SUPPORTED_EXTENSIONS.len(), "UTIs={audio_utis:?}");
+        assert!(audio_utis.iter().any(|u| u == "public.mp3"), "UTIs={audio_utis:?}");
+        assert!(audio_utis.iter().any(|u| u == "com.apple.m4a-audio"), "UTIs={audio_utis:?}");
+        assert!(audio_utis.iter().any(|u| u == "com.apple.quicktime-movie"), "UTIs={audio_utis:?}");
+        assert!(audio_utis.iter().any(|u| u == "org.xiph.flac"), "UTIs={audio_utis:?}");
+
+        // Dynamic UTTypes (such as `.md` on stock macOS without third-party Markdown apps, or an
+        // unregistered extension) must be preserved so open/save panels never grey out `.md` files.
+        let dyn_utis = mac_av::uttype_identifiers_for_extensions(&[
+            "unknown_ext_xyz999",
+            "unknown_ext_xyz999",
+        ]);
+        assert_eq!(dyn_utis.len(), 1, "duplicate UTTypes must deduplicate: {dyn_utis:?}");
+        assert!(dyn_utis[0].starts_with("dyn."), "expected dynamic UTI, got {dyn_utis:?}");
+
+        let text_utis = mac_av::uttype_identifiers_for_extensions(&["md", "markdown", "txt"]);
+        let unique_text: std::collections::HashSet<&str> =
+            text_utis.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique_text.len(),
+            text_utis.len(),
+            "text UTIs must be deduplicated: {text_utis:?}"
+        );
+        assert!(text_utis.len() >= 2, "text UTIs={text_utis:?}");
+        assert!(text_utis.iter().any(|u| u == "public.plain-text"), "text UTIs={text_utis:?}");
+
+        let md_utis = mac_av::uttype_identifiers_for_extensions(&["md"]);
+        assert_eq!(md_utis.len(), 1, "md must always resolve to a UTType: {md_utis:?}");
+
+        // Without an active GUI Cocoa runloop (cargo test worker threads), all pickers must return
+        // None immediately instead of deadlocking _dispatch_main_q or calling AppKit off-main-thread.
+        assert!(!mac_av::is_gui_runloop_active());
+        assert!(pick_audio_file_for_owner(None).is_none());
+        assert!(pick_text_file_for_owner(None).is_none());
+        assert!(pick_folder("Pick folder").is_none());
+        assert!(save_markdown_file_for_owner("note.md", None).is_none());
+
+        // Scoped RAII guard sets the active flag on entry and clears it reliably on drop.
+        {
+            let _guard = enter_macos_gui_runloop();
+            assert!(mac_av::is_gui_runloop_active());
+        }
+        assert!(!mac_av::is_gui_runloop_active());
     }
 }

@@ -106,6 +106,32 @@ pub(crate) const LOCAL_LLM_CATALOG: &[LocalLlmCatalogEntry] = &[
         disable_thinking: false,
         note: "Higher-capacity 7B model for complex rewrites and long meeting transcripts.",
     },
+    LocalLlmCatalogEntry {
+        id: "qwen3.5-2b",
+        name: "Qwen 3.5 2B (Q4_K_M)",
+        filename: "Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+        tier: "Fast · ~1.9 GB VRAM",
+        disk_mb: 1396,
+        est_vram_mb: 1900,
+        download_url: "https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/7d26695454df6de5fbcce2e58681e62dae06ce43/Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+        sha256: "57a1085840f497d764a7fc5d346922dbde961efb54cc792ea81d694fd846a1d8",
+        license: "Apache-2.0",
+        disable_thinking: true,
+        note: "Compact Qwen 3.5 2B model with thinking disabled for crisp dictation cleanup and transforms.",
+    },
+    LocalLlmCatalogEntry {
+        id: "granite-4.0-h-micro",
+        name: "IBM Granite 4.0 H-Micro (Q4_K_M)",
+        filename: "granite-4.0-h-micro-Q4_K_M.gguf",
+        tier: "Balanced · ~2.5 GB VRAM",
+        disk_mb: 1943,
+        est_vram_mb: 2450,
+        download_url: "https://huggingface.co/ibm-granite/granite-4.0-h-micro-GGUF/resolve/4a3531463f3d8d2294ee6f629e2f691f15f8f5c3/granite-4.0-h-micro-Q4_K_M.gguf",
+        sha256: "bcc78b9b25450101d1ad90d4b9a264e1bac892f534dfb76066f4eec792fdf023",
+        license: "Apache-2.0",
+        disable_thinking: false,
+        note: "3B hybrid Mamba-2 + Transformer model for fast cleanup, Prompt Lab, and rewrites on 8 GB GPUs.",
+    },
 ];
 
 pub(crate) fn find_catalog_entry(model_id: &str) -> Option<&'static LocalLlmCatalogEntry> {
@@ -150,10 +176,17 @@ pub(crate) fn selected_builtin_model_entry(
 
 /// `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp`
 pub(crate) fn runtime_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("Draftr").join("runtimes").join("llama-cpp")
+    #[cfg(target_os = "macos")]
+    {
+        crate::storage::data_dir().join("runtimes").join("llama-cpp")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("Draftr").join("runtimes").join("llama-cpp")
+    }
 }
 
 /// `%APPDATA%\Draftr\models\llm`
@@ -192,8 +225,18 @@ pub(crate) fn find_llama_server_in(dir: &Path) -> Option<PathBuf> {
     find_exe_in(dir, exe_name)
 }
 
-fn runtime_exe_path() -> Option<PathBuf> {
-    find_llama_server_in(&runtime_dir())
+pub(crate) fn runtime_exe_path() -> Option<PathBuf> {
+    if let Some(managed) = find_llama_server_in(&runtime_dir()) {
+        return Some(managed);
+    }
+    #[cfg(not(windows))]
+    {
+        crate::storage::find_system_exe("llama-server")
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
 }
 
 pub(crate) fn runtime_installed() -> bool {
@@ -307,6 +350,15 @@ fn build_llama_server_args(
         "1".into(),
         "--no-webui".into(),
     ];
+    #[cfg(target_os = "macos")]
+    if !cpu_fallback {
+        args.extend([
+            "--cache-type-k".into(),
+            "q8_0".into(),
+            "--cache-type-v".into(),
+            "q8_0".into(),
+        ]);
+    }
     #[cfg(target_os = "macos")]
     if cpu_fallback {
         if let Some(perf) = crate::storage::apple_perf_core_count() {
@@ -517,7 +569,32 @@ fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
         })
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("could not open VRAM lease file ({}): {e}", path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(file);
+    }
+    let err = std::io::Error::last_os_error();
+    let raw = err.raw_os_error();
+    if raw == Some(libc::EWOULDBLOCK) || raw == Some(libc::EAGAIN) {
+        Err(format!("{VRAM_LEASE_ACTIVE_PREFIX} (skipping duplicate GPU load)."))
+    } else {
+        Err(format!("could not lock VRAM lease file ({}): {err}", path.display()))
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn try_acquire_vram_lease_at(path: &Path) -> Result<std::fs::File, String> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -547,8 +624,12 @@ impl RunningChild {
     }
 
     fn terminate(mut self) {
+        #[cfg(target_os = "macos")]
+        let pid = self.child.id();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        #[cfg(target_os = "macos")]
+        crate::winput::unregister_child_pid(pid);
         // Dropping `_job` closes the Win32 Job handle (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
     }
 }
@@ -1244,6 +1325,8 @@ fn spawn_and_wait_ready(
     let child = cmd
         .spawn()
         .map_err(|e| format!("could not launch llama-server: {e}"))?;
+    #[cfg(target_os = "macos")]
+    crate::winput::register_child_pid(child.id());
 
     #[cfg(windows)]
     let job = {
@@ -1429,9 +1512,18 @@ mod tests {
 
     #[test]
     fn catalog_strictly_apache2_and_excludes_qwen25_3b() {
-        assert_eq!(LOCAL_LLM_CATALOG.len(), 3);
+        assert_eq!(LOCAL_LLM_CATALOG.len(), 5);
         let ids: Vec<&str> = LOCAL_LLM_CATALOG.iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec!["qwen2.5-1.5b", "qwen3-4b", "qwen2.5-7b"]);
+        assert_eq!(
+            ids,
+            vec![
+                "qwen2.5-1.5b",
+                "qwen3-4b",
+                "qwen2.5-7b",
+                "qwen3.5-2b",
+                "granite-4.0-h-micro",
+            ]
+        );
 
         for entry in LOCAL_LLM_CATALOG {
             assert_eq!(
@@ -1440,8 +1532,8 @@ mod tests {
                 entry.id
             );
             assert!(
-                !entry.id.to_ascii_lowercase().contains("3b")
-                    && !entry.filename.to_ascii_lowercase().contains("3b"),
+                !entry.id.eq_ignore_ascii_case("qwen2.5-3b")
+                    && !entry.filename.to_ascii_lowercase().contains("qwen2.5-3b"),
                 "Qwen2.5-3B must never appear in catalog"
             );
             assert!(entry.download_url.starts_with("https://huggingface.co/"));
@@ -1452,6 +1544,8 @@ mod tests {
         assert!(find_catalog_entry("qwen2.5-1.5b").is_some_and(|e| !e.disable_thinking));
         assert!(find_catalog_entry("qwen3-4b").is_some_and(|e| e.disable_thinking));
         assert!(find_catalog_entry("qwen2.5-7b").is_some_and(|e| !e.disable_thinking));
+        assert!(find_catalog_entry("qwen3.5-2b").is_some_and(|e| e.disable_thinking));
+        assert!(find_catalog_entry("granite-4.0-h-micro").is_some_and(|e| !e.disable_thinking));
         assert!(find_catalog_entry("qwen2.5-3b").is_none());
         assert_eq!(LLAMA_CPP_LICENSE, "MIT");
         assert_eq!(LLAMA_CPP_WIN_VULKAN_SHA256.len(), 64);
@@ -1612,9 +1706,14 @@ mod tests {
         assert!(cpu_args.windows(2).any(|w| w == ["--n-gpu-layers", "0"]));
         assert!(!cpu_args.iter().any(|a| a == "--ngl"));
         assert!(cpu_args.windows(2).any(|w| w == ["--flash-attn", "off"]));
-        if cfg!(target_os = "macos") && crate::storage::apple_perf_core_count().is_some() {
-            assert!(cpu_args.windows(2).any(|w| w[0] == "--threads"));
-            assert!(cpu_args.windows(2).any(|w| w[0] == "--threads-batch"));
+        assert!(!cpu_args.iter().any(|a| a == "--cache-type-k"));
+        if cfg!(target_os = "macos") {
+            assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
+            assert!(gpu_args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
+            if crate::storage::apple_perf_core_count().is_some() {
+                assert!(cpu_args.windows(2).any(|w| w[0] == "--threads"));
+                assert!(cpu_args.windows(2).any(|w| w[0] == "--threads-batch"));
+            }
         }
     }
 

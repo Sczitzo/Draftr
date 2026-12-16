@@ -2846,10 +2846,10 @@ fn capture_command_selection(
     let snap = crate::winput::snapshot_clipboard_for_command(restore_clipboard)
         .map_err(SelectionCaptureErr::Other)?;
     let seq_before = crate::winput::clipboard_sequence();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let copy_result =
         crate::command_mode::copy_selection_with_ctrl_c_checked(expected_hwnd, allow_modifier_wait);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let copy_result: Result<Option<String>, crate::command_mode::CopySelectionError> = {
         let _ = (expected_hwnd, allow_modifier_wait);
         Ok(None)
@@ -6512,9 +6512,14 @@ fn tone_preview_warning(source: &str, example: &str) -> Option<&'static str> {
 }
 
 fn is_ctrl_v_binding(hotkey: Option<&str>) -> bool {
+    let paste_shortcut = if cfg!(target_os = "macos") {
+        "cmd+v"
+    } else {
+        "ctrl+v"
+    };
     hotkey
         .map(str::trim)
-        .is_some_and(|raw| raw.eq_ignore_ascii_case("ctrl+v"))
+        .is_some_and(|raw| raw.eq_ignore_ascii_case(paste_shortcut))
 }
 
 fn allow_ctrl_v_for_settings(s: &Settings) -> bool {
@@ -9486,7 +9491,14 @@ fn save_and_deliver_with_store_and_fixes(
                 if !core.preview {
                     crate::diagnostics::record_event("delivery", &format!("{copy_reason} Copied to clipboard for manual paste."));
                 }
-                core.set_outcome("Copied · Press Ctrl+V", 3.0);
+                core.set_outcome(
+                    if cfg!(target_os = "macos") {
+                        "Copied · Press \u{2318}V"
+                    } else {
+                        "Copied · Press Ctrl+V"
+                    },
+                    3.0,
+                );
                 core.cue(Cue::DeliveryMissed);
                 "copied to clipboard".to_string()
             }
@@ -9678,7 +9690,11 @@ mod offline_flow {
         assert_eq!(outcome.as_deref(), Some("copied to clipboard"));
         assert_eq!(copies.get(), 1);
         assert_eq!(core.shared.lock().unwrap().outcome.as_ref().map(|(message, _)| message.as_str()),
-            Some("Copied · Press Ctrl+V"));
+            Some(if cfg!(target_os = "macos") {
+                "Copied · Press \u{2318}V"
+            } else {
+                "Copied · Press Ctrl+V"
+            }));
         let history = storage::load_history();
         assert_eq!(history.last().unwrap().outcome, "copied to clipboard");
         let events = crate::diagnostics::read_recent_events(&profile);
@@ -10758,6 +10774,57 @@ mod offline_flow {
         assert_eq!(res.raw, "First committed piece. Trailing tail.");
         assert_eq!(res.committed_count, 1);
         assert!(res.preclean_eligible);
+    }
+
+    #[test]
+    fn live_chunk_bounds_whisper_server_uses_headroom_pause_window() {
+        let sr = speech::SAMPLE_RATE;
+        let whisper_cli = speech::Speech::Cli {
+            exe: std::path::PathBuf::from("whisper-cli"),
+            model: std::path::PathBuf::from("ggml-small.en.bin"),
+            threads: 4,
+            language: "en".into(),
+        };
+        let (max_chunk, search_min) = whisper_cli.live_chunk_bounds();
+        assert_eq!(max_chunk, speech::WHISPER_SERVER_HEADROOM_MAX_SAMPLES);
+        assert_eq!(search_min, speech::WHISPER_SERVER_SEARCH_MIN_SAMPLES);
+
+        // 9.2 s live buffer: continuous speech 0..8.56 s with an 80 ms consonant dip at 8.12 s,
+        // 240 ms sentence pause at 8.56..8.80 s, and resuming speech 8.80..9.20 s.
+        let mut live = vec![0.20f32; 9 * sr + (20 * sr) / 100];
+        let dip_lo = 8 * sr + (12 * sr) / 100;
+        let dip_hi = 8 * sr + (20 * sr) / 100;
+        live[dip_lo..dip_hi].fill(0.004);
+        let pause_lo = 8 * sr + (56 * sr) / 100;
+        let pause_hi = 8 * sr + (80 * sr) / 100;
+        live[pause_lo..pause_hi].fill(0.0);
+
+        // Streaming hold: at 8.5 s (only an 80 ms dip so far), live preview must NOT force-cut
+        // mid-word before the 8.56..8.80 s sentence pause arrives.
+        assert_eq!(
+            find_commit_cut_with_bounds(
+                &live[..speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES],
+                SILENCE_RMS,
+                max_chunk,
+                search_min,
+            ),
+            None
+        );
+
+        let cut = find_commit_cut_with_bounds(&live, SILENCE_RMS, max_chunk, search_min)
+            .expect("should commit at 8.56..8.80 s sentence pause");
+        assert!(
+            (pause_lo..=pause_hi).contains(&cut),
+            "expected live commit inside [{pause_lo}, {pause_hi}], got {cut}"
+        );
+        // Live-committed piece must pass through WhisperServer batch chunker as 1 single chunk.
+        assert_eq!(speech::split_whisper_server_chunks(&live[..cut]).len(), 1);
+
+        // Oversized (> 9.6 s) continuous buffer under live_chunk_bounds must clamp <= 9.6 s (< 10.24 s).
+        let oversized = vec![0.20f32; 11 * sr];
+        let clamped = find_commit_cut_with_bounds(&oversized, SILENCE_RMS, max_chunk, search_min)
+            .expect("oversized continuous live buffer must force cut within headroom");
+        assert!(clamped <= speech::WHISPER_SERVER_HEADROOM_MAX_SAMPLES);
     }
 
     #[test]
@@ -16355,26 +16422,30 @@ mod tests {
 
     #[test]
     fn allow_ctrl_v_checks_both_registered_and_clean_hotkey_and_preserves_restore_clipboard() {
+        let paste_lc = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
+        let paste_mixed = if cfg!(target_os = "macos") { "  Cmd+V  " } else { "  Ctrl+V  " };
+        let paste_shift = if cfg!(target_os = "macos") { "cmd+shift+v" } else { "ctrl+shift+v" };
+
         let mut s = Settings::default();
         s.registered_hotkey = None;
         s.clean_hotkey = None;
         assert!(allow_ctrl_v_for_settings(&s));
 
-        s.registered_hotkey = Some("ctrl+v".into());
+        s.registered_hotkey = Some(paste_lc.into());
         assert!(!allow_ctrl_v_for_settings(&s));
 
         s.registered_hotkey = Some("ctrl+space".into());
-        s.clean_hotkey = Some("ctrl+v".into());
-        assert!(!allow_ctrl_v_for_settings(&s), "clean_hotkey == ctrl+v must also disable synthetic Ctrl+V");
+        s.clean_hotkey = Some(paste_lc.into());
+        assert!(!allow_ctrl_v_for_settings(&s), "clean_hotkey == {paste_lc} must also disable synthetic paste");
 
-        s.clean_hotkey = Some("  Ctrl+V  ".into());
-        assert!(!allow_ctrl_v_for_settings(&s), "case-variant clean_hotkey Ctrl+V must also disable synthetic Ctrl+V");
+        s.clean_hotkey = Some(paste_mixed.into());
+        assert!(!allow_ctrl_v_for_settings(&s), "case-variant clean_hotkey {paste_mixed} must also disable synthetic paste");
 
-        s.clean_hotkey = Some("ctrl+shift+v".into());
+        s.clean_hotkey = Some(paste_shift.into());
         assert!(allow_ctrl_v_for_settings(&s));
 
-        // Verify QueuedDelivery preserves both allow_ctrl_v=false (when clean_hotkey="ctrl+v") and restore_clipboard.
-        s.clean_hotkey = Some("ctrl+v".into());
+        // Verify QueuedDelivery preserves both allow_ctrl_v=false (when clean_hotkey is paste) and restore_clipboard.
+        s.clean_hotkey = Some(paste_lc.into());
         s.restore_clipboard = false;
         let q_false = build_queued_delivery_settings_flags(&s);
         assert_eq!(q_false, (false, false));

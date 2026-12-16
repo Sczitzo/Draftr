@@ -32,6 +32,10 @@ mod live_pipe;
 mod lantern_anim;
 mod lantern_style;
 mod local_llm;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+mod macos_speech;
 mod mark;
 mod matrix_polish;
 mod mcp;
@@ -41,6 +45,8 @@ mod meeting;
 mod meeting_qa;
 mod models;
 mod project_context;
+#[cfg(target_os = "macos")]
+mod qwen3_asr;
 mod release_notes;
 mod scratchpad;
 mod screen_capture;
@@ -264,6 +270,8 @@ fn main() -> eframe::Result<()> {
     }
     let preview = opts.is_preview();
     if !preview {
+        #[cfg(target_os = "macos")]
+        winput::sweep_orphaned_children();
         // When deep links are disabled and Draftr is already running, exit silently
         // before calling `single_instance()` so a disabled deep link cannot even pop
         // a tray-minimized window to the foreground.
@@ -390,6 +398,12 @@ fn main() -> eframe::Result<()> {
         .with_inner_size(size)
         .with_min_inner_size(min_size)
         .with_icon(mark::window_icon(effective_theme));
+    #[cfg(target_os = "macos")]
+    {
+        // Enable an alpha-capable GL pixel format on the shared display config so secondary
+        // transparent viewports (the Lantern overlay) composite with crisp rounded corners.
+        viewport = viewport.with_transparent(true);
+    }
     let start_minimized = !preview
         && opts.hardware_trial.is_none()
         && !is_fresh_install
@@ -412,6 +426,9 @@ fn main() -> eframe::Result<()> {
         }
     }
     let native = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    #[cfg(target_os = "macos")]
+    let _macos_runloop_guard =
+        (!preview || interactive_preview).then(file_import::enter_macos_gui_runloop);
     let result = eframe::run_native(
         "Draftr",
         native,
