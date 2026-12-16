@@ -7,13 +7,13 @@ body:
     attributes:
       value: |
         Thanks for reporting a bug! **Nothing is uploaded automatically by Draftr.**
-        If you clicked **Report a bug** in the app, your redacted diagnostics summary is already on your clipboard ready to paste below.
+        If you used **Report a problem** or **Copy diagnostics** in the app, your scrubbed diagnostic summary is ready to paste below.
   - type: input
     id: version
     attributes:
       label: Draftr Version
       description: "Enter the version shown in App Preferences → System & Connections."
-      placeholder: v1.24.0
+      placeholder: v1.24.1
     validations:
       required: true
   - type: textarea

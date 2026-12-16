@@ -4,6 +4,20 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.1] - 2026-12-16
+
+[Windows & macOS downloads and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) · **Windows x64:** 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates) · **macOS Apple Silicon (14.2+):** 14.7 MB DMG (`Draftr-v1.24.1-macos-arm64.dmg`)
+
+### Added
+
+- **1-click Problem Reporter (Tray, History, Crash Banner, Help & Tour & `Ctrl+K`):** Right-click the tray icon (**Report problem with last paste…**), click the speech-bubble `!` report button on any **History** row, use the 1-click crash recovery banner, or open **Report a problem** from **Help & Tour** / `Ctrl+K`. Pick a symptom tag, inspect the exact scrubbed JSON receipt, and send or copy it in one click with zero login required.
+- **Privacy-first on-device Studio Flight Recorder (`flight-recorder.jsonl`):** Records a bounded local ring buffer (max 25 receipts / 24 KB) of structural metadata only — timestamps, target window/focus classes, paste route, key count, clipboard read/null-reader/pre-render signals, char bucket, and engine timings — with **zero dictated text, zero audio, and zero clipboard contents ever captured**. Cleared immediately by both **Clear logs** and **Clear history**.
+- **Structured feedback schema & local AI triage CLI (`tools/triage_reports.py`):** Extended the zero-login feedback Worker/D1 schema (`tools/feedback-worker/migrations/0002_problem_reports.sql`) with backward-compatible structured issue tags, fingerprints, and scrubbed diagnostic receipts, plus a local deduplicating triage CLI and `.agents/skills/report-triage/SKILL.md`.
+
+### Changed
+
+- Hardened **Report a problem** modal layout (`Compact 480×760` wrapping context badge, stale-tag reset on reopen, stacked-modal dismissal, and multiline focus guard) and verified cross-platform macOS Apple Silicon `cfg` parity across `src/tray.rs` and `src/winput.rs`.
+
 ## [1.24.0] - 2026-12-16
 
 [Windows & macOS downloads and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · **Windows x64:** 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates) · **macOS Apple Silicon (14.2+):** 14.6 MB DMG (`Draftr-v1.24.0-macos-arm64.dmg`)
