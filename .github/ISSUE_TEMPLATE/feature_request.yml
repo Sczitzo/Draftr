@@ -7,7 +7,7 @@ body:
     id: version
     attributes:
       label: Draftr Version
-      placeholder: v1.20.1
+      placeholder: v1.24.0
   - type: textarea
     id: idea
     attributes:
@@ -19,4 +19,4 @@ body:
     id: problem
     attributes:
       label: What workflow or problem does this help with?
-      description: Share which Windows apps or daily tasks this affects.
+      description: "Share which Windows or macOS apps or daily tasks this affects."

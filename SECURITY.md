@@ -18,7 +18,7 @@ Report vulnerabilities privately through GitHub Security Advisories:
 - [Open a private security advisory](https://github.com/Sczitzo/draftr/security/advisories/new)
 
 Include:
-1. Affected Draftr version (`Settings → System`) and OS version/build (Windows 10/11 or macOS 14.2+).
+1. Affected Draftr version (`App Preferences → System & Connections`) and OS version/build (Windows 10/11 or macOS 14.2+).
 2. Steps to reproduce or a minimal proof of concept.
 3. Expected vs. observed impact (for example: unintended network call, credential exposure, update verification bypass, or cross-process lock/IPC issue).
 
@@ -33,3 +33,4 @@ You will receive an acknowledgment as soon as the report is reviewed, along with
 - **Prompt Lab project-folder scrubbing:** Nested `.gitignore` rules, secret-file exclusions, inline secret/path redaction, and XML boundary wrapping isolate repository context passed to models.
 - **Verified self-updates:** Windows in-app updates enforce HTTPS-only GitHub Releases URLs, reject downgrades and symlinks/reparse points, and verify both `SHA-256` checksums and `Ed25519` signatures before swapping `Draftr.exe`. On macOS, update checks are strictly read-only and open GitHub Releases to download the latest `.dmg`.
 - **Isolated local workers & read-only-default MCP:** Native speech and `llama-server` engines run in child processes (bound to Win32 Job Objects on Windows and pipe-EOF / `kqueue` watchdogs on macOS); `Draftr.exe mcp` / `draftr mcp` defaults to read-only access until explicitly enabled by the user.
+- **Public CI & build-from-source verification:** Every push and pull request on `main` is compiled and tested publicly in GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Windows MSVC and Apple Silicon macOS, alongside weekly CodeQL analysis). Release downloads publish exact `SHA-256` checksums (plus `Ed25519`-signed `update-manifest.json` on Windows). To run your own source-verified local build instead of prebuilt binaries (note: local builds are source-verified rather than bit-for-bit identical hashes), check out the release tag (`git checkout v1.24.0`), then on Windows run `cargo build --release --locked` and copy `target\release\draftr.exe` → `Draftr.exe` and `target\release\draftr-cli.exe` → `draftr-cli.exe` inside the extracted portable folder (or run `package.bat` to also rebuild `draftr-live-input-setup.exe` and `draftr_live_input_service.dll` with `DRAFTR_LIVE_INPUT_PAYLOAD_DIR`, retaining `models/` and `runtime/`), or on Apple Silicon macOS run `bash scripts/build-mac.sh` to build `dist/Draftr-macos-arm64.dmg`.

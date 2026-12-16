@@ -12,6 +12,36 @@ Draftr is a free, open-source app for 64-bit Windows 10/11 and Apple Silicon mac
 
 **Current release** [v1.24.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · **Windows x64:** **729 MB** download (**819 MB** extracted, including offline English speech recognition) · **macOS Apple Silicon (14.2+):** **14.6 MB** `.dmg` (Metal Whisper / Apple Speech)
 
+## 1-Step Verify & Run (`v1.24.0`)
+
+**Windows 10/11 x64 (`PowerShell`)** — downloads the `729 MB` portable ZIP (includes the offline English CPU speech model; zero accounts, installers, or post-install downloads), verifies `SHA-256`, extracts to `%LOCALAPPDATA%\Programs\Draftr`, removes the temporary ZIP, and launches:
+
+```powershell
+& {
+  $ErrorActionPreference = 'Stop'
+  $zip = "$env:TEMP\Draftr-v1.24.0-windows-x64.zip"; $dir = "$env:LOCALAPPDATA\Programs"
+  curl.exe -fLo "$zip" "https://github.com/Sczitzo/Draftr/releases/download/v1.24.0/Draftr-v1.24.0-windows-x64.zip"
+  if ($LASTEXITCODE -ne 0) { throw "Download failed (exit $LASTEXITCODE)" }
+  if ((Get-FileHash "$zip" -Algorithm SHA256).Hash -ne "18405B9B50B25E928297FB981F389DDB76F76CD9D1CD0709E069FE54F6C2D3C0") { Remove-Item -Force "$zip"; throw "SHA-256 mismatch" }
+  New-Item -ItemType Directory -Force "$dir" | Out-Null
+  tar.exe -xf "$zip" -C "$dir"
+  if ($LASTEXITCODE -ne 0) { throw "Extract failed (exit $LASTEXITCODE)" }
+  Remove-Item -Force "$zip"
+  Start-Process "$dir\Draftr\Draftr.exe"
+}
+```
+
+**macOS 14.2+ Apple Silicon (`Terminal`)** — downloads the `14.6 MB` `.dmg` (M1/M2/M3/M4), verifies `SHA-256`, and mounts (`drag Draftr.app to Applications`):
+
+```zsh
+dmg="${TMPDIR%/}/Draftr-v1.24.0-macos-arm64.dmg"
+curl -fLo "$dmg" "https://github.com/Sczitzo/Draftr/releases/download/v1.24.0/Draftr-v1.24.0-macos-arm64.dmg" && \
+echo "b153464b656396ad006639162967b6712198da9cc53d455aec14699dfb84b25f  $dmg" | shasum -a 256 -c - && \
+open "$dmg"
+```
+
+> **First-launch & privacy check:** `100%` offline speech & local storage by default (optional launch update check to GitHub Releases can be turned off in **App Preferences → System & Connections**; full network & build-from-source details in [`SECURITY.md`](SECURITY.md) · [Public GitHub Actions CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)). Unsigned free binaries trigger a one-time OS prompt after verifying `SHA-256` — **Windows SmartScreen:** click **More info → Run anyway** ([details](#windows-download)); **macOS Gatekeeper:** run `xattr -cr /Applications/Draftr.app` once ([details](#macos-download-apple-silicon)).
+
 ![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
 ## Table of Contents
@@ -48,7 +78,7 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 
 - **CPU & RAM (offline English dictation):** 64-bit Windows 10 or 11 (x64) or **Apple Silicon macOS 14.2 Sonoma+** (`arm64` — M1/M2/M3/M4) and a microphone. On Windows, bundled English speech (`Parakeet 0.6B`) runs offline on CPU across up to 8 threads, using **~458–486 MiB** private memory for the app and isolated speech worker (`0 MB` GPU memory). On Apple Silicon Mac, Draftr runs native Metal-accelerated Whisper (or Apple SpeechAnalyzer on macOS 26+) and caps CPU fallback threads to Apple Performance cores for `8 GB+` unified-memory Macs. **8 GB+ system RAM** is recommended; latency on older 4-core Windows laptops has not been benchmarked. No dedicated GPU, account, API key, Python, or Node.js is required.
 - **Disk space:** On Windows, allow **2 GB free** on the same drive to download (`729 MB`) and extract (`819 MB`) the ZIP. On macOS, `Draftr-v1.24.0-macos-arm64.dmg` is **14.6 MB** plus whichever offline speech model you choose in **App Preferences → Shortcuts & Engines** (for example, `Whisper Small.en` ~190 MB or `Large v3 Turbo` ~574 MB). Leave extra room for recordings and any optional local AI models you download.
-- **Optional Built-in Local AI cleanup (GPU & automatic fallback):** Downloadable in one click inside **Settings → Voice & AI**, built-in `llama-server` runs on Vulkan GPUs (Windows) or Apple Metal GPUs (macOS) (`0 MB` startup VRAM; unloads back to `0 MB` after 3 minutes idle or when a fullscreen 3D game runs on Windows) with Apache-2.0 models including:
+- **Optional Built-in Local AI cleanup (GPU & automatic fallback):** Downloadable in one click inside **App Preferences → Shortcuts & Engines**, built-in `llama-server` runs on Vulkan GPUs (Windows) or Apple Metal GPUs (macOS) (`0 MB` startup VRAM; unloads back to `0 MB` after 3 minutes idle or when a fullscreen 3D game runs on Windows) with Apache-2.0 models including:
   - **Qwen 2.5 1.5B (`Q4_K_M`)** — `986 MB` disk, `~1.5 GB` VRAM *(fast default; fits 4 GB GPUs and 8 GB Apple Silicon Macs)*
   - **Qwen 3 4B (`Q4_K_M`)** — `2.5 GB` disk, `~3.3 GB` VRAM *(balanced; suited for 6–8 GB+ GPUs)*
   - **Qwen 2.5 7B (`Q4_K_M`)** — `4.7 GB` disk, `~5.4 GB` VRAM *(heavy; complex rewrites and long transcripts)*
@@ -76,8 +106,8 @@ The desktop app needs the model and runtime alongside it. Normal in-app updates 
 #### Portable lifecycle, system tray & shortcuts
 
 - **Portable app + `%APPDATA%\Draftr` user data:** `Draftr.exe`, `draftr-cli.exe`, and the `731.4 MB` English speech model run portably from the extracted folder, while settings, history, dictionary, notes, and optional downloaded models live in `%APPDATA%\Draftr` (with optional `whisper-cpp` runtimes in `%APPDATA%\Draftr\runtimes` and `llama-cpp` runtimes in `%LOCALAPPDATA%\Draftr\runtimes`), so updates keep your workspace intact.
-- **System tray & Windows startup:** Clicking the window close button (`×`) hides Draftr to the system tray (right-click the tray icon and choose **Quit** to exit completely). Enable **Start minimized to tray** in **Settings → General**. Draftr never writes silent Windows registry auto-run entries; to launch at login, drop a shortcut to `Draftr.exe` into `shell:startup`.
-- **`Right Ctrl` & VirtualBox/VMware shortcuts:** Default `Right Ctrl` uses a non-blocking observer that cancels recording immediately if you press another key chord (`Ctrl+C`, etc.). If `Right Ctrl` is your VirtualBox/VMware Host key or a terminal shortcut, rebind dictation in **Settings → General** to a chord (`Ctrl + Left`), mouse button, or Xbox-compatible controller.
+- **System tray & Windows startup:** Clicking the window close button (`×`) hides Draftr to the system tray (right-click the tray icon and choose **Quit** to exit completely). Enable **Start minimized to tray** in **App Preferences → Look & Mode**. Draftr never writes silent Windows registry auto-run entries; to launch at login, drop a shortcut to `Draftr.exe` into `shell:startup`.
+- **`Right Ctrl` & VirtualBox/VMware shortcuts:** Default `Right Ctrl` uses a non-blocking observer that cancels recording immediately if you press another key chord (`Ctrl+C`, etc.). If `Right Ctrl` is your VirtualBox/VMware Host key or a terminal shortcut, rebind dictation in **App Preferences → Shortcuts & Engines** to a chord (`Ctrl + Left`), mouse button, or Xbox-compatible controller.
 
 ### macOS download (Apple Silicon)
 
@@ -91,7 +121,7 @@ Download [`Draftr-v1.24.0-macos-arm64.dmg`](https://github.com/Sczitzo/Draftr/re
   ```
 
   or open **System Settings → Privacy & Security → Open Anyway** after the initial warning.
-- **macOS permissions & first dictation:** Grant **Microphone** and **Accessibility** (for the global **Right Option `⌥`** shortcut and `Cmd+V` pasting; macOS also prompts once for **System Audio Recording** when you start a Meeting to capture call audio). Open **Settings → Voice & AI** to download an offline Whisper model (such as **Whisper Small.en** or **Large v3 Turbo**, accelerated on Apple Metal GPU) or select **Apple SpeechAnalyzer** on macOS 26+. Closing the window keeps Draftr in your Menu Bar (`Cmd+Q` quits completely); user data stays in `~/Library/Application Support/Draftr`.
+- **macOS permissions & first dictation:** Grant **Microphone** and **Accessibility** (for the global **Right Option `⌥`** shortcut and `Cmd+V` pasting; macOS also prompts once for **System Audio Recording** when you start a Meeting to capture call audio). Open **App Preferences → Shortcuts & Engines** to download an offline Whisper model (such as **Whisper Small.en** or **Large v3 Turbo**, accelerated on Apple Metal GPU) or select **Apple SpeechAnalyzer** on macOS 26+. Closing the window keeps Draftr in your Menu Bar (`Cmd+Q` quits completely); user data stays in `~/Library/Application Support/Draftr`.
 
 ### Try it
 
@@ -206,7 +236,7 @@ Every release bundles a silent local **MCP** (*Model Context Protocol*, the loca
 ### The zero-copy-paste workflow in 3 steps
 
 1. **Capture locally:** Record a call in **Meetings** (taking your own notes in **Live Notepad** while the transcript streams in), dictate drafts, or jot ideas in **Scratchpad**.
-2. **Connect your AI once:** Open **Settings → Integrations** and click **Copy Claude Desktop**, **Copy Cursor**, **Copy Antigravity**, or **Copy VS Code** (or run `draftr-cli.exe` from Codex, Claude Code, or PowerShell).
+2. **Connect your AI once:** Open **App Preferences → System & Connections** and click **Copy Claude Desktop**, **Copy Cursor**, **Copy Antigravity**, or **Copy VS Code** (or run `draftr-cli.exe` from Codex, Claude Code, or PowerShell).
 3. **Ask your agent directly (no `Ctrl+C` / `Ctrl+V`):**
 
 | What you ask your AI agent | Local MCP tool (`Draftr.exe mcp`) | Equivalent CLI (`draftr-cli.exe`) |
@@ -220,7 +250,7 @@ Every release bundles a silent local **MCP** (*Model Context Protocol*, the loca
 
 **Practical boundaries:**
 - **Saved meetings & GPU-safe excerpts:** A call becomes queryable as soon as you finish and save the meeting (`meetings.json`). `draftr-cli.exe` always runs in instant offline keyword/Tier-0 mode, and while Draftr is open or minimized to the tray reserving Built-in GPU VRAM, `Draftr.exe mcp` never spawns a second Built-in GPU model — using local Ollama if running, or instant `0 MB` offline `[MM:SS]` keyword excerpts and Tier-0 formatting.
-- **Safe read-only default:** MCP and CLI start read-only so agents can search and read right away without modifying your data. Turn on **Allow MCP write tools** in **Settings → Integrations** (or pass `--allow-writes` to `draftr-cli.exe`) to let an agent check off tasks or save new Scratchpad notes; zero remote mic, screen-capture, or delete-all tools exist.
+- **Safe read-only default:** MCP and CLI start read-only so agents can search and read right away without modifying your data. Turn on **Allow MCP write tools** in **App Preferences → System & Connections** (or pass `--allow-writes` to `draftr-cli.exe`) to let an agent check off tasks or save new Scratchpad notes; zero remote mic, screen-capture, or delete-all tools exist.
 
 ### Minimal working CLI example (offline sample data)
 
@@ -358,7 +388,7 @@ Open **Writing → Rewrite text**, paste text or click **Try sample**, highlight
 
 **Why it helps:** Rewrite highlighted emails, chat replies, or docs in place across any Windows or macOS app by speaking a 3-word edit instead of switching to a chat window.
 
-Set a **Command Mode hotkey** in **Settings → General**. Highlight text anywhere in Windows or macOS, hold that shortcut, and speak an instruction such as *"make this shorter"* to transform the selection in place using your chosen AI model.
+Set a **Command Mode hotkey** in **App Preferences → Shortcuts & Engines**. Highlight text anywhere in Windows or macOS, hold that shortcut, and speak an instruction such as *"make this shorter"* to transform the selection in place using your chosen AI model.
 
 ![Settings General screen showing Dictate & Paste hotkey, Command Mode hotkey, Microphone, After dictation, and Behavior switches.](docs/images/readme/command-mode.webp)
 
@@ -374,13 +404,13 @@ Click **Ask screen** on **Home** or press its dedicated hotkey to ask a spoken o
 
 #### Dictionary & voice snippets
 
-Open **Settings → Voice & AI → Dictionary & voice snippets** (or press `Ctrl+K`) to teach Draftr proper names, jargon, or exact replacements (`wrong → right`), or save spoken triggers such as *"my sign-off"* to expand multi-line plain, Markdown, or rich HTML templates while dictating.
+Open **Dictionary** (or press `Ctrl+K`) to teach Draftr proper names, jargon, or exact replacements (`wrong → right`), or save spoken triggers such as *"my sign-off"* to expand multi-line plain, Markdown, or rich HTML templates while dictating.
 
 ![Dictionary and snippets screen showing custom word replacement fields, search, sort pills, and Snippets tab.](docs/images/readme/dictionary.webp)
 
 #### Writing preferences (Voice & AI)
 
-Open **Settings → Voice & AI** to pick a tone per writing context (`Personal`, `Work`, `Email`, `Code`, `Other`), inspect instant local formatting highlights, expand **Explore five AI rewrites**, customize **Fine-tune** toggles and **Writing samples**, or set per-app rules.
+Open **App Preferences → Shortcuts & Engines** (or **Home → Options → Style → Open Style Studio…** for quick inline tone and formatting tweaks) to pick a tone per writing context (`Personal`, `Work`, `Email`, `Code`, `Other`), inspect instant local formatting highlights, expand **Explore five AI rewrites**, customize **Fine-tune** toggles and **Writing samples**, or set per-app rules.
 
 ![Settings Voice and AI Writing preferences view in Midnight beacon showing context tabs, live Neutral tone preview, Explore five AI rewrites, tone selector, Fine-tune, Writing samples, and App exceptions.](docs/images/readme/writing-preferences.webp)
 
@@ -404,13 +434,13 @@ Capture quick voice or text notes in **Scratchpad** with folders, pinning, and v
 
 **Why it helps:** Turn your local Draftr meetings, Live Notepad notes, Scratchpad, dictations, and Tasks into live context your AI assistant can query directly — even when Draftr is closed, with zero copy-pasting.
 
-Open **Settings → Integrations** to copy one-click MCP configurations for **Claude Desktop**, **Cursor**, **Antigravity**, or **VS Code** (`Draftr.exe mcp`, read-only by default until you turn on **Allow MCP write tools**), test the MCP handshake, and inspect `draftr-cli.exe` commands. On your PC, Draftr automatically fills in the exact folder where you extracted the portable ZIP (the screenshot below shows a redacted placeholder path).
+Open **App Preferences → System & Connections** to copy one-click MCP configurations for **Claude Desktop**, **Cursor**, **Antigravity**, or **VS Code** (`Draftr.exe mcp`, read-only by default until you turn on **Allow MCP write tools**), test the MCP handshake, and inspect `draftr-cli.exe` commands. On your PC, Draftr automatically fills in the exact folder where you extracted the portable ZIP (the screenshot below shows a redacted placeholder path).
 
 ![Settings Integrations screen in Midnight beacon showing 1-click Copy Config JSON buttons for Claude Desktop, Cursor, Antigravity, and VS Code, Read-only default badge, Test MCP Handshake, Allow MCP write tools toggle, and Local CLI section.](docs/images/readme/integrations.webp)
 
 ### Themes and layouts
 
-Choose from **10 WCAG AA-verified themes** in **Settings → Appearance** (`Atelier obsidian`, `Midnight beacon`, `Kanagawa wave`, `Rose pine`, `Mocha velvet`, the psychedelic `Prism trip` paired with the new **Kaleidoscope Liquid Light** Lantern, `Flexoki paper`, `Woodcut parchment`, `Rose dawn`, and `High contrast`; saved classic palettes remain supported) across 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **Settings → General**.
+Choose from **10 WCAG AA-verified themes** in **App Preferences → Look & Mode** (`Atelier obsidian`, `Midnight beacon`, `Kanagawa wave`, `Rose pine`, `Mocha velvet`, the psychedelic `Prism trip` paired with the new **Kaleidoscope Liquid Light** Lantern, `Flexoki paper`, `Woodcut parchment`, `Rose dawn`, and `High contrast`; saved classic palettes remain supported) across 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **App Preferences → Look & Mode**.
 
 ![Animated showcase wiping smoothly across Atelier obsidian, Midnight beacon, Kanagawa wave, Rose pine, Prism trip, Flexoki paper, Woodcut parchment, and High contrast signature themes.](docs/images/readme/themes-showcase.gif)
 
