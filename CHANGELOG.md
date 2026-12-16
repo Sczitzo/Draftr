@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.24.0] - 2026-12-16
 
-[Windows & macOS downloads and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · **Windows x64:** 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates) · **macOS Apple Silicon (14.2+):** 14.7 MB DMG (`Draftr-v1.24.0-macos-arm64.dmg`)
+[Windows & macOS downloads and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · **Windows x64:** 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates) · **macOS Apple Silicon (14.2+):** 14.6 MB DMG (`Draftr-v1.24.0-macos-arm64.dmg`)
 
 ### Added
 

@@ -10,7 +10,7 @@ Draftr is a free, open-source app for 64-bit Windows 10/11 and Apple Silicon mac
 
 [Windows download](#windows-download) · [macOS download](#macos-download-apple-silicon) · [Official website](https://sczitzo.github.io/Draftr/) · [FAQ](https://sczitzo.github.io/Draftr/faq.html) · [About](https://sczitzo.github.io/Draftr/about.html) · [Why Draftr](#why-draftr-is-useful-in-daily-work) · [Query from Your AI (MCP & CLI)](#query-meetings--notes-from-your-ai-agent-cli--mcp) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
 
-**Current release** [v1.24.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · **Windows x64:** **729 MB** download (**819 MB** extracted, including offline English speech recognition) · **macOS Apple Silicon (14.2+):** **14.7 MB** `.dmg` (Metal Whisper / Apple Speech)
+**Current release** [v1.24.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0) · **Windows x64:** **729 MB** download (**819 MB** extracted, including offline English speech recognition) · **macOS Apple Silicon (14.2+):** **14.6 MB** `.dmg` (Metal Whisper / Apple Speech)
 
 ![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
@@ -47,7 +47,7 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 ### Prerequisites
 
 - **CPU & RAM (offline English dictation):** 64-bit Windows 10 or 11 (x64) or **Apple Silicon macOS 14.2 Sonoma+** (`arm64` — M1/M2/M3/M4) and a microphone. On Windows, bundled English speech (`Parakeet 0.6B`) runs offline on CPU across up to 8 threads, using **~458–486 MiB** private memory for the app and isolated speech worker (`0 MB` GPU memory). On Apple Silicon Mac, Draftr runs native Metal-accelerated Whisper (or Apple SpeechAnalyzer on macOS 26+) and caps CPU fallback threads to Apple Performance cores for `8 GB+` unified-memory Macs. **8 GB+ system RAM** is recommended; latency on older 4-core Windows laptops has not been benchmarked. No dedicated GPU, account, API key, Python, or Node.js is required.
-- **Disk space:** On Windows, allow **2 GB free** on the same drive to download (`729 MB`) and extract (`819 MB`) the ZIP. On macOS, `Draftr-v1.24.0-macos-arm64.dmg` is **14.7 MB** plus whichever offline speech model you choose in **App Preferences → Shortcuts & Engines** (for example, `Whisper Small.en` ~190 MB or `Large v3 Turbo` ~574 MB). Leave extra room for recordings and any optional local AI models you download.
+- **Disk space:** On Windows, allow **2 GB free** on the same drive to download (`729 MB`) and extract (`819 MB`) the ZIP. On macOS, `Draftr-v1.24.0-macos-arm64.dmg` is **14.6 MB** plus whichever offline speech model you choose in **App Preferences → Shortcuts & Engines** (for example, `Whisper Small.en` ~190 MB or `Large v3 Turbo` ~574 MB). Leave extra room for recordings and any optional local AI models you download.
 - **Optional Built-in Local AI cleanup (GPU & automatic fallback):** Downloadable in one click inside **Settings → Voice & AI**, built-in `llama-server` runs on Vulkan GPUs (Windows) or Apple Metal GPUs (macOS) (`0 MB` startup VRAM; unloads back to `0 MB` after 3 minutes idle or when a fullscreen 3D game runs on Windows) with Apache-2.0 models including:
   - **Qwen 2.5 1.5B (`Q4_K_M`)** — `986 MB` disk, `~1.5 GB` VRAM *(fast default; fits 4 GB GPUs and 8 GB Apple Silicon Macs)*
   - **Qwen 3 4B (`Q4_K_M`)** — `2.5 GB` disk, `~3.3 GB` VRAM *(balanced; suited for 6–8 GB+ GPUs)*
@@ -81,7 +81,7 @@ The desktop app needs the model and runtime alongside it. Normal in-app updates 
 
 ### macOS download (Apple Silicon)
 
-Download [`Draftr-v1.24.0-macos-arm64.dmg`](https://github.com/Sczitzo/Draftr/releases/download/v1.24.0/Draftr-v1.24.0-macos-arm64.dmg) (**14.7 MB** · macOS 14.2 Sonoma or newer on Apple Silicon M1/M2/M3/M4) from [v1.24.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0). Drag `Draftr.app` into **Applications**.
+Download [`Draftr-v1.24.0-macos-arm64.dmg`](https://github.com/Sczitzo/Draftr/releases/download/v1.24.0/Draftr-v1.24.0-macos-arm64.dmg) (**14.6 MB** · macOS 14.2 Sonoma or newer on Apple Silicon M1/M2/M3/M4) from [v1.24.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0). Drag `Draftr.app` into **Applications**.
 
 - **Inside `Draftr.app`:** Pure-Rust desktop app (`draftr`), Metal-accelerated `draftr-whisper-worker`, bundled `draftr-cli`, and Apple `SpeechAnalyzer` helper (`draftr-apple-speech` on macOS 26+). A single-instance `.instance.lock` prevents duplicate local AI loads on 8 GB unified-memory Macs.
 - **First launch & macOS Gatekeeper:** Because `Draftr.app` uses free ad-hoc signing instead of a paid Apple Developer ID notarization, macOS blocks the first open from a browser download. Compare the DMG against the `SHA-256` checksum on the [v1.24.0 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.0), then either clear browser quarantine once in Terminal:
@@ -187,7 +187,7 @@ Draftr offers free, open-source Windows dictation, local file transcription and 
 | Capability | **Draftr (`v1.24.0`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
 | --- | --- | --- | --- | --- |
 | **Platforms** | Windows 10/11 x64, macOS 14.2+ (Apple Silicon) | Windows, macOS, Linux | Windows, macOS, Linux | Windows 10/11 |
-| **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `27.0 MB` Windows exe, `14.7 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
+| **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `27.0 MB` Windows exe, `14.6 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
 | **Offline speech engines** | Bundled Parakeet 0.6B CPU on Windows (`819 MB` extracted) + Metal/CPU Whisper (`99+` langs) & Apple SpeechAnalyzer (macOS 26+) | Local Parakeet & Whisper (downloaded on setup) | Local Whisper & Parakeet + Cloud BYOK | Local Whisper (`~150 MB`) + Deepgram / OpenAI BYOK |
 | **Local AI cleanup & rewrites** | Built-in `llama.cpp` (Vulkan/Metal + CPU fallback) + Ollama + Cloud BYOK + Command Mode & Prompt Lab | Focused on raw speech-to-text | Local & Cloud BYOK cleanup, assistant & translation | Ollama or Gemini / OpenAI cleanup |
 | **Bot-free meeting notes** | Local mic + system audio (WASAPI / CoreAudio Process Tap), Live Notepad, speaker grouping & Tasks | No | Call detection, dual audio & local/cloud diarization | Dual mic + system audio recorder & AI notes |
