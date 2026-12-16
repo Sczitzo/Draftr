@@ -418,6 +418,151 @@
 
         <h3 class="sub-heading">Apple M2 MacBook Pro (8 GB unified RAM) CPU-only benchmark (December 15, 2026)</h3>
         <p class="sub-note">Measured across 5 synthetic clips totaling 90.47 s (3 rounds for speech; 1 timed pass after warmup for local AI) with GPU offload disabled (<code>-ng</code> / <code>--n-gpu-layers 0</code>). Normal macOS <code>Draftr.app</code> builds also enable Apple Metal GPU acceleration. 4 Performance-core threads beat 8 threads (4P+4E) by 1.25 to 1.73x on Whisper and 1.86 to 2.34x on <code>llama-server</code>.</p>
+
+        <div class="bench3d-board" id="pc-vs-mac-chart" aria-labelledby="bench3d-title">
+          <div class="bench3d-head">
+            <div>
+              <h4 class="bench3d-title" id="bench3d-title">Offline Speech Speed</h4>
+              <p class="bench3d-sub" id="bench3d-sub">Times faster than real speech — longer bar is faster</p>
+            </div>
+            <div class="bench3d-rocker" role="tablist" aria-label="Windows PC vs. Apple M2 Mac benchmark view">
+              <button type="button" class="bench3d-tab" role="tab" id="tab-speech" aria-controls="panel-speech" aria-selected="true"
+                data-title="Offline Speech Speed" data-sub="Times faster than real speech — longer bar is faster">Speech</button>
+              <button type="button" class="bench3d-tab" role="tab" id="tab-ai" aria-controls="panel-ai" aria-selected="false" tabindex="-1"
+                data-title="AI Cleanup Wait Time" data-sub="Wait on a short reply with AI cleanup on — shorter bar is faster">AI Wait</button>
+              <button type="button" class="bench3d-tab" role="tab" id="tab-ram" aria-controls="panel-ram" aria-selected="false" tabindex="-1"
+                data-title="Peak Memory Footprint" data-sub="RAM used by the speech or AI model — shorter bar is lighter on 8 GB Mac">Memory</button>
+            </div>
+          </div>
+
+          <div class="bench3d-legend">
+            <span class="bench3d-legend-item"><span class="bench3d-swatch bench3d-swatch--pc" aria-hidden="true"></span><span><strong>Windows 11 PC</strong> (32 GB · RTX 4060)</span></span>
+            <span class="bench3d-legend-item"><span class="bench3d-swatch bench3d-swatch--mac" aria-hidden="true"></span><span><strong>8 GB M2 Mac</strong> (CPU-only test)</span></span>
+            <span class="bench3d-legend-item"><span class="bench3d-swatch bench3d-swatch--strained" aria-hidden="true"></span><span>Heavy on 8 GB CPU</span></span>
+          </div>
+
+          <div class="bench3d-panel" id="panel-speech" role="tabpanel" aria-labelledby="tab-speech">
+            <div class="bench3d-rows">
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Apple SpeechAnalyzer</span></div>
+                  <div class="bench3d-val">50.3x<span class="bench3d-unit">RT</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 91.4%;"></div></div>
+                <div class="bench3d-meta">macOS Neural Engine · 8.8% errors on code terms · 14 MiB</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--pc">WIN PC</span><span class="bench3d-model">Parakeet 0.6B</span><span class="bench3d-pill">Bundled</span></div>
+                  <div class="bench3d-val">16.2x<span class="bench3d-unit">RT</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--pc" style="width: 29.5%;"></div></div>
+                <div class="bench3d-meta">8 CPU threads · 2.9% word errors · 483 MiB</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Whisper Small.en</span><span class="bench3d-pill">Best Mac pick</span></div>
+                  <div class="bench3d-val">12.9x<span class="bench3d-unit">RT</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 23.4%;"></div></div>
+                <div class="bench3d-meta">4 P-cores (GPU off) · 2.5% word errors · 417 MiB</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Whisper Large v3 Turbo</span></div>
+                  <div class="bench3d-val">3.8x<span class="bench3d-unit">RT</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 6.9%;"></div></div>
+                <div class="bench3d-meta">4 P-cores (GPU off) · 2.9% word errors · 808 MiB</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bench3d-panel" id="panel-ai" role="tabpanel" aria-labelledby="tab-ai" hidden>
+            <div class="bench3d-rows">
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--pc">WIN PC</span><span class="bench3d-model">Qwen 3 4B</span><span class="bench3d-pill">Fastest overall</span></div>
+                  <div class="bench3d-val">0.50<span class="bench3d-unit">s</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--pc" style="width: 11.4%;"></div></div>
+                <div class="bench3d-meta">RTX 4060 8 GB GPU · 502 ms live key-release to paste</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 2.5 1.5B</span><span class="bench3d-pill">Fastest Mac AI</span></div>
+                  <div class="bench3d-val">0.77<span class="bench3d-unit">s</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 17.5%;"></div></div>
+                <div class="bench3d-meta">4 P-cores (GPU off) · 37.7 tok/s · fillers removed cleanly</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 3.5 2B</span></div>
+                  <div class="bench3d-val">0.96<span class="bench3d-unit">s</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 21.9%;"></div></div>
+                <div class="bench3d-meta">4 P-cores (GPU off) · 31.5 tok/s · best balance on 8 GB</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 3 4B (CPU-only)</span></div>
+                  <div class="bench3d-val">4.03<span class="bench3d-unit">s</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--strained" style="width: 91.5%;"></div></div>
+                <div class="bench3d-meta">4 P-cores (GPU off) · 6.4 tok/s · too heavy for 8 GB CPU-only</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bench3d-panel" id="panel-ram" role="tabpanel" aria-labelledby="tab-ram" hidden>
+            <div class="bench3d-rows">
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Apple SpeechAnalyzer helper</span></div>
+                  <div class="bench3d-val">14<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 3%;"></div></div>
+                <div class="bench3d-meta">Uses built-in macOS speech framework</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Whisper Small.en (speech)</span><span class="bench3d-pill">Lightest offline</span></div>
+                  <div class="bench3d-val">417<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 11.9%;"></div></div>
+                <div class="bench3d-meta">~5% of 8 GB unified Mac RAM</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--pc">WIN PC</span><span class="bench3d-model">Parakeet 0.6B (speech)</span></div>
+                  <div class="bench3d-val">483<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--pc" style="width: 13.8%;"></div></div>
+                <div class="bench3d-meta">0 MB GPU VRAM · 32 GB desktop RAM</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 2.5 1.5B (AI cleanup)</span></div>
+                  <div class="bench3d-val">2,158<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 61.6%;"></div></div>
+                <div class="bench3d-meta">~2.1 GB · comfortable on 8 GB Mac</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 3 4B (AI cleanup)</span></div>
+                  <div class="bench3d-val">3,238<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--strained" style="width: 92.5%;"></div></div>
+                <div class="bench3d-meta">~3.2 GB · tight alongside browser on 8 GB Mac</div>
+              </div>
+            </div>
+          </div>
+
+          <p class="bench3d-foot">Mac bars reflect worst-case CPU-only testing (GPU off, 4 Performance cores); normal <code>Draftr.app</code> also enables Apple Metal GPU.</p>
+        </div>
+
         <div class="table-scroll">
           <table class="compare-table">
             <thead>
@@ -737,5 +882,35 @@
       </nav>
     </div>
   </footer>
+  <script>
+    (function () {
+      var board = document.getElementById("pc-vs-mac-chart");
+      if (!board) return;
+      var tabs = Array.from(board.querySelectorAll('[role="tab"]'));
+      var titleEl = document.getElementById("bench3d-title");
+      var subEl = document.getElementById("bench3d-sub");
+      function activate(tab, moveFocus) {
+        tabs.forEach(function (btn) {
+          var active = btn === tab;
+          btn.setAttribute("aria-selected", String(active));
+          btn.tabIndex = active ? 0 : -1;
+          var panel = document.getElementById(btn.getAttribute("aria-controls"));
+          if (panel) panel.hidden = !active;
+        });
+        if (titleEl && tab.dataset.title) titleEl.textContent = tab.dataset.title;
+        if (subEl && tab.dataset.sub) subEl.textContent = tab.dataset.sub;
+        if (moveFocus) tab.focus();
+      }
+      tabs.forEach(function (btn, idx) {
+        btn.addEventListener("click", function () { activate(btn, false); });
+        btn.addEventListener("keydown", function (e) {
+          if (e.key === "ArrowRight") { e.preventDefault(); activate(tabs[(idx + 1) % tabs.length], true); }
+          else if (e.key === "ArrowLeft") { e.preventDefault(); activate(tabs[(idx - 1 + tabs.length) % tabs.length], true); }
+          else if (e.key === "Home") { e.preventDefault(); activate(tabs[0], true); }
+          else if (e.key === "End") { e.preventDefault(); activate(tabs[tabs.length - 1], true); }
+        });
+      });
+    })();
+  </script>
 </body>
 </html>
