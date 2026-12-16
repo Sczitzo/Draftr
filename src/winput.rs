@@ -18,7 +18,9 @@ pub(crate) fn exceeds_recording_limit(elapsed: f32) -> bool {
 pub(crate) fn clipboard_sequence() -> Option<u32> {
     #[cfg(windows)]
     { clipboard_win::seq_num().map(std::num::NonZeroU32::get) }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { crate::macos::paste::clipboard_sequence() }
+    #[cfg(not(any(windows, target_os = "macos")))]
     { None }
 }
 
@@ -50,12 +52,36 @@ pub(crate) fn copy_for_manual_paste_with_html(
     }
 }
 
-#[cfg(all(not(windows), test))]
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn copy_if_clipboard_unchanged(text: &str, start: Option<u32>) -> bool {
+    crate::macos::paste::copy_if_clipboard_unchanged(text, start)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_for_manual_paste(
+    text: &str,
+    start: Option<u32>,
+    restore_clipboard: bool,
+) -> bool {
+    crate::macos::paste::copy_for_manual_paste(text, start, restore_clipboard)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_for_manual_paste_with_html(
+    text: &str,
+    html: Option<&str>,
+    start: Option<u32>,
+    restore_clipboard: bool,
+) -> bool {
+    crate::macos::paste::copy_for_manual_paste_with_html(text, html, start, restore_clipboard)
+}
+
+#[cfg(all(not(any(windows, target_os = "macos")), test))]
 pub(crate) fn copy_if_clipboard_unchanged(_text: &str, _start: Option<u32>) -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn copy_for_manual_paste(
     text: &str,
     start: Option<u32>,
@@ -64,7 +90,7 @@ pub(crate) fn copy_for_manual_paste(
     copy_for_manual_paste_with_html(text, None, start, restore_clipboard)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn copy_for_manual_paste_with_html(
     _text: &str,
     _html: Option<&str>,
@@ -128,8 +154,21 @@ pub fn hotkey_label(value: &str) -> String {
     value
         .split('+')
         .map(|part| match part.to_ascii_lowercase().as_str() {
+            "cmd" | "command" => {
+                if cfg!(target_os = "macos") {
+                    "\u{2318}".into()
+                } else {
+                    "Cmd".into()
+                }
+            }
             "ctrl" => "Ctrl".into(),
-            "alt" => "Alt".into(),
+            "alt" | "opt" | "option" => {
+                if cfg!(target_os = "macos") {
+                    "Option".into()
+                } else {
+                    "Alt".into()
+                }
+            }
             "shift" => "Shift".into(),
             "arrow_right" => "Right Arrow".into(),
             "arrow_left" => "Left Arrow".into(),
@@ -150,15 +189,51 @@ pub fn hotkey_label(value: &str) -> String {
         .join(" + ")
 }
 
+pub(crate) fn is_autolearn_denylisted_app_name(exe_name: &str) -> bool {
+    let base = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".app"))
+        .unwrap_or(&lower);
+    matches!(
+        stem,
+        "1password"
+            | "bitwarden"
+            | "keepass"
+            | "keepassxc"
+            | "dashlane"
+            | "enpass"
+            | "lastpass"
+            | "nordpass"
+            | "roboform"
+            | "keeperpasswordmanager"
+            | "keeper"
+            | "protonpass"
+            | "credentialuibroker"
+            | "mstsc"
+            | "keychain access"
+            | "passwords"
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Binding {
+pub(crate) enum Binding {
     Legacy(Hotkey),
     Registered { modifiers: u32, key: u32 },
     Controller(u16),
     MouseButton(i32),
 }
 
-fn binding(value: &str) -> Option<Binding> {
+pub(crate) fn binding(value: &str) -> Option<Binding> {
     if let Some(key) = crate::settings_bridge::parse_hotkey(value) {
         return Some(Binding::Legacy(key));
     }
@@ -172,16 +247,40 @@ fn binding(value: &str) -> Option<Binding> {
         return None;
     }
     let (prefix, trigger) = value.rsplit_once('+').unwrap_or(("", value));
-    let modifiers = match prefix {
-        "" if value == trigger => 0,
-        "alt" => 1,
-        "ctrl" => 2,
-        "ctrl+alt" => 3,
-        "shift" => 4,
-        "alt+shift" => 5,
-        "ctrl+shift" => 6,
-        "ctrl+alt+shift" => 7,
-        _ => return None,
+    let modifiers = if cfg!(target_os = "macos") {
+        if prefix.is_empty() && value == trigger {
+            0
+        } else {
+            let mut bits = 0_u32;
+            let mut last_rank: Option<u8> = None;
+            for part in prefix.split('+') {
+                let (rank, bit) = match part {
+                    "cmd" | "command" => (0, 8),
+                    "ctrl" => (1, 2),
+                    "alt" | "opt" | "option" => (2, 1),
+                    "shift" => (3, 4),
+                    _ => return None,
+                };
+                if last_rank.is_some_and(|prev| rank <= prev) {
+                    return None;
+                }
+                last_rank = Some(rank);
+                bits |= bit;
+            }
+            bits
+        }
+    } else {
+        match prefix {
+            "" if value == trigger => 0,
+            "alt" => 1,
+            "ctrl" => 2,
+            "ctrl+alt" => 3,
+            "shift" => 4,
+            "alt+shift" => 5,
+            "ctrl+shift" => 6,
+            "ctrl+alt+shift" => 7,
+            _ => return None,
+        }
     };
     let function = trigger.strip_prefix('f')
         .and_then(|number| number.parse::<u32>().ok())
@@ -293,6 +392,16 @@ pub struct Target {
 }
 
 impl Target {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn from_macos(pid: u32, window: isize) -> Self {
+        Self { window, pid, focus_pid: pid, thread: 0, focus: 0 }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pid_raw(self) -> u32 {
+        self.pid
+    }
+
     #[cfg(windows)]
     pub(crate) fn native_editor_identity(self) -> (usize, u32, usize, u32) {
         (self.window as usize, self.pid, self.focus as usize, self.thread)
@@ -330,21 +439,27 @@ impl Target {
         }
         #[cfg(windows)]
         { imp::target_window_classes(self) }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        { (self.app_name().unwrap_or_default(), String::new()) }
+        #[cfg(not(any(windows, target_os = "macos")))]
         { (String::new(), String::new()) }
     }
 
     pub fn history_app(self) -> Option<(String, Option<String>)> {
         #[cfg(windows)]
         { imp::history_app(self) }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        { crate::macos::paste::history_app(self) }
+        #[cfg(not(any(windows, target_os = "macos")))]
         { None }
     }
 
     pub fn app_name(self) -> Option<String> {
         #[cfg(windows)]
         { imp::app_name(self) }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        { crate::macos::paste::app_name(self) }
+        #[cfg(not(any(windows, target_os = "macos")))]
         { None }
     }
 
@@ -354,7 +469,9 @@ impl Target {
     pub fn browser_tone_title(self) -> Option<String> {
         #[cfg(windows)]
         { imp::browser_tone_title(self) }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        { crate::macos::paste::browser_tone_title(self) }
+        #[cfg(not(any(windows, target_os = "macos")))]
         { None }
     }
 }
@@ -368,7 +485,7 @@ fn matches_optional_hotkey_id(hk: Option<&str>, target: Hotkey) -> bool {
     hk.is_some_and(|raw| raw.trim().eq_ignore_ascii_case(id))
 }
 
-fn resolve_command_hotkey(
+pub(crate) fn resolve_command_hotkey(
     command_hotkey: Option<Hotkey>,
     primary_hotkey: Hotkey,
     registered_hotkey: Option<&str>,
@@ -384,7 +501,7 @@ fn resolve_command_hotkey(
     })
 }
 
-fn resolve_assistant_hotkey(
+pub(crate) fn resolve_assistant_hotkey(
     assistant_hotkey: Option<Hotkey>,
     command_hotkey: Option<Hotkey>,
     primary_hotkey: Hotkey,
@@ -419,7 +536,7 @@ fn app_label(path: &std::path::Path) -> Option<String> {
     Some(label.to_owned())
 }
 
-fn admit_delivery(
+pub(crate) fn admit_delivery(
     target: Target,
     foreground: Option<Target>,
     modifiers_down: bool,
@@ -483,6 +600,7 @@ mod imp {
             Hotkey::RightAlt => 0xA5,
             Hotkey::Pause => 0x13,
             Hotkey::ScrollLock => 0x91,
+            Hotkey::RightCommand | Hotkey::FnKey | Hotkey::LeftCtrl => 0,
         }
     }
 
@@ -3018,7 +3136,185 @@ mod imp {
 #[cfg(windows)]
 pub use imp::*;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::{Assessment, Delivery, DeliveryError, Hotkey, Target};
+    use crate::engine::Core;
+    use std::sync::Arc;
+
+    pub fn vk(_h: Hotkey) -> i32 {
+        0
+    }
+    pub fn check_hotkey_for_slot(
+        core: &Core,
+        slot: crate::settings_bridge::HotkeySlot,
+        choice: &str,
+    ) -> Assessment {
+        crate::macos::input::check_hotkey_for_slot(core, slot, choice)
+    }
+    pub fn save_hotkey_for_slot(
+        core: &Core,
+        slot: crate::settings_bridge::HotkeySlot,
+        choice: &str,
+        warning_acknowledged: bool,
+    ) -> bool {
+        crate::macos::input::save_hotkey_for_slot(core, slot, choice, warning_acknowledged)
+    }
+    pub fn clear_clean_hotkey(core: &Core) -> bool {
+        crate::macos::input::clear_clean_hotkey(core)
+    }
+    #[cfg(test)]
+    pub fn check_hotkey(core: &Core, choice: &str) -> Assessment {
+        check_hotkey_for_slot(core, crate::settings_bridge::HotkeySlot::PlainDictation, choice)
+    }
+    #[cfg(test)]
+    pub fn save_hotkey(core: &Core, choice: &str, warning_acknowledged: bool) -> bool {
+        save_hotkey_for_slot(
+            core,
+            crate::settings_bridge::HotkeySlot::PlainDictation,
+            choice,
+            warning_acknowledged,
+        )
+    }
+    pub fn capture_target() -> Option<Target> {
+        crate::macos::paste::capture_target()
+    }
+    pub fn spawn_hotkey_thread(core: Arc<Core>) {
+        crate::macos::input::spawn_hotkey_thread(core);
+    }
+    pub(crate) fn is_hwnd_uipi_blocked(_hwnd: isize) -> bool {
+        false
+    }
+    pub(crate) fn is_foreign_private_clipboard_open_now() -> bool {
+        false
+    }
+    pub(crate) fn is_escape_down() -> bool {
+        crate::macos::input::is_escape_down()
+    }
+    pub(crate) fn read_clipboard_text_safely() -> Option<String> {
+        arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok())
+    }
+    #[allow(dead_code)]
+    pub(crate) fn is_autolearn_denylisted_exe(exe_name: &str) -> bool {
+        super::is_autolearn_denylisted_app_name(exe_name)
+    }
+    pub(crate) fn deliver_draft(
+        text: &str,
+        target: Option<Target>,
+        allow_ctrl_v: bool,
+        restore_clipboard: bool,
+    ) -> Result<Delivery, DeliveryError> {
+        crate::macos::paste::deliver_draft(text, target, allow_ctrl_v, restore_clipboard)
+    }
+    pub(crate) fn deliver_dictation(
+        text: &str,
+        target: Option<Target>,
+        allow_ctrl_v: bool,
+        restore_clipboard: bool,
+    ) -> Result<Delivery, DeliveryError> {
+        crate::macos::paste::deliver_dictation(text, target, allow_ctrl_v, restore_clipboard)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn delivery_status() -> serde_json::Value {
+        crate::macos::paste::delivery_status()
+    }
+    pub(crate) fn clipboard_recovery_pending() -> bool {
+        crate::macos::paste::clipboard_recovery_pending()
+    }
+    pub(crate) type CommandClipboardSnapshot = crate::macos::paste::CommandClipboardSnapshot;
+    pub(crate) fn snapshot_clipboard_for_command(
+        restore_clipboard: bool,
+    ) -> Result<Option<CommandClipboardSnapshot>, String> {
+        crate::macos::paste::snapshot_clipboard_for_command(restore_clipboard)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn restore_clipboard_after_command(
+        snapshot: Option<CommandClipboardSnapshot>,
+        post_copy_seq: Option<u32>,
+    ) {
+        let _ = crate::macos::paste::restore_clipboard_after_command_checked(snapshot, post_copy_seq);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn restore_clipboard_after_command_checked(
+        snapshot: Option<CommandClipboardSnapshot>,
+        post_copy_seq: Option<u32>,
+    ) -> Result<(), String> {
+        crate::macos::paste::restore_clipboard_after_command_checked(snapshot, post_copy_seq)
+    }
+    pub(crate) fn restore_delivery_clipboard(confirmed: bool) -> serde_json::Value {
+        crate::macos::paste::restore_delivery_clipboard(confirmed)
+    }
+    pub(crate) fn discard_delivery_clipboard(confirmed: bool) -> serde_json::Value {
+        crate::macos::paste::discard_delivery_clipboard(confirmed)
+    }
+    pub(crate) fn prewarm_clipboard() {}
+    pub(crate) fn shutdown_clipboard() {}
+    pub fn register_child_pid(pid: u32) {
+        crate::macos::register_child_pid(pid);
+    }
+    pub fn unregister_child_pid(pid: u32) {
+        crate::macos::unregister_child_pid(pid);
+    }
+    pub fn sweep_orphaned_children() {
+        crate::macos::sweep_orphaned_children();
+    }
+    pub fn single_instance() -> bool {
+        crate::macos::single_instance()
+    }
+    pub fn take_show_request() -> bool {
+        crate::macos::take_show_request()
+    }
+    pub fn hide_window(_hwnd: isize) {}
+    pub fn show_window(_hwnd: isize) {
+        crate::macos::activate_app();
+    }
+    pub fn is_parked() -> bool {
+        false
+    }
+    pub fn window_visible(_hwnd: isize) -> bool {
+        true
+    }
+    #[allow(dead_code)]
+    pub fn set_window_exclude_from_capture(_hwnd: isize, _exclude: bool) -> bool {
+        false
+    }
+    pub(crate) fn show_quit_error(_hwnd: isize) {}
+    #[allow(dead_code)]
+    pub fn paste_rich_html_and_restore(
+        plain_text: &str,
+        html_fragment: &str,
+        target: Option<Target>,
+        allow_ctrl_v: bool,
+        restore_clipboard: bool,
+    ) -> Result<Delivery, DeliveryError> {
+        crate::macos::paste::paste_rich_html_and_restore(
+            plain_text,
+            html_fragment,
+            target,
+            allow_ctrl_v,
+            restore_clipboard,
+        )
+    }
+    #[allow(dead_code)]
+    pub(crate) fn take_last_paste_telemetry() -> Option<super::PasteFlightTelemetry> {
+        None
+    }
+    #[allow(dead_code)]
+    pub fn spawn_post_paste_edit_observer<F>(
+        _target: Target,
+        _pasted_text: String,
+        _existing_entries: Vec<crate::dictionary::DictionaryEntry>,
+        _on_candidates: F,
+    ) where
+        F: FnOnce(Vec<(String, String)>) + Send + 'static,
+    {
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use imp::*;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use super::{Assessment, Delivery, DeliveryError, Hotkey, Target};
     use crate::engine::Core;
@@ -3031,7 +3327,7 @@ mod imp {
         _slot: crate::settings_bridge::HotkeySlot,
         _choice: &str,
     ) -> Assessment {
-        ("blocked", "Hotkeys only work on Windows.")
+        ("blocked", "Hotkeys only work on Windows and macOS.")
     }
     pub fn save_hotkey_for_slot(
         _core: &Core,
@@ -3062,7 +3358,7 @@ mod imp {
     }
     pub fn spawn_hotkey_thread(_core: Arc<Core>) {}
     pub(crate) fn deliver_draft(_text: &str, _target: Option<Target>, _allow_ctrl_v: bool, _restore_clipboard: bool) -> Result<Delivery, DeliveryError> {
-        Err("typing into other apps only works on Windows".into())
+        Err("typing into other apps only works on Windows and macOS".into())
     }
     pub(crate) fn deliver_dictation(text: &str, target: Option<Target>, allow_ctrl_v: bool, restore_clipboard: bool) -> Result<Delivery, DeliveryError> {
         deliver_draft(text, target, allow_ctrl_v, restore_clipboard)
@@ -3121,6 +3417,7 @@ mod imp {
     pub fn set_window_exclude_from_capture(_hwnd: isize, _exclude: bool) -> bool {
         false
     }
+    pub(crate) fn show_quit_error(_hwnd: isize) {}
     #[allow(dead_code)]
     pub fn paste_rich_html_and_restore(
         _plain_text: &str,
@@ -3129,11 +3426,11 @@ mod imp {
         _allow_ctrl_v: bool,
         _restore_clipboard: bool,
     ) -> Result<Delivery, DeliveryError> {
-        Err("typing into other apps only works on Windows".into())
+        Err("typing into other apps only works on Windows and macOS".into())
     }
     #[allow(dead_code)]
-    pub(crate) fn is_autolearn_denylisted_exe(_exe_name: &str) -> bool {
-        false
+    pub(crate) fn is_autolearn_denylisted_exe(exe_name: &str) -> bool {
+        super::is_autolearn_denylisted_app_name(exe_name)
     }
     #[allow(dead_code)]
     pub(crate) fn take_last_paste_telemetry() -> Option<super::PasteFlightTelemetry> {
@@ -3151,7 +3448,7 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use imp::*;
 
 #[cfg(test)]
@@ -3677,7 +3974,7 @@ mod tests {
         assert!(matches!(paused, Err(DeliveryError::NotSent(_))));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn slot_hotkey_conflict_rejection_never_overwrites_other_slots() {
         use crate::settings_bridge::HotkeySlot;
@@ -3765,7 +4062,7 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn clean_hotkey_starts_unassigned_and_clears_via_clear_clean_hotkey() {
         use crate::settings_bridge::HotkeySlot;

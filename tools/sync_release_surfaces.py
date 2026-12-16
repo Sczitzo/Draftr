@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
+import hashlib
 import pathlib
 import re
 import shutil
@@ -298,11 +299,23 @@ def _check_alt_versions(text: str, label: str, tag: str, errors: list[str]) -> N
                     errors.append(f"{label}: stale UI screenshot alt version '{ver_hit}' in alt=\"{alt_text}\"")
 
 
+def _sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _check_release_url_versions(text: str, label: str, tag: str, errors: list[str]) -> None:
     for m in re.finditer(r"releases/(?:tag|download)/(v\d+\.\d+\.\d+)", text, re.IGNORECASE):
         found = m.group(1)
         if found != tag:
             errors.append(f"{label}: stale release URL tag '{found}' (expected {tag})")
+    for m in re.finditer(r"\bDraftr-(v\d+\.\d+\.\d+)-(?:windows-x64\.zip|macos-arm64\.dmg)\b", text, re.IGNORECASE):
+        found = m.group(1)
+        if found != tag:
+            errors.append(f"{label}: stale release artifact filename tag '{found}' (expected {tag})")
     for m in re.finditer(r"Draftr\s*\(`?(v\d+\.\d+\.\d+)`?\)", text):
         found = m.group(1)
         if found != tag:
@@ -341,6 +354,8 @@ def verify_surfaces(
     readme = readme_path.read_text(encoding="utf-8")
     if f"[{tag}](https://github.com/Sczitzo/Draftr/releases/tag/{tag})" not in readme:
         errors.append(f"README.md: missing current release link for {tag}")
+    if f"Draftr-{tag}-macos-arm64.dmg" not in readme:
+        errors.append(f"README.md: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
     _check_release_url_versions(readme, "README.md", tag, errors)
     if f"Inside the {tag} Windows ZIP" not in readme:
         errors.append(f"README.md: download table header does not reference {tag}")
@@ -354,6 +369,36 @@ def verify_surfaces(
         errors.append(f"README.md: missing voluntary support link ({TACO_DONATION_ID})")
     _check_theme_counts(readme_path, "README.md", expected_themes, errors)
     _check_local_media_files(main_root, main_root, "README.md", _find_relative_refs_markdown(readme), errors)
+    for m in re.finditer(r"1-Step Verify & Run\s*\(`?(v\d+\.\d+\.\d+)`?\)", readme):
+        if m.group(1) != tag:
+            errors.append(f"README.md: stale quickstart heading version '{m.group(0)}' (expected {tag})")
+    win_qs = re.search(
+        r"""Get-FileHash\b[^\r\n]*-Algorithm\s+SHA256[^\r\n]*-ne\s+["']([0-9a-fA-F]{64})["']""",
+        readme,
+    )
+    if not win_qs:
+        errors.append("README.md: missing Windows SHA-256 quickstart verification command")
+    mac_qs = re.search(
+        rf"""["']([0-9a-fA-F]{{64}})(?:  | \*)(?:\$dmg|[^\r\n"']*Draftr-{re.escape(tag)}-macos-arm64\.dmg)["']\s*\|\s*shasum\s+-a\s+256""",
+        readme,
+    )
+    if not mac_qs:
+        errors.append(f"README.md: missing macOS SHA-256 quickstart verification command for {tag}")
+    if dist_dir is not None:
+        win_zip_file = dist_dir / f"Draftr-{tag}-windows-x64.zip"
+        if win_qs and win_zip_file.is_file():
+            actual_win_sha = _sha256_file(win_zip_file)
+            if win_qs.group(1).lower() != actual_win_sha.lower():
+                errors.append(
+                    f"README.md: Windows quickstart SHA-256 '{win_qs.group(1)}' does not match dist ZIP '{actual_win_sha}'"
+                )
+        mac_dmg_file = dist_dir / f"Draftr-{tag}-macos-arm64.dmg"
+        if mac_qs and mac_dmg_file.is_file():
+            actual_mac_sha = _sha256_file(mac_dmg_file)
+            if mac_qs.group(1).lower() != actual_mac_sha.lower():
+                errors.append(
+                    f"README.md: macOS quickstart SHA-256 '{mac_qs.group(1)}' does not match dist DMG '{actual_mac_sha}'"
+                )
 
     # 2. CHANGELOG.md
     changelog = (main_root / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -364,13 +409,63 @@ def verify_surfaces(
     security = (main_root / "SECURITY.md").read_text(encoding="utf-8")
     if f"[{tag}]" not in security or f"| `{version}` |" not in security:
         errors.append(f"SECURITY.md: current supported version does not match {version}")
+    if f"| `< {version}` |" not in security and "| `< " in security:
+        errors.append(f"SECURITY.md: unsupported version table row does not match '< {version}'")
+    for m in re.finditer(r"git checkout\s+(v\d+\.\d+\.\d+)", security):
+        if m.group(1) != tag:
+            errors.append(f"SECURITY.md: stale build-from-source tag '{m.group(0)}' (expected {tag})")
+    if re.search(r"Settings\s*(?:→|->)\s*System\b", security):
+        errors.append(
+            "SECURITY.md: references retired 'Settings -> System' menu path (use 'App Preferences -> System & Connections')"
+        )
     _check_release_url_versions(security, "SECURITY.md", tag, errors)
+
+    # 3b. GitHub Issue Templates (when present)
+    tmpl_dir = main_root / ".github" / "ISSUE_TEMPLATE"
+    if tmpl_dir.is_dir():
+        bug_path = tmpl_dir / "bug_report.yml"
+        if not bug_path.is_file():
+            errors.append(".github/ISSUE_TEMPLATE/bug_report.yml: file missing")
+        else:
+            bug_text = bug_path.read_text(encoding="utf-8")
+            if "macOS" not in bug_text:
+                errors.append(".github/ISSUE_TEMPLATE/bug_report.yml: missing macOS platform guidance")
+            if re.search(r"Settings\s*(?:→|->)\s*System\b", bug_text):
+                errors.append(".github/ISSUE_TEMPLATE/bug_report.yml: references retired 'Settings -> System' menu path")
+            bug_placeholders = re.findall(r"^\s*placeholder:\s*['\"]?(v\d+\.\d+\.\d+)['\"]?\s*$", bug_text, re.MULTILINE)
+            if not bug_placeholders:
+                errors.append(".github/ISSUE_TEMPLATE/bug_report.yml: missing version placeholder")
+            for ph in bug_placeholders:
+                if ph != tag:
+                    errors.append(f".github/ISSUE_TEMPLATE/bug_report.yml: stale version placeholder '{ph}' (expected {tag})")
+        feat_path = tmpl_dir / "feature_request.yml"
+        if not feat_path.is_file():
+            errors.append(".github/ISSUE_TEMPLATE/feature_request.yml: file missing")
+        else:
+            feat_text = feat_path.read_text(encoding="utf-8")
+            feat_placeholders = re.findall(r"^\s*placeholder:\s*['\"]?(v\d+\.\d+\.\d+)['\"]?\s*$", feat_text, re.MULTILINE)
+            if not feat_placeholders:
+                errors.append(".github/ISSUE_TEMPLATE/feature_request.yml: missing version placeholder")
+            for ph in feat_placeholders:
+                if ph != tag:
+                    errors.append(f".github/ISSUE_TEMPLATE/feature_request.yml: stale version placeholder '{ph}' (expected {tag})")
+        cfg_path = tmpl_dir / "config.yml"
+        if not cfg_path.is_file():
+            errors.append(".github/ISSUE_TEMPLATE/config.yml: file missing")
+        else:
+            cfg_text = cfg_path.read_text(encoding="utf-8")
+            if "https://github.com/Sczitzo/draftr/security/advisories/new" not in cfg_text:
+                errors.append(
+                    ".github/ISSUE_TEMPLATE/config.yml: missing private security advisory link 'https://github.com/Sczitzo/draftr/security/advisories/new'"
+                )
 
     # 4. llms.txt
     llms_path = main_root / "llms.txt"
     llms = llms_path.read_text(encoding="utf-8")
     if f"Draftr {tag}" not in llms or f"Draftr-{tag}-windows-x64.zip" not in llms:
         errors.append(f"llms.txt: missing current release {tag} references")
+    if f"Draftr-{tag}-macos-arm64.dmg" not in llms:
+        errors.append(f"llms.txt: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
     _check_release_url_versions(llms, "llms.txt", tag, errors)
     _check_theme_counts(llms_path, "llms.txt", expected_themes, errors)
 
@@ -402,6 +497,8 @@ def verify_surfaces(
             errors.append(f"gh-pages/index.html: JSON-LD softwareVersion is not {version}")
         if f"Draftr-{tag}-windows-x64.zip" not in index_html:
             errors.append(f"gh-pages/index.html: downloadUrl does not reference {tag}")
+        if f"Draftr-{tag}-macos-arm64.dmg" not in index_html:
+            errors.append(f"gh-pages/index.html: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
         if f"releases/tag/{tag}" not in index_html:
             errors.append(f"gh-pages/index.html: missing release tag link for {tag}")
         _check_release_url_versions(index_html, "gh-pages/index.html", tag, errors)
@@ -446,6 +543,8 @@ def verify_surfaces(
                 errors.append(f"gh-pages/faq.html: JSON-LD softwareVersion is not {version}")
             if f"Draftr-{tag}-windows-x64.zip" not in faq_html:
                 errors.append(f"gh-pages/faq.html: downloadUrl does not reference {tag}")
+            if f"Draftr-{tag}-macos-arm64.dmg" not in faq_html:
+                errors.append(f"gh-pages/faq.html: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
             if f"releases/tag/{tag}" not in faq_html:
                 errors.append(f"gh-pages/faq.html: missing release tag link for {tag}")
             _check_release_url_versions(faq_html, "gh-pages/faq.html", tag, errors)

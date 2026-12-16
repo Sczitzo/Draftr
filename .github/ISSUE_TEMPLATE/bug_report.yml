@@ -12,19 +12,19 @@ body:
     id: version
     attributes:
       label: Draftr Version
-      description: "Enter the version shown in Settings → System."
-      placeholder: v1.20.1
+      description: "Enter the version shown in App Preferences → System & Connections."
+      placeholder: v1.24.0
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: Windows version, speech engine, and AI/formatting mode.
+      description: "OS version (Windows 10/11 or macOS 14.2+ Apple Silicon), speech engine, and AI/cleanup mode."
       placeholder: |
-        OS: Windows 11 (Build 26300)
-        Speech: Parakeet 0.6B
-        Formatting: Off / Built-in AI / Ollama
+        OS: Windows 11 (Build 26100) or macOS 15.2 (Apple M2)
+        Speech: Parakeet 0.6B (Windows) / Whisper Small.en / Apple Speech
+        Cleanup & AI: Off / Built-in AI / Ollama / Cloud
   - type: textarea
     id: what_happened
     attributes:
@@ -39,13 +39,13 @@ body:
       description: How can we trigger this? (e.g. target app name, hotkey, audio format, theme/layout)
       placeholder: |
         1. Open ...
-        2. Hold Right Ctrl and ...
+        2. Hold Right Ctrl (Windows) or Right Option (macOS) and ...
         3. See ...
   - type: textarea
     id: diagnostics
     attributes:
       label: Redacted Draftr Diagnostics (optional)
-      description: Paste the output of Copy diagnostics (Help & Tour or Settings -> System -> Diagnostics).
+      description: "Paste the output of Copy diagnostics (Help & Tour or App Preferences → System & Connections → Copy diagnostics)."
       render: markdown
   - type: checkboxes
     id: privacy

@@ -1388,13 +1388,13 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         .unwrap_or_else(std::env::temp_dir)
         .join("Draftr");
     let speech_dir = ctx.data_dir.join("models").join("speech");
-    let llm_dir = if is_live_data_dir {
+    let llm_dir = if is_live_data_dir && !cfg!(target_os = "macos") {
         local_root.join("models").join("llm")
     } else {
         ctx.data_dir.join("models").join("llm")
     };
     let whisper_rt = ctx.data_dir.join("runtimes").join("whisper-cpp");
-    let llama_rt = if is_live_data_dir {
+    let llama_rt = if is_live_data_dir && !cfg!(target_os = "macos") {
         local_root.join("runtimes").join("llama-cpp")
     } else {
         ctx.data_dir.join("runtimes").join("llama-cpp")
@@ -1412,6 +1412,8 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             }
         }
         storage::SpeechChoice::Transcribe => "Parakeet Unified English 0.6B".into(),
+        storage::SpeechChoice::AppleSpeech => "Apple SpeechAnalyzer".into(),
+        storage::SpeechChoice::Qwen3Asr => "Qwen3-ASR 0.6B".into(),
         storage::SpeechChoice::Auto => {
             if !settings.whisper_model.trim().is_empty()
                 && Path::new(settings.whisper_model.trim()).is_file()
@@ -1421,6 +1423,8 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
                     .and_then(|n| n.to_str())
                     .unwrap_or("Whisper")
                     .to_owned()
+            } else if cfg!(target_os = "macos") {
+                "Apple SpeechAnalyzer".into()
             } else {
                 "Parakeet Unified English 0.6B".into()
             }
@@ -2295,6 +2299,14 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_write_lock_acquires_and_releases_cleanly() {
+        let lock = DataWriteLock::acquire().expect("first lock acquire");
+        drop(lock);
+        let lock2 = DataWriteLock::acquire().expect("second lock acquire after drop");
+        drop(lock2);
     }
 
     #[test]

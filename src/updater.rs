@@ -264,6 +264,15 @@ impl UpdateManager {
     }
 
     pub fn start_download(self: &Arc<Self>) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            return Err(
+                "In-place self-updating is disabled on macOS for now. Click Open Releases to download the latest .dmg."
+                    .into(),
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Could not locate the running Draftr executable: {e}"))?;
         let staged_path = staged_exe_path(&current_exe);
@@ -354,6 +363,7 @@ impl UpdateManager {
             return Err(format!("Could not start download thread: {err}"));
         }
         Ok(())
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -662,6 +672,29 @@ fn check_latest_github_release(
         return Ok(None);
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let _ = public_key_b64;
+        let release_url = release["html_url"]
+            .as_str()
+            .filter(|u| u.starts_with(crate::diagnostics::APPROVED_GITHUB_PREFIX))
+            .unwrap_or("https://github.com/Sczitzo/draftr/releases/latest")
+            .to_owned();
+        let notes = release["body"].as_str().map(sanitize_notes).unwrap_or_default();
+        return Ok(Some(AvailableUpdate {
+            version: format!("{}.{}.{}", tag_ver.major, tag_ver.minor, tag_ver.patch),
+            asset: String::new(),
+            sha256: String::new(),
+            size: 0,
+            signature: String::new(),
+            notes,
+            download_url: release_url,
+            companion_cli: None,
+        }));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
     let assets = release["assets"]
         .as_array()
         .ok_or_else(|| "Latest release has no downloadable assets.".to_owned())?;
@@ -751,6 +784,7 @@ fn check_latest_github_release(
         download_url: exe_url.to_owned(),
         companion_cli,
     }))
+    }
 }
 
 fn remove_file_if_regular(path: &Path) -> Result<(), String> {
@@ -1112,6 +1146,13 @@ pub fn swap_and_relaunch(
     public_key_b64: &str,
     launch_replacement: bool,
 ) -> Result<(), String> {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let _ = (current_exe, staged_path, update, current_version, public_key_b64, launch_replacement);
+        return Err("In-place executable swap is not enabled on macOS.".into());
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
     verify_staged_file(staged_path, update, current_version, public_key_b64)?;
 
     let backup = backup_exe_path(current_exe);
@@ -1200,6 +1241,7 @@ pub fn swap_and_relaunch(
         }
     }
     Ok(())
+    }
 }
 
 /// Runs BEFORE `single_instance()` ONLY when launched with `--after-update <pid>`.

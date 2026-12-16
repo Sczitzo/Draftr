@@ -956,7 +956,11 @@ fn render_window_options_body(
                 HomeOptionsTab::Capture => {
                     compact_group(ui, p, None, |ui| {
                         let hk_label = if view.hotkey_display.is_empty() {
-                            "Right Ctrl"
+                            if cfg!(target_os = "macos") {
+                                "Right Option"
+                            } else {
+                                "Right Ctrl"
+                            }
                         } else {
                             view.hotkey_display
                         };
@@ -2750,7 +2754,6 @@ pub fn render_slim_app_preferences(
         }
         SlimPrefsTab::SystemConnections => {
             settings::render_system_updates_card(ui, p, view, actions);
-            #[cfg(windows)]
             settings::render_codex_live_setup(ui, p, view, actions);
             if !view.settings.dictation_only {
                 ui.add_space(12.0);
@@ -2844,7 +2847,7 @@ fn render_unified_hotkeys_card(
     widgets::frame_titled(
         ui,
         p,
-        "All Global Hotkeys (Unified Conflict Map)",
+        "Global Hotkeys (Conflict Map)",
         Some("4 slots"),
         false,
         |ui| {
@@ -2856,7 +2859,11 @@ fn render_unified_hotkeys_card(
                     Some("Hold to talk or tap to lock hands-free. Local speech only."),
                     |ui| {
                         let lbl = if view.hotkey_display.is_empty() {
-                            "Right Ctrl"
+                            if cfg!(target_os = "macos") {
+                                "Right Option"
+                            } else {
+                                "Right Ctrl"
+                            }
                         } else {
                             view.hotkey_display
                         };

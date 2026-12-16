@@ -1,5 +1,6 @@
 """Unit tests for tools/sync_release_surfaces.py."""
 
+import hashlib
 import pathlib
 import struct
 import sys
@@ -41,10 +42,15 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
     (main_root / "docs" / "images" / "readme").mkdir(parents=True)
     (main_root / "assets").mkdir(parents=True)
     (main_root / ".ai-context").mkdir(parents=True)
+    (main_root / ".github" / "ISSUE_TEMPLATE").mkdir(parents=True)
     (pages_root / "images").mkdir(parents=True)
     (pages_root / "guides").mkdir(parents=True)
     (pages_root / "assets").mkdir(parents=True)
     (dist_root / "Draftr").mkdir(parents=True)
+
+    win_zip_bytes = b"PK\x05\x06" + b"\x00" * 18
+    win_zip_sha = hashlib.sha256(win_zip_bytes).hexdigest()
+    mac_dmg_sha = "b" * 64
 
     (main_root / "Cargo.toml").write_text(
         f'[package]\nname = "draftr"\nversion = "{version}"\n',
@@ -86,7 +92,19 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
     (main_root / "README.md").write_text(
         f"# Draftr\n\n"
         f"**Current release** [v{version}](https://github.com/Sczitzo/Draftr/releases/tag/v{version})"
-        f" · **729 MB** download · **818 MB** extracted\n\n"
+        f" · **729 MB** download · **818 MB** extracted · [Draftr-v{version}-macos-arm64.dmg](https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-macos-arm64.dmg)\n\n"
+        f"## 1-Step Verify & Run (`v{version}`)\n\n"
+        f"```powershell\n"
+        f'$zip = "$env:TEMP\\Draftr-v{version}-windows-x64.zip"; $dir = "$env:LOCALAPPDATA\\Programs"\n'
+        f'curl.exe -fLo "$zip" "https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-windows-x64.zip"\n'
+        f'if ((Get-FileHash "$zip" -Algorithm SHA256).Hash -ne "{win_zip_sha.upper()}") {{ throw "SHA-256 mismatch" }}\n'
+        f"```\n\n"
+        f"```zsh\n"
+        f'dmg="${{TMPDIR%/}}/Draftr-v{version}-macos-arm64.dmg"\n'
+        f'curl -fLo "$dmg" "https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-macos-arm64.dmg" && \\\n'
+        f'echo "{mac_dmg_sha}  $dmg" | shasum -a 256 -c - && \\\n'
+        f'open "$dmg"\n'
+        f"```\n\n"
         f"| Inside the v{version} Windows ZIP | Extracted size |\n"
         f"| English speech model | 731.4 MB |\n"
         f"| Desktop app (`Draftr.exe`) | 26.5 MB |\n"
@@ -118,6 +136,7 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
         f"> Draftr v{version} is a free Windows app.\n"
         f"- [Draftr v{version}](https://github.com/Sczitzo/Draftr/releases/tag/v{version}) — "
         f"Download Draftr-v{version}-windows-x64.zip (729 MB). Extract all 25 files (818 MB).\n"
+        f"- macOS Apple Silicon: Download Draftr-v{version}-macos-arm64.dmg (14.7 MB).\n"
         f"- Includes the 731.4 MB speech model, 26.5 MB desktop app, and 3.7 MB command-line tool.\n"
         f"- Draftr v1.20.1 measurements, December 11, 2026.\n"
         f"- 24 WCAG AA-verified themes.\n"
@@ -130,6 +149,37 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
     (main_root / ".ai-context" / "REDDIT-FEEDBACK.md").write_text(
         "## Watched posts\n\n"
         "- [r/SideProject](https://www.reddit.com/r/SideProject/comments/1yi0km2/i_built_draftr/) · `1yi0km2`\n",
+        encoding="utf-8",
+    )
+    (main_root / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml").write_text(
+        f"name: Bug Report\n"
+        f"body:\n"
+        f"  - type: input\n"
+        f"    id: version\n"
+        f"    attributes:\n"
+        f'      description: "Enter the version shown in App Preferences → System & Connections."\n'
+        f"      placeholder: v{version}\n"
+        f"  - type: textarea\n"
+        f"    id: environment\n"
+        f"    attributes:\n"
+        f'      description: "Windows 10/11 or macOS 14.2+ Apple Silicon"\n',
+        encoding="utf-8",
+    )
+    (main_root / ".github" / "ISSUE_TEMPLATE" / "feature_request.yml").write_text(
+        f"name: Feature Request\n"
+        f"body:\n"
+        f"  - type: input\n"
+        f"    id: version\n"
+        f"    attributes:\n"
+        f"      placeholder: v{version}\n",
+        encoding="utf-8",
+    )
+    (main_root / ".github" / "ISSUE_TEMPLATE" / "config.yml").write_text(
+        "blank_issues_enabled: false\n"
+        "contact_links:\n"
+        "  - name: Security\n"
+        "    url: https://github.com/Sczitzo/draftr/security/advisories/new\n"
+        "    about: Private security report\n",
         encoding="utf-8",
     )
 
@@ -152,6 +202,7 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
         f'"downloadUrl": "https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-windows-x64.zip"}}'
         f'</script></head><body>\n'
         f'<a href="https://github.com/Sczitzo/Draftr/releases/tag/v{version}">Release v{version}</a>\n'
+        f'<a href="https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-macos-arm64.dmg">macOS DMG</a>\n'
         f'<p>729 MB ZIP · 818 MB extracted · 25 files · 731.4 MB · 26.5 MB · 3.7 MB</p>\n'
         f'<p>24 WCAG AA-verified themes.</p>\n'
         f'</body></html>\n',
@@ -170,6 +221,7 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
         f'"downloadUrl": "https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-windows-x64.zip"}}'
         f'</script></head><body>\n'
         f'<a href="https://github.com/Sczitzo/Draftr/releases/tag/v{version}">v{version}</a>\n'
+        f'<a href="https://github.com/Sczitzo/Draftr/releases/download/v{version}/Draftr-v{version}-macos-arm64.dmg">macOS DMG</a>\n'
         f'<p>729 MB download · 818 MB extracted · all 25 files · 731.4 MB · 26.5 MB · 3.7 MB</p>\n'
         f'<p>The review did not cover v{version}.</p>\n'
         f'<p>Switch across 24 WCAG AA-verified themes.</p>\n'
@@ -194,7 +246,7 @@ def build_valid_fixture(root: pathlib.Path, version: str = "1.22.0") -> tuple[pa
 
     for i in range(25):
         (dist_root / "Draftr" / f"file_{i:02d}.bin").write_bytes(b"x")
-    (dist_root / f"Draftr-v{version}-windows-x64.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    (dist_root / f"Draftr-v{version}-windows-x64.zip").write_bytes(win_zip_bytes)
 
     return main_root, pages_root, dist_root
 
@@ -578,6 +630,99 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 srs.validate_pages_images_dir(pages_root)
             self.assertEqual(srs.validate_pages_images_dir(pages_root / "images"), (pages_root / "images").resolve())
+
+    def test_verify_catches_missing_macos_dmg_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp))
+            for rel in (
+                main_root / "README.md",
+                main_root / "llms.txt",
+                pages_root / "index.html",
+                pages_root / "faq.html",
+            ):
+                rel.write_text(
+                    rel.read_text(encoding="utf-8").replace("Draftr-v1.22.0-macos-arm64.dmg", "REMOVED"),
+                    encoding="utf-8",
+                )
+            (pages_root / "llms.txt").write_text((main_root / "llms.txt").read_text(encoding="utf-8"), encoding="utf-8")
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("README.md" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
+            self.assertTrue(any("llms.txt" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
+            self.assertTrue(any("index.html" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
+            self.assertTrue(any("faq.html" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
+
+    def test_verify_catches_phase1_quickstart_hash_filename_and_issue_template_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, dist_root = build_valid_fixture(pathlib.Path(tmp))
+            metrics = srs.DistMetrics(
+                zip_mb=729,
+                extracted_mb=818,
+                extracted_mb_1dp="818.3",
+                file_count=25,
+                model_mb_1dp="731.4",
+                exe_mb_1dp="26.5",
+                cli_mb_1dp="3.7",
+            )
+            self.assertEqual(
+                srs.verify_surfaces(main_root, pages_root=pages_root, dist_dir=dist_root, dist_metrics=metrics),
+                [],
+            )
+
+            # 1. Standalone stale filename + mismatched Windows/macOS SHA-256 hashes
+            dmg_bytes = b"fake-dmg-payload"
+            (dist_root / "Draftr-v1.22.0-macos-arm64.dmg").write_bytes(dmg_bytes)
+            readme = main_root / "README.md"
+            orig_readme = readme.read_text(encoding="utf-8")
+            readme.write_text(
+                orig_readme
+                .replace(hashlib.sha256(b"PK\x05\x06" + b"\x00" * 18).hexdigest().upper(), "A" * 64)
+                .replace("1-Step Verify & Run (`v1.22.0`)", "1-Step Verify & Run (`v1.21.0`)")
+                + '\n$stale = "$env:TEMP\\Draftr-v1.21.0-windows-x64.zip"\n'
+                + '$badcase = "Draftr-V1.22.0-windows-x64.zip"\n',
+                encoding="utf-8",
+            )
+            security = main_root / "SECURITY.md"
+            security.write_text(
+                security.read_text(encoding="utf-8")
+                + "\n| `< 1.21.0` | Old |\nCheck Settings → System and `git checkout v1.21.0`.\n",
+                encoding="utf-8",
+            )
+            tmpl = main_root / ".github" / "ISSUE_TEMPLATE"
+            (tmpl / "bug_report.yml").write_text(
+                "name: Bug Report\nplaceholder: v1.21.0\ndescription: Settings -> System\n",
+                encoding="utf-8",
+            )
+            (tmpl / "feature_request.yml").write_text(
+                "name: Feature Request\nplaceholder: v1.21.0\n",
+                encoding="utf-8",
+            )
+            (tmpl / "config.yml").write_text("blank_issues_enabled: false\n", encoding="utf-8")
+
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root, dist_dir=dist_root, dist_metrics=metrics)
+            self.assertTrue(any("README.md" in e and "v1.21.0" in e for e in errors), errors)
+            self.assertTrue(any("README.md" in e and "V1.22.0" in e for e in errors), errors)
+            self.assertTrue(any("stale quickstart heading" in e for e in errors), errors)
+            self.assertTrue(any("Windows quickstart SHA-256" in e for e in errors), errors)
+            self.assertTrue(any("macOS quickstart SHA-256" in e for e in errors), errors)
+            self.assertTrue(any("SECURITY.md" in e and "Settings" in e for e in errors), errors)
+            self.assertTrue(any("SECURITY.md" in e and "git checkout v1.21.0" in e for e in errors), errors)
+            self.assertTrue(any("SECURITY.md" in e and "< 1.22.0" in e for e in errors), errors)
+            self.assertTrue(any("bug_report.yml" in e and "macOS" in e for e in errors), errors)
+            self.assertTrue(any("bug_report.yml" in e and "v1.21.0" in e for e in errors), errors)
+            self.assertTrue(any("bug_report.yml" in e and "Settings" in e for e in errors), errors)
+            self.assertTrue(any("feature_request.yml" in e and "v1.21.0" in e for e in errors), errors)
+            self.assertTrue(any("config.yml" in e and "security/advisories/new" in e for e in errors), errors)
+
+            # 2. Missing quickstart SHA-256 commands or single-space shasum separator
+            readme.write_text(
+                orig_readme
+                .replace("Get-FileHash", "NoHash")
+                .replace(f'{"b" * 64}  $dmg', f'{"b" * 64} $dmg'),
+                encoding="utf-8",
+            )
+            errors_missing = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("missing Windows SHA-256 quickstart" in e for e in errors_missing), errors_missing)
+            self.assertTrue(any("missing macOS SHA-256 quickstart" in e for e in errors_missing), errors_missing)
 
 
 if __name__ == "__main__":

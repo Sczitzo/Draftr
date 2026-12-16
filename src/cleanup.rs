@@ -2945,10 +2945,7 @@ pub fn remove_user_env_var(name: &str) -> Result<String, String> {
                 let mut vars = parse_macos_launch_agent_plist(&xml);
                 vars.remove(name);
                 if vars.is_empty() {
-                    extern "C" {
-                        fn geteuid() -> u32;
-                    }
-                    let uid = unsafe { geteuid() };
+                    let uid = unsafe { libc::geteuid() };
                     let _ = std::process::Command::new("/bin/launchctl")
                         .arg("bootout")
                         .arg(format!("gui/{uid}"))

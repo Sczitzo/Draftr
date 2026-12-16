@@ -137,7 +137,18 @@ pub(crate) fn hotkey_id(hotkey: Hotkey) -> &'static str {
 }
 
 pub(crate) fn parse_hotkey(id: &str) -> Option<Hotkey> {
-    Hotkey::ALL.into_iter().find(|key| hotkey_id(*key) == id)
+    [
+        Hotkey::RightCtrl,
+        Hotkey::RightShift,
+        Hotkey::RightAlt,
+        Hotkey::Pause,
+        Hotkey::ScrollLock,
+        Hotkey::RightCommand,
+        Hotkey::FnKey,
+        Hotkey::LeftCtrl,
+    ]
+    .into_iter()
+    .find(|key| hotkey_id(*key) == id)
 }
 
 fn speech_id(settings: &Settings) -> String {
@@ -177,7 +188,18 @@ fn is_valid_speech_model(settings: &Settings, preview: bool, id: &str) -> bool {
         };
         return speech::probe(&probe_parakeet).is_ok();
     }
-    if models::find_whisper_cli(settings).is_none() {
+    #[cfg(target_os = "macos")]
+    {
+        if id == models::APPLE_SPEECH_ID {
+            return models::apple_speech_installed();
+        }
+        if id == models::QWEN3_ASR_ID {
+            return models::qwen3_asr_installed();
+        }
+    }
+    if models::find_whisper_cli(settings).is_none()
+        && !(cfg!(target_os = "macos") && models::find_whisper_pipe_worker().is_some())
+    {
         return false;
     }
     if id == "whisper-cpp" {
@@ -208,6 +230,34 @@ pub fn set_speech_model(core: &Core, id: &str) -> bool {
             s.speech_engine = SpeechChoice::Transcribe;
             true
         }
+        id if id == models::APPLE_SPEECH_ID => {
+            #[cfg(target_os = "macos")]
+            {
+                if !models::apple_speech_installed() {
+                    return false;
+                }
+                s.speech_engine = SpeechChoice::AppleSpeech;
+                true
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        }
+        id if id == models::QWEN3_ASR_ID => {
+            #[cfg(target_os = "macos")]
+            {
+                if !models::qwen3_asr_installed() {
+                    return false;
+                }
+                s.speech_engine = SpeechChoice::Qwen3Asr;
+                true
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        }
         "whisper-cpp" => {
             s.speech_engine = SpeechChoice::WhisperCli;
             true
@@ -216,17 +266,21 @@ pub fn set_speech_model(core: &Core, id: &str) -> bool {
             let Some(entry) = models::find_speech_entry(id) else {
                 return false;
             };
-            let Some(cli) = models::find_whisper_cli(s) else {
-                return false;
-            };
             let Some(model_path) = models::managed_whisper_model_path(entry) else {
                 return false;
             };
-            if !cli.is_file() || !model_path.is_file() {
+            if !model_path.is_file() {
+                return false;
+            }
+            if let Some(cli) = models::find_whisper_cli(s) {
+                if !cli.is_file() {
+                    return false;
+                }
+                s.whisper_cli = cli.to_string_lossy().into_owned();
+            } else if !(cfg!(target_os = "macos") && models::find_whisper_pipe_worker().is_some()) {
                 return false;
             }
             s.speech_engine = SpeechChoice::WhisperCli;
-            s.whisper_cli = cli.to_string_lossy().into_owned();
             s.whisper_model = model_path.to_string_lossy().into_owned();
             true
         }
@@ -314,6 +368,22 @@ pub(crate) fn upsert_app_tone_rule(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_hotkey_ids_round_trip() {
+        for hk in [
+            Hotkey::RightCtrl,
+            Hotkey::RightShift,
+            Hotkey::RightAlt,
+            Hotkey::Pause,
+            Hotkey::ScrollLock,
+            Hotkey::RightCommand,
+            Hotkey::FnKey,
+            Hotkey::LeftCtrl,
+        ] {
+            assert_eq!(parse_hotkey(hotkey_id(hk)), Some(hk));
+        }
+    }
 
     #[test]
     fn clear_log_files_removes_known_logs_and_ignores_missing() {
@@ -443,7 +513,7 @@ mod tests {
             Some(Hotkey::RightCtrl)
         );
         let default_dict = Settings::default();
-        assert!(validate_command_hotkey_choice(Some(Hotkey::RightCtrl), &default_dict).is_err());
+        assert!(validate_command_hotkey_choice(Some(default_dict.hotkey), &default_dict).is_err());
         assert_eq!(
             validate_command_hotkey_choice(Some(Hotkey::Pause), &default_dict).unwrap(),
             Some(Hotkey::Pause)
@@ -459,7 +529,7 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_command_hotkey_choice(Some(Hotkey::ScrollLock), &with_asst).is_err());
-        assert!(validate_assistant_hotkey_choice(Some(Hotkey::RightCtrl), &with_asst).is_err());
+        assert!(validate_assistant_hotkey_choice(Some(with_asst.hotkey), &with_asst).is_err());
         assert_eq!(
             validate_assistant_hotkey_choice(Some(Hotkey::Pause), &with_asst).unwrap(),
             Some(Hotkey::Pause)
