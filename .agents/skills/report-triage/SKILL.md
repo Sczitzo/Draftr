@@ -19,7 +19,7 @@ Use when the owner asks to `"triage Draftr reports"`, `"check bug reports"`, or 
      python tools/triage_reports.py summarize --fetch-d1
      ```
 2. **Sync Private Board (with Owner Approval if Mutating):**
-   - Run `python tools/triage_reports.py sync-board --input <export.json> --owner Sczitzo --project <N> --dry-run` first.
+   - Run `python tools/triage_reports.py sync-board --input <export.json> --owner Sczitzo --project 2 --dry-run` first (`Project #2` = **Draftr Development**).
    - If `gh` lacks the `project` scope, ask the owner to run `gh auth refresh -s project`.
    - After creating private draft cards, mark synced D1 row IDs `triage_status = 'triaged'` with the generated `UPDATE` SQL.
 3. **Diagnose & Draft Bounded Fix (Auto-TDD):**

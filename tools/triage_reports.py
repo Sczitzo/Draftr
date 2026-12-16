@@ -256,6 +256,31 @@ def check_gh_project_scope() -> tuple[bool, str]:
     )
 
 
+def format_wrangler_error(stdout: str, stderr: str) -> str:
+    """Prefer Wrangler JSON/API error details on stdout over noisy npm warn lines on stderr."""
+    out = (stdout or "").strip()
+    err_lines = [
+        line.strip()
+        for line in (stderr or "").splitlines()
+        if line.strip() and not line.strip().lower().startswith("npm warn")
+    ]
+    parts: list[str] = []
+    if out and ("error" in out.lower() or out.startswith("{")):
+        parts.append(out)
+    if err_lines:
+        parts.append("\n".join(err_lines))
+    if not parts:
+        fallback = out or (stderr or "").strip() or "unknown error"
+        parts.append(fallback)
+    detail = "\n".join(parts)
+    if "7403" in detail:
+        detail += (
+            " (Tip: local wrangler is logged into another Cloudflare account; "
+            "query Sczitzo D1 via Cloudflare MCP or pass CLOUDFLARE_API_TOKEN and pipe JSON to --input.)"
+        )
+    return detail
+
+
 def fetch_d1_untriaged_rows(limit: int = 100) -> list[dict[str, Any]]:
     sql = (
         "SELECT id, created_unix, created_iso, version, kind, issue_tag, fingerprint, "
@@ -271,7 +296,7 @@ def fetch_d1_untriaged_rows(limit: int = 100) -> list[dict[str, Any]]:
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"Wrangler D1 query failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        raise RuntimeError(f"Wrangler D1 query failed: {format_wrangler_error(proc.stdout or '', proc.stderr or '')}")
     return parse_d1_rows(json.loads(proc.stdout))
 
 
@@ -303,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("--fetch-d1", action="store_true", help="Query remote Cloudflare D1 via wrangler")
     p_sync.add_argument("--limit", type=int, default=100, help="Max rows when fetching from D1")
     p_sync.add_argument("--owner", default="Sczitzo", help="GitHub project owner")
-    p_sync.add_argument("--project", type=int, default=1, help="Private GitHub Project number")
+    p_sync.add_argument("--project", type=int, default=2, help="Private GitHub Project number (default: 2 = Draftr Development)")
     p_sync.add_argument("--dry-run", action="store_true", help="Preview board cards + D1 SQL without writing")
 
     args = parser.parse_args(argv)

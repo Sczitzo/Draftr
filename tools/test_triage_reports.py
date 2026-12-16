@@ -1,10 +1,12 @@
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import triage_reports as tr
@@ -150,6 +152,47 @@ class TriageReportsTests(unittest.TestCase):
             self.assertIn("[DRY-RUN] Board card: [delivery_issue] nothing_pasted (fp-abc123, x1)", out)
             self.assertIn("UPDATE feedback SET triage_status = 'triaged'", out)
             self.assertIn("WHERE id IN (42);", out)
+
+    def test_sync_board_defaults_to_draftr_development_project_2(self):
+        rows = [
+            {
+                "id": 42,
+                "created_unix": 1700000500,
+                "created_iso": "2026-12-16T11:15:00Z",
+                "version": "1.24.1",
+                "kind": "delivery_issue",
+                "issue_tag": "nothing_pasted",
+                "fingerprint": "fp-abc123",
+                "triage_status": "new",
+                "comment": "Nothing pasted into Chrome",
+                "diagnostics": "Target: Chrome",
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "d1.json"
+            p.write_text(json.dumps([{"results": rows}]), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = tr.main(
+                    ["sync-board", "--input", str(p), "--owner", "Sczitzo", "--dry-run"]
+                )
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("project:Sczitzo/2#fp-abc123", out)
+
+    def test_fetch_d1_error_surfaces_wrangler_json_stdout_over_npm_warn_stderr(self):
+        fake = subprocess.CompletedProcess(
+            args=["npx"],
+            returncode=1,
+            stdout='{"error":{"text":"A request to the Cloudflare API failed.","code":7403}}',
+            stderr='npm warn Unknown env config "devdir".\n',
+        )
+        with patch.object(tr.subprocess, "run", return_value=fake):
+            with self.assertRaises(RuntimeError) as ctx:
+                tr.fetch_d1_untriaged_rows()
+        msg = str(ctx.exception)
+        self.assertIn("7403", msg)
+        self.assertIn("Cloudflare", msg)
 
 
 if __name__ == "__main__":
