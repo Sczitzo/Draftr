@@ -73,6 +73,25 @@ pub struct ReleaseEntry {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.24.1",
+        date: "December 2026",
+        summary: "1-click problem reporting from Tray, History, and Ctrl+K with scrubbed on-device Flight Recorder receipts — zero dictated words ever recorded.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "1-click problem reporting (Tray, History & Ctrl+K)",
+                detail: "Hit a paste miss, mic snag, or crash? Open Report a problem from the tray menu, any History row, the Help sidebar, or Ctrl+K — pick a symptom tag, inspect the exact scrubbed JSON receipt, and send or copy it in one click.",
+            },
+            ReleaseHighlight {
+                title: "Privacy-first on-device Studio Flight Recorder",
+                detail: "A bounded local ring buffer records only structural metadata (timestamps, engine timings, window classes, and paste/audio telemetry) with zero dictated text, zero audio, and zero clipboard contents ever captured.",
+            },
+            ReleaseHighlight {
+                title: "Cross-platform parity & fast signed updates",
+                detail: "Keeps full Windows x64 and macOS Apple Silicon support alongside ~30 MB Ed25519-verified in-app Windows updates that leave your local speech model intact.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.24.0",
         date: "December 2026",
         summary: "Zero-scroll per-window Options (Ctrl+,), quick Mic & AI switchers with per-window AI pins, and a calmer 3-tab App Preferences hub.",
@@ -819,13 +838,28 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.24.1", 0) => HighlightSpotlight {
+            visual: HighlightVisual::InsightsAndPrivateAskScreen,
+            cta_label: "Open History",
+            target: HighlightTarget::Feature("insights.history"),
+        },
+        ("1.24.1", 1) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsCompactHeaderAndSearch,
+            cta_label: "Open Help & Tour",
+            target: HighlightTarget::Feature("sidebar.checklist"),
+        },
+        ("1.24.1", 2) => HighlightSpotlight {
+            visual: HighlightVisual::CompactLantern,
+            cta_label: "Show Options",
+            target: HighlightTarget::Feature("home.options"),
+        },
         ("1.24.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsCompactHeaderAndSearch,
             cta_label: "Show Options",

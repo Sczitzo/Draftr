@@ -405,6 +405,36 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_24_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1241-history-report",
+        target_id: "insights.history",
+        page: Page::Insights,
+        settings_section: None,
+        title: "Report a problem from any History row",
+        body: "Hit a paste miss or timing glitch? Click Report on any past dictation in History (or open Report a problem from the tray menu or Ctrl+K) to inspect and send a scrubbed diagnostic receipt.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1241-help-report",
+        target_id: "sidebar.checklist",
+        page: Page::Help,
+        settings_section: None,
+        title: "Zero dictated words ever recorded",
+        body: "The on-device Flight Recorder captures only structural metadata (engine timings, window classes, and paste/audio telemetry) — never your words, audio, or clipboard text — and you can inspect every field before sending.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1241-home-options",
+        target_id: "home.options",
+        page: Page::Dictate,
+        settings_section: None,
+        title: "Per-window Options & signed updates",
+        body: "Keep using Ctrl+, Options across every window while normal in-app updates stay fast (~30 MB Ed25519-signed executables) and keep your local speech model intact.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_24_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1240-options",
@@ -646,6 +676,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.24.1" => Some(RELEASE_1_24_1_TOUR_STEPS),
         "1.24.0" => Some(RELEASE_1_24_0_TOUR_STEPS),
         "1.23.1" => Some(RELEASE_1_23_1_TOUR_STEPS),
         "1.23.0" => Some(RELEASE_1_23_0_TOUR_STEPS),

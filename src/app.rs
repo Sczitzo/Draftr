@@ -25772,6 +25772,9 @@ mod close_policy_tests {
         let latest = crate::release_notes::current();
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["insights.history", "sidebar.checklist", "home.options"]);
+        let v1240 = crate::tour::release_tour_steps("1.24.0").unwrap();
+        assert_eq!(v1240.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["home.options", "settings.local_ai", "settings.header"]);
         let v1221 = crate::tour::release_tour_steps("1.22.1").unwrap();
         assert_eq!(v1221.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -25981,7 +25984,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.header")));
+            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "home.options")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -26197,11 +26200,11 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(app.page, super::Page::Insights);
         assert!(app.tour_state.active);
         assert_eq!(
             app.tour_state.active_card().unwrap().target_id,
-            "home.options"
+            "insights.history"
         );
 
         // The release walkthrough instruction card must
@@ -26277,15 +26280,13 @@ mod close_policy_tests {
             "spotlight scrim (idx {scrim_i}) must paint BEFORE walkthrough instruction card (idx {title_i})"
         );
 
-        assert!(app.tour_registry.rect_of("home.options").is_some());
+        assert!(app.tour_registry.rect_of("insights.history").is_some());
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
-        assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::VoiceAi);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.local_ai");
+        assert_eq!(app.page, super::Page::Help);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "sidebar.checklist");
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
-        assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::General);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.header");
+        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "home.options");
 
         let library = app.tour_state.start_release_tour("1.20.2").unwrap();
         app.apply_tour_nav(library);
