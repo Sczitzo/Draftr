@@ -46,6 +46,10 @@ open "$dmg"
 
 *Watch the higher-quality MP4 version:* [draftr-v1.24.1-demo-web.mp4](docs/images/readme/draftr-v1.24.1-demo-web.mp4)
 
+Watch how Draftr turns a spoken correction into clean text and helps you find an action item from saved meeting notes. The meeting example is dramatized.
+
+[![Watch the Draftr trailer on YouTube](docs/images/readme/v23-trailer.webp)](https://www.youtube.com/shorts/MZ8qQzKOZck)
+
 ## Table of Contents
 
 - [Why Draftr Is Useful in Daily Work](#why-draftr-is-useful-in-daily-work)
