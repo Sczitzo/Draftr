@@ -1068,9 +1068,11 @@ impl DraftrApp {
         if let Some(sec) = opts.settings_section.as_deref() {
             settings_ui.section = SettingsSection::from_key(sec).unwrap_or(SettingsSection::General);
         }
-        if opts.screenshot.is_some() && settings_ui.section == SettingsSection::Appearance {
-            settings_ui.theme_deck_expanded = true;
-        }
+        apply_screenshot_settings_preset(
+            &mut settings_ui,
+            opts.screenshot.is_some(),
+            opts.settings_section.as_deref(),
+        );
 
         let mut meeting_ui = MeetingUiState {
             include_system_audio: true,
@@ -1428,18 +1430,7 @@ impl DraftrApp {
             meeting_ui,
             last_meeting_notes_ver: None,
             history_ui: HistoryUiState::default(),
-            settings_ui: {
-                let mut su = settings_ui;
-                if opts.screenshot.is_some()
-                    && opts
-                        .settings_section
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("appearance"))
-                {
-                    su.theme_deck_expanded = true;
-                }
-                su
-            },
+            settings_ui,
             tone_comparison_job: None,
             hotkey_modal: HotkeyModalState::default(),
             hotkey_lease: None,
@@ -19249,6 +19240,26 @@ fn should_hide_on_close(has_tray: bool, preview: bool) -> bool {
     has_tray && !preview
 }
 
+fn apply_screenshot_settings_preset(
+    su: &mut SettingsUiState,
+    is_screenshot: bool,
+    section_arg: Option<&str>,
+) {
+    if !is_screenshot {
+        return;
+    }
+    if su.section == SettingsSection::Appearance
+        || section_arg.is_some_and(|s| s.trim().eq_ignore_ascii_case("appearance"))
+    {
+        su.theme_deck_expanded = true;
+    }
+    if section_arg.is_some_and(|s| s.trim().eq_ignore_ascii_case("integrations")) {
+        su.search_scroll_to_key = Some("integrations.mcp".to_owned());
+        su.search_scroll_align_top = true;
+        su.search_scroll_frames_left = 3;
+    }
+}
+
 #[cfg(test)]
 mod close_policy_tests {
     use super::{
@@ -31648,5 +31659,23 @@ mod close_policy_tests {
         assert!(app.history.is_empty());
 
         remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn screenshot_integrations_preset_scrolls_to_mcp_card() {
+        let mut su = crate::ui::SettingsUiState::default();
+        super::apply_screenshot_settings_preset(&mut su, true, Some("integrations"));
+        assert_eq!(su.search_scroll_to_key.as_deref(), Some("integrations.mcp"));
+        assert!(su.search_scroll_align_top);
+
+        let mut su_updates = crate::ui::SettingsUiState::default();
+        super::apply_screenshot_settings_preset(&mut su_updates, true, Some("updates"));
+        assert!(su_updates.search_scroll_to_key.is_none());
+        assert!(!su_updates.search_scroll_align_top);
+
+        let mut su_live = crate::ui::SettingsUiState::default();
+        super::apply_screenshot_settings_preset(&mut su_live, false, Some("integrations"));
+        assert!(su_live.search_scroll_to_key.is_none());
+        assert!(!su_live.search_scroll_align_top);
     }
 }

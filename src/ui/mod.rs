@@ -999,6 +999,8 @@ pub struct SettingsUiState {
     pub search_highlight_key: Option<String>,
     pub search_highlight_until: f64,
     pub search_scroll_to_key: Option<String>,
+    pub search_scroll_align_top: bool,
+    pub search_scroll_frames_left: u8,
     pub api_key_inputs: [String; 4],
     pub api_key_reveal: [bool; 4],
     pub api_key_editor_open: [bool; 4],

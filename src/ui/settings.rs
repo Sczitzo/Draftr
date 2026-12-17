@@ -489,7 +489,7 @@ fn apply_settings_search_jump(
     state.search_scroll_to_key = Some(entry.target_key.to_owned());
 }
 
-fn maybe_highlight_search_target(
+pub(crate) fn maybe_highlight_search_target(
     ui: &mut Ui,
     p: &Palette,
     state: &mut SettingsUiState,
@@ -498,13 +498,20 @@ fn maybe_highlight_search_target(
 ) {
     if state.search_scroll_to_key.as_deref() == Some(key) {
         let target_rect = rect.expand(12.0);
-        let align = if target_rect.height() > ui.clip_rect().height() {
+        let align = if state.search_scroll_align_top || target_rect.height() > ui.clip_rect().height() {
             Align::Min
         } else {
             Align::Center
         };
         ui.scroll_to_rect(target_rect, Some(align));
-        state.search_scroll_to_key = None;
+        if state.search_scroll_frames_left > 1 {
+            state.search_scroll_frames_left -= 1;
+            ui.ctx().request_repaint();
+        } else {
+            state.search_scroll_frames_left = 0;
+            state.search_scroll_to_key = None;
+            state.search_scroll_align_top = false;
+        }
     }
     if state.search_highlight_key.as_deref() == Some(key) {
         let now = ui.input(|i| i.time);

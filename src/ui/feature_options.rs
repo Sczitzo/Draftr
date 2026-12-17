@@ -2759,11 +2759,38 @@ pub fn render_slim_app_preferences(
                 ui.add_space(12.0);
                 settings::render_prompt_lab_cloud_card(ui, p, view, settings_ui, actions);
                 ui.add_space(12.0);
-                settings::render_integrations_mcp_card(ui, p, view, settings_ui, actions);
+                let mcp_sc = ui.scope(|ui| {
+                    settings::render_integrations_mcp_card(ui, p, view, settings_ui, actions);
+                });
+                settings::maybe_highlight_search_target(
+                    ui,
+                    p,
+                    settings_ui,
+                    "integrations.mcp",
+                    mcp_sc.response.rect,
+                );
                 ui.add_space(12.0);
-                settings::render_integrations_cli_card(ui, p, settings_ui, actions);
+                let cli_sc = ui.scope(|ui| {
+                    settings::render_integrations_cli_card(ui, p, settings_ui, actions);
+                });
+                settings::maybe_highlight_search_target(
+                    ui,
+                    p,
+                    settings_ui,
+                    "integrations.tools",
+                    cli_sc.response.rect,
+                );
                 ui.add_space(12.0);
-                settings::render_integrations_deeplink_card(ui, p, view, settings_ui, actions);
+                let dl_sc = ui.scope(|ui| {
+                    settings::render_integrations_deeplink_card(ui, p, view, settings_ui, actions);
+                });
+                settings::maybe_highlight_search_target(
+                    ui,
+                    p,
+                    settings_ui,
+                    "integrations.deeplinks",
+                    dl_sc.response.rect,
+                );
             }
             ui.add_space(12.0);
             settings::render_system_maintenance_card(ui, p, view, settings_ui, actions);
