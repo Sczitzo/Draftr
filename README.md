@@ -44,6 +44,10 @@ open "$dmg"
 
 ![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
 
+Watch how Draftr turns a spoken correction into clean text and helps you find an action item from saved meeting notes. The meeting example is dramatized.
+
+[![Watch the Draftr trailer on YouTube](docs/images/readme/v23-trailer.webp)](https://www.youtube.com/shorts/MZ8qQzKOZck)
+
 ## Table of Contents
 
 - [Why Draftr Is Useful in Daily Work](#why-draftr-is-useful-in-daily-work)
