@@ -8,47 +8,26 @@ Draftr is a free, open-source app for 64-bit Windows 10/11 and Apple Silicon mac
 [![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6.svg)](#windows-download)
 [![macOS](https://img.shields.io/badge/macOS-14.2%2B%20Apple%20Silicon-111111.svg)](#macos-download-apple-silicon)
 
-[Windows download](#windows-download) · [macOS download](#macos-download-apple-silicon) · [Official website](https://sczitzo.github.io/Draftr/) · [FAQ](https://sczitzo.github.io/Draftr/faq.html) · [About](https://sczitzo.github.io/Draftr/about.html) · [Why Draftr](#why-draftr-is-useful-in-daily-work) · [Query from Your AI (MCP & CLI)](#query-meetings--notes-from-your-ai-agent-cli--mcp) · [Meeting notes](#meeting-notes) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Compare Alternatives](#compare-alternatives) · [Architecture](#architecture--repository-structure) · [Feature Tour](#feature-tour) · [Contributing](#build-from-source--contributing)
+**[Download for Windows](https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-windows-x64.zip)** · **[Download for Mac](https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg)** · [Release notes and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1)
 
-**Current release** [v1.24.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) · **Windows x64:** **729 MB** download (**819 MB** extracted, including offline English speech recognition) · **macOS Apple Silicon (14.2+):** **14.7 MB** `.dmg` (Metal Whisper / Apple Speech)
+**Windows 10/11 x64:** 729 MB portable ZIP, with offline English speech included. **Mac:** 14.7 MB DMG for Apple Silicon on macOS 14.2+, with speech model setup after launch.
 
-## 1-Step Verify & Run (`v1.24.1`)
+[Windows setup](#windows-download) · [Mac setup](#macos-download-apple-silicon) · [Official website](https://sczitzo.github.io/Draftr/) · [FAQ](https://sczitzo.github.io/Draftr/faq.html) · [About](https://sczitzo.github.io/Draftr/about.html)
 
-**Windows 10/11 x64 (`PowerShell`)** — downloads the `729 MB` portable ZIP (includes the offline English CPU speech model; zero accounts, installers, or post-install downloads), verifies `SHA-256`, extracts to `%LOCALAPPDATA%\Programs\Draftr`, removes the temporary ZIP, and launches:
-
-```powershell
-& {
-  $ErrorActionPreference = 'Stop'
-  $zip = "$env:TEMP\Draftr-v1.24.1-windows-x64.zip"; $dir = "$env:LOCALAPPDATA\Programs"
-  curl.exe -fLo "$zip" "https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-windows-x64.zip"
-  if ($LASTEXITCODE -ne 0) { throw "Download failed (exit $LASTEXITCODE)" }
-  if ((Get-FileHash "$zip" -Algorithm SHA256).Hash -ne "421490986C004023BD4333457BB8E6C7A55DE91638C998B55573093E3935A76F") { Remove-Item -Force "$zip"; throw "SHA-256 mismatch" }
-  New-Item -ItemType Directory -Force "$dir" | Out-Null
-  tar.exe -xf "$zip" -C "$dir"
-  if ($LASTEXITCODE -ne 0) { throw "Extract failed (exit $LASTEXITCODE)" }
-  Remove-Item -Force "$zip"
-  Start-Process "$dir\Draftr\Draftr.exe"
-}
-```
-
-**macOS 14.2+ Apple Silicon (`Terminal`)** — downloads the `14.7 MB` `.dmg` (M1/M2/M3/M4), verifies `SHA-256`, and mounts (`drag Draftr.app to Applications`):
-
-```zsh
-dmg="${TMPDIR%/}/Draftr-v1.24.1-macos-arm64.dmg"
-curl -fLo "$dmg" "https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg" && \
-echo "2818eb0427fff628234da23870c955d24c25fdb6d1eada6714b1a94c0bd31a3e  $dmg" | shasum -a 256 -c - && \
-open "$dmg"
-```
-
-> **First-launch & privacy check:** `100%` offline speech & local storage by default (optional launch update check to GitHub Releases can be turned off in **App Preferences → System & Connections**; full network & build-from-source details in [`SECURITY.md`](SECURITY.md) · [Public GitHub Actions CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)). Unsigned free binaries trigger a one-time OS prompt after verifying `SHA-256` — **Windows SmartScreen:** click **More info → Run anyway** ([details](#windows-download)); **macOS Gatekeeper:** run `xattr -cr /Applications/Draftr.app` once ([details](#macos-download-apple-silicon)).
-
-![Draftr 22-second silent demo showing Uncut 1.0x Live Mic, Clean Dictation with Self-Correction, bot-free Zoom meeting recording, Synced Tasks Panel, and local CLI query.](docs/images/readme/draftr-v1.24.1-demo.gif)
-
-*Watch the higher-quality MP4 version:* [draftr-v1.24.1-demo-web.mp4](docs/images/readme/draftr-v1.24.1-demo-web.mp4)
+## Watch Draftr in action
 
 Watch how Draftr turns a spoken correction into clean text and helps you find an action item from saved meeting notes. The meeting example is dramatized.
 
 [![Watch the Draftr trailer on YouTube](docs/images/readme/v23-trailer.webp)](https://www.youtube.com/shorts/MZ8qQzKOZck)
+
+<details>
+<summary>See the silent feature tour</summary>
+
+![Draftr 22-second silent demo showing Uncut 1.0x Live Mic, Clean Dictation with Self-Correction, bot-free Zoom meeting recording, Synced Tasks Panel, and local CLI query.](docs/images/readme/draftr-v1.24.1-demo.gif)
+
+[Watch the higher-quality MP4](docs/images/readme/draftr-v1.24.1-demo-web.mp4)
+
+</details>
 
 ## Table of Contents
 
@@ -95,9 +74,9 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 
 ### Windows download
 
-Download the Windows ZIP from [v1.24.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1). Compare its SHA-256 against the checksum on that release page, extract the full ZIP, and open `Draftr.exe`.
+Download the Windows ZIP from [v1.24.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it.
 
-- **First launch & Windows SmartScreen:** `Draftr.exe` is not code-signed, so Windows SmartScreen will warn you (*"Windows protected your PC"*) on first launch. Verify the `SHA-256` checksum on the [v1.24.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) first, then choose **More info → Run anyway**. Subsequent normal in-app updates (~30 MB) automatically verify `SHA-256` and `Ed25519` cryptographic signatures before replacing binaries.
+- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~30 MB) verify SHA-256 and Ed25519 signatures before replacing binaries.
 
 | Inside the v1.24.1 Windows ZIP | Extracted size |
 | --- | ---: |
@@ -120,14 +99,29 @@ The desktop app needs the model and runtime alongside it. Normal in-app updates 
 Download [`Draftr-v1.24.1-macos-arm64.dmg`](https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg) (**14.7 MB** · macOS 14.2 Sonoma or newer on Apple Silicon M1/M2/M3/M4) from [v1.24.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1). Drag `Draftr.app` into **Applications**.
 
 - **Inside `Draftr.app`:** Pure-Rust desktop app (`draftr`), Metal-accelerated `draftr-whisper-worker`, bundled `draftr-cli`, and Apple `SpeechAnalyzer` helper (`draftr-apple-speech` on macOS 26+). A single-instance `.instance.lock` prevents duplicate local AI loads on 8 GB unified-memory Macs.
-- **First launch & macOS Gatekeeper:** Because `Draftr.app` uses free ad-hoc signing instead of a paid Apple Developer ID notarization, macOS blocks the first open from a browser download. Compare the DMG against the `SHA-256` checksum on the [v1.24.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1), then either clear browser quarantine once in Terminal:
-
-  ```zsh
-  xattr -cr /Applications/Draftr.app
-  ```
-
-  or open **System Settings → Privacy & Security → Open Anyway** after the initial warning.
+- **First launch & macOS Gatekeeper:** The current app is ad-hoc signed, not Developer ID notarized. macOS may block it on first open. Verify the DMG checksum first and review [Apple’s guidance on unidentified developers](https://support.apple.com/en-us/102445) before deciding whether to allow the app. A malware warning is not a routine first-launch prompt.
 - **macOS permissions & first dictation:** Grant **Microphone** and **Accessibility** (for the global **Right Option `⌥`** shortcut and `Cmd+V` pasting; macOS also prompts once for **System Audio Recording** when you start a Meeting to capture call audio). Open **App Preferences → Shortcuts & Engines** to download an offline Whisper model (such as **Whisper Small.en** or **Large v3 Turbo**, accelerated on Apple Metal GPU) or select **Apple SpeechAnalyzer** on macOS 26+. Closing the window keeps Draftr in your Menu Bar (`Cmd+Q` quits completely); user data stays in `~/Library/Application Support/Draftr`.
+
+<details>
+<summary>Advanced: verify your download manually</summary>
+
+Run the matching command in the folder containing your download. Compare the output with the SHA-256 for that exact filename on the [v1.24.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1). If it does not match, stop. These commands only read the file; they do not install or launch anything.
+
+**Windows (PowerShell)**
+
+```powershell
+Get-FileHash .\Draftr-v1.24.1-windows-x64.zip -Algorithm SHA256
+```
+
+**Mac (Terminal)**
+
+```sh
+shasum -a 256 Draftr-v1.24.1-macos-arm64.dmg
+```
+
+A matching checksum confirms file integrity, not publisher identity. For network and update behavior, see [Security](SECURITY.md).
+
+</details>
 
 ### Try it
 
