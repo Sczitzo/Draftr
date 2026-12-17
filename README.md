@@ -42,7 +42,9 @@ open "$dmg"
 
 > **First-launch & privacy check:** `100%` offline speech & local storage by default (optional launch update check to GitHub Releases can be turned off in **App Preferences → System & Connections**; full network & build-from-source details in [`SECURITY.md`](SECURITY.md) · [Public GitHub Actions CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)). Unsigned free binaries trigger a one-time OS prompt after verifying `SHA-256` — **Windows SmartScreen:** click **More info → Run anyway** ([details](#windows-download)); **macOS Gatekeeper:** run `xattr -cr /Applications/Draftr.app` once ([details](#macos-download-apple-silicon)).
 
-![Draftr animated tour showing live offline voice dictation with the floating Lantern pill, Prompt Lab with project-folder context, bot-free meeting notes, Voice and AI writing preferences, and the 2-tier Insights cockpit.](docs/images/readme/hero-demo.gif)
+![Draftr 22-second silent demo showing Uncut 1.0x Live Mic, Clean Dictation with Self-Correction, bot-free Zoom meeting recording, Synced Tasks Panel, and local CLI query.](docs/images/readme/draftr-v1.24.1-demo.gif)
+
+*Watch the higher-quality MP4 version:* [draftr-v1.24.1-demo-web.mp4](docs/images/readme/draftr-v1.24.1-demo-web.mp4)
 
 ## Table of Contents
 
