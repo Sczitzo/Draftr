@@ -522,7 +522,8 @@ fn render_shortcuts_reference(
     } else {
         view.hotkey_display.to_owned()
     };
-    let hands_free_key = format!("Tap {dictation_key}");
+    let smart = cfg!(windows) && view.settings.smart_taps;
+    let hands_free_key = if smart { format!("Double tap {dictation_key}") } else { format!("Tap {dictation_key}") };
     let clean_key = view
         .settings
         .clean_hotkey
@@ -549,7 +550,7 @@ fn render_shortcuts_reference(
         (
             hands_free_key,
             "Hands-Free",
-            "Tap to start, then tap again to finish. Esc discards the recording.",
+            if smart { "Tap once for cleaned text or twice for plain. Esc discards. Triple tap when idle for the quick menu." } else { "Tap to start, then tap again to finish. Esc discards the recording." },
         ),
         (
             clean_key,

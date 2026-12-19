@@ -968,7 +968,7 @@ fn render_window_options_body(
                             ui,
                             p,
                             "Dictate key",
-                            Some("Hold to talk or tap hands-free. Local speech only."),
+                            Some(if cfg!(windows) && view.settings.smart_taps { "Double tap to start or hold to talk." } else { "Hold to talk or tap hands-free. Local speech only." }),
                             152.0,
                             |ui| {
                                 let resp = widgets::shortcut_well(
@@ -988,6 +988,7 @@ fn render_window_options_body(
                             },
                         );
                         compact_divider(ui, p);
+                        settings::smart_taps_row(ui, p, view, actions);
                         let clean_lbl = view
                             .settings
                             .clean_hotkey
@@ -1216,7 +1217,7 @@ fn render_window_options_body(
                             p,
                             "In-app AI cleanup",
                             Some(
-                                "Cleans up text dictated inside Draftr. Dictate & Paste skips AI.",
+                                "Cleans up text dictated inside Draftr. Global hotkeys use their own cleanup settings.",
                             ),
                             &mut cleanup,
                         )
@@ -2883,7 +2884,7 @@ fn render_unified_hotkeys_card(
                     ui,
                     p,
                     "Dictate & Paste",
-                    Some("Hold to talk or tap to lock hands-free. Local speech only."),
+                    Some(if cfg!(windows) && view.settings.smart_taps { "Double tap to start or hold to talk." } else { "Hold to talk or tap to lock hands-free. Local speech only." }),
                     |ui| {
                         let lbl = if view.hotkey_display.is_empty() {
                             if cfg!(target_os = "macos") {
@@ -2914,6 +2915,7 @@ fn render_unified_hotkeys_card(
                 widgets::hline_soft(ui, p);
                 ui.add_space(8.0);
 
+                settings::smart_taps_row(ui, p, view, actions);
                 settings::setting_row(
                     ui,
                     p,

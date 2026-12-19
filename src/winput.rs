@@ -560,7 +560,11 @@ mod multiline;
 pub use multiline::check_native as check_multiline;
 
 #[cfg(windows)]
+mod smart;
+
+#[cfg(windows)]
 mod imp {
+    use super::smart::{Action, Gesture, Session};
     use super::{
         admit_delivery, binding, resolve_assistant_hotkey, resolve_command_hotkey,
         should_poll_cmd_other_keys, usage_check, Assessment, Binding, Delivery, DeliveryError,
@@ -1460,7 +1464,7 @@ mod imp {
         WaitRelease,
     }
 
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     struct DictationSlotConfig {
         hot: i32,
         registered: bool,
@@ -1805,6 +1809,12 @@ mod imp {
                 {
                     core.set_shortcut_error("Windows could not start the saved shortcut. Open Settings to choose another.");
                 }
+                let mut smart = Gesture::default();
+                let mut smart_binding = None;
+                // Remember a queued hands-free start until the controller reports its
+                // generation. A rejected start never blocks retry or another shortcut.
+                let mut pending_smart = None;
+                let mut smart_before = [false; 256];
                 let mut plain_st = St::WaitRelease;
                 let mut plain_was_down = false;
                 let mut plain_pad = crate::controller::Gesture::default();
@@ -1839,7 +1849,7 @@ mod imp {
                         }
                         if result.0 == "saved" { core.set_shortcut_error(""); }
                     }
-                    let (plain_cfg, clean_cfg, cmd_hot, asst_hot, stacked_messages) = {
+                    let (plain_cfg, clean_cfg, cmd_hot, asst_hot, stacked_messages, smart_taps) = {
                         let settings = core.settings.lock().unwrap();
                         if settings.clean_hotkey.as_deref().is_none_or(|c| {
                             crate::settings_bridge::hotkey_conflict_role(
@@ -1879,13 +1889,19 @@ mod imp {
                             &settings,
                             clean_reg.as_ref().map(|r| r.binding),
                         );
-                        (plain_cfg, clean_cfg, cmd_hot, asst_hot, settings.stacked_messages)
+                        (plain_cfg, clean_cfg, cmd_hot, asst_hot, settings.stacked_messages, settings.smart_taps)
                     };
+                    if smart_binding != Some((plain_cfg, smart_taps)) {
+                        if let Some(generation) = smart.interrupt(&mut pending_smart) {
+                            core.send(Cmd::CancelSmart { generation });
+                        }
+                        smart_binding = Some((plain_cfg, smart_taps));
+                    }
                     use crate::live_editor::ShortcutRole;
                     let shortcuts = if core.preview || _observer.0.is_null() {
                         [None; 2]
                     } else {
-                        [&plain_reg, &clean_reg].map(|reg| {
+                        [if smart_taps { &None } else { &plain_reg }, &clean_reg].map(|reg| {
                             reg.as_ref().and_then(Registration::keyboard_shortcut)
                         })
                     };
@@ -1987,6 +2003,9 @@ mod imp {
                             | (u8::from(down(0x5B) || down(0x5C)) << 3),
                     );
                     if core.capture_paused.load(Ordering::Acquire) {
+                        if let Some(generation) = smart.interrupt(&mut pending_smart) {
+                            core.send(Cmd::CancelSmart { generation });
+                        }
                         if plain_msg_edge.is_some() || clean_msg_edge.is_some() {
                             let captured = {
                                 let s = core.settings.lock().unwrap();
@@ -2026,7 +2045,9 @@ mod imp {
                         plain_pad.poll(pads_snapshot.unwrap_or([None; 4]), button)
                     });
                     if plain_cancel_ctrl {
-                        if core.phase() == Phase::Recording || matches!(plain_st, St::Pressed { announced: true, .. }) {
+                        if let Some(generation) = smart.interrupt(&mut pending_smart) {
+                            core.send(Cmd::CancelSmart { generation });
+                        } else if core.phase() == Phase::Recording || matches!(plain_st, St::Pressed { announced: true, .. }) {
                             core.send(Cmd::Cancel);
                         }
                         plain_st = St::WaitRelease;
@@ -2105,6 +2126,7 @@ mod imp {
                         let started = core.shared.lock().unwrap().started;
                         if started.is_some_and(|t| exceeds_recording_limit(t.elapsed().as_secs_f32())) {
                             core.send(Cmd::Finish);
+                            smart = Gesture::default();
                             plain_st = St::Idle;
                             clean_st = St::Idle;
                             cmd_st = St::Idle;
@@ -2121,41 +2143,96 @@ mod imp {
                     let plain_initially_idle = matches!(plain_st, St::Idle);
                     let clean_initially_idle = matches!(clean_st, St::Idle);
 
+                    if let Some(expected) = pending_smart {
+                        if phase == Phase::Recording || core.shared.lock().unwrap().rec_gen > expected {
+                            pending_smart = None;
+                        } else if esc_now {
+                            pending_smart = None;
+                            core.send(Cmd::CancelSmart { generation: expected });
+                        }
+                    }
                     if plain_initially_idle
                         && clean_initially_idle
                         && !cmd_busy
                         && !asst_busy
                         && phase == Phase::Recording
+                        && !matches!(smart, Gesture::Holding(_))
                         && esc_now
                     {
                         core.send(Cmd::Cancel);
                     }
 
-                    plain_st = step_dictation_hotkey(
-                        plain_st,
-                        now,
-                        plain_cfg.pad_button.is_some() || plain_cfg.mouse_button.is_some(),
-                        plain_trigger_down,
-                        plain_is_down,
-                        plain_edge,
-                        clean_busy || cmd_busy || asst_busy,
-                        phase,
-                        stacked_messages,
-                        can_accept_stacked,
-                        esc_now,
-                        || other_keys(plain_cfg.hot),
-                        || {
-                            if plain_cfg.registered {
-                                plain_msg_edge.flatten()
+                    // Preserve legacy behavior for other recording modes. A pending tap
+                    // belongs only to the session in which it was physically pressed.
+                    let smart_generation = (phase == Phase::Recording)
+                        .then(|| core.smart_generation()).flatten();
+                    if (smart_taps && phase != Phase::Recording) || smart_generation.is_some() || smart.busy() {
+                        let ready = !matches!(plain_st, St::WaitRelease) || !plain_is_down;
+                        if ready { plain_st = St::Idle; }
+                        if ready && (plain_edge || smart.busy()) {
+                            let session = match smart_generation {
+                                Some(generation) => Session::Recording(generation),
+                                None => Session::Idle(core.shared.lock().unwrap().rec_gen),
+                            };
+                            let target = if phase != Phase::Recording {
+                                plain_msg_edge.unwrap_or_else(capture_target)
                             } else {
-                                capture_target()
+                                None
+                            };
+                            let keyboard = plain_cfg.pad_button.is_none() && plain_cfg.mouse_button.is_none();
+                            let mut shortcut = false;
+                            if keyboard {
+                                let keys = other_keys(plain_cfg.hot);
+                                if plain_edge {
+                                    smart_before = keys;
+                                }
+                                shortcut = smart.shortcut(&keys, &smart_before, plain_edge, plain_cfg.hot);
                             }
-                        },
-                        |target, hands_free| Cmd::StartPlain { target, hands_free },
-                        |cmd| core.send(cmd),
-                    );
-
-                    let plain_now_busy = !matches!(plain_st, St::Idle);
+                            let abort = esc_now || shortcut || clean_busy || cmd_busy || asst_busy
+                                || (phase == Phase::Working && (!can_accept_stacked || target.is_some_and(Target::is_ours)))
+                                || (phase == Phase::Recording && smart_generation.is_none());
+                            match smart.step(now, session, target, plain_edge, plain_trigger_down, abort) {
+                                Some(Action::Start(target, hands_free)) => {
+                                    if let Session::Idle(previous) = session {
+                                        pending_smart = hands_free.then_some(previous + 1);
+                                    }
+                                    core.send(Cmd::StartSmart { target: Some(target), hands_free });
+                                }
+                                Some(Action::Finish(generation, plain)) => {
+                                    core.send(Cmd::FinishSmart { generation, plain });
+                                }
+                                Some(Action::Cancel(generation)) => core.send(Cmd::CancelSmart { generation }),
+                                Some(Action::Menu) if phase == Phase::Idle => core.request_quick_menu(),
+                                Some(Action::Menu) => {}
+                                None => {}
+                            }
+                        }
+                    } else {
+                        plain_st = step_dictation_hotkey(
+                            plain_st,
+                            now,
+                            plain_cfg.pad_button.is_some() || plain_cfg.mouse_button.is_some(),
+                            plain_trigger_down,
+                            plain_is_down,
+                            plain_edge,
+                            clean_busy || cmd_busy || asst_busy,
+                            phase,
+                            stacked_messages,
+                            can_accept_stacked,
+                            esc_now,
+                            || other_keys(plain_cfg.hot),
+                            || {
+                                if plain_cfg.registered {
+                                    plain_msg_edge.flatten()
+                                } else {
+                                    capture_target()
+                                }
+                            },
+                            |target, hands_free| Cmd::StartPlain { target, hands_free },
+                            |cmd| core.send(cmd),
+                        );
+                    }
+                    let plain_now_busy = smart.busy() || !matches!(plain_st, St::Idle);
                     if clean_active {
                         clean_st = step_dictation_hotkey(
                             clean_st,

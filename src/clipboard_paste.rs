@@ -729,6 +729,27 @@ fn ensure_owner() -> Option<HWND> {
     Some(hwnd as HWND)
 }
 
+// Retry only acquisition, before touching clipboard data or sending any keys.
+// Fast readers typically release quickly. Bound longer contention to 246 ms
+// of scheduled sleeps and stop on a changed destination or held modifier.
+fn acquire_for_paste<T>(
+    mut open: impl FnMut() -> Option<T>,
+    mut ready: impl FnMut() -> Result<(), DeliveryError>,
+    mut wait: impl FnMut(u64),
+) -> Result<Option<T>, DeliveryError> {
+    if let Some(clip) = open() {
+        return Ok(Some(clip));
+    }
+    for delay in [2, 4, 8, 12, 16, 24, 30, 30, 30, 30, 30, 30] {
+        wait(delay);
+        ready()?;
+        if let Some(clip) = open() {
+            return Ok(Some(clip));
+        }
+    }
+    Ok(None)
+}
+
 struct OpenClip;
 
 impl OpenClip {
@@ -1630,7 +1651,15 @@ fn deliver_with_html(
 
     // Phase 1: snapshot existing clipboard and publish delayed text formats + privacy markers.
     let (phase1, had_carried) = {
-        let Some(clip) = OpenClip::acquire(owner) else {
+        let acquired = acquire_for_paste(
+            || (unsafe { OpenClipboard(owner) } != 0).then(|| OpenClip),
+            &ready,
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
+        ).inspect_err(|_| {
+            telemetry.failure_code = "target_not_ready";
+            record_paste_telemetry(telemetry.clone());
+        })?;
+        let Some(clip) = acquired else {
             telemetry.failure_code = "clipboard_busy";
             record_paste_telemetry(telemetry);
             return Err(DeliveryError::NotSentKeepClipboard(
@@ -3100,6 +3129,30 @@ pub(crate) fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_paste_retries_only_before_staging_and_stops_on_focus_loss() {
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let acquired = acquire_for_paste(
+            || { attempts += 1; (attempts == 10).then_some(()) },
+            || Ok(()), |ms| waits.push(ms),
+        ).unwrap();
+        assert!(acquired.is_some());
+        assert_eq!(attempts, 10);
+        assert!(waits.iter().sum::<u64>() <= 250);
+        let mut checks = 0;
+        let mut attempts = 0;
+        let lost = acquire_for_paste(
+            || { attempts += 1; None::<()> },
+            || { checks += 1; if checks == 2 { Err("Focus changed".into()) } else { Ok(()) } },
+            |_| {},
+        );
+        assert!(lost.is_err());
+        assert_eq!(attempts, 2);
+        assert_eq!(acquire_for_paste(|| Some(1), || Ok(()), |_| panic!("fast path slept")).unwrap(), Some(1));
+        assert_eq!(acquire_for_paste(|| None::<()>, || Ok(()), |_| {}).unwrap(), None);
+    }
 
     #[test]
     fn reader_attribution_handles_arboard_electron_webview2_uwp_and_blocks_foreign_sniffers() {

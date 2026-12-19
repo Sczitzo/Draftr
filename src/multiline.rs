@@ -313,6 +313,16 @@ mod tests {
 
     #[test]
     fn native_plain_rich_edit_accepts_one_verified_replacement() {
+        verify_native_replacements(1);
+    }
+
+    #[test]
+    #[ignore = "100k isolated Win32 Rich Edit replacements"]
+    fn smart_paste_native_stress() {
+        verify_native_replacements(100_000);
+    }
+
+    fn verify_native_replacements(iterations: usize) {
         use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
         use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -347,13 +357,15 @@ mod tests {
             };
             assert!(verified_field(target, false).is_none(), "formatted fields use recovery");
             assert_eq!(SendMessageW(field.0, WM_USER + 89, TM_PLAINTEXT, 0), 0); // EM_SETTEXTMODE
-            assert_ne!(SendMessageW(field.0, WM_SETTEXT, 0, w!("First\r\nreplace last") as isize), 0);
-            SendMessageW(field.0, 0x00B1, 6, 13); // EM_SETSEL
-            let changed = DeliveryError::from("Focus changed.");
-            assert_eq!(deliver("café\nsecond", target, || Err("Focus changed.".into())), Err(changed));
-            assert_eq!(String::from_utf16(&value(field.0).unwrap()).unwrap(), "First\r\nreplace last");
-            assert_eq!(deliver("café\nsecond", target, || Ok(())), Ok(()));
-            assert_eq!(String::from_utf16(&value(field.0).unwrap()).unwrap(), "First\r\ncafé\r\nsecond last");
+            for _ in 0..iterations {
+                assert_ne!(SendMessageW(field.0, WM_SETTEXT, 0, w!("First\r\nreplace last") as isize), 0);
+                SendMessageW(field.0, 0x00B1, 6, 13); // EM_SETSEL
+                let changed = DeliveryError::from("Focus changed.");
+                assert_eq!(deliver("café\nsecond", target, || Err("Focus changed.".into())), Err(changed));
+                assert_eq!(String::from_utf16(&value(field.0).unwrap()).unwrap(), "First\r\nreplace last");
+                assert_eq!(deliver("café\nsecond", target, || Ok(())), Ok(()));
+                assert_eq!(String::from_utf16(&value(field.0).unwrap()).unwrap(), "First\r\ncafé\r\nsecond last");
+            }
         }
     }
 

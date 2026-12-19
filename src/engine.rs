@@ -98,6 +98,7 @@ pub struct MeetingQaState {
 pub enum DictationCleanupMode {
     Plain,
     LocalClean,
+    Smart,
     #[default]
     FromSettings,
 }
@@ -105,7 +106,7 @@ pub enum DictationCleanupMode {
 fn resolve_cleanup_enabled(mode: DictationCleanupMode, settings: &Settings) -> bool {
     match mode {
         DictationCleanupMode::Plain => false,
-        DictationCleanupMode::LocalClean => true,
+        DictationCleanupMode::LocalClean | DictationCleanupMode::Smart => true,
         DictationCleanupMode::FromSettings => settings.cleanup,
     }
 }
@@ -118,6 +119,10 @@ pub enum Cmd {
     StartPlain { target: Option<Target>, hands_free: bool },
     /// Start dictation with local-only AI cleanup forced on (`LocalClean`).
     StartClean { target: Option<Target>, hands_free: bool },
+    /// Prepare both results without writing into the target until finish.
+    StartSmart { target: Option<Target>, hands_free: bool },
+    FinishSmart { generation: u64, plain: bool },
+    CancelSmart { generation: u64 },
     /// Start Command Mode ("Highlight & Edit Anywhere") targeting the focused app.
     StartCommand { target: Option<Target>, selected_text: Option<String>, hands_free: bool },
     /// Start Screen Assistant (captures screen once at start and answers a spoken question).
@@ -164,6 +169,8 @@ pub enum RetainedKind {
 }
 
 pub enum UiEvent {
+    #[cfg(windows)]
+    QuickMenu,
     History(HistoryEntry),
     Retained { text: String, reason: String, kind: RetainedKind },
     HomeSandbox(String),
@@ -222,6 +229,7 @@ pub struct Shared {
     captured_in_app: bool,
     pub(crate) captured_in_app_kind: InAppDictationKind,
     captured_cleanup: bool,
+    smart_recording: bool,
 }
 
 #[repr(u8)]
@@ -714,6 +722,7 @@ impl Core {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(settings),
             level: Arc::new(AtomicU32::new(0)),
@@ -1915,6 +1924,16 @@ impl Core {
         self.repaint();
     }
 
+    #[cfg(windows)]
+    pub fn request_quick_menu(&self) {
+        self.emit(UiEvent::QuickMenu);
+    }
+
+    pub fn smart_generation(&self) -> Option<u64> {
+        let state = self.shared.lock().unwrap();
+        (state.phase == Phase::Recording && state.smart_recording).then_some(state.rec_gen)
+    }
+
     pub fn phase(&self) -> Phase {
         self.shared.lock().unwrap().phase
     }
@@ -2494,7 +2513,10 @@ fn live_preview(
         if !alive(&core) {
             return;
         }
-        if editor.is_none() && !core.settings.lock().unwrap().live_preview {
+        if editor.is_none()
+            && core.smart_generation() != Some(gen)
+            && !core.settings.lock().unwrap().live_preview
+        {
             continue;
         }
         if Instant::now() < next_at {
@@ -4010,7 +4032,7 @@ fn dict_rule_fingerprint(entries: &[crate::dictionary::DictionaryEntry]) -> Dict
 fn commit_dictation_start_state(
     core: &Core,
     s: &Settings,
-    cleanup_enabled: bool,
+    mode: DictationCleanupMode,
     target: Option<Target>,
     captured_in_app: bool,
     captured_in_app_kind: InAppDictationKind,
@@ -4020,6 +4042,7 @@ fn commit_dictation_start_state(
     dict_fingerprint: DictFingerprint,
     run_preclean_chunks: bool,
 ) -> (u64, CapturedDictation, Arc<AtomicBool>) {
+    let cleanup_enabled = s.cleanup;
     let preclean_cancel = Arc::new(AtomicBool::new(false));
     let (gen, capture) = {
         let mut sh = core.shared.lock().unwrap();
@@ -4029,6 +4052,7 @@ fn commit_dictation_start_state(
         sh.captured_in_app_kind = captured_in_app_kind;
         sh.recording_mode = RecordingMode::Dictation;
         sh.captured_cleanup = cleanup_enabled;
+        sh.smart_recording = mode == DictationCleanupMode::Smart;
         sh.hands_free = hands_free;
         sh.rec_gen += 1;
         sh.live_text.clear();
@@ -4080,7 +4104,7 @@ fn lock_dictation_start_state(
     commit_dictation_start_state(
         core,
         &s,
-        cleanup_enabled,
+        mode,
         target,
         false,
         InAppDictationKind::None,
@@ -4160,6 +4184,11 @@ fn handle_dictation_start(
     let mut s = core.settings();
     let cleanup_enabled = resolve_cleanup_enabled(cleanup_mode, &s);
     s.cleanup = cleanup_enabled;
+    // Keep working even with a hidden transcript. The visible indicator
+    // still uses the actual user setting in live_preview().
+    if cleanup_mode == DictationCleanupMode::Smart {
+        s.live_preview = true;
+    }
     let editor = if eligible_for_editor(
         cleanup_mode,
         s.effective_destination(),
@@ -4268,7 +4297,7 @@ fn handle_dictation_start(
             let (gen, _, preclean_cancel) = commit_dictation_start_state(
                 core,
                 &s,
-                cleanup_enabled,
+                cleanup_mode,
                 target,
                 captured_in_app,
                 captured_in_app_kind,
@@ -4328,6 +4357,25 @@ fn handle_dictation_start(
             core.cue(Cue::Error);
         }
     }
+}
+
+/// Freeze the result before the controller snapshots either delivery path.
+fn select_finish(state: &mut Shared, action: &Cmd) -> bool {
+    if state.phase != Phase::Recording {
+        return false;
+    }
+    match action {
+        Cmd::Finish => {}
+        Cmd::FinishRecording { generation } if *generation == state.rec_gen => {}
+        Cmd::FinishSmart { generation, plain }
+            if *generation == state.rec_gen && state.smart_recording =>
+        {
+            state.captured_cleanup = !plain;
+        }
+        _ => return false,
+    }
+    state.smart_recording = false;
+    true
 }
 
 fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
@@ -4403,12 +4451,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     &mut recording_editor,
                 );
             }
-            Cmd::StartClean { target, hands_free } => {
+            action @ (Cmd::StartClean { target, hands_free } | Cmd::StartSmart { target, hands_free }) => {
                 handle_dictation_start(
                     &core,
                     target,
                     hands_free,
-                    DictationCleanupMode::LocalClean,
+                    if matches!(action, Cmd::StartSmart { .. }) {
+                        DictationCleanupMode::Smart
+                    } else {
+                        DictationCleanupMode::LocalClean
+                    },
                     &recorder,
                     &mut active_command,
                     &mut active_assistant,
@@ -4809,13 +4861,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.repaint();
                 }
             }
-            action @ (Cmd::Finish | Cmd::FinishRecording { .. }) => {
-                let current = {
-                    let state = core.shared.lock().unwrap();
-                    state.phase == Phase::Recording
-                        && !matches!(action, Cmd::FinishRecording { generation } if generation != state.rec_gen)
-                };
-                if !current {
+            action @ (Cmd::Finish | Cmd::FinishRecording { .. } | Cmd::FinishSmart { .. }) => {
+                if !select_finish(&mut core.shared.lock().unwrap(), &action) {
                     continue;
                 }
                 struct ControllerWorkingGuard<'a>(&'a Core);
@@ -4844,6 +4891,15 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     state.phase = Phase::Working;
                     (held, target, gen, capture)
                 };
+                if matches!(action, Cmd::FinishSmart { plain: true, .. }) {
+                    // Stop speculative AI work but retain committed speech for the plain path.
+                    let (lock, cvar) = &core.live_cache;
+                    let cache = lock.lock().unwrap();
+                    if cache.gen == gen {
+                        cache.preclean_cancel.store(true, Ordering::Release);
+                        cvar.notify_all();
+                    }
+                }
                 let editor = std::mem::take(&mut recording_editor);
                 core.repaint();
                 let samples = recorder.stop();
@@ -5013,17 +5069,21 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         state.captured_in_app = false;
                         state.captured_in_app_kind = InAppDictationKind::None;
                         state.captured_cleanup = false;
+                        state.smart_recording = false;
                     }
                     if core.stacked_queue.in_flight() == 0 {
                         core.set_phase(Phase::Idle);
                     }
                 }
             }
-            action @ (Cmd::Cancel | Cmd::CancelLantern { .. }) => {
+            action @ (Cmd::Cancel | Cmd::CancelLantern { .. } | Cmd::CancelSmart { .. }) => {
                 let (may_cancel, gen, working_command) = {
                     let state = core.shared.lock().unwrap();
                     let matches_gen = match action {
                         Cmd::CancelLantern { generation } => generation == state.rec_gen,
+                        Cmd::CancelSmart { generation } => {
+                            generation == state.rec_gen && state.smart_recording && state.phase == Phase::Recording
+                        }
                         _ => true,
                     };
                     let may_cancel = state.phase == Phase::Recording && matches_gen;
@@ -5044,6 +5104,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let mut cache = lock.lock().unwrap();
                         cache.sealed = true;
                         cache.abandoned = true;
+                        cache.preclean_cancel.store(true, Ordering::Release);
                         cache.preclean_active = false;
                         cache.gen = cache.gen.wrapping_add(1);
                         cvar.notify_all();
@@ -5056,6 +5117,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         state.captured_in_app = false;
                         state.captured_in_app_kind = InAppDictationKind::None;
                         state.captured_cleanup = false;
+                        state.smart_recording = false;
                     }
                     let next_phase = if core.stacked_queue.in_flight() > 0 {
                         Phase::Working
@@ -9996,6 +10058,7 @@ mod offline_flow {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(settings),
             level: Arc::new(AtomicU32::new(0)),
@@ -12518,6 +12581,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -12936,6 +13000,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -13078,6 +13143,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -14682,6 +14748,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -15489,6 +15556,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }
         };
         live_core.controller_working.store(true, Ordering::SeqCst);
@@ -16234,6 +16302,39 @@ mod tests {
             drop(state);
             assert_eq!(core.settings().quiet_mode, !quiet_mode);
         }
+    }
+
+    #[test]
+    fn smart_finish_selects_once_without_losing_the_original_target() {
+        let (core, _rx) = Core::new(Settings { cleanup: false, ..Settings::default() }, true);
+        let target = Some(Target::fixture());
+        assert!(!eligible_for_editor(DictationCleanupMode::Smart, Destination::LastApp, true, false));
+        for plain in [true, false] {
+            let capture = lock_dictation_start_state(&core, DictationCleanupMode::Smart, target, true);
+            assert!(capture.cleanup_enabled);
+            assert!(core.live_cache.0.lock().unwrap().cleanup);
+            core.set_phase(Phase::Recording);
+            let generation = core.smart_generation().unwrap();
+            let mut state = core.shared.lock().unwrap();
+            assert!(!select_finish(&mut state, &Cmd::FinishSmart { generation: generation - 1, plain }));
+            assert!(state.captured_cleanup);
+            let finish = Cmd::FinishSmart { generation, plain };
+            assert!(select_finish(&mut state, &finish));
+            assert_eq!(state.last_target, target);
+            assert_eq!(state.captured_cleanup, !plain);
+            state.phase = Phase::Working;
+            assert!(!select_finish(&mut state, &finish));
+            drop(state);
+            assert_eq!(core.smart_generation(), None);
+            assert_eq!(core.captured_dictation_snapshot().cleanup_enabled, !plain);
+        }
+        lock_dictation_start_state(&core, DictationCleanupMode::LocalClean, target, true);
+        core.set_phase(Phase::Recording);
+        assert_eq!(core.smart_generation(), None);
+        let mut state = core.shared.lock().unwrap();
+        let generation = state.rec_gen;
+        assert!(!select_finish(&mut state, &Cmd::FinishSmart { generation, plain: true }));
+        assert!(state.captured_cleanup);
     }
 
     #[test]

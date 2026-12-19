@@ -1711,6 +1711,7 @@ pub enum UiAction {
     SetSounds(bool),
     SetSoundPack(String),
     SetRestoreClipboard(bool),
+    SetSmartTaps(bool),
     SetQuietMode(bool),
     SetAutoPauseMedia(bool),
     SetAutoResumeMedia(bool),
