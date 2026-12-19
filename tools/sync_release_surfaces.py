@@ -307,15 +307,32 @@ def _sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def _check_release_url_versions(text: str, label: str, tag: str, errors: list[str]) -> None:
-    for m in re.finditer(r"releases/(?:tag|download)/(v\d+\.\d+\.\d+)", text, re.IGNORECASE):
-        found = m.group(1)
-        if found != tag:
-            errors.append(f"{label}: stale release URL tag '{found}' (expected {tag})")
-    for m in re.finditer(r"\bDraftr-(v\d+\.\d+\.\d+)-(?:windows-x64\.zip|macos-arm64\.dmg)\b", text, re.IGNORECASE):
-        found = m.group(1)
-        if found != tag:
-            errors.append(f"{label}: stale release artifact filename tag '{found}' (expected {tag})")
+def _check_release_url_versions(
+    text: str, label: str, tag: str, errors: list[str], mac_tag: str | None = None,
+) -> None:
+    mac_tag = mac_tag or tag
+    for m in re.finditer(r"releases/(tag|download)/(v\d+\.\d+\.\d+)", text, re.IGNORECASE):
+        # Classify each link independently, even when both downloads share a line.
+        suffix = text[m.end():]
+        md = re.search(r"\[([^\]\n]+)\]\([^\s()]*$", text[:m.start()])
+        html = re.match(r"""[^"'\s]*["'][^>]*>(.*?)</a>""", suffix, re.I | re.S)
+        caption = md.group(1) if md else re.sub(r"<[^>]+>", "", html.group(1)) if html else ""
+        mac_label = bool(re.search(r"\bmac(?:OS)?\b", caption, re.I))
+        win_label = bool(re.search(r"\bWindows\b", caption, re.I))
+        mac = mac_label
+        if m.group(1).lower() == "download":
+            mac = bool(re.match(r"/Draftr-v\d+\.\d+\.\d+-macos-arm64\.dmg\b", suffix, re.I))
+            if (mac and win_label) or (not mac and mac_label):
+                errors.append(f"{label}: wrong platform for download '{caption}'")
+        expected = mac_tag if mac else tag
+        if any(v != expected for v in re.findall(r"\bv\d+\.\d+\.\d+\b", caption)):
+            errors.append(f"{label}: stale release link text '{caption}' (expected {expected})")
+        if m.group(2) != expected:
+            errors.append(f"{label}: stale release URL tag '{m.group(2)}' (expected {expected})")
+    for m in re.finditer(r"\bDraftr-(v\d+\.\d+\.\d+)-(windows-x64\.zip|macos-arm64\.dmg)\b", text, re.I):
+        expected = mac_tag if m.group(2).lower().endswith(".dmg") else tag
+        if m.group(1) != expected:
+            errors.append(f"{label}: stale release artifact filename tag '{m.group(1)}' (expected {expected})")
     for m in re.finditer(r"Draftr\s*\(`?(v\d+\.\d+\.\d+)`?\)", text):
         found = m.group(1)
         if found != tag:
@@ -337,10 +354,14 @@ def verify_surfaces(
     pages_root: pathlib.Path | None = None,
     dist_dir: pathlib.Path | None = None,
     dist_metrics: DistMetrics | None = None,
+    *, mac_version: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
     version = parse_cargo_version(main_root)
     tag = f"v{version}"
+    if mac_version is not None and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mac_version):
+        return ["Invalid macOS version. Use major.minor.patch."]
+    mac_tag = f"v{mac_version}" if mac_version else tag
     expected_themes = parse_theme_count(main_root)
     rn_version, _, _ = parse_latest_release_entry(main_root)
     if rn_version != version:
@@ -354,9 +375,9 @@ def verify_surfaces(
     readme = readme_path.read_text(encoding="utf-8")
     if f"[{tag}](https://github.com/Sczitzo/Draftr/releases/tag/{tag})" not in readme:
         errors.append(f"README.md: missing current release link for {tag}")
-    if f"Draftr-{tag}-macos-arm64.dmg" not in readme:
-        errors.append(f"README.md: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
-    _check_release_url_versions(readme, "README.md", tag, errors)
+    if f"Draftr-{mac_tag}-macos-arm64.dmg" not in readme:
+        errors.append(f"README.md: missing current macOS DMG reference 'Draftr-{mac_tag}-macos-arm64.dmg'")
+    _check_release_url_versions(readme, "README.md", tag, errors, mac_tag)
     if f"Inside the {tag} Windows ZIP" not in readme:
         errors.append(f"README.md: download table header does not reference {tag}")
     for m in re.finditer(r"(?:Refreshed\s+|screenshots from Draftr\s+`?)(v\d+\.\d+\.\d+)`?", readme):
@@ -379,11 +400,11 @@ def verify_surfaces(
     if not win_qs:
         errors.append("README.md: missing Windows SHA-256 quickstart verification command")
     mac_qs = re.search(
-        rf"""["']([0-9a-fA-F]{{64}})(?:  | \*)(?:\$dmg|[^\r\n"']*Draftr-{re.escape(tag)}-macos-arm64\.dmg)["']\s*\|\s*shasum\s+-a\s+256""",
+        rf"""["']([0-9a-fA-F]{{64}})(?:  | \*)(?:\$dmg|[^\r\n"']*Draftr-{re.escape(mac_tag)}-macos-arm64\.dmg)["']\s*\|\s*shasum\s+-a\s+256""",
         readme,
     )
     if not mac_qs:
-        errors.append(f"README.md: missing macOS SHA-256 quickstart verification command for {tag}")
+        errors.append(f"README.md: missing macOS SHA-256 quickstart verification command for {mac_tag}")
     if dist_dir is not None:
         win_zip_file = dist_dir / f"Draftr-{tag}-windows-x64.zip"
         if win_qs and win_zip_file.is_file():
@@ -392,7 +413,7 @@ def verify_surfaces(
                 errors.append(
                     f"README.md: Windows quickstart SHA-256 '{win_qs.group(1)}' does not match dist ZIP '{actual_win_sha}'"
                 )
-        mac_dmg_file = dist_dir / f"Draftr-{tag}-macos-arm64.dmg"
+        mac_dmg_file = dist_dir / f"Draftr-{mac_tag}-macos-arm64.dmg"
         if mac_qs and mac_dmg_file.is_file():
             actual_mac_sha = _sha256_file(mac_dmg_file)
             if mac_qs.group(1).lower() != actual_mac_sha.lower():
@@ -412,13 +433,14 @@ def verify_surfaces(
     if f"| `< {version}` |" not in security and "| `< " in security:
         errors.append(f"SECURITY.md: unsupported version table row does not match '< {version}'")
     for m in re.finditer(r"git checkout\s+(v\d+\.\d+\.\d+)", security):
-        if m.group(1) != tag:
-            errors.append(f"SECURITY.md: stale build-from-source tag '{m.group(0)}' (expected {tag})")
+        expected = mac_tag if security[:m.start()].endswith("Mac `") else tag
+        if m.group(1) != expected:
+            errors.append(f"SECURITY.md: stale build-from-source tag '{m.group(0)}' (expected {expected})")
     if re.search(r"Settings\s*(?:→|->)\s*System\b", security):
         errors.append(
             "SECURITY.md: references retired 'Settings -> System' menu path (use 'App Preferences -> System & Connections')"
         )
-    _check_release_url_versions(security, "SECURITY.md", tag, errors)
+    _check_release_url_versions(security, "SECURITY.md", tag, errors, mac_tag)
 
     # 3b. GitHub Issue Templates (when present)
     tmpl_dir = main_root / ".github" / "ISSUE_TEMPLATE"
@@ -464,9 +486,9 @@ def verify_surfaces(
     llms = llms_path.read_text(encoding="utf-8")
     if f"Draftr {tag}" not in llms or f"Draftr-{tag}-windows-x64.zip" not in llms:
         errors.append(f"llms.txt: missing current release {tag} references")
-    if f"Draftr-{tag}-macos-arm64.dmg" not in llms:
-        errors.append(f"llms.txt: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
-    _check_release_url_versions(llms, "llms.txt", tag, errors)
+    if f"Draftr-{mac_tag}-macos-arm64.dmg" not in llms:
+        errors.append(f"llms.txt: missing current macOS DMG reference 'Draftr-{mac_tag}-macos-arm64.dmg'")
+    _check_release_url_versions(llms, "llms.txt", tag, errors, mac_tag)
     _check_theme_counts(llms_path, "llms.txt", expected_themes, errors)
 
     # 5. AGENTS.md
@@ -497,11 +519,11 @@ def verify_surfaces(
             errors.append(f"gh-pages/index.html: JSON-LD softwareVersion is not {version}")
         if f"Draftr-{tag}-windows-x64.zip" not in index_html:
             errors.append(f"gh-pages/index.html: downloadUrl does not reference {tag}")
-        if f"Draftr-{tag}-macos-arm64.dmg" not in index_html:
-            errors.append(f"gh-pages/index.html: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
+        if f"Draftr-{mac_tag}-macos-arm64.dmg" not in index_html:
+            errors.append(f"gh-pages/index.html: missing current macOS DMG reference 'Draftr-{mac_tag}-macos-arm64.dmg'")
         if f"releases/tag/{tag}" not in index_html:
             errors.append(f"gh-pages/index.html: missing release tag link for {tag}")
-        _check_release_url_versions(index_html, "gh-pages/index.html", tag, errors)
+        _check_release_url_versions(index_html, "gh-pages/index.html", tag, errors, mac_tag)
         if "The review did not cover" in index_html and f"The review did not cover {tag}." not in index_html:
             errors.append(f"gh-pages/index.html: Defender review caveat does not reference {tag}")
         if TACO_DONATION_ID not in index_html:
@@ -543,11 +565,11 @@ def verify_surfaces(
                 errors.append(f"gh-pages/faq.html: JSON-LD softwareVersion is not {version}")
             if f"Draftr-{tag}-windows-x64.zip" not in faq_html:
                 errors.append(f"gh-pages/faq.html: downloadUrl does not reference {tag}")
-            if f"Draftr-{tag}-macos-arm64.dmg" not in faq_html:
-                errors.append(f"gh-pages/faq.html: missing current macOS DMG reference 'Draftr-{tag}-macos-arm64.dmg'")
+            if f"Draftr-{mac_tag}-macos-arm64.dmg" not in faq_html:
+                errors.append(f"gh-pages/faq.html: missing current macOS DMG reference 'Draftr-{mac_tag}-macos-arm64.dmg'")
             if f"releases/tag/{tag}" not in faq_html:
                 errors.append(f"gh-pages/faq.html: missing release tag link for {tag}")
-            _check_release_url_versions(faq_html, "gh-pages/faq.html", tag, errors)
+            _check_release_url_versions(faq_html, "gh-pages/faq.html", tag, errors, mac_tag)
             _check_alt_versions(faq_html, "gh-pages/faq.html", tag, errors)
             _check_theme_counts(faq_path, "gh-pages/faq.html", expected_themes, errors)
             if dist_metrics is not None:
@@ -573,7 +595,7 @@ def verify_surfaces(
                 errors.append(f"gh-pages/about.html: missing current release reference 'Draftr {tag}'")
             if f"releases/tag/{tag}" not in about_html:
                 errors.append(f"gh-pages/about.html: missing release tag link for {tag}")
-            _check_release_url_versions(about_html, "gh-pages/about.html", tag, errors)
+            _check_release_url_versions(about_html, "gh-pages/about.html", tag, errors, mac_tag)
             _check_alt_versions(about_html, "gh-pages/about.html", tag, errors)
             _check_local_media_files(pages_root, pages_root, "gh-pages/about.html", _find_relative_media_html(about_html), errors)
 
@@ -590,7 +612,7 @@ def verify_surfaces(
                 g_label = f"gh-pages/guides/{guide_file.name}"
                 if f"releases/tag/{tag}" not in g_text or f"Draftr {tag}" not in g_text:
                     errors.append(f"{g_label}: missing current release notice for {tag}")
-                _check_release_url_versions(g_text, g_label, tag, errors)
+                _check_release_url_versions(g_text, g_label, tag, errors, mac_tag)
                 _check_alt_versions(g_text, g_label, tag, errors)
                 if dist_metrics is not None:
                     if f"{dist_metrics.zip_mb} MB" not in g_text:
@@ -825,6 +847,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ver = sub.add_parser("verify", help="Verify release specs, versions, themes, and media across GitHub and gh-pages")
     p_ver.add_argument("--main-root", type=pathlib.Path, default=pathlib.Path("."))
+    p_ver.add_argument("--mac-version", help="Separate published Mac version (major.minor.patch). Defaults to Cargo version.")
     p_ver.add_argument("--pages-root", type=pathlib.Path, help="Optional gh-pages worktree path")
     p_ver.add_argument("--dist", type=pathlib.Path, help="Optional dist/ folder containing the packaged ZIP and Draftr/")
 
@@ -893,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
         pages_root = args.pages_root.resolve(strict=True) if args.pages_root else None
         dist_dir = args.dist.resolve(strict=True) if args.dist else None
         version = parse_cargo_version(main_root)
-        errors = verify_surfaces(main_root, pages_root=pages_root, dist_dir=dist_dir)
+        errors = verify_surfaces(main_root, pages_root=pages_root, dist_dir=dist_dir, mac_version=args.mac_version)
         if errors:
             for err in errors:
                 print(f"FAIL: {err}", file=sys.stderr)

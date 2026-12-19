@@ -651,6 +651,38 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             self.assertTrue(any("index.html" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
             self.assertTrue(any("faq.html" in e and "Draftr-v1.22.0-macos-arm64.dmg" in e for e in errors), errors)
 
+    def test_split_platform_tags_validate_both_downloads_and_checksums(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main, pages, dist = build_valid_fixture(pathlib.Path(tmp))
+            metrics = srs.DistMetrics(729, 818, "818.3", 25, "731.4", "26.5", "3.7")
+            for path in (main/"README.md", main/"llms.txt", pages/"llms.txt", pages/"index.html", pages/"faq.html"):
+                data = path.read_text(encoding="utf-8").replace("v1.22.0-macos", "v1.21.0-macos")
+                data = data.replace("download/v1.22.0/Draftr-v1.21.0", "download/v1.21.0/Draftr-v1.21.0")
+                path.write_text(data, encoding="utf-8")
+            self.assertTrue(srs.verify_surfaces(main, pages, dist, metrics))
+            def check():
+                return srs.verify_surfaces(main, pages, dist, metrics, mac_version="1.21.0")
+            self.assertEqual(check(), [])
+            (dist/"Draftr-v1.21.0-macos-arm64.dmg").write_bytes(b"bad digest")
+            self.assertTrue(any("does not match dist DMG" in msg for msg in check()))
+
+    def test_link_caption_must_match_actual_download(self):
+        for link in ("[Download for Mac v1.21.0](https://example.org/releases/download/v1.22.0/Draftr-v1.22.0-windows-x64.zip)",
+                     '<a href="https://example.org/releases/download/v1.21.0/Draftr-v1.21.0-macos-arm64.dmg" class="btn">Download for Windows</a>',
+                     "[Mac v1.20.0](https://example.org/releases/tag/v1.21.0)"):
+            errors = []
+            srs._check_release_url_versions(link, "test", "v1.22.0", errors, "v1.21.0")
+            self.assertTrue(errors, link)
+
+    def test_split_tags_do_not_allow_cross_platform_links(self):
+        for link in ("releases/download/v1.21.0/Draftr-v1.22.0-windows-x64.zip",
+                     "releases/download/v1.22.0/Draftr-v1.21.0-macos-arm64.dmg",
+                     "releases/tag/v1.21.0", 'releases/tag/v1.22.0">Mac checksums</a>',
+                     "Draftr-v1.21.0-windows-x64.zip", "Draftr-v1.22.0-macos-arm64.dmg"):
+            errors = []
+            srs._check_release_url_versions(link, "test", "v1.22.0", errors, "v1.21.0")
+            self.assertTrue(errors, link)
+
     def test_verify_catches_phase1_quickstart_hash_filename_and_issue_template_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             main_root, pages_root, dist_root = build_valid_fixture(pathlib.Path(tmp))
