@@ -269,7 +269,8 @@ type DictFingerprint = Vec<(String, String, bool, crate::dictionary::DictSource)
 #[derive(Clone)]
 struct LiveCache {
     smart: bool,
-    finish_requested: bool,
+    finish_requested: Option<Instant>,
+    last_decode: Option<SmartDecode>,
     prepared: Option<PreparedSpeech>,
     gen: u64,
     vocab: String,
@@ -298,7 +299,8 @@ impl Default for LiveCache {
     fn default() -> Self {
         Self {
             smart: false,
-            finish_requested: false,
+            finish_requested: None,
+            last_decode: None,
             prepared: None,
             gen: 0,
             vocab: String::new(),
@@ -1941,7 +1943,7 @@ impl Core {
         let (lock, wake) = &self.live_cache;
         if let Ok(mut cache) = lock.try_lock() {
             if cache.smart && cache.gen == generation && !cache.sealed && !cache.abandoned {
-                cache.finish_requested = true;
+                cache.finish_requested = Some(Instant::now());
                 wake.notify_all();
             }
         }
@@ -2175,6 +2177,12 @@ fn find_commit_cut_with_bounds(
     max_chunk: usize,
     search_min: usize,
 ) -> Option<usize> {
+    find_live_cut(chunk, silence_rms, max_chunk, search_min, false)
+}
+
+fn find_live_cut(
+    chunk: &[f32], silence_rms: f32, max_chunk: usize, search_min: usize, smart: bool,
+) -> Option<usize> {
     let max_chunk = max_chunk.max(PAUSE_COMMIT_MIN + PAUSE_LOOKAHEAD);
     let chunk = if chunk.len() > max_chunk {
         &chunk[..max_chunk]
@@ -2186,7 +2194,7 @@ fn find_commit_cut_with_bounds(
     let trailing_samples = TRAILING_SILENCE_WIN * PREVIEW_WIN;
     if n >= speech::SAMPLE_RATE + trailing_samples {
         let tail_start = n - trailing_samples;
-        if speech::peak_window_rms(&chunk[tail_start..]) < silence_rms
+        if !tail_has_speech(&chunk[tail_start..], silence_rms, smart)
             && speech::peak_window_rms(&chunk[..tail_start]) >= silence_rms
         {
             return Some(n - 2 * PREVIEW_WIN);
@@ -2194,7 +2202,7 @@ fn find_commit_cut_with_bounds(
     }
     if n >= PAUSE_COMMIT_MIN + PAUSE_LOOKAHEAD {
         let peak = speech::peak_window_rms(chunk);
-        if peak < silence_rms {
+        if peak < silence_rms && !tail_has_speech(chunk, silence_rms, smart) {
             // Pure leading/middle silence: advance past it without spending inference.
             return Some(n - PAUSE_LOOKAHEAD);
         }
@@ -2207,7 +2215,10 @@ fn find_commit_cut_with_bounds(
         let search_end = n - PAUSE_LOOKAHEAD;
         let mut pos = search_end.saturating_sub(PAUSE_WIN);
         while pos >= PAUSE_MIN_CHUNK {
-            if speech::rms(&chunk[pos..pos + PAUSE_WIN]) < pause_threshold {
+            let gap = &chunk[pos..pos + PAUSE_WIN];
+            if speech::rms(gap) < pause_threshold
+                && (!smart || !tail_has_speech(gap, silence_rms, true))
+            {
                 return Some(pos + PAUSE_WIN / 2);
             }
             if pos < PAUSE_STEP {
@@ -2533,8 +2544,9 @@ fn live_preview(
         let requested = if smart {
             let (lock, wake) = &core.live_cache;
             let cache = lock.lock().unwrap();
-            let (mut cache, _) = wake.wait_timeout_while(cache, Duration::from_millis(40), |c| {
-                c.gen == gen && !c.finish_requested && !c.abandoned && !c.sealed
+            let poll = if pause.pending(Instant::now()) { 5 } else { 40 };
+            let (mut cache, _) = wake.wait_timeout_while(cache, Duration::from_millis(poll), |c| {
+                c.gen == gen && c.finish_requested.is_none() && !c.abandoned && !c.sealed
             }).unwrap();
             if cache.gen != gen || cache.abandoned || cache.sealed {
                 return;
@@ -2542,7 +2554,7 @@ fn live_preview(
             std::mem::take(&mut cache.finish_requested)
         } else {
             std::thread::sleep(Duration::from_millis(100));
-            false
+            None
         };
         if !alive(&core) {
             return;
@@ -2554,12 +2566,20 @@ fn live_preview(
             continue;
         }
         let n = tap.len_16k();
-        let due = Instant::now() >= next_at && n >= MIN_AUDIO && n >= last_len + MIN_NEW;
+        if let Some(at) = requested {
+            if matches!(core.engine.try_lock().as_deref(), Ok(Some(Speech::Dll(_)))) {
+                pause.hint(at);
+            }
+        }
+        // During the tap window, give the real final pause priority over a
+        // competing preview. Never shorten the 100 ms required quiet seam.
+        let now = Instant::now();
+        let pending = pause.prioritize_finish(now, n);
+        let due = !pending && now >= next_at && n >= MIN_AUDIO && n >= last_len + MIN_NEW;
         let mut prepare = false;
-        // Normal preview owns its deadlines, including committing complete
-        // sentences for cleanup. Extra work only fits between these deadlines.
-        if smart && (MIN_AUDIO..=60 * SR).contains(&n)
-            && (requested || n >= checked_end + SR / 40)
+        let interval = if pending { SR / 200 } else { SR / 40 };
+        if smart && SmartPause::eligible(n)
+            && (requested.is_some() || n >= checked_end + interval)
         {
             checked_end = n;
             let edge = tap.range_16k(n - PREVIEW_WIN, n);
@@ -2577,7 +2597,8 @@ fn live_preview(
         if !eng.supports_live_preview() {
             return;
         }
-        if prepare && matches!(eng, Speech::Dll(_)) {
+        let smart_dll = smart && matches!(eng, Speech::Dll(_));
+        if prepare && smart_dll {
             // Reuse the live worker and the very same final recognition and
             // question-repair logic. Never hold the cache lock during inference.
             let audio = tap.range_16k(0, n);
@@ -2588,13 +2609,23 @@ fn live_preview(
             if !snapshot.failed && quiet_finish(&audio, n, silence_rms)
                 && speech::peak_window_rms(&audio) >= silence_rms
             {
+                let mut last_decode = None;
                 if let Ok(transcript) = resolve_incremental_transcript(
                     &audio, &snapshot, gen, &vocab, &snapshot.speech_language, silence_rms,
-                    true, |chunk| eng.transcribe(chunk, &vocab),
+                    true, |chunk| {
+                        let text = eng.transcribe(smart_audio(chunk), &vocab)?;
+                        if !text.is_empty() && chunk.len() <= speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES {
+                            last_decode = Some(SmartDecode::new(chunk, &text));
+                        }
+                        Ok(text)
+                    },
                 ) {
                     if !transcript.raw.is_empty() {
                         let mut cache = core.live_cache.0.lock().unwrap();
                         if cache.gen == gen && !cache.abandoned && !cache.sealed {
+                            if last_decode.is_some() {
+                                cache.last_decode = last_decode;
+                            }
                             cache.prepared = Some(PreparedSpeech {
                                 end: n, committed: committed_upto, transcript,
                             });
@@ -2615,18 +2646,19 @@ fn live_preview(
         let actual_end = committed_upto + uncommitted.len();
         let mut local_off = 0usize;
         while alive(&core) {
-            let Some(rel_cut) = find_commit_cut_with_bounds(
+            let Some(rel_cut) = find_live_cut(
                 &uncommitted[local_off..],
                 silence_rms,
                 max_chunk,
                 search_min,
+                smart_dll,
             ) else {
                 break;
             };
             let piece = &uncommitted[local_off..local_off + rel_cut];
             let mut piece_text = String::new();
             if tail_has_speech(piece, silence_rms, smart) {
-                match eng.transcribe(piece, &vocab) {
+                match eng.transcribe(if smart_dll { smart_audio(piece) } else { piece }, &vocab) {
                     Ok(t) => piece_text = t.trim().to_string(),
                     Err(_) => failed = true,
                 }
@@ -2657,7 +2689,7 @@ fn live_preview(
         let remaining = &uncommitted[local_off..];
         if speculative_tail && !failed && remaining.len() > SR / 2 && alive(&core) {
             if tail_has_speech(remaining, silence_rms, smart) {
-                match eng.transcribe(remaining, &vocab) {
+                match eng.transcribe(if smart_dll { smart_audio(remaining) } else { remaining }, &vocab) {
                     Ok(t) => tail_text = t.trim().to_string(),
                     Err(_) => failed = true,
                 }
@@ -7959,9 +7991,69 @@ pub(crate) fn sample_recording_outcome(samples: Vec<f32>, held: Duration) -> Str
 #[derive(Default)]
 struct SmartPause {
     attempted: bool,
+    stop_hint: Option<Instant>,
+}
+
+fn smart_audio(audio: &[f32]) -> &[f32] {
+    // Device gates can supply seconds of exact zeros before the first word.
+    // Keep 200 ms of lead-in, never trim background noise or the ending.
+    let zeros = audio.iter().take_while(|&&v| v == 0.0).count();
+    let skip = zeros.saturating_sub(2 * PREVIEW_WIN) / PREVIEW_WIN * PREVIEW_WIN;
+    &audio[skip..]
+}
+
+// Another preview can move the commit boundary while the bounded
+// question-repair audio stays identical. Keep one answer and fingerprint.
+#[derive(Clone)]
+struct SmartDecode {
+    len: usize,
+    fingerprint: ring::digest::Digest,
+    text: String,
+}
+
+impl SmartDecode {
+    fn fingerprint(samples: &[f32]) -> ring::digest::Digest {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut block = [[0u8; 4]; 1024];
+        for part in samples.chunks(block.len()) {
+            for (word, sample) in block.iter_mut().zip(part) {
+                *word = sample.to_le_bytes();
+            }
+            digest.update(block[..part.len()].as_flattened());
+        }
+        digest.finish()
+    }
+
+    fn new(samples: &[f32], text: &str) -> Self {
+        Self { len: samples.len(), fingerprint: Self::fingerprint(samples), text: text.to_owned() }
+    }
+
+    fn lookup(&self, samples: &[f32]) -> Option<&str> {
+        (!self.text.is_empty() && self.len == samples.len()
+            && self.fingerprint.as_ref() == Self::fingerprint(samples).as_ref())
+            .then_some(self.text.as_str())
+    }
 }
 
 impl SmartPause {
+    fn hint(&mut self, now: Instant) {
+        self.stop_hint = Some(now);
+        self.attempted = false;
+    }
+
+    fn eligible(samples: usize) -> bool {
+        (speech::SAMPLE_RATE..=60 * speech::SAMPLE_RATE).contains(&samples)
+    }
+
+    fn prioritize_finish(&self, now: Instant, samples: usize) -> bool {
+        Self::eligible(samples) && self.pending(now)
+    }
+
+    fn pending(&self, now: Instant) -> bool {
+        // Cover the release-to-decision interval plus a scheduling margin.
+        self.stop_hint.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(270))
+    }
+
     fn prepare(&mut self, preview_due: bool, quiet: bool) -> bool {
         if !quiet {
             self.attempted = false;
@@ -8111,11 +8203,22 @@ fn resolve_incremental_transcript(
         }
     }
 
+    let mut transcribe = |chunk: &[f32]| {
+        if can_reuse && cache.smart {
+            if let Some(text) = cache.last_decode.as_ref().and_then(|d| d.lookup(chunk)) {
+                return Ok(text.to_owned());
+            }
+        }
+        transcribe(chunk)
+    };
+
     let clean_tail_boundary = cache.tail_end == cache.committed_upto
         || cache.tail_end == samples.len()
         || (cache.tail_end >= PREVIEW_WIN
             && cache.tail_end <= samples.len()
-            && speech::rms(&samples[cache.tail_end - PREVIEW_WIN..cache.tail_end]) < silence_rms);
+            && !tail_has_speech(
+                &samples[cache.tail_end - PREVIEW_WIN..cache.tail_end], silence_rms, cache.smart,
+            ));
 
     if can_reuse
         && cache.tail_end >= cache.committed_upto
@@ -9147,6 +9250,9 @@ fn process_dictation_into_delivery(
             silence_rms,
             can_reuse_engine,
             |slice| match g.as_mut() {
+                Some(e @ Speech::Dll(_)) if cache_snapshot.gen == gen && cache_snapshot.smart => {
+                    e.transcribe(smart_audio(slice), &effective_vocab)
+                }
                 Some(e) => e.transcribe(slice, &effective_vocab),
                 None => Err("the speech engine isn't loaded".into()),
             },
@@ -10398,6 +10504,93 @@ mod offline_flow {
             &settings, "Use version 1.4, make that version 1.5.", &pieces, "make that version 1.5.",
             |_| panic!("Do not separately edit an incomplete correction"),
         ).is_none());
+    }
+
+    #[test]
+    fn smart_preview_rejects_soft_audio_immediately_before_the_cut() {
+        let mut samples = vec![0.0; 24000];
+        samples[..14000].fill(0.2);
+        samples[15840..16000].fill(0.012);
+        let cache = LiveCache {
+            gen: 8, smart: true, tail_end: 16000, tail_text: "Stale".into(),
+            ..LiveCache::default()
+        };
+        let result = resolve_incremental_transcript(
+            &samples, &cache, 8, "", "en", 0.004, true, |_| Ok("Complete".into()),
+        ).unwrap();
+        assert_eq!(result.raw, "Complete");
+    }
+
+    #[test]
+    fn smart_cut_preserves_a_soft_syllable_inside_an_apparent_pause() {
+        let mut samples = vec![0.12; 80000];
+        samples[48000..51200].fill(0.);
+        samples[49440..49600].fill(0.012);
+        let cut = |s: &[f32]| find_live_cut(s, 0.004, 288000, 240000, true);
+        assert_eq!(cut(&samples), None);
+        samples[49440..49600].fill(0.);
+        assert!(cut(&samples).is_some());
+    }
+
+    #[test]
+    fn smart_audio_skips_only_digital_leading_silence_and_keeps_context() {
+        let mut data = vec![0.; 64000];
+        data[32000] = 1e-9;
+        data[34000] = 0.2;
+        assert_eq!(smart_audio(&data), &data[28800..]);
+        data[0] = 1e-10;
+        assert_eq!(smart_audio(&data), &data[..]);
+        assert!(smart_audio(&[]).is_empty());
+    }
+
+    #[test]
+    fn pending_smart_stop_prioritizes_the_first_verified_pause() {
+        let now = Instant::now();
+        let mut pause = SmartPause::default();
+        pause.hint(now);
+        assert!(!pause.prepare(true, false));
+        assert!(pause.pending(now + Duration::from_millis(100)));
+        assert!(pause.prepare(!pause.pending(now), true));
+        assert!(!pause.pending(now + Duration::from_millis(280)));
+        let sr = speech::SAMPLE_RATE;
+        assert!(!pause.prioritize_finish(now, sr - 1));
+        assert!(!pause.prioritize_finish(now, 61 * sr));
+        assert!(pause.prioritize_finish(now, 60 * sr));
+        pause.hint(now + Duration::from_millis(100)); // key up
+        assert!(pause.prioritize_finish(now + Duration::from_millis(330), 2 * sr));
+        assert!(!pause.prepare(true, true));
+    }
+
+    #[test]
+    fn smart_finish_reuses_only_an_identical_successful_recognition_request() {
+        let mut samples = vec![0.1f32; 48000];
+        let memo = SmartDecode::new(&samples, "Exact question?");
+        assert_eq!(memo.lookup(&samples), Some("Exact question?"));
+        assert_eq!(memo.lookup(&samples[..47999]), None);
+        samples[21000] = -0.1;
+        assert_eq!(memo.lookup(&samples), None);
+        assert_eq!(SmartDecode::new(&samples, "").lookup(&samples), None);
+    }
+
+    #[test]
+    fn smart_decode_survives_a_commit_but_not_a_session_or_vocabulary_change() {
+        let samples = vec![0.1; 48000];
+        let mut cache = LiveCache {
+            gen: 8,
+            smart: true,
+            committed_upto: 16000,
+            last_decode: Some(SmartDecode::new(&samples[16000..], "Same.")),
+            ..LiveCache::default()
+        };
+        let resolve = |cache: &LiveCache, gen, vocab: &str| {
+            resolve_incremental_transcript(&samples, cache, gen, vocab, "en", 0.004, true,
+                |_| Ok("Fresh.".into())).unwrap().raw
+        };
+        assert_eq!(resolve(&cache, 8, ""), "Same.");
+        assert_eq!(resolve(&cache, 9, ""), "Fresh.");
+        assert_eq!(resolve(&cache, 8, "other"), "Fresh.");
+        cache.abandoned = true;
+        assert_eq!(resolve(&cache, 8, ""), "Fresh.");
     }
 
     #[test]
