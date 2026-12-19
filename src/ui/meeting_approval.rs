@@ -1,4 +1,4 @@
-//! Native, human-owned review for a single meeting task request.
+//! Native, human-owned review for one request covering one or more meeting tasks.
 use crate::automation::{
     pending_meeting_task_proposal, resolve_meeting_task_proposal, MeetingTaskProposal,
 };
@@ -49,10 +49,21 @@ fn compact_label(text: &str, fallback: &str, limit: usize) -> String {
     short
 }
 
+fn batch_summary(request: &MeetingTaskProposal) -> String {
+    let mut previous = None;
+    let meetings = request.edits().filter(|edit| {
+        let id = edit.meeting_number();
+        previous.replace(id) != Some(id)
+    }).count();
+    let noun = if meetings == 1 { "meeting" } else { "meetings" };
+    format!("{} changes across {meetings} {noun}", request.edits().len())
+}
+
 impl Feedback {
     fn title(&self) -> &'static str {
         match self.outcome {
-            Outcome::Applied | Outcome::SavedRefreshFailed if self.request.as_ref().is_some_and(|r| r.desired_done) => "Task marked done",
+            Outcome::Applied | Outcome::SavedRefreshFailed if self.request.as_ref().is_some_and(|r| r.edits().len() > 1) => "Task changes applied",
+            Outcome::Applied | Outcome::SavedRefreshFailed if self.request.as_ref().is_some_and(|r| r.edits().all(|e| e.desired_done)) => "Task marked done",
             Outcome::Applied | Outcome::SavedRefreshFailed => "Task reopened",
             Outcome::Rejected => "Request declined. No task changed.",
             Outcome::Unavailable => "The task or request changed. No task changed.",
@@ -63,9 +74,9 @@ impl Feedback {
 
     fn guidance(&self) -> Option<&'static str> {
         match self.outcome {
-            Outcome::SavedRefreshFailed => Some("Saved. Reopen Meetings to refresh the task."),
+            Outcome::SavedRefreshFailed => Some("Saved. Reopen Meetings to refresh saved tasks."),
             Outcome::Unavailable | Outcome::Expired => Some("Ask your assistant to send a fresh request."),
-            Outcome::Failed => Some("Check the saved task in Meetings before asking again."),
+            Outcome::Failed => Some("Check saved tasks in Meetings before asking again."),
             _ => None,
         }
     }
@@ -77,6 +88,7 @@ pub(crate) struct MeetingApprovalUi {
     reviewing: Option<MeetingTaskProposal>,
     next_poll: Option<Instant>,
     focus_reject: bool,
+    reached_end: bool,
     error: Option<String>,
     feedback: Option<Feedback>,
 }
@@ -88,21 +100,22 @@ impl MeetingApprovalUi {
 
     pub(crate) fn prune_feedback(&mut self, notes: &[crate::meeting::MeetingNote]) {
         if let Some(request) = self.feedback.as_ref().and_then(|f| f.request.as_ref()) {
-            if !notes.iter().any(|n| n.id == request.meeting_number()) {
+            if request.edits().any(|edit| !notes.iter().any(|n| n.id == edit.meeting_number())) {
                 self.feedback = None;
             }
         }
     }
 
     pub(crate) fn forget_meeting(&mut self, id: u64) {
-        if self.pending.as_ref().is_some_and(|p| p.meeting_number() == id) {
+        let affected = |p: &MeetingTaskProposal| p.edits().any(|edit| edit.meeting_number() == id);
+        if self.pending.as_ref().is_some_and(affected) {
             self.pending = None;
         }
-        if self.reviewing.as_ref().is_some_and(|p| p.meeting_number() == id) {
+        if self.reviewing.as_ref().is_some_and(affected) {
             self.reviewing = None;
             self.focus_reject = false;
         }
-        if self.feedback.as_ref().and_then(|f| f.request.as_ref()).is_some_and(|r| r.meeting_number() == id) {
+        if self.feedback.as_ref().and_then(|f| f.request.as_ref()).is_some_and(affected) {
             self.feedback = None;
         }
     }
@@ -144,11 +157,15 @@ impl MeetingApprovalUi {
 
     fn open_review(&mut self) {
         self.reviewing = self.pending.clone();
+        self.reached_end = false;
         self.focus_reject = self.reviewing.is_some();
         if self.reviewing.is_some() { self.feedback = None; }
     }
 
     fn decide(&mut self, dir: &Path, approved: bool) -> Result<(), String> {
+        if approved && !self.reached_end && self.reviewing.as_ref().is_some_and(|r| r.edits().len() > 1) {
+            return Err("Review all proposed changes before applying them.".into());
+        }
         let shown = self.reviewing.take().ok_or("Review the meeting task first.")?;
         let result = resolve_meeting_task_proposal(dir, &shown, approved);
         self.refresh(dir);
@@ -190,9 +207,13 @@ impl MeetingApprovalUi {
                         let review = ui.add_enabled_ui(can_review, |ui| {
                             super::widgets::secondary_btn(ui, p, "Review request", can_review)
                         }).inner;
-                        ui.label(RichText::new("Pending task change").strong().color(p.fg));
-                        if on_meetings {
-                            ui.label(RichText::new(compact_label(&request.meeting_title, "Untitled meeting", 46)).color(p.muted));
+                        if request.edits().len() > 1 {
+                            ui.label(RichText::new(batch_summary(request)).strong().color(p.fg));
+                        } else if let Some(edit) = request.edits().next() {
+                            ui.label(RichText::new("Pending task change").strong().color(p.fg));
+                            if on_meetings {
+                                ui.label(RichText::new(compact_label(&edit.meeting_title, "Untitled meeting", 46)).color(p.muted));
+                            }
                         }
                         review.clicked()
                     }).inner;
@@ -221,12 +242,17 @@ impl MeetingApprovalUi {
                     ui.spacing_mut().item_spacing = egui::vec2(9.0, 4.0);
                     ui.label(RichText::new(feedback.title()).strong().color(p.fg));
                     if let Some(request) = feedback.request.as_ref().filter(|_| details) {
-                        ui.label(RichText::new(compact_label(&request.meeting_title, "Untitled meeting", 52)).color(p.muted));
+                        if request.edits().len() > 1 {
+                            ui.label(RichText::new(batch_summary(request)).color(p.muted));
+                        } else if let Some(edit) = request.edits().next() {
+                            ui.label(RichText::new(compact_label(&edit.meeting_title, "Untitled meeting", 52)).color(p.muted));
+                        }
                     }
                     dismiss = super::widgets::secondary_btn(ui, p, "Dismiss", true).clicked();
                 });
-                if let Some(request) = feedback.request.as_ref().filter(|_| details) {
-                    ui.label(RichText::new(compact_label(&request.task_text, "Meeting task", 100)).color(p.fg));
+                if let Some(edit) = feedback.request.as_ref().filter(|r| details && r.edits().len() == 1)
+                    .and_then(|r| r.edits().next()) {
+                    ui.label(RichText::new(compact_label(&edit.task_text, "Meeting task", 100)).color(p.fg));
                 }
                 if let Some(guidance) = feedback.guidance() {
                     ui.label(RichText::new(guidance).color(p.muted));
@@ -245,6 +271,8 @@ impl MeetingApprovalUi {
         writes_enabled: bool,
     ) -> Option<Result<bool, String>> {
         let shown = self.reviewing.as_ref()?;
+        let first = shown.edits().next()?;
+        let batch = shown.edits().len() > 1;
         let current = !shown.has_expired() && self.pending.as_ref() == Some(shown);
         let focus_reject = std::mem::take(&mut self.focus_reject);
         let result = egui::Modal::new(egui::Id::new("meeting_task_approval_modal"))
@@ -259,26 +287,56 @@ impl MeetingApprovalUi {
                 let width = (ctx.screen_rect().width() - 56.0).clamp(185.0, 420.0);
                 ui.set_width(width);
                 ui.set_max_width(width);
-                ui.heading(RichText::new("Review meeting task change").color(p.fg));
-                ui.label(RichText::new("Only you can apply this change. Nothing has changed yet.").color(p.fg));
+                if batch {
+                    ui.heading(RichText::new("Review task changes").color(p.fg));
+                    ui.label(RichText::new(batch_summary(shown)).strong().color(p.fg));
+                    ui.label(RichText::new("One decision applies to every change below.").color(p.fg));
+                } else {
+                    ui.heading(RichText::new("Review meeting task change").color(p.fg));
+                    ui.label(RichText::new("Only you can apply this change. Nothing has changed yet.").color(p.fg));
+                }
                 ui.add_space(9.0);
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.screen_rect().height() - 280.0).clamp(75.0, 325.0))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(format!("Exact task #{}", shown.task_number())).small().color(p.muted));
-                        ui.label(RichText::new(&shown.task_text).size(16.0).strong().color(p.fg));
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(format!("Meeting #{}", shown.meeting_number())).small().color(p.muted));
-                        let meeting = if shown.meeting_title.trim().is_empty() { "Untitled meeting" } else { &shown.meeting_title };
-                        ui.label(RichText::new(meeting).strong().color(p.fg));
-                        let date = if shown.meeting_date.trim().is_empty() { "No saved date" } else { &shown.meeting_date };
-                        ui.label(RichText::new(date).color(p.muted));
-                    });
-                ui.add_space(8.0);
                 let label = |done| if done { "Done" } else { "Open" };
-                ui.label(RichText::new(format!(
-                    "{}  →  {}", label(shown.current_done), label(shown.desired_done)
-                )).strong().color(p.fg));
+                let scroll_id = "meeting_task_edits";
+                if focus_reject {
+                    // A previous review's saved scroll position must never unlock a new request.
+                    egui::scroll_area::State::default().store(ctx, ui.make_persistent_id(egui::Id::new(scroll_id)));
+                }
+                let review = egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
+                    .animated(false)
+                    .max_height((ctx.screen_rect().height() - 305.0).clamp(75.0, 415.0))
+                    .show_viewport(ui, |ui, viewport| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let mut meeting = None;
+                        for edit in shown.edits() {
+                            if meeting != Some(edit.meeting_number()) {
+                                if meeting.is_some() { ui.separator(); }
+                                meeting = Some(edit.meeting_number());
+                                ui.label(RichText::new(format!("Meeting #{}", edit.meeting_number())).small().color(p.muted));
+                                let title = if edit.meeting_title.trim().is_empty() { "Untitled meeting" } else { &edit.meeting_title };
+                                ui.add(egui::Label::new(RichText::new(title).strong().color(p.fg)).wrap());
+                                let date = if edit.meeting_date.trim().is_empty() { "No saved date" } else { &edit.meeting_date };
+                                ui.add(egui::Label::new(RichText::new(date).color(p.muted)).wrap());
+                            }
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("Task #{}: {} to {}", edit.task_number(),
+                                label(edit.current_done), label(edit.desired_done))).strong().color(p.fg));
+                            ui.add(egui::Label::new(RichText::new(&edit.task_text).size(16.0).color(p.fg)).wrap());
+                        }
+                        let page = viewport.height() * 0.85;
+                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
+                            ui.scroll_with_delta(egui::vec2(0.0, -page));
+                        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)) {
+                            ui.scroll_with_delta(egui::vec2(0.0, page));
+                        }
+                        viewport.bottom()
+                    });
+                // Use the painted viewport, not a pending scroll offset.
+                if !ui.is_sizing_pass() && ui.is_visible() {
+                    self.reached_end |= review.inner + 0.5 >= review.content_size.y;
+                }
+                ui.add_space(8.0);
                 if !current {
                     let message = if shown.has_expired() {
                         "Request expired. Nothing changed. Ask your assistant to send it again."
@@ -290,19 +348,26 @@ impl MeetingApprovalUi {
                     ui.label(RichText::new("Assistant changes are off (Settings → Integrations). Nothing will change.").color(p.muted));
                 }
                 if current {
-                    ui.label(RichText::new("Cancel keeps this request. Reject declines it.").small().color(p.muted));
+                    let hint = if !self.reached_end {
+                        "Scroll to the end to enable approval. Use Page Up or Page Down."
+                    } else if batch {
+                        "Cancel keeps this request. Reject all declines every change."
+                    } else {
+                        "Cancel keeps this request. Reject declines it."
+                    };
+                    ui.label(RichText::new(hint).small().color(p.muted));
                 }
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    let reject = super::widgets::secondary_btn(ui, p, "Reject", current);
+                    let reject = super::widgets::secondary_btn(ui, p, if batch { "Reject all" } else { "Reject" }, current);
                     let cancel = super::widgets::secondary_btn(ui, p, "Cancel", true);
                     if focus_reject {
                         if current { reject.request_focus(); } else { cancel.request_focus(); }
                         ctx.request_repaint();
                     }
-                    let apply_label = if shown.desired_done { "Apply: mark Done" } else { "Apply: mark Open" };
+                    let apply_label = if batch { "Apply all" } else if first.desired_done { "Apply: mark Done" } else { "Apply: mark Open" };
                     let focused = ctx.input(|i| i.focused && !i.viewport().close_requested());
-                    let can_apply = current && writes_enabled && focused && !focus_reject;
+                    let can_apply = current && writes_enabled && focused && !focus_reject && self.reached_end;
                     // Use a disabled UI scope as well as the themed disabled style:
                     // the scope exposes the disabled state to native accessibility.
                     let apply = ui.add_enabled_ui(can_apply, |ui| {
@@ -311,7 +376,7 @@ impl MeetingApprovalUi {
                     for response in [&reject, &cancel, &apply] { paint_focus(ui, response, p); }
                     if reject.clicked() { Some(ReviewAction::Reject) }
                     else if cancel.clicked() { Some(ReviewAction::Cancel) }
-                    else if apply.clicked() { Some(ReviewAction::Apply) }
+                    else if can_apply && apply.clicked() { Some(ReviewAction::Apply) }
                     else { None }
                 }).inner
             });
@@ -379,7 +444,7 @@ mod tests {
         assert!(ui.decide(&fixture, true).is_err(), "approval requires the review to be opened first");
         assert_eq!(std::fs::read(&path).unwrap(), raw);
         ui.open_review();
-        let shown = ui.reviewing.as_ref().unwrap();
+        let shown = ui.reviewing.as_ref().unwrap().edits().next().unwrap();
         assert_eq!(shown.meeting_title, "Teaser production check-in");
         assert!(!shown.current_done && shown.desired_done);
         ui.decide(&fixture, false).unwrap();
@@ -423,37 +488,40 @@ mod tests {
         });
         // Exercise the actual dialog renderer in every installed palette,
         // including legacy saved palettes, at the supported compact and desk sizes.
-        for theme in crate::theme::ThemeId::ALL {
-            let palette = theme.palette();
-            for (w, h) in [(480.0, 760.0), (920.0, 720.0)] {
-                let theme_ctx = egui::Context::default();
-                crate::app::install_fonts(&theme_ctx);
-                crate::theme::apply(&theme_ctx, &palette, 1.0);
-                let mut state = MeetingApprovalUi {
-                    pending: ui.pending.clone(),
-                    ..Default::default()
-                };
-                state.open_review();
-                let render = |state: &mut MeetingApprovalUi| theme_ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO, egui::vec2(w, h),
-                        )),
+        let check_themes = |ui: &MeetingApprovalUi, labels: &[&str]| {
+            for theme in crate::theme::ThemeId::ALL {
+                let palette = theme.palette();
+                for (w, h) in [(480.0, 760.0), (920.0, 720.0)] {
+                    let theme_ctx = egui::Context::default();
+                    crate::app::install_fonts(&theme_ctx);
+                    crate::theme::apply(&theme_ctx, &palette, 1.0);
+                    let mut state = MeetingApprovalUi {
+                        pending: ui.pending.clone(),
                         ..Default::default()
-                    },
-                    |ctx| {
-                        state.render_notice(ctx, &palette, true);
-                        assert!(state.render_dialog(ctx, &palette, &fixture, true).is_none());
-                    },
-                );
-                let _ = render(&mut state);
-                let snapshot = render(&mut state);
-                for label in ["Review meeting task change", "Reject", "Cancel", "Apply: mark Done"] {
-                    assert!(find_text(&snapshot, label).is_some(),
-                        "{label} missing or clipped in {} at {w}x{h}", theme.label());
+                    };
+                    state.open_review();
+                    let render = |state: &mut MeetingApprovalUi| theme_ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO, egui::vec2(w, h),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            state.render_notice(ctx, &palette, true);
+                            assert!(state.render_dialog(ctx, &palette, &fixture, true).is_none());
+                        },
+                    );
+                    let _ = render(&mut state);
+                    let snapshot = render(&mut state);
+                    for label in labels {
+                        assert!(find_text(&snapshot, label).is_some(),
+                            "{label} missing or clipped in {} at {w}x{h}", theme.label());
+                    }
                 }
             }
-        }
+        };
+        check_themes(&ui, &["Review meeting task change", "Reject", "Cancel", "Apply: mark Done"]);
         let click = |state: &mut MeetingApprovalUi, name: &str| {
             let _ = frame(state, vec![]);
             let out = frame(state, vec![]);
@@ -553,6 +621,83 @@ mod tests {
         restarted.open_review();
         restarted.decide(&fixture, false).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), raw);
+
+        // Mixed batch. Exercise the actual controls with distinct meetings and directions.
+        let mut batch = before.clone();
+        batch[0]["action_items"].as_array_mut().unwrap().push(json!("Confirm Thursday release"));
+        batch[0]["completed_action_items"] = json!([false, false]);
+        batch[1]["completed_action_items"][0] = json!(true);
+        batch[1]["action_items"][0] = json!("Review the revised cut");
+        let batch_raw = serde_json::to_vec(&batch).unwrap();
+        std::fs::write(&path, &batch_raw).unwrap();
+        let stage = || {
+            let response = execute_tool(&ctx, "manage_task", &json!({
+                "action": "batch", "changes": [
+                    {"action": "set_open", "task_key": "meeting:102:0"},
+                    {"action": "set_done", "task_key": "meeting:101:1"},
+                    {"action": "set_done", "task_key": "meeting:101:0"}
+                ]
+            })).unwrap();
+            assert_eq!(response["status"], "pending_approval");
+        };
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        stage();
+        ui.refresh(&fixture);
+        ui.open_review();
+        assert!(ui.decide(&fixture, true).is_err(), "opening alone cannot approve a batch");
+        assert_eq!(std::fs::read(&path).unwrap(), batch_raw);
+        assert!(ui.is_reviewing());
+        let _ = frame(&mut ui, vec![]);
+        let _ = frame(&mut ui, vec![]);
+        check_themes(&ui, &[
+            "3 changes across 2 meetings", "Meeting #101", "Teaser production check-in", "2026-12-15 10:30",
+            "Task #1: Open to Done", "Send the first cut by Thursday at 1 p.m.",
+            "Task #2: Open to Done", "Confirm Thursday release",
+            "Meeting #102", "Teaser production follow-up", "2026-12-17 10:30",
+            "Task #1: Done to Open", "Review the revised cut", "Reject all", "Cancel", "Apply all",
+        ]);
+        let _ = frame(&mut ui, vec![key(egui::Key::Escape)]);
+        assert!(!ui.is_reviewing() && ui.pending.is_some());
+        click(&mut ui, "Review request");
+        let _ = frame(&mut ui, vec![key(egui::Key::Enter)]);
+        assert!(!ui.is_reviewing() && ui.pending.is_none(), "default Enter rejects all");
+        assert_eq!(std::fs::read(&path).unwrap(), batch_raw);
+
+        stage();
+        ui.refresh(&fixture);
+        click(&mut ui, "Review request");
+        click(&mut ui, "Apply all");
+        let changed: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(changed[0]["completed_action_items"], json!([true, true]));
+        assert_eq!(changed[1]["completed_action_items"][0], false);
+        assert_eq!(ui.feedback.as_ref().unwrap().title(), "Task changes applied");
+        ui.forget_meeting(102);
+        assert!(ui.feedback.is_none());
+
+        batch[0]["action_items"][0] = json!("A long task. ".repeat(160));
+        let long_raw = serde_json::to_vec(&batch).unwrap();
+        std::fs::write(&path, &long_raw).unwrap();
+        stage();
+        ui.refresh(&fixture);
+        click(&mut ui, "Review request");
+        click(&mut ui, "Apply all");
+        assert!(ui.is_reviewing(), "must reach the final edit first");
+        assert_eq!(std::fs::read(&path).unwrap(), long_raw);
+        for _ in 0..12 {
+            let _ = frame(&mut ui, vec![key(egui::Key::PageDown)]);
+        }
+        let last = frame(&mut ui, vec![]);
+        assert!(find_text(&last, "Review the revised cut").is_some());
+        assert!(ui.reached_end, "keyboard navigation must unlock approval");
+        click(&mut ui, "Cancel");
+        click(&mut ui, "Review request");
+        click(&mut ui, "Apply all");
+        assert!(ui.is_reviewing(), "reopening starts a new review");
+        delete(102);
+        ui.forget_meeting(102);
+        assert!(!record.exists() && ui.pending.is_none() && !ui.is_reviewing());
 
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(fixture.join("settings.json")).unwrap();

@@ -441,6 +441,48 @@ mod tests {
     }
 
     #[test]
+    fn mcp_batch_requires_consent_and_only_stages_edits() {
+        let dir = temp_dir("batch-review");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+        let meetings = [7, 8].map(|id| json!({
+            "id":id,"ts":"2026-12-18 14:00","title":"Review","duration_secs":10,
+            "loopback_used":false,"transcript":"","summary":"","action_items":["Check captions"]
+        }));
+        let raw = serde_json::to_vec(&meetings).unwrap();
+        let path = dir.join("meetings.json");
+        std::fs::write(&path, &raw).unwrap();
+        let call = |args: Value| handle_message(&json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"manage_task","arguments":args}
+        }).to_string(), &ctx).unwrap();
+        let changes = [7, 8].map(|id| json!({
+            "task_key":format!("meeting:{id}:0"), "action":"set_done"
+        }));
+        let args = json!({"action":"batch","changes":changes});
+        assert_eq!(call(args.clone())["result"]["isError"], true);
+        std::fs::write(dir.join("settings.json"), br#"{"mcp_allow_writes":true}"#).unwrap();
+        for bad in [
+            json!({"action":"batch","changes":changes,"approve":true}),
+            json!({"action":"add","text":"Unexpected","changes":changes}),
+            json!({"action":"set_done","task_key":"meeting:7:0","changes":changes}),
+            json!({"action":"batch"}),
+        ] {
+            assert_eq!(call(bad)["error"]["code"], JSONRPC_INVALID_PARAMS);
+        }
+        assert!(!dir.join("tasks.json").exists());
+        assert!(crate::automation::pending_meeting_task_proposal(&dir).unwrap().is_none());
+        let response = call(args);
+        let result: Value = serde_json::from_str(
+            response["result"]["content"][0]["text"].as_str().unwrap(),
+        ).unwrap();
+        assert_eq!(result["status"], "pending_approval");
+        assert_eq!(result["task_changed"], false);
+        assert_eq!(result["meeting_count"], 2);
+        assert_eq!(std::fs::read(path).unwrap(), raw);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn mcp_meeting_task_requests_do_not_apply_or_list_an_approval_tool() {
         let dir = temp_dir("meeting-review");
         let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
@@ -465,7 +507,7 @@ mod tests {
         let manage = names.iter().find(|tool| tool["name"] == "manage_task").unwrap();
         assert_eq!(
             manage["inputSchema"]["properties"]["action"]["enum"],
-            json!(["add", "toggle", "set_done", "set_open"])
+            json!(["add", "toggle", "set_done", "set_open", "batch"])
         );
 
         let disabled = request("set_done");

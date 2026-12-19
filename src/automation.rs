@@ -430,11 +430,23 @@ pub fn mcp_tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "manage_task",
-            "description": "Add a manual task, toggle a manual or Scratchpad task, or stage set_done/set_open for one meeting task for approval in Draftr (write-gated).",
+            "description": "Add a manual task, toggle a manual or Scratchpad task, or request set_done/set_open for a meeting task. Use batch with 2–20 distinct meeting task edits for one review. Meeting edits require explicit approval in Draftr each time. All actions require write access.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["add", "toggle", "set_done", "set_open"]},
+                    "action": {"type": "string", "enum": ["add", "toggle", "set_done", "set_open", "batch"]},
+                    "changes": {
+                        "description": "Required only for batch. Send only action and changes.",
+                        "type": "array", "minItems": 2, "maxItems": 20,
+                        "items": {
+                            "type": "object", "additionalProperties": false,
+                            "properties": {
+                                "action": {"type":"string", "enum":["set_done","set_open"]},
+                                "task_key": {"type":"string", "description":"Meeting task key from list_tasks or get_meeting"}
+                            },
+                            "required": ["task_key","action"]
+                        }
+                    },
                     "text": {"type": "string"},
                     "task_key": {"type": "string"},
                     "priority": {"type": "string", "enum": ["low", "normal", "high"]},
@@ -1164,9 +1176,19 @@ fn parse_priority(raw: Option<&str>) -> Result<TaskPriority, ToolError> {
 
 fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
     let action = req_str(args, "action")?.trim().to_ascii_lowercase();
+    if action == "batch" {
+        require_writes_allowed(ctx)?;
+        let changes = args.get("changes").filter(|_| args.as_object().is_some_and(|o| o.len() == 2))
+            .ok_or_else(|| ToolError::InvalidParams("A batch requires only action and changes.".into()))?;
+        let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
+        return meeting_task_approval::propose_batch(ctx, changes);
+    }
+    if args.get("changes").is_some() {
+        return Err(ToolError::InvalidParams("Use action batch for changes.".into()));
+    }
     if !matches!(action.as_str(), "add" | "toggle" | "set_done" | "set_open") {
         return Err(ToolError::InvalidParams(format!(
-            "Unsupported manage_task action '{action}' (expected add, toggle, set_done, or set_open)."
+            "Unsupported manage_task action '{action}' (expected add, toggle, set_done, set_open, or batch)."
         )));
     }
     require_writes_allowed(ctx)?;
@@ -2160,8 +2182,9 @@ mod tests {
         assert_eq!(proposal_result["status"], "pending_approval");
         assert_eq!(proposal_result["task_changed"], false);
         let pending = pending_meeting_task_proposal(&dir).unwrap().unwrap();
-        assert!(!pending.current_done);
-        assert!(pending.desired_done);
+        let edit = pending.edits().next().unwrap();
+        assert!(!edit.current_done);
+        assert!(edit.desired_done);
         assert_eq!(
             execute_tool(&ctx, "list_tasks", &json!({"status": "open"})).unwrap()["open_count"],
             1
