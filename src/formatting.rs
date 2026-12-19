@@ -7166,7 +7166,7 @@ fn try_apply_one_scratch_command(text: &str) -> Option<String> {
     None
 }
 
-fn apply_spoken_commands(raw: &str) -> (String, bool, bool, u32) {
+pub(crate) fn apply_spoken_commands(raw: &str) -> (String, bool, bool, u32) {
     if raw.is_empty() || raw.len() > 2_000_000 {
         return (raw.to_owned(), false, false, 0);
     }

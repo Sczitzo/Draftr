@@ -565,6 +565,7 @@ struct CapturedDictation {
     in_app: bool,
     kind: InAppDictationKind,
     cleanup_enabled: bool,
+    smart_plain: bool,
 }
 
 /// Owns one recording's composition through capture and queued delivery.
@@ -2006,6 +2007,7 @@ impl Core {
             in_app: sh.captured_in_app,
             kind: sh.captured_in_app_kind,
             cleanup_enabled: sh.captured_cleanup,
+            smart_plain: false,
         }
     }
 
@@ -4191,6 +4193,7 @@ fn commit_dictation_start_state(
             in_app: sh.captured_in_app,
             kind: sh.captured_in_app_kind,
             cleanup_enabled: sh.captured_cleanup,
+            smart_plain: false,
         };
         (sh.rec_gen, capture)
     };
@@ -5013,6 +5016,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         in_app: state.captured_in_app,
                         kind: state.captured_in_app_kind,
                         cleanup_enabled: state.captured_cleanup,
+                        smart_plain: matches!(action, Cmd::FinishSmart { plain: true, .. }),
                     };
                     // Transition to Working BEFORE stopping the mic so live_preview won't start
                     // another transcription pass while audio is flushing.
@@ -5188,7 +5192,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         }
                     }
                 } else {
-                    process(&core, samples, held, target, recording_clipboard.take(), editor);
+                    // Use the same locked finish decision as the queued worker.
+                    // Re-reading shared state here would lose the Smart plain flag.
+                    if let Some(job) = process_dictation_into_delivery(
+                        &core, gen, samples, held, target, recording_clipboard.take(), capture, editor,
+                    ) {
+                        deliver_queued_dictation(&core, job);
+                    }
                     {
                         let mut state = core.shared.lock().unwrap();
                         state.live_text.clear();
@@ -9292,6 +9302,25 @@ fn finish_live_polishing_for_gen(core: &Core, gen: u64) {
     }
 }
 
+// The ordinary cleanup-off path still rewrites self-corrections and can run
+// transforms. A Smart plain finish keeps the recognizer's words, while still
+// honoring explicit commands such as "scratch that" and "new line".
+fn smart_plain_outcome(raw: &str) -> PipelineOutcome {
+    let (text, changed, discarded, corrections) = crate::formatting::apply_spoken_commands(raw);
+    if discarded {
+        return PipelineOutcome::Discarded;
+    }
+    PipelineOutcome::Deliver {
+        cleaned: if changed { text } else { String::new() },
+        note: String::new(),
+        fixes: FixCounts { corrections, ..Default::default() },
+        rich_html: None,
+        matched_dict_ids: Vec::new(),
+        matched_snippet_triggers: Vec::new(),
+        matched_transform_id: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_dictation_into_delivery(
     core: &Arc<Core>,
@@ -9386,6 +9415,27 @@ fn process_dictation_into_delivery(
         return None;
     }
     set_live_text_for_gen(core, gen, raw.clone());
+
+    let (allow_ctrl_v, restore_clipboard) = build_queued_delivery_settings_flags(&s);
+    let deliver = |outcome, raw| Some(QueuedDelivery {
+        raw,
+        outcome,
+        secs,
+        speech_secs,
+        total_secs: t0.elapsed().as_secs_f32(),
+        target,
+        clipboard,
+        restore_clipboard,
+        allow_ctrl_v,
+        destination: s.effective_destination(),
+        capture,
+        editor,
+    });
+    if capture.smart_plain {
+        let outcome = smart_plain_outcome(&raw);
+        finish_live_polishing_for_gen(core, gen);
+        return deliver(outcome, raw);
+    }
 
     let to_workspace = capture.in_app || s.effective_destination() == Destination::Workspace
         || (target.is_some_and(Target::is_ours) && core.has_in_app_dictation_target());
@@ -9597,21 +9647,7 @@ fn process_dictation_into_delivery(
     finish_live_polishing_for_gen(core, gen);
     record_pipeline_side_effects(core, &outcome);
 
-    let (allow_ctrl_v, restore_clipboard) = build_queued_delivery_settings_flags(&s);
-    Some(QueuedDelivery {
-        raw,
-        outcome,
-        secs,
-        speech_secs,
-        total_secs: t0.elapsed().as_secs_f32(),
-        target,
-        clipboard,
-        restore_clipboard,
-        allow_ctrl_v,
-        destination: s.effective_destination(),
-        capture,
-        editor,
-    })
+    deliver(outcome, raw)
 }
 
 fn process(
@@ -10277,7 +10313,7 @@ mod offline_flow {
             Settings { destination: Destination::LastApp, sounds: false, ..Settings::default() },
             true,
         );
-        let capture = CapturedDictation { draft: Some((17, 4)), in_app: true, kind: InAppDictationKind::OtherInApp, cleanup_enabled: false };
+        let capture = CapturedDictation { draft: Some((17, 4)), in_app: true, kind: InAppDictationKind::OtherInApp, cleanup_enabled: false, smart_plain: false };
         core.set_in_app_dictation_target(false);
         let outcome = save_and_deliver_with_store_and_fixes(
             &core,
@@ -16239,6 +16275,7 @@ mod tests {
             in_app: true,
             kind: InAppDictationKind::HomeSandbox,
             cleanup_enabled: false,
+            smart_plain: false,
         };
         let outcome = save_and_deliver_with_store_and_fixes(
             &core,
@@ -16934,6 +16971,16 @@ mod tests {
             drop(state);
             assert_eq!(core.settings().quiet_mode, !quiet_mode);
         }
+    }
+
+    #[test]
+    fn smart_plain_preserves_spoken_revisions_and_honors_discard() {
+        let raw = "Let's meet Monday, sorry, Tuesday.";
+        let PipelineOutcome::Deliver { cleaned, fixes, .. } = smart_plain_outcome(raw)
+            else { panic!("lost plain text") };
+        assert!(cleaned.is_empty(), "an empty cleaned field delivers the raw transcript");
+        assert_eq!(fixes.total(), 0);
+        assert!(matches!(smart_plain_outcome("Send at 4 PM. Scratch that."), PipelineOutcome::Discarded));
     }
 
     #[test]
