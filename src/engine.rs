@@ -16959,6 +16959,25 @@ mod tests {
             drop(state);
             assert_eq!(core.smart_generation(), None);
             assert_eq!(core.captured_dictation_snapshot().cleanup_enabled, !plain);
+            // Identical speech, different finish choices. A speculative cleaned result
+            // must never replace a plain finish.
+            let raw = "Yes, let's no, let's wait on that";
+            let settings = Settings {
+                cleanup: core.captured_dictation_snapshot().cleanup_enabled,
+                ..Settings::default()
+            };
+            let outcome = run_dictation_pipeline(
+                &settings, raw, crate::app_tone::TonePreset::Default,
+                None, None, false, &[], None, None, None, None, None,
+                |_, _, _| {
+                    assert!(!plain, "plain finish launched cleanup");
+                    Err("offline".into())
+                },
+                |_, _, _| panic!("unexpected transformation"),
+            );
+            let PipelineOutcome::Deliver { cleaned, .. } = outcome else { panic!("lost text") };
+            let text = if cleaned.is_empty() { raw } else { &cleaned };
+            assert_eq!(text, if plain { raw } else { "Let's wait on that" });
         }
         lock_dictation_start_state(&core, DictationCleanupMode::LocalClean, target, true);
         core.set_phase(Phase::Recording);

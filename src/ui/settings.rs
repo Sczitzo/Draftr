@@ -2898,7 +2898,7 @@ pub(crate) fn smart_taps_row(
     }
     if enabled {
         ui.label(RichText::new("Double tap to start. Wait for Listening before speaking. Triple tap when idle for the quick menu.").size(13.0).color(p.muted));
-        ui.label(RichText::new("While recording, tap once for cleaned text or twice for plain text. Esc discards.").size(13.0).color(p.fg));
+        ui.label(RichText::new("Tap once for cleaned text or twice for plain text. Esc discards. This shortcut inserts text only when you finish.").size(13.0).color(p.fg));
     }
 }
 
