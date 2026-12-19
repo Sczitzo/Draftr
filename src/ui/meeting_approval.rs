@@ -5,6 +5,7 @@ use crate::automation::{
 use crate::theme::Palette;
 use eframe::egui::{self, Frame, Margin, RichText, Stroke};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 #[derive(PartialEq, Eq)]
 enum ReviewAction {
@@ -23,7 +24,52 @@ fn paint_focus(ui: &egui::Ui, response: &egui::Response, p: &Palette) {
         );
     }
 }
-use std::time::{Duration, Instant};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Applied,
+    SavedRefreshFailed,
+    Rejected,
+    Unavailable,
+    Expired,
+    Failed,
+}
+
+struct Feedback {
+    request: MeetingTaskProposal,
+    outcome: Outcome,
+}
+
+fn compact_label(text: &str, fallback: &str, limit: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() { return fallback.into(); }
+    let mut chars = text.chars();
+    let mut short: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() { short.push('…'); }
+    short
+}
+
+impl Feedback {
+    fn title(&self) -> &'static str {
+        match self.outcome {
+            Outcome::Applied | Outcome::SavedRefreshFailed if self.request.desired_done => "Task marked done",
+            Outcome::Applied | Outcome::SavedRefreshFailed => "Task reopened",
+            Outcome::Rejected => "Request declined. No task changed.",
+            Outcome::Unavailable => "The task or request changed. No task changed.",
+            Outcome::Expired => "Request expired. No task changed.",
+            Outcome::Failed => "Could not finish the request.",
+        }
+    }
+
+    fn guidance(&self) -> Option<&'static str> {
+        match self.outcome {
+            Outcome::SavedRefreshFailed => Some("Saved. Reopen Meetings to refresh the task."),
+            Outcome::Unavailable | Outcome::Expired => Some("Ask your assistant to send a fresh request."),
+            Outcome::Failed => Some("Check the saved task in Meetings before asking again."),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct MeetingApprovalUi {
@@ -32,6 +78,7 @@ pub(crate) struct MeetingApprovalUi {
     next_poll: Option<Instant>,
     focus_reject: bool,
     error: Option<String>,
+    feedback: Option<Feedback>,
 }
 
 impl MeetingApprovalUi {
@@ -42,6 +89,15 @@ impl MeetingApprovalUi {
     fn refresh(&mut self, dir: &Path) {
         match pending_meeting_task_proposal(dir) {
             Ok(pending) => {
+                match (&self.pending, &pending) {
+                    (before, Some(new)) if before.as_ref() != Some(new) => {
+                        self.feedback = None;
+                    }
+                    (Some(old), None) if old.has_expired() => {
+                        self.feedback = Some(Feedback { request: old.clone(), outcome: Outcome::Expired });
+                    }
+                    _ => {}
+                }
                 self.pending = pending;
                 self.error = None;
             }
@@ -67,38 +123,94 @@ impl MeetingApprovalUi {
     fn open_review(&mut self) {
         self.reviewing = self.pending.clone();
         self.focus_reject = self.reviewing.is_some();
+        if self.reviewing.is_some() { self.feedback = None; }
     }
 
     fn decide(&mut self, dir: &Path, approved: bool) -> Result<(), String> {
         let shown = self.reviewing.take().ok_or("Review the meeting task first.")?;
         let result = resolve_meeting_task_proposal(dir, &shown, approved);
         self.refresh(dir);
+        let outcome = match &result {
+            Ok(()) if approved => Outcome::Applied,
+            Ok(()) => Outcome::Rejected,
+            Err(_) if shown.has_expired() => Outcome::Expired,
+            Err(message) if message.starts_with("The saved meeting changed")
+                || message.starts_with("A different meeting")
+                || message.contains("no longer pending") => Outcome::Unavailable,
+            Err(_) => Outcome::Failed,
+        };
+        if self.pending.as_ref().is_none_or(|active| active == &shown) {
+            self.feedback = Some(Feedback { request: shown, outcome });
+        }
         result
     }
 
-    pub(crate) fn render_notice(&mut self, ctx: &egui::Context, p: &Palette) {
-        if self.pending.is_none() && self.error.is_none() {
+    pub(crate) fn note_refresh_failed(&mut self) {
+        if let Some(feedback) = &mut self.feedback {
+            if feedback.outcome == Outcome::Applied { feedback.outcome = Outcome::SavedRefreshFailed; }
+        }
+    }
+
+    pub(crate) fn render_notice(&mut self, ctx: &egui::Context, p: &Palette, on_meetings: bool) {
+        let show_status = !on_meetings && self.feedback.is_some() && self.reviewing.is_none();
+        if self.pending.is_none() && self.error.is_none() && !show_status {
             return;
         }
         egui::TopBottomPanel::top("meeting_task_approval_notice")
             .resizable(false)
             .frame(Frame::default().fill(p.surface).inner_margin(Margin::symmetric(16, 8)))
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if self.pending.is_some() {
-                        ui.label(
-                            RichText::new("Meeting task change requested")
-                                .strong()
-                                .color(p.fg),
-                        );
-                        if super::widgets::secondary_btn(ui, p, "Review request", self.reviewing.is_none()).clicked() {
-                            self.open_review();
+                if let Some(request) = &self.pending {
+                    let clicked = ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                        let can_review = self.reviewing.is_none();
+                        let review = ui.add_enabled_ui(can_review, |ui| {
+                            super::widgets::secondary_btn(ui, p, "Review request", can_review)
+                        }).inner;
+                        ui.label(RichText::new("Pending task change").strong().color(p.fg));
+                        if on_meetings {
+                            ui.label(RichText::new(compact_label(&request.meeting_title, "Untitled meeting", 46)).color(p.muted));
                         }
-                    } else if let Some(error) = &self.error {
-                        ui.label(RichText::new(error).color(p.fg));
-                    }
-                });
+                        review.clicked()
+                    }).inner;
+                    if clicked { self.open_review(); }
+                } else if let Some(error) = &self.error {
+                    ui.label(RichText::new(error).color(p.fg));
+                } else if show_status {
+                    self.render_feedback(ui, p, false);
+                }
             });
+    }
+
+    pub(crate) fn render_meetings_feedback(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.render_feedback(ui, p, true) { ui.add_space(7.0); }
+    }
+
+    fn render_feedback(&mut self, ui: &mut egui::Ui, p: &Palette, details: bool) -> bool {
+        if self.reviewing.is_some() { return false; }
+        let Some(feedback) = &self.feedback else { return false };
+        let mut dismiss = false;
+        Frame::default().fill(p.surface).stroke(Stroke::new(1.0_f32, p.line))
+            .corner_radius(8).inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(9.0, 4.0);
+                    ui.label(RichText::new(feedback.title()).strong().color(p.fg));
+                    if details {
+                        ui.label(RichText::new(compact_label(&feedback.request.meeting_title, "Untitled meeting", 52)).color(p.muted));
+                    }
+                    dismiss = super::widgets::secondary_btn(ui, p, "Dismiss", true).clicked();
+                });
+                if details {
+                    ui.label(RichText::new(compact_label(&feedback.request.task_text, "Meeting task", 100)).color(p.fg));
+                }
+                if let Some(guidance) = feedback.guidance() {
+                    ui.label(RichText::new(guidance).color(p.muted));
+                }
+            });
+        if dismiss { self.feedback = None; }
+        true
     }
 
     /// Returns a user decision only after an explicit control in the native dialog fires.
@@ -124,21 +236,20 @@ impl MeetingApprovalUi {
                 let width = (ctx.screen_rect().width() - 56.0).clamp(185.0, 420.0);
                 ui.set_width(width);
                 ui.set_max_width(width);
-                ui.label(RichText::new("DRAFTR  /  ASSISTANT REQUEST").small().color(p.muted));
                 ui.heading(RichText::new("Review meeting task change").color(p.fg));
                 ui.label(RichText::new("Only you can apply this change. Nothing has changed yet.").color(p.fg));
                 ui.add_space(9.0);
                 egui::ScrollArea::vertical()
                     .max_height((ctx.screen_rect().height() - 280.0).clamp(75.0, 325.0))
                     .show(ui, |ui| {
+                        ui.label(RichText::new(format!("Exact task #{}", shown.task_number())).small().color(p.muted));
+                        ui.label(RichText::new(&shown.task_text).size(16.0).strong().color(p.fg));
+                        ui.add_space(8.0);
                         ui.label(RichText::new(format!("Meeting #{}", shown.meeting_number())).small().color(p.muted));
                         let meeting = if shown.meeting_title.trim().is_empty() { "Untitled meeting" } else { &shown.meeting_title };
                         ui.label(RichText::new(meeting).strong().color(p.fg));
                         let date = if shown.meeting_date.trim().is_empty() { "No saved date" } else { &shown.meeting_date };
                         ui.label(RichText::new(date).color(p.muted));
-                        ui.add_space(7.0);
-                        ui.label(RichText::new(format!("Exact task #{}", shown.task_number())).small().color(p.muted));
-                        ui.label(RichText::new(&shown.task_text).strong().color(p.fg));
                     });
                 ui.add_space(8.0);
                 let label = |done| if done { "Done" } else { "Open" };
@@ -146,9 +257,17 @@ impl MeetingApprovalUi {
                     "{}  →  {}", label(shown.current_done), label(shown.desired_done)
                 )).strong().color(p.fg));
                 if !current {
-                    ui.label(RichText::new("This request is no longer current. Cancel and review the latest request.").color(p.muted));
+                    let message = if shown.has_expired() {
+                        "Request expired. Nothing changed. Ask your assistant to send it again."
+                    } else {
+                        "This request is no longer current. Nothing changed."
+                    };
+                    ui.label(RichText::new(message).color(p.muted));
                 } else if !writes_enabled {
-                    ui.label(RichText::new("MCP writes are off. Nothing will change.").color(p.muted));
+                    ui.label(RichText::new("Assistant changes are off (Settings → Integrations). Nothing will change.").color(p.muted));
+                }
+                if current {
+                    ui.label(RichText::new("Cancel keeps this request. Reject declines it.").small().color(p.muted));
                 }
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
@@ -182,7 +301,9 @@ impl MeetingApprovalUi {
             None
         } else if let Some(action) = result.inner {
             let approved = action == ReviewAction::Apply;
-            Some(self.decide(dir, approved).map(|()| approved))
+            let decision = self.decide(dir, approved).map(|()| approved);
+            ctx.request_repaint();
+            Some(decision)
         } else {
             None
         }
@@ -239,11 +360,14 @@ mod tests {
         assert_eq!(shown.meeting_title, "Teaser production check-in");
         assert!(!shown.current_done && shown.desired_done);
         ui.decide(&fixture, false).unwrap();
+        assert_eq!(ui.feedback.as_ref().unwrap().outcome, Outcome::Rejected);
         assert_eq!(std::fs::read(&path).unwrap(), raw);
         request();
         ui.refresh(&fixture);
         ui.open_review();
+        assert!(ui.feedback.is_none(), "a new review clears old feedback");
         ui.decide(&fixture, true).unwrap();
+        assert_eq!(ui.feedback.as_ref().unwrap().title(), "Task marked done");
         let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(actual[0]["completed_action_items"][0], true);
         assert_eq!(actual[1], before[1]);
@@ -265,7 +389,7 @@ mod tests {
                 ..Default::default()
             },
             |gui| {
-                state.render_notice(gui, &palette);
+                state.render_notice(gui, &palette, true);
                 let _ = state.render_dialog(gui, &palette, &fixture, true);
             }
         );
@@ -295,7 +419,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        state.render_notice(ctx, &palette);
+                        state.render_notice(ctx, &palette, true);
                         assert!(state.render_dialog(ctx, &palette, &fixture, true).is_none());
                     },
                 );

@@ -14872,7 +14872,7 @@ impl DraftrApp {
         if !self.preview() {
             let profile = storage::data_dir();
             self.meeting_approval.poll(ctx, &profile, self.settings.mcp_allow_writes);
-            self.meeting_approval.render_notice(ctx, p);
+            self.meeting_approval.render_notice(ctx, p, self.page == Page::Meetings);
         }
         // Prepare cached snapshots for view
         self.ensure_view_caches(ctx);
@@ -15072,13 +15072,12 @@ impl DraftrApp {
                                     }
                                 }
                                 match self.page {
-                                    Page::Meetings => ui::meetings_history::render_meetings(
-                                        ui,
-                                        p,
-                                        &view,
-                                        &mut self.meeting_ui,
-                                        actions,
-                                    ),
+                                    Page::Meetings => {
+                                        self.meeting_approval.render_meetings_feedback(ui, p);
+                                        ui::meetings_history::render_meetings(
+                                            ui, p, &view, &mut self.meeting_ui, actions,
+                                        );
+                                    }
                                     Page::Scratchpad => ui::scratchpad_tasks::render_scratchpad(
                                         ui,
                                         p,
@@ -15348,18 +15347,13 @@ impl DraftrApp {
 
         if self.meeting_approval_available() {
             let profile = storage::data_dir();
-            if let Some(result) = self.meeting_approval.render_dialog(ctx, p, &profile, self.settings.mcp_allow_writes) {
-                match result {
-                    Ok(true) => match self.core.reload_meetings_from_disk(&profile) {
-                        Ok(_) => {
-                            self.sync_meetings_ui();
-                            self.refresh_unified_tasks();
-                            self.toast("Meeting task updated.");
-                        }
-                        Err(_) => self.toast("Task saved. Reopen Meetings if the view has not refreshed."),
-                    },
-                    Ok(false) => self.toast("Request rejected. No task changed."),
-                    Err(message) => self.toast(&message),
+            if let Some(Ok(true)) = self.meeting_approval.render_dialog(ctx, p, &profile, self.settings.mcp_allow_writes) {
+                match self.core.reload_meetings_from_disk(&profile) {
+                    Ok(_) => {
+                        self.sync_meetings_ui();
+                        self.refresh_unified_tasks();
+                    }
+                    Err(_) => self.meeting_approval.note_refresh_failed(),
                 }
             }
         }

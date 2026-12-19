@@ -619,6 +619,35 @@ fn render_meetings_top_bar(
                     actions.push(UiAction::MeetingStart);
                 }
 
+                paint_timer_pill(ui, p, &timer_text, false);
+
+                crate::ui::feature_options::render_feature_options_trigger(
+                    ui,
+                    p,
+                    view,
+                    crate::ui::FeatureWindow::Meetings,
+                    false,
+                    actions,
+                );
+                // Separate archive questions without taking another row from the saved meeting.
+                if !state.notes.is_empty() {
+                    ui.separator();
+                    let ask_label = if state.ask_drawer_open { "Hide Ask" } else { "Ask all meetings" };
+                    if widgets::secondary_btn(ui, p, ask_label, true).clicked() {
+                        state.ask_drawer_open = !state.ask_drawer_open;
+                        if state.ask_drawer_open {
+                            state.ask_all_meetings = true;
+                        }
+                    }
+                }
+            });
+
+            // Give setup its own lane. In Compact, place the engine chips on
+            // a full-width continuation rather than squeezing their labels.
+            ui.add_space(6.0);
+            let compact_setup = ui.available_width() < 590.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
                 widgets::bounded_combo(
                     ui,
                     "meeting_capture_template",
@@ -670,45 +699,20 @@ fn render_meetings_top_bar(
                     actions.push(UiAction::MeetingToggleSystemAudio(next));
                 }
 
-                paint_timer_pill(ui, p, &timer_text, false);
-
-                if !state.notes.is_empty() {
-                    let ask_lbl = if state.ask_drawer_open {
-                        "Hide Ask"
-                    } else {
-                        "Ask all meetings"
-                    };
-                    if widgets::secondary_btn(ui, p, ask_lbl, true).clicked() {
-                        state.ask_drawer_open = !state.ask_drawer_open;
-                        if state.ask_drawer_open {
-                            state.ask_all_meetings = true;
-                        }
-                    }
+                if !compact_setup {
+                    crate::ui::feature_options::render_engine_quick_chips(
+                        ui, p, view, crate::ui::FeatureWindow::Meetings, true, true, actions,
+                    );
                 }
-
-                crate::ui::feature_options::render_feature_options_trigger(
-                    ui,
-                    p,
-                    view,
-                    crate::ui::FeatureWindow::Meetings,
-                    false,
-                    actions,
-                );
             });
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                crate::ui::feature_options::render_engine_quick_chips(
-                    ui,
-                    p,
-                    view,
-                    crate::ui::FeatureWindow::Meetings,
-                    true,
-                    true,
-                    actions,
-                );
-            });
+            if compact_setup {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                    crate::ui::feature_options::render_engine_quick_chips(
+                        ui, p, view, crate::ui::FeatureWindow::Meetings, true, true, actions,
+                    );
+                });
+            }
 
             let status = state.status_text.trim();
             if !status.is_empty() {
@@ -5605,7 +5609,7 @@ mod tests {
         };
         let mut actions = Vec::new();
         // Verify compact 480x760 renders cleanly above the fold and registers tour anchor.
-        let _ = ctx.run(
+        let compact = ctx.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
                 ..Default::default()
@@ -5622,6 +5626,23 @@ mod tests {
             tour_registry.rect_of("meetings.record").is_some(),
             "meetings.record TourRegistry anchor must be registered"
         );
+
+        let mut toolbar_text = Vec::new();
+        for clipped in &compact.shapes {
+            collect_text_positions(&clipped.shape, &mut toolbar_text);
+        }
+        let text_pos = |text: &str| {
+            toolbar_text.iter()
+                .find(|(label, _)| label == text)
+                .map(|(_, pos)| *pos)
+                .unwrap_or_else(|| panic!("missing Compact Meetings toolbar text: {text}"))
+        };
+        let start = text_pos("Start meeting");
+        let system = text_pos("System audio: On");
+        let ask = text_pos("Hide Ask");
+        assert!(start.y < system.y && ask.y < system.y);
+        assert!(ask.x < 460.0 && ask.y < 300.0);
+        assert!(text_pos("Options").y < system.y);
 
         // Full-height wide 900x1100 pass verifies Split List + Reader (Folders, Ask drawer, Transcript, Skills output).
         let out = ctx.run(

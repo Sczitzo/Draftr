@@ -29,6 +29,9 @@ pub(crate) struct MeetingTaskProposal {
 impl MeetingTaskProposal {
     pub(crate) fn meeting_number(&self) -> u64 { self.meeting_id }
     pub(crate) fn task_number(&self) -> usize { self.item_index.saturating_add(1) }
+    pub(crate) fn has_expired(&self) -> bool {
+        !storage::now_unix().checked_sub(self.created_unix).is_some_and(|age| age < LIFETIME_SECS)
+    }
 }
 
 fn valid_review_text(text: &str) -> bool {
@@ -71,8 +74,7 @@ fn read_pending(dir: &Path, remove_expired: bool) -> Result<Option<MeetingTaskPr
     {
         return Err("Meeting task approval contains text that cannot be reviewed safely.".into());
     }
-    let age = storage::now_unix().checked_sub(proposal.created_unix);
-    if !age.is_some_and(|seconds| seconds < LIFETIME_SECS) {
+    if proposal.has_expired() {
         if remove_expired { remove_pending(dir)?; }
         return Ok(None);
     }
