@@ -13,7 +13,7 @@ body:
     attributes:
       label: Draftr Version
       description: "Enter the version shown in App Preferences → System & Connections."
-      placeholder: v1.25.0
+      placeholder: v1.26.0
     validations:
       required: true
   - type: textarea

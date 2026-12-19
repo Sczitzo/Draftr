@@ -1,8 +1,8 @@
-# Next Windows release checklist
+# Windows v1.26.0 release checklist
 
-Local work only. Compare the proposed release tag with this list before packaging. A successful build alone does not establish which features shipped.
+[Windows v1.26.0 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.26.0) · [Source comparison](https://github.com/Sczitzo/Draftr/compare/v1.25.0...v1.26.0)
 
-| Request | Published Windows v1.25.0 | Local candidate | Evidence required to close |
+| Request | Published Windows v1.25.0 | Windows v1.26.0 | Acceptance criteria |
 | --- | --- | --- | --- |
 | Smart taps | Absent | Integrated the branch containing `e7dae79` through `0cd7bf0` in `2ff5e13`, including the runtime tray fix. Plain finish corrected in `10b1f3a`, timing corrected in `ed143ca` | Show both finishes on identical speech, idle menu, field and clipboard safety, and capture on a real microphone |
 | Confirm each meeting task | One pending change, reviewed in Draftr | Kept single-task review and existing pending requests | Single-task regression and permissions tests |
@@ -54,7 +54,7 @@ A fresh offline Windows guest used virtual keyboard scan codes and a separate te
 
 The optimized executable with the hash above passed Desk and Compact in the offline guest. In each layout triple-tapping opened the native menu. The grouped review, rejection, locked-file, stale second meeting, disabled writes and single Apply all checks passed in both layouts.
 
-## Remaining checks before packaging
+## Hardware test limits
 
 The VM sometimes stalled. One queued start timed out despite host scan codes, and an earlier cancellation attempt did not confirm capture within its short wait. There were also setup failures before input, including foreground checks and a test-script error. A repeat with a capture-aware wait passed. The failed start has no guest key trace, so its cause remains open. Do not infer a success rate from completed deliveries or replay missed starts after a stall.
 
@@ -68,6 +68,14 @@ The initial untimed trial delivered cleaned text on the intended plain run and a
 
 **Still open.** The first untimed failures remain unexplained. Repeat on the unmodified optimized build with the intended primary key, including sustained overlapping dictations in ordinary editors. The physical Quiet samples exceeded the usual threshold. Only the attenuated test demonstrated gain below that threshold. The diagnostic run does not measure release-build speed.
 
+## Packaged Windows checks
+
+- The full suite passed 1,296 tests with 12 ignored. Five additional native speech, recovery and clipboard tests passed separately. The packaged interface passed 44 checks. The mechanics comparison matched 13 entries with 110 unmeasured.
+- The signed manifest verified against the desktop and CLI binaries. All 25 ZIP entries matched staging. The offline Windows VM extracted a clean copy, used the system Visual C++ runtime and transcribed the fox sentence. On the PC, the packaged speech worker returned the expected words on 120 normal and attenuated fixture calls. These calls measure recognition only.
+- In Desk and Compact, the packaged application showed both fictional meetings and the proposed edits with Reject all focused. Rejection, a locked file, stale second meeting and revoked permission left the requests unapplied. One Apply all changed both tasks. Idle triple-tap displayed the native menu in both layouts.
+- The offline v1.25.0 updater harness rejected altered desktop and CLI files separately, accepted the signed originals, swapped both and launched a responsive v1.26.0 window. Original file handles and support files matched the earlier extraction. The meeting survived and staging files cleared. The harness used writable staging copies and captured logs to a file to avoid waiting on the relaunched app. This tests the swap independently of the network download.
+- ZIP SHA-256 `5035490177D5FB67087B2A37D90AE782AAD7B7F0B45EFC834D97D33F63E742C2`.
+
 ## Excluded
 
-No permission for a session, automatic approvals, new batch CLI command, Mac release, packaging, installed-app update, public deployment or Reddit action. Before tagging, check the candidate contains the tested fixes, repeat the pending hardware checks and verify the actual package and updater separately.
+Session-wide permission, automatic approvals, a new batch CLI command and bundled Microsoft runtime files are outside this release. Mac remains at v1.24.1. The release does not change the owner's installed copy or Reddit posts.

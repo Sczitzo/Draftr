@@ -70,8 +70,34 @@ pub struct ReleaseEntry {
     pub highlights: &'static [ReleaseHighlight],
 }
 
+// Smart taps is a Windows-only control. Other platforms retain the shortcut picker.
+pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
+    "settings.smart_taps"
+} else {
+    "settings.dictation_keys"
+};
+
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.26.0",
+        date: "December 2026",
+        summary: "Choose cleaned or plain text when you finish dictating. Review meeting task changes together before saving.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Choose your finish with Smart taps",
+                detail: "Turn on Smart taps and double-tap your shortcut to start. Tap once for cleaned text or twice for plain text. Triple-tap while idle for the quick menu.",
+            },
+            ReleaseHighlight {
+                title: "Review several meetings together",
+                detail: "Check each meeting, task and proposed status. Apply all saves the reviewed changes together. Reject all declines the group.",
+            },
+            ReleaseHighlight {
+                title: "Keep control of assistant requests",
+                detail: "MCP starts read-only. Enable Allow MCP write tools to receive task requests. If a meeting changes or 15 minutes pass, ask for a fresh request.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.25.0",
         date: "December 2026",
@@ -857,14 +883,19 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.25.0", 0) => HighlightSpotlight {
+        ("1.26.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::DictationKeys,
+            cta_label: "Show Smart taps",
+            target: HighlightTarget::Feature(PRIMARY_SHORTCUT_TARGET),
+        },
+        ("1.26.0", 1) | ("1.25.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::MeetingsAdaptiveReader,
             cta_label: "Open Meetings",
             target: HighlightTarget::Feature("meetings.reader"),
@@ -874,7 +905,7 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             cta_label: "Open Tasks",
             target: HighlightTarget::Feature("tasks.add"),
         },
-        ("1.25.0", 2) => HighlightSpotlight {
+        ("1.26.0" | "1.25.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::McpTest,
             cta_label: "Open Integrations",
             target: HighlightTarget::Feature("settings.integrations"),

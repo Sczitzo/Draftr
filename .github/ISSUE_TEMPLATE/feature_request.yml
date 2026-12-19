@@ -7,7 +7,7 @@ body:
     id: version
     attributes:
       label: Draftr Version
-      placeholder: v1.25.0
+      placeholder: v1.26.0
   - type: textarea
     id: idea
     attributes:

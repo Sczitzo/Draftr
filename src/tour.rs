@@ -405,6 +405,28 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_26_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1260-shortcuts",
+        target_id: crate::release_notes::PRIMARY_SHORTCUT_TARGET,
+        title: "Turn on Smart taps",
+        body: "Double-tap your primary shortcut to start. Tap once to clean up the text or twice to keep spoken corrections. Text appears when you finish.",
+        ..RELEASE_1_19_0_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1260-review",
+        title: "Review the whole group",
+        body: "When a request arrives, choose Review request in the top banner. Check each meeting and task before choosing Apply all or Reject all.",
+        ..RELEASE_1_25_0_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1260-access",
+        title: "Choose assistant access",
+        body: "MCP starts read-only. Allow MCP write tools enables supported edits. Meeting task changes still need your approval in Draftr.",
+        ..RELEASE_1_25_0_TOUR_STEPS[2]
+    },
+];
+
 const RELEASE_1_25_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1250-review",
@@ -706,6 +728,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.26.0" => Some(RELEASE_1_26_0_TOUR_STEPS),
         "1.25.0" => Some(RELEASE_1_25_0_TOUR_STEPS),
         "1.24.1" => Some(RELEASE_1_24_1_TOUR_STEPS),
         "1.24.0" => Some(RELEASE_1_24_0_TOUR_STEPS),

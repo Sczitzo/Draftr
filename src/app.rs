@@ -25353,7 +25353,7 @@ mod close_policy_tests {
                             && !card.contains(t.pos) => Some(t.galley.text()),
                         _ => None,
                     }).collect();
-                    if entry.version == "1.25.0" && step.target_id == "meetings.reader" {
+                    if matches!(entry.version, "1.25.0" | "1.26.0") && step.target_id == "meetings.reader" {
                         assert!(app.tour_registry.rect_of("meetings.empty").is_some());
                         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                             egui::Shape::Text(t) if t.galley.text() == "Where your notes will appear"
@@ -25361,6 +25361,7 @@ mod close_policy_tests {
                     }
                     let expected = match step.target_id {
                         "settings.live_setup" => "Live dictation in text fields",
+                        "settings.smart_taps" => "Smart taps",
                         "settings.dictation_keys" => "Dictate, Clean & Paste hotkey",
                         "settings.lantern_dodge" => "Classic dodge",
                         "settings.floating_card" => "Floating card",
@@ -25375,7 +25376,7 @@ mod close_policy_tests {
                         "tasks.add" => "Add",
                         "insights.history" => "Group by:",
                         "meetings.list" => "Search meetings... (Ctrl+F)",
-                        "meetings.reader" if entry.version == "1.25.0" && app.meeting_ui.notes.is_empty() => "Start first meeting",
+                        "meetings.reader" if matches!(entry.version, "1.25.0" | "1.26.0") && app.meeting_ui.notes.is_empty() => "Start first meeting",
                         "meetings.reader" => "My Notes",
                         "meetings.record" => "Start meeting",
                         "lab.engineer" => "Engineer",
@@ -25402,6 +25403,9 @@ mod close_policy_tests {
         let latest = crate::release_notes::current();
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            [if cfg!(windows) { "settings.smart_taps" } else { "settings.dictation_keys" }, "meetings.reader", "settings.integrations"]);
+        let v1250 = crate::tour::release_tour_steps("1.25.0").unwrap();
+        assert_eq!(v1250.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["meetings.reader", "tasks.add", "settings.integrations"]);
         let v1241 = crate::tour::release_tour_steps("1.24.1").unwrap();
         assert_eq!(v1241.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -25683,20 +25687,24 @@ mod close_policy_tests {
         assert!(app.updates.browsing);
         let _ = render(&mut app);
         // Scroll the Update library list so archived v1.19.0 sits inside the visible viewport.
-        let _ = ctx.run(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
-            events: vec![
-                egui::Event::PointerMoved(egui::pos2(460.0, 380.0)),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, -320.0),
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            ..Default::default()
-        }, |ctx| { let _ = app.render_shell(ctx, &p); });
-        let rows = render(&mut app);
-        let old = rows.iter().find(|(_,t)| t.starts_with("v1.19.0 ")).unwrap();
+        let mut rows = render(&mut app);
+        for _ in 0..25 {
+            if rows.iter().any(|(pos, t)| t.starts_with("v1.19.0 ") && pos.y < 460.0) { break; }
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(460.0, 380.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -40.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            }, |ctx| { let _ = app.render_shell(ctx, &p); });
+            rows = render(&mut app);
+        }
+        let old = rows.iter().find(|(_,t)| t.starts_with("v1.19.0 ")).unwrap_or_else(|| panic!("archive rows: {rows:?}"));
         let _ = click_at(&mut app, old.0 + vec2(15.0, 6.0));
         assert!(!app.updates.browsing);
         assert_eq!(app.updates.selected().version, "1.19.0");
@@ -25838,6 +25846,9 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, crate::release_notes::PRIMARY_SHORTCUT_TARGET);
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
         assert_eq!(app.page, super::Page::Meetings);
         assert!(app.tour_state.active);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "meetings.reader");
@@ -25917,11 +25928,17 @@ mod close_policy_tests {
 
         assert!(app.tour_registry.rect_of("meetings.reader").is_some());
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::Integrations);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.integrations");
+
+        let prior = app.tour_state.start_release_tour("1.25.0").unwrap();
+        app.apply_tour_nav(prior);
+        assert_eq!(app.page, super::Page::Meetings);
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
         assert_eq!(app.page, super::Page::Tasks);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "tasks.add");
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
-        assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.settings_ui.section, super::SettingsSection::Integrations);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.integrations");
 
         let reports = app.tour_state.start_release_tour("1.24.1").unwrap();

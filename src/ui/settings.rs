@@ -2888,6 +2888,7 @@ pub(crate) fn smart_taps_row(
         return;
     }
     ui.add_space(6.0);
+    let top = ui.cursor().min;
     let mut enabled = view.settings.smart_taps;
     if setting_toggle_row(
         ui, p, "Smart taps",
@@ -2896,6 +2897,8 @@ pub(crate) fn smart_taps_row(
     ) {
         actions.push(UiAction::SetSmartTaps(enabled));
     }
+    view.tour_registry.track_rect("settings.smart_taps", ui,
+        egui::Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
     if enabled {
         ui.label(RichText::new("Double tap to start. Wait for Listening before speaking. Triple tap when idle for the quick menu.").size(13.0).color(p.muted));
         ui.label(RichText::new("Tap once for cleaned text or twice for plain text. Esc discards. This shortcut inserts text only when you finish.").size(13.0).color(p.fg));

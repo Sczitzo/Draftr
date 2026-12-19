@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.26.0] - 2026-12-19
+
 ### Windows
 
 - Turn on **Smart taps** for the primary dictation shortcut. Double-tap to start, then tap once for cleaned text or twice for plain text. Plain keeps spoken revisions and skips automatic corrections, dictionary substitutions, snippets and transforms. Explicit spoken commands such as “scratch that” still work. Hold and release also delivers cleaned text. This shortcut inserts text on finish. Triple-tap while idle to open the quick menu.
