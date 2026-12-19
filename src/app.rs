@@ -11,6 +11,7 @@ mod updates;
 
 use crate::call_detect::DetectedCall;
 use crate::cleanup;
+use crate::runtime::{DraftrRuntime, RetainedSource, persist_settings_rmw_at, prepare_startup_settings_baseline};
 use crate::deeplink::DeepLinkTarget;
 use crate::dictionary::{DictSource, DictionaryStore};
 use crate::engine::{
@@ -393,12 +394,6 @@ struct CachedDiskModels {
     was_busy: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RetainedSource {
-    App(usize),
-    Workspace(u64),
-}
-
 fn update_lantern_deadline(
     outcome: &str,
     until: &mut Instant,
@@ -667,10 +662,7 @@ pub(crate) fn probe_local_models_with(
 pub struct DraftrApp {
     core: Arc<Core>,
     rx: Receiver<UiEvent>,
-    workspace: crate::workspace::Workspace,
-    installer: Arc<models::InstallManager>,
-    benchmarker: Arc<models::BenchmarkManager>,
-    updater: Arc<updater::UpdateManager>,
+    runtime: DraftrRuntime,
 
     settings: Settings,
     saved: Settings,
@@ -682,12 +674,8 @@ pub struct DraftrApp {
 
     history: Vec<HistoryEntry>,
     favorites: Vec<Favorite>,
-    retained: Vec<(String, String)>,
-    retained_ids: Vec<u64>,
     // Keep blocking stale tray copies even if the unsaved item is subsequently removed.
     last_unsaved_dictation: Option<u64>,
-    next_retained_id: u64,
-    workspace_retained: Vec<(u64, String, String)>,
     dictate_ui: DictateUiState,
     focused_draftr_field: FocusedDraftrField,
     show_how: bool,
@@ -849,7 +837,6 @@ pub struct DraftrApp {
     hwnd: isize,
     #[cfg(windows)]
     windows_icon: Option<crate::windows_icon::WindowIcon>,
-    tray: Option<crate::tray::Tray>,
     quitting: bool,
     hide_test: Option<(Instant, u32)>,
     show_mode_picker: bool,
@@ -1355,10 +1342,7 @@ impl DraftrApp {
         let mut app = DraftrApp {
             core,
             rx,
-            workspace,
-            installer: Arc::new(models::InstallManager::new()),
-            benchmarker: Arc::new(models::BenchmarkManager::new()),
-            updater,
+            runtime: DraftrRuntime::new(workspace, updater, tray),
             saved: saved_baseline,
             applied: Some((settings.theme, settings.zoom.to_bits())),
             last_layout: layout,
@@ -1372,11 +1356,7 @@ impl DraftrApp {
             last_writing_page: Page::Transforms,
             history,
             favorites,
-            retained: Vec::new(),
-            retained_ids: Vec::new(),
             last_unsaved_dictation: None,
-            next_retained_id: 1,
-            workspace_retained: Vec::new(),
             dictate_ui: DictateUiState::default(),
             focused_draftr_field: FocusedDraftrField::None,
             show_how: false,
@@ -1550,7 +1530,6 @@ impl DraftrApp {
             hwnd,
             #[cfg(windows)]
             windows_icon,
-            tray,
             quitting: false,
             hide_test: None,
             show_mode_picker,
@@ -1901,13 +1880,13 @@ impl DraftrApp {
         if self.demo_score_tooltip {
             return;
         }
-        let Some(snap) = self.workspace.call("get_lab", &[]) else { return };
+        let Some(snap) = self.runtime.workspace.call("get_lab", &[]) else { return };
         if let Some(eid) = snap.get("edit_id").and_then(Value::as_i64) {
             self.lab_edit_id = eid;
         }
         if self.lab_draft_dirty.is_none()
             && self.lab_draft_save_error.is_none()
-            && !self.workspace.is_read_only()
+            && !self.runtime.workspace.is_read_only()
         {
             if let Some(text) = snap.get("text").and_then(Value::as_str) {
                 if self.lab_ui.draft != text {
@@ -1925,7 +1904,7 @@ impl DraftrApp {
             self.lab_ui.show_diff = false;
         }
         self.core.shared.lock().unwrap().active_draft =
-            Some((self.workspace.context(), self.draft_change_stamp));
+            Some((self.runtime.workspace.context(), self.draft_change_stamp));
 
         self.lab_ui.saved_note = if self.lab_draft_dirty.is_some() {
             "Unsaved edits…".into()
@@ -1935,7 +1914,7 @@ impl DraftrApp {
             } else {
                 "Not saved locally".into()
             }
-        } else if self.workspace.has_unsaved_recovery() {
+        } else if self.runtime.workspace.has_unsaved_recovery() {
             "Recovery pending".into()
         } else if snap.get("saved").and_then(Value::as_bool) == Some(false) {
             snap.get("save_error").and_then(Value::as_str).unwrap_or("Save failed").to_owned()
@@ -2032,7 +2011,7 @@ impl DraftrApp {
             self.lab_ui.error = Some(err.to_owned());
         } else if let Some(err) = self.lab_draft_save_error.as_deref() {
             self.lab_ui.error = Some(err.to_owned());
-        } else if !self.workspace.busy() {
+        } else if !self.runtime.workspace.busy() {
             self.lab_ui.error = None;
         }
 
@@ -2041,7 +2020,7 @@ impl DraftrApp {
             if self.lab_ui.busy_label.is_empty() {
                 self.lab_ui.busy_label = format!("Running {busy_str}…");
             }
-        } else if !self.workspace.busy() {
+        } else if !self.runtime.workspace.busy() {
             self.lab_ui.busy_label.clear();
             self.lab_ui.stream_chars = 0;
         }
@@ -2076,22 +2055,22 @@ impl DraftrApp {
         self.refresh_lab_project_preview(true);
 
         // Workspace retained recovery entries
-        self.workspace_retained.clear();
-        if let Some(Value::Array(rows)) = self.workspace.call("get_retained", &[]) {
+        self.runtime.workspace_retained.clear();
+        if let Some(Value::Array(rows)) = self.runtime.workspace.call("get_retained", &[]) {
             for row in rows {
                 if let (Some(id), Some(text), Some(msg)) = (
                     row.get("id").and_then(Value::as_u64),
                     row.get("text").and_then(Value::as_str),
                     row.get("message").and_then(Value::as_str),
                 ) {
-                    self.workspace_retained.push((id, text.to_owned(), msg.to_owned()));
+                    self.runtime.workspace_retained.push((id, text.to_owned(), msg.to_owned()));
                 }
             }
         }
 
         // Archived drafts
         self.lab_ui.archived.clear();
-        if let Some(Value::Array(rows)) = self.workspace.call("list_drafts", &[]) {
+        if let Some(Value::Array(rows)) = self.runtime.workspace.call("list_drafts", &[]) {
             for row in rows {
                 if let (Some(id), Some(title)) = (
                     row.get("id").and_then(Value::as_str),
@@ -2398,11 +2377,11 @@ impl DraftrApp {
                     let origin_draft_id = *origin_draft_id;
                     let origin_folder = origin_folder.clone();
                     self.lab_folder_picker_rx = None;
-                    if self.workspace.active_draft_id() != origin_draft_id {
+                    if self.runtime.workspace.active_draft_id() != origin_draft_id {
                         self.toast("Ignored folder selection because you switched drafts.");
                     } else if self.lab_ui.project_folder != origin_folder {
                         self.toast("Ignored folder selection because the project folder already changed.");
-                    } else if self.workspace.busy() || self.active_lab_job.is_some() {
+                    } else if self.runtime.workspace.busy() || self.active_lab_job.is_some() {
                         self.toast("Wait for the active Prompt Lab pass to finish before changing the project folder.");
                     } else {
                         actions.push(UiAction::LabSetProjectFolder(Some(
@@ -2419,7 +2398,7 @@ impl DraftrApp {
     }
 
     fn cancel_lab_job_if_busy(&mut self) {
-        if self.workspace.busy() || self.active_lab_job.is_some() {
+        if self.runtime.workspace.busy() || self.active_lab_job.is_some() {
             self.cancel_active_lab_job();
             self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
             self.lab_ui.busy_label.clear();
@@ -2638,10 +2617,10 @@ impl DraftrApp {
     fn lab_save_failure_message(&mut self, text: &str) -> String {
         if text.len() > MAX_LAB_TEXT_BYTES {
             "Draft exceeds the 1 MiB limit and could not be saved locally.".to_owned()
-        } else if self.workspace.is_read_only() {
+        } else if self.runtime.workspace.is_read_only() {
             "Prompt Lab is read-only; edits stay in this session until recovery is resolved.".to_owned()
         } else {
-            self.workspace
+            self.runtime.workspace
                 .call("get_lab", &[])
                 .and_then(|s| {
                     s.get("save_error")
@@ -2657,8 +2636,8 @@ impl DraftrApp {
 
     fn save_lab_text(&mut self, text: &str) -> bool {
         self.lab_edit_id += 1;
-        let ctx_id = self.workspace.context();
-        let saved = self
+        let ctx_id = self.runtime.workspace.context();
+        let saved = self.runtime
             .workspace
             .call("set_text", &[json!(text), json!(ctx_id), json!(self.lab_edit_id)])
             == Some(json!(true));
@@ -2944,7 +2923,7 @@ impl DraftrApp {
     fn cancel_active_lab_job(&mut self) {
         if let Some(job) = self.active_lab_job.take() {
             job.cancel.store(true, Ordering::Release);
-            self.workspace.cancel_local(job.id);
+            self.runtime.workspace.cancel_local(job.id);
             self.record_lab_metric(&job, "canceled", "canceled");
         }
         self.lab_ui.busy_label.clear();
@@ -3170,9 +3149,9 @@ impl DraftrApp {
         let previous = std::mem::replace(&mut self.transforms_ui.input_text, text);
         self.transforms_ui.previous_draft = None;
         if !previous.trim().is_empty() && previous != self.transforms_ui.input_text {
-            self.retained.push((previous, reason.to_owned()));
-            self.sync_retained_ids();
-            self.transforms_ui.previous_draft = self.retained_ids.last().copied();
+            self.runtime.retained.push((previous, reason.to_owned()));
+            self.runtime.sync_retained_ids();
+            self.transforms_ui.previous_draft = self.runtime.retained_ids.last().copied();
         }
         self.transforms_ui.editor.replace_draft();
         self.switch_page(Page::Transforms);
@@ -3186,7 +3165,7 @@ impl DraftrApp {
         if !self.can_switch_rewrite_draft() {
             return;
         }
-        let Some((RetainedSource::App(idx), _)) = self.resolve_recovery_stack_id(id) else {
+        let Some((RetainedSource::App(idx), _)) = self.runtime.resolve_recovery_stack_id(id) else {
             self.transforms_ui.previous_draft = None;
             self.toast("The previous draft is no longer in Kept.");
             return;
@@ -3209,8 +3188,8 @@ impl DraftrApp {
         if trimmed.is_empty() {
             return false;
         }
-        if self.workspace.is_read_only() {
-            self.workspace.retain(&trimmed, read_only_msg);
+        if self.runtime.workspace.is_read_only() {
+            self.runtime.workspace.retain(&trimmed, read_only_msg);
             self.lab_ui.show_recovery = true;
             self.sync_lab_ui();
             self.switch_page(Page::Lab);
@@ -3220,7 +3199,7 @@ impl DraftrApp {
         self.cancel_active_lab_job();
         self.flush_lab_edits();
         if self.lab_draft_save_error.is_some() {
-            self.workspace.retain(&trimmed, save_err_msg);
+            self.runtime.workspace.retain(&trimmed, save_err_msg);
             self.lab_ui.show_recovery = true;
             self.sync_lab_ui();
             self.switch_page(Page::Lab);
@@ -3228,9 +3207,9 @@ impl DraftrApp {
             return false;
         }
         if !self.lab_ui.draft.trim().is_empty()
-            && self.workspace.call("new_draft", &[]) != Some(json!(true))
+            && self.runtime.workspace.call("new_draft", &[]) != Some(json!(true))
         {
-            self.workspace.retain(&trimmed, archive_err_msg);
+            self.runtime.workspace.retain(&trimmed, archive_err_msg);
             self.lab_ui.show_recovery = true;
             self.sync_lab_ui();
             self.switch_page(Page::Lab);
@@ -3361,11 +3340,11 @@ impl DraftrApp {
     }
 
     fn model_status_cached(&mut self) -> &ModelStatusSnapshot {
-        let install_active = self.installer.is_active();
+        let install_active = self.runtime.installer.is_active();
         if !install_active {
-            self.apply_model_install_completion(&self.installer.status());
+            self.apply_model_install_completion(&self.runtime.installer.status());
         }
-        let benchmark_active = self.benchmarker.is_active();
+        let benchmark_active = self.runtime.benchmarker.is_active();
         let any_busy = install_active || benchmark_active;
         let speech_dir = if self.preview() {
             String::new()
@@ -3577,14 +3556,14 @@ impl DraftrApp {
     }
 
     fn build_model_status(&self, disk: &CachedDiskModels, active_speech_id: String) -> ModelStatusSnapshot {
-        let inst = self.installer.status();
-        let bench = self.benchmarker.status();
+        let inst = self.runtime.installer.status();
+        let bench = self.runtime.benchmarker.status();
         ModelStatusSnapshot {
             active_speech_id,
             parakeet_installed: disk.parakeet_installed,
             installed_whisper_ids: disk.installed_whisper_ids.clone(),
             installed_speech_ids: disk.installed_speech_ids.clone(),
-            install_active: self.installer.is_active(),
+            install_active: self.runtime.installer.is_active(),
             install_kind: inst["kind"].as_str().unwrap_or("").to_owned(),
             install_target_id: inst["id"].as_str().unwrap_or("").to_owned(),
             install_stage: inst["status"].as_str().unwrap_or("").to_owned(),
@@ -3594,7 +3573,7 @@ impl DraftrApp {
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0),
             install_error: inst["error"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
-            benchmark_active: self.benchmarker.is_active(),
+            benchmark_active: self.runtime.benchmarker.is_active(),
             benchmark_target_kind: bench["target_kind"].as_str().unwrap_or("").to_owned(),
             benchmark_target_id: bench["target_id"].as_str().unwrap_or("").to_owned(),
             benchmark_stage: bench["status"].as_str().unwrap_or("").to_owned(),
@@ -3684,19 +3663,19 @@ impl DraftrApp {
         if self.core.engine_loading() || matches!(self.snap.engine, EngineState::Loading) {
             self.toast("Wait for the speech model to finish loading before running a benchmark.");
         } else if self.core.phase() != Phase::Idle
-            || self.workspace.busy()
+            || self.runtime.workspace.busy()
             || self.core.meeting_active()
             || self.core.file_import_active()
-            || self.installer.is_active()
+            || self.runtime.installer.is_active()
         {
             self.toast("Finish active dictation, meeting, audio import, model install, or Prompt Lab work first.");
         } else {
-            let res = self.benchmarker.start_target(self.settings.clone(), target, self.preview());
+            let res = self.runtime.benchmarker.start_target(self.settings.clone(), target, self.preview());
             self.invalidate_model_cache();
             if res["ok"].as_bool() == Some(true) {
                 self.core
                     .benchmark_active
-                    .store(self.benchmarker.is_active(), Ordering::Relaxed);
+                    .store(self.runtime.benchmarker.is_active(), Ordering::Relaxed);
             } else {
                 self.toast(res["message"].as_str().unwrap_or("Could not start benchmark"));
             }
@@ -3716,7 +3695,7 @@ impl DraftrApp {
         #[cfg(test)]
         let skip_preview_request = skip_preview_request && self.lab_test_dispatches.is_none();
         if skip_preview_request {
-            self.workspace.finish_local(
+            self.runtime.workspace.finish_local(
                 id,
                 Err("Sample mode skips AI model requests.".into()),
                 "",
@@ -3802,7 +3781,7 @@ impl DraftrApp {
             if let Some(job) = self.active_lab_job.take() {
                 self.record_lab_metric(&job, "error", "spawn_failed");
             }
-            self.workspace.finish_local(id, Err("Draftr could not start the request. Try again.".into()), "");
+            self.runtime.workspace.finish_local(id, Err("Draftr could not start the request. Try again.".into()), "");
             self.lab_ui.busy_label.clear();
             self.lab_ui.stream_chars = 0;
             self.lab_ui.error = Some("Could not start Prompt Lab worker.".into());
@@ -3815,7 +3794,7 @@ impl DraftrApp {
         if self.core.phase() != Phase::Idle {
             return Some("Finish the active recording first.".into());
         }
-        if self.workspace.is_read_only() {
+        if self.runtime.workspace.is_read_only() {
             return Some("Prompt Lab is read-only until draft recovery is resolved.".into());
         }
         if let Some(err) = self.lab_draft_save_error.as_ref() {
@@ -3833,7 +3812,7 @@ impl DraftrApp {
         let settings = self.settings.clone();
         let checking = name == "feedback";
         let (provider, model) = cleanup::resolved_prompt_route(&settings, checking);
-        if provider == PromptProvider::Local && self.benchmarker.is_active() {
+        if provider == PromptProvider::Local && self.runtime.benchmarker.is_active() {
             self.lab_ui.error = Some("Finish or cancel the active benchmark first.".into());
             return;
         }
@@ -3849,7 +3828,7 @@ impl DraftrApp {
                 return;
             }
         };
-        let Some(request) = self.workspace.begin_local_with_project_context(
+        let Some(request) = self.runtime.workspace.begin_local_with_project_context(
             name,
             args,
             &model,
@@ -5201,7 +5180,7 @@ impl DraftrApp {
             comparison.status = Some("Tone comparison needs a running local model.".into());
             return;
         }
-        if self.benchmarker.is_active() {
+        if self.runtime.benchmarker.is_active() {
             comparison.status = Some("Finish or cancel the active benchmark first.".into());
             return;
         }
@@ -5339,8 +5318,8 @@ impl DraftrApp {
                     }
                 }
                 UiAction::DismissRetained(idx) => {
-                    if idx < self.retained.len() {
-                        let (text, reason) = self.retained[idx].clone();
+                    if idx < self.runtime.retained.len() {
+                        let (text, reason) = self.runtime.retained[idx].clone();
                         self.remove_retained_at(idx);
                         if self.page == Page::Lab || self.lab_ui.show_recovery {
                             self.lab_ui.last_undo = Some(crate::ui::LabUndoRecord::DismissedAppRetained {
@@ -5349,9 +5328,9 @@ impl DraftrApp {
                             });
                         }
                     } else {
-                        let ws_idx = idx - self.retained.len();
-                        if let Some((id, text, message)) = self.workspace_retained.get(ws_idx).cloned() {
-                            if self.workspace.call("dismiss_retained", &[json!(id)]) == Some(json!(true)) {
+                        let ws_idx = idx - self.runtime.retained.len();
+                        if let Some((id, text, message)) = self.runtime.workspace_retained.get(ws_idx).cloned() {
+                            if self.runtime.workspace.call("dismiss_retained", &[json!(id)]) == Some(json!(true)) {
                                 self.lab_ui.last_undo =
                                     Some(crate::ui::LabUndoRecord::DismissedWorkspaceRetained {
                                         text,
@@ -5611,7 +5590,7 @@ impl DraftrApp {
                                 self.switch_page(Page::Meetings);
                                 self.core
                                     .benchmark_active
-                                    .store(self.benchmarker.is_active(), Ordering::Relaxed);
+                                    .store(self.runtime.benchmarker.is_active(), Ordering::Relaxed);
                                 match self.core.resummarize_meeting(new_id) {
                                     Ok(()) => {
                                         self.sync_meetings_ui();
@@ -5733,7 +5712,7 @@ impl DraftrApp {
                         slot => *slot = Some(DebouncedEdit::new(now)),
                     }
                     self.core.shared.lock().unwrap().active_draft =
-                        Some((self.workspace.context(), self.draft_change_stamp));
+                        Some((self.runtime.workspace.context(), self.draft_change_stamp));
                     if !self.lab_ui.show_project_context_preview {
                         self.refresh_lab_project_preview(false);
                     }
@@ -5751,7 +5730,7 @@ impl DraftrApp {
                     self.clear_lab_unsaved_guards();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     self.lab_app_context = None;
-                    let _ = self.workspace.call("new_draft", &[]);
+                    let _ = self.runtime.workspace.call("new_draft", &[]);
                     self.lab_ui.draft.clear();
                     self.lab_ui.clear_draft_ephemeral(true);
                     self.lab_ui.show_project_popover = false;
@@ -5766,7 +5745,7 @@ impl DraftrApp {
                         self.lab_ui.error = Some(err);
                         continue;
                     }
-                    let ctx_id = self.workspace.context();
+                    let ctx_id = self.runtime.workspace.context();
                     let text = self.lab_ui.draft.clone();
                     let settings = self.settings.clone();
                     let model_name = cleanup::resolved_prompt_route(&settings, false).1;
@@ -5797,7 +5776,7 @@ impl DraftrApp {
                         }
                     };
                     let mut start_pass = |refine: bool| {
-                        self.workspace.begin_local_with_project_context(
+                        self.runtime.workspace.begin_local_with_project_context(
                             "draft_pass",
                             &[
                                 json!(ctx_id),
@@ -5835,13 +5814,13 @@ impl DraftrApp {
                 }
                 UiAction::LabRewriteScratch => {
                     self.flush_lab_edits();
-                    let ctx_id = self.workspace.context();
+                    let ctx_id = self.runtime.workspace.context();
                     let text = self.lab_ui.draft.clone();
                     self.trigger_lab_stage("rebuild", &[json!(ctx_id), json!(text)]);
                 }
                 UiAction::LabScoreDraft => {
                     self.flush_lab_edits();
-                    let ctx_id = self.workspace.context();
+                    let ctx_id = self.runtime.workspace.context();
                     let text = self.lab_ui.draft.clone();
                     self.trigger_lab_stage("feedback", &[json!(ctx_id), json!(text)]);
                 }
@@ -5849,7 +5828,7 @@ impl DraftrApp {
                     self.cancel_active_lab_job();
                     self.flush_lab_edits();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
-                    if self.workspace.call("select_rev", &[json!(idx as u64)]) == Some(json!(true)) {
+                    if self.runtime.workspace.call("select_rev", &[json!(idx as u64)]) == Some(json!(true)) {
                         self.lab_draft_dirty = None;
                         self.lab_draft_save_error = None;
                         self.lab_ui.clear_draft_ephemeral(false);
@@ -5898,7 +5877,7 @@ impl DraftrApp {
                             }
                         }
                         if !self.lab_ui.draft.trim().is_empty() {
-                            let _ = self.workspace.call("new_draft", &[]);
+                            let _ = self.runtime.workspace.call("new_draft", &[]);
                         }
                         self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                         self.lab_app_context = None;
@@ -5907,7 +5886,7 @@ impl DraftrApp {
                         self.lab_ui.clear_draft_ephemeral(true);
                         let _ = self.save_lab_text(&text);
                         self.sync_lab_ui();
-                        if self.workspace.is_read_only() {
+                        if self.runtime.workspace.is_read_only() {
                             self.lab_ui.draft = text;
                         }
                         self.lab_ui.show_library = false;
@@ -5958,7 +5937,7 @@ impl DraftrApp {
                     self.flush_lab_edits();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     self.lab_app_context = None;
-                    if self.workspace.call("restore_draft", &[json!(id)]) == Some(json!(true)) {
+                    if self.runtime.workspace.call("restore_draft", &[json!(id)]) == Some(json!(true)) {
                         self.clear_lab_unsaved_guards();
                         self.lab_ui.clear_draft_ephemeral(true);
                     }
@@ -5967,7 +5946,7 @@ impl DraftrApp {
                 }
                 UiAction::LabDeleteArchived(id) => {
                     self.flush_lab_edits();
-                    let exported = self.workspace.export_archived_draft(&id);
+                    let exported = self.runtime.workspace.export_archived_draft(&id);
                     let title = self
                         .lab_ui
                         .archived
@@ -5975,7 +5954,7 @@ impl DraftrApp {
                         .find(|item| item.id == id)
                         .map(|item| item.label.clone())
                         .unwrap_or_else(|| "archived draft".into());
-                    if self.workspace.call("delete_draft", &[json!(id), json!("DELETE")])
+                    if self.runtime.workspace.call("delete_draft", &[json!(id), json!("DELETE")])
                         == Some(json!(true))
                     {
                         if let Some(draft_json) = exported {
@@ -5991,7 +5970,7 @@ impl DraftrApp {
                     if let Some(record) = self.lab_ui.last_undo.take() {
                         match record {
                             crate::ui::LabUndoRecord::DeletedArchived { draft_json, .. } => {
-                                if self.workspace.restore_exported_archived_draft(&draft_json) {
+                                if self.runtime.workspace.restore_exported_archived_draft(&draft_json) {
                                     self.sync_lab_ui();
                                     self.toast("Restored archived draft");
                                 }
@@ -6000,12 +5979,12 @@ impl DraftrApp {
                                 text,
                                 message,
                             } => {
-                                self.workspace.retain(&text, &message);
+                                self.runtime.workspace.retain(&text, &message);
                                 self.sync_lab_ui();
                                 self.toast("Restored recovery item");
                             }
                             crate::ui::LabUndoRecord::DismissedAppRetained { text, reason } => {
-                                self.retained.push((text, reason));
+                                self.runtime.retained.push((text, reason));
                                 self.sync_lab_ui();
                                 self.toast("Restored recovery item");
                             }
@@ -6018,11 +5997,11 @@ impl DraftrApp {
                 UiAction::LabBrowseProjectFolder => {
                     if self.preview() {
                         self.toast("Folder picker disabled in preview mode");
-                    } else if self.workspace.busy() || self.active_lab_job.is_some() {
+                    } else if self.runtime.workspace.busy() || self.active_lab_job.is_some() {
                         self.toast("Wait for the active Prompt Lab pass to finish or cancel it first.");
                     } else if self.lab_folder_picker_rx.is_none() {
                         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                        let origin_draft_id = self.workspace.active_draft_id();
+                        let origin_draft_id = self.runtime.workspace.active_draft_id();
                         let origin_folder = self.lab_ui.project_folder.clone();
                         let repaint_ctx = ctx.clone();
                         match std::thread::Builder::new()
@@ -6088,7 +6067,7 @@ impl DraftrApp {
                             continue;
                         }
                         self.cancel_lab_job_if_busy();
-                        if self.workspace.call("set_project_folder", &[json!(display_path)])
+                        if self.runtime.workspace.call("set_project_folder", &[json!(display_path)])
                             == Some(json!(true))
                         {
                             self.settings.lab_recent_folders.retain(|existing| {
@@ -6116,7 +6095,7 @@ impl DraftrApp {
                         }
                     } else {
                         self.cancel_lab_job_if_busy();
-                        if self.workspace.call("set_project_folder", &[Value::Null]) == Some(json!(true))
+                        if self.runtime.workspace.call("set_project_folder", &[Value::Null]) == Some(json!(true))
                         {
                             self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
                             self.lab_project_index = None;
@@ -6160,7 +6139,7 @@ impl DraftrApp {
                 UiAction::MeetingStart => {
                     if self.preview() {
                         self.toast("Meeting capture disabled in preview mode");
-                    } else if self.benchmarker.is_active() || self.installer.is_active() {
+                    } else if self.runtime.benchmarker.is_active() || self.runtime.installer.is_active() {
                         self.toast("Wait for or cancel the active benchmark or model install before starting a meeting.");
                     } else {
                         self.core.set_active_meeting_template(
@@ -6190,7 +6169,7 @@ impl DraftrApp {
                     self.flush_meeting_my_notes();
                     self.core
                         .benchmark_active
-                        .store(self.benchmarker.is_active(), Ordering::Relaxed);
+                        .store(self.runtime.benchmarker.is_active(), Ordering::Relaxed);
                     match self.core.resummarize_meeting(id) {
                         Ok(()) => {
                             self.sync_meetings_ui();
@@ -6780,7 +6759,7 @@ impl DraftrApp {
                     } else if self.core.phase() != Phase::Idle
                         || self.core.meeting_active()
                         || self.core.file_import_active()
-                        || self.benchmarker.is_active()
+                        || self.runtime.benchmarker.is_active()
                     {
                         self.toast("Finish active dictation, meeting, audio import, or benchmark before switching the speech engine.");
                     } else {
@@ -6825,11 +6804,11 @@ impl DraftrApp {
                         || self.core.speech_busy()
                         || self.core.meeting_active()
                         || self.core.file_import_active()
-                        || self.benchmarker.is_active()
+                        || self.runtime.benchmarker.is_active()
                     {
                         self.toast("Stop the active dictation, meeting, audio import, or benchmark before installing a speech model.");
                     } else {
-                        let res = self.installer.start("speech", &id, self.settings.ollama_url.clone(), self.preview());
+                        let res = self.runtime.installer.start("speech", &id, self.settings.ollama_url.clone(), self.preview());
                         self.invalidate_model_cache();
                         if res["ok"].as_bool() != Some(true) {
                             self.toast(res["message"].as_str().unwrap_or("Could not start install"));
@@ -6839,13 +6818,13 @@ impl DraftrApp {
                 UiAction::InstallCleanupModel(id) => {
                     if self.core.meeting_active()
                         || self.core.file_import_active()
-                        || self.benchmarker.is_active()
+                        || self.runtime.benchmarker.is_active()
                     {
                         self.toast("Stop the active meeting, audio import, or benchmark before downloading an Ollama model.");
                     } else if !self.ollama_available && !self.preview() {
                         self.toast("Start Ollama first to download formatting models.");
                     } else {
-                        let res = self.installer.start("cleanup", &id, self.settings.ollama_url.clone(), self.preview());
+                        let res = self.runtime.installer.start("cleanup", &id, self.settings.ollama_url.clone(), self.preview());
                         self.invalidate_model_cache();
                         if res["ok"].as_bool() != Some(true) {
                             self.toast(res["message"].as_str().unwrap_or("Could not start Ollama download"));
@@ -6858,7 +6837,7 @@ impl DraftrApp {
                     } else if self.core.phase() != Phase::Idle
                         || self.core.meeting_active()
                         || self.core.file_import_active()
-                        || self.benchmarker.is_active()
+                        || self.runtime.benchmarker.is_active()
                     {
                         self.toast("Finish active dictation, meeting, audio import, or benchmark before switching speech models.");
                     } else {
@@ -6876,7 +6855,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::CancelModelInstall => {
-                    self.installer.cancel();
+                    self.runtime.installer.cancel();
                     self.invalidate_model_cache();
                     self.toast("Install canceled");
                 }
@@ -6893,11 +6872,11 @@ impl DraftrApp {
                     self.start_benchmark_target(models::BenchmarkTarget::OllamaWriting(id));
                 }
                 UiAction::CancelBenchmark => {
-                    self.benchmarker.cancel();
+                    self.runtime.benchmarker.cancel();
                     self.invalidate_model_cache();
                     self.core
                         .benchmark_active
-                        .store(self.benchmarker.is_active(), Ordering::Relaxed);
+                        .store(self.runtime.benchmarker.is_active(), Ordering::Relaxed);
                     self.toast("Benchmark canceled");
                 }
                 UiAction::SetAutoAppTone(v) => self.settings.auto_app_tone = v,
@@ -7106,7 +7085,7 @@ impl DraftrApp {
                         self.toast("New text arrived. Review it before clearing drafts.");
                         continue;
                     }
-                    let res = self.workspace.call("clear_private_data", &[json!("workspace"), json!("DELETE")]);
+                    let res = self.runtime.workspace.call("clear_private_data", &[json!("workspace"), json!("DELETE")]);
                     if res.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) != Some(true) {
                         self.toast("Could not clear drafts and recovery. Your text is still here.");
                         continue;
@@ -7120,9 +7099,9 @@ impl DraftrApp {
                         self.persist();
                     }
                     let had_recovery =
-                        !self.retained.is_empty() || !self.workspace_retained.is_empty();
-                    self.retained.clear();
-                    self.retained_ids.clear();
+                        !self.runtime.retained.is_empty() || !self.runtime.workspace_retained.is_empty();
+                    self.runtime.retained.clear();
+                    self.runtime.retained_ids.clear();
                     self.transforms_ui.previous_draft = None;
                     self.dictate_ui.kept = Default::default();
                     self.lab_ui.last_undo = None;
@@ -7436,14 +7415,14 @@ impl DraftrApp {
                     if self.preview() {
                         self.toast("Sample mode skips online update checks.");
                     } else {
-                        self.updater.check_async(Duration::ZERO, false);
+                        self.runtime.updater.check_async(Duration::ZERO, false);
                     }
                 }
                 UiAction::InstallAppUpdate => {
                     if self.preview() {
                         self.toast("Sample mode cannot install updates.");
                     } else if cfg!(target_os = "macos") {
-                        let url = match &self.updater.snapshot().phase {
+                        let url = match &self.runtime.updater.snapshot().phase {
                             crate::updater::UpdatePhase::Available(u) if u.download_url.starts_with(crate::diagnostics::APPROVED_GITHUB_PREFIX) => {
                                 u.download_url.clone()
                             }
@@ -7454,19 +7433,19 @@ impl DraftrApp {
                         }
                     } else if let Err(msg) = self.can_safely_restart() {
                         self.toast(msg);
-                    } else if let Err(err) = self.updater.start_download() {
+                    } else if let Err(err) = self.runtime.updater.start_download() {
                         self.toast(err);
                     }
                 }
                 UiAction::CancelAppUpdate => {
-                    self.updater.cancel_or_postpone();
+                    self.runtime.updater.cancel_or_postpone();
                     self.toast("Update canceled");
                 }
                 UiAction::ClearUpdateError => {
-                    self.updater.clear_error();
+                    self.runtime.updater.clear_error();
                 }
                 UiAction::DismissAppUpdate(ver) => {
-                    self.updater.dismiss_banner(&ver);
+                    self.runtime.updater.dismiss_banner(&ver);
                 }
                 UiAction::SetAutoCheckUpdates(v) => {
                     self.settings.auto_check_updates = v;
@@ -7810,7 +7789,7 @@ impl DraftrApp {
                     if !self.settings.dictation_only {
                         if !self.lab_ui.draft.trim().is_empty() {
                             self.toast("Keeping your current draft");
-                        } else if self.workspace.is_read_only() {
+                        } else if self.runtime.workspace.is_read_only() {
                             let cur = self.lab_ui.draft.clone();
                             let msg = self.lab_save_failure_message(&cur);
                             self.lab_ui.error = Some(msg);
@@ -9857,7 +9836,7 @@ impl DraftrApp {
 
                 // Local AI, Privacy & Integrations Settings
                 UiAction::SetLocalAiBackend(b) => {
-                    if self.benchmarker.is_active() {
+                    if self.runtime.benchmarker.is_active() {
                         self.toast("Finish or cancel the active benchmark first.");
                     } else {
                         if self.settings.local_ai_backend != b {
@@ -9875,7 +9854,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::SetLocalAiModelId(id) => {
-                    if self.benchmarker.is_active() {
+                    if self.runtime.benchmarker.is_active() {
                         self.toast("Finish or cancel the active benchmark first.");
                     } else {
                         if self.settings.local_ai_model_id != id {
@@ -9888,7 +9867,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ActivateAiModel { backend, model_id } => {
-                    if self.benchmarker.is_active() {
+                    if self.runtime.benchmarker.is_active() {
                         self.toast("Finish or cancel the active benchmark first.");
                     } else {
                         let previous_model = if backend == storage::LocalAiBackend::Ollama {
@@ -9929,11 +9908,11 @@ impl DraftrApp {
                 UiAction::InstallLocalLlm(model_id) => {
                     if self.core.meeting_active()
                         || self.core.file_import_active()
-                        || self.benchmarker.is_active()
+                        || self.runtime.benchmarker.is_active()
                     {
                         self.toast("Stop the active meeting, audio import, or benchmark before installing a Built-in AI model.");
                     } else {
-                        let res = self.installer.start(
+                        let res = self.runtime.installer.start(
                             "local_llm",
                             &model_id,
                             self.settings.ollama_url.clone(),
@@ -9951,8 +9930,8 @@ impl DraftrApp {
                     }
                 }
                 UiAction::UnloadLocalAiNow => {
-                    if self.benchmarker.is_active() {
-                        self.benchmarker.cancel();
+                    if self.runtime.benchmarker.is_active() {
+                        self.runtime.benchmarker.cancel();
                         self.invalidate_model_cache();
                     }
                     self.cancel_tone_comparison();
@@ -10603,10 +10582,10 @@ impl DraftrApp {
                     self.invalidate_vocab_cache();
                 }
                 UiEvent::Retained { text, reason, kind } => {
-                    self.retained.push((text, reason));
+                    self.runtime.retained.push((text, reason));
                     if kind != crate::engine::RetainedKind::Draft {
-                        self.sync_retained_ids();
-                        let id = self.retained_ids.last().copied();
+                        self.runtime.sync_retained_ids();
+                        let id = self.runtime.retained_ids.last().copied();
                         if kind == crate::engine::RetainedKind::HistorySaveFailed {
                             self.last_unsaved_dictation = id;
                         }
@@ -10650,7 +10629,7 @@ impl DraftrApp {
                             });
                             "copied to clipboard"
                         } else {
-                            self.retained.push((
+                            self.runtime.retained.push((
                                 t,
                                 "The original destination lost focus. Copy your text here.".into(),
                             ));
@@ -10673,19 +10652,19 @@ impl DraftrApp {
                     }
                     self.cancel_lab_job_if_busy();
                     self.flush_lab_edits();
-                    if self.workspace.is_read_only() {
-                        self.workspace.retain(
+                    if self.runtime.workspace.is_read_only() {
+                        self.runtime.workspace.retain(
                             &t,
                             "Prompt Lab is read-only. Copy your dictation from recovery.",
                         );
                     } else if let Some((context, _)) =
                         draft.filter(|(_, stamp)| *stamp == self.draft_change_stamp)
                     {
-                        if self.workspace.accept_dictation(&t, context) && app_label.is_some() {
+                        if self.runtime.workspace.accept_dictation(&t, context) && app_label.is_some() {
                             self.lab_app_context = app_label;
                         }
                     } else {
-                        self.workspace.retain(
+                        self.runtime.workspace.retain(
                             &t,
                             "The active draft changed while dictating. Copy your dictation into the draft you want.",
                         );
@@ -10700,13 +10679,13 @@ impl DraftrApp {
                         None
                     };
                     let Some(job) = finished_job else {
-                        self.workspace.cancel_local(id);
+                        self.runtime.workspace.cancel_local(id);
                         continue;
                     };
                     self.lab_ui.stream_chars = 0;
                     if draft_stamp != self.draft_change_stamp {
                         self.record_lab_metric(&job, "stale", "stale");
-                        self.workspace.cancel_local(id);
+                        self.runtime.workspace.cancel_local(id);
                         self.lab_ui.busy_label.clear();
                         self.sync_lab_ui();
                         continue;
@@ -10715,7 +10694,7 @@ impl DraftrApp {
                         Ok(_) => self.record_lab_metric(&job, "ok", "ok"),
                         Err(err) if err == "Request canceled." => {
                             self.record_lab_metric(&job, "canceled", "canceled");
-                            self.workspace.cancel_local(id);
+                            self.runtime.workspace.cancel_local(id);
                             self.lab_ui.busy_label.clear();
                             self.sync_lab_ui();
                             continue;
@@ -10724,8 +10703,8 @@ impl DraftrApp {
                             self.record_lab_metric(&job, "error", classify_lab_error(err));
                         }
                     }
-                    let prev_ctx = self.workspace.context();
-                    if let Some(mut request) = self.workspace.finish_local(id, result, &model) {
+                    let prev_ctx = self.runtime.workspace.context();
+                    if let Some(mut request) = self.runtime.workspace.finish_local(id, result, &model) {
                         self.flush_claude_model();
                         let live_settings = self.settings.clone();
                         if live_settings.prompt_judge == PromptProvider::Local {
@@ -10735,7 +10714,7 @@ impl DraftrApp {
                             );
                         }
                         self.run_workspace_stage(request, live_settings, true, true);
-                    } else if self.workspace.context() != prev_ctx {
+                    } else if self.runtime.workspace.context() != prev_ctx {
                         self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                         self.lab_draft_dirty = None;
                         self.lab_draft_save_error = None;
@@ -11446,12 +11425,12 @@ impl DraftrApp {
             }
         }
         if paste_shortcut && self.page == Page::Lab {
-            if self.lab_ui.busy_label.is_empty() && !self.workspace.busy() {
+            if self.lab_ui.busy_label.is_empty() && !self.runtime.workspace.busy() {
                 self.paste_draft(ctx);
             }
         }
         if enter && self.page == Page::Lab {
-            let busy = !self.lab_ui.busy_label.is_empty() || self.workspace.busy();
+            let busy = !self.lab_ui.busy_label.is_empty() || self.runtime.workspace.busy();
             let has_draft = !self.lab_ui.draft.trim().is_empty();
             if has_draft && !busy {
                 let has_fresh_grade = self
@@ -11665,7 +11644,7 @@ impl DraftrApp {
             Some("Finish the current dictation before transcribing an audio file.")
         } else if self.meeting_ui.active || self.meeting_ui.summarizing {
             Some("Finish the active meeting before transcribing an audio file.")
-        } else if self.benchmarker.is_active() {
+        } else if self.runtime.benchmarker.is_active() {
             Some("Finish or cancel the active benchmark before transcribing an audio file.")
         } else if matches!(self.snap.engine, EngineState::Loading) {
             Some("Speech engine is still loading.")
@@ -11718,7 +11697,7 @@ impl DraftrApp {
             self.toast("Resolve clipboard recovery in Draftr first");
         } else if let Some(id) = self.last_unsaved_dictation {
             self.review_kept(false, None);
-            if self.retained_ids.contains(&id) {
+            if self.runtime.retained_ids.contains(&id) {
                 self.dictate_ui.kept.expanded = Some(id);
                 self.toast("Latest dictation wasn’t saved. Choose Review all to copy it.");
             } else {
@@ -11744,8 +11723,8 @@ impl DraftrApp {
         if winput::take_show_request() {
             winput::show_window(self.hwnd);
         }
-        let Some(tray) = self.tray.as_mut() else { return };
-        for a in tray.poll() {
+        let Some(actions) = self.runtime.poll_tray() else { return };
+        for a in actions {
             if matches!(a, TrayAction::Open | TrayAction::Settings | TrayAction::ReportProblem)
                 || (matches!(a, TrayAction::PromptLab) && !self.settings.dictation_only)
             {
@@ -11847,19 +11826,19 @@ impl DraftrApp {
         if self.settings.quiet_mode {
             status_parts.push("Quiet".into());
         }
-        let kept_count = self.retained.len() + self.workspace_retained.len();
+        let kept_count = self.runtime.retained.len() + self.runtime.workspace_retained.len();
         if kept_count > 0 {
             status_parts.push(format!("{kept_count} kept"));
         }
         let status = status_parts.join(" · ");
-        if let Some(t) = self.tray.as_mut() {
+        if let Some(t) = self.runtime.tray.as_mut() {
             t.sync(
                 state,
                 crate::mark::theme_accent(self.settings.theme),
                 &status,
                 &self.favorites,
                 self.last_unsaved_dictation
-                    .map_or_else(|| !self.history.is_empty(), |id| self.retained_ids.contains(&id)),
+                    .map_or_else(|| !self.history.is_empty(), |id| self.runtime.retained_ids.contains(&id)),
                 self.meeting_ui.active,
                 self.meeting_ui.summarizing,
                 self.settings.quiet_mode,
@@ -11901,7 +11880,7 @@ impl DraftrApp {
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        if should_hide_on_close(self.tray.is_some(), self.preview()) {
+        if should_hide_on_close(self.runtime.tray.is_some(), self.preview()) {
             self.flush_all_debounced();
             self.persist();
             if self.hotkey_modal.open || self.hotkey_lease.is_some() {
@@ -11935,7 +11914,7 @@ impl DraftrApp {
         if self.core.speech_busy() {
             return Some("Draftr is still working. Wait for it to finish first.");
         }
-        if self.installer.is_active() || self.benchmarker.is_active() {
+        if self.runtime.installer.is_active() || self.runtime.benchmarker.is_active() {
             return Some("Wait for the active model install or benchmark to finish first.");
         }
         if self.mic_quiz.open || self.mic_quiz_monitor.is_some() {
@@ -11968,7 +11947,7 @@ impl DraftrApp {
             return Some("Wait for the MCP handshake check to finish first.");
         }
         if phase == Phase::Working
-            || self.workspace.busy()
+            || self.runtime.workspace.busy()
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
         {
             return Some("Draftr is still working. Wait for it to finish first.");
@@ -11976,7 +11955,7 @@ impl DraftrApp {
         if self.scratchpad_ui.dirty_note.is_some() || self.meeting_ui.dirty_my_notes.is_some() {
             return Some("Unsaved note edits could not be saved yet — resolve save errors first.");
         }
-        if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
+        if self.runtime.workspace.has_unsaved_recovery() || !self.runtime.retained.is_empty() {
             return Some("Review kept text on Home. Save a copy, then remove temporary items.");
         }
         if !self.preview() && winput::clipboard_recovery_pending() {
@@ -11998,7 +11977,7 @@ impl DraftrApp {
         if self.quitting || self.preview() {
             return;
         }
-        let Some((update, staged_path)) = self.updater.take_ready_update() else {
+        let Some((update, staged_path)) = self.runtime.updater.take_ready_update() else {
             return;
         };
         // Check readiness BEFORE touching capture_paused so an active recording's
@@ -12020,7 +11999,7 @@ impl DraftrApp {
             Ok(p) => p,
             Err(e) => {
                 self.core.capture_paused.store(was_paused, Ordering::Release);
-                self.updater.set_error(format!("Could not locate Draftr executable: {e}"));
+                self.runtime.updater.set_error(format!("Could not locate Draftr executable: {e}"));
                 return;
             }
         };
@@ -12041,19 +12020,19 @@ impl DraftrApp {
         ) {
             Ok(()) => {
                 self.quitting = true;
-                self.benchmarker.cancel();
+                self.runtime.benchmarker.cancel();
                 self.core
                     .benchmark_active
-                    .store(self.benchmarker.is_active(), Ordering::Relaxed);
-                self.installer.cancel();
-                self.tray = None;
+                    .store(self.runtime.benchmarker.is_active(), Ordering::Relaxed);
+                self.runtime.installer.cancel();
+                self.runtime.tray = None;
                 winput::shutdown_clipboard();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             Err(err) => {
                 self.core.capture_paused.store(was_paused, Ordering::Release);
                 self.core.send(Cmd::ReloadEngine);
-                self.updater.set_error(err);
+                self.runtime.updater.set_error(err);
             }
         }
     }
@@ -12084,7 +12063,7 @@ impl DraftrApp {
         self.persist();
         self.settings_ui.clear_api_key_drafts();
         self.drain_events();
-        if self.workspace.has_unsaved_recovery() || !self.retained.is_empty() {
+        if self.runtime.workspace.has_unsaved_recovery() || !self.runtime.retained.is_empty() {
             return reject(&self.core, "Review kept text on Home. Save a copy, then remove temporary items before quitting.");
         }
         if !self.preview() && winput::clipboard_recovery_pending() {
@@ -12093,12 +12072,12 @@ impl DraftrApp {
         self.quitting = true;
         self.call_detect_stop.store(true, Ordering::Release);
         local_llm::supervisor().request_unload();
-        self.benchmarker.cancel();
+        self.runtime.benchmarker.cancel();
         self.core
             .benchmark_active
-            .store(self.benchmarker.is_active(), Ordering::Relaxed);
-        self.installer.cancel();
-        self.updater.cancel_or_postpone();
+            .store(self.runtime.benchmarker.is_active(), Ordering::Relaxed);
+        self.runtime.installer.cancel();
+        self.runtime.updater.cancel_or_postpone();
         storage::flush_history_updates();
         winput::shutdown_clipboard();
         self.core.stop_tts();
@@ -14072,11 +14051,11 @@ impl DraftrApp {
     }
 
     fn render_shell(&mut self, ctx: &egui::Context, p: &Palette) -> Vec<UiAction> {
-        self.sync_retained_ids();
+        self.runtime.sync_retained_ids();
         let kept = &mut self.dictate_ui.kept;
-        kept.unsaved = self.workspace.has_unsaved_recovery();
-        kept.ids.clone_from(&self.retained_ids);
-        kept.ids.extend(self.workspace_retained.iter().map(|row| Self::WORKSPACE_STACK_ID_BIT | row.0));
+        kept.unsaved = self.runtime.workspace.has_unsaved_recovery();
+        kept.ids.clone_from(&self.runtime.retained_ids);
+        kept.ids.extend(self.runtime.workspace_retained.iter().map(|row| DraftrRuntime::WORKSPACE_STACK_ID_BIT | row.0));
         if kept.ids.is_empty() {
             *kept = Default::default();
         } else if kept.selected.iter().any(|id| !kept.ids.contains(id)) {
@@ -14863,7 +14842,7 @@ impl DraftrApp {
         let vocab_suggestions = self.cached_vocab_suggestions.as_deref().unwrap_or(&[]);
         let history_stats = &self.cached_history_stats.as_ref().unwrap().1;
         let model_status = self.cached_model_status.as_ref().unwrap();
-        let mut update_status = self.updater.snapshot();
+        let mut update_status = self.runtime.updater.snapshot();
         let api_keys_present = self.cached_api_keys;
 
         let show_update_banner = !self.preview() && self.snap.phase != Phase::Recording;
@@ -14876,8 +14855,8 @@ impl DraftrApp {
         update_status.restart_block_reason = update_restart_block;
         let toast_owned = self.toast.as_ref().map(|(s, _)| s.clone());
         let time_secs = ctx.input(|i| i.time);
-        let mut combined_retained: Vec<(String, String)> = self.retained.clone();
-        for (_, text, msg) in &self.workspace_retained {
+        let mut combined_retained: Vec<(String, String)> = self.runtime.retained.clone();
+        for (_, text, msg) in &self.runtime.workspace_retained {
             combined_retained.push((text.clone(), msg.clone()));
         }
 
@@ -15355,7 +15334,7 @@ impl DraftrApp {
         if self.tour_state.active {
             let can_load_lab_sample = !self.settings.dictation_only
                 && self.lab_ui.draft.trim().is_empty()
-                && !self.workspace.is_read_only();
+                && !self.runtime.workspace.is_read_only();
             ui::tour_overlay::render_tour_overlay(
                 ctx,
                 p,
@@ -15568,13 +15547,13 @@ impl DraftrApp {
                         self.refresh_unified_tasks();
                     }
                     Ok(false) => {
-                        self.retained.push((
+                        self.runtime.retained.push((
                             trimmed.to_owned(),
                             "That Scratchpad note was deleted before dictation finished. Copy your dictation here.".into(),
                         ));
                     }
                     Err(e) => {
-                        self.retained.push((
+                        self.runtime.retained.push((
                             trimmed.to_owned(),
                             format!("Could not save Scratchpad dictation ({e}). Copy your dictation here."),
                         ));
@@ -15609,7 +15588,7 @@ impl DraftrApp {
                         self.refresh_unified_tasks();
                     }
                     Err(e) => {
-                        self.retained.push((
+                        self.runtime.retained.push((
                             trimmed.to_owned(),
                             format!("Could not create Scratchpad note ({e}). Copy your dictation here."),
                         ));
@@ -15630,7 +15609,7 @@ impl DraftrApp {
                 if self.page == Page::Transforms && self.transforms_ui.editor.draft_id() == id {
                     append_block_text(&mut self.transforms_ui.input_text, trimmed);
                 } else {
-                    self.retained.push((trimmed.to_owned(), "Transforms closed before dictation finished.".into()));
+                    self.runtime.retained.push((trimmed.to_owned(), "Transforms closed before dictation finished.".into()));
                 }
                 return true;
             }
@@ -15638,7 +15617,7 @@ impl DraftrApp {
                 if self.page == Page::Transforms && self.transforms_ui.editor.instruction_id() == Some(id) {
                     append_inline_text(&mut self.transforms_ui.editor.instruction_text, trimmed);
                 } else {
-                    self.retained.push((trimmed.to_owned(), "The edit instruction closed before dictation finished.".into()));
+                    self.runtime.retained.push((trimmed.to_owned(), "The edit instruction closed before dictation finished.".into()));
                 }
                 return true;
             }
@@ -15650,7 +15629,7 @@ impl DraftrApp {
                 {
                     append_block_text(&mut self.transforms_ui.custom_prompt, trimmed);
                 } else {
-                    self.retained.push((trimmed.to_owned(), "The recipe prompt closed before dictation finished.".into()));
+                    self.runtime.retained.push((trimmed.to_owned(), "The recipe prompt closed before dictation finished.".into()));
                 }
                 return true;
             }
@@ -15658,7 +15637,7 @@ impl DraftrApp {
                 if let Some(ref mut floating) = self.lab_ui.floating_annotation {
                     append_inline_text(&mut floating.note, trimmed);
                 } else {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "The annotation box closed before dictation finished. Copy your note here.".into(),
                     ));
@@ -15686,7 +15665,7 @@ impl DraftrApp {
                 if self.page == Page::Scratchpad {
                     append_inline_text(&mut self.scratchpad_ui.filter, trimmed);
                 } else {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "Scratchpad search closed before dictation finished.".into(),
                     ));
@@ -15697,7 +15676,7 @@ impl DraftrApp {
                 if self.page == Page::Tasks {
                     append_inline_text(&mut self.tasks_ui.new_task_text, trimmed);
                 } else {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "Tasks quick-add closed before dictation finished.".into(),
                     ));
@@ -15711,7 +15690,7 @@ impl DraftrApp {
                 {
                     append_inline_text(&mut self.tasks_ui.edit_text, trimmed);
                 } else {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "Task editor closed before dictation finished.".into(),
                     ));
@@ -15722,7 +15701,7 @@ impl DraftrApp {
                 if self.page == Page::Tasks {
                     append_inline_text(&mut self.tasks_ui.search, trimmed);
                 } else {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "Tasks search closed before dictation finished.".into(),
                     ));
@@ -15768,7 +15747,7 @@ impl DraftrApp {
                     }
                     return true;
                 }
-                self.retained.push((
+                self.runtime.retained.push((
                     trimmed.to_owned(),
                     "Meeting note closed before dictation finished.".into(),
                 ));
@@ -15789,7 +15768,7 @@ impl DraftrApp {
                         self.help_ui.feedback_status = None;
                     }
                 } else {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "Help comment box closed or busy before dictation finished. Copy your note here."
                             .into(),
@@ -15804,7 +15783,7 @@ impl DraftrApp {
                         self.help_ui.feedback_status = None;
                     }
                 } else {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "Help reply field closed or busy before dictation finished. Copy your note here."
                             .into(),
@@ -15819,7 +15798,7 @@ impl DraftrApp {
                         self.report_modal.status = None;
                     }
                 } else {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "Report dialog closed or busy before dictation finished. Copy your note here."
                             .into(),
@@ -15834,7 +15813,7 @@ impl DraftrApp {
                         self.report_modal.status = None;
                     }
                 } else {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "Report contact field closed or busy before dictation finished. Copy your note here."
                             .into(),
@@ -15850,7 +15829,7 @@ impl DraftrApp {
                     return true;
                 }
                 if self.page == Page::Scratchpad {
-                    self.retained.push((
+                    self.runtime.retained.push((
                         trimmed.to_owned(),
                         "The original note could not be identified. Copy your dictation here.".into(),
                     ));
@@ -16332,7 +16311,7 @@ impl DraftrApp {
                     } else if self.core.phase() != Phase::Idle
                         || self.core.meeting_active()
                         || self.core.file_import_active()
-                        || self.benchmarker.is_active()
+                        || self.runtime.benchmarker.is_active()
                     {
                         self.toast("Finish active dictation, meeting, audio import, or benchmark before reloading the speech engine.");
                     } else {
@@ -16345,7 +16324,7 @@ impl DraftrApp {
                     } else {
                         self.switch_page(Page::Settings);
                         self.settings_ui.section = SettingsSection::System;
-                        self.updater.check_async(Duration::ZERO, false);
+                        self.runtime.updater.check_async(Duration::ZERO, false);
                     }
                 }
                 PCmd::OpenWhatsNew => {
@@ -16532,100 +16511,33 @@ impl DraftrApp {
         );
     }
 
-    const WORKSPACE_STACK_ID_BIT: u64 = 1_u64 << 63;
-
-    fn sync_retained_ids(&mut self) {
-        if self.retained_ids.len() > self.retained.len() {
-            self.retained_ids.truncate(self.retained.len());
-        }
-        while self.retained_ids.len() < self.retained.len() {
-            let id = self.next_retained_id.max(1) & !Self::WORKSPACE_STACK_ID_BIT;
-            let id = if id == 0 { 1 } else { id };
-            self.next_retained_id = (id.wrapping_add(1) & !Self::WORKSPACE_STACK_ID_BIT).max(1);
-            self.retained_ids.push(id);
-        }
-    }
-
     fn remove_retained_at(&mut self, idx: usize) -> Option<(String, String)> {
-        self.sync_retained_ids();
-        if idx >= self.retained.len() {
-            return None;
-        }
-        let removed_id = self.retained_ids.remove(idx);
-        if self.transforms_ui.previous_draft == Some(removed_id) {
-            self.transforms_ui.previous_draft = None;
-        }
-        Some(self.retained.remove(idx))
-    }
-
-    fn resolve_recovery_stack_id(&mut self, stack_id: u64) -> Option<(RetainedSource, String)> {
-        self.sync_retained_ids();
-        if stack_id & Self::WORKSPACE_STACK_ID_BIT != 0 {
-            let ws_id = stack_id & !Self::WORKSPACE_STACK_ID_BIT;
-            return self
-                .workspace_retained
-                .iter()
-                .find(|(id, _, _)| *id == ws_id)
-                .map(|(id, text, _)| (RetainedSource::Workspace(*id), text.clone()));
-        }
-        self.retained_ids
-            .iter()
-            .position(|id| *id == stack_id)
-            .and_then(|idx| {
-                self.retained
-                    .get(idx)
-                    .map(|(text, _)| (RetainedSource::App(idx), text.clone()))
-            })
+        self.runtime.remove_retained_at(idx, &mut self.transforms_ui.previous_draft)
     }
 
     fn recovery_stack_items(&mut self) -> Vec<lantern::RecoveryItem> {
-        self.sync_retained_ids();
-        let mut items = Vec::with_capacity(lantern::MAX_RECOVERY_STACK);
-        for (idx, (text, reason)) in self.retained.iter().enumerate().rev() {
-            let id = self.retained_ids[idx];
-            // Keep the floating missed-delivery Lantern stack focused on undelivered dictations
-            // so a displaced Rewrite draft (reachable via Rewrite/Home Kept) never crowds them out.
-            if self.transforms_ui.previous_draft == Some(id) {
-                continue;
-            }
-            if !text.trim().is_empty() {
-                items.push(lantern::RecoveryItem {
-                    id,
-                    label: format!("{} · {reason}", ui::kept_label(id)),
-                    text: text.clone(),
-                });
-                if items.len() >= lantern::MAX_RECOVERY_STACK {
-                    return items;
-                }
-            }
-        }
-        for (id, text, reason) in self.workspace_retained.iter().rev() {
-            if !text.trim().is_empty() {
-                items.push(lantern::RecoveryItem {
-                    id: Self::WORKSPACE_STACK_ID_BIT | (*id),
-                    label: format!("{} · {reason}", ui::kept_label(Self::WORKSPACE_STACK_ID_BIT | *id)),
-                    text: text.clone(),
-                });
-                if items.len() >= lantern::MAX_RECOVERY_STACK {
-                    return items;
-                }
-            }
-        }
-        items
+        self.runtime.recovery_stack_items(self.transforms_ui.previous_draft, lantern::MAX_RECOVERY_STACK)
+            .into_iter()
+            .map(|(id, text, reason)| lantern::RecoveryItem {
+                id,
+                label: format!("{} · {reason}", ui::kept_label(id)),
+                text: text.to_owned(),
+            })
+            .collect()
     }
 
     fn load_kept_into_writing(&mut self, idx: usize) {
         self.cancel_active_lab_job();
         self.flush_lab_edits();
-        if self.workspace.is_read_only() || self.lab_draft_save_error.is_some() {
+        if self.runtime.workspace.is_read_only() || self.lab_draft_save_error.is_some() {
             let draft = self.lab_ui.draft.clone();
             self.lab_ui.error = Some(self.lab_save_failure_message(&draft));
             return;
         }
-        let (saved, text) = if let Some((text, _)) = self.retained.get(idx) {
-            (self.workspace.load_temporary_text(text), text.clone())
-        } else if let Some((id, text, _)) = self.workspace_retained.get(idx - self.retained.len()) {
-            (self.workspace.call("load_retained", &[json!(id)]) == Some(json!(true)), text.clone())
+        let (saved, text) = if let Some((text, _)) = self.runtime.retained.get(idx) {
+            (self.runtime.workspace.load_temporary_text(text), text.clone())
+        } else if let Some((id, text, _)) = self.runtime.workspace_retained.get(idx - self.runtime.retained.len()) {
+            (self.runtime.workspace.call("load_retained", &[json!(id)]) == Some(json!(true)), text.clone())
         } else {
             return;
         };
@@ -16633,7 +16545,7 @@ impl DraftrApp {
             self.lab_ui.error = Some(self.lab_save_failure_message(&text));
             return;
         }
-        if idx < self.retained.len() {
+        if idx < self.runtime.retained.len() {
             self.remove_retained_at(idx);
         }
         self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
@@ -16657,14 +16569,14 @@ impl DraftrApp {
             if ids[..i].contains(id) {
                 return false;
             }
-            match self.resolve_recovery_stack_id(*id) {
+            match self.runtime.resolve_recovery_stack_id(*id) {
                 Some((RetainedSource::App(idx), _)) => app.push(idx),
                 Some((RetainedSource::Workspace(id), _)) => workspace.push(id),
                 None => return false,
             }
         }
         // Disk can fail. Only drop the temporary copies after the whole write succeeds.
-        if !self.workspace.remove_kept(&workspace) {
+        if !self.runtime.workspace.remove_kept(&workspace) {
             return false;
         }
         app.sort_unstable();
@@ -16679,7 +16591,7 @@ impl DraftrApp {
     }
 
     fn clear_empty_recovery(&mut self) {
-        if self.retained.is_empty() && self.workspace_retained.is_empty() {
+        if self.runtime.retained.is_empty() && self.runtime.workspace_retained.is_empty() {
             let mut sh = self.core.shared.lock().unwrap();
             if sh.outcome.as_ref().is_some_and(|(msg, _)| is_missed_delivery_outcome(msg)) {
                 sh.outcome = None;
@@ -16701,7 +16613,7 @@ impl DraftrApp {
     }
 
     fn copy_kept(&mut self, id: u64) {
-        let Some((_, text)) = self.resolve_recovery_stack_id(id) else { return };
+        let Some((_, text)) = self.runtime.resolve_recovery_stack_id(id) else { return };
         if !self.preview() && winput::clipboard_recovery_pending() {
             self.review_kept(false, None);
             self.toast("Resolve clipboard recovery before copying.");
@@ -16732,14 +16644,14 @@ impl DraftrApp {
             if let Some(ctx) = ctx {
                 self.return_to_draft(ctx, id);
             } else if self.can_switch_rewrite_draft() {
-                if let Some((RetainedSource::App(idx), _)) = self.resolve_recovery_stack_id(id) {
+                if let Some((RetainedSource::App(idx), _)) = self.runtime.resolve_recovery_stack_id(id) {
                     if let Some((text, _)) = self.remove_retained_at(idx) {
                         let previous = std::mem::replace(&mut self.transforms_ui.input_text, text);
                         self.transforms_ui.previous_draft = None;
                         if !previous.trim().is_empty() && previous != self.transforms_ui.input_text {
-                            self.retained.push((previous, "Kept when you returned to the previous draft.".into()));
-                            self.sync_retained_ids();
-                            self.transforms_ui.previous_draft = self.retained_ids.last().copied();
+                            self.runtime.retained.push((previous, "Kept when you returned to the previous draft.".into()));
+                            self.runtime.sync_retained_ids();
+                            self.transforms_ui.previous_draft = self.runtime.retained_ids.last().copied();
                         }
                         self.transforms_ui.editor.replace_draft();
                         self.switch_page(Page::Transforms);
@@ -16753,21 +16665,21 @@ impl DraftrApp {
             }
             return;
         }
-        if self.workspace.busy() || self.active_lab_job.is_some() {
+        if self.runtime.workspace.busy() || self.active_lab_job.is_some() {
             self.review_kept(false, None);
             self.toast("Writing is busy. Your text is still kept. Try again when it finishes.");
             return;
         }
-        let idx = match self.resolve_recovery_stack_id(id) {
+        let idx = match self.runtime.resolve_recovery_stack_id(id) {
             Some((RetainedSource::App(idx), _)) => idx,
             Some((RetainedSource::Workspace(ws), _)) => {
-                let Some(idx) = self.workspace_retained.iter().position(|row| row.0 == ws) else { return };
-                self.retained.len() + idx
+                let Some(idx) = self.runtime.workspace_retained.iter().position(|row| row.0 == ws) else { return };
+                self.runtime.retained.len() + idx
             }
             None => return,
         };
         self.load_kept_into_writing(idx);
-        if self.resolve_recovery_stack_id(id).is_some() {
+        if self.runtime.resolve_recovery_stack_id(id).is_some() {
             self.review_kept(false, None);
             self.toast("Writing couldn’t save this draft. Your text is still kept.");
             return;
@@ -16922,7 +16834,7 @@ impl DraftrApp {
             let rec_card = lantern::RecoveryCard {
                 generation: snap.generation,
                 items: &stack_items,
-                total: self.retained.len() + self.workspace_retained.len(),
+                total: self.runtime.retained.len() + self.runtime.workspace_retained.len(),
                 expanded: self.dictate_ui.kept.expanded,
                 more: self.dictate_ui.kept.more,
                 pending: winput::clipboard_recovery_pending(),
@@ -17444,7 +17356,7 @@ impl eframe::App for DraftrApp {
 
         self.core
             .benchmark_active
-            .store(self.benchmarker.is_active(), Ordering::Relaxed);
+            .store(self.runtime.benchmarker.is_active(), Ordering::Relaxed);
         self.refresh_snap();
         self.poll_tone_comparison();
         let prev_history_len = self.history.len();
@@ -17642,7 +17554,7 @@ impl eframe::App for DraftrApp {
             self.settings_ui.clear_api_key_drafts();
         }
         let busy = self.snap.phase != Phase::Idle
-            || self.workspace.busy()
+            || self.runtime.workspace.busy()
             || self.meeting_ui.active
             || self.meeting_ui.summarizing
             || self.file_import.active
@@ -17652,9 +17564,9 @@ impl eframe::App for DraftrApp {
             || self.export_md_rx.is_some()
             || self.lab_folder_picker_rx.is_some()
             || self.lab_ui.project_scanning
-            || self.installer.is_active()
-            || self.benchmarker.is_active()
-            || self.updater.is_busy()
+            || self.runtime.installer.is_active()
+            || self.runtime.benchmarker.is_active()
+            || self.runtime.updater.is_busy()
             || self.core.tts_speaking()
             || matches!(self.snap.engine, EngineState::Loading);
         if busy {
@@ -17688,8 +17600,8 @@ impl eframe::App for DraftrApp {
         self.flush_all_debounced();
         self.persist();
         self.settings_ui.clear_api_key_drafts();
-        self.installer.cancel();
-        self.benchmarker.cancel();
+        self.runtime.installer.cancel();
+        self.runtime.benchmarker.cancel();
         if let Some(cancel) = self.feedback_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -18805,81 +18717,6 @@ fn run_live_mcp_stdio_probe(exe: &std::path::Path) -> Result<String, String> {
     }
 }
 
-/// Captures the pre-mutation `Settings` baseline BEFORE applying first-launch transitions
-/// (`last_seen_version` and clearing `pending_first_gui_launch`) so `persist_settings_rmw_at`'s
-/// 3-way JSON merge recognizes and persists both transitions to disk.
-pub(crate) fn prepare_startup_settings_baseline(
-    settings: &mut Settings,
-    is_fresh_install: bool,
-    preview: bool,
-) -> Settings {
-    let saved_baseline = settings.clone();
-    if is_fresh_install && !preview && settings.last_seen_version.is_empty() {
-        settings.last_seen_version = updater::CURRENT_VERSION.to_owned();
-    }
-    if !preview && settings.pending_first_gui_launch {
-        settings.pending_first_gui_launch = false;
-    }
-    saved_baseline
-}
-
-pub(crate) fn persist_settings_rmw_at(
-    path: &std::path::Path,
-    settings: &mut Settings,
-    saved: &mut Settings,
-) -> Result<(), String> {
-    let desired = settings.clone();
-    let baseline = saved.clone();
-    let desired_val = serde_json::to_value(&desired).ok();
-    let baseline_val = serde_json::to_value(&baseline).ok();
-    let merged = storage::mutate_settings_locked_at(path, |disk| {
-        let mut out = if let (
-            Some(Value::Object(d_map)),
-            Some(Value::Object(b_map)),
-            Ok(Value::Object(mut disk_map)),
-        ) = (desired_val.clone(), baseline_val.clone(), serde_json::to_value(&*disk))
-        {
-            // 3-way top-level JSON merge: apply only keys the GUI actually modified relative
-            // to `baseline` so concurrent external writes (MCP/CLI/unknown future fields) survive.
-            for (k, dv) in &d_map {
-                if b_map.get(k) != Some(dv) {
-                    disk_map.insert(k.clone(), dv.clone());
-                }
-            }
-            for k in b_map.keys() {
-                if !d_map.contains_key(k) {
-                    disk_map.remove(k);
-                }
-            }
-            serde_json::from_value::<Settings>(Value::Object(disk_map))
-                .unwrap_or_else(|_| desired.clone())
-        } else {
-            let mut fallback = desired.clone();
-            if desired.snippets == baseline.snippets {
-                fallback.snippets = disk.snippets.clone();
-            }
-            if desired.vocab == baseline.vocab {
-                fallback.vocab = disk.vocab.clone();
-            }
-            if desired.checklist_completed == baseline.checklist_completed {
-                fallback.checklist_completed = disk.checklist_completed.clone();
-            }
-            fallback
-        };
-        if desired.checklist_completed != baseline.checklist_completed
-            && disk.checklist_completed.iter().any(|id| id == "dict_or_snippet")
-            && !baseline.checklist_completed.iter().any(|id| id == "dict_or_snippet")
-            && !out.checklist_completed.iter().any(|id| id == "dict_or_snippet")
-        {
-            out.checklist_completed.push("dict_or_snippet".into());
-        }
-        *disk = out;
-    })?;
-    *settings = merged.clone();
-    *saved = merged;
-    Ok(())
-}
-
 pub(crate) fn reconcile_startup_stores_at(
     dictionary: &mut DictionaryStore,
     settings: &mut Settings,
@@ -19543,10 +19380,9 @@ mod close_policy_tests {
         let mut app = super::DraftrApp {
             core,
             rx,
-            workspace,
-            installer: std::sync::Arc::new(crate::models::InstallManager::new()),
-            benchmarker: std::sync::Arc::new(crate::models::BenchmarkManager::new()),
-            updater: std::sync::Arc::new(crate::updater::UpdateManager::new()),
+            runtime: super::DraftrRuntime::new(
+                workspace, std::sync::Arc::new(crate::updater::UpdateManager::new()), None,
+            ),
             saved: settings.clone(),
             applied: None,
             last_layout: settings.layout,
@@ -19556,11 +19392,7 @@ mod close_policy_tests {
             last_writing_page: if page.is_writing_tool() { page } else { super::Page::Transforms },
             history: Vec::new(),
             favorites: Vec::new(),
-            retained: Vec::new(),
-            retained_ids: Vec::new(),
             last_unsaved_dictation: None,
-            next_retained_id: 1,
-            workspace_retained: Vec::new(),
             dictate_ui: crate::ui::DictateUiState::default(),
             focused_draftr_field: super::FocusedDraftrField::None,
             show_how: false,
@@ -19723,7 +19555,6 @@ mod close_policy_tests {
             hwnd: 0,
             #[cfg(windows)]
             windows_icon: None,
-            tray: None,
             quitting: false,
             hide_test: None,
             show_mode_picker: false,
@@ -19749,14 +19580,14 @@ mod close_policy_tests {
             vec![crate::ui::UiAction::LabDraftChanged("Hello debounced draft".into())],
         );
         assert!(app.lab_draft_dirty.is_some());
-        assert_eq!(app.workspace.call("get_lab", &[]).unwrap()["text"], "");
+        assert_eq!(app.runtime.workspace.call("get_lab", &[]).unwrap()["text"], "");
         assert_eq!(app.lab_ui.saved_note, "Unsaved edits…");
 
         // Blur flushes draft to workspace and updates saved_note.
         app.handle_actions(&ctx, vec![crate::ui::UiAction::LabDraftBlurred]);
         assert!(app.lab_draft_dirty.is_none());
         assert_eq!(
-            app.workspace.call("get_lab", &[]).unwrap()["text"],
+            app.runtime.workspace.call("get_lab", &[]).unwrap()["text"],
             "Hello debounced draft"
         );
         assert_eq!(app.lab_ui.saved_note, "Saved locally");
@@ -19798,7 +19629,7 @@ mod close_policy_tests {
                 crate::ui::UiAction::LabDraftBlurred,
             ],
         );
-        let captured = (app.workspace.context(), app.draft_change_stamp);
+        let captured = (app.runtime.workspace.context(), app.draft_change_stamp);
 
         // User edits again after dictation started -> stamp mismatches.
         app.handle_actions(
@@ -19815,11 +19646,11 @@ mod close_policy_tests {
 
         assert_eq!(app.lab_ui.draft, "Base draft edited");
         assert!(app.lab_app_context.is_none());
-        assert_eq!(app.workspace_retained.len(), 1);
-        assert_eq!(app.workspace_retained[0].1, "Late dictation");
+        assert_eq!(app.runtime.workspace_retained.len(), 1);
+        assert_eq!(app.runtime.workspace_retained[0].1, "Late dictation");
 
         // Matching stamp accepts dictation and captures sanitized external app_label.
-        let matching = (app.workspace.context(), app.draft_change_stamp);
+        let matching = (app.runtime.workspace.context(), app.draft_change_stamp);
         app.core.emit(UiEvent::ToWorkspace {
             text: "Appended dictation".into(),
             draft: Some(matching),
@@ -19836,9 +19667,9 @@ mod close_policy_tests {
         let ro_path = test_profile("to-workspace-ro");
         std::fs::write(ro_path.join("workspace.json"), "{corrupt").unwrap();
         let mut ro_app = make_test_app(&ro_path);
-        assert!(ro_app.workspace.is_read_only());
+        assert!(ro_app.runtime.workspace.is_read_only());
         ro_app.lab_ui.draft = "Unsaved local editor text".into();
-        let ro_match = (ro_app.workspace.context(), ro_app.draft_change_stamp);
+        let ro_match = (ro_app.runtime.workspace.context(), ro_app.draft_change_stamp);
         ro_app.core.emit(UiEvent::ToWorkspace {
             text: "Dictation in read-only".into(),
             draft: Some(ro_match),
@@ -19847,8 +19678,8 @@ mod close_policy_tests {
         });
         ro_app.drain_events();
         assert_eq!(ro_app.lab_ui.draft, "Unsaved local editor text");
-        assert_eq!(ro_app.workspace_retained.len(), 1);
-        assert_eq!(ro_app.workspace_retained[0].1, "Dictation in read-only");
+        assert_eq!(ro_app.runtime.workspace_retained.len(), 1);
+        assert_eq!(ro_app.runtime.workspace_retained[0].1, "Dictation in read-only");
         remove_test_profile(&ro_path);
     }
 
@@ -19874,7 +19705,7 @@ mod close_policy_tests {
             crate::ui::UiAction::LabScoreDraft,
         ] {
             app.handle_actions(&ctx, vec![action]);
-            assert!(!app.workspace.busy(), "preview guard must clear active local job");
+            assert!(!app.runtime.workspace.busy(), "preview guard must clear active local job");
             assert!(app.lab_ui.busy_label.is_empty());
             assert_eq!(
                 app.lab_ui.error.as_deref(),
@@ -19907,7 +19738,7 @@ mod close_policy_tests {
         assert_eq!(app.lab_ui.annotation_draft, "Keep under 200 words.");
 
         // Create second revision and verify LabSelectRevision bumps draft_change_stamp & cancels active token.
-        assert!(app.workspace.accept_dictation("More text", app.workspace.context()));
+        assert!(app.runtime.workspace.accept_dictation("More text", app.runtime.workspace.context()));
         app.sync_lab_ui();
         assert_eq!(app.lab_ui.revisions.len(), 2);
 
@@ -19983,7 +19814,7 @@ mod close_policy_tests {
             ],
         );
         app.flush_lab_edits();
-        assert_eq!(app.workspace.call("get_lab", &[]).unwrap()["text"], "Saved base draft");
+        assert_eq!(app.runtime.workspace.call("get_lab", &[]).unwrap()["text"], "Saved base draft");
 
         // Oversized (> 1 MiB) draft edit fails `set_text`, sets error, and is preserved across flush + sync_lab_ui.
         let oversized_draft = "x".repeat(super::MAX_LAB_TEXT_BYTES + 1);
@@ -19994,7 +19825,7 @@ mod close_policy_tests {
         app.flush_lab_edits();
         app.sync_lab_ui();
         assert_eq!(app.lab_ui.draft, oversized_draft);
-        assert_eq!(app.workspace.call("get_lab", &[]).unwrap()["text"], "Saved base draft");
+        assert_eq!(app.runtime.workspace.call("get_lab", &[]).unwrap()["text"], "Saved base draft");
         assert_ne!(app.lab_ui.saved_note, "Saved locally");
         assert!(app.lab_ui.assessment_stale);
         assert!(
@@ -20087,7 +19918,7 @@ mod close_policy_tests {
         let ro_path = test_profile("stage-errors-ro");
         std::fs::write(ro_path.join("workspace.json"), "{corrupt").unwrap();
         let mut ro_app = make_test_app(&ro_path);
-        assert!(ro_app.workspace.is_read_only());
+        assert!(ro_app.runtime.workspace.is_read_only());
         ro_app.lab_ui.draft = "Unsaved local draft".into();
 
         let expected_ro = "Prompt Lab is read-only until draft recovery is resolved.";
@@ -20103,13 +19934,13 @@ mod close_policy_tests {
             ro_app.handle_actions(&ctx, vec![action]);
             assert_eq!(ro_app.lab_ui.error.as_deref(), Some(expected_ro));
         }
-        ro_app
+        ro_app.runtime
             .retained
             .push(("Recoverable prompt".into(), "test".into()));
         ro_app.lab_ui.error = None;
         ro_app.handle_actions(&ctx, vec![crate::ui::UiAction::LabLoadRetained(0)]);
         assert_eq!(
-            ro_app.retained.len(),
+            ro_app.runtime.retained.len(),
             1,
             "failed recovery load in read-only workspace must preserve retained item"
         );
@@ -20164,7 +19995,7 @@ mod close_policy_tests {
             ..Default::default()
         };
         let p = app.settings.theme.palette();
-        let update_status = app.updater.snapshot();
+        let update_status = app.runtime.updater.snapshot();
         let view = crate::ui::UiView {
             snap: &app.snap,
             levels: &app.levels,
@@ -20265,7 +20096,7 @@ mod close_policy_tests {
             |ctx| {
                 ctx.memory_mut(|m| m.request_focus(note_id));
                 let p = app.settings.theme.palette();
-                let update_status = app.updater.snapshot();
+                let update_status = app.runtime.updater.snapshot();
                 let view = crate::ui::UiView {
                     snap: &app.snap,
                     levels: &app.levels,
@@ -20303,7 +20134,7 @@ mod close_policy_tests {
             |ctx| {
                 app.shortcuts(ctx);
                 let p = app.settings.theme.palette();
-                let update_status = app.updater.snapshot();
+                let update_status = app.runtime.updater.snapshot();
                 let view = crate::ui::UiView {
                     snap: &app.snap,
                     levels: &app.levels,
@@ -20493,7 +20324,7 @@ mod close_policy_tests {
         let (tx_stale, rx_stale) = std::sync::mpsc::sync_channel(1);
         tx_stale.send(Some(proj_dir.join("src"))).unwrap();
         app.lab_folder_picker_rx =
-            Some((app.workspace.active_draft_id().wrapping_add(99), app.lab_ui.project_folder.clone(), rx_stale));
+            Some((app.runtime.workspace.active_draft_id().wrapping_add(99), app.lab_ui.project_folder.clone(), rx_stale));
         let mut stale_actions = Vec::new();
         app.poll_lab_folder_picker(&mut stale_actions);
         assert!(stale_actions.is_empty());
@@ -20901,7 +20732,7 @@ mod close_policy_tests {
 
         // Focused voice routing while in LabFloatingAnnotation / LabAnnotationNote preserves Prompt Lab draft & score.
         app.focused_draftr_field = super::FocusedDraftrField::LabFloatingAnnotation;
-        let matching = (app.workspace.context(), app.draft_change_stamp);
+        let matching = (app.runtime.workspace.context(), app.draft_change_stamp);
         app.core.emit(UiEvent::ToWorkspace {
             text: "Specify timeout".into(),
             draft: Some(matching),
@@ -20984,7 +20815,7 @@ mod close_policy_tests {
             "unfocused Page::Lab should route hotkey dictation straight into Draft"
         );
 
-        let matching = (app.workspace.context(), app.draft_change_stamp);
+        let matching = (app.runtime.workspace.context(), app.draft_change_stamp);
         app.core.emit(UiEvent::ToWorkspace {
             text: "Write a release checklist".into(),
             draft: Some(matching),
@@ -20996,9 +20827,9 @@ mod close_policy_tests {
 
         // Detaching a project folder cancels busy Step 2 job and retains its rewrite.
         let repo_dir = test_profile("unfocused-lab-repo");
-        assert!(app.workspace.call("set_project_folder", &[json!(repo_dir.to_string_lossy().to_string())]) == Some(json!(true)));
-        let ctx1 = app.workspace.context();
-        let req = app
+        assert!(app.runtime.workspace.call("set_project_folder", &[json!(repo_dir.to_string_lossy().to_string())]) == Some(json!(true)));
+        let ctx1 = app.runtime.workspace.context();
+        let req = app.runtime
             .workspace
             .begin_local(
                 "draft_pass",
@@ -21007,10 +20838,10 @@ mod close_policy_tests {
                 crate::storage::PromptTarget::Auto,
             )
             .unwrap();
-        assert!(app.workspace.finish_local(req.id, Ok("Step 1 finished".into()), "Writer").is_some());
+        assert!(app.runtime.workspace.finish_local(req.id, Ok("Step 1 finished".into()), "Writer").is_some());
         app.handle_actions(&ctx, vec![crate::ui::UiAction::LabSetProjectFolder(None)]);
         assert!(
-            app.workspace_retained
+            app.runtime.workspace_retained
                 .iter()
                 .any(|(_, txt, _)| txt == "Step 1 finished"),
             "detaching folder must retain Step 2 rewrite"
@@ -21117,7 +20948,7 @@ mod close_policy_tests {
                 |ctx| {
                     app.shortcuts(ctx);
                     let p = app.settings.theme.palette();
-                    let update_status = app.updater.snapshot();
+                    let update_status = app.runtime.updater.snapshot();
                     let view = crate::ui::UiView {
                         snap: &app.snap,
                         levels: &app.levels,
@@ -22251,7 +22082,7 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![crate::ui::UiAction::SendAudioImportToLab]);
         assert_eq!(app.lab_ui.draft, "Keep this draft");
         assert!(app.lab_ui.show_recovery);
-        let retained = app
+        let retained = app.runtime
             .workspace
             .call("get_retained", &[])
             .and_then(|v| v.as_array().cloned())
@@ -22708,7 +22539,7 @@ mod close_policy_tests {
 
         // Delivering an assistant reply must NEVER alter Prompt Lab or retained recovery.
         assert_eq!(app.lab_ui.draft, "Original Prompt Lab draft");
-        assert!(app.retained.is_empty());
+        assert!(app.runtime.retained.is_empty());
         assert_eq!(
             app.assistant_reply.as_ref().map(|r| r.answer.as_str()),
             Some("Port 8080 is already bound by another process.")
@@ -22731,21 +22562,21 @@ mod close_policy_tests {
         assert!(app.assistant_reply.is_none());
 
         // Lantern SendToLab/Dismiss on a Screen Assistant reply must never hijack unrelated `retained`.
-        app.retained.push(("Unrelated missed dictation".into(), "Missed target".into()));
+        app.runtime.retained.push(("Unrelated missed dictation".into(), "Missed target".into()));
         app.handle_lantern_action(
             crate::lantern::Action::SendToLab,
             1,
             Some("New assistant answer".into()),
         );
         assert_eq!(app.lab_ui.draft, "New assistant answer");
-        assert_eq!(app.retained.len(), 1);
-        assert_eq!(app.retained[0].0, "Unrelated missed dictation");
+        assert_eq!(app.runtime.retained.len(), 1);
+        assert_eq!(app.runtime.retained[0].0, "Unrelated missed dictation");
         app.handle_lantern_action(
             crate::lantern::Action::Dismiss,
             1,
             Some("New assistant answer".into()),
         );
-        assert_eq!(app.retained.len(), 1);
+        assert_eq!(app.runtime.retained.len(), 1);
 
         remove_test_profile(&path);
     }
@@ -24073,7 +23904,7 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::SendAudioImportToTransforms]);
         assert_eq!(app.page, Page::Transforms);
         assert_eq!(app.transforms_ui.input_text, "Imported standup notes.");
-        assert!(app.retained.iter().any(|(t, _)| t == "Old rewrite draft"));
+        assert!(app.runtime.retained.iter().any(|(t, _)| t == "Old rewrite draft"));
 
         app.handle_actions(&ctx, vec![UiAction::SaveAudioImportToScratchpad]);
         assert_eq!(app.page, Page::Scratchpad);
@@ -24171,7 +24002,7 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::SendRecentToWriting("Dictated note".into())]);
         assert_eq!(app.page, Page::Transforms);
         assert_eq!(app.transforms_ui.input_text, "Dictated note");
-        assert!(app.retained.iter().any(|(t, _)| t == "Existing rewrite"));
+        assert!(app.runtime.retained.iter().any(|(t, _)| t == "Existing rewrite"));
 
         app.settings.dictation_only = true;
         app.page = Page::Dictate;
@@ -24219,17 +24050,17 @@ mod close_policy_tests {
         enter(&mut app, "open writing finished line 1.");
         assert_eq!(app.transforms_ui.previous_draft, Some(id));
         assert!(egui::TextEdit::load_state(&ctx, editor_id).is_some());
-        assert_eq!(app.retained.len(), 1);
+        assert_eq!(app.runtime.retained.len(), 1);
         assert_eq!(app.page, super::Page::Transforms);
         assert_eq!(app.transforms_ui.input_text, "  Finished line 1.\n");
         app.transforms_ui.input_text.push_str(" Edited");
-        app.retained.push(("Unrelated".into(), "Other recovery".into()));
+        app.runtime.retained.push(("Unrelated".into(), "Other recovery".into()));
         enter(&mut app, "return previous draft");
         assert_eq!(app.transforms_ui.input_text, " Earlier draft\n");
         assert_eq!(app.history[0].raw, "raw 1");
         assert_eq!(app.history[0].text(), "  Finished line 1.\n");
-        assert!(app.retained.iter().any(|(s, _)| s == "  Finished line 1.\n Edited"));
-        assert!(app.retained.iter().any(|(s, _)| s == "Unrelated"));
+        assert!(app.runtime.retained.iter().any(|(s, _)| s == "  Finished line 1.\n Edited"));
+        assert!(app.runtime.retained.iter().any(|(s, _)| s == "Unrelated"));
         assert!(!app.transform_run.running);
         app.settings.dictation_only = true;
         assert!(app.build_palette_commands().iter().all(|(_, label, _)| {
@@ -24259,14 +24090,14 @@ mod close_policy_tests {
             UiAction::LabNewDraft,
             UiAction::LabDraftChanged("Active fixture".into()),
         ]);
-        assert!(app.workspace.retain("Recovered fixture", "Test fixture"));
+        assert!(app.runtime.workspace.retain("Recovered fixture", "Test fixture"));
         assert!(app.lab_draft_dirty.is_some());
         app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
         assert!(app.lab_draft_dirty.is_none(), "navigation flushes the existing pending Lab edit");
         app.sync_lab_ui();
         assert!(app.lab_ui.draft == "Active fixture");
         assert_eq!(app.lab_ui.archived.len(), 1);
-        assert_eq!(app.workspace_retained.len(), 1);
+        assert_eq!(app.runtime.workspace_retained.len(), 1);
         app.transforms_ui.input_text = "Session Rewrite fixture".into();
         app.transforms.add_custom("Fixture recipe", "Description", "Clarify this text").unwrap();
         app.dictionary.add_entry("sample typo", "sample term", false, crate::dictionary::DictSource::Manual).unwrap();
@@ -24320,7 +24151,7 @@ mod close_policy_tests {
             assert!(!out.platform_output.commands.iter().any(|command| {
                 matches!(command, OutputCommand::CopyText(_) | OutputCommand::CopyImage(_))
             }));
-            assert!(!app.workspace.busy());
+            assert!(!app.runtime.workspace.busy());
             assert!(app.active_lab_job.is_none());
             assert!(app.lab_test_dispatches.as_ref().unwrap().is_empty(), "passive navigation must not dispatch AI work");
             assert_eq!(app.core.transform_snapshot().version, 0);
@@ -24343,7 +24174,7 @@ mod close_policy_tests {
             "gaps": ["Add a verification step"]
         });
         app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Transforms)]);
-        assert!(app.workspace.busy(), "leaving Lab keeps its pending Check");
+        assert!(app.runtime.workspace.busy(), "leaving Lab keeps its pending Check");
         app.core.emit(UiEvent::LocalSuggestion {
             id, result: Ok(assessment.to_string()), model, draft_stamp: app.draft_change_stamp,
         });
@@ -24351,7 +24182,7 @@ mod close_policy_tests {
         assert_eq!(app.lab_ui.assessment.as_ref().and_then(|score| score.score), Some(8.0));
         assert!(app.lab_ui.draft == "Active fixture");
         assert_eq!(app.lab_ui.archived.len(), 1);
-        assert_eq!(app.workspace_retained.len(), 1);
+        assert_eq!(app.runtime.workspace_retained.len(), 1);
         for name in files.keys().filter(|name| *name != "workspace.json") {
             fs::remove_file(path.join(name)).unwrap();
         }
@@ -24436,7 +24267,7 @@ mod close_policy_tests {
         });
         app.drain_events();
         assert!(app.lab_ui.draft == "Lab draft");
-        assert!(app.retained.iter().any(|(text, _)| text == "Late capture"));
+        assert!(app.runtime.retained.iter().any(|(text, _)| text == "Late capture"));
         assert!(!app.transforms_ui.input_text.contains("Late capture"));
         remove_test_profile(&path);
     }
@@ -24654,8 +24485,8 @@ mod close_policy_tests {
             assert_ne!(old_id, id);
             app.handle_actions(&ctx, vec![UiAction::ReturnToDraft(old_id)]);
             assert_eq!(app.transforms_ui.input_text, "First draft");
-            assert_eq!(app.retained.last().unwrap().0, "Another line");
-            let _ = app.remove_retained_at(app.retained.len() - 1);
+            assert_eq!(app.runtime.retained.last().unwrap().0, "Another line");
+            let _ = app.remove_retained_at(app.runtime.retained.len() - 1);
             assert!(app.transforms_ui.previous_draft.is_none());
         }
         remove_test_profile(&path);
@@ -25125,7 +24956,7 @@ mod close_policy_tests {
         app.transforms_ui.begin_edit_recipe(&recipe_clone);
         assert!(app.route_focused_in_app_dictation("Should go to retained."));
         assert!(!app.transforms_ui.custom_prompt.contains("Should go to retained."));
-        assert!(app.retained.iter().any(|(text, _)| text == "Should go to retained."));
+        assert!(app.runtime.retained.iter().any(|(text, _)| text == "Should go to retained."));
 
         // Open popups keep Esc when recipe form is open.
         let popup_id = egui::Id::new("preview-manage-recipe-popup");
@@ -26355,7 +26186,7 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::TourLoadLabSample]);
         assert_eq!(app.lab_ui.draft, crate::ui::dictate_lab::LAB_SAMPLE_PROMPT);
         assert_eq!(
-            app.workspace.call("get_lab", &[]).unwrap()["text"],
+            app.runtime.workspace.call("get_lab", &[]).unwrap()["text"],
             crate::ui::dictate_lab::LAB_SAMPLE_PROMPT
         );
         assert!(app.tour_state.active);
@@ -27133,7 +26964,7 @@ mod close_policy_tests {
         app.settings.layout = crate::theme::LayoutId::Compact;
         app.tour_state.skip();
         for t in ["Hidden oldest", "Other one", "Other two", "Latest"] {
-            app.retained.push((t.to_owned(), String::new()));
+            app.runtime.retained.push((t.to_owned(), String::new()));
         }
         let ctx = egui::Context::default();
         super::install_fonts(&ctx);
@@ -27169,17 +27000,17 @@ mod close_policy_tests {
         click(&mut app, "Review all");
         click(&mut app, "#1 · Temporary");
         click(&mut app, "Remove selected (1)…");
-        app.retained.push(("Later".into(), "Missed".into()));
+        app.runtime.retained.push(("Later".into(), "Missed".into()));
         let confirm = frame(&mut app, vec![]);
         assert!(confirm.iter().any(|(s, _)| s == "Hidden oldest"));
         assert!(!confirm.iter().any(|(s, _)| s == "Later" || s == "Other one"));
         click(&mut app, "Keep items");
-        assert_eq!(app.retained.len(), 5);
+        assert_eq!(app.runtime.retained.len(), 5);
         click(&mut app, "Remove selected (1)…");
         click(&mut app, "Remove selected");
-        assert_eq!(app.retained.len(), 4);
-        assert_eq!(app.retained[0].0, "Other one");
-        assert_eq!(app.retained[3].0, "Later");
+        assert_eq!(app.runtime.retained.len(), 4);
+        assert_eq!(app.runtime.retained[0].0, "Other one");
+        assert_eq!(app.runtime.retained[3].0, "Later");
         remove_test_profile(&path);
     }
 
@@ -27190,15 +27021,15 @@ mod close_policy_tests {
         app.settings.dictation_only = false;
         assert!(app.save_lab_text("Prior draft"));
         app.sync_lab_ui();
-        app.retained.push(("x".repeat(super::MAX_LAB_TEXT_BYTES + 1), "Missed".into()));
+        app.runtime.retained.push(("x".repeat(super::MAX_LAB_TEXT_BYTES + 1), "Missed".into()));
         let id = app.recovery_stack_items()[0].id;
         app.move_kept(id);
         assert_eq!(app.lab_ui.draft, "Prior draft");
-        assert_eq!(app.retained.len(), 1);
+        assert_eq!(app.runtime.retained.len(), 1);
         assert_eq!(make_test_app(&path).lab_ui.draft, "Prior draft");
-        app.retained[0].0 = "New text".into();
+        app.runtime.retained[0].0 = "New text".into();
         app.move_kept(id);
-        assert!(app.retained.is_empty());
+        assert!(app.runtime.retained.is_empty());
         assert!(app.lab_ui.archived.iter().any(|d| d.text == "Prior draft"));
         assert_eq!(app.lab_ui.draft, "New text");
         let reopened = make_test_app(&path);
@@ -27221,7 +27052,7 @@ mod close_policy_tests {
         assert_eq!(app.page, super::Page::Dictate);
         assert!(app.dictate_ui.kept.scroll_to_review);
         assert!(!app.dictate_ui.kept.open);
-        assert_eq!(app.retained.len(), 1);
+        assert_eq!(app.runtime.retained.len(), 1);
         app.core.emit(UiEvent::History(crate::storage::HistoryEntry {
             raw: "Unrelated import".into(), kind: "file_import".into(), ..Default::default()
         }));
@@ -27256,7 +27087,7 @@ mod close_policy_tests {
             app.settings_ui.confirm_clear_drafts = true;
             app.core.emit(UiEvent::ToWorkspace {
                 text: "Just arrived".into(),
-                draft: Some((app.workspace.context(), app.draft_change_stamp)),
+                draft: Some((app.runtime.workspace.context(), app.draft_change_stamp)),
                 app_label: None,
                 target_is_ours: false,
             });
@@ -27276,12 +27107,12 @@ mod close_policy_tests {
         let path = test_profile("busy-clear");
         let mut app = make_test_app(&path);
         let ctx = eframe::egui::Context::default();
-        app.retained.push(("Temporary".into(), "Missed".into()));
+        app.runtime.retained.push(("Temporary".into(), "Missed".into()));
         for phase in [crate::engine::Phase::Recording, crate::engine::Phase::Working, crate::engine::Phase::Idle] {
             app.core.shared.lock().unwrap().phase = phase;
             app.core.draft_delivery_pending.store(phase == crate::engine::Phase::Idle, std::sync::atomic::Ordering::Release);
             app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
-            assert_eq!(app.retained.len(), 1);
+            assert_eq!(app.runtime.retained.len(), 1);
         }
         app.core.draft_delivery_pending.store(false, std::sync::atomic::Ordering::Release);
         app.core.emit(UiEvent::Retained {
@@ -27289,7 +27120,7 @@ mod close_policy_tests {
             kind: crate::engine::RetainedKind::HistorySaveFailed,
         });
         app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
-        assert_eq!(app.retained.len(), 2);
+        assert_eq!(app.runtime.retained.len(), 2);
         remove_test_profile(&path);
     }
 
@@ -27298,11 +27129,11 @@ mod close_policy_tests {
         let path = test_profile("failed-clear");
         let mut app = make_test_app(&path);
         let ctx = eframe::egui::Context::default();
-        assert!(app.workspace.retain("Saved", "Unapplied"));
+        assert!(app.runtime.workspace.retain("Saved", "Unapplied"));
         app.sync_lab_ui();
-        app.retained.push(("Only copy".into(), "History failed".into()));
-        app.sync_retained_ids();
-        let id = app.retained_ids[0];
+        app.runtime.retained.push(("Only copy".into(), "History failed".into()));
+        app.runtime.sync_retained_ids();
+        let id = app.runtime.retained_ids[0];
         app.dictate_ui.kept.selected.push(id);
         app.lab_ui.draft = "Unsaved edit".into();
         let editor_ids = [
@@ -27323,10 +27154,10 @@ mod close_policy_tests {
         std::fs::rename(&file, &backup).unwrap();
         std::fs::create_dir(&file).unwrap();
         app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
-        assert_eq!(app.retained_ids, [id]);
-        assert_eq!(app.retained[0].0, "Only copy");
+        assert_eq!(app.runtime.retained_ids, [id]);
+        assert_eq!(app.runtime.retained[0].0, "Only copy");
         assert!(app.dictate_ui.kept.selected.contains(&id));
-        assert_eq!(app.workspace_retained.len(), 1);
+        assert_eq!(app.runtime.workspace_retained.len(), 1);
         assert_eq!(app.draft_change_stamp, stamp);
         assert_eq!(app.lab_ui.draft, "Unsaved edit");
         for id in editor_ids {
@@ -27335,25 +27166,44 @@ mod close_policy_tests {
         std::fs::remove_dir(&file).unwrap();
         std::fs::rename(backup, file).unwrap();
         app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
-        assert!(app.retained.is_empty() && app.retained_ids.is_empty());
-        assert!(app.workspace_retained.is_empty() && app.dictate_ui.kept.selected.is_empty());
+        assert!(app.runtime.retained.is_empty() && app.runtime.retained_ids.is_empty());
+        assert!(app.runtime.workspace_retained.is_empty() && app.dictate_ui.kept.selected.is_empty());
         for id in editor_ids {
             assert!(eframe::egui::text_edit::TextEditState::load(&ctx, id).is_none(), "Undo can restore a deleted draft");
         }
         let mut reopened = make_test_app(&path);
         reopened.sync_lab_ui();
-        assert!(reopened.workspace_retained.is_empty());
+        assert!(reopened.runtime.workspace_retained.is_empty());
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn runtime_recovery_removal_keeps_sibling_ids_and_clears_previous_draft() {
+        let path = test_profile("runtime-recovery");
+        let mut app = make_test_app(&path);
+        for text in ["first", "second", "third"] {
+            app.runtime.retained.push((text.into(), "missed".into()));
+        }
+        let items = app.recovery_stack_items();
+        let [third, second, first] = [items[0].id, items[1].id, items[2].id];
+        app.transforms_ui.previous_draft = Some(second);
+        assert_eq!(app.recovery_stack_items().len(), 2);
+        assert!(app.remove_kept(&[second]));
+        assert_eq!(app.transforms_ui.previous_draft, None);
+        assert_eq!(app.runtime.resolve_recovery_stack_id(first).unwrap().1, "first");
+        assert_eq!(app.runtime.resolve_recovery_stack_id(third).unwrap().1, "third");
+        assert!(app.runtime.resolve_recovery_stack_id(second).is_none());
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     #[test]
     fn kept_mixed_selection_is_atomic_and_persists_only_the_requested_removal() {
         let path = test_profile("kept-mixed");
         let mut app = make_test_app(&path);
-        assert!(app.workspace.retain("Saved one", "Unapplied"));
-        assert!(app.workspace.retain("Saved two", "Unapplied"));
+        assert!(app.runtime.workspace.retain("Saved one", "Unapplied"));
+        assert!(app.runtime.workspace.retain("Saved two", "Unapplied"));
         app.sync_lab_ui();
-        app.retained.push(("Temporary".into(), "Missed".into()));
+        app.runtime.retained.push(("Temporary".into(), "Missed".into()));
         let items = app.recovery_stack_items();
         let ids = [items[0].id, items[1].id];
         let file = path.join("workspace.json");
@@ -27361,16 +27211,16 @@ mod close_policy_tests {
         std::fs::rename(&file, &backup).unwrap();
         std::fs::create_dir(&file).unwrap();
         assert!(!app.remove_kept(&ids));
-        assert_eq!(app.retained.len(), 1);
-        assert_eq!(app.workspace_retained.len(), 2);
+        assert_eq!(app.runtime.retained.len(), 1);
+        assert_eq!(app.runtime.workspace_retained.len(), 2);
         std::fs::remove_dir(&file).unwrap();
         std::fs::rename(backup, file).unwrap();
         assert!(app.remove_kept(&ids));
-        assert!(app.retained.is_empty());
+        assert!(app.runtime.retained.is_empty());
         let mut reopened = make_test_app(&path);
         reopened.sync_lab_ui();
-        assert_eq!(reopened.workspace_retained.len(), 1);
-        assert_eq!(reopened.workspace_retained[0].1, "Saved one");
+        assert_eq!(reopened.runtime.workspace_retained.len(), 1);
+        assert_eq!(reopened.runtime.workspace_retained[0].1, "Saved one");
         remove_test_profile(&path);
     }
 
@@ -27381,9 +27231,9 @@ mod close_policy_tests {
         let mut app = make_test_app(&path);
         assert!(app.preview());
         for text in ["Same", "Same", "Third"] {
-            app.retained.push((text.into(), "Missed".into()));
+            app.runtime.retained.push((text.into(), "Missed".into()));
         }
-        app.workspace_retained.push((1, "Fourth".into(), "Lab".into()));
+        app.runtime.workspace_retained.push((1, "Fourth".into(), "Lab".into()));
         let items = app.recovery_stack_items();
         let chosen = vec![items[2].id, items[0].id];
         app.handle_recovery_stack_action(RecoveryAction::Review);
@@ -27391,21 +27241,21 @@ mod close_policy_tests {
         app.handle_recovery_stack_action(RecoveryAction::ResolveClipboard);
         assert!(!app.dictate_ui.kept.open);
         app.handle_recovery_stack_action(RecoveryAction::Copy(chosen[0]));
-        assert_eq!(app.retained.len(), 3);
+        assert_eq!(app.runtime.retained.len(), 3);
         app.handle_recovery_stack_action(RecoveryAction::Dismiss(chosen[0]));
         assert_eq!(app.dictate_ui.kept.selected, vec![chosen[0]]);
         assert!(app.dictate_ui.kept.confirm);
-        assert_eq!(app.retained.len(), 3);
-        app.retained.push(("Late".into(), "Missed".into()));
+        assert_eq!(app.runtime.retained.len(), 3);
+        app.runtime.retained.push(("Late".into(), "Missed".into()));
         assert!(!app.remove_kept(&[chosen[0], 999]));
         assert!(!app.remove_kept(&[chosen[0], chosen[0]]));
-        assert!(!app.remove_kept(&[chosen[0], super::DraftrApp::WORKSPACE_STACK_ID_BIT | 1]));
-        assert_eq!(app.retained.len(), 4);
+        assert!(!app.remove_kept(&[chosen[0], super::DraftrRuntime::WORKSPACE_STACK_ID_BIT | 1]));
+        assert_eq!(app.runtime.retained.len(), 4);
         assert!(app.remove_kept(&chosen));
-        assert_eq!(app.retained.len(), 2);
-        assert_eq!(app.retained_ids[0], items[1].id);
-        assert_eq!(app.retained[1].0, "Late");
-        assert_eq!(app.workspace_retained.len(), 1);
+        assert_eq!(app.runtime.retained.len(), 2);
+        assert_eq!(app.runtime.retained_ids[0], items[1].id);
+        assert_eq!(app.runtime.retained[1].0, "Late");
+        assert_eq!(app.runtime.workspace_retained.len(), 1);
         remove_test_profile(&path);
     }
 
@@ -27415,18 +27265,18 @@ mod close_policy_tests {
         let mut app = make_test_app(&path);
 
         // App & workspace retained IDs never collide, newest-first up to 3 items.
-        app.retained.push(("App text one".into(), "Missed paste".into()));
-        app.retained.push(("App text two".into(), String::new()));
-        app.workspace_retained.push((1, "Workspace text".into(), "Lab recovery".into()));
+        app.runtime.retained.push(("App text one".into(), "Missed paste".into()));
+        app.runtime.retained.push(("App text two".into(), String::new()));
+        app.runtime.workspace_retained.push((1, "Workspace text".into(), "Lab recovery".into()));
         let items = app.recovery_stack_items();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].text, "App text two");
         assert_eq!(items[1].text, "App text one");
         assert_eq!(items[2].text, "Workspace text");
         assert_ne!(items[0].id, items[2].id);
-        assert_eq!(items[2].id, super::DraftrApp::WORKSPACE_STACK_ID_BIT | 1);
+        assert_eq!(items[2].id, super::DraftrRuntime::WORKSPACE_STACK_ID_BIT | 1);
         assert!(matches!(
-            app.resolve_recovery_stack_id(items[2].id),
+            app.runtime.resolve_recovery_stack_id(items[2].id),
             Some((super::RetainedSource::Workspace(1), ref t)) if t == "Workspace text"
         ));
 
@@ -27437,8 +27287,8 @@ mod close_policy_tests {
         ));
         app.hide_lantern_reply_without_deleting_retained();
         assert!(app.core.shared.lock().unwrap().outcome.is_none());
-        assert_eq!(app.retained.len(), 2);
-        assert_eq!(app.workspace_retained.len(), 1);
+        assert_eq!(app.runtime.retained.len(), 2);
+        assert_eq!(app.runtime.workspace_retained.len(), 1);
 
         // Hotkey labels route through winput::hotkey_label for mouse, controller, and chords.
         assert_eq!(super::format_hotkey_label("mouse_back"), "Mouse Back");
@@ -28720,7 +28570,7 @@ mod close_policy_tests {
         app.focused_draftr_field = super::FocusedDraftrField::None;
         assert!(app.route_focused_in_app_dictation("No bound note"));
         assert!(app.scratchpad.get(selected).unwrap().body.is_empty());
-        assert!(app.retained.iter().any(|(text, _)| text == "No bound note"));
+        assert!(app.runtime.retained.iter().any(|(text, _)| text == "No bound note"));
         remove_test_profile(&path);
     }
 
@@ -28757,7 +28607,7 @@ mod close_policy_tests {
             app.drain_events();
             assert!(app.scratchpad.get(second).unwrap().body.is_empty());
             if delete {
-                assert!(app.retained.iter().any(|(s, _)| s == "For the original note"));
+                assert!(app.runtime.retained.iter().any(|(s, _)| s == "For the original note"));
             } else {
                 assert_eq!(app.scratchpad.get(first).unwrap().body, "For the original note");
             }
@@ -28798,7 +28648,7 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![crate::ui::UiAction::ScratchpadDelete(note1)]);
         assert!(app.route_focused_in_app_dictation("Never drop this dictation"));
         assert!(
-            app.retained.iter().any(|(t, _)| t == "Never drop this dictation"),
+            app.runtime.retained.iter().any(|(t, _)| t == "Never drop this dictation"),
             "deleted bound note dictation must be recovered in retained"
         );
 
@@ -28808,7 +28658,7 @@ mod close_policy_tests {
         app.focused_draftr_field = super::FocusedDraftrField::ScratchpadEditor(Some(note2));
         assert!(app.route_focused_in_app_dictation("Overflow snippet"));
         assert!(
-            app.retained.iter().any(|(t, _)| t == "Overflow snippet"),
+            app.runtime.retained.iter().any(|(t, _)| t == "Overflow snippet"),
             "over-cap body dictation must recover to retained"
         );
 
@@ -28862,7 +28712,7 @@ mod close_policy_tests {
         app.tasks_ui.editing_task_id = None;
         app.tasks_ui.edit_session = 8;
         assert!(app.route_focused_in_app_dictation("Late inline words"));
-        assert!(app.retained.iter().any(|(t, _)| t == "Late inline words"));
+        assert!(app.runtime.retained.iter().any(|(t, _)| t == "Late inline words"));
 
         remove_test_profile(&path);
     }
@@ -29392,15 +29242,15 @@ mod close_policy_tests {
         let path = test_profile("f12_s1_clear_and_debounce");
         let mut app = make_test_app(&path);
         let ctx = eframe::egui::Context::default();
-        app.retained.push(("draft".into(), "kept text".into()));
-        app.retained_ids.push(42);
+        app.runtime.retained.push(("draft".into(), "kept text".into()));
+        app.runtime.retained_ids.push(42);
         app.lab_ui.last_undo = Some(crate::ui::LabUndoRecord::DismissedAppRetained {
             text: "lost".into(),
             reason: "missed".into(),
         });
         app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearDrafts]);
-        assert!(app.retained.is_empty());
-        assert!(app.retained_ids.is_empty());
+        assert!(app.runtime.retained.is_empty());
+        assert!(app.runtime.retained_ids.is_empty());
         assert!(app.lab_ui.last_undo.is_none());
 
         let prev_oa = app.settings.openai_model.clone();
@@ -29441,7 +29291,7 @@ mod close_policy_tests {
         let ctx = eframe::egui::Context::default();
 
         // 1. Active benchmark blocks backend/model switches and Tone Comparison.
-        app.benchmarker.set_active_for_test(true);
+        app.runtime.benchmarker.set_active_for_test(true);
         let orig_backend = app.settings.local_ai_backend;
         let next_backend = if orig_backend == crate::storage::LocalAiBackend::Ollama {
             crate::storage::LocalAiBackend::BuiltIn
@@ -29466,10 +29316,10 @@ mod close_policy_tests {
         // 2. UnloadLocalAiNow cancels the active benchmark first.
         app.handle_actions(&ctx, vec![crate::ui::UiAction::UnloadLocalAiNow]);
         assert!(
-            app.benchmarker.is_canceled_for_test(),
+            app.runtime.benchmarker.is_canceled_for_test(),
             "UnloadLocalAiNow must cancel active benchmark first"
         );
-        app.benchmarker.set_active_for_test(false);
+        app.runtime.benchmarker.set_active_for_test(false);
 
         // 3. MicQuiz closes & stops sampling via real sync_mic_quiz when meeting/recording starts.
         app.mic_quiz.open = true;
@@ -30615,7 +30465,7 @@ mod close_policy_tests {
         assert_eq!(app.transforms_ui.previous_draft, Some(prev_id));
         app.transforms_ui.input_text = "Move the review to Friday. Edited copy.".into();
 
-        app.retained.push(("Missed Notepad sentence".into(), "Could not paste into Notepad.".into()));
+        app.runtime.retained.push(("Missed Notepad sentence".into(), "Could not paste into Notepad.".into()));
         let stack = app.recovery_stack_items();
         assert_eq!(stack.len(), 1, "Displaced Rewrite draft must not crowd floating Lantern missed-delivery stack");
         assert_eq!(stack[0].text, "Missed Notepad sentence");
@@ -31413,9 +31263,9 @@ mod close_policy_tests {
         assert_eq!(app.help_ui.feedback_draft, "Love how fast dictation feels.");
 
         app.page = Page::Dictate;
-        let retained_before = app.retained.len();
+        let retained_before = app.runtime.retained.len();
         assert!(app.route_focused_in_app_dictation("Late words after leaving Help."));
-        assert_eq!(app.retained.len(), retained_before + 1);
+        assert_eq!(app.runtime.retained.len(), retained_before + 1);
         assert_eq!(app.help_ui.feedback_draft, "Love how fast dictation feels.");
 
         // 3. Cancel and error preserve draft + contact; Ok clears draft + contact; stale gen is ignored.

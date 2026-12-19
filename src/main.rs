@@ -48,6 +48,7 @@ mod project_context;
 #[cfg(target_os = "macos")]
 mod qwen3_asr;
 mod release_notes;
+mod runtime;
 mod scratchpad;
 mod screen_capture;
 mod settings_bridge;
