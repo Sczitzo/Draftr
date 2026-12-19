@@ -252,7 +252,7 @@ Every release bundles a silent local **MCP** (*Model Context Protocol*, the loca
 | *"Pull my Scratchpad notes or recent voice dictations about the release."* | `scratchpad` / `search_dictations` / `get_last_dictation` | `notes list` / `dictations search` / `dictations last` |
 | *"Show my weekly dictation stats or sync team dictionary terms."* | `get_insights` / `manage_personalization` | `insights` / `dict list` / `snippets list` / `transforms list` |
 
-Meeting-task changes wait in Draftr until you choose **Review request**. Confirm the exact meeting and task, then choose **Apply: mark Done** or **Apply: mark Open**. **Cancel** (or **Esc**) dismisses the dialog without deciding; **Reject** declines the request. Neither changes the saved task.
+With **Allow MCP/CLI writes** enabled in Settings → Integrations, meeting-task changes wait in Draftr until you choose **Review request**. Confirm the exact meeting and task, then choose **Apply: mark Done** or **Apply: mark Open**. **Cancel** (or **Esc**) dismisses the dialog without deciding; **Reject** declines the request. Neither changes the saved task.
 
 **Practical boundaries:**
 - **Saved meetings & GPU-safe excerpts:** A call becomes queryable as soon as you finish and save the meeting (`meetings.json`). `draftr-cli.exe` always runs in instant offline keyword/Tier-0 mode, and while Draftr is open or minimized to the tray reserving Built-in GPU VRAM, `Draftr.exe mcp` never spawns a second Built-in GPU model — using local Ollama if running, or instant `0 MB` offline `[MM:SS]` keyword excerpts and Tier-0 formatting.

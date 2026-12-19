@@ -11081,8 +11081,20 @@ impl DraftrApp {
         }
     }
 
+    fn meeting_approval_available(&self) -> bool {
+        !self.preview()
+            && !self.report_modal.open
+            && !self.hotkey_modal.open
+            && !self.tour_state.active
+            && !self.show_mode_picker
+            && !self.show_whats_new
+            && !self.mic_quiz.open
+            && self.scratchpad_transform.is_none()
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.hotkey_modal.open
+        if (self.meeting_approval.is_reviewing() && self.meeting_approval_available())
+            || self.hotkey_modal.open
             || self.report_modal.open
             || self.show_mode_picker
             || self.show_whats_new
@@ -15334,7 +15346,7 @@ impl DraftrApp {
             ui::dictate_lab::render_mic_quiz_modal(ctx, p, &view, actions);
         }
 
-        if !self.preview() && !self.report_modal.open && !self.hotkey_modal.open && !self.tour_state.active {
+        if self.meeting_approval_available() {
             let profile = storage::data_dir();
             if let Some(result) = self.meeting_approval.render_dialog(ctx, p, &profile, self.settings.mcp_allow_writes) {
                 match result {

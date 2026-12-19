@@ -468,6 +468,10 @@ mod tests {
             json!(["add", "toggle", "set_done", "set_open"])
         );
 
+        let disabled = request("set_done");
+        assert_eq!(disabled["result"]["isError"], true);
+        assert!(crate::automation::pending_meeting_task_proposal(&dir).unwrap().is_none());
+        std::fs::write(dir.join("settings.json"), br#"{"mcp_allow_writes":true}"#).unwrap();
         let proposed = request("set_done");
         assert_eq!(proposed["result"]["isError"], false);
         let content: Value = serde_json::from_str(

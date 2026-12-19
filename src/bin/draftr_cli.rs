@@ -1411,6 +1411,10 @@ mod cli_tests {
             "--data-dir", profile.as_ref(), "--allow-writes",
             "tasks", action, "meeting:7:0",
         ]));
+        let (code, _, _) = run("set_done");
+        assert_ne!(code, 0, "CLI override must not queue a meeting request while writes are off");
+        assert!(automation::pending_meeting_task_proposal(&dir).unwrap().is_none());
+        std::fs::write(dir.join("settings.json"), br#"{"mcp_allow_writes":true}"#).unwrap();
         let (code, out, err) = run("set_done");
         assert_eq!(code, 0, "{err}");
         assert!(out.contains("No task changed"));

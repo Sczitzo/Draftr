@@ -35,6 +35,10 @@ pub(crate) struct MeetingApprovalUi {
 }
 
 impl MeetingApprovalUi {
+    pub(crate) fn is_reviewing(&self) -> bool {
+        self.reviewing.is_some()
+    }
+
     fn refresh(&mut self, dir: &Path) {
         match pending_meeting_task_proposal(dir) {
             Ok(pending) => {
@@ -170,6 +174,9 @@ impl MeetingApprovalUi {
                 }).inner
             });
 
+        if !result.is_top_modal {
+            return None;
+        }
         if result.should_close() || result.inner == Some(ReviewAction::Cancel) {
             self.reviewing = None;
             None
@@ -267,6 +274,39 @@ mod tests {
             let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
             (text.galley.text() == name && shape.clip_rect.contains_rect(rect)).then(|| rect.center())
         });
+        // Exercise the actual dialog renderer in every installed palette,
+        // including legacy saved palettes, at the supported compact and desk sizes.
+        for theme in crate::theme::ThemeId::ALL {
+            let palette = theme.palette();
+            for (w, h) in [(480.0, 760.0), (920.0, 720.0)] {
+                let theme_ctx = egui::Context::default();
+                crate::app::install_fonts(&theme_ctx);
+                crate::theme::apply(&theme_ctx, &palette, 1.0);
+                let mut state = MeetingApprovalUi {
+                    pending: ui.pending.clone(),
+                    ..Default::default()
+                };
+                state.open_review();
+                let render = |state: &mut MeetingApprovalUi| theme_ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO, egui::vec2(w, h),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        state.render_notice(ctx, &palette);
+                        assert!(state.render_dialog(ctx, &palette, &fixture, true).is_none());
+                    },
+                );
+                let _ = render(&mut state);
+                let snapshot = render(&mut state);
+                for label in ["Review meeting task change", "Reject", "Cancel", "Apply: mark Done"] {
+                    assert!(find_text(&snapshot, label).is_some(),
+                        "{label} missing or clipped in {} at {w}x{h}", theme.label());
+                }
+            }
+        }
         let click = |state: &mut MeetingApprovalUi, name: &str| {
             let _ = frame(state, vec![]);
             let out = frame(state, vec![]);
@@ -289,6 +329,13 @@ mod tests {
         assert!(find_text(&after_review, "Cancel").is_some());
         click(&mut ui, "Cancel");
         assert!(ui.reviewing.is_none() && ui.pending.is_some(), "Cancel dismisses; it does not decide");
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        click(&mut ui, "Review request");
+        let _ = frame(&mut ui, vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!ui.is_reviewing() && ui.pending.is_some(), "Esc dismisses without deciding");
         assert_eq!(std::fs::read(&path).unwrap(), raw);
         click(&mut ui, "Review request");
         click(&mut ui, "Reject");

@@ -108,6 +108,9 @@ fn snapshot(dir: &Path, id: u64, item_idx: usize) -> Result<Snapshot, String> {
     if matching.next().is_some() {
         return Err("Saved meeting is ambiguous.".into());
     }
+    if index >= crate::meeting::MAX_MEETINGS {
+        return Err("This meeting is outside the saved list available in Draftr.".into());
+    }
     let meeting: MeetingNote = serde_json::from_value(record.clone())
         .map_err(|_| "Saved meeting record is invalid.".to_owned())?;
     let task = meeting
@@ -186,6 +189,13 @@ pub(super) fn propose(
         ));
     }
     let dir = &ctx.data_dir;
+    // Called under DataWriteLock. Unlike ordinary CLI writes, proposals also
+    // require durable opt-in so a disabled integration cannot queue a new review.
+    if !load_settings_in(dir)?.mcp_allow_writes {
+        return Err(ToolError::Execution(
+            "Meeting task requests are off. Enable Allow MCP/CLI writes in Draftr Settings -> Integrations.".into(),
+        ));
+    }
     if read_pending(dir, true).map_err(ToolError::Execution)?.is_some() {
         return Err(ToolError::Execution(
             "Review or reject the pending meeting task change in Draftr first.".into(),
