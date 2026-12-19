@@ -298,6 +298,29 @@ impl Tray {
         })
     }
 
+    /// Reuse native tray commands, including the clipboard recovery checks.
+    #[cfg(windows)]
+    pub fn show_quick_menu(&self, hwnd: isize) {
+        use tray_icon::menu::ContextMenu;
+        if hwnd == 0 {
+            return;
+        }
+        let menu = Menu::new();
+        for entry in build_menu_spec(
+            &[], self.has_last_dictation, false, false, self.quiet_mode,
+            false, false, self.dictation_only,
+        ) {
+            if let TrayMenuEntry::Item(item) = entry {
+                if matches!(item.id.as_deref(), Some("open" | "lab" | "copy_last" | "toggle_quiet" | "settings")) {
+                    let _ = menu.append(&make_muda_item(item));
+                }
+            }
+        }
+        // SAFETY: drain_events runs on the owner thread of the live root HWND.
+        // None requests the cursor position. Escape dismisses without an action.
+        unsafe { menu.show_context_menu_for_hwnd(hwnd, None) };
+    }
+
     pub fn poll(&self) -> Vec<TrayAction> {
         self.rx.try_iter().collect()
     }

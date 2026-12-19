@@ -46,6 +46,19 @@ const RECEIPT_TIMEOUT: Duration = Duration::from_millis(1000);
 const PRE_RENDERED_PASTE_SETTLE: Duration = Duration::from_millis(450);
 const NULL_READER_SETTLE: Duration = Duration::from_millis(25);
 const MULTI_FORMAT_SETTLE: Duration = Duration::from_millis(45);
+
+fn receipt_settle(top: &str, html: bool) -> Duration {
+    // Chromium can fire paste before the renderer fetches the text. Keep
+    // formats available through that second read. Never resend the shortcut.
+    if top.starts_with("Chrome_WidgetWin_") {
+        Duration::from_millis(120)
+    } else if html {
+        MULTI_FORMAT_SETTLE
+    } else {
+        Duration::ZERO
+    }
+}
+
 const CP_ACP: u32 = 0;
 const CP_OEMCP: u32 = 1;
 
@@ -727,6 +740,27 @@ fn ensure_owner() -> Option<HWND> {
     OWNER_HWND.store(hwnd, std::sync::atomic::Ordering::Release);
     *guard = Some(OwnerState { hwnd, thread: Some(thread) });
     Some(hwnd as HWND)
+}
+
+// Retry only acquisition, before touching clipboard data or sending any keys.
+// Fast readers typically release quickly. Bound longer contention to 246 ms
+// of scheduled sleeps and stop on a changed destination or held modifier.
+fn acquire_for_paste<T>(
+    mut open: impl FnMut() -> Option<T>,
+    mut ready: impl FnMut() -> Result<(), DeliveryError>,
+    mut wait: impl FnMut(u64),
+) -> Result<Option<T>, DeliveryError> {
+    if let Some(clip) = open() {
+        return Ok(Some(clip));
+    }
+    for delay in [2, 4, 8, 12, 16, 24, 30, 30, 30, 30, 30, 30] {
+        wait(delay);
+        ready()?;
+        if let Some(clip) = open() {
+            return Ok(Some(clip));
+        }
+    }
+    Ok(None)
 }
 
 struct OpenClip;
@@ -1630,7 +1664,15 @@ fn deliver_with_html(
 
     // Phase 1: snapshot existing clipboard and publish delayed text formats + privacy markers.
     let (phase1, had_carried) = {
-        let Some(clip) = OpenClip::acquire(owner) else {
+        let acquired = acquire_for_paste(
+            || (unsafe { OpenClipboard(owner) } != 0).then(|| OpenClip),
+            &ready,
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
+        ).inspect_err(|_| {
+            telemetry.failure_code = "target_not_ready";
+            record_paste_telemetry(telemetry.clone());
+        })?;
+        let Some(clip) = acquired else {
             telemetry.failure_code = "clipboard_busy";
             record_paste_telemetry(telemetry);
             return Err(DeliveryError::NotSentKeepClipboard(
@@ -1842,6 +1884,7 @@ fn deliver_with_html(
 
     // Phase 3: wait for the target app to trigger WM_RENDERFORMAT and finish reading.
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
+    let settle = receipt_settle(&target.target_window_classes().0, has_html);
     let mut first_read_at: Option<Instant> = None;
     let mut pre_rendered_sent = false;
     let mut observed_null_reader = false;
@@ -1866,9 +1909,8 @@ fn deliver_with_html(
             // GetOpenClipboardWindow() == NULL even while the clipboard is open. Give a short settle
             // window so the receiver finishes reading and closes the clipboard before we restore.
             let null_settled = null_read_at.is_none_or(|t| t.elapsed() >= NULL_READER_SETTLE);
-            let multi_settled =
-                !has_html || first_read_at.is_some_and(|t| t.elapsed() >= MULTI_FORMAT_SETTLE);
-            if null_settled && multi_settled {
+            let formats_settled = first_read_at.is_some_and(|t| t.elapsed() >= settle);
+            if null_settled && formats_settled {
                 break true;
             }
         }
@@ -1883,11 +1925,7 @@ fn deliver_with_html(
             pre_rendered_sent = true;
             break false;
         }
-        let effective_deadline = if has_html {
-            first_read_at.map_or(deadline, |t| deadline.max(t + MULTI_FORMAT_SETTLE))
-        } else {
-            deadline
-        };
+        let effective_deadline = first_read_at.map_or(deadline, |t| deadline.max(t + settle));
         if Instant::now() >= effective_deadline {
             break false;
         }
@@ -3100,6 +3138,40 @@ pub(crate) fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromium_keeps_plain_and_rich_formats_available_after_first_read() {
+        for html in [false, true] {
+            assert!(receipt_settle("Chrome_WidgetWin_1", html) >= Duration::from_millis(120));
+        }
+        assert_eq!(receipt_settle("Notepad", false), Duration::ZERO);
+        assert_eq!(receipt_settle("OpusApp", true), MULTI_FORMAT_SETTLE);
+    }
+
+
+    #[test]
+    fn smart_paste_retries_only_before_staging_and_stops_on_focus_loss() {
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let acquired = acquire_for_paste(
+            || { attempts += 1; (attempts == 10).then_some(()) },
+            || Ok(()), |ms| waits.push(ms),
+        ).unwrap();
+        assert!(acquired.is_some());
+        assert_eq!(attempts, 10);
+        assert!(waits.iter().sum::<u64>() <= 250);
+        let mut checks = 0;
+        let mut attempts = 0;
+        let lost = acquire_for_paste(
+            || { attempts += 1; None::<()> },
+            || { checks += 1; if checks == 2 { Err("Focus changed".into()) } else { Ok(()) } },
+            |_| {},
+        );
+        assert!(lost.is_err());
+        assert_eq!(attempts, 2);
+        assert_eq!(acquire_for_paste(|| Some(1), || Ok(()), |_| panic!("fast path slept")).unwrap(), Some(1));
+        assert_eq!(acquire_for_paste(|| None::<()>, || Ok(()), |_| {}).unwrap(), None);
+    }
 
     #[test]
     fn reader_attribution_handles_arboard_electron_webview2_uwp_and_blocks_foreign_sniffers() {

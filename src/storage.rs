@@ -477,6 +477,7 @@ pub struct Settings {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub hotkey: Hotkey,
+    pub smart_taps: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registered_hotkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -864,6 +865,7 @@ impl Default for Settings {
             } else {
                 Hotkey::RightCtrl
             },
+            smart_taps: false,
             registered_hotkey: None,
             clean_hotkey: None,
             command_hotkey: None,
@@ -2456,6 +2458,15 @@ mod tests {
             cleaned: text.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn smart_taps_are_opt_in_and_round_trip() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.smart_taps);
+        let enabled = Settings { smart_taps: true, ..legacy };
+        let saved = serde_json::to_string(&enabled).unwrap();
+        assert!(serde_json::from_str::<Settings>(&saved).unwrap().smart_taps);
     }
 
     #[test]

@@ -782,6 +782,76 @@ enum DllBackend {
     Worker(WorkerEngine),
 }
 
+#[cfg(windows)]
+fn hybrid_threads(requested: i32, logical: usize, classes: &[u8]) -> i32 {
+    // The default eight threads contend on the tested six performance plus
+    // four efficiency core layout. Preserve other budgets and unknown layouts.
+    if requested != 8 || logical != 16 || classes.len() != 10 {
+        return requested;
+    }
+    let high = classes.iter().max().unwrap();
+    let low = classes.iter().min().unwrap();
+    if classes.iter().filter(|c| *c == high).count() == 6
+        && classes.iter().filter(|c| *c == low).count() == 4
+    {
+        6
+    } else {
+        requested
+    }
+}
+
+#[cfg(windows)]
+fn physical_core_classes(mut bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::mem::{offset_of, size_of};
+    use windows_sys::Win32::System::SystemInformation::{
+        RelationProcessorCore, PROCESSOR_RELATIONSHIP as Core,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX as Info,
+    };
+    let processor = offset_of!(Info, Anonymous);
+    let mut classes = Vec::new();
+    while !bytes.is_empty() {
+        let kind = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+        let size = u32::from_ne_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+        if kind != RelationProcessorCore || size < processor + size_of::<Core>() {
+            return None;
+        }
+        let record = bytes.get(..size)?;
+        classes.push(*record.get(processor + offset_of!(Core, EfficiencyClass))?);
+        bytes = &bytes[size..];
+    }
+    Some(classes)
+}
+
+#[cfg(windows)]
+fn parakeet_threads(requested: i32) -> i32 {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore,
+    };
+    let logical = std::thread::available_parallelism().map_or(0, usize::from);
+    if requested != 8 || logical != 16 {
+        return requested;
+    }
+    // Query physical cores once at model load. Variable-size Windows records
+    // are not an array of Info. Fall back on unsupported or truncated data.
+    #[repr(align(8))]
+    struct Buffer([u8; 1024]);
+    let mut storage = Buffer([0; 1024]);
+    let mut bytes = storage.0.len() as u32;
+    // SAFETY: the aligned buffer lives throughout the call, and bytes
+    // specifies its capacity. Only parse the returned range on success.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorCore, storage.0.as_mut_ptr().cast(), &mut bytes,
+        )
+    };
+    if ok == 0 {
+        return requested;
+    }
+    storage.0.get(..bytes as usize)
+        .and_then(physical_core_classes)
+        .map_or(requested, |classes| hybrid_threads(requested, logical, &classes))
+}
+
 impl DllEngine {
     pub fn load(dir: &Path, model: &Path, threads: i32) -> Result<Self, String> {
         let dll = dir.join("transcribe.dll");
@@ -793,7 +863,7 @@ impl DllEngine {
         }
         #[cfg(all(windows, not(test)))]
         {
-            WorkerEngine::spawn(dir, model, threads).map(|w| Self { backend: DllBackend::Worker(w) })
+            WorkerEngine::spawn(dir, model, parakeet_threads(threads)).map(|w| Self { backend: DllBackend::Worker(w) })
         }
         #[cfg(any(not(windows), test))]
         {
@@ -2330,6 +2400,40 @@ impl Drop for WhisperPipeWorker {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[cfg(windows)]
+    #[test]
+    fn hybrid_thread_budget_requires_a_measured_topology() {
+        let mixed = [2, 1, 2, 1, 2, 2, 1, 1, 2, 2];
+        assert_eq!(hybrid_threads(8, 16, &mixed), 6);
+        for manual in [1, 4, 5, 6, 7, 9, 12] {
+            assert_eq!(hybrid_threads(manual, 16, &mixed), manual);
+        }
+        assert_eq!(hybrid_threads(8, 8, &mixed), 8);
+        assert_eq!(hybrid_threads(8, 16, &[]), 8);
+        assert_eq!(hybrid_threads(8, 16, &[1; 10]), 8);
+        assert_eq!(hybrid_threads(8, 16, &[1, 1, 1, 1, 1, 1, 1, 1, 2, 2]), 8);
+        assert_eq!(hybrid_threads(8, 16, &[1, 1, 2, 2, 3, 3, 3, 3, 3, 3]), 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn topology_parser_rejects_truncated_or_malformed_windows_records() {
+        let mut record = [0u8; 48];
+        record[4..8].copy_from_slice(&48u32.to_ne_bytes());
+        record[9] = 1;
+        assert_eq!(physical_core_classes(&record), Some(vec![1]));
+        for end in 1..record.len() {
+            assert_eq!(physical_core_classes(&record[..end]), None);
+        }
+        let mut two = record.repeat(2);
+        two[48 + 9] = 0;
+        assert_eq!(physical_core_classes(&two), Some(vec![1, 0]));
+        two[48 + 4] = 0;
+        assert_eq!(physical_core_classes(&two), None);
+        record[0] = 1;
+        assert_eq!(physical_core_classes(&record), None);
+    }
 
     #[test]
     fn worker_init_and_status_framing_round_trip() {

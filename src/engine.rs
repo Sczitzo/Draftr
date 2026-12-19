@@ -98,6 +98,7 @@ pub struct MeetingQaState {
 pub enum DictationCleanupMode {
     Plain,
     LocalClean,
+    Smart,
     #[default]
     FromSettings,
 }
@@ -105,7 +106,7 @@ pub enum DictationCleanupMode {
 fn resolve_cleanup_enabled(mode: DictationCleanupMode, settings: &Settings) -> bool {
     match mode {
         DictationCleanupMode::Plain => false,
-        DictationCleanupMode::LocalClean => true,
+        DictationCleanupMode::LocalClean | DictationCleanupMode::Smart => true,
         DictationCleanupMode::FromSettings => settings.cleanup,
     }
 }
@@ -118,6 +119,10 @@ pub enum Cmd {
     StartPlain { target: Option<Target>, hands_free: bool },
     /// Start dictation with local-only AI cleanup forced on (`LocalClean`).
     StartClean { target: Option<Target>, hands_free: bool },
+    /// Prepare both results without writing into the target until finish.
+    StartSmart { target: Option<Target>, hands_free: bool },
+    FinishSmart { generation: u64, plain: bool },
+    CancelSmart { generation: u64 },
     /// Start Command Mode ("Highlight & Edit Anywhere") targeting the focused app.
     StartCommand { target: Option<Target>, selected_text: Option<String>, hands_free: bool },
     /// Start Screen Assistant (captures screen once at start and answers a spoken question).
@@ -164,6 +169,8 @@ pub enum RetainedKind {
 }
 
 pub enum UiEvent {
+    #[cfg(windows)]
+    QuickMenu,
     History(HistoryEntry),
     Retained { text: String, reason: String, kind: RetainedKind },
     HomeSandbox(String),
@@ -222,6 +229,7 @@ pub struct Shared {
     captured_in_app: bool,
     pub(crate) captured_in_app_kind: InAppDictationKind,
     captured_cleanup: bool,
+    smart_recording: bool,
 }
 
 #[repr(u8)]
@@ -258,7 +266,12 @@ struct CommittedPiece {
 
 type DictFingerprint = Vec<(String, String, bool, crate::dictionary::DictSource)>;
 
+#[derive(Clone)]
 struct LiveCache {
+    smart: bool,
+    finish_requested: Option<Instant>,
+    last_decode: Option<SmartDecode>,
+    prepared: Option<PreparedSpeech>,
     gen: u64,
     vocab: String,
     speech_language: String,
@@ -285,6 +298,10 @@ struct LiveCache {
 impl Default for LiveCache {
     fn default() -> Self {
         Self {
+            smart: false,
+            finish_requested: None,
+            last_decode: None,
+            prepared: None,
             gen: 0,
             vocab: String::new(),
             speech_language: "en".into(),
@@ -714,6 +731,7 @@ impl Core {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(settings),
             level: Arc::new(AtomicU32::new(0)),
@@ -1916,6 +1934,27 @@ impl Core {
         self.repaint();
     }
 
+    #[cfg(windows)]
+    pub fn request_quick_menu(&self) {
+        self.emit(UiEvent::QuickMenu);
+    }
+
+    // A hint only: never select a result, stop the recorder or deliver on key-down.
+    pub fn prepare_smart_finish(&self, generation: u64) {
+        let (lock, wake) = &self.live_cache;
+        if let Ok(mut cache) = lock.try_lock() {
+            if cache.smart && cache.gen == generation && !cache.sealed && !cache.abandoned {
+                cache.finish_requested = Some(Instant::now());
+                wake.notify_all();
+            }
+        }
+    }
+
+    pub fn smart_generation(&self) -> Option<u64> {
+        let state = self.shared.lock().unwrap();
+        (state.phase == Phase::Recording && state.smart_recording).then_some(state.rec_gen)
+    }
+
     pub fn phase(&self) -> Phase {
         self.shared.lock().unwrap().phase
     }
@@ -2139,6 +2178,19 @@ fn find_commit_cut_with_bounds(
     max_chunk: usize,
     search_min: usize,
 ) -> Option<usize> {
+    find_live_cut(chunk, silence_rms, max_chunk, search_min, false)
+}
+
+// Call only for a piece with detected speech. A blank speculative result
+// must leave the audio available for the full retry at Finish.
+fn preview_piece_text(text: &str, smart_dll: bool) -> Option<String> {
+    let text = text.trim();
+    (!smart_dll || !text.is_empty()).then(|| text.to_owned())
+}
+
+fn find_live_cut(
+    chunk: &[f32], silence_rms: f32, max_chunk: usize, search_min: usize, smart: bool,
+) -> Option<usize> {
     let max_chunk = max_chunk.max(PAUSE_COMMIT_MIN + PAUSE_LOOKAHEAD);
     let chunk = if chunk.len() > max_chunk {
         &chunk[..max_chunk]
@@ -2150,7 +2202,7 @@ fn find_commit_cut_with_bounds(
     let trailing_samples = TRAILING_SILENCE_WIN * PREVIEW_WIN;
     if n >= speech::SAMPLE_RATE + trailing_samples {
         let tail_start = n - trailing_samples;
-        if speech::peak_window_rms(&chunk[tail_start..]) < silence_rms
+        if !tail_has_speech(&chunk[tail_start..], silence_rms, smart)
             && speech::peak_window_rms(&chunk[..tail_start]) >= silence_rms
         {
             return Some(n - 2 * PREVIEW_WIN);
@@ -2158,7 +2210,7 @@ fn find_commit_cut_with_bounds(
     }
     if n >= PAUSE_COMMIT_MIN + PAUSE_LOOKAHEAD {
         let peak = speech::peak_window_rms(chunk);
-        if peak < silence_rms {
+        if peak < silence_rms && !tail_has_speech(chunk, silence_rms, smart) {
             // Pure leading/middle silence: advance past it without spending inference.
             return Some(n - PAUSE_LOOKAHEAD);
         }
@@ -2171,7 +2223,10 @@ fn find_commit_cut_with_bounds(
         let search_end = n - PAUSE_LOOKAHEAD;
         let mut pos = search_end.saturating_sub(PAUSE_WIN);
         while pos >= PAUSE_MIN_CHUNK {
-            if speech::rms(&chunk[pos..pos + PAUSE_WIN]) < pause_threshold {
+            let gap = &chunk[pos..pos + PAUSE_WIN];
+            if speech::rms(gap) < pause_threshold
+                && (!smart || !tail_has_speech(gap, silence_rms, true))
+            {
                 return Some(pos + PAUSE_WIN / 2);
             }
             if pos < PAUSE_STEP {
@@ -2490,19 +2545,67 @@ fn live_preview(
         let sh = core.shared.lock().unwrap();
         sh.phase == Phase::Recording && sh.rec_gen == gen
     };
+    let smart = core.smart_generation() == Some(gen);
+    let mut checked_end = 0;
+    let mut pause = SmartPause::default();
     loop {
-        std::thread::sleep(Duration::from_millis(100));
+        let requested = if smart {
+            let (lock, wake) = &core.live_cache;
+            let cache = lock.lock().unwrap();
+            let poll = if pause.pending(Instant::now()) { 5 } else { 40 };
+            let (mut cache, _) = wake.wait_timeout_while(cache, Duration::from_millis(poll), |c| {
+                c.gen == gen && c.finish_requested.is_none() && !c.abandoned && !c.sealed
+            }).unwrap();
+            if cache.gen != gen || cache.abandoned || cache.sealed {
+                return;
+            }
+            std::mem::take(&mut cache.finish_requested)
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+            None
+        };
         if !alive(&core) {
             return;
         }
-        if editor.is_none() && !core.settings.lock().unwrap().live_preview {
-            continue;
-        }
-        if Instant::now() < next_at {
+        if editor.is_none()
+            && core.smart_generation() != Some(gen)
+            && !core.settings.lock().unwrap().live_preview
+        {
             continue;
         }
         let n = tap.len_16k();
-        if n < MIN_AUDIO || n < last_len + MIN_NEW {
+        if let Some(at) = requested {
+            if matches!(core.engine.try_lock().as_deref(), Ok(Some(Speech::Dll(_)))) {
+                pause.hint(at);
+            }
+        }
+        // During the tap window, give the real final pause priority over a
+        // competing preview. Never shorten the 100 ms required quiet seam.
+        let now = Instant::now();
+        let pending = pause.prioritize_finish(now, n);
+        let mut due = !pending && now >= next_at && n >= MIN_AUDIO && n >= last_len + MIN_NEW;
+        let mut prepare = false;
+        let interval = if pending { SR / 200 } else { SR / 40 };
+        // Longer recordings only prefetch on an actual stop request.
+        // Bound that one snapshot to five minutes (about 19 MB at 16 kHz).
+        if smart && (SmartPause::eligible(n) || pending)
+            && (requested.is_some() || n >= checked_end + interval)
+        {
+            checked_end = n;
+            let edge = tap.range_16k(n - PREVIEW_WIN, n);
+            let quiet = quiet_finish(&edge, PREVIEW_WIN, silence_rms);
+            if !quiet {
+                pause.checked_pause = false;
+            } else if !pending && !pause.checked_pause && n >= committed_upto + MIN_AUDIO
+                && matches!(core.engine.try_lock().as_deref(), Ok(Some(Speech::Dll(_))))
+            {
+                let window = TRAILING_SILENCE_WIN * PREVIEW_WIN;
+                let tail = tap.range_16k(n - window, n);
+                due |= pause.commit_due(n - committed_upto, &tail, silence_rms);
+            }
+            prepare = pause.prepare(due, quiet);
+        }
+        if !due && !prepare {
             continue;
         }
         // Never wait for the engine: if it's busy, skip this run.
@@ -2514,6 +2617,47 @@ fn live_preview(
         if !eng.supports_live_preview() {
             return;
         }
+        let smart_dll = smart && matches!(eng, Speech::Dll(_));
+        if prepare && smart_dll {
+            // Reuse the live worker and the very same final recognition and
+            // question-repair logic. Never hold the cache lock during inference.
+            let audio = tap.range_16k(0, n);
+            let snapshot = core.live_cache.0.lock().unwrap().clone();
+            if snapshot.gen != gen || !alive(&core) {
+                return;
+            }
+            if !snapshot.failed && quiet_finish(&audio, n, silence_rms)
+                && speech::peak_window_rms(&audio) >= silence_rms
+            {
+                let mut last_decode = None;
+                if let Ok(transcript) = resolve_incremental_transcript(
+                    &audio, &snapshot, gen, &vocab, &snapshot.speech_language, silence_rms,
+                    true, |chunk| {
+                        let text = eng.transcribe(smart_audio(chunk), &vocab)?;
+                        if !text.is_empty() && chunk.len() <= speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES {
+                            last_decode = Some(SmartDecode::new(chunk, &text));
+                        }
+                        Ok(text)
+                    },
+                ) {
+                    if !transcript.raw.is_empty() {
+                        let mut cache = core.live_cache.0.lock().unwrap();
+                        if cache.gen == gen && !cache.abandoned && !cache.sealed {
+                            if last_decode.is_some() {
+                                cache.last_decode = last_decode;
+                            }
+                            cache.prepared = Some(PreparedSpeech {
+                                end: n, committed: committed_upto, transcript,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if !due {
+            continue;
+        }
         let speculative_tail = eng.supports_speculative_tail();
         let (max_chunk, search_min) = eng.live_chunk_bounds();
         let t0 = Instant::now();
@@ -2522,19 +2666,23 @@ fn live_preview(
         let actual_end = committed_upto + uncommitted.len();
         let mut local_off = 0usize;
         while alive(&core) {
-            let Some(rel_cut) = find_commit_cut_with_bounds(
+            let Some(rel_cut) = find_live_cut(
                 &uncommitted[local_off..],
                 silence_rms,
                 max_chunk,
                 search_min,
+                smart_dll,
             ) else {
                 break;
             };
             let piece = &uncommitted[local_off..local_off + rel_cut];
             let mut piece_text = String::new();
-            if speech::peak_window_rms(piece) >= silence_rms {
-                match eng.transcribe(piece, &vocab) {
-                    Ok(t) => piece_text = t.trim().to_string(),
+            if tail_has_speech(piece, silence_rms, smart) {
+                match eng.transcribe(if smart_dll { smart_audio(piece) } else { piece }, &vocab) {
+                    Ok(t) => match preview_piece_text(&t, smart_dll) {
+                        Some(text) => piece_text = text,
+                        None => failed = true,
+                    },
                     Err(_) => failed = true,
                 }
             }
@@ -2563,8 +2711,8 @@ fn live_preview(
         let mut tail_text = String::new();
         let remaining = &uncommitted[local_off..];
         if speculative_tail && !failed && remaining.len() > SR / 2 && alive(&core) {
-            if speech::peak_window_rms(remaining) >= silence_rms {
-                match eng.transcribe(remaining, &vocab) {
+            if tail_has_speech(remaining, silence_rms, smart) {
+                match eng.transcribe(if smart_dll { smart_audio(remaining) } else { remaining }, &vocab) {
                     Ok(t) => tail_text = t.trim().to_string(),
                     Err(_) => failed = true,
                 }
@@ -4011,7 +4159,7 @@ fn dict_rule_fingerprint(entries: &[crate::dictionary::DictionaryEntry]) -> Dict
 fn commit_dictation_start_state(
     core: &Core,
     s: &Settings,
-    cleanup_enabled: bool,
+    mode: DictationCleanupMode,
     target: Option<Target>,
     captured_in_app: bool,
     captured_in_app_kind: InAppDictationKind,
@@ -4021,6 +4169,7 @@ fn commit_dictation_start_state(
     dict_fingerprint: DictFingerprint,
     run_preclean_chunks: bool,
 ) -> (u64, CapturedDictation, Arc<AtomicBool>) {
+    let cleanup_enabled = s.cleanup;
     let preclean_cancel = Arc::new(AtomicBool::new(false));
     let (gen, capture) = {
         let mut sh = core.shared.lock().unwrap();
@@ -4030,6 +4179,7 @@ fn commit_dictation_start_state(
         sh.captured_in_app_kind = captured_in_app_kind;
         sh.recording_mode = RecordingMode::Dictation;
         sh.captured_cleanup = cleanup_enabled;
+        sh.smart_recording = mode == DictationCleanupMode::Smart;
         sh.hands_free = hands_free;
         sh.rec_gen += 1;
         sh.live_text.clear();
@@ -4048,6 +4198,7 @@ fn commit_dictation_start_state(
         let (lock, cvar) = &core.live_cache;
         *lock.lock().unwrap() = LiveCache {
             gen,
+            smart: mode == DictationCleanupMode::Smart,
             vocab: preclean_vocab,
             speech_language: s.speech_language.clone(),
             cleanup: cleanup_enabled,
@@ -4081,7 +4232,7 @@ fn lock_dictation_start_state(
     commit_dictation_start_state(
         core,
         &s,
-        cleanup_enabled,
+        mode,
         target,
         false,
         InAppDictationKind::None,
@@ -4161,6 +4312,11 @@ fn handle_dictation_start(
     let mut s = core.settings();
     let cleanup_enabled = resolve_cleanup_enabled(cleanup_mode, &s);
     s.cleanup = cleanup_enabled;
+    // Keep working even with a hidden transcript. The visible indicator
+    // still uses the actual user setting in live_preview().
+    if cleanup_mode == DictationCleanupMode::Smart {
+        s.live_preview = true;
+    }
     let editor = if eligible_for_editor(
         cleanup_mode,
         s.effective_destination(),
@@ -4269,7 +4425,7 @@ fn handle_dictation_start(
             let (gen, _, preclean_cancel) = commit_dictation_start_state(
                 core,
                 &s,
-                cleanup_enabled,
+                cleanup_mode,
                 target,
                 captured_in_app,
                 captured_in_app_kind,
@@ -4329,6 +4485,25 @@ fn handle_dictation_start(
             core.cue(Cue::Error);
         }
     }
+}
+
+/// Freeze the result before the controller snapshots either delivery path.
+fn select_finish(state: &mut Shared, action: &Cmd) -> bool {
+    if state.phase != Phase::Recording {
+        return false;
+    }
+    match action {
+        Cmd::Finish => {}
+        Cmd::FinishRecording { generation } if *generation == state.rec_gen => {}
+        Cmd::FinishSmart { generation, plain }
+            if *generation == state.rec_gen && state.smart_recording =>
+        {
+            state.captured_cleanup = !plain;
+        }
+        _ => return false,
+    }
+    state.smart_recording = false;
+    true
 }
 
 fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
@@ -4404,12 +4579,16 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     &mut recording_editor,
                 );
             }
-            Cmd::StartClean { target, hands_free } => {
+            action @ (Cmd::StartClean { target, hands_free } | Cmd::StartSmart { target, hands_free }) => {
                 handle_dictation_start(
                     &core,
                     target,
                     hands_free,
-                    DictationCleanupMode::LocalClean,
+                    if matches!(action, Cmd::StartSmart { .. }) {
+                        DictationCleanupMode::Smart
+                    } else {
+                        DictationCleanupMode::LocalClean
+                    },
                     &recorder,
                     &mut active_command,
                     &mut active_assistant,
@@ -4810,13 +4989,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.repaint();
                 }
             }
-            action @ (Cmd::Finish | Cmd::FinishRecording { .. }) => {
-                let current = {
-                    let state = core.shared.lock().unwrap();
-                    state.phase == Phase::Recording
-                        && !matches!(action, Cmd::FinishRecording { generation } if generation != state.rec_gen)
-                };
-                if !current {
+            action @ (Cmd::Finish | Cmd::FinishRecording { .. } | Cmd::FinishSmart { .. }) => {
+                if !select_finish(&mut core.shared.lock().unwrap(), &action) {
                     continue;
                 }
                 struct ControllerWorkingGuard<'a>(&'a Core);
@@ -4845,6 +5019,15 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     state.phase = Phase::Working;
                     (held, target, gen, capture)
                 };
+                if matches!(action, Cmd::FinishSmart { plain: true, .. }) {
+                    // Stop speculative AI work but retain committed speech for the plain path.
+                    let (lock, cvar) = &core.live_cache;
+                    let cache = lock.lock().unwrap();
+                    if cache.gen == gen {
+                        cache.preclean_cancel.store(true, Ordering::Release);
+                        cvar.notify_all();
+                    }
+                }
                 let editor = std::mem::take(&mut recording_editor);
                 core.repaint();
                 let samples = recorder.stop();
@@ -5014,17 +5197,21 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         state.captured_in_app = false;
                         state.captured_in_app_kind = InAppDictationKind::None;
                         state.captured_cleanup = false;
+                        state.smart_recording = false;
                     }
                     if core.stacked_queue.in_flight() == 0 {
                         core.set_phase(Phase::Idle);
                     }
                 }
             }
-            action @ (Cmd::Cancel | Cmd::CancelLantern { .. }) => {
+            action @ (Cmd::Cancel | Cmd::CancelLantern { .. } | Cmd::CancelSmart { .. }) => {
                 let (may_cancel, gen, working_command) = {
                     let state = core.shared.lock().unwrap();
                     let matches_gen = match action {
                         Cmd::CancelLantern { generation } => generation == state.rec_gen,
+                        Cmd::CancelSmart { generation } => {
+                            generation == state.rec_gen && state.smart_recording && state.phase == Phase::Recording
+                        }
                         _ => true,
                     };
                     let may_cancel = state.phase == Phase::Recording && matches_gen;
@@ -5045,6 +5232,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let mut cache = lock.lock().unwrap();
                         cache.sealed = true;
                         cache.abandoned = true;
+                        cache.preclean_cancel.store(true, Ordering::Release);
                         cache.preclean_active = false;
                         cache.gen = cache.gen.wrapping_add(1);
                         cvar.notify_all();
@@ -5057,6 +5245,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         state.captured_in_app = false;
                         state.captured_in_app_kind = InAppDictationKind::None;
                         state.captured_cleanup = false;
+                        state.smart_recording = false;
                     }
                     let next_phase = if core.stacked_queue.in_flight() > 0 {
                         Phase::Working
@@ -6161,7 +6350,7 @@ fn finished_request_or_reference(text: &str, vocab: &str) -> bool {
         ["Can you ", "Can we ", "Can someone ", "Could you ", "Would you ", "What does ", "Where is "]
             .iter().any(|prefix| text.starts_with(prefix))
     } else {
-        text.starts_with("Please ") || text.starts_with("Explain ")
+        text.starts_with("Please ") || text.starts_with("Explain ") || text.starts_with("Do not ")
     };
     let body = &text[..text.len() - 1];
     let mut reference = false;
@@ -6183,7 +6372,9 @@ fn finished_request_or_reference(text: &str, vocab: &str) -> bool {
                 return false;
             }
             reference = true;
-        } else if !sentence_start && word.bytes().any(|b| b.is_ascii_uppercase()) {
+        } else if !sentence_start && word.bytes().any(|b| b.is_ascii_uppercase())
+            && !matches!(word, "I" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday")
+        {
             return false;
         }
         sentence_start = token.ends_with('.');
@@ -6201,12 +6392,39 @@ fn local_finished_text(
     tone: crate::app_tone::TonePreset,
     vocab: &str,
 ) -> Option<String> {
-    if !settings.cleanup || prepared.locally_edited || prepared.local_list.is_some()
+    if !settings.cleanup || prepared.local_list.is_some()
         || tone != crate::app_tone::TonePreset::Default || !settings.snippets.is_empty()
     {
         return None;
     }
     let text = &prepared.corrected;
+    if prepared.locally_edited {
+        // A final clock correction may follow several finished sentences.
+        // Check every sentence, not just the replacement, before skipping AI.
+        if !prepared.only_clock_correction || vocab_could_match_raw(vocab, text)
+            || text.contains(['\n', '\r', '?', '!'])
+        {
+            return None;
+        }
+        let last = text.trim_end_matches('.').rsplit(". ").next()?;
+        if !["Meet ", "Please meet ", "The meeting ", "The train ", "The flight ",
+            "The appointment ", "The class ", "The event "].iter().any(|prefix| last.starts_with(prefix))
+        {
+            return None;
+        }
+        let sentence = format!("{}.", text.strip_suffix('.').unwrap_or(text));
+        for part in sentence.split_inclusive(". ") {
+            let part = part.trim_end();
+            if !clean_short_text(part, vocab) || part.split_whitespace().skip(1).any(|word| {
+                word.starts_with(char::is_uppercase)
+                    && !matches!(word.trim_end_matches(['.', ',']), "I" | "Monday" | "Tuesday"
+                        | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday")
+            }) {
+                return None;
+            }
+        }
+        return Some(sentence);
+    }
     // A bare sequence of digits is not enough. Match only a complete,
     // labelled statement, retaining the spelling of every leading zero.
     static IDENTIFIER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -6219,6 +6437,21 @@ fn local_finished_text(
         && !vocab_could_match_raw(vocab, text)
     {
         return Some(if text.ends_with('.') { text.clone() } else { format!("{text}.") });
+    }
+    // Only finish complete imperative requests at Stop. Never make a
+    // partial preview, a question or a trailing conjunction into a statement.
+    if settings.style == crate::storage::Style::Tighten && !ends_sentence(text) {
+        let request = text.strip_prefix("Please ").unwrap_or(text);
+        let request = request.strip_prefix("do not ").unwrap_or(request);
+        if text.starts_with("Please ")
+            && matches!(request.split_once(' '), Some(("send" | "bring" | "check" | "open" | "close" | "save" | "call" | "review", _)))
+            && !matches!(text.split_whitespace().last(), Some("the" | "a" | "an" | "to" | "on" | "in" | "at" | "with" | "from" | "my" | "your" | "for" | "of" | "if" | "until" | "when" | "before" | "after" | "unless" | "because" | "by" | "while" | "as" | "into" | "that" | "which" | "without" | "about" | "once"))
+        {
+            let sentence = format!("{text}.");
+            if finished_request_or_reference(&sentence, vocab) {
+                return Some(sentence);
+            }
+        }
     }
     direct_question(text, vocab).or_else(|| {
         (settings.style == crate::storage::Style::Tighten
@@ -7087,6 +7320,13 @@ fn preclean_chunk_eligible(
     s.cleanup && s.live_preview && !auto_recipe_active && !has_style_prompt_block
 }
 
+// Even an added comma can reverse "No more changes". Only accept
+// the exact corrected text with optional final punctuation on the time.
+fn clock_keeps_context(source: &str, candidate: &str) -> bool {
+    candidate == source || (source.ends_with(|c: char| c.is_ascii_digit())
+        && candidate.strip_suffix('.') == Some(source))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_wait_for_preclean(
     s: &Settings,
@@ -7101,10 +7341,11 @@ fn should_wait_for_preclean(
         && s.cleanup
         && preclean_eligible
         && committed_count > 0
-        && !prepared_check.self_corrected
+        && (!prepared_check.self_corrected || prepared_check.only_clock_correction)
         && prepared_check.local_list.is_none()
         && !has_cross_chunk_command(raw)
-        && !crate::formatting::has_possible_period_pause(&prepared_check.corrected)
+        && (prepared_check.only_clock_correction
+            || !crate::formatting::has_possible_period_pause(&prepared_check.corrected))
         && !auto_recipe_active
         && !has_style_prompt_block
 }
@@ -7316,8 +7557,15 @@ fn run_dictation_pipeline_full(
         if let Some(text) = local_text {
             current_text = text;
         } else if let Some((pc_cleaned, pc_note)) =
-            precleaned.filter(|_| {
-                !needs_context && !prepared.self_corrected && style_prompt_block.is_none()
+            precleaned.filter(|(text, _)| {
+                style_prompt_block.is_none()
+                    && if prepared.only_clock_correction {
+                        clock_keeps_context(&prepared.corrected, text)
+                            && prepared.is_safe_output_for_style(text, settings.style,
+                                &matched_snippet_triggers(prepared.model_input(), &settings.snippets))
+                    } else {
+                        !needs_context && !prepared.self_corrected
+                    }
             })
         {
             current_text = if pc_cleaned.is_empty() {
@@ -7822,6 +8070,119 @@ pub(crate) fn sample_recording_outcome(samples: Vec<f32>, held: Duration) -> Str
     state.outcome.take().map_or_else(String::new, |(message, _)| message)
 }
 
+#[derive(Default)]
+struct SmartPause {
+    checked_pause: bool,
+    attempted: bool,
+    stop_hint: Option<Instant>,
+}
+
+fn smart_audio(audio: &[f32]) -> &[f32] {
+    // Device gates can supply seconds of exact zeros before the first word.
+    // Keep 200 ms of lead-in, never trim background noise or the ending.
+    let zeros = audio.iter().take_while(|&&v| v == 0.0).count();
+    let skip = zeros.saturating_sub(2 * PREVIEW_WIN) / PREVIEW_WIN * PREVIEW_WIN;
+    &audio[skip..]
+}
+
+// Another preview can move the commit boundary while the bounded
+// question-repair audio stays identical. Keep one answer and fingerprint.
+#[derive(Clone)]
+struct SmartDecode {
+    len: usize,
+    fingerprint: ring::digest::Digest,
+    text: String,
+}
+
+impl SmartDecode {
+    fn fingerprint(samples: &[f32]) -> ring::digest::Digest {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut block = [[0u8; 4]; 1024];
+        for part in samples.chunks(block.len()) {
+            for (word, sample) in block.iter_mut().zip(part) {
+                *word = sample.to_le_bytes();
+            }
+            digest.update(block[..part.len()].as_flattened());
+        }
+        digest.finish()
+    }
+
+    fn new(samples: &[f32], text: &str) -> Self {
+        Self { len: samples.len(), fingerprint: Self::fingerprint(samples), text: text.to_owned() }
+    }
+
+    fn lookup(&self, samples: &[f32]) -> Option<&str> {
+        (!self.text.is_empty() && self.len == samples.len()
+            && self.fingerprint.as_ref() == Self::fingerprint(samples).as_ref())
+            .then_some(self.text.as_str())
+    }
+}
+
+impl SmartPause {
+    // Only reschedule a normal preview. The actual cut must still pass
+    // find_live_cut on the full, uncommitted audio before anything is saved.
+    fn commit_due(&mut self, len: usize, edge: &[f32], threshold: f32) -> bool {
+        let window = TRAILING_SILENCE_WIN * PREVIEW_WIN;
+        let quiet = edge.len() == window && !tail_has_speech(edge, threshold, true);
+        let ready = quiet && len >= speech::SAMPLE_RATE + window;
+        let due = ready && !self.checked_pause;
+        self.checked_pause = ready;
+        due
+    }
+
+    fn hint(&mut self, now: Instant) {
+        self.stop_hint = Some(now);
+        self.attempted = false;
+    }
+
+    fn eligible(samples: usize) -> bool {
+        (speech::SAMPLE_RATE..=60 * speech::SAMPLE_RATE).contains(&samples)
+    }
+
+    fn prioritize_finish(&self, now: Instant, samples: usize) -> bool {
+        (speech::SAMPLE_RATE..=300 * speech::SAMPLE_RATE).contains(&samples) && self.pending(now)
+    }
+
+    fn pending(&self, now: Instant) -> bool {
+        // Cover the release-to-decision interval plus a scheduling margin.
+        self.stop_hint.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(270))
+    }
+
+    fn prepare(&mut self, preview_due: bool, quiet: bool) -> bool {
+        if !quiet {
+            self.attempted = false;
+        }
+        if preview_due || !quiet || self.attempted {
+            return false;
+        }
+        self.attempted = true;
+        true
+    }
+}
+
+fn tail_has_speech(samples: &[f32], threshold: f32, smart: bool) -> bool {
+    if smart {
+        samples.chunks(160).any(|w| speech::rms(w) >= threshold)
+    } else {
+        speech::peak_window_rms(samples) >= threshold
+    }
+}
+
+#[derive(Clone)]
+struct PreparedSpeech {
+    end: usize,
+    committed: usize,
+    transcript: IncrementalTranscript,
+}
+
+// Require a quiet seam and check 10 ms frames after it. Averaging over 100 ms
+// alone can hide a soft final consonant or a word spoken after the first tap.
+fn quiet_finish(samples: &[f32], end: usize, threshold: f32) -> bool {
+    end >= PREVIEW_WIN && end <= samples.len()
+        && samples[end - PREVIEW_WIN..].chunks(160).all(|w| speech::rms(w) < threshold)
+}
+
+#[derive(Clone)]
 struct IncrementalTranscript {
     raw: String,
     tail_raw: String,
@@ -7921,22 +8282,47 @@ fn resolve_incremental_transcript(
     let can_reuse = can_reuse_engine
         && cache.gen == gen
         && !cache.failed
+        && !cache.abandoned
         && cache.vocab == vocab
         && cache.speech_language == speech_language
         && cache.committed_upto <= samples.len();
+
+    if can_reuse && cache.smart {
+        if let Some(ready) = &cache.prepared {
+            if ready.committed == cache.committed_upto
+                && quiet_finish(samples, ready.end, silence_rms)
+            {
+                return Ok(ready.transcript.clone());
+            }
+        }
+    }
+
+    let mut transcribe = |chunk: &[f32]| {
+        if can_reuse && cache.smart {
+            if let Some(text) = cache.last_decode.as_ref().and_then(|d| d.lookup(chunk)) {
+                return Ok(text.to_owned());
+            }
+        }
+        transcribe(chunk)
+    };
 
     let clean_tail_boundary = cache.tail_end == cache.committed_upto
         || cache.tail_end == samples.len()
         || (cache.tail_end >= PREVIEW_WIN
             && cache.tail_end <= samples.len()
-            && speech::rms(&samples[cache.tail_end - PREVIEW_WIN..cache.tail_end]) < silence_rms);
+            && !tail_has_speech(
+                &samples[cache.tail_end - PREVIEW_WIN..cache.tail_end], silence_rms, cache.smart,
+            ));
 
     if can_reuse
         && cache.tail_end >= cache.committed_upto
         && cache.tail_end <= samples.len()
         && clean_tail_boundary
         && (cache.committed_upto > 0 || !cache.tail_text.is_empty())
-        && speech::peak_window_rms(&samples[cache.tail_end..]) < silence_rms
+        // An empty preview cannot certify that the audio it covered was silent.
+        && !(cache.smart && cache.tail_text.trim().is_empty()
+            && tail_has_speech(&samples[cache.committed_upto..cache.tail_end], silence_rms, true))
+        && !tail_has_speech(&samples[cache.tail_end..], silence_rms, cache.smart)
     {
         return Ok(finish_cached_transcript(
             samples, &cache.committed, cache.tail_text.trim().to_owned(), cache.tail_end, speech_language, &mut transcribe,
@@ -7945,7 +8331,7 @@ fn resolve_incremental_transcript(
 
     if can_reuse && cache.committed_upto > 0 {
         let tail_slice = &samples[cache.committed_upto..];
-        let tail_raw = if speech::peak_window_rms(tail_slice) >= silence_rms {
+        let tail_raw = if tail_has_speech(tail_slice, silence_rms, cache.smart) {
             transcribe(tail_slice)?.trim().to_string()
         } else {
             String::new()
@@ -8021,13 +8407,32 @@ fn assemble_precleaned_with_exclusions(
     if !settings.cleanup
         || committed.is_empty()
         || prepared.discarded
-        || prepared.self_corrected
+        || (prepared.self_corrected && !prepared.only_clock_correction)
         || prepared.local_list.is_some()
         || has_cross_chunk_command(raw)
         || committed.iter().any(|p| !matches!(p.cleaned, PieceClean::Done(_, _)))
     {
         return None;
     }
+    // A correction can replace words in an already committed piece.
+    // Keep only complete, byte-identical source spans before that edit.
+    // Validate the recombined text against the full corrected utterance below.
+    let (committed, tail_raw) = if prepared.only_clock_correction {
+        let mut rest = prepared.corrected.as_str();
+        let mut keep = None;
+        for (i, piece) in committed.iter().enumerate() {
+            let Some(after) = rest.strip_prefix(piece.raw.trim()).and_then(|s| s.strip_prefix(' ')) else {
+                break;
+            };
+            rest = after;
+            if ends_sentence(piece.raw.trim()) && !rest.is_empty() {
+                keep = Some((&committed[..=i], rest));
+            }
+        }
+        keep?
+    } else {
+        (committed, tail_raw)
+    };
     let mut parts: Vec<String> = Vec::with_capacity(committed.len());
     let mut note = String::new();
     for piece in committed {
@@ -8073,7 +8478,7 @@ fn assemble_precleaned_with_exclusions(
         }
     };
     let combined = join_non_empty(&parts, &tail_part);
-    if combined == raw {
+    if combined == raw && !prepared.only_clock_correction {
         return Some((String::new(), note));
     }
     let preserved_triggers = matched_snippet_triggers(prepared.model_input(), &settings.snippets);
@@ -8946,29 +9351,7 @@ fn process_dictation_into_delivery(
                 cache.sealed = true;
                 cvar.notify_all();
             }
-            LiveCache {
-                gen: cache.gen,
-                vocab: cache.vocab.clone(),
-                speech_language: cache.speech_language.clone(),
-                cleanup: cache.cleanup,
-                style: cache.style,
-                tone: cache.tone,
-                quiet_mode: cache.quiet_mode,
-                local_ai_backend: cache.local_ai_backend,
-                local_ai_model_id: cache.local_ai_model_id.clone(),
-                local_model: cache.local_model.clone(),
-                ollama_url: cache.ollama_url.clone(),
-                dict_fingerprint: cache.dict_fingerprint.clone(),
-                committed_upto: cache.committed_upto,
-                committed: cache.committed.clone(),
-                tail_end: cache.tail_end,
-                tail_text: cache.tail_text.clone(),
-                failed: cache.failed,
-                sealed: cache.sealed,
-                abandoned: cache.abandoned,
-                preclean_active: cache.preclean_active,
-                preclean_cancel: Arc::clone(&cache.preclean_cancel),
-            }
+            cache.clone()
         };
         let can_reuse_engine = g.as_ref().is_some_and(Speech::supports_live_preview);
         resolve_incremental_transcript(
@@ -8980,6 +9363,9 @@ fn process_dictation_into_delivery(
             silence_rms,
             can_reuse_engine,
             |slice| match g.as_mut() {
+                Some(e @ Speech::Dll(_)) if cache_snapshot.gen == gen && cache_snapshot.smart => {
+                    e.transcribe(smart_audio(slice), &effective_vocab)
+                }
                 Some(e) => e.transcribe(slice, &effective_vocab),
                 None => Err("the speech engine isn't loaded".into()),
             },
@@ -9129,6 +9515,10 @@ fn process_dictation_into_delivery(
                 .join(" ");
             if !committed_prefix.is_empty() {
                 committed_prefix.push(' ');
+            }
+            if prepared_check.only_clock_correction {
+                // A streaming preview must not show the superseded time.
+                committed_prefix.clear();
             }
             precleaned_result = assemble_precleaned_with_dict(
                 &s,
@@ -9472,7 +9862,7 @@ fn save_and_deliver_with_store_and_fixes(
             }
             result => result,
         };
-        let delivery_outcome = match result {
+        let delivery_outcome = match result.map(|status| status.for_status(paste_telemetry.as_ref())) {
             Ok(Delivery::Confirmed) => {
                 core.set_outcome("Paste confirmed", 1.5);
                 "paste confirmed".to_string()
@@ -9997,6 +10387,7 @@ mod offline_flow {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(settings),
             level: Arc::new(AtomicU32::new(0)),
@@ -10219,6 +10610,56 @@ mod offline_flow {
     }
 
     #[test]
+    fn finish_clock_can_reuse_a_complete_sentence_before_the_meeting() {
+        assert!(!clock_keeps_context("No more changes. Meet at 4:15.", "No, more changes. Meet at 4:15."));
+        assert!(clock_keeps_context("Meet at 4:15", "Meet at 4:15."));
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let raw = "Please keep the gate closed. The meeting starts at 3:30. Actually, make that 415.";
+        let prep = crate::formatting::prepare_dictation_for_delivery(raw, "", &[], true);
+        assert!(crate::formatting::has_possible_period_pause(&prep.corrected));
+        assert!(should_wait_for_preclean(&s, &prep, true, 2, raw, false, false));
+        for (text, may_reuse) in [
+            ("Please keep the gate closed. The meeting starts at 4:15.", true),
+            ("Please keep the gate closed. The meeting starts at 415.", false),
+            ("Please open the gate. The meeting starts at 4:15.", false),
+            ("Please keep the gate closed the meeting starts at 4:15.", false),
+        ] {
+            let mut called = false;
+            let _ = run_dictation_pipeline(
+                &s, raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, Some((text.to_owned(), String::new())),
+                |_, _, _| { called = true; Err("offline".into()) },
+                |_, _, _| panic!("unexpected transform"),
+            );
+            assert_eq!(!called, may_reuse, "{text}");
+        }
+    }
+
+    #[test]
+    fn finish_clock_reuses_only_verified_untouched_sentences() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let raw = "Please keep the gate closed. The meeting starts at 3:30. Actually, make that 415.";
+        let mut pieces = vec![
+            CommittedPiece { raw: "Please keep the gate closed.".into(),
+                cleaned: PieceClean::Done("Please keep the gate closed.".into(), String::new()), sample_end: 1 },
+            CommittedPiece { raw: "The meeting starts at 3:30.".into(),
+                cleaned: PieceClean::Done("The meeting starts at 3:30.".into(), String::new()), sample_end: 2 },
+        ];
+        let assemble = |pieces: &[CommittedPiece]| {
+            assemble_precleaned(&s, raw, pieces, "Actually, make that 415.", |tail| {
+                assert_eq!(tail, "The meeting starts at 4:15.");
+                Ok(tail.to_owned())
+            })
+        };
+        let (text, _) = assemble(&pieces).expect("use verified prefix");
+        assert_eq!(text, "Please keep the gate closed. The meeting starts at 4:15.");
+        pieces[0].cleaned = PieceClean::Done("Please open the gate.".into(), String::new());
+        assert!(assemble(&pieces).is_none());
+        pieces[0].raw = "Unrelated recording.".into();
+        assert!(assemble(&pieces).is_none());
+    }
+
+    #[test]
     fn live_accuracy_cleanup_reconsiders_a_corrected_version() {
         let settings = Settings { cleanup: true, ..Settings::default() };
         let pieces = [CommittedPiece {
@@ -10230,6 +10671,201 @@ mod offline_flow {
             &settings, "Use version 1.4, make that version 1.5.", &pieces, "make that version 1.5.",
             |_| panic!("Do not separately edit an incomplete correction"),
         ).is_none());
+    }
+
+    #[test]
+    fn smart_preview_rejects_soft_audio_immediately_before_the_cut() {
+        let mut samples = vec![0.0; 24000];
+        samples[..14000].fill(0.2);
+        samples[15840..16000].fill(0.012);
+        let cache = LiveCache {
+            gen: 8, smart: true, tail_end: 16000, tail_text: "Stale".into(),
+            ..LiveCache::default()
+        };
+        let result = resolve_incremental_transcript(
+            &samples, &cache, 8, "", "en", 0.004, true, |_| Ok("Complete".into()),
+        ).unwrap();
+        assert_eq!(result.raw, "Complete");
+    }
+
+    #[test]
+    fn smart_cut_preserves_a_soft_syllable_inside_an_apparent_pause() {
+        let mut samples = vec![0.12; 80000];
+        samples[48000..51200].fill(0.);
+        samples[49440..49600].fill(0.012);
+        let cut = |s: &[f32]| find_live_cut(s, 0.004, 288000, 240000, true);
+        assert_eq!(cut(&samples), None);
+        samples[49440..49600].fill(0.);
+        assert!(cut(&samples).is_some());
+    }
+
+    #[test]
+    fn smart_audio_skips_only_digital_leading_silence_and_keeps_context() {
+        let mut data = vec![0.; 64000];
+        data[32000] = 1e-9;
+        data[34000] = 0.2;
+        assert_eq!(smart_audio(&data), &data[28800..]);
+        data[0] = 1e-10;
+        assert_eq!(smart_audio(&data), &data[..]);
+        assert!(smart_audio(&[]).is_empty());
+    }
+
+    #[test]
+    fn smart_preview_retries_speech_when_the_decoder_returns_blank() {
+        assert_eq!(preview_piece_text("  ", true), None);
+        assert_eq!(preview_piece_text(" yes ", true).as_deref(), Some("yes"));
+        assert_eq!(preview_piece_text("", false).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn smart_preview_commits_a_full_pause_between_regular_updates() {
+        let sr = speech::SAMPLE_RATE;
+        let quiet = vec![0.0; TRAILING_SILENCE_WIN * PREVIEW_WIN];
+        let mut pause = SmartPause::default();
+        assert!(!pause.commit_due(sr, &quiet, SILENCE_RMS));
+        assert!(!pause.commit_due(3*sr, &quiet[1..], SILENCE_RMS));
+        assert!(pause.commit_due(3*sr, &quiet, SILENCE_RMS));
+        assert!(!pause.commit_due(3*sr, &quiet, SILENCE_RMS));
+        let mut speech = quiet.clone();
+        speech[160..320].fill(0.02);
+        assert!(!pause.commit_due(3*sr, &speech, SILENCE_RMS));
+        assert!(pause.commit_due(3*sr, &quiet, SILENCE_RMS));
+    }
+
+    #[test]
+    fn pending_smart_stop_prioritizes_the_first_verified_pause() {
+        let now = Instant::now();
+        let mut pause = SmartPause::default();
+        pause.hint(now);
+        assert!(!pause.prepare(true, false));
+        assert!(pause.pending(now + Duration::from_millis(100)));
+        assert!(pause.prepare(!pause.pending(now), true));
+        assert!(!pause.pending(now + Duration::from_millis(280)));
+        let sr = speech::SAMPLE_RATE;
+        assert!(!pause.prioritize_finish(now, sr - 1));
+        assert!(!SmartPause::eligible(61 * sr)); // no periodic full snapshot
+        assert!(pause.prioritize_finish(now, 61 * sr));
+        assert!(pause.prioritize_finish(now, 300 * sr));
+        assert!(!pause.prioritize_finish(now, 301 * sr));
+        assert!(!pause.prioritize_finish(now + Duration::from_millis(280), 123 * sr));
+        assert!(pause.prioritize_finish(now, 60 * sr));
+        pause.hint(now + Duration::from_millis(100)); // key up
+        assert!(pause.prioritize_finish(now + Duration::from_millis(330), 2 * sr));
+        assert!(!pause.prepare(true, true));
+    }
+
+    #[test]
+    fn smart_finish_reuses_only_an_identical_successful_recognition_request() {
+        let mut samples = vec![0.1f32; 48000];
+        let memo = SmartDecode::new(&samples, "Exact question?");
+        assert_eq!(memo.lookup(&samples), Some("Exact question?"));
+        assert_eq!(memo.lookup(&samples[..47999]), None);
+        samples[21000] = -0.1;
+        assert_eq!(memo.lookup(&samples), None);
+        assert_eq!(SmartDecode::new(&samples, "").lookup(&samples), None);
+    }
+
+    #[test]
+    fn smart_decode_survives_a_commit_but_not_a_session_or_vocabulary_change() {
+        let samples = vec![0.1; 48000];
+        let mut cache = LiveCache {
+            gen: 8,
+            smart: true,
+            committed_upto: 16000,
+            last_decode: Some(SmartDecode::new(&samples[16000..], "Same.")),
+            ..LiveCache::default()
+        };
+        let resolve = |cache: &LiveCache, gen, vocab: &str| {
+            resolve_incremental_transcript(&samples, cache, gen, vocab, "en", 0.004, true,
+                |_| Ok("Fresh.".into())).unwrap().raw
+        };
+        assert_eq!(resolve(&cache, 8, ""), "Same.");
+        assert_eq!(resolve(&cache, 9, ""), "Fresh.");
+        assert_eq!(resolve(&cache, 8, "other"), "Fresh.");
+        cache.abandoned = true;
+        assert_eq!(resolve(&cache, 8, ""), "Fresh.");
+    }
+
+    #[test]
+    fn smart_finish_pause_preserves_scheduled_preview_and_rearms_only_on_speech() {
+        let mut pause = SmartPause::default();
+        assert!(!pause.prepare(false, false), "speaking");
+        assert!(pause.prepare(false, true), "first quiet seam");
+        assert!(!pause.prepare(false, true), "do not loop on a failed decode");
+        assert!(!pause.prepare(true, true), "scheduled commit gets priority");
+        assert!(!pause.prepare(false, false));
+        assert!(!pause.prepare(true, true), "do not starve the live indicator");
+        assert!(pause.prepare(false, true), "new utterance");
+    }
+
+    #[test]
+    fn smart_finish_prefetch_validates_the_audio_and_session() {
+        let mut audio = vec![0.1; 16000];
+        audio.extend(vec![0.; 3200]);
+        let mut cache = LiveCache {
+            smart: true,
+            gen: 41,
+            prepared: Some(PreparedSpeech {
+                end: audio.len(),
+                committed: 0,
+                transcript: IncrementalTranscript {
+                    raw: "Don't send it.".into(), tail_raw: "Don't send it.".into(),
+                    committed_count: 0, preclean_eligible: false, repaired_question_pause: false,
+                },
+            }),
+            ..LiveCache::default()
+        };
+        let get = |c: &LiveCache, data: &[f32], gen, vocab: &str, lang: &str, reuse| {
+            resolve_incremental_transcript(data, c, gen, vocab, lang, 0.004, reuse,
+                |_| Ok("fresh".into())).unwrap().raw
+        };
+        let read = |c: &LiveCache, data: &[f32]| get(c, data, 41, "", "en", true);
+        audio.extend(vec![0.; 3520]);
+        assert_eq!(read(&cache, &audio), "Don't send it.");
+        assert_eq!(read(&cache, &audio[..15000]), "fresh");
+        assert_eq!(get(&cache, &audio, 42, "", "en", true), "fresh");
+        assert_eq!(get(&cache, &audio, 41, "new", "en", true), "fresh");
+        assert_eq!(get(&cache, &audio, 41, "", "fr", true), "fresh");
+        assert_eq!(get(&cache, &audio, 41, "", "en", false), "fresh");
+        cache.failed = true;
+        assert_eq!(read(&cache, &audio), "fresh");
+        cache.failed = false;
+        cache.abandoned = true;
+        assert_eq!(read(&cache, &audio), "fresh");
+        cache.abandoned = false;
+        // A short soft ending hidden by a 100 ms average must force a new decode.
+        cache.tail_end = 19200;
+        cache.tail_text = "stale preview".into();
+        audio[19420..19580].fill(0.009);
+        assert_eq!(read(&cache, &audio), "fresh");
+        audio.extend(vec![0.15; 1600]);
+        assert_eq!(read(&cache, &audio), "fresh");
+    }
+
+    #[test]
+    fn smart_finish_rescans_empty_preview_at_every_frame_offset() {
+        let cache = LiveCache {
+            gen: 7,
+            smart: true,
+            committed_upto: 16000,
+            committed: vec![CommittedPiece {
+                raw: "First sentence.".into(), cleaned: PieceClean::Pending, sample_end: 16000,
+            }],
+            tail_end: 25600,
+            ..LiveCache::default()
+        };
+        for offset in 0..160 {
+            let mut samples = vec![0.0; cache.tail_end + 3200];
+            samples[..16000].fill(0.1);
+            samples[17600 + offset..17760 + offset].fill(0.009);
+            let mut calls = 0;
+            resolve_incremental_transcript(&samples, &cache, 7, "", "en", 0.004, true, |tail| {
+                assert_eq!(tail, &samples[16000..]);
+                calls += 1;
+                Ok("Wait.".into())
+            }).unwrap();
+            assert_eq!(calls, 1, "missed ending at offset {offset}");
+        }
     }
 
     #[test]
@@ -11029,6 +11665,60 @@ mod offline_flow {
     }
 
     #[test]
+    fn finish_clear_requests_without_model_latency() {
+        let settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
+        for raw in [
+            "Please do not send the twelve blue tickets",
+            "Please bring the spare keys",
+            "Please change the delivery date from Monday to next Thursday.",
+            "Do not send anyone the report until I say yes.",
+        ] {
+            let result = run_dictation_pipeline(
+                &settings, raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, None,
+                |_, _, _| panic!("unnecessary rewrite of {raw}"),
+                |_, _, _| panic!("unexpected transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, note, .. } = result else { panic!() };
+            let sent = if cleaned.is_empty() { raw } else { &cleaned };
+            assert_eq!(sent, format!("{}.", raw.trim_end_matches('.')));
+            assert!(note.is_empty());
+        }
+    }
+
+    #[test]
+    fn finish_complete_schedule_without_rewriting_the_whole_passage() {
+        let settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
+        let prefix = "We are planning a picnic by the lake on Saturday. Bring blankets and a bag of apples. Please do not bring glass bottles. Leave the gate closed so the dog stays inside. ";
+        let raw = format!("{prefix}Meet me at the north entrance at three thirty. Actually, make that 415");
+        let result = run_dictation_pipeline(
+            &settings, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+            &[], None, None, None, None, None,
+            |_, _, _| panic!("rewrote finished schedule"),
+            |_, _, _| panic!("unexpected transform"),
+        );
+        let PipelineOutcome::Deliver { cleaned, note, .. } = result else { panic!() };
+        assert_eq!(cleaned, format!("{prefix}Meet me at the north entrance at 4:15."));
+        assert!(note.is_empty());
+    }
+
+    #[test]
+    fn finish_corrected_clock_preserves_time_and_plain_text() {
+        for (raw, expected) in [
+            ("Meet me at three thirty. Actually, make that 415", "Meet me at 4:15"),
+            ("Meet me at three thirty, Actually make that 415", "Meet me at 4:15"),
+            ("Meet me at 3:30, make that 1215.", "Meet me at 12:15."),
+            ("The meeting starts at 3.30. Actually, make that 415.", "The meeting starts at 4:15."),
+            ("The meeting starts at 3:30. Actually, make that 4:15.", "The meeting starts at 4:15."),
+        ] {
+            let prepare = |enabled| crate::formatting::prepare_dictation_for_delivery(raw, "", &[], enabled);
+            assert_eq!(prepare(true).corrected, expected);
+            assert!(prepare(true).only_clock_correction);
+            assert!(!prepare(false).only_clock_correction);
+        }
+    }
+
+    #[test]
     fn finished_requests_and_references_avoid_rewriting_only_clear_text() {
         let mut settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
         let default = crate::app_tone::TonePreset::Default;
@@ -11062,6 +11752,10 @@ mod offline_flow {
             "Order AB-1234,, shipped today.", "Please check the form..",
             "Please send the send the letter.", "Can someone, um, read this again?",
             "Please send my message actually no call her.", "Please explain how to make a list.",
+            "Can we meet at three thirty. Actually, make that 415",
+            "What time should we meet at three thirty, make that 415",
+            "Please send the report before", "Please bring the keys unless",
+            "Please check the ticket because", "Please send it by",
             "Can you do it and can you send it?", "Please open the", "Please send me a new line.",
             "Can someone check the file? Wait, I have the answer.", "Please use the word comma.",
             "The ticket is AZ-74291, sorry, AZ-74219.", "Order AB-1234. wait until Monday.",
@@ -12519,6 +13213,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -12937,6 +13632,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -13079,6 +13775,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -14683,6 +15380,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }),
             settings: Mutex::new(Settings::default()),
             level: Arc::new(AtomicU32::new(0)),
@@ -15490,6 +16188,7 @@ mod tests {
                 captured_in_app: false,
                 captured_in_app_kind: InAppDictationKind::None,
                 captured_cleanup: false,
+                smart_recording: false,
             }
         };
         live_core.controller_working.store(true, Ordering::SeqCst);
@@ -16235,6 +16934,39 @@ mod tests {
             drop(state);
             assert_eq!(core.settings().quiet_mode, !quiet_mode);
         }
+    }
+
+    #[test]
+    fn smart_finish_selects_once_without_losing_the_original_target() {
+        let (core, _rx) = Core::new(Settings { cleanup: false, ..Settings::default() }, true);
+        let target = Some(Target::fixture());
+        assert!(!eligible_for_editor(DictationCleanupMode::Smart, Destination::LastApp, true, false));
+        for plain in [true, false] {
+            let capture = lock_dictation_start_state(&core, DictationCleanupMode::Smart, target, true);
+            assert!(capture.cleanup_enabled);
+            assert!(core.live_cache.0.lock().unwrap().cleanup);
+            core.set_phase(Phase::Recording);
+            let generation = core.smart_generation().unwrap();
+            let mut state = core.shared.lock().unwrap();
+            assert!(!select_finish(&mut state, &Cmd::FinishSmart { generation: generation - 1, plain }));
+            assert!(state.captured_cleanup);
+            let finish = Cmd::FinishSmart { generation, plain };
+            assert!(select_finish(&mut state, &finish));
+            assert_eq!(state.last_target, target);
+            assert_eq!(state.captured_cleanup, !plain);
+            state.phase = Phase::Working;
+            assert!(!select_finish(&mut state, &finish));
+            drop(state);
+            assert_eq!(core.smart_generation(), None);
+            assert_eq!(core.captured_dictation_snapshot().cleanup_enabled, !plain);
+        }
+        lock_dictation_start_state(&core, DictationCleanupMode::LocalClean, target, true);
+        core.set_phase(Phase::Recording);
+        assert_eq!(core.smart_generation(), None);
+        let mut state = core.shared.lock().unwrap();
+        let generation = state.rec_gen;
+        assert!(!select_finish(&mut state, &Cmd::FinishSmart { generation, plain: true }));
+        assert!(state.captured_cleanup);
     }
 
     #[test]

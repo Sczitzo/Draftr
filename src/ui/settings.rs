@@ -2410,7 +2410,7 @@ pub(crate) fn setting_toggle_row(
         ui.vertical(|ui| {
             widgets::label_with_help(ui, p, title, 14.0, true, help);
             ui.add_space(4.0);
-            if widgets::pill_toggle(ui, p, value).changed() {
+            if widgets::pill_toggle_labeled(ui, p, value, title).changed() {
                 changed = true;
             }
         });
@@ -2435,7 +2435,7 @@ pub(crate) fn setting_toggle_row(
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.set_width(widgets::TOGGLE_WIDTH);
-                    if widgets::pill_toggle(ui, p, value).changed() {
+                    if widgets::pill_toggle_labeled(ui, p, value, title).changed() {
                         changed = true;
                     }
                 },
@@ -2825,6 +2825,13 @@ fn render_general(
             render_screen_assistant_summary_card(ui, p, view, state);
         }
     }
+    // Keep the existing summary actions reachable at the minimum window height.
+    if cfg!(windows) {
+        ui.add_space(12.0);
+        widgets::frame_titled(ui, p, "Primary hotkey", None, false, |ui| {
+            smart_taps_row(ui, p, view, actions);
+        });
+    }
 }
 
 pub(crate) fn secondary_hotkey_conflict_label(
@@ -2871,6 +2878,30 @@ pub(crate) fn render_secondary_hotkey_combo(
     changed.then_some(current)
 }
 
+pub(crate) fn smart_taps_row(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    if !cfg!(windows) {
+        return;
+    }
+    ui.add_space(6.0);
+    let mut enabled = view.settings.smart_taps;
+    if setting_toggle_row(
+        ui, p, "Smart taps",
+        Some("Recommended key: Right Ctrl. Hold to talk and release for cleaned text, or double tap for hands-free recording."),
+        &mut enabled,
+    ) {
+        actions.push(UiAction::SetSmartTaps(enabled));
+    }
+    if enabled {
+        ui.label(RichText::new("Double tap to start. Wait for Listening before speaking. Triple tap when idle for the quick menu.").size(13.0).color(p.muted));
+        ui.label(RichText::new("While recording, tap once for cleaned text or twice for plain text. Esc discards.").size(13.0).color(p.fg));
+    }
+}
+
 fn render_general_dictation_card(
     ui: &mut Ui,
     p: &Palette,
@@ -2884,7 +2915,7 @@ fn render_general_dictation_card(
             ui,
             p,
             "Dictate & Paste hotkey",
-            Some("Hold to talk or tap to lock hands-free. Local speech only — skips AI cleanup."),
+            Some(if cfg!(windows) && view.settings.smart_taps { "Double tap to start or hold to talk." } else { "Hold to talk or tap to lock hands-free. Local speech only — skips AI cleanup." }),
             |ui| {
                 let label = if view.hotkey_display.is_empty() {
                     "Right Ctrl"
@@ -5486,7 +5517,7 @@ pub(crate) fn render_voice_ai(
                 widgets::hline_soft(ui, p);
 
                 // Row 2: In-app Dictate AI cleanup
-                let cleanup_help = "Cleans up text dictated inside Draftr. Dictate & Paste hotkey always skips AI cleanup; Dictate, Clean & Paste always runs local AI cleanup.";
+                let cleanup_help = "Cleans up text dictated inside Draftr. Global hotkeys use their own cleanup settings.";
                 grouped_pref_row(
                     ui,
                     p,
@@ -14370,6 +14401,39 @@ mod tests {
                 "{}: compact_cancel_btn contrast = {ratio:.2} (< 4.5)",
                 theme.label()
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn smart_taps_compact_keyboard_all_palettes() {
+        for theme in ThemeId::ALL {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            for fam in ["semibold", "humanist", "serif"] {
+                fonts.families.insert(FontFamily::Name(fam.into()), fonts.families[&FontFamily::Proportional].clone());
+            }
+            ctx.set_fonts(fonts);
+            let p = theme.palette();
+            crate::theme::apply(&ctx, &p, 1.0);
+            let settings = Settings { smart_taps: true, ..Settings::default() };
+            let view = crate::ui::make_test_view(Page::Settings, &settings);
+            let mut actions = Vec::new();
+            for key in [None, Some(Key::Tab), None, Some(Key::Space)] {
+                let events = key.map(|key| egui::Event::Key {
+                    key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                }).into_iter().collect();
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        smart_taps_row(ui, &p, &view, &mut actions);
+                        assert!(ui.min_rect().right() <= 480.0 && ui.min_rect().bottom() <= 760.0);
+                    });
+                });
+            }
+            assert!(matches!(actions.as_slice(), [UiAction::SetSmartTaps(false)]), "{theme:?}: {actions:?}");
         }
     }
 

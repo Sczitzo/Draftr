@@ -6619,6 +6619,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::SetRestoreClipboard(v) => self.settings.restore_clipboard = v,
+                UiAction::SetSmartTaps(v) => self.settings.smart_taps = v,
                 UiAction::SetQuietMode(v) => self.settings.quiet_mode = v,
                 UiAction::SetAutoPauseMedia(v) => self.settings.auto_pause_media = v,
                 UiAction::SetAutoResumeMedia(v) => self.settings.auto_resume_media = v,
@@ -10409,6 +10410,17 @@ impl DraftrApp {
                 new_text = true;
             }
             match ev {
+                #[cfg(windows)]
+                UiEvent::QuickMenu => {
+                    if self.settings.smart_taps && self.core.phase() == Phase::Idle && !self.preview() {
+                        if let Some(tray) = &self.runtime.tray {
+                            tray.show_quick_menu(self.hwnd);
+                        } else {
+                            winput::show_window(self.hwnd);
+                            self.switch_page(Page::Settings);
+                        }
+                    }
+                }
                 UiEvent::History(e) => {
                     if e.kind != "file_import" {
                         self.last_unsaved_dictation = None;
