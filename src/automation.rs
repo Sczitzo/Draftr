@@ -14,6 +14,7 @@
 
 #[path = "meeting_task_approval.rs"]
 mod meeting_task_approval;
+pub(crate) use meeting_task_approval::discard_removed_meeting_request;
 pub(crate) use meeting_task_approval::{
     pending_meeting_task_proposal, resolve_meeting_task_proposal, MeetingTaskProposal,
 };

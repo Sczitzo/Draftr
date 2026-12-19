@@ -86,17 +86,28 @@ impl MeetingApprovalUi {
         self.reviewing.is_some()
     }
 
+    pub(crate) fn forget_meeting(&mut self, id: u64) {
+        if self.pending.as_ref().is_some_and(|p| p.meeting_number() == id) {
+            self.pending = None;
+        }
+        if self.reviewing.as_ref().is_some_and(|p| p.meeting_number() == id) {
+            self.reviewing = None;
+            self.focus_reject = false;
+        }
+        if self.feedback.as_ref().is_some_and(|f| f.request.meeting_number() == id) {
+            self.feedback = None;
+        }
+    }
+
     fn refresh(&mut self, dir: &Path) {
         match pending_meeting_task_proposal(dir) {
             Ok(pending) => {
-                match (&self.pending, &pending) {
-                    (before, Some(new)) if before.as_ref() != Some(new) => {
-                        self.feedback = None;
-                    }
-                    (Some(old), None) if old.has_expired() => {
-                        self.feedback = Some(Feedback { request: old.clone(), outcome: Outcome::Expired });
-                    }
-                    _ => {}
+                if self.reviewing.is_some() && self.reviewing != pending {
+                    self.reviewing = None;
+                    self.focus_reject = false;
+                }
+                if pending.is_some() && self.pending != pending {
+                    self.feedback = None;
                 }
                 self.pending = pending;
                 self.error = None;
@@ -109,7 +120,7 @@ impl MeetingApprovalUi {
     }
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context, dir: &Path, writes_enabled: bool) {
-        if !writes_enabled && self.pending.is_none() && self.reviewing.is_none() {
+        if !writes_enabled && self.next_poll.is_some() && self.pending.is_none() && self.reviewing.is_none() {
             return;
         }
         let now = Instant::now();
@@ -471,6 +482,53 @@ mod tests {
         let actual_after_click: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(actual_after_click, actual);
+
+        ui.forget_meeting(102);
+        assert!(ui.feedback.is_some());
+        ui.forget_meeting(101);
+        assert!(ui.feedback.is_none());
+
+        // A request that expires during review must leave disk and the dialog.
+        std::fs::write(&path, &raw).unwrap();
+        request();
+        ui.refresh(&fixture);
+        ui.open_review();
+        let stale = ui.reviewing.clone().unwrap();
+        let mut expired = serde_json::to_value(&stale).unwrap();
+        expired["created_unix"] = json!(1);
+        let record = fixture.join("meeting-task-approval.json");
+        std::fs::write(&record, serde_json::to_vec(&expired).unwrap()).unwrap();
+        ui.refresh(&fixture);
+        assert!(!record.exists() && !ui.is_reviewing() && ui.pending.is_none());
+        assert!(ui.feedback.is_none());
+        assert!(resolve_meeting_task_proposal(&fixture, &stale, true).is_err());
+
+        request();
+        ui.refresh(&fixture);
+        ui.open_review();
+        let old = ui.reviewing.clone().unwrap();
+        let delete = |id| crate::meeting::mutate_meetings_locked_at(&fixture, |notes| {
+            notes.retain(|note| note.id != id);
+            true
+        }).unwrap();
+        delete(102);
+        ui.forget_meeting(102);
+        assert!(record.exists() && ui.is_reviewing());
+        delete(101);
+        ui.forget_meeting(101);
+        assert!(!record.exists() && ui.pending.is_none() && !ui.is_reviewing());
+        // Restoring even the byte-identical record must not restore consent.
+        std::fs::write(&path, &raw).unwrap();
+        let mut restarted = MeetingApprovalUi::default();
+        restarted.refresh(&fixture);
+        assert!(restarted.pending.is_none());
+        assert!(resolve_meeting_task_proposal(&fixture, &old, true).is_err());
+        request();
+        assert!(resolve_meeting_task_proposal(&fixture, &old, true).is_err());
+        restarted.refresh(&fixture);
+        restarted.open_review();
+        restarted.decide(&fixture, false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
 
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(fixture.join("settings.json")).unwrap();

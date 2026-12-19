@@ -6060,6 +6060,7 @@ impl DraftrApp {
                 UiAction::MeetingDelete(id) => {
                     if let Ok(num) = id.parse::<u64>() {
                         let clear_deleted_refs = |app: &mut Self| {
+                            app.meeting_approval.forget_meeting(num);
                             if app.meeting_ui.dirty_my_notes.as_ref().is_some_and(|(nid, _, _)| *nid == num) {
                                 app.meeting_ui.dirty_my_notes = None;
                             }

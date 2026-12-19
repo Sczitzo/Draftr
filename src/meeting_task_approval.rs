@@ -75,10 +75,26 @@ fn read_pending(dir: &Path, remove_expired: bool) -> Result<Option<MeetingTaskPr
         return Err("Meeting task approval contains text that cannot be reviewed safely.".into());
     }
     if proposal.has_expired() {
-        if remove_expired { remove_pending(dir)?; }
+        if !remove_expired {
+            // Polling is normally lock-free. Re-read under the writer lock before
+            // removing anything in case another process just staged a replacement.
+            let _lock = DataWriteLock::acquire()?;
+            return read_pending(dir, true);
+        }
+        remove_pending(dir)?;
         return Ok(None);
     }
     Ok(Some(proposal))
+}
+
+// Called under the same write lock as the deletion.
+pub(crate) fn discard_removed_meeting_request(dir: &Path, remaining: &[MeetingNote]) -> Result<(), String> {
+    if let Some(request) = read_pending(dir, true)? {
+        if !remaining.iter().any(|note| note.id == request.meeting_id) {
+            remove_pending(dir)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn pending_meeting_task_proposal(
@@ -426,6 +442,7 @@ mod tests {
         expired.created_unix = 1;
         std::fs::write(fx.0.join(FILE), serde_json::to_vec(&expired).unwrap()).unwrap();
         assert!(pending_meeting_task_proposal(&fx.0).unwrap().is_none());
+        assert!(!fx.0.join(FILE).exists(), "expired task text must leave disk on refresh");
         assert!(resolve_meeting_task_proposal(&fx.0, &expired, true).is_err());
         assert_eq!(fx.bytes(), original);
     }

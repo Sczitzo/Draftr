@@ -369,17 +369,29 @@ pub fn save_meetings(notes: &[MeetingNote]) -> std::io::Result<()> {
 
 /// Strictly load, mutate, and atomically save `%APPDATA%\Draftr\meetings.json` under a single
 /// cross-process `DataWriteLock` so concurrent CLI/MCP edits are preserved and corrupt JSON fails closed.
-pub fn mutate_meetings_locked<M>(mut mutate: M) -> Result<(bool, Vec<MeetingNote>), String>
+pub fn mutate_meetings_locked<M>(mutate: M) -> Result<(bool, Vec<MeetingNote>), String>
+where
+    M: FnMut(&mut Vec<MeetingNote>) -> bool,
+{
+    mutate_meetings_locked_at(&storage::data_dir(), mutate)
+}
+
+pub(crate) fn mutate_meetings_locked_at<M>(dir: &Path, mut mutate: M) -> Result<(bool, Vec<MeetingNote>), String>
 where
     M: FnMut(&mut Vec<MeetingNote>) -> bool,
 {
     let _lock = storage::DataWriteLock::acquire()?;
-    let path = storage::data_dir().join("meetings.json");
+    let path = dir.join("meetings.json");
     let mut notes = load_meetings_from_strict(&path)?;
+    let before = notes.len();
     if !mutate(&mut notes) {
         return Ok((false, notes));
     }
     notes.truncate(MAX_MEETINGS);
+    if notes.len() < before {
+        // Invalidate first so a failed write or Undo cannot resurrect an old consent request.
+        crate::automation::discard_removed_meeting_request(dir, &notes)?;
+    }
     save_meetings_to(&path, &notes).map_err(|e| e.to_string())?;
     Ok((true, notes))
 }
