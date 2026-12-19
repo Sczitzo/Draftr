@@ -590,7 +590,7 @@ mod smart;
 
 #[cfg(windows)]
 mod imp {
-    use super::smart::{Action, Gesture, Session};
+    use super::smart::{Action, FinishTiming, Gesture, Session};
     use super::{
         admit_delivery, binding, resolve_assistant_hotkey, resolve_command_hotkey,
         should_poll_cmd_other_keys, usage_check, Assessment, Binding, Delivery, DeliveryError,
@@ -1041,6 +1041,7 @@ mod imp {
         static OBSERVED_BINDINGS: Cell<[Option<(usize, Binding)>; 2]> = const { Cell::new([None, None]) };
         static OBSERVED_PRESS: Cell<Option<Press>> = const { Cell::new(None) };
         static OBSERVED_DOWN: Cell<[bool; 2]> = const { Cell::new([false, false]) };
+        static FINISH_TIMING: Cell<FinishTiming> = Cell::default();
         static HOOK_MODIFIERS: Cell<u8> = const { Cell::new(0) };
         static EDITOR_GATES: Cell<[Option<Target>; 2]> = const { Cell::new([None; 2]) };
         static LOCAL_PRESSES: Cell<[Option<LocalPress>; 2]> = const { Cell::new([None; 2]) };
@@ -1095,6 +1096,9 @@ mod imp {
                 let is_keydown = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let is_keyup = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
                 if is_keydown || is_keyup {
+                    let mut timing = FINISH_TIMING.get();
+                    timing.observe(event.vkCode, is_keydown, event.time);
+                    FINISH_TIMING.set(timing);
                     HOOK_MODIFIERS.set(update_hook_modifiers(
                         HOOK_MODIFIERS.get(),
                         event.vkCode,
@@ -1972,6 +1976,16 @@ mod imp {
                         });
                     }
                     EDITOR_GATES.set(native_targets);
+                    let mut timing = FINISH_TIMING.get();
+                    let finish_key = if smart_taps && !paused && !plain_cfg.registered
+                        && plain_cfg.hot > 0 && plain_cfg.pad_button.is_none() && plain_cfg.mouse_button.is_none()
+                    {
+                        core.smart_generation().map(|generation| (generation, plain_cfg.hot as u32))
+                    } else {
+                        None
+                    };
+                    timing.arm(finish_key);
+                    FINISH_TIMING.set(timing);
                     let observation = [
                         plain_reg.as_ref().map(|r| (r.id as usize, r.binding)),
                         clean_reg.as_ref().map(|r| (r.id as usize, r.binding)),
@@ -2206,8 +2220,14 @@ mod imp {
                                 None
                             };
                             let keyboard = plain_cfg.pad_button.is_none() && plain_cfg.mouse_button.is_none();
+                            let mut timing = FINISH_TIMING.get();
+                            if plain_edge && !smart.busy() {
+                                timing.accept_first();
+                            }
+                            let completed = timing.reconcile(&mut smart, session, unsafe { GetTickCount() });
+                            FINISH_TIMING.set(timing);
                             let mut shortcut = false;
-                            if keyboard {
+                            if keyboard && (!completed || plain_trigger_down) {
                                 let keys = other_keys(plain_cfg.hot);
                                 if plain_edge {
                                     smart_before = keys;
@@ -2225,6 +2245,9 @@ mod imp {
                                 if let Session::Recording(generation) = session {
                                     core.prepare_smart_finish(generation);
                                 }
+                            }
+                            if abort {
+                                FINISH_TIMING.set(FinishTiming::default());
                             }
                             match smart.step(now, session, target, plain_edge, plain_trigger_down, abort) {
                                 Some(Action::Start(target, hands_free)) => {

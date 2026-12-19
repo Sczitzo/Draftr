@@ -193,6 +193,85 @@ impl<T: Copy + Eq> Gesture<T> {
         }
     }
 }
+
+// Only the active recording's configured finish key and its timing are retained.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FinishTiming {
+    binding: Option<(u64, u32)>,
+    state: TapTiming,
+}
+
+#[derive(Default, Clone, Copy)]
+enum TapTiming {
+    #[default]
+    Idle,
+    Down,
+    Accepted,
+    Released(u32),
+    SecondDown(u32),
+    Complete(u32),
+    Closed,
+}
+
+impl FinishTiming {
+    pub(crate) fn arm(&mut self, binding: Option<(u64, u32)>) {
+        if self.binding != binding {
+            *self = Self { binding, ..Self::default() };
+        }
+    }
+
+    pub(crate) fn observe(&mut self, key: u32, down: bool, tick: u32) {
+        use TapTiming::*;
+        let Some((_, trigger)) = self.binding else { return };
+        if key != trigger {
+            if down && !matches!(self.state, Idle | Complete(_)) {
+                self.state = Closed;
+            }
+            return;
+        }
+        self.state = match (self.state, down) {
+            (Idle, true) => Down,
+            (Down, false) => Idle,
+            (Accepted, false) => Released(tick),
+            (Released(up), true) if tick.wrapping_sub(up) < WINDOW.as_millis() as u32 => SecondDown(tick),
+            (Released(_), true) => Closed,
+            (SecondDown(tick), false) => Complete(tick),
+            (state, _) => state,
+        };
+    }
+
+    // Only a first press accepted by normal polling can acquire a timestamped second tap.
+    pub(crate) fn accept_first(&mut self) {
+        self.state = if matches!(self.state, TapTiming::Down) {
+            TapTiming::Accepted
+        } else {
+            TapTiming::Closed
+        };
+    }
+
+    /// Polling can miss a release or run after the 220 ms deadline. Only
+    /// refine an already active finish. True means both keys were released
+    /// before subsequent typing. Never initiate recording or delivery.
+    pub(crate) fn reconcile<T>(&mut self, gesture: &mut Gesture<T>, session: Session, now: u32) -> bool {
+        let (TapTiming::SecondDown(second) | TapTiming::Complete(second)) = self.state else { return false };
+        let complete = matches!(self.state, TapTiming::Complete(_));
+        self.state = TapTiming::Closed;
+        let Some((generation, _)) = self.binding else { return false };
+        if session != Session::Recording(generation) || now.wrapping_sub(second) > 1500 {
+            return false;
+        }
+        if let Gesture::Counting { session: active, pressed, count, .. } = gesture {
+            if *active == session {
+                // step() still checks cancellation and waits for key-up.
+                *count = 1;
+                *pressed = true;
+                return complete;
+            }
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +468,98 @@ mod tests {
             m.step(t + ms(400), Recording(7), None, false, false, false),
             Some(Finish(7, false))
         );
+    }
+}
+
+#[cfg(test)]
+mod delayed_finish_tests {
+    use super::*;
+
+    #[test]
+    fn smart_finish_uses_the_second_press_time_when_polling_stalls() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for missed_release in [false, true] {
+            let mut g = Gesture::<u32>::default();
+            let session = Session::Recording(17);
+            let mut timing = FinishTiming::default();
+            timing.arm(Some((17, 163)));
+            timing.observe(163, true, 0);
+            timing.accept_first();
+            assert_eq!(g.step(at(0), session, None, true, true, false), None);
+            timing.observe(163, false, 63);
+            if !missed_release {
+                assert_eq!(g.step(at(63), session, None, false, false, false), None);
+            }
+            timing.observe(163, true, 128);
+            timing.observe(163, false, 1027);
+            timing.observe(65, true, 1030);
+            let mut keys = [false; 256];
+            keys[65] = true;
+            let typing = timing.reconcile(&mut g, session, 1035);
+            assert!(typing || !g.shortcut(&keys, &[false; 256], false, 163));
+            assert_eq!(g.step(at(1035), session, None, false, false, false), Some(Action::Finish(17, true)));
+            assert_eq!(g.step(at(1300), session, None, false, false, false), None);
+        }
+    }
+
+    #[test]
+    fn smart_timing_rejects_stale_chords_repeats_and_session_changes() {
+        for reason in ["late", "chord", "repeat", "changed", "expired", "abort", "held"] {
+            let mut t = FinishTiming::default();
+            let mut g = Gesture::<u32>::default();
+            let session = Session::Recording(3);
+            let start = Instant::now();
+            t.arm(Some((3, 163)));
+            t.observe(163, true, u32::MAX - 80);
+            t.accept_first();
+            g.step(start, session, None, true, true, false);
+            if reason != "repeat" {
+                t.observe(163, false, u32::MAX - 20);
+            }
+            g.step(start + Duration::from_millis(60), session, None, false, false, false);
+            if reason == "chord" { t.observe(67, true, 5); }
+            t.observe(163, true, if reason == "late" { 199 } else { 20 });
+            if reason == "changed" { t.arm(Some((4, 163))); }
+            t.reconcile(&mut g, session, if reason == "expired" { 2000 } else { 500 });
+            let now = start + Duration::from_millis(600);
+            let result = g.step(now, session, None, false, reason == "held", reason == "abort");
+            match reason {
+                "abort" => assert_eq!(result, None),
+                "held" => {
+                    assert_eq!(result, None);
+                    assert_eq!(g.step(now, session, None, false, false, false), Some(Action::Finish(3, true)));
+                }
+                _ => assert_eq!(result, Some(Action::Finish(3, false)), "{reason}"),
+            }
+        }
+    }
+
+    #[test]
+    fn smart_finish_latches_only_the_next_press_and_keeps_it_after_typing() {
+        for timely in [true, false] {
+            let mut t = FinishTiming::default();
+            let mut g = Gesture::<u32>::default();
+            let session = Session::Recording(3);
+            let start = Instant::now();
+            t.arm(Some((3, 163)));
+            t.observe(163, true, 0);
+            t.accept_first();
+            g.step(start, session, None, true, true, false);
+            t.observe(163, false, 60);
+            g.step(start + Duration::from_millis(60), session, None, false, false, false);
+            if timely {
+                t.observe(163, true, 120);
+                t.observe(163, false, 170);
+                t.observe(65, true, 180);
+            } else {
+                t.observe(163, true, 500);
+                t.observe(163, false, 550);
+                t.observe(163, true, 600);
+            }
+            t.reconcile(&mut g, session, 700);
+            assert_eq!(g.step(start + Duration::from_millis(700), session, None, false, false, false),
+                Some(Action::Finish(3, timely)));
+        }
     }
 }
