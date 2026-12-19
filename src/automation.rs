@@ -8,8 +8,15 @@
 //!
 //! Safety invariants:
 //! - Read-only by default; write actions return an actionable error until opted in.
+//! - Meeting task requests only stage a local proposal; only the GUI can apply it.
 //! - Zero destructive delete-all, microphone capture, or screen capture tools.
 
+
+#[path = "meeting_task_approval.rs"]
+mod meeting_task_approval;
+pub(crate) use meeting_task_approval::{
+    pending_meeting_task_proposal, resolve_meeting_task_proposal, MeetingTaskProposal,
+};
 
 use crate::cleanup;
 use crate::dictionary::{self, DictSource};
@@ -202,6 +209,7 @@ fn load_meetings_in(dir: &Path) -> Result<Vec<MeetingNote>, ToolError> {
     meeting::load_meetings_from_strict(&dir.join("meetings.json")).map_err(ToolError::Execution)
 }
 
+#[cfg(test)]
 fn save_meetings_in(dir: &Path, notes: &[MeetingNote]) -> Result<(), ToolError> {
     ensure_dir(dir)?;
     meeting::save_meetings_to(&dir.join("meetings.json"), notes)
@@ -421,11 +429,11 @@ pub fn mcp_tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "manage_task",
-            "description": "Add a manual task or toggle any task by key (write-gated).",
+            "description": "Add a manual task, toggle a manual or Scratchpad task, or stage set_done/set_open for one meeting task for approval in Draftr (write-gated).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["add", "toggle"]},
+                    "action": {"type": "string", "enum": ["add", "toggle", "set_done", "set_open"]},
                     "text": {"type": "string"},
                     "task_key": {"type": "string"},
                     "priority": {"type": "string", "enum": ["low", "normal", "high"]},
@@ -1155,9 +1163,9 @@ fn parse_priority(raw: Option<&str>) -> Result<TaskPriority, ToolError> {
 
 fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
     let action = req_str(args, "action")?.trim().to_ascii_lowercase();
-    if !matches!(action.as_str(), "add" | "toggle") {
+    if !matches!(action.as_str(), "add" | "toggle" | "set_done" | "set_open") {
         return Err(ToolError::InvalidParams(format!(
-            "Unsupported manage_task action '{action}' (expected add or toggle)."
+            "Unsupported manage_task action '{action}' (expected add, toggle, set_done, or set_open)."
         )));
     }
     require_writes_allowed(ctx)?;
@@ -1186,6 +1194,10 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
                 "task": added,
             }))
         }
+        "set_done" | "set_open" => {
+            let task_key = req_str(args, "task_key")?.trim();
+            meeting_task_approval::propose(ctx, task_key, action == "set_done")
+        }
         "toggle" => {
             let task_key = req_str(args, "task_key")?.trim();
             let normalized_key = if task_key.bytes().all(|b| b.is_ascii_digit()) {
@@ -1194,20 +1206,23 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
                 task_key.to_owned()
             };
 
+            if normalized_key.starts_with("meeting:") {
+                return Err(ToolError::InvalidParams(
+                    "Meeting tasks require set_done or set_open and approval in Draftr.".into(),
+                ));
+            }
             let mut store = load_tasks_in(&ctx.data_dir)?;
             let mut scratch = load_scratchpad_in(&ctx.data_dir)?;
-            let mut meetings = load_meetings_in(&ctx.data_dir)?;
-
             let new_done = tasks::toggle_task_by_key(
                 &normalized_key,
                 &mut store,
                 &mut scratch,
-                &mut meetings,
+                &mut [],
                 now_unix,
             )
             .ok_or_else(|| {
                 ToolError::Execution(format!(
-                    "Task '{normalized_key}' not found (expected manual:<id>, scratch:<note_id>:<line>, or meeting:<meeting_id>:<item_index>)."
+                    "Task '{normalized_key}' not found (expected manual:<id>, scratch:<note_id>:<line>; use set_done or set_open for meeting tasks)."
                 ))
             })?;
 
@@ -1215,9 +1230,6 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
                 save_tasks_in(&ctx.data_dir, &store)?;
             } else if normalized_key.starts_with("scratch:") {
                 save_scratchpad_in(&ctx.data_dir, &scratch)?;
-            } else if normalized_key.starts_with("meeting:") {
-                save_meetings_in(&ctx.data_dir, &meetings)?;
-                save_tasks_in(&ctx.data_dir, &store)?;
             }
             maybe_notify_gui(ctx);
 
@@ -1966,6 +1978,7 @@ mod tests {
     #[test]
     fn headless_dictations_meetings_ask_tasks_scratchpad_insights_and_personalization_roundtrip() {
         let dir = temp_data_dir("full");
+        save_settings_in(&dir, &Settings { mcp_allow_writes: true, ..Settings::default() }).unwrap();
         let now_unix = storage::now_unix();
 
         // Seed rotated history.1.jsonl + active history.jsonl
@@ -2126,7 +2139,7 @@ mod tests {
         let open_tasks = execute_tool(&ctx, "list_tasks", &json!({"status": "open"})).unwrap();
         assert_eq!(open_tasks["open_count"], 3); // 1 manual + 1 scratchpad + 1 meeting
 
-        // Toggle all 3 task sources and verify persistence
+        // Manual and scratchpad toggle directly; meeting tasks require local approval.
         assert_eq!(
             execute_tool(&ctx, "manage_task", &json!({"action": "toggle", "task_key": manual_key}))
                 .unwrap()["done"],
@@ -2141,11 +2154,19 @@ mod tests {
             .unwrap()["done"],
             true
         );
+        let approval_args = json!({"action": "set_done", "task_key": "meeting:42:0"});
+        let proposal_result = execute_tool(&ctx, "manage_task", &approval_args).unwrap();
+        assert_eq!(proposal_result["status"], "pending_approval");
+        assert_eq!(proposal_result["task_changed"], false);
+        let pending = pending_meeting_task_proposal(&dir).unwrap().unwrap();
+        assert!(!pending.current_done);
+        assert!(pending.desired_done);
         assert_eq!(
-            execute_tool(&ctx, "manage_task", &json!({"action": "toggle", "task_key": "meeting:42:0"}))
-                .unwrap()["done"],
-            true
+            execute_tool(&ctx, "list_tasks", &json!({"status": "open"})).unwrap()["open_count"],
+            1
         );
+        resolve_meeting_task_proposal(&dir, &pending, true).unwrap();
+        assert!(resolve_meeting_task_proposal(&dir, &pending, true).is_err());
 
         let open_after = execute_tool(&ctx, "list_tasks", &json!({"status": "open"})).unwrap();
         assert_eq!(open_after["open_count"], 0);

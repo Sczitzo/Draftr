@@ -775,6 +775,7 @@ pub struct DraftrApp {
     feedback_gen: u64,
     feedback_cancel: Option<Arc<AtomicBool>>,
     report_modal: ui::ReportModalState,
+    meeting_approval: ui::meeting_approval::MeetingApprovalUi,
     report_rx: Option<Receiver<(u64, Result<(), String>)>>,
     report_gen: u64,
     report_cancel: Option<Arc<AtomicBool>>,
@@ -1448,6 +1449,7 @@ impl DraftrApp {
             feedback_gen: 0,
             feedback_cancel: None,
             report_modal: ui::ReportModalState::default(),
+            meeting_approval: ui::meeting_approval::MeetingApprovalUi::default(),
             report_rx: None,
             report_gen: 0,
             report_cancel: None,
@@ -10892,8 +10894,20 @@ impl DraftrApp {
         }
     }
 
+    fn meeting_approval_available(&self) -> bool {
+        !self.preview()
+            && !self.report_modal.open
+            && !self.hotkey_modal.open
+            && !self.tour_state.active
+            && !self.show_mode_picker
+            && !self.show_whats_new
+            && !self.mic_quiz.open
+            && self.scratchpad_transform.is_none()
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.hotkey_modal.open
+        if (self.meeting_approval.is_reviewing() && self.meeting_approval_available())
+            || self.hotkey_modal.open
             || self.report_modal.open
             || self.show_mode_picker
             || self.show_whats_new
@@ -14666,6 +14680,11 @@ impl DraftrApp {
     }
 
     fn render_central(&mut self, ctx: &egui::Context, p: &Palette, max_w: f32, margin: Margin, actions: &mut Vec<UiAction>) {
+        if !self.preview() {
+            let profile = storage::data_dir();
+            self.meeting_approval.poll(ctx, &profile, self.settings.mcp_allow_writes);
+            self.meeting_approval.render_notice(ctx, p, self.page == Page::Meetings);
+        }
         // Prepare cached snapshots for view
         self.ensure_view_caches(ctx);
         let (hotkey_display, hotkey_parts) = self.hotkey_display_parts();
@@ -14864,13 +14883,12 @@ impl DraftrApp {
                                     }
                                 }
                                 match self.page {
-                                    Page::Meetings => ui::meetings_history::render_meetings(
-                                        ui,
-                                        p,
-                                        &view,
-                                        &mut self.meeting_ui,
-                                        actions,
-                                    ),
+                                    Page::Meetings => {
+                                        self.meeting_approval.render_meetings_feedback(ui, p);
+                                        ui::meetings_history::render_meetings(
+                                            ui, p, &view, &mut self.meeting_ui, actions,
+                                        );
+                                    }
                                     Page::Scratchpad => ui::scratchpad_tasks::render_scratchpad(
                                         ui,
                                         p,
@@ -15136,6 +15154,19 @@ impl DraftrApp {
 
         if self.mic_quiz.open {
             ui::dictate_lab::render_mic_quiz_modal(ctx, p, &view, actions);
+        }
+
+        if self.meeting_approval_available() {
+            let profile = storage::data_dir();
+            if let Some(Ok(true)) = self.meeting_approval.render_dialog(ctx, p, &profile, self.settings.mcp_allow_writes) {
+                match self.core.reload_meetings_from_disk(&profile) {
+                    Ok(_) => {
+                        self.sync_meetings_ui();
+                        self.refresh_unified_tasks();
+                    }
+                    Err(_) => self.meeting_approval.note_refresh_failed(),
+                }
+            }
         }
 
         // Navigation behind the guide must never leave a spotlight on an
@@ -18567,7 +18598,7 @@ fn format_hotkey_label(val: &str) -> String {
     winput::hotkey_label(val)
 }
 
-fn install_fonts(ctx: &egui::Context) {
+pub(crate) fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let base: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut prop = base.clone();
@@ -19230,6 +19261,7 @@ mod close_policy_tests {
             feedback_gen: 0,
             feedback_cancel: None,
             report_modal: crate::ui::ReportModalState::default(),
+            meeting_approval: crate::ui::meeting_approval::MeetingApprovalUi::default(),
             report_rx: None,
             report_gen: 0,
             report_cancel: None,

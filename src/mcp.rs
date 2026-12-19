@@ -441,6 +441,53 @@ mod tests {
     }
 
     #[test]
+    fn mcp_meeting_task_requests_do_not_apply_or_list_an_approval_tool() {
+        let dir = temp_dir("meeting-review");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+        let fixture = r#"[{"id":7,"ts":"2026-12-18 14:00","title":"Fictional review","duration_secs":10,"loopback_used":false,"transcript":"","summary":"","action_items":["Check captions"]}]"#;
+        let path = dir.join("meetings.json");
+        std::fs::write(&path, fixture).unwrap();
+
+        let request = |action: &str| {
+            handle_message(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "manage_task", "arguments": {
+                    "action": action, "task_key": "meeting:7:0"
+                }}
+            }).to_string(), &ctx).unwrap()
+        };
+        let tools = handle_message(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            &ctx,
+        ).unwrap();
+        let names = tools["result"]["tools"].as_array().unwrap();
+        assert!(!names.iter().any(|tool| tool["name"].as_str().unwrap().contains("approve")));
+        let manage = names.iter().find(|tool| tool["name"] == "manage_task").unwrap();
+        assert_eq!(
+            manage["inputSchema"]["properties"]["action"]["enum"],
+            json!(["add", "toggle", "set_done", "set_open"])
+        );
+
+        let disabled = request("set_done");
+        assert_eq!(disabled["result"]["isError"], true);
+        assert!(crate::automation::pending_meeting_task_proposal(&dir).unwrap().is_none());
+        std::fs::write(dir.join("settings.json"), br#"{"mcp_allow_writes":true}"#).unwrap();
+        let proposed = request("set_done");
+        assert_eq!(proposed["result"]["isError"], false);
+        let content: Value = serde_json::from_str(
+            proposed["result"]["content"][0]["text"].as_str().unwrap(),
+        ).unwrap();
+        assert_eq!(content["status"], "pending_approval");
+        assert_eq!(content["task_changed"], false);
+        assert_eq!(request("toggle")["error"]["code"], JSONRPC_INVALID_PARAMS);
+        assert_eq!(request("approve")["error"]["code"], JSONRPC_INVALID_PARAMS);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fixture);
+        assert!(crate::automation::pending_meeting_task_proposal(&dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
     fn mcp_enforces_write_gate_error_codes_utf8_and_line_size_bounds() {
         let dir = temp_dir("errors");
         // Default read-only mode (mcp_allow_writes = false).
