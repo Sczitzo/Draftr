@@ -2191,6 +2191,11 @@ mod imp {
                             let abort = esc_now || shortcut || clean_busy || cmd_busy || asst_busy
                                 || (phase == Phase::Working && (!can_accept_stacked || target.is_some_and(Target::is_ours)))
                                 || (phase == Phase::Recording && smart_generation.is_none());
+                            if plain_edge && !abort && !smart.busy() {
+                                if let Session::Recording(generation) = session {
+                                    core.prepare_smart_finish(generation);
+                                }
+                            }
                             match smart.step(now, session, target, plain_edge, plain_trigger_down, abort) {
                                 Some(Action::Start(target, hands_free)) => {
                                     if let Session::Idle(previous) = session {

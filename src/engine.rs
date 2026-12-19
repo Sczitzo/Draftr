@@ -266,7 +266,11 @@ struct CommittedPiece {
 
 type DictFingerprint = Vec<(String, String, bool, crate::dictionary::DictSource)>;
 
+#[derive(Clone)]
 struct LiveCache {
+    smart: bool,
+    finish_requested: bool,
+    prepared: Option<PreparedSpeech>,
     gen: u64,
     vocab: String,
     speech_language: String,
@@ -293,6 +297,9 @@ struct LiveCache {
 impl Default for LiveCache {
     fn default() -> Self {
         Self {
+            smart: false,
+            finish_requested: false,
+            prepared: None,
             gen: 0,
             vocab: String::new(),
             speech_language: "en".into(),
@@ -1929,6 +1936,17 @@ impl Core {
         self.emit(UiEvent::QuickMenu);
     }
 
+    // A hint only: never select a result, stop the recorder or deliver on key-down.
+    pub fn prepare_smart_finish(&self, generation: u64) {
+        let (lock, wake) = &self.live_cache;
+        if let Ok(mut cache) = lock.try_lock() {
+            if cache.smart && cache.gen == generation && !cache.sealed && !cache.abandoned {
+                cache.finish_requested = true;
+                wake.notify_all();
+            }
+        }
+    }
+
     pub fn smart_generation(&self) -> Option<u64> {
         let state = self.shared.lock().unwrap();
         (state.phase == Phase::Recording && state.smart_recording).then_some(state.rec_gen)
@@ -2508,8 +2526,24 @@ fn live_preview(
         let sh = core.shared.lock().unwrap();
         sh.phase == Phase::Recording && sh.rec_gen == gen
     };
+    let smart = core.smart_generation() == Some(gen);
+    let mut checked_end = 0;
+    let mut pause = SmartPause::default();
     loop {
-        std::thread::sleep(Duration::from_millis(100));
+        let requested = if smart {
+            let (lock, wake) = &core.live_cache;
+            let cache = lock.lock().unwrap();
+            let (mut cache, _) = wake.wait_timeout_while(cache, Duration::from_millis(40), |c| {
+                c.gen == gen && !c.finish_requested && !c.abandoned && !c.sealed
+            }).unwrap();
+            if cache.gen != gen || cache.abandoned || cache.sealed {
+                return;
+            }
+            std::mem::take(&mut cache.finish_requested)
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+            false
+        };
         if !alive(&core) {
             return;
         }
@@ -2519,11 +2553,19 @@ fn live_preview(
         {
             continue;
         }
-        if Instant::now() < next_at {
-            continue;
-        }
         let n = tap.len_16k();
-        if n < MIN_AUDIO || n < last_len + MIN_NEW {
+        let due = Instant::now() >= next_at && n >= MIN_AUDIO && n >= last_len + MIN_NEW;
+        let mut prepare = false;
+        // Normal preview owns its deadlines, including committing complete
+        // sentences for cleanup. Extra work only fits between these deadlines.
+        if smart && (MIN_AUDIO..=60 * SR).contains(&n)
+            && (requested || n >= checked_end + SR / 40)
+        {
+            checked_end = n;
+            let edge = tap.range_16k(n - PREVIEW_WIN, n);
+            prepare = pause.prepare(due, quiet_finish(&edge, PREVIEW_WIN, silence_rms));
+        }
+        if !due && !prepare {
             continue;
         }
         // Never wait for the engine: if it's busy, skip this run.
@@ -2534,6 +2576,36 @@ fn live_preview(
         let Some(eng) = guard.as_mut() else { return };
         if !eng.supports_live_preview() {
             return;
+        }
+        if prepare && matches!(eng, Speech::Dll(_)) {
+            // Reuse the live worker and the very same final recognition and
+            // question-repair logic. Never hold the cache lock during inference.
+            let audio = tap.range_16k(0, n);
+            let snapshot = core.live_cache.0.lock().unwrap().clone();
+            if snapshot.gen != gen || !alive(&core) {
+                return;
+            }
+            if !snapshot.failed && quiet_finish(&audio, n, silence_rms)
+                && speech::peak_window_rms(&audio) >= silence_rms
+            {
+                if let Ok(transcript) = resolve_incremental_transcript(
+                    &audio, &snapshot, gen, &vocab, &snapshot.speech_language, silence_rms,
+                    true, |chunk| eng.transcribe(chunk, &vocab),
+                ) {
+                    if !transcript.raw.is_empty() {
+                        let mut cache = core.live_cache.0.lock().unwrap();
+                        if cache.gen == gen && !cache.abandoned && !cache.sealed {
+                            cache.prepared = Some(PreparedSpeech {
+                                end: n, committed: committed_upto, transcript,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if !due {
+            continue;
         }
         let speculative_tail = eng.supports_speculative_tail();
         let (max_chunk, search_min) = eng.live_chunk_bounds();
@@ -2553,7 +2625,7 @@ fn live_preview(
             };
             let piece = &uncommitted[local_off..local_off + rel_cut];
             let mut piece_text = String::new();
-            if speech::peak_window_rms(piece) >= silence_rms {
+            if tail_has_speech(piece, silence_rms, smart) {
                 match eng.transcribe(piece, &vocab) {
                     Ok(t) => piece_text = t.trim().to_string(),
                     Err(_) => failed = true,
@@ -2584,7 +2656,7 @@ fn live_preview(
         let mut tail_text = String::new();
         let remaining = &uncommitted[local_off..];
         if speculative_tail && !failed && remaining.len() > SR / 2 && alive(&core) {
-            if speech::peak_window_rms(remaining) >= silence_rms {
+            if tail_has_speech(remaining, silence_rms, smart) {
                 match eng.transcribe(remaining, &vocab) {
                     Ok(t) => tail_text = t.trim().to_string(),
                     Err(_) => failed = true,
@@ -4071,6 +4143,7 @@ fn commit_dictation_start_state(
         let (lock, cvar) = &core.live_cache;
         *lock.lock().unwrap() = LiveCache {
             gen,
+            smart: mode == DictationCleanupMode::Smart,
             vocab: preclean_vocab,
             speech_language: s.speech_language.clone(),
             cleanup: cleanup_enabled,
@@ -7883,6 +7956,47 @@ pub(crate) fn sample_recording_outcome(samples: Vec<f32>, held: Duration) -> Str
     state.outcome.take().map_or_else(String::new, |(message, _)| message)
 }
 
+#[derive(Default)]
+struct SmartPause {
+    attempted: bool,
+}
+
+impl SmartPause {
+    fn prepare(&mut self, preview_due: bool, quiet: bool) -> bool {
+        if !quiet {
+            self.attempted = false;
+        }
+        if preview_due || !quiet || self.attempted {
+            return false;
+        }
+        self.attempted = true;
+        true
+    }
+}
+
+fn tail_has_speech(samples: &[f32], threshold: f32, smart: bool) -> bool {
+    if smart {
+        samples.chunks(160).any(|w| speech::rms(w) >= threshold)
+    } else {
+        speech::peak_window_rms(samples) >= threshold
+    }
+}
+
+#[derive(Clone)]
+struct PreparedSpeech {
+    end: usize,
+    committed: usize,
+    transcript: IncrementalTranscript,
+}
+
+// Require a quiet seam and check 10 ms frames after it. Averaging over 100 ms
+// alone can hide a soft final consonant or a word spoken after the first tap.
+fn quiet_finish(samples: &[f32], end: usize, threshold: f32) -> bool {
+    end >= PREVIEW_WIN && end <= samples.len()
+        && samples[end - PREVIEW_WIN..].chunks(160).all(|w| speech::rms(w) < threshold)
+}
+
+#[derive(Clone)]
 struct IncrementalTranscript {
     raw: String,
     tail_raw: String,
@@ -7982,9 +8096,20 @@ fn resolve_incremental_transcript(
     let can_reuse = can_reuse_engine
         && cache.gen == gen
         && !cache.failed
+        && !cache.abandoned
         && cache.vocab == vocab
         && cache.speech_language == speech_language
         && cache.committed_upto <= samples.len();
+
+    if can_reuse && cache.smart {
+        if let Some(ready) = &cache.prepared {
+            if ready.committed == cache.committed_upto
+                && quiet_finish(samples, ready.end, silence_rms)
+            {
+                return Ok(ready.transcript.clone());
+            }
+        }
+    }
 
     let clean_tail_boundary = cache.tail_end == cache.committed_upto
         || cache.tail_end == samples.len()
@@ -7997,7 +8122,10 @@ fn resolve_incremental_transcript(
         && cache.tail_end <= samples.len()
         && clean_tail_boundary
         && (cache.committed_upto > 0 || !cache.tail_text.is_empty())
-        && speech::peak_window_rms(&samples[cache.tail_end..]) < silence_rms
+        // An empty preview cannot certify that the audio it covered was silent.
+        && !(cache.smart && cache.tail_text.trim().is_empty()
+            && tail_has_speech(&samples[cache.committed_upto..cache.tail_end], silence_rms, true))
+        && !tail_has_speech(&samples[cache.tail_end..], silence_rms, cache.smart)
     {
         return Ok(finish_cached_transcript(
             samples, &cache.committed, cache.tail_text.trim().to_owned(), cache.tail_end, speech_language, &mut transcribe,
@@ -8006,7 +8134,7 @@ fn resolve_incremental_transcript(
 
     if can_reuse && cache.committed_upto > 0 {
         let tail_slice = &samples[cache.committed_upto..];
-        let tail_raw = if speech::peak_window_rms(tail_slice) >= silence_rms {
+        let tail_raw = if tail_has_speech(tail_slice, silence_rms, cache.smart) {
             transcribe(tail_slice)?.trim().to_string()
         } else {
             String::new()
@@ -9007,29 +9135,7 @@ fn process_dictation_into_delivery(
                 cache.sealed = true;
                 cvar.notify_all();
             }
-            LiveCache {
-                gen: cache.gen,
-                vocab: cache.vocab.clone(),
-                speech_language: cache.speech_language.clone(),
-                cleanup: cache.cleanup,
-                style: cache.style,
-                tone: cache.tone,
-                quiet_mode: cache.quiet_mode,
-                local_ai_backend: cache.local_ai_backend,
-                local_ai_model_id: cache.local_ai_model_id.clone(),
-                local_model: cache.local_model.clone(),
-                ollama_url: cache.ollama_url.clone(),
-                dict_fingerprint: cache.dict_fingerprint.clone(),
-                committed_upto: cache.committed_upto,
-                committed: cache.committed.clone(),
-                tail_end: cache.tail_end,
-                tail_text: cache.tail_text.clone(),
-                failed: cache.failed,
-                sealed: cache.sealed,
-                abandoned: cache.abandoned,
-                preclean_active: cache.preclean_active,
-                preclean_cancel: Arc::clone(&cache.preclean_cancel),
-            }
+            cache.clone()
         };
         let can_reuse_engine = g.as_ref().is_some_and(Speech::supports_live_preview);
         resolve_incremental_transcript(
@@ -10292,6 +10398,88 @@ mod offline_flow {
             &settings, "Use version 1.4, make that version 1.5.", &pieces, "make that version 1.5.",
             |_| panic!("Do not separately edit an incomplete correction"),
         ).is_none());
+    }
+
+    #[test]
+    fn smart_finish_pause_preserves_scheduled_preview_and_rearms_only_on_speech() {
+        let mut pause = SmartPause::default();
+        assert!(!pause.prepare(false, false), "speaking");
+        assert!(pause.prepare(false, true), "first quiet seam");
+        assert!(!pause.prepare(false, true), "do not loop on a failed decode");
+        assert!(!pause.prepare(true, true), "scheduled commit gets priority");
+        assert!(!pause.prepare(false, false));
+        assert!(!pause.prepare(true, true), "do not starve the live indicator");
+        assert!(pause.prepare(false, true), "new utterance");
+    }
+
+    #[test]
+    fn smart_finish_prefetch_validates_the_audio_and_session() {
+        let mut audio = vec![0.1; 16000];
+        audio.extend(vec![0.; 3200]);
+        let mut cache = LiveCache {
+            smart: true,
+            gen: 41,
+            prepared: Some(PreparedSpeech {
+                end: audio.len(),
+                committed: 0,
+                transcript: IncrementalTranscript {
+                    raw: "Don't send it.".into(), tail_raw: "Don't send it.".into(),
+                    committed_count: 0, preclean_eligible: false, repaired_question_pause: false,
+                },
+            }),
+            ..LiveCache::default()
+        };
+        let get = |c: &LiveCache, data: &[f32], gen, vocab: &str, lang: &str, reuse| {
+            resolve_incremental_transcript(data, c, gen, vocab, lang, 0.004, reuse,
+                |_| Ok("fresh".into())).unwrap().raw
+        };
+        let read = |c: &LiveCache, data: &[f32]| get(c, data, 41, "", "en", true);
+        audio.extend(vec![0.; 3520]);
+        assert_eq!(read(&cache, &audio), "Don't send it.");
+        assert_eq!(read(&cache, &audio[..15000]), "fresh");
+        assert_eq!(get(&cache, &audio, 42, "", "en", true), "fresh");
+        assert_eq!(get(&cache, &audio, 41, "new", "en", true), "fresh");
+        assert_eq!(get(&cache, &audio, 41, "", "fr", true), "fresh");
+        assert_eq!(get(&cache, &audio, 41, "", "en", false), "fresh");
+        cache.failed = true;
+        assert_eq!(read(&cache, &audio), "fresh");
+        cache.failed = false;
+        cache.abandoned = true;
+        assert_eq!(read(&cache, &audio), "fresh");
+        cache.abandoned = false;
+        // A short soft ending hidden by a 100 ms average must force a new decode.
+        cache.tail_end = 19200;
+        cache.tail_text = "stale preview".into();
+        audio[19420..19580].fill(0.009);
+        assert_eq!(read(&cache, &audio), "fresh");
+        audio.extend(vec![0.15; 1600]);
+        assert_eq!(read(&cache, &audio), "fresh");
+    }
+
+    #[test]
+    fn smart_finish_rescans_empty_preview_at_every_frame_offset() {
+        let cache = LiveCache {
+            gen: 7,
+            smart: true,
+            committed_upto: 16000,
+            committed: vec![CommittedPiece {
+                raw: "First sentence.".into(), cleaned: PieceClean::Pending, sample_end: 16000,
+            }],
+            tail_end: 25600,
+            ..LiveCache::default()
+        };
+        for offset in 0..160 {
+            let mut samples = vec![0.0; cache.tail_end + 3200];
+            samples[..16000].fill(0.1);
+            samples[17600 + offset..17760 + offset].fill(0.009);
+            let mut calls = 0;
+            resolve_incremental_transcript(&samples, &cache, 7, "", "en", 0.004, true, |tail| {
+                assert_eq!(tail, &samples[16000..]);
+                calls += 1;
+                Ok("Wait.".into())
+            }).unwrap();
+            assert_eq!(calls, 1, "missed ending at offset {offset}");
+        }
     }
 
     #[test]
