@@ -4,6 +4,8 @@
 
 ## Windows download
 
+If Windows reports a missing MSVCP140.dll, VCRUNTIME140.dll or VCRUNTIME140_1.dll, use the [Microsoft Visual C++ v14 x64 installer](https://aka.ms/vc14/vc_redist.x64.exe), then reopen Draftr. This prerequisite is separate from the Draftr ZIP and updater.
+
 - [Draftr v1.24.1 release and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) — Download Draftr-v1.24.1-windows-x64.zip (729 MB). Extract all 25 files (819 MB) before opening Draftr.exe. Allow 2 GB free for the ZIP and extracted folder together. Normal in-app updates download only the updated executables (~30 MB) and reuse the local English speech model.
 - The extracted folder includes the 731.4 MB speech model, 27.3 MB desktop app, 3.7 MB command-line tool and 56.8 MB of supporting files. Bundled CPU speech uses ~458–486 MiB private memory (8 GB+ system RAM recommended; 0 MB VRAM; older 4-core laptops untested) and warms in ~1.1 s at launch (~0.28 s cached).
 - Optional Built-in Local AI (`llama-server.exe` Vulkan GPU with automatic `--n-gpu-layers 0` CPU fallback, 15 s live dictation timeout to deterministic filler cleanup, and 0 MB idle VRAM unload after 3 min or fullscreen games) offers 3 Apache-2.0 models: Qwen 2.5 1.5B (986 MB disk, ~1.5 GB VRAM fast default), Qwen 3 4B (2.5 GB disk, ~3.3 GB VRAM balanced), and Qwen 2.5 7B (4.7 GB disk, ~5.4 GB VRAM). Optional Ollama catalog models add about 2.0–6.6 GB each.

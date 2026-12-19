@@ -468,6 +468,9 @@ mod tests {
         fx.call("set_done", 101, 0).unwrap();
         let mut expired = fx.pending();
         expired.created_unix = 1;
+        // The poll never waits on a competing writer. Reserve the shared mutex
+        // for this deterministic cleanup check while other tests write.
+        let _lock = DataWriteLock::acquire().unwrap();
         std::fs::write(fx.0.join(FILE), serde_json::to_vec(&expired).unwrap()).unwrap();
         assert!(pending_meeting_task_proposal(&fx.0).unwrap().is_none());
         assert!(!fx.0.join(FILE).exists(), "expired task text must leave disk on refresh");

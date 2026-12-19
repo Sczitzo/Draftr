@@ -61,6 +61,8 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 
 ### Prerequisites
 
+- **Windows runtime.** If Draftr fails to start with error `0xc0000135` or Windows reports a missing `MSVCP140.dll`, `VCRUNTIME140.dll` or `VCRUNTIME140_1.dll`, install [Microsoft’s Visual C++ v14 Redistributable for x64](https://aka.ms/vc14/vc_redist.x64.exe) and reopen Draftr. For an offline PC, save the installer before disconnecting. Draftr does not install this prerequisite or include it in app updates. [Microsoft’s download guide](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)
+
 - **CPU & RAM (offline English dictation):** 64-bit Windows 10 or 11 (x64) or **Apple Silicon macOS 14.2 Sonoma+** (`arm64` — M1/M2/M3/M4) and a microphone. On Windows, bundled English speech (`Parakeet 0.6B`) runs offline on CPU across up to 8 threads, using **~458–486 MiB** private memory for the app and isolated speech worker (`0 MB` GPU memory). On Apple Silicon Mac, Draftr runs native Metal-accelerated Whisper (or Apple SpeechAnalyzer on macOS 26+) and caps CPU fallback threads to Apple Performance cores for `8 GB+` unified-memory Macs. **8 GB+ system RAM** is recommended; latency on older 4-core Windows laptops has not been benchmarked. No dedicated GPU, account, API key, Python, or Node.js is required.
 - **Disk space:** On Windows, allow **2 GB free** on the same drive to download (`729 MB`) and extract (`819 MB`) the ZIP. On macOS, `Draftr-v1.24.1-macos-arm64.dmg` is **14.7 MB** plus whichever offline speech model you choose in **App Preferences → Shortcuts & Engines** (for example, `Whisper Small.en` ~190 MB or `Large v3 Turbo` ~574 MB). Leave extra room for recordings and any optional local AI models you download.
 - **Optional Built-in Local AI cleanup (GPU & automatic fallback):** Downloadable in one click inside **App Preferences → Shortcuts & Engines**, built-in `llama-server` runs on Vulkan GPUs (Windows) or Apple Metal GPUs (macOS) (`0 MB` startup VRAM; unloads back to `0 MB` after 3 minutes idle or when a fullscreen 3D game runs on Windows) with Apache-2.0 models including:
@@ -71,6 +73,26 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 - **Building from source (contributors):** On Windows, Rust MSVC toolchain (`stable-x86_64-pc-windows-msvc`) and Windows 10/11 SDK. On macOS Apple Silicon, Rust `aarch64-apple-darwin`, Xcode Command Line Tools, and CMake.
 
 > **Platform note:** Draftr is a native pure-Rust desktop application (`eframe` + Win32/WASAPI on Windows; `eframe` + AppKit/CoreAudio/Metal on Apple Silicon macOS), so it runs directly on Windows or macOS rather than inside Linux browser sandboxes such as GitHub Codespaces or Gitpod.
+
+<details>
+<summary>Verify a downloaded v1.24.1 file before opening it</summary>
+
+Run the command for your platform in the folder where you saved the download. If verification fails, stop and leave the file unopened.
+
+**Windows PowerShell**
+
+```powershell
+$zip = ".\Draftr-v1.24.1-windows-x64.zip"
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "421490986C004023BD4333457BB8E6C7A55DE91638C998B55573093E3935A76F") { throw "SHA-256 mismatch" }
+```
+
+**macOS Terminal**
+
+```sh
+echo "2818eb0427fff628234da23870c955d24c25fdb6d1eada6714b1a94c0bd31a3e  Draftr-v1.24.1-macos-arm64.dmg" | shasum -a 256 -c -
+```
+
+</details>
 
 ### Windows download
 

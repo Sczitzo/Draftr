@@ -86,6 +86,14 @@ impl MeetingApprovalUi {
         self.reviewing.is_some()
     }
 
+    pub(crate) fn prune_feedback(&mut self, notes: &[crate::meeting::MeetingNote]) {
+        if let Some(request) = self.feedback.as_ref().and_then(|f| f.request.as_ref()) {
+            if !notes.iter().any(|n| n.id == request.meeting_number()) {
+                self.feedback = None;
+            }
+        }
+    }
+
     pub(crate) fn forget_meeting(&mut self, id: u64) {
         if self.pending.as_ref().is_some_and(|p| p.meeting_number() == id) {
             self.pending = None;
@@ -489,7 +497,9 @@ mod tests {
 
         ui.forget_meeting(102);
         assert!(ui.feedback.is_some());
-        ui.forget_meeting(101);
+        ui.prune_feedback(&crate::meeting::load_meetings_from_strict(&path).unwrap());
+        assert!(ui.feedback.is_some());
+        ui.prune_feedback(&[]);
         assert!(ui.feedback.is_none());
 
         // A request that expires during review must leave disk and the dialog.
@@ -508,8 +518,11 @@ mod tests {
         let mut expired = serde_json::to_value(&stale).unwrap();
         expired["created_unix"] = json!(1);
         let record = fixture.join("meeting-task-approval.json");
-        std::fs::write(&record, serde_json::to_vec(&expired).unwrap()).unwrap();
-        ui.refresh(&fixture);
+        {
+            let _lock = crate::storage::DataWriteLock::acquire().unwrap();
+            std::fs::write(&record, serde_json::to_vec(&expired).unwrap()).unwrap();
+            ui.refresh(&fixture);
+        }
         assert!(!record.exists() && !ui.is_reviewing() && ui.pending.is_none());
         assert!(ui.feedback.is_none());
         assert!(resolve_meeting_task_proposal(&fixture, &stale, true).is_err());

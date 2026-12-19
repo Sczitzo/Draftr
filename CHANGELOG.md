@@ -4,6 +4,14 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.25.0] - Unreleased
+
+- Windows users can review a meeting task change requested through MCP or the CLI. The assistant must request an explicit Done or Open state. Only Apply in Draftr can change the task.
+- Cancel and Escape leave the request pending. Reject dismisses it. A changed meeting requires a fresh review.
+- Deleting a meeting cancels its request. Undo restores the meeting without restoring the request. Requests expire after 15 minutes and Draftr removes expired records when it checks them.
+- The Windows quickstart links to [Microsoft’s x64 runtime installer](https://aka.ms/vc14/vc_redist.x64.exe) for PCs that need it.
+- Moved settings, recovery and background jobs into the native Rust runtime.
+
 ## [1.24.1] - 2026-12-16
 
 [Windows & macOS downloads and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) · **Windows x64:** 729 MB ZIP · 819 MB extracted (25 files; ~30 MB model-reusing in-app updates) · **macOS Apple Silicon (14.2+):** 14.7 MB DMG (`Draftr-v1.24.1-macos-arm64.dmg`)

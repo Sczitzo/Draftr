@@ -405,6 +405,36 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_25_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1250-review",
+        target_id: "meetings.reader",
+        page: Page::Meetings,
+        settings_section: None,
+        title: "Review the exact task",
+        body: "When an assistant requests a change, choose Review request. Check the meeting date, task and proposed status before choosing Apply.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1250-tasks",
+        target_id: "tasks.add",
+        page: Page::Tasks,
+        settings_section: None,
+        title: "Check your task list",
+        body: "Approved meeting changes appear in Tasks. Reject leaves the task alone. Cancel or Esc lets you review again before the request expires.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1250-permissions",
+        target_id: "settings.integrations",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Integrations),
+        title: "Control assistant access",
+        body: "Keep Allow MCP/CLI writes off to block meeting task requests. Turning it on allows other supported edits and lets assistants request meeting task changes.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_24_1_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1241-history-report",
@@ -676,6 +706,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.25.0" => Some(RELEASE_1_25_0_TOUR_STEPS),
         "1.24.1" => Some(RELEASE_1_24_1_TOUR_STEPS),
         "1.24.0" => Some(RELEASE_1_24_0_TOUR_STEPS),
         "1.23.1" => Some(RELEASE_1_23_1_TOUR_STEPS),

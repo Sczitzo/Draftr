@@ -3473,6 +3473,7 @@ impl DraftrApp {
             &self.core,
         );
         if self.last_meeting_notes_ver != prev_ver {
+            self.meeting_approval.prune_feedback(&self.meeting_ui.notes);
             self.insights_dirty = true;
         }
     }
@@ -25340,6 +25341,12 @@ mod close_policy_tests {
                             && !card.contains(t.pos) => Some(t.galley.text()),
                         _ => None,
                     }).collect();
+                    if entry.version == "1.25.0" && step.target_id == "meetings.reader" {
+                        assert!(app.tour_registry.rect_of("meetings.empty").is_some());
+                        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(t) if t.galley.text() == "Where your notes will appear"
+                        )), "{key} must explain the empty meeting list");
+                    }
                     let expected = match step.target_id {
                         "settings.live_setup" => "Live dictation in text fields",
                         "settings.dictation_keys" => "Dictate, Clean & Paste hotkey",
@@ -25356,6 +25363,7 @@ mod close_policy_tests {
                         "tasks.add" => "Add",
                         "insights.history" => "Group by:",
                         "meetings.list" => "Search meetings... (Ctrl+F)",
+                        "meetings.reader" if entry.version == "1.25.0" && app.meeting_ui.notes.is_empty() => "Start first meeting",
                         "meetings.reader" => "My Notes",
                         "meetings.record" => "Start meeting",
                         "lab.engineer" => "Engineer",
@@ -25382,6 +25390,9 @@ mod close_policy_tests {
         let latest = crate::release_notes::current();
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["meetings.reader", "tasks.add", "settings.integrations"]);
+        let v1241 = crate::tour::release_tour_steps("1.24.1").unwrap();
+        assert_eq!(v1241.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["insights.history", "sidebar.checklist", "home.options"]);
         let v1240 = crate::tour::release_tour_steps("1.24.0").unwrap();
         assert_eq!(v1240.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -25594,7 +25605,7 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions
             .iter()
-            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "home.options")));
+            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.integrations")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -25803,6 +25814,11 @@ mod close_policy_tests {
 
         let path = test_profile("whats-new-walkthrough");
         let mut app = make_test_app(&path);
+        // Exercise the approval slide itself. Without a meeting the overlay
+        // deliberately substitutes the first-meeting instructions.
+        app.meeting_ui.notes.push(crate::meeting::MeetingNote {
+            id: 1, title: "Walkthrough sample".into(), ..Default::default()
+        });
         let ctx = eframe::egui::Context::default();
         app.show_whats_new = true;
         app.page = super::Page::Dictate;
@@ -25810,12 +25826,9 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert_eq!(app.page, super::Page::Insights);
+        assert_eq!(app.page, super::Page::Meetings);
         assert!(app.tour_state.active);
-        assert_eq!(
-            app.tour_state.active_card().unwrap().target_id,
-            "insights.history"
-        );
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "meetings.reader");
 
         // The release walkthrough instruction card must
         // render strictly AFTER every spotlight scrim strip so it stays bright and in focus.
@@ -25890,7 +25903,19 @@ mod close_policy_tests {
             "spotlight scrim (idx {scrim_i}) must paint BEFORE walkthrough instruction card (idx {title_i})"
         );
 
-        assert!(app.tour_registry.rect_of("insights.history").is_some());
+        assert!(app.tour_registry.rect_of("meetings.reader").is_some());
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Tasks);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "tasks.add");
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.settings_ui.section, super::SettingsSection::Integrations);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.integrations");
+
+        let reports = app.tour_state.start_release_tour("1.24.1").unwrap();
+        app.apply_tour_nav(reports);
+        assert_eq!(app.page, super::Page::Insights);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "insights.history");
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
         assert_eq!(app.page, super::Page::Help);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "sidebar.checklist");
