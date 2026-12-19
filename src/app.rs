@@ -11,6 +11,7 @@ mod updates;
 
 use crate::call_detect::DetectedCall;
 use crate::cleanup;
+use crate::runtime::{ActiveLabJob, ScanError};
 use crate::runtime::{DraftrRuntime, RetainedSource, persist_settings_rmw_at, prepare_startup_settings_baseline};
 use crate::deeplink::DeepLinkTarget;
 use crate::dictionary::{DictSource, DictionaryStore};
@@ -54,7 +55,7 @@ use eframe::egui::{
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -361,17 +362,6 @@ impl DebouncedEdit {
         now.saturating_duration_since(self.last) >= EDIT_DEBOUNCE_IDLE
             || now.saturating_duration_since(self.first) >= EDIT_DEBOUNCE_MAX
     }
-}
-
-struct ActiveLabJob {
-    id: u64,
-    stage: StageKind,
-    provider: PromptProvider,
-    model: String,
-    started_at: Instant,
-    cancel: Arc<AtomicBool>,
-    stream_chars: Arc<AtomicUsize>,
-    json_output: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -691,9 +681,6 @@ pub struct DraftrApp {
     pending_live_model: Option<(String, DebouncedEdit)>,
     settings_read_only: bool,
     data_changed_retry: Option<(u8, Instant)>,
-    active_lab_job: Option<ActiveLabJob>,
-    #[cfg(test)]
-    lab_test_dispatches: Option<Vec<(storage::PromptProvider, StageKind, bool)>>,
     lab_app_context: Option<String>,
     lab_metrics: VecDeque<LabStageMetric>,
     storage_warnings: Vec<String>,
@@ -719,8 +706,6 @@ pub struct DraftrApp {
     integrations_status_refreshed: bool,
     export_md_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
     lab_folder_picker_rx: Option<(u64, Option<String>, Receiver<Option<PathBuf>>)>,
-    lab_project_index: Option<ProjectFolderIndex>,
-    lab_project_scan_gen: u64,
     meeting_ui: MeetingUiState,
     last_meeting_notes_ver: Option<u64>,
     history_ui: HistoryUiState,
@@ -1371,9 +1356,6 @@ impl DraftrApp {
             pending_live_model: None,
             settings_read_only,
             data_changed_retry: None,
-            active_lab_job: None,
-            #[cfg(test)]
-            lab_test_dispatches: None,
             lab_app_context,
             lab_metrics: VecDeque::new(),
             storage_warnings,
@@ -1407,8 +1389,6 @@ impl DraftrApp {
             integrations_status_refreshed: false,
             export_md_rx: None,
             lab_folder_picker_rx: None,
-            lab_project_index: None,
-            lab_project_scan_gen: 0,
             meeting_ui,
             last_meeting_notes_ver: None,
             history_ui: HistoryUiState::default(),
@@ -2036,37 +2016,25 @@ impl DraftrApp {
             self.lab_ui.project_error = None;
             self.lab_ui.show_project_context_preview = false;
             if let Some(ref folder_path) = next_folder {
-                let already_indexed = self
+                let already_indexed = self.runtime
                     .lab_project_index
                     .as_ref()
                     .is_some_and(|idx| idx.matches_folder_path(folder_path));
                 if !already_indexed {
-                    self.lab_project_index = None;
+                    self.runtime.lab_project_index = None;
                     self.lab_ui.project_preview = None;
                     self.start_lab_project_scan(folder_path);
                 }
             } else {
-                self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
-                self.lab_project_index = None;
+                self.runtime.lab_project_scan_gen = self.runtime.lab_project_scan_gen.wrapping_add(1);
+                self.runtime.lab_project_index = None;
                 self.lab_ui.project_preview = None;
                 self.lab_ui.project_scanning = false;
             }
         }
         self.refresh_lab_project_preview(true);
 
-        // Workspace retained recovery entries
-        self.runtime.workspace_retained.clear();
-        if let Some(Value::Array(rows)) = self.runtime.workspace.call("get_retained", &[]) {
-            for row in rows {
-                if let (Some(id), Some(text), Some(msg)) = (
-                    row.get("id").and_then(Value::as_u64),
-                    row.get("text").and_then(Value::as_str),
-                    row.get("message").and_then(Value::as_str),
-                ) {
-                    self.runtime.workspace_retained.push((id, text.to_owned(), msg.to_owned()));
-                }
-            }
-        }
+        self.runtime.refresh_workspace_retained();
 
         // Archived drafts
         self.lab_ui.archived.clear();
@@ -2091,60 +2059,20 @@ impl DraftrApp {
     }
 
     fn start_lab_project_scan(&mut self, path: &str) {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
+        if path.trim().is_empty() {
             return;
         }
-        if project_context::is_disallowed_network_or_device_path(trimmed)
-            || project_context::path_has_reserved_device_segment(trimmed)
-        {
-            self.lab_project_index = None;
-            self.lab_ui.project_preview = None;
-            self.lab_ui.project_scanning = false;
-            self.lab_ui.project_error =
-                Some("Network and device paths are not supported for project folders.".into());
-            return;
-        }
-        self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
-        let gen = self.lab_project_scan_gen;
-        let p_buf = PathBuf::from(trimmed);
-        match std::fs::symlink_metadata(&p_buf) {
-            Ok(meta) if project_context::is_reparse_or_symlink(&meta) => {
-                self.lab_project_index = None;
+        let result = self.runtime.start_lab_project_scan(self.core.clone(), path.trim());
+        self.lab_ui.project_scanning = result.is_ok();
+        self.lab_ui.project_error = match result {
+            Ok(()) => None,
+            Err(ScanError::Invalid(message)) => {
+                self.runtime.lab_project_index = None;
                 self.lab_ui.project_preview = None;
-                self.lab_ui.project_scanning = false;
-                self.lab_ui.project_error = Some(
-                    "Symlinked or junctioned folders cannot be attached as project folders.".into(),
-                );
-                return;
+                Some(message.into())
             }
-            Ok(meta) if meta.is_dir() => {}
-            _ => {
-                self.lab_project_index = None;
-                self.lab_ui.project_preview = None;
-                self.lab_ui.project_scanning = false;
-                self.lab_ui.project_error = Some("That folder could not be found.".into());
-                return;
-            }
-        }
-        self.lab_ui.project_scanning = true;
-        self.lab_ui.project_error = None;
-        let path_owned = trimmed.to_owned();
-        let core = self.core.clone();
-        let started = std::thread::Builder::new()
-            .name("lab-project-scan".into())
-            .spawn(move || {
-                let result = ProjectFolderIndex::scan_folder(&p_buf);
-                core.emit(UiEvent::LabProjectScanned {
-                    path: path_owned,
-                    generation: gen,
-                    result,
-                });
-            });
-        if started.is_err() {
-            self.lab_ui.project_scanning = false;
-            self.lab_ui.project_error = Some("Could not start folder scan.".into());
-        }
+            Err(ScanError::Spawn) => Some("Could not start folder scan.".into()),
+        };
     }
 
     fn collect_lab_preview_inputs(&self) -> (Vec<String>, String) {
@@ -2176,7 +2104,7 @@ impl DraftrApp {
             self.lab_ui.project_preview = None;
             return;
         };
-        let Some(ref idx) = self.lab_project_index else {
+        let Some(ref idx) = self.runtime.lab_project_index else {
             return;
         };
         if !idx.matches_folder_path(folder) {
@@ -2381,7 +2309,7 @@ impl DraftrApp {
                         self.toast("Ignored folder selection because you switched drafts.");
                     } else if self.lab_ui.project_folder != origin_folder {
                         self.toast("Ignored folder selection because the project folder already changed.");
-                    } else if self.runtime.workspace.busy() || self.active_lab_job.is_some() {
+                    } else if self.runtime.workspace.busy() || self.runtime.active_lab_job.is_some() {
                         self.toast("Wait for the active Prompt Lab pass to finish before changing the project folder.");
                     } else {
                         actions.push(UiAction::LabSetProjectFolder(Some(
@@ -2398,7 +2326,7 @@ impl DraftrApp {
     }
 
     fn cancel_lab_job_if_busy(&mut self) {
-        if self.runtime.workspace.busy() || self.active_lab_job.is_some() {
+        if self.runtime.workspace.busy() || self.runtime.active_lab_job.is_some() {
             self.cancel_active_lab_job();
             self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
             self.lab_ui.busy_label.clear();
@@ -2491,7 +2419,7 @@ impl DraftrApp {
                 "Attached project folder could not be read: {err} Refresh or detach it to continue."
             ));
         }
-        let index_matches = self
+        let index_matches = self.runtime
             .lab_project_index
             .as_ref()
             .is_some_and(|idx| idx.matches_folder_path(&folder));
@@ -2504,7 +2432,7 @@ impl DraftrApp {
             }
             return Err("Scanning the attached project folder… try again once scanning finishes, or detach it.".into());
         }
-        let Some(idx) = self.lab_project_index.as_ref() else {
+        let Some(idx) = self.runtime.lab_project_index.as_ref() else {
             return Ok(None);
         };
         let target = cleanup::resolve_prompt_target_with_project(
@@ -2921,9 +2849,7 @@ impl DraftrApp {
     }
 
     fn cancel_active_lab_job(&mut self) {
-        if let Some(job) = self.active_lab_job.take() {
-            job.cancel.store(true, Ordering::Release);
-            self.runtime.workspace.cancel_local(job.id);
+        if let Some(job) = self.runtime.cancel_lab_job() {
             self.record_lab_metric(&job, "canceled", "canceled");
         }
         self.lab_ui.busy_label.clear();
@@ -3693,7 +3619,7 @@ impl DraftrApp {
         let id = request.id;
         let skip_preview_request = self.preview();
         #[cfg(test)]
-        let skip_preview_request = skip_preview_request && self.lab_test_dispatches.is_none();
+        let skip_preview_request = skip_preview_request && self.runtime.lab_test_dispatches.is_none();
         if skip_preview_request {
             self.runtime.workspace.finish_local(
                 id,
@@ -3705,8 +3631,6 @@ impl DraftrApp {
             self.sync_lab_ui();
             return false;
         }
-        let core = self.core.clone();
-        let draft_stamp = self.draft_change_stamp;
         self.lab_ui.busy_label = match request.stage {
             StageKind::Assess if is_step_two => {
                 format!("Step 2/2 · Scoring readiness with {model}…")
@@ -3720,65 +3644,10 @@ impl DraftrApp {
         };
         self.lab_ui.stream_chars = 0;
         self.lab_ui.error = None;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stream_chars = Arc::new(AtomicUsize::new(0));
-        self.active_lab_job = Some(ActiveLabJob {
-            id,
-            stage: request.stage,
-            provider,
-            model: model.clone(),
-            started_at: Instant::now(),
-            cancel: cancel.clone(),
-            stream_chars: stream_chars.clone(),
-            json_output: request.json_output,
-        });
-        #[cfg(test)]
-        if let Some(dispatches) = self.lab_test_dispatches.as_mut() {
-            dispatches.push((provider, request.stage, settings.cloud_enabled));
-            return true;
-        }
-        let started = std::thread::Builder::new().name("prompt-lab".into()).spawn(move || {
-            let mut last_repaint = Instant::now();
-            let mut on_chunk = |chunk: &str| {
-                if !cancel.load(Ordering::Acquire) {
-                    stream_chars.fetch_add(chunk.chars().count(), Ordering::Relaxed);
-                    if last_repaint.elapsed() >= Duration::from_millis(120) {
-                        last_repaint = Instant::now();
-                        core.repaint();
-                    }
-                }
-            };
-            let result = cleanup::run_prompt_stage_cancelable(
-                provider,
-                &model,
-                &settings,
-                &request.system,
-                &request.user_prompt,
-                request.json_output,
-                || {
-                    let allowed = core.settings.lock().unwrap().cloud_enabled;
-                    if allowed {
-                        if let Err(err) = storage::record_api_attempt() {
-                            crate::diagnostics::error(&format!(
-                                "Could not record cloud API attempt count ({:?}).",
-                                err.kind()
-                            ));
-                        }
-                    }
-                    allowed
-                },
-                Some(&cancel),
-                (!request.json_output).then_some(&mut on_chunk as &mut dyn FnMut(&str)),
-            );
-            core.emit(UiEvent::LocalSuggestion {
-                id,
-                result,
-                model,
-                draft_stamp,
-            });
-        });
-        if started.is_err() {
-            if let Some(job) = self.active_lab_job.take() {
+        if self.runtime.run_workspace_stage(
+            self.core.clone(), request, settings, provider, model, self.draft_change_stamp,
+        ).is_err() {
+            if let Some(job) = self.runtime.active_lab_job.take() {
                 self.record_lab_metric(&job, "error", "spawn_failed");
             }
             self.runtime.workspace.finish_local(id, Err("Draftr could not start the request. Try again.".into()), "");
@@ -5997,7 +5866,7 @@ impl DraftrApp {
                 UiAction::LabBrowseProjectFolder => {
                     if self.preview() {
                         self.toast("Folder picker disabled in preview mode");
-                    } else if self.runtime.workspace.busy() || self.active_lab_job.is_some() {
+                    } else if self.runtime.workspace.busy() || self.runtime.active_lab_job.is_some() {
                         self.toast("Wait for the active Prompt Lab pass to finish or cancel it first.");
                     } else if self.lab_folder_picker_rx.is_none() {
                         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -6082,7 +5951,7 @@ impl DraftrApp {
                             self.lab_ui.project_error = None;
                             self.lab_ui.show_project_popover = false;
                             self.sync_lab_ui();
-                            let already_indexed = self
+                            let already_indexed = self.runtime
                                 .lab_project_index
                                 .as_ref()
                                 .is_some_and(|idx| idx.matches_folder_path(&display_path));
@@ -6097,8 +5966,8 @@ impl DraftrApp {
                         self.cancel_lab_job_if_busy();
                         if self.runtime.workspace.call("set_project_folder", &[Value::Null]) == Some(json!(true))
                         {
-                            self.lab_project_scan_gen = self.lab_project_scan_gen.wrapping_add(1);
-                            self.lab_project_index = None;
+                            self.runtime.lab_project_scan_gen = self.runtime.lab_project_scan_gen.wrapping_add(1);
+                            self.runtime.lab_project_index = None;
                             self.lab_ui.project_folder = None;
                             self.lab_ui.project_preview = None;
                             self.lab_ui.project_error = None;
@@ -10478,7 +10347,7 @@ impl DraftrApp {
         if let Some(fi) = self.core.file_import_snapshot_if_changed(&mut self.last_file_import_ver) {
             self.file_import = fi;
         }
-        if let Some(job) = &self.active_lab_job {
+        if let Some(job) = &self.runtime.active_lab_job {
             if !job.json_output {
                 self.lab_ui.stream_chars = job.stream_chars.load(Ordering::Relaxed);
             }
@@ -10673,8 +10542,8 @@ impl DraftrApp {
                 }
                 UiEvent::LocalSuggestion { id, result, model, draft_stamp } => {
                     self.invalidate_history_cache();
-                    let finished_job = if self.active_lab_job.as_ref().is_some_and(|j| j.id == id) {
-                        self.active_lab_job.take()
+                    let finished_job = if self.runtime.active_lab_job.as_ref().is_some_and(|j| j.id == id) {
+                        self.runtime.active_lab_job.take()
                     } else {
                         None
                     };
@@ -10866,13 +10735,13 @@ impl DraftrApp {
                     generation,
                     result,
                 } => {
-                    if generation == self.lab_project_scan_gen
+                    if generation == self.runtime.lab_project_scan_gen
                         && self.lab_ui.project_folder.as_deref() == Some(path.as_str())
                     {
                         self.lab_ui.project_scanning = false;
                         match result {
                             Ok(idx) => {
-                                self.lab_project_index = Some(idx);
+                                self.runtime.lab_project_index = Some(idx);
                                 self.lab_ui.project_error = None;
                                 if self.lab_ui.error.as_deref().is_some_and(|e| {
                                     e.starts_with("Still scanning the attached project folder")
@@ -10884,7 +10753,7 @@ impl DraftrApp {
                                 self.refresh_lab_project_preview(true);
                             }
                             Err(err) => {
-                                self.lab_project_index = None;
+                                self.runtime.lab_project_index = None;
                                 self.lab_ui.project_preview = None;
                                 self.lab_ui.project_error = Some(err);
                             }
@@ -16560,30 +16429,10 @@ impl DraftrApp {
     }
 
     fn remove_kept(&mut self, ids: &[u64]) -> bool {
-        if ids.is_empty() {
+        let Some(removed) = self.runtime.remove_kept(ids, &mut self.transforms_ui.previous_draft) else {
             return false;
-        }
-        let mut app = Vec::new();
-        let mut workspace = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
-            if ids[..i].contains(id) {
-                return false;
-            }
-            match self.runtime.resolve_recovery_stack_id(*id) {
-                Some((RetainedSource::App(idx), _)) => app.push(idx),
-                Some((RetainedSource::Workspace(id), _)) => workspace.push(id),
-                None => return false,
-            }
-        }
-        // Disk can fail. Only drop the temporary copies after the whole write succeeds.
-        if !self.runtime.workspace.remove_kept(&workspace) {
-            return false;
-        }
-        app.sort_unstable();
-        for idx in app.into_iter().rev() {
-            self.remove_retained_at(idx);
-        }
-        if !workspace.is_empty() {
+        };
+        if removed == crate::runtime::KeptRemoval::WorkspaceChanged {
             self.sync_lab_ui();
         }
         self.clear_empty_recovery();
@@ -16665,7 +16514,7 @@ impl DraftrApp {
             }
             return;
         }
-        if self.runtime.workspace.busy() || self.active_lab_job.is_some() {
+        if self.runtime.workspace.busy() || self.runtime.active_lab_job.is_some() {
             self.review_kept(false, None);
             self.toast("Writing is busy. Your text is still kept. Try again when it finishes.");
             return;
@@ -19407,8 +19256,6 @@ mod close_policy_tests {
             pending_live_model: None,
             settings_read_only: false,
             data_changed_retry: None,
-            active_lab_job: None,
-            lab_test_dispatches: None,
             lab_app_context: None,
             lab_metrics: std::collections::VecDeque::new(),
             storage_warnings: Vec::new(),
@@ -19434,8 +19281,6 @@ mod close_policy_tests {
             integrations_status_refreshed: false,
             export_md_rx: None,
             lab_folder_picker_rx: None,
-            lab_project_index: None,
-            lab_project_scan_gen: 0,
             meeting_ui: MeetingUiState::default(),
             last_meeting_notes_ver: None,
             history_ui: crate::ui::HistoryUiState::default(),
@@ -19717,7 +19562,7 @@ mod close_policy_tests {
         app.lab_ui.custom_annotations = vec!["Preserve Rust code fences.".into()];
         app.lab_ui.annotation_draft = "Keep under 200 words.".into();
         let err_id = 777;
-        app.active_lab_job = Some(super::ActiveLabJob {
+        app.runtime.active_lab_job = Some(super::ActiveLabJob {
             id: err_id,
             stage: crate::workspace::StageKind::Engineer,
             provider: crate::storage::PromptProvider::Local,
@@ -19743,7 +19588,7 @@ mod close_policy_tests {
         assert_eq!(app.lab_ui.revisions.len(), 2);
 
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        app.active_lab_job = Some(super::ActiveLabJob {
+        app.runtime.active_lab_job = Some(super::ActiveLabJob {
             id: 999,
             stage: crate::workspace::StageKind::Assess,
             provider: crate::storage::PromptProvider::Local,
@@ -20286,7 +20131,7 @@ mod close_policy_tests {
         // Once the background scan lands, preview populates and build_lab_project_context_input succeeds.
         let scanned_idx =
             crate::project_context::ProjectFolderIndex::scan_folder(&proj_dir).unwrap();
-        let scanned_gen = app.lab_project_scan_gen;
+        let scanned_gen = app.runtime.lab_project_scan_gen;
         let scanned_path = app.lab_ui.project_folder.clone().unwrap();
         app.core.emit(crate::engine::UiEvent::LabProjectScanned {
             path: scanned_path,
@@ -20375,7 +20220,7 @@ mod close_policy_tests {
 
         // Detaching mid-job cancels active_lab_job and bumps draft_change_stamp.
         let detach_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        app.active_lab_job = Some(super::ActiveLabJob {
+        app.runtime.active_lab_job = Some(super::ActiveLabJob {
             id: 4242,
             stage: crate::workspace::StageKind::Engineer,
             provider: crate::storage::PromptProvider::Local,
@@ -20389,7 +20234,7 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![crate::ui::UiAction::LabSetProjectFolder(None)]);
         assert!(detach_cancel.load(std::sync::atomic::Ordering::Acquire));
         assert_ne!(app.draft_change_stamp, stamp_before_detach);
-        assert!(app.active_lab_job.is_none());
+        assert!(app.runtime.active_lab_job.is_none());
         assert!(app.lab_ui.project_folder.is_none());
         assert!(app.lab_ui.project_preview.is_none());
         let _ = std::fs::remove_dir_all(&proj_dir);
@@ -20635,7 +20480,7 @@ mod close_policy_tests {
         );
         let scanned_idx =
             crate::project_context::ProjectFolderIndex::scan_folder(&proj_dir).unwrap();
-        let scanned_gen = app.lab_project_scan_gen;
+        let scanned_gen = app.runtime.lab_project_scan_gen;
         let scanned_path = app.lab_ui.project_folder.clone().unwrap();
         app.core.emit(crate::engine::UiEvent::LabProjectScanned {
             path: scanned_path,
@@ -20888,7 +20733,7 @@ mod close_policy_tests {
 
         // 2. Esc cancels active Prompt Lab job when no modal/overlay is open.
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        app.active_lab_job = Some(super::ActiveLabJob {
+        app.runtime.active_lab_job = Some(super::ActiveLabJob {
             id: 99,
             stage: crate::workspace::StageKind::Engineer,
             provider: crate::storage::PromptProvider::Local,
@@ -20901,7 +20746,7 @@ mod close_policy_tests {
         app.lab_ui.busy_label = "Step 1/2 · Engineering…".into();
         press_key(&ctx, &mut app, eframe::egui::Key::Escape, eframe::egui::Modifiers::NONE);
         assert!(
-            cancel_flag.load(std::sync::atomic::Ordering::Acquire) && app.active_lab_job.is_none(),
+            cancel_flag.load(std::sync::atomic::Ordering::Acquire) && app.runtime.active_lab_job.is_none(),
             "Esc should cancel an active Prompt Lab job"
         );
 
@@ -24084,7 +23929,7 @@ mod close_policy_tests {
         super::install_fonts(&ctx);
         app.settings.prompt_engine = PromptProvider::OpenAi;
         app.settings.prompt_judge = PromptProvider::OpenAi;
-        app.lab_test_dispatches = Some(Vec::new());
+        app.runtime.lab_test_dispatches = Some(Vec::new());
         app.handle_actions(&ctx, vec![
             UiAction::LabDraftChanged("Archived fixture".into()),
             UiAction::LabNewDraft,
@@ -24152,8 +23997,8 @@ mod close_policy_tests {
                 matches!(command, OutputCommand::CopyText(_) | OutputCommand::CopyImage(_))
             }));
             assert!(!app.runtime.workspace.busy());
-            assert!(app.active_lab_job.is_none());
-            assert!(app.lab_test_dispatches.as_ref().unwrap().is_empty(), "passive navigation must not dispatch AI work");
+            assert!(app.runtime.active_lab_job.is_none());
+            assert!(app.runtime.lab_test_dispatches.as_ref().unwrap().is_empty(), "passive navigation must not dispatch AI work");
             assert_eq!(app.core.transform_snapshot().version, 0);
             assert!(read_fixture_files() == files, "passive navigation must not write to the profile");
             assert!(session_data(&app) == session, "passive navigation must preserve the fixture values");
@@ -24162,11 +24007,11 @@ mod close_policy_tests {
 
         app.handle_actions(&ctx, vec![UiAction::LabScoreDraft]);
         assert_eq!(
-            app.lab_test_dispatches.as_deref(),
+            app.runtime.lab_test_dispatches.as_deref(),
             Some(&[(PromptProvider::OpenAi, StageKind::Assess, true)][..]),
             "the explicit Check dispatches one request to the configured provider with cloud enabled",
         );
-        let job = app.active_lab_job.as_ref().unwrap();
+        let job = app.runtime.active_lab_job.as_ref().unwrap();
         let (id, model) = (job.id, job.model.clone());
         let assessment = json!({
             "score": 8,
@@ -27175,6 +27020,31 @@ mod close_policy_tests {
         reopened.sync_lab_ui();
         assert!(reopened.runtime.workspace_retained.is_empty());
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn runtime_project_rescan_ignores_old_generation_and_other_paths() {
+        let path = test_profile("runtime-project");
+        let mut app = make_test_app(&path);
+        let folder = path.to_string_lossy().to_string();
+        app.lab_ui.project_folder = Some(folder.clone());
+        app.runtime.lab_project_scan_gen = 2;
+        app.lab_ui.project_scanning = true;
+        for (generation, target) in [(1, folder.clone()), (2, "other".to_owned())] {
+            app.core.emit(crate::engine::UiEvent::LabProjectScanned {
+                path: target, generation, result: Err("stale".into()),
+            });
+        }
+        app.drain_events();
+        assert!(app.lab_ui.project_scanning);
+        assert!(app.lab_ui.project_error.is_none());
+        app.core.emit(crate::engine::UiEvent::LabProjectScanned {
+            path: folder, generation: 2, result: Err("current".into()),
+        });
+        app.drain_events();
+        assert!(!app.lab_ui.project_scanning);
+        assert_eq!(app.lab_ui.project_error.as_deref(), Some("current"));
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     #[test]
