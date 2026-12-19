@@ -248,9 +248,11 @@ Every release bundles a silent local **MCP** (*Model Context Protocol*, the loca
 | *"What did we decide about pricing across last week's calls?"* | `ask_meetings` (returns grounded `[MM:SS]` passages via offline BM25 search) | `meetings ask "pricing"` |
 | *"Read my Live Notepad notes, action items, and full transcript from meeting #101."* | `get_meeting` (returns `summary`, `my_notes`, `action_items`, and `[MM:SS]` speaker transcript) | `--json meetings get 101 --include-transcript` |
 | *"Find every meeting mentioning onboarding."* | `list_meetings` (searches titles, summaries, transcripts, `my_notes`, and action items) | `meetings list --query onboarding` |
-| *"What are my open meeting tasks, and check off the draft item?"* | `list_tasks` / `manage_task` | `tasks list --status open` / `tasks toggle <key>` |
+| *"What are my open meeting tasks, and request approval to check off the draft item?"* | `list_tasks` / `manage_task` | `tasks list --status open` / `tasks set_done <meeting-key> (approve in Draftr)` |
 | *"Pull my Scratchpad notes or recent voice dictations about the release."* | `scratchpad` / `search_dictations` / `get_last_dictation` | `notes list` / `dictations search` / `dictations last` |
 | *"Show my weekly dictation stats or sync team dictionary terms."* | `get_insights` / `manage_personalization` | `insights` / `dict list` / `snippets list` / `transforms list` |
+
+Meeting-task changes wait in Draftr until you choose **Review request**. Confirm the exact meeting and task, then choose **Apply: mark Done** or **Apply: mark Open**. **Cancel** (or **Esc**) dismisses the dialog without deciding; **Reject** declines the request. Neither changes the saved task.
 
 **Practical boundaries:**
 - **Saved meetings & GPU-safe excerpts:** A call becomes queryable as soon as you finish and save the meeting (`meetings.json`). `draftr-cli.exe` always runs in instant offline keyword/Tier-0 mode, and while Draftr is open or minimized to the tray reserving Built-in GPU VRAM, `Draftr.exe mcp` never spawns a second Built-in GPU model — using local Ollama if running, or instant `0 MB` offline `[MM:SS]` keyword excerpts and Tier-0 formatting.

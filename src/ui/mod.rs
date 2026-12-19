@@ -12,6 +12,7 @@ pub mod feature_options;
 pub mod help;
 pub mod insights_view;
 pub mod meetings_history;
+pub(crate) mod meeting_approval;
 pub mod personalize;
 pub mod report_modal;
 pub(crate) mod transform_editor;

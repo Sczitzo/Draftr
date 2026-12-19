@@ -157,7 +157,8 @@ COMMANDS:
   meetings ask <question> [--id <meeting_id>]
   tasks list [--status open|done|all] [--source all|manual|meeting|scratch] [--query <text>]
   tasks add <text> [--priority low|normal|high] [--due <YYYY-MM-DD>]
-  tasks toggle <task_key>
+  tasks toggle <task_key>  (manual or Scratchpad)
+  tasks set_done|set_open <meeting_task_key>  (stages a request for Draftr approval)
   notes list [--folder <id|name>] [--query <text>]
   notes get <id>
   notes add [--title <title>] [--body <body>] [--folder <id|name>]
@@ -495,7 +496,7 @@ fn parse_meetings(args: &[String]) -> Result<ParsedAction, String> {
 
 fn parse_tasks(args: &[String]) -> Result<ParsedAction, String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("Usage: draftr-cli tasks <list|add|toggle> ...".into());
+        return Err("Usage: draftr-cli tasks <list|add|toggle|set_done|set_open> ...".into());
     };
     let tail = &args[1..];
     match sub {
@@ -563,7 +564,7 @@ fn parse_tasks(args: &[String]) -> Result<ParsedAction, String> {
                 args: Value::Object(map),
             })
         }
-        "toggle" => {
+        "toggle" | "set_done" | "set_open" => {
             let mut key: Option<String> = None;
             let mut i = 0;
             while i < tail.len() {
@@ -571,23 +572,23 @@ fn parse_tasks(args: &[String]) -> Result<ParsedAction, String> {
                     "--key" | "--task-key" => {
                         key = Some(next_flag_value(tail, &mut i, "--task-key")?)
                     }
-                    f if f.starts_with('-') => return Err(format!("Unknown flag '{f}' for tasks toggle.")),
+                    f if f.starts_with('-') => return Err(format!("Unknown flag '{f}' for tasks {sub}.")),
                     pos if key.is_none() => key = Some(pos.to_owned()),
-                    other => return Err(format!("Unexpected argument '{other}' for tasks toggle.")),
+                    other => return Err(format!("Unexpected argument '{other}' for tasks {sub}.")),
                 }
                 i += 1;
             }
-            let key = key.ok_or_else(|| "Usage: draftr-cli tasks toggle <task_key>".to_owned())?;
+            let key = key.ok_or_else(|| format!("Usage: draftr-cli tasks {sub} <task_key>"))?;
             Ok(ParsedAction::Tool {
                 name: "manage_task",
                 args: json!({
-                    "action": "toggle",
+                    "action": sub,
                     "task_key": key,
                 }),
             })
         }
         other => Err(format!(
-            "Unknown tasks subcommand '{other}' (expected list, add, or toggle)."
+            "Unknown tasks subcommand '{other}' (expected list, add, toggle, set_done, or set_open)."
         )),
     }
 }
@@ -1078,6 +1079,16 @@ fn format_human(tool_name: &str, val: &Value) -> String {
                 val["key"].as_str().unwrap_or(""),
                 val["task"]["text"].as_str().unwrap_or("")
             ),
+            _ if val["status"] == "pending_approval" => format!(
+                "No task changed. Review the request in Draftr.\nMeeting: {} ({})\nTask: {}\nRequested: {} → {}",
+                val["meeting_title"].as_str().unwrap_or(""),
+                val["meeting_date"].as_str().unwrap_or(""),
+                val["task_text"].as_str().unwrap_or(""),
+                if val["current_done"].as_bool() == Some(true) { "Done" } else { "Open" },
+                if val["desired_done"].as_bool() == Some(true) { "Done" } else { "Open" },
+            ),
+            _ if val["status"] == "already_in_requested_state" =>
+                "No task changed. It is already in the requested state.".into(),
             Some("toggle") => format!(
                 "Task {} is now {}",
                 val["task_key"].as_str().unwrap_or(""),
@@ -1388,6 +1399,28 @@ mod cli_tests {
         assert_eq!(code, 2);
         assert!(err.contains("Invalid meeting id"));
     }
+
+    #[test]
+    fn cli_meeting_task_requests_only_stage_reviews() {
+        let dir = temp_dir("meeting-review");
+        let profile = dir.to_string_lossy();
+        let fixture = r#"[{"id":7,"ts":"2026-12-18 14:00","title":"Fictional review","duration_secs":10,"loopback_used":false,"transcript":"","summary":"","action_items":["Check captions"]}]"#;
+        let path = dir.join("meetings.json");
+        std::fs::write(&path, fixture).unwrap();
+        let run = |action| execute_cli(&sv(&[
+            "--data-dir", profile.as_ref(), "--allow-writes",
+            "tasks", action, "meeting:7:0",
+        ]));
+        let (code, out, err) = run("set_done");
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("No task changed"));
+        assert_ne!(run("toggle").0, 0);
+        assert_ne!(run("approve").0, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fixture);
+        assert!(automation::pending_meeting_task_proposal(&dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn cli_end_to_end_json_write_gate_and_mcp_config() {
