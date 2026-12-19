@@ -59,26 +59,25 @@ fn read_pending(dir: &Path, remove_expired: bool) -> Result<Option<MeetingTaskPr
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Could not read meeting task approval: {e}"))?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("Meeting task approval exceeds the size limit.".into());
-    }
-    let proposal: MeetingTaskProposal = serde_json::from_slice(&bytes)
-        .map_err(|_| "Invalid meeting task approval record.".to_owned())?;
-    if ![
-        &proposal.meeting_title,
-        &proposal.meeting_date,
-        &proposal.task_text,
-    ]
-    .iter()
-    .all(|text| valid_review_text(text))
-    {
-        return Err("Meeting task approval contains text that cannot be reviewed safely.".into());
-    }
+    let proposal = (bytes.len() as u64 <= MAX_BYTES)
+        .then(|| serde_json::from_slice::<MeetingTaskProposal>(&bytes).ok())
+        .flatten()
+        .filter(|p| [&p.meeting_title, &p.meeting_date, &p.task_text]
+            .iter().all(|text| valid_review_text(text)));
+    let Some(proposal) = proposal else {
+        // Only the locked writer may discard a malformed record. Actual I/O
+        // failures above still propagate, and an invalid request can never apply.
+        if remove_expired {
+            remove_pending(dir)?;
+            return Ok(None);
+        }
+        return Err("Invalid meeting task approval record.".into());
+    };
     if proposal.has_expired() {
         if !remove_expired {
             // Polling is normally lock-free. Re-read under the writer lock before
             // removing anything in case another process just staged a replacement.
-            let _lock = DataWriteLock::acquire()?;
+            let _lock = DataWriteLock::acquire_with_timeout(0)?;
             return read_pending(dir, true);
         }
         remove_pending(dir)?;
@@ -426,6 +425,35 @@ mod tests {
         resolve_meeting_task_proposal(&fx.0, &reopen, true).unwrap();
         expected[0]["completed_action_items"] = json!([true, false]);
         assert_eq!(fx.meetings(), expected);
+    }
+
+    #[test]
+    fn invalid_approval_does_not_lock_meeting_deletion() {
+        for invalid in [b"{".to_vec(), vec![b'x'; MAX_BYTES as usize + 1]] {
+            let fx = Fixture::new();
+            std::fs::write(fx.0.join(FILE), invalid).unwrap();
+            meeting::mutate_meetings_locked_at(&fx.0, |notes| {
+                notes.remove(0);
+                true
+            }).unwrap();
+            assert!(!fx.0.join(FILE).exists());
+            assert_eq!(fx.meetings()[0]["id"], 102);
+        }
+    }
+
+    #[test]
+    fn approval_removed_when_meeting_falls_out_of_saved_history() {
+        let fx = Fixture::new();
+        fx.call("set_done", 101, 0).unwrap();
+        let mut notes = meeting::load_meetings_from_strict(&fx.path()).unwrap();
+        let old = notes.remove(0);
+        notes.resize(meeting::MAX_MEETINGS, notes[0].clone());
+        for (i, note) in notes.iter_mut().enumerate() { note.id = 102 + i as u64; }
+        notes.push(old);
+        let _lock = DataWriteLock::acquire().unwrap();
+        meeting::save_meetings_to(&fx.path(), &notes).unwrap();
+        assert!(!fx.0.join(FILE).exists());
+        assert_eq!(fx.meetings().as_array().unwrap().len(), meeting::MAX_MEETINGS);
     }
 
     #[test]

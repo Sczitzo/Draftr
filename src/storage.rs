@@ -1437,6 +1437,10 @@ thread_local! {
 impl DataWriteLock {
     /// Acquire `Local\DraftrDataWriteLock` with a 3-second timeout.
     pub fn acquire() -> Result<Self, String> {
+        Self::acquire_with_timeout(LOCK_TIMEOUT_MS)
+    }
+
+    pub(crate) fn acquire_with_timeout(timeout_ms: u32) -> Result<Self, String> {
         #[cfg(windows)]
         {
             use windows_sys::Win32::Foundation::{
@@ -1449,14 +1453,16 @@ impl DataWriteLock {
             if handle.is_null() {
                 return Err("Could not open Draftr cross-process data write lock.".into());
             }
-            let wait = unsafe { WaitForSingleObject(handle, LOCK_TIMEOUT_MS) };
+            let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
             if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
                 Ok(Self { handle })
             } else {
                 unsafe {
                     CloseHandle(handle);
                 }
-                if wait == WAIT_TIMEOUT {
+                if wait == WAIT_TIMEOUT && timeout_ms == 0 {
+                    Err("Draftr data is busy.".into())
+                } else if wait == WAIT_TIMEOUT {
                     Err(
                         "Timed out waiting 3s for Draftr data write lock (Local\\DraftrDataWriteLock). Please retry."
                             .into(),
@@ -1496,7 +1502,7 @@ impl DataWriteLock {
                 .map_err(|e| format!("Could not open Draftr cross-process data write lock: {e}"))?;
             let fd = file.as_raw_fd();
             let deadline =
-                std::time::Instant::now() + std::time::Duration::from_millis(u64::from(LOCK_TIMEOUT_MS));
+                std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
             loop {
                 let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
                 if rc == 0 {

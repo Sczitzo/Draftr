@@ -36,7 +36,7 @@ enum Outcome {
 }
 
 struct Feedback {
-    request: MeetingTaskProposal,
+    request: Option<MeetingTaskProposal>,
     outcome: Outcome,
 }
 
@@ -52,7 +52,7 @@ fn compact_label(text: &str, fallback: &str, limit: usize) -> String {
 impl Feedback {
     fn title(&self) -> &'static str {
         match self.outcome {
-            Outcome::Applied | Outcome::SavedRefreshFailed if self.request.desired_done => "Task marked done",
+            Outcome::Applied | Outcome::SavedRefreshFailed if self.request.as_ref().is_some_and(|r| r.desired_done) => "Task marked done",
             Outcome::Applied | Outcome::SavedRefreshFailed => "Task reopened",
             Outcome::Rejected => "Request declined. No task changed.",
             Outcome::Unavailable => "The task or request changed. No task changed.",
@@ -94,7 +94,7 @@ impl MeetingApprovalUi {
             self.reviewing = None;
             self.focus_reject = false;
         }
-        if self.feedback.as_ref().is_some_and(|f| f.request.meeting_number() == id) {
+        if self.feedback.as_ref().and_then(|f| f.request.as_ref()).is_some_and(|r| r.meeting_number() == id) {
             self.feedback = None;
         }
     }
@@ -114,13 +114,16 @@ impl MeetingApprovalUi {
             }
             Err(_) => {
                 self.pending = None;
+                self.reviewing = None;
+                self.focus_reject = false;
                 self.error = Some("Cannot read the request. No task was changed.".into());
             }
         }
     }
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context, dir: &Path, writes_enabled: bool) {
-        if !writes_enabled && self.next_poll.is_some() && self.pending.is_none() && self.reviewing.is_none() {
+        if !writes_enabled && self.next_poll.is_some() && self.error.is_none()
+            && self.pending.is_none() && self.reviewing.is_none() {
             return;
         }
         let now = Instant::now();
@@ -151,7 +154,8 @@ impl MeetingApprovalUi {
             Err(_) => Outcome::Failed,
         };
         if self.pending.as_ref().is_none_or(|active| active == &shown) {
-            self.feedback = Some(Feedback { request: shown, outcome });
+            let request = matches!(outcome, Outcome::Applied | Outcome::Rejected).then_some(shown);
+            self.feedback = Some(Feedback { request, outcome });
         }
         result
     }
@@ -208,13 +212,13 @@ impl MeetingApprovalUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(9.0, 4.0);
                     ui.label(RichText::new(feedback.title()).strong().color(p.fg));
-                    if details {
-                        ui.label(RichText::new(compact_label(&feedback.request.meeting_title, "Untitled meeting", 52)).color(p.muted));
+                    if let Some(request) = feedback.request.as_ref().filter(|_| details) {
+                        ui.label(RichText::new(compact_label(&request.meeting_title, "Untitled meeting", 52)).color(p.muted));
                     }
                     dismiss = super::widgets::secondary_btn(ui, p, "Dismiss", true).clicked();
                 });
-                if details {
-                    ui.label(RichText::new(compact_label(&feedback.request.task_text, "Meeting task", 100)).color(p.fg));
+                if let Some(request) = feedback.request.as_ref().filter(|_| details) {
+                    ui.label(RichText::new(compact_label(&request.task_text, "Meeting task", 100)).color(p.fg));
                 }
                 if let Some(guidance) = feedback.guidance() {
                     ui.label(RichText::new(guidance).color(p.muted));
@@ -233,7 +237,7 @@ impl MeetingApprovalUi {
         writes_enabled: bool,
     ) -> Option<Result<bool, String>> {
         let shown = self.reviewing.as_ref()?;
-        let current = self.pending.as_ref() == Some(shown);
+        let current = !shown.has_expired() && self.pending.as_ref() == Some(shown);
         let focus_reject = std::mem::take(&mut self.focus_reject);
         let result = egui::Modal::new(egui::Id::new("meeting_task_approval_modal"))
             .frame(
@@ -494,6 +498,13 @@ mod tests {
         ui.refresh(&fixture);
         ui.open_review();
         let stale = ui.reviewing.clone().unwrap();
+        let valid = std::fs::read(fixture.join("meeting-task-approval.json")).unwrap();
+        std::fs::write(fixture.join("meeting-task-approval.json"), b"{").unwrap();
+        ui.refresh(&fixture);
+        assert!(!ui.is_reviewing() && ui.pending.is_none());
+        std::fs::write(fixture.join("meeting-task-approval.json"), valid).unwrap();
+        ui.refresh(&fixture);
+        ui.open_review();
         let mut expired = serde_json::to_value(&stale).unwrap();
         expired["created_unix"] = json!(1);
         let record = fixture.join("meeting-task-approval.json");

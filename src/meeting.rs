@@ -421,7 +421,15 @@ pub(crate) fn load_meetings_from(path: &Path) -> Vec<MeetingNote> {
 pub(crate) fn save_meetings_to(path: &Path, notes: &[MeetingNote]) -> std::io::Result<()> {
     let capped = &notes[..notes.len().min(MAX_MEETINGS)];
     let json = serde_json::to_vec_pretty(capped)?;
-    storage::atomic_write(path, &json)
+    storage::atomic_write(path, &json)?;
+    // A recording or import can evict the oldest meeting without a delete action.
+    // Never report a committed recording as lost if auxiliary cleanup fails.
+    if capped.len() == MAX_MEETINGS {
+        if let Some(dir) = path.parent() {
+            let _ = crate::automation::discard_removed_meeting_request(dir, capped);
+        }
+    }
+    Ok(())
 }
 
 #[inline]
