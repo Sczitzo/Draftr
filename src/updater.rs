@@ -103,7 +103,7 @@ pub struct UpdateManager {
     check_gen: AtomicU64,
     download_gen: AtomicU64,
     active_cancel: Mutex<Arc<AtomicBool>>,
-    repaint: Mutex<Option<eframe::egui::Context>>,
+    repaint: Mutex<Option<crate::ui_wake::UiWake>>,
 }
 
 impl UpdateManager {
@@ -117,13 +117,14 @@ impl UpdateManager {
         }
     }
 
-    pub fn set_ctx(&self, ctx: eframe::egui::Context) {
-        *self.repaint.lock().unwrap() = Some(ctx);
+    pub fn set_ui_wake(&self, wake: crate::ui_wake::UiWake) {
+        *self.repaint.lock().unwrap() = Some(wake);
     }
 
     fn wake(&self) {
-        if let Some(ctx) = self.repaint.lock().unwrap().as_ref() {
-            ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+        let wake = self.repaint.lock().unwrap().clone();
+        if let Some(wake) = wake {
+            wake();
         }
     }
 

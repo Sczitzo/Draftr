@@ -8,7 +8,7 @@ use crate::storage::{self, Destination, FixCounts, HistoryEntry, LocalAiBackend,
 use crate::style_profile::StyleLevel;
 use crate::transforms::{TransformRecipe, TransformResult, TransformTier};
 use crate::winput::Target;
-use eframe::egui;
+use crate::ui_wake::UiWake;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -642,7 +642,7 @@ pub struct Core {
     pub controller_capture: Mutex<Option<crate::controller::Capture>>,
     tx: Sender<Cmd>,
     ui_tx: Sender<UiEvent>,
-    ctx: Mutex<Option<egui::Context>>,
+    ui_wake: Mutex<Option<UiWake>>,
 }
 
 struct FileImportActiveGuard {
@@ -776,7 +776,7 @@ impl Core {
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,
-            ctx: Mutex::new(None),
+            ui_wake: Mutex::new(None),
         });
         if preview {
             core.shared.lock().unwrap().engine = EngineState::Ready("Sample · no speech engine".into());
@@ -1878,8 +1878,8 @@ impl Core {
         undo.ok_or_else(|| "This turn has changed. Reopen the transcript before editing.".to_owned())
     }
 
-    pub fn set_ctx(&self, ctx: egui::Context) {
-        *self.ctx.lock().unwrap() = Some(ctx);
+    pub fn set_ui_wake(&self, wake: UiWake) {
+        *self.ui_wake.lock().unwrap() = Some(wake);
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -1905,8 +1905,9 @@ impl Core {
     }
 
     pub fn repaint(&self) {
-        if let Some(c) = self.ctx.lock().unwrap().as_ref() {
-            c.request_repaint();
+        let wake = self.ui_wake.lock().unwrap().clone();
+        if let Some(wake) = wake {
+            wake();
         }
     }
 
@@ -10042,7 +10043,7 @@ mod offline_flow {
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,
-            ctx: Mutex::new(None),
+            ui_wake: Mutex::new(None),
         });
 
         struct CoreCleanupGuard(Arc<Core>);
@@ -12579,7 +12580,7 @@ mod tests {
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,
-            ctx: Mutex::new(None),
+            ui_wake: Mutex::new(None),
         });
 
         // 1. User clicks Cancel during post-stop `transcribing` BEFORE tail transcription starts.
@@ -12997,7 +12998,7 @@ mod tests {
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,
-            ctx: Mutex::new(None),
+            ui_wake: Mutex::new(None),
         });
         let res = core_live.start_file_import(tmp.clone());
         let _ = std::fs::remove_file(&tmp);
@@ -13139,7 +13140,7 @@ mod tests {
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,
-            ctx: Mutex::new(None),
+            ui_wake: Mutex::new(None),
         });
 
         let segs = vec![
@@ -14743,7 +14744,7 @@ mod tests {
             controller_capture: Mutex::new(None),
             tx,
             ui_tx,
-            ctx: Mutex::new(None),
+            ui_wake: Mutex::new(None),
         });
         assert!(!core.can_accept_stacked_start());
         assert!(core.can_reload_engine());

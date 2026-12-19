@@ -63,6 +63,7 @@ mod transforms;
 mod tray;
 mod tts;
 mod ui;
+mod ui_wake;
 mod update_manifest;
 mod updater;
 mod vibe_code;

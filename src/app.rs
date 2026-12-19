@@ -928,7 +928,8 @@ impl DraftrApp {
         let profile = opts.preview_profile().unwrap_or_else(storage::data_dir);
 
         let (core, rx) = Core::new(settings.clone(), preview);
-        core.set_ctx(cc.egui_ctx.clone());
+        let engine_ctx = cc.egui_ctx.clone();
+        core.set_ui_wake(Arc::new(move || engine_ctx.request_repaint()));
         if opts.screenshot.is_some() && opts.demo_recording {
             let mut live = core.shared.lock().unwrap();
             live.phase = Phase::Recording;
@@ -1290,7 +1291,8 @@ impl DraftrApp {
         let cached_elevenlabs_key = if preview { false } else { crate::tts::has_elevenlabs_key() };
 
         let updater = Arc::new(updater::UpdateManager::new());
-        updater.set_ctx(cc.egui_ctx.clone());
+        let update_ctx = cc.egui_ctx.clone();
+        updater.set_ui_wake(Arc::new(move || update_ctx.request_repaint_of(egui::ViewportId::ROOT)));
         if !preview && opts.check_updates_on_start {
             updater.check_async(Duration::ZERO, false);
         } else if !preview && settings.auto_check_updates {
