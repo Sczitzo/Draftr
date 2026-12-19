@@ -58,7 +58,15 @@ The optimized executable with the hash above passed Desk and Compact in the offl
 
 The VM sometimes stalled. One queued start timed out despite host scan codes, and an earlier cancellation attempt did not confirm capture within its short wait. There were also setup failures before input, including foreground checks and a test-script error. A repeat with a capture-aware wait passed. The failed start has no guest key trace, so its cause remains open. Do not infer a success rate from completed deliveries or replay missed starts after a stall.
 
-Confirm physical double-tap start, both finishes, Escape and the intended destination together with a real microphone in normal and Quiet modes. The VM audio device was disabled. The physical Quiet reading was above the ordinary speech threshold, so only the attenuated replay proves low-level gain. Repeat sustained overlapping dictations in ordinary editors. Recognition trials and queue tests do not establish long-session delivery latency.
+### Physical Windows trial, December 19
+
+The optimized worker recognized the two direct Wireless ME RX prompts (5/5 and 2/2 words). Once the microphone was unmuted, a paired five-second check measured 81,600 samples on the PC and 34,748 in the guest. The VM recorded speech but the first delivered sentence differed from the prompt. Use the guest for functional isolation. Do not use its timing to benchmark this PC.
+
+The local diagnostic build used source from `68468af`, a disposable profile, the real recorder, dictation engine and Windows shortcut handler. It mapped the standalone key to F8 and restricted input and delivery to a separate Windows editor. It bypassed normal GUI startup, Windows integrations and startup probes. The installed app kept Right Ctrl.
+
+The initial untimed trial delivered cleaned text on the intended plain run and added a third History entry during the intended cancellation. Key counts were unavailable. A repeat with explicit prompts and F8/Escape timestamps recorded six physical double-tap starts. In both normal and Quiet mode, one tap kept Tuesday alone, two kept Monday and the spoken correction, and Escape added no text or History. All four insertions matched History with the intended focus and unchanged clipboard sequence. All four matched the expected words. Only the Quiet plain result matched punctuation exactly. Quiet used queued delivery with one recording at a time.
+
+**Still open.** The first untimed failures remain unexplained. Repeat on the unmodified optimized build with the intended primary key, including sustained overlapping dictations in ordinary editors. The physical Quiet samples exceeded the usual threshold. Only the attenuated test demonstrated gain below that threshold. The diagnostic run does not measure release-build speed.
 
 ## Excluded
 
