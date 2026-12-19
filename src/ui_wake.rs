@@ -1,6 +1,8 @@
 //! Thread-safe notification that a frontend should refresh its view of Rust state.
 use std::sync::Arc;
 
+/// Schedule a repaint and return immediately. A caller can still hold engine
+/// locks, so read state on the next frame, never synchronously in this callback.
 pub(crate) type UiWake = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]

@@ -2,22 +2,23 @@
 use crate::{
     cleanup,
     engine::{Core, UiEvent},
-    project_context::{self, ProjectFolderIndex},
-    storage::PromptProvider,
-    workspace::{LocalRequest, StageKind},
-};
-use crate::{
+    meeting::MeetingNote,
+    meeting_qa::{self, MeetingSkill},
     models,
-    storage::{self, Settings},
+    project_context::{self, ProjectFolderIndex},
+    storage::{self, PromptProvider, Settings},
     tray::{Tray, TrayAction},
     updater,
-    workspace::Workspace,
+    workspace::{LocalRequest, StageKind, Workspace},
 };
 use serde_json::Value;
-use std::sync::Arc;
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -50,6 +51,7 @@ pub(crate) enum ScanError {
 }
 
 pub(crate) struct DraftrRuntime {
+    pub(crate) skills: MeetingSkills,
     pub(crate) active_lab_job: Option<ActiveLabJob>,
     #[cfg(test)]
     pub(crate) lab_test_dispatches: Option<Vec<(PromptProvider, StageKind, bool)>>,
@@ -75,6 +77,7 @@ impl DraftrRuntime {
         Self {
             workspace,
             active_lab_job: None,
+            skills: MeetingSkills::default(),
             #[cfg(test)]
             lab_test_dispatches: None,
             lab_project_index: None,
@@ -206,6 +209,32 @@ impl DraftrRuntime {
                 });
             });
         started.map(|_| ())
+    }
+
+    // Final exit is separate from a refused quit and a pending updater restart.
+    pub(crate) fn cancel_exit_jobs(&self, feedback: Option<Arc<AtomicBool>>) {
+        self.installer.cancel();
+        self.benchmarker.cancel();
+        if let Some(cancel) = feedback {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    // Called after the shell has stopped the microphone monitor.
+    pub(crate) fn shutdown_services(
+        core: &Core,
+        call_detect_stop: &AtomicBool,
+        uninstall_ipc: impl FnOnce(),
+    ) {
+        core.stop_tts();
+        core.live.shutdown();
+        call_detect_stop.store(true, Ordering::Release);
+        uninstall_ipc();
+        core.shutdown_media_duck();
+        crate::local_llm::supervisor().shutdown_blocking();
+        crate::zonos::supervisor().shutdown_blocking();
+        crate::winput::shutdown_clipboard();
+        core.shutdown_speech();
     }
 
     pub(crate) fn poll_tray(&self) -> Option<Vec<TrayAction>> {
@@ -434,4 +463,151 @@ pub(crate) fn persist_settings_rmw_at(
     *settings = merged.clone();
     *saved = merged;
     Ok(())
+}
+
+type SkillReply = (u64, u64, String, Result<String, String>);
+
+#[derive(Default)]
+pub(crate) struct MeetingSkills {
+    seq: u64,
+    active: Option<(Arc<AtomicBool>, Receiver<SkillReply>)>,
+}
+
+impl MeetingSkills {
+    pub(crate) fn is_running(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        if let Some((cancel, _)) = self.active.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn begin(&mut self) -> (u64, Arc<AtomicBool>, SyncSender<SkillReply>) {
+        self.cancel();
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.active = Some((cancel.clone(), rx));
+        (self.seq, cancel, tx)
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        skill: &MeetingSkill,
+        included_notes: &[MeetingNote],
+        note: &MeetingNote,
+        settings: Settings,
+        wake: crate::ui_wake::UiWake,
+    ) {
+        let prompt = if skill.multi_meeting {
+            meeting_qa::build_multi_meeting_skill_prompt(
+                skill,
+                included_notes,
+                meeting_qa::MAX_QA_CONTEXT_CHARS,
+            )
+        } else {
+            meeting_qa::build_skill_prompt(skill, note)
+        };
+        let name = skill.name.clone();
+        let note_id = note.id;
+        let (run, cancel, tx) = self.begin();
+        let _ = std::thread::Builder::new()
+            .name("meeting-skill".into())
+            .spawn(move || {
+                let result = run_local_text_prompt_cancellable(
+                    &settings,
+                    &prompt.system,
+                    &prompt.user,
+                    900,
+                    Duration::from_secs(45),
+                    Some(&cancel),
+                );
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send((run, note_id, name, result));
+                    wake();
+                }
+            });
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<(u64, String, Result<String, String>)> {
+        let (_, rx) = self.active.as_ref()?;
+        let reply = match rx.try_recv() {
+            Ok((run, note_id, name, result)) if run == self.seq => Some((note_id, name, result)),
+            Err(TryRecvError::Disconnected) => None,
+            _ => return None,
+        };
+        self.active = None;
+        reply
+    }
+}
+
+pub(crate) fn run_local_text_prompt_with_model(
+    settings: &Settings,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(String, String), String> {
+    let resolved = cleanup::resolve_local_endpoint_for_settings(settings, None);
+    let model_label = match &resolved {
+        cleanup::ResolvedLocalEndpoint::BuiltIn(ep) => {
+            crate::local_llm::find_catalog_entry(&ep.model_id)
+                .map_or_else(|| ep.model_id.clone(), |e| e.name.to_owned())
+        }
+        cleanup::ResolvedLocalEndpoint::Ollama { model, .. } => model.clone(),
+        cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => {
+            let msg = if reason.trim().is_empty() {
+                "No local AI model is ready. Open Settings -> Voice & AI to set up Built-in local AI or Ollama.".into()
+            } else {
+                reason.clone()
+            };
+            return Err(msg);
+        }
+    };
+    let text = cleanup::run_resolved_local_chat(
+        &resolved, system, user, timeout, max_tokens, None, true, cancel, None,
+    )?;
+    Ok((model_label, text))
+}
+
+fn run_local_text_prompt_cancellable(
+    settings: &Settings,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, String> {
+    run_local_text_prompt_with_model(settings, system, user, max_tokens, timeout, cancel)
+        .map(|(_, text)| text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_meeting_skill_replacement_drops_old_results_and_disconnects_cleanly() {
+        let mut skills = MeetingSkills::default();
+        let (a, cancel_a, send_a) = skills.begin();
+        let (b, _, send_b) = skills.begin();
+        assert!(cancel_a.load(Ordering::Acquire));
+        assert!(send_a
+            .send((a, 1, "old".into(), Ok("late".into())))
+            .is_err());
+        assert!(skills.poll().is_none());
+        assert!(skills.is_running());
+        send_b
+            .send((b, 2, "new".into(), Err("failed".into())))
+            .unwrap();
+        assert_eq!(skills.poll(), Some((2, "new".into(), Err("failed".into()))));
+        assert!(!skills.is_running());
+        let (_, _, worker) = skills.begin();
+        drop(worker);
+        assert!(skills.poll().is_none());
+        assert!(!skills.is_running());
+    }
 }

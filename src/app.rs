@@ -11,8 +11,10 @@ mod updates;
 
 use crate::call_detect::DetectedCall;
 use crate::cleanup;
-use crate::runtime::{ActiveLabJob, ScanError};
-use crate::runtime::{DraftrRuntime, RetainedSource, persist_settings_rmw_at, prepare_startup_settings_baseline};
+use crate::runtime::{
+    persist_settings_rmw_at, prepare_startup_settings_baseline, run_local_text_prompt_with_model,
+    ActiveLabJob, DraftrRuntime, RetainedSource, ScanError,
+};
 use crate::deeplink::DeepLinkTarget;
 use crate::dictionary::{DictSource, DictionaryStore};
 use crate::engine::{
@@ -765,8 +767,6 @@ pub struct DraftrApp {
     mic_quiz: MicQuizState,
     mic_quiz_monitor: Option<audio::MicLevelMonitor>,
     last_frame_time: Option<f64>,
-    skill_rx: Option<(u64, u64, Arc<AtomicBool>, Receiver<(u64, u64, String, Result<String, String>)>)>,
-    skill_run_seq: u64,
     meetings_sidebar_override: Option<bool>,
     narrative_rx: Option<Receiver<(u64, Result<(String, String), String>)>>,
     narrative_gen: u64,
@@ -1440,8 +1440,6 @@ impl DraftrApp {
             mic_quiz: MicQuizState::default(),
             mic_quiz_monitor: None,
             last_frame_time: None,
-            skill_rx: None,
-            skill_run_seq: 0,
             meetings_sidebar_override: None,
             narrative_rx: None,
             narrative_gen: 0,
@@ -6076,9 +6074,7 @@ impl DraftrApp {
                                 app.meeting_ui.ready_banner_note_id = None;
                             }
                             if app.meeting_ui.skill_note_id == Some(num) {
-                                if let Some((_, _, cancel_flag, _)) = app.skill_rx.take() {
-                                    cancel_flag.store(true, Ordering::Release);
-                                }
+                                app.runtime.skills.cancel();
                                 app.meeting_ui.skill_running = false;
                                 app.meeting_ui.skill_note_id = None;
                                 app.meeting_ui.skill_output = None;
@@ -7982,9 +7978,7 @@ impl DraftrApp {
                         .find(|s| s.id == skill_id)
                         .cloned();
                     if let (Some(note), Some(skill)) = (note, skill) {
-                        if let Some((_, _, prev_cancel, _)) = self.skill_rx.take() {
-                            prev_cancel.store(true, Ordering::Release);
-                        }
+                        self.runtime.skills.cancel();
                         self.meeting_ui.skill_error = None;
                         self.meeting_ui.skill_note_id = Some(note_id);
                         let included_notes: Vec<crate::meeting::MeetingNote> = if skill.multi_meeting {
@@ -8013,49 +8007,18 @@ impl DraftrApp {
                                 format!("Preview output for {} on \"{}\".", skill.id, note.title),
                             ));
                         } else {
-                            let prompt = if skill.multi_meeting {
-                                meeting_qa::build_multi_meeting_skill_prompt(
-                                    &skill,
-                                    &included_notes,
-                                    meeting_qa::MAX_QA_CONTEXT_CHARS,
-                                )
-                            } else {
-                                meeting_qa::build_skill_prompt(&skill, &note)
-                            };
-                            let settings = self.settings.clone();
-                            let skill_name = skill.name.clone();
-                            self.skill_run_seq = self.skill_run_seq.wrapping_add(1).max(1);
-                            let run_id = self.skill_run_seq;
-                            let cancel_flag = Arc::new(AtomicBool::new(false));
-                            let worker_cancel = cancel_flag.clone();
-                            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                            let repaint_ctx = ctx.clone();
                             self.meeting_ui.skill_running = true;
                             self.meeting_ui.skill_output = None;
-                            self.skill_rx = Some((run_id, note_id, cancel_flag, rx));
-                            let _ = std::thread::Builder::new()
-                                .name("meeting-skill".into())
-                                .spawn(move || {
-                                    let res = run_local_text_prompt_cancellable(
-                                        &settings,
-                                        &prompt.system,
-                                        &prompt.user,
-                                        900,
-                                        Duration::from_secs(45),
-                                        Some(&worker_cancel),
-                                    );
-                                    if !worker_cancel.load(Ordering::Acquire) {
-                                        let _ = tx.send((run_id, note_id, skill_name, res));
-                                        repaint_ctx.request_repaint();
-                                    }
-                                });
+                            let repaint_ctx = ctx.clone();
+                            self.runtime.skills.start(
+                                &skill, &included_notes, &note, self.settings.clone(),
+                                Arc::new(move || repaint_ctx.request_repaint()),
+                            );
                         }
                     }
                 }
                 UiAction::MeetingCancelSkill => {
-                    if let Some((_, _, cancel, _)) = self.skill_rx.take() {
-                        cancel.store(true, Ordering::Release);
-                    }
+                    self.runtime.skills.cancel();
                     self.meeting_ui.skill_running = false;
                 }
                 UiAction::MeetingAsk {
@@ -11442,9 +11405,7 @@ impl DraftrApp {
                 }
             } else if meetings_esc_active {
                 if self.meeting_ui.skill_running {
-                    if let Some((_, _, cancel, _)) = self.skill_rx.take() {
-                        cancel.store(true, Ordering::Release);
-                    }
+                    self.runtime.skills.cancel();
                     self.meeting_ui.skill_running = false;
                 } else if self.meeting_qa.running {
                     self.core.cancel_meeting_qa();
@@ -11794,7 +11755,7 @@ impl DraftrApp {
         }
         if self.transform_run.running
             || self.meeting_qa.running
-            || self.skill_rx.is_some()
+            || self.runtime.skills.is_running()
             || self.narrative_rx.is_some()
             || self.tone_comparison_job.is_some()
             || self.lab_ui.project_scanning
@@ -17166,32 +17127,21 @@ impl eframe::App for DraftrApp {
         self.meeting_qa = self.core.meeting_qa_snapshot();
 
         // Poll optional background Meeting Skill and Voice Profile narrative completions.
-        if let Some((expected_run, _, _, ref rx)) = self.skill_rx {
-            match rx.try_recv() {
-                Ok((run_id, note_id, name, Ok(output))) => {
-                    if run_id == expected_run {
-                        self.skill_rx = None;
-                        self.meeting_ui.skill_running = false;
-                        self.meeting_ui.skill_note_id = Some(note_id);
+        if self.runtime.skills.is_running() {
+            if let Some((note_id, name, result)) = self.runtime.skills.poll() {
+                self.meeting_ui.skill_note_id = Some(note_id);
+                match result {
+                    Ok(output) => {
                         self.meeting_ui.skill_error = None;
                         self.meeting_ui.skill_output = Some((name, output));
                     }
-                }
-                Ok((run_id, note_id, name, Err(err))) => {
-                    if run_id == expected_run {
-                        self.skill_rx = None;
-                        self.meeting_ui.skill_running = false;
-                        self.meeting_ui.skill_note_id = Some(note_id);
+                    Err(err) => {
                         self.meeting_ui.skill_output = None;
                         self.meeting_ui.skill_error = Some(format!("{name}: {err}"));
                     }
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.skill_rx = None;
-                    self.meeting_ui.skill_running = false;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+            self.meeting_ui.skill_running = self.runtime.skills.is_running();
         }
         self.poll_narrative_rx();
         self.poll_feedback_rx(ctx);
@@ -17449,24 +17399,14 @@ impl eframe::App for DraftrApp {
         self.flush_all_debounced();
         self.persist();
         self.settings_ui.clear_api_key_drafts();
-        self.runtime.installer.cancel();
-        self.runtime.benchmarker.cancel();
-        if let Some(cancel) = self.feedback_cancel.take() {
-            cancel.store(true, Ordering::Release);
-        }
+        self.runtime.cancel_exit_jobs(self.feedback_cancel.take());
         self.mic_quiz.open = false;
         self.mic_quiz.sampling = false;
         self.stop_mic_quiz_monitor();
-        self.core.stop_tts();
-        self.core.live.shutdown();
-        self.call_detect_stop.store(true, Ordering::Release);
-        #[cfg(windows)]
-        win_ipc::uninstall();
-        self.core.shutdown_media_duck();
-        local_llm::supervisor().shutdown_blocking();
-        zonos::supervisor().shutdown_blocking();
-        winput::shutdown_clipboard();
-        self.core.shutdown_speech();
+        DraftrRuntime::shutdown_services(&self.core, &self.call_detect_stop, || {
+            #[cfg(windows)]
+            win_ipc::uninstall();
+        });
     }
 }
 
@@ -17491,56 +17431,6 @@ fn sweep_stale_speech_bench_wavs() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-}
-
-fn run_local_text_prompt_with_model(
-    settings: &Settings,
-    system: &str,
-    user: &str,
-    max_tokens: u32,
-    timeout: Duration,
-    cancel: Option<&Arc<AtomicBool>>,
-) -> Result<(String, String), String> {
-    let resolved = cleanup::resolve_local_endpoint_for_settings(settings, None);
-    let model_label = match &resolved {
-        cleanup::ResolvedLocalEndpoint::BuiltIn(ep) => {
-            crate::local_llm::find_catalog_entry(&ep.model_id)
-                .map_or_else(|| ep.model_id.clone(), |e| e.name.to_owned())
-        }
-        cleanup::ResolvedLocalEndpoint::Ollama { model, .. } => model.clone(),
-        cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => {
-            let msg = if reason.trim().is_empty() {
-                "No local AI model is ready. Open Settings -> Voice & AI to set up Built-in local AI or Ollama.".into()
-            } else {
-                reason.clone()
-            };
-            return Err(msg);
-        }
-    };
-    let text = cleanup::run_resolved_local_chat(
-        &resolved,
-        system,
-        user,
-        timeout,
-        max_tokens,
-        None,
-        true,
-        cancel,
-        None,
-    )?;
-    Ok((model_label, text))
-}
-
-fn run_local_text_prompt_cancellable(
-    settings: &Settings,
-    system: &str,
-    user: &str,
-    max_tokens: u32,
-    timeout: Duration,
-    cancel: Option<&Arc<AtomicBool>>,
-) -> Result<String, String> {
-    run_local_text_prompt_with_model(settings, system, user, max_tokens, timeout, cancel)
-        .map(|(_, text)| text)
 }
 
 fn spawn_call_detect_thread(
@@ -19332,8 +19222,6 @@ mod close_policy_tests {
             mic_quiz: crate::tour::MicQuizState::default(),
             mic_quiz_monitor: None,
             last_frame_time: None,
-            skill_rx: None,
-            skill_run_seq: 0,
             meetings_sidebar_override: None,
             narrative_rx: None,
             narrative_gen: 0,
@@ -27020,6 +26908,31 @@ mod close_policy_tests {
         reopened.sync_lab_ui();
         assert!(reopened.runtime.workspace_retained.is_empty());
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn runtime_quit_restores_pause_and_restart_rejects_pending_recovery() {
+        use crate::engine::{Phase, RetainedKind, UiEvent};
+        use std::sync::atomic::Ordering;
+        let path = test_profile("runtime-quit");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.core.shared.lock().unwrap().phase = Phase::Recording;
+        for paused in [true, false] {
+            app.core.capture_paused.store(paused, Ordering::Release);
+            assert!(app.quit_app(&ctx).is_err());
+            assert_eq!(app.core.capture_paused.load(Ordering::Acquire), paused);
+        }
+        app.core.shared.lock().unwrap().phase = Phase::Idle;
+        app.core.emit(UiEvent::Retained {
+            text: "unsent".into(), reason: "missed".into(), kind: RetainedKind::MissedDelivery,
+        });
+        assert!(app.can_safely_restart().unwrap_err().contains("kept text"));
+        assert!(app.quit_app(&ctx).unwrap_err().contains("kept text"));
+        assert!(!app.quitting);
+        assert!(!app.core.capture_paused.load(Ordering::Acquire));
+        assert_eq!(app.runtime.retained[0].0, "unsent");
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     #[test]
