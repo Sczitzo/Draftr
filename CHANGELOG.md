@@ -4,6 +4,13 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Windows
+
+- Turn on **Smart taps** for the primary dictation shortcut. Double-tap to start, then tap once for cleaned text or twice for plain text. Plain keeps spoken revisions and skips automatic corrections, dictionary substitutions, snippets and transforms. Explicit spoken commands such as “scratch that” still work. Hold and release also delivers cleaned text. This shortcut inserts text on finish. Triple-tap while idle to open the quick menu.
+- With **Allow MCP write tools** enabled, assistants can propose 2–20 distinct meeting task changes together. Review each meeting and edit in Draftr, then choose **Apply all** or **Reject all**. Requests expire after 15 minutes. Read-only remains the default.
+
 ## [1.25.0] - 2026-12-19
 
 [Windows downloads and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.25.0) · 729 MB ZIP · 820 MB extracted (25 files). [Apple Silicon Mac downloads](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) remain at v1.24.1.
