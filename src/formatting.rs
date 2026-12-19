@@ -3576,6 +3576,7 @@ pub(crate) struct PreparedDictation {
     pub(crate) local_list: Option<String>,
     /// A spoken correction or identifier requires the full utterance, even when chunks were precleaned.
     pub(crate) self_corrected: bool,
+    pub(crate) only_clock_correction: bool,
     /// True when any deterministic local transform (self-correction, spoken command, or vocab post-pass) modified the transcript.
     pub(crate) locally_edited: bool,
     /// True when a spoken scratch/delete command discarded the entire utterance.
@@ -3960,6 +3961,33 @@ pub(crate) fn prepare_dictation_with_exclusions(
     prepare_dictation_for_delivery(raw, vocabulary, excluded_lowercase_targets, false)
 }
 
+// Restore the missing colon while resolving a spoken time correction.
+// A bare "at 415" may be an address, price or identifier. Require an
+// explicit previous clock and a complete replacement at the end.
+fn corrected_clock(raw: &str) -> Option<String> {
+    static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\bat (?:(?:[01]?[0-9]|2[0-3])[:.][0-5][0-9]|",
+            r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) ",
+            r"(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty))",
+            r"[,.]? (?:actually,? )?make that (1[0-2]|[1-9])[:.]?([0-5][0-9])([.!]?)$",
+        )).unwrap()
+    });
+    let caps = CLOCK.captures(raw)?;
+    let start = caps.get(0)?.start();
+    let before = raw[..start].rsplit(['.', '!', '?', '\n']).next()?;
+    static SCHEDULE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:^| )(?:meet(?: me| us)?(?: at the (?:[a-z]+ ){0,3}(?:entrance|gate|station|office|park|cafe))?",
+            r"|(?:meeting|appointment|train|flight|class|event) (?:starts|begins|leaves|arrives|is scheduled)) $",
+        )).unwrap()
+    });
+    if !SCHEDULE.is_match(before) {
+        return None;
+    }
+    Some(format!("{}{}:{}{}", &raw[..start + 3], &caps[1], &caps[2], &caps[3]))
+}
+
 pub(crate) fn prepare_dictation_for_delivery(
     raw: &str,
     vocabulary: &str,
@@ -3971,8 +3999,15 @@ pub(crate) fn prepare_dictation_for_delivery(
             .iter()
             .any(|w| VOCAL_FILLER.is_match(w));
     let allow_hesitation = resolve_restarted_schedules && !vocab_protects_hesitation;
-    let (after_self, self_count) =
-        apply_self_corrections_counted_with_opts(raw, resolve_restarted_schedules, allow_hesitation);
+    let clock = if resolve_restarted_schedules && raw.len() <= 2_000_000 && raw.bytes().any(|b| b.is_ascii_digit()) {
+        corrected_clock(raw)
+    } else {
+        None
+    };
+    let (after_self, self_count) = apply_self_corrections_counted_with_opts(
+        clock.as_deref().unwrap_or(raw), resolve_restarted_schedules, allow_hesitation,
+    );
+    let self_count = self_count.saturating_add(u32::from(clock.is_some()));
     let self_corrected = self_count > 0;
     let (after_cmds, cmds_changed, discarded, cmd_count) = apply_spoken_commands(&after_self);
     if discarded {
@@ -3980,6 +4015,7 @@ pub(crate) fn prepare_dictation_for_delivery(
             corrected: String::new(),
             local_list: None,
             self_corrected,
+            only_clock_correction: false,
             locally_edited: true,
             discarded: true,
             list_formatted: false,
@@ -4016,6 +4052,7 @@ pub(crate) fn prepare_dictation_for_delivery(
         snippets: 0,
     };
     PreparedDictation {
+        only_clock_correction: clock.as_ref() == Some(&corrected) && self_count == 1 && vocab_fixes == 0,
         corrected,
         local_list,
         self_corrected,
@@ -9145,6 +9182,23 @@ mod tests {
         assert_eq!(after_fixes.fillers, 1);
         assert_eq!(after_fixes.dictionary, 2);
         assert_eq!(after_fixes.total(), 3);
+    }
+
+    #[test]
+    fn corrected_clocks_reject_ambiguous_numbers() {
+        for raw in [
+            "The price starts at 3.30. Actually, make that 415.",
+            "Prices start at three thirty, make that 415", "Call me at three thirty, make that 415",
+            "The meeting budget is at three thirty, make that 415", "Meet at 3:30. Make that 415?",
+            "Meet at 415", "Meet at 4:00, make that 0047", "Meet at 4:00, make that 460",
+            "Meet at 4:00, make that 415 Main Street", "Meet at 4:00, make that 415 dollars.",
+            "The price is at three thirty, make that 415", "Meet at 3:00, make that 415-8791.",
+            "Meet at 3:30, make that 415 or 430", "Change the ratio at 3:30, make that 415",
+        ] {
+            assert_eq!(corrected_clock(raw), None, "{raw}");
+            let text = prepare_dictation_for_delivery(raw, "", &[], true).corrected;
+            assert!(!text.contains("4:15"), "{raw} -> {text}");
+        }
     }
 
     #[test]

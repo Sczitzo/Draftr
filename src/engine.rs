@@ -2180,6 +2180,13 @@ fn find_commit_cut_with_bounds(
     find_live_cut(chunk, silence_rms, max_chunk, search_min, false)
 }
 
+// Call only for a piece with detected speech. A blank speculative result
+// must leave the audio available for the full retry at Finish.
+fn preview_piece_text(text: &str, smart_dll: bool) -> Option<String> {
+    let text = text.trim();
+    (!smart_dll || !text.is_empty()).then(|| text.to_owned())
+}
+
 fn find_live_cut(
     chunk: &[f32], silence_rms: f32, max_chunk: usize, search_min: usize, smart: bool,
 ) -> Option<usize> {
@@ -2575,15 +2582,27 @@ fn live_preview(
         // competing preview. Never shorten the 100 ms required quiet seam.
         let now = Instant::now();
         let pending = pause.prioritize_finish(now, n);
-        let due = !pending && now >= next_at && n >= MIN_AUDIO && n >= last_len + MIN_NEW;
+        let mut due = !pending && now >= next_at && n >= MIN_AUDIO && n >= last_len + MIN_NEW;
         let mut prepare = false;
         let interval = if pending { SR / 200 } else { SR / 40 };
-        if smart && SmartPause::eligible(n)
+        // Longer recordings only prefetch on an actual stop request.
+        // Bound that one snapshot to five minutes (about 19 MB at 16 kHz).
+        if smart && (SmartPause::eligible(n) || pending)
             && (requested.is_some() || n >= checked_end + interval)
         {
             checked_end = n;
             let edge = tap.range_16k(n - PREVIEW_WIN, n);
-            prepare = pause.prepare(due, quiet_finish(&edge, PREVIEW_WIN, silence_rms));
+            let quiet = quiet_finish(&edge, PREVIEW_WIN, silence_rms);
+            if !quiet {
+                pause.checked_pause = false;
+            } else if !pending && !pause.checked_pause && n >= committed_upto + MIN_AUDIO
+                && matches!(core.engine.try_lock().as_deref(), Ok(Some(Speech::Dll(_))))
+            {
+                let window = TRAILING_SILENCE_WIN * PREVIEW_WIN;
+                let tail = tap.range_16k(n - window, n);
+                due |= pause.commit_due(n - committed_upto, &tail, silence_rms);
+            }
+            prepare = pause.prepare(due, quiet);
         }
         if !due && !prepare {
             continue;
@@ -2659,7 +2678,10 @@ fn live_preview(
             let mut piece_text = String::new();
             if tail_has_speech(piece, silence_rms, smart) {
                 match eng.transcribe(if smart_dll { smart_audio(piece) } else { piece }, &vocab) {
-                    Ok(t) => piece_text = t.trim().to_string(),
+                    Ok(t) => match preview_piece_text(&t, smart_dll) {
+                        Some(text) => piece_text = text,
+                        None => failed = true,
+                    },
                     Err(_) => failed = true,
                 }
             }
@@ -6327,7 +6349,7 @@ fn finished_request_or_reference(text: &str, vocab: &str) -> bool {
         ["Can you ", "Can we ", "Can someone ", "Could you ", "Would you ", "What does ", "Where is "]
             .iter().any(|prefix| text.starts_with(prefix))
     } else {
-        text.starts_with("Please ") || text.starts_with("Explain ")
+        text.starts_with("Please ") || text.starts_with("Explain ") || text.starts_with("Do not ")
     };
     let body = &text[..text.len() - 1];
     let mut reference = false;
@@ -6349,7 +6371,9 @@ fn finished_request_or_reference(text: &str, vocab: &str) -> bool {
                 return false;
             }
             reference = true;
-        } else if !sentence_start && word.bytes().any(|b| b.is_ascii_uppercase()) {
+        } else if !sentence_start && word.bytes().any(|b| b.is_ascii_uppercase())
+            && !matches!(word, "I" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday")
+        {
             return false;
         }
         sentence_start = token.ends_with('.');
@@ -6367,12 +6391,39 @@ fn local_finished_text(
     tone: crate::app_tone::TonePreset,
     vocab: &str,
 ) -> Option<String> {
-    if !settings.cleanup || prepared.locally_edited || prepared.local_list.is_some()
+    if !settings.cleanup || prepared.local_list.is_some()
         || tone != crate::app_tone::TonePreset::Default || !settings.snippets.is_empty()
     {
         return None;
     }
     let text = &prepared.corrected;
+    if prepared.locally_edited {
+        // A final clock correction may follow several finished sentences.
+        // Check every sentence, not just the replacement, before skipping AI.
+        if !prepared.only_clock_correction || vocab_could_match_raw(vocab, text)
+            || text.contains(['\n', '\r', '?', '!'])
+        {
+            return None;
+        }
+        let last = text.trim_end_matches('.').rsplit(". ").next()?;
+        if !["Meet ", "Please meet ", "The meeting ", "The train ", "The flight ",
+            "The appointment ", "The class ", "The event "].iter().any(|prefix| last.starts_with(prefix))
+        {
+            return None;
+        }
+        let sentence = format!("{}.", text.strip_suffix('.').unwrap_or(text));
+        for part in sentence.split_inclusive(". ") {
+            let part = part.trim_end();
+            if !clean_short_text(part, vocab) || part.split_whitespace().skip(1).any(|word| {
+                word.starts_with(char::is_uppercase)
+                    && !matches!(word.trim_end_matches(['.', ',']), "I" | "Monday" | "Tuesday"
+                        | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday")
+            }) {
+                return None;
+            }
+        }
+        return Some(sentence);
+    }
     // A bare sequence of digits is not enough. Match only a complete,
     // labelled statement, retaining the spelling of every leading zero.
     static IDENTIFIER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -6385,6 +6436,21 @@ fn local_finished_text(
         && !vocab_could_match_raw(vocab, text)
     {
         return Some(if text.ends_with('.') { text.clone() } else { format!("{text}.") });
+    }
+    // Only finish complete imperative requests at Stop. Never make a
+    // partial preview, a question or a trailing conjunction into a statement.
+    if settings.style == crate::storage::Style::Tighten && !ends_sentence(text) {
+        let request = text.strip_prefix("Please ").unwrap_or(text);
+        let request = request.strip_prefix("do not ").unwrap_or(request);
+        if text.starts_with("Please ")
+            && matches!(request.split_once(' '), Some(("send" | "bring" | "check" | "open" | "close" | "save" | "call" | "review", _)))
+            && !matches!(text.split_whitespace().last(), Some("the" | "a" | "an" | "to" | "on" | "in" | "at" | "with" | "from" | "my" | "your" | "for" | "of" | "if" | "until" | "when" | "before" | "after" | "unless" | "because" | "by" | "while" | "as" | "into" | "that" | "which" | "without" | "about" | "once"))
+        {
+            let sentence = format!("{text}.");
+            if finished_request_or_reference(&sentence, vocab) {
+                return Some(sentence);
+            }
+        }
     }
     direct_question(text, vocab).or_else(|| {
         (settings.style == crate::storage::Style::Tighten
@@ -7267,7 +7333,7 @@ fn should_wait_for_preclean(
         && s.cleanup
         && preclean_eligible
         && committed_count > 0
-        && !prepared_check.self_corrected
+        && (!prepared_check.self_corrected || prepared_check.only_clock_correction)
         && prepared_check.local_list.is_none()
         && !has_cross_chunk_command(raw)
         && !crate::formatting::has_possible_period_pause(&prepared_check.corrected)
@@ -7482,8 +7548,11 @@ fn run_dictation_pipeline_full(
         if let Some(text) = local_text {
             current_text = text;
         } else if let Some((pc_cleaned, pc_note)) =
-            precleaned.filter(|_| {
-                !needs_context && !prepared.self_corrected && style_prompt_block.is_none()
+            precleaned.filter(|(text, _)| {
+                !needs_context && style_prompt_block.is_none()
+                    && (!prepared.self_corrected || (prepared.only_clock_correction
+                        && prepared.is_safe_output_for_style(text, settings.style,
+                            &matched_snippet_triggers(prepared.model_input(), &settings.snippets))))
             })
         {
             current_text = if pc_cleaned.is_empty() {
@@ -7990,6 +8059,7 @@ pub(crate) fn sample_recording_outcome(samples: Vec<f32>, held: Duration) -> Str
 
 #[derive(Default)]
 struct SmartPause {
+    checked_pause: bool,
     attempted: bool,
     stop_hint: Option<Instant>,
 }
@@ -8036,6 +8106,17 @@ impl SmartDecode {
 }
 
 impl SmartPause {
+    // Only reschedule a normal preview. The actual cut must still pass
+    // find_live_cut on the full, uncommitted audio before anything is saved.
+    fn commit_due(&mut self, len: usize, edge: &[f32], threshold: f32) -> bool {
+        let window = TRAILING_SILENCE_WIN * PREVIEW_WIN;
+        let quiet = edge.len() == window && !tail_has_speech(edge, threshold, true);
+        let ready = quiet && len >= speech::SAMPLE_RATE + window;
+        let due = ready && !self.checked_pause;
+        self.checked_pause = ready;
+        due
+    }
+
     fn hint(&mut self, now: Instant) {
         self.stop_hint = Some(now);
         self.attempted = false;
@@ -8046,7 +8127,7 @@ impl SmartPause {
     }
 
     fn prioritize_finish(&self, now: Instant, samples: usize) -> bool {
-        Self::eligible(samples) && self.pending(now)
+        (speech::SAMPLE_RATE..=300 * speech::SAMPLE_RATE).contains(&samples) && self.pending(now)
     }
 
     fn pending(&self, now: Instant) -> bool {
@@ -8313,13 +8394,32 @@ fn assemble_precleaned_with_exclusions(
     if !settings.cleanup
         || committed.is_empty()
         || prepared.discarded
-        || prepared.self_corrected
+        || (prepared.self_corrected && !prepared.only_clock_correction)
         || prepared.local_list.is_some()
         || has_cross_chunk_command(raw)
         || committed.iter().any(|p| !matches!(p.cleaned, PieceClean::Done(_, _)))
     {
         return None;
     }
+    // A correction can replace words in an already committed piece.
+    // Keep only complete, byte-identical source spans before that edit.
+    // Validate the recombined text against the full corrected utterance below.
+    let (committed, tail_raw) = if prepared.only_clock_correction {
+        let mut rest = prepared.corrected.as_str();
+        let mut keep = None;
+        for (i, piece) in committed.iter().enumerate() {
+            let Some(after) = rest.strip_prefix(piece.raw.trim()).and_then(|s| s.strip_prefix(' ')) else {
+                break;
+            };
+            rest = after;
+            if ends_sentence(piece.raw.trim()) && !rest.is_empty() {
+                keep = Some((&committed[..=i], rest));
+            }
+        }
+        keep?
+    } else {
+        (committed, tail_raw)
+    };
     let mut parts: Vec<String> = Vec::with_capacity(committed.len());
     let mut note = String::new();
     for piece in committed {
@@ -8365,7 +8465,7 @@ fn assemble_precleaned_with_exclusions(
         }
     };
     let combined = join_non_empty(&parts, &tail_part);
-    if combined == raw {
+    if combined == raw && !prepared.only_clock_correction {
         return Some((String::new(), note));
     }
     let preserved_triggers = matched_snippet_triggers(prepared.model_input(), &settings.snippets);
@@ -9402,6 +9502,10 @@ fn process_dictation_into_delivery(
                 .join(" ");
             if !committed_prefix.is_empty() {
                 committed_prefix.push(' ');
+            }
+            if prepared_check.only_clock_correction {
+                // A streaming preview must not show the superseded time.
+                committed_prefix.clear();
             }
             precleaned_result = assemble_precleaned_with_dict(
                 &s,
@@ -10493,6 +10597,30 @@ mod offline_flow {
     }
 
     #[test]
+    fn finish_clock_reuses_only_verified_untouched_sentences() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let raw = "Please keep the gate closed. The meeting starts at 3:30. Actually, make that 415.";
+        let mut pieces = vec![
+            CommittedPiece { raw: "Please keep the gate closed.".into(),
+                cleaned: PieceClean::Done("Please keep the gate closed.".into(), String::new()), sample_end: 1 },
+            CommittedPiece { raw: "The meeting starts at 3:30.".into(),
+                cleaned: PieceClean::Done("The meeting starts at 3:30.".into(), String::new()), sample_end: 2 },
+        ];
+        let assemble = |pieces: &[CommittedPiece]| {
+            assemble_precleaned(&s, raw, pieces, "Actually, make that 415.", |tail| {
+                assert_eq!(tail, "The meeting starts at 4:15.");
+                Ok(tail.to_owned())
+            })
+        };
+        let (text, _) = assemble(&pieces).expect("use verified prefix");
+        assert_eq!(text, "Please keep the gate closed. The meeting starts at 4:15.");
+        pieces[0].cleaned = PieceClean::Done("Please open the gate.".into(), String::new());
+        assert!(assemble(&pieces).is_none());
+        pieces[0].raw = "Unrelated recording.".into();
+        assert!(assemble(&pieces).is_none());
+    }
+
+    #[test]
     fn live_accuracy_cleanup_reconsiders_a_corrected_version() {
         let settings = Settings { cleanup: true, ..Settings::default() };
         let pieces = [CommittedPiece {
@@ -10544,6 +10672,28 @@ mod offline_flow {
     }
 
     #[test]
+    fn smart_preview_retries_speech_when_the_decoder_returns_blank() {
+        assert_eq!(preview_piece_text("  ", true), None);
+        assert_eq!(preview_piece_text(" yes ", true).as_deref(), Some("yes"));
+        assert_eq!(preview_piece_text("", false).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn smart_preview_commits_a_full_pause_between_regular_updates() {
+        let sr = speech::SAMPLE_RATE;
+        let quiet = vec![0.0; TRAILING_SILENCE_WIN * PREVIEW_WIN];
+        let mut pause = SmartPause::default();
+        assert!(!pause.commit_due(sr, &quiet, SILENCE_RMS));
+        assert!(!pause.commit_due(3*sr, &quiet[1..], SILENCE_RMS));
+        assert!(pause.commit_due(3*sr, &quiet, SILENCE_RMS));
+        assert!(!pause.commit_due(3*sr, &quiet, SILENCE_RMS));
+        let mut speech = quiet.clone();
+        speech[160..320].fill(0.02);
+        assert!(!pause.commit_due(3*sr, &speech, SILENCE_RMS));
+        assert!(pause.commit_due(3*sr, &quiet, SILENCE_RMS));
+    }
+
+    #[test]
     fn pending_smart_stop_prioritizes_the_first_verified_pause() {
         let now = Instant::now();
         let mut pause = SmartPause::default();
@@ -10554,7 +10704,11 @@ mod offline_flow {
         assert!(!pause.pending(now + Duration::from_millis(280)));
         let sr = speech::SAMPLE_RATE;
         assert!(!pause.prioritize_finish(now, sr - 1));
-        assert!(!pause.prioritize_finish(now, 61 * sr));
+        assert!(!SmartPause::eligible(61 * sr)); // no periodic full snapshot
+        assert!(pause.prioritize_finish(now, 61 * sr));
+        assert!(pause.prioritize_finish(now, 300 * sr));
+        assert!(!pause.prioritize_finish(now, 301 * sr));
+        assert!(!pause.prioritize_finish(now + Duration::from_millis(280), 123 * sr));
         assert!(pause.prioritize_finish(now, 60 * sr));
         pause.hint(now + Duration::from_millis(100)); // key up
         assert!(pause.prioritize_finish(now + Duration::from_millis(330), 2 * sr));
@@ -11472,6 +11626,60 @@ mod offline_flow {
     }
 
     #[test]
+    fn finish_clear_requests_without_model_latency() {
+        let settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
+        for raw in [
+            "Please do not send the twelve blue tickets",
+            "Please bring the spare keys",
+            "Please change the delivery date from Monday to next Thursday.",
+            "Do not send anyone the report until I say yes.",
+        ] {
+            let result = run_dictation_pipeline(
+                &settings, raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, None,
+                |_, _, _| panic!("unnecessary rewrite of {raw}"),
+                |_, _, _| panic!("unexpected transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, note, .. } = result else { panic!() };
+            let sent = if cleaned.is_empty() { raw } else { &cleaned };
+            assert_eq!(sent, format!("{}.", raw.trim_end_matches('.')));
+            assert!(note.is_empty());
+        }
+    }
+
+    #[test]
+    fn finish_complete_schedule_without_rewriting_the_whole_passage() {
+        let settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
+        let prefix = "We are planning a picnic by the lake on Saturday. Bring blankets and a bag of apples. Please do not bring glass bottles. Leave the gate closed so the dog stays inside. ";
+        let raw = format!("{prefix}Meet me at the north entrance at three thirty. Actually, make that 415");
+        let result = run_dictation_pipeline(
+            &settings, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+            &[], None, None, None, None, None,
+            |_, _, _| panic!("rewrote finished schedule"),
+            |_, _, _| panic!("unexpected transform"),
+        );
+        let PipelineOutcome::Deliver { cleaned, note, .. } = result else { panic!() };
+        assert_eq!(cleaned, format!("{prefix}Meet me at the north entrance at 4:15."));
+        assert!(note.is_empty());
+    }
+
+    #[test]
+    fn finish_corrected_clock_preserves_time_and_plain_text() {
+        for (raw, expected) in [
+            ("Meet me at three thirty. Actually, make that 415", "Meet me at 4:15"),
+            ("Meet me at three thirty, Actually make that 415", "Meet me at 4:15"),
+            ("Meet me at 3:30, make that 1215.", "Meet me at 12:15."),
+            ("The meeting starts at 3.30. Actually, make that 415.", "The meeting starts at 4:15."),
+            ("The meeting starts at 3:30. Actually, make that 4:15.", "The meeting starts at 4:15."),
+        ] {
+            let prepare = |enabled| crate::formatting::prepare_dictation_for_delivery(raw, "", &[], enabled);
+            assert_eq!(prepare(true).corrected, expected);
+            assert!(prepare(true).only_clock_correction);
+            assert!(!prepare(false).only_clock_correction);
+        }
+    }
+
+    #[test]
     fn finished_requests_and_references_avoid_rewriting_only_clear_text() {
         let mut settings = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
         let default = crate::app_tone::TonePreset::Default;
@@ -11505,6 +11713,10 @@ mod offline_flow {
             "Order AB-1234,, shipped today.", "Please check the form..",
             "Please send the send the letter.", "Can someone, um, read this again?",
             "Please send my message actually no call her.", "Please explain how to make a list.",
+            "Can we meet at three thirty. Actually, make that 415",
+            "What time should we meet at three thirty, make that 415",
+            "Please send the report before", "Please bring the keys unless",
+            "Please check the ticket because", "Please send it by",
             "Can you do it and can you send it?", "Please open the", "Please send me a new line.",
             "Can someone check the file? Wait, I have the answer.", "Please use the word comma.",
             "The ticket is AZ-74291, sorry, AZ-74219.", "Order AB-1234. wait until Monday.",
