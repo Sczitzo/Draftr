@@ -376,6 +376,32 @@ pub(crate) struct PasteFlightTelemetry {
     pub failure_code: &'static str,
 }
 
+impl Delivery {
+    // OpenClipboard(NULL) can be a browser or an unrelated reader.
+    // Keep the transport receipt for restoration, but do not claim insertion.
+    pub(crate) fn for_status(self, receipt: Option<&PasteFlightTelemetry>) -> Self {
+        match self {
+            Self::Confirmed if receipt.is_some_and(|r| r.null_window_reader) => Self::Sent,
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn anonymous_clipboard_read_is_not_proof_of_insertion() {
+    let mut receipt = PasteFlightTelemetry {
+        route: "clipboard_ctrl_v", sent_keys: 4, clipboard_restored: true,
+        target_read_clipboard: true, null_window_reader: true, ..Default::default()
+    };
+    assert_eq!(Delivery::Confirmed.for_status(Some(&receipt)), Delivery::Sent);
+    assert_eq!(Delivery::Sent.for_status(Some(&receipt)), Delivery::Sent);
+    assert_eq!(Delivery::Copied.for_status(Some(&receipt)), Delivery::Copied);
+    receipt.null_window_reader = false;
+    assert_eq!(Delivery::Confirmed.for_status(Some(&receipt)), Delivery::Confirmed);
+    assert_eq!(Delivery::Confirmed.for_status(None), Delivery::Confirmed);
+}
+
 impl From<&str> for DeliveryError {
     fn from(message: &str) -> Self {
         Self::NotSent(message.into())

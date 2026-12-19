@@ -7319,6 +7319,13 @@ fn preclean_chunk_eligible(
     s.cleanup && s.live_preview && !auto_recipe_active && !has_style_prompt_block
 }
 
+// Even an added comma can reverse "No more changes". Only accept
+// the exact corrected text with optional final punctuation on the time.
+fn clock_keeps_context(source: &str, candidate: &str) -> bool {
+    candidate == source || (source.ends_with(|c: char| c.is_ascii_digit())
+        && candidate.strip_suffix('.') == Some(source))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_wait_for_preclean(
     s: &Settings,
@@ -7336,7 +7343,8 @@ fn should_wait_for_preclean(
         && (!prepared_check.self_corrected || prepared_check.only_clock_correction)
         && prepared_check.local_list.is_none()
         && !has_cross_chunk_command(raw)
-        && !crate::formatting::has_possible_period_pause(&prepared_check.corrected)
+        && (prepared_check.only_clock_correction
+            || !crate::formatting::has_possible_period_pause(&prepared_check.corrected))
         && !auto_recipe_active
         && !has_style_prompt_block
 }
@@ -7549,10 +7557,14 @@ fn run_dictation_pipeline_full(
             current_text = text;
         } else if let Some((pc_cleaned, pc_note)) =
             precleaned.filter(|(text, _)| {
-                !needs_context && style_prompt_block.is_none()
-                    && (!prepared.self_corrected || (prepared.only_clock_correction
-                        && prepared.is_safe_output_for_style(text, settings.style,
-                            &matched_snippet_triggers(prepared.model_input(), &settings.snippets))))
+                style_prompt_block.is_none()
+                    && if prepared.only_clock_correction {
+                        clock_keeps_context(&prepared.corrected, text)
+                            && prepared.is_safe_output_for_style(text, settings.style,
+                                &matched_snippet_triggers(prepared.model_input(), &settings.snippets))
+                    } else {
+                        !needs_context && !prepared.self_corrected
+                    }
             })
         {
             current_text = if pc_cleaned.is_empty() {
@@ -9849,7 +9861,7 @@ fn save_and_deliver_with_store_and_fixes(
             }
             result => result,
         };
-        let delivery_outcome = match result {
+        let delivery_outcome = match result.map(|status| status.for_status(paste_telemetry.as_ref())) {
             Ok(Delivery::Confirmed) => {
                 core.set_outcome("Paste confirmed", 1.5);
                 "paste confirmed".to_string()
@@ -10594,6 +10606,32 @@ mod offline_flow {
         }
         let cut = find_commit_cut(&nonstop, SILENCE_RMS).expect("should fall back at max chunk");
         assert_eq!(cut, 16 * sr + PREVIEW_WIN / 2);
+    }
+
+    #[test]
+    fn finish_clock_can_reuse_a_complete_sentence_before_the_meeting() {
+        assert!(!clock_keeps_context("No more changes. Meet at 4:15.", "No, more changes. Meet at 4:15."));
+        assert!(clock_keeps_context("Meet at 4:15", "Meet at 4:15."));
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let raw = "Please keep the gate closed. The meeting starts at 3:30. Actually, make that 415.";
+        let prep = crate::formatting::prepare_dictation_for_delivery(raw, "", &[], true);
+        assert!(crate::formatting::has_possible_period_pause(&prep.corrected));
+        assert!(should_wait_for_preclean(&s, &prep, true, 2, raw, false, false));
+        for (text, may_reuse) in [
+            ("Please keep the gate closed. The meeting starts at 4:15.", true),
+            ("Please keep the gate closed. The meeting starts at 415.", false),
+            ("Please open the gate. The meeting starts at 4:15.", false),
+            ("Please keep the gate closed the meeting starts at 4:15.", false),
+        ] {
+            let mut called = false;
+            let _ = run_dictation_pipeline(
+                &s, raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, Some((text.to_owned(), String::new())),
+                |_, _, _| { called = true; Err("offline".into()) },
+                |_, _, _| panic!("unexpected transform"),
+            );
+            assert_eq!(!called, may_reuse, "{text}");
+        }
     }
 
     #[test]
