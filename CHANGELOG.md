@@ -4,7 +4,9 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.25.0] - Unreleased
+## [1.25.0] - 2026-12-19
+
+[Windows downloads and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.25.0) · 729 MB ZIP · 820 MB extracted (25 files). [Apple Silicon Mac downloads](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) remain at v1.24.1.
 
 - Windows users can review a meeting task change requested through MCP or the CLI. The assistant must request an explicit Done or Open state. Only Apply in Draftr can change the task.
 - Cancel and Escape leave the request pending. Reject dismisses it. A changed meeting requires a fresh review.
