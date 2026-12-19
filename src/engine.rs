@@ -10376,6 +10376,40 @@ mod offline_flow {
     }
 
     #[test]
+    #[ignore = "requires local Parakeet and DRAFTR_TEST_REVISION_PCM in a disposable profile"]
+    fn smart_plain_native_speech_keeps_both_days() {
+        // 16 kHz mono i16 fixture saying "Let's meet Monday, sorry, Tuesday."
+        let bytes = std::fs::read(std::env::var("DRAFTR_TEST_REVISION_PCM").unwrap()).unwrap();
+        let samples = bytes.chunks_exact(2)
+            .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+            .collect();
+        let (core, _) = Core::new(Settings { sounds: false, ..Settings::default() }, true);
+        let model = speech::DllEngine::load(
+            std::path::Path::new(&std::env::var("DRAFTR_TEST_RUNTIME").unwrap()),
+            std::path::Path::new(&std::env::var("DRAFTR_TEST_MODEL").unwrap()), 4,
+        ).unwrap();
+        *core.engine.lock().unwrap() = Some(Speech::Dll(model));
+        let mut capture = lock_dictation_start_state(&core, DictationCleanupMode::Smart, None, true);
+        core.set_phase(Phase::Recording);
+        let generation = core.smart_generation().unwrap();
+        let cmd = Cmd::FinishSmart { generation, plain: true };
+        {
+            let mut state = core.shared.lock().unwrap();
+            assert!(select_finish(&mut state, &cmd));
+            capture.cleanup_enabled = state.captured_cleanup;
+            capture.smart_plain = matches!(cmd, Cmd::FinishSmart { plain: true, .. });
+            state.phase = Phase::Working;
+        }
+        let job = process_dictation_into_delivery(
+            &core, generation, audio::Recording { samples, quiet_mode: false },
+            Duration::from_secs(3), None, None, capture, EditorDelivery::default(),
+        ).expect("expected one delivery");
+        let PipelineOutcome::Deliver { cleaned, .. } = job.outcome else { panic!("discarded speech") };
+        let text = if cleaned.is_empty() { job.raw } else { cleaned };
+        assert_eq!(text, "Let's meet Monday, sorry, Tuesday.");
+    }
+
+    #[test]
     #[ignore = "requires local Parakeet runtime and long WAV via DRAFTR_TEST_LONG_WAV in a disposable APPDATA profile"]
     fn real_long_wav_import_cancel_saves_incomplete_meeting_for_reopen() {
         let appdata = std::env::var("APPDATA").expect("APPDATA must be set");
