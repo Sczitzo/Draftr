@@ -405,6 +405,18 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_26_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1261-recovery",
+        target_id: "home.options",
+        page: Page::Dictate,
+        settings_section: None,
+        title: "Recover text directly from the Lantern",
+        body: "Keep the Lantern enabled. If a paste is not confirmed, check the original app first. Copy or dismiss in the Lantern; clear all removes notices, not text. Resolve a pending clipboard there too.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_26_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1260-shortcuts",
@@ -728,6 +740,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.26.1" => Some(RELEASE_1_26_1_TOUR_STEPS),
         "1.26.0" => Some(RELEASE_1_26_0_TOUR_STEPS),
         "1.25.0" => Some(RELEASE_1_25_0_TOUR_STEPS),
         "1.24.1" => Some(RELEASE_1_24_1_TOUR_STEPS),

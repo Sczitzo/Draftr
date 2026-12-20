@@ -286,6 +286,7 @@ pub struct LaunchOptions {
     pub ui_check: Option<PathBuf>,
     pub hardware_trial: Option<PathBuf>,
     pub lantern_preview: Option<PathBuf>,
+    pub recovery_preview: bool,
     pub theme_preview: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub theme: Option<ThemeId>,
@@ -1496,7 +1497,7 @@ impl DraftrApp {
             demo_recording: preview && opts.demo_recording,
             demo_polishing: preview && opts.demo_polishing,
             demo_lantern: preview && opts.demo_lantern,
-            lantern_preview: opts.lantern_preview.map(|_| lantern_preview::LanternPreview::default()),
+            lantern_preview: opts.lantern_preview.map(|_| lantern_preview::LanternPreview::new(opts.recovery_preview)),
             theme_preview_active: opts.theme_preview.is_some(),
             theme_preview_lantern: false,
             theme_preview_polish_started: None,
@@ -10437,6 +10438,12 @@ impl DraftrApp {
                         if kind == crate::engine::RetainedKind::HistorySaveFailed {
                             self.last_unsaved_dictation = id;
                         }
+                        if kind == crate::engine::RetainedKind::MissedDelivery {
+                            if let Some(id) = id {
+                                self.dictate_ui.kept.notice_ids.insert(0, id);
+                            }
+                            self.dictate_ui.kept.recovery_feedback.clear();
+                        }
                         self.dictate_ui.kept.expanded = id;
                         self.dictate_ui.kept.more = None;
                     }
@@ -12655,6 +12662,19 @@ impl DraftrApp {
         let inner = canvas.shrink2(vec2(14.0, 10.0));
 
         match visual {
+            HighlightVisual::PasteRecovery => {
+                let card = Rect::from_center_size(inner.center(), vec2(inner.width().min(270.0), inner.height().min(100.0)));
+                painter.rect_filled(card, 10, p.surface);
+                painter.rect_stroke(card, 10, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+                painter.text(pos2(card.left()+10.0,card.top()+14.0), Align2::LEFT_CENTER, "Paste not confirmed",
+                    FontId::new(13.0, semibold), p.fg);
+                painter.text(pos2(card.left()+10.0,card.top()+35.0), Align2::LEFT_CENTER, "Let's schedule that for tomorrow.",
+                    FontId::proportional(11.0), p.muted);
+                let left = Rect::from_min_size(pos2(card.left()+10.0,card.bottom()-30.0),vec2(88.0,22.0));
+                painter.rect_filled(left,6,p.accent);
+                painter.text(left.center(),Align2::CENTER_CENTER,"Copy text",FontId::proportional(11.0),p.accent_fg);
+                painter.text(pos2(left.right()+13.0,left.center().y),Align2::LEFT_CENTER,"Dismiss",FontId::proportional(11.0),p.fg);
+            }
             HighlightVisual::InsightsDrillDown => {
                 let (b_fg, b_fill, b_stroke) = ui::widgets::badge_colors(p, Some(p.green), false);
                 let b_font = FontId::new(10.0, semibold.clone());
@@ -13915,7 +13935,11 @@ impl DraftrApp {
         kept.ids.clone_from(&self.runtime.retained_ids);
         kept.ids.extend(self.runtime.workspace_retained.iter().map(|row| DraftrRuntime::WORKSPACE_STACK_ID_BIT | row.0));
         if kept.ids.is_empty() {
+            let hidden = kept.clipboard_hidden_generation;
+            let feedback = std::mem::take(&mut kept.recovery_feedback);
             *kept = Default::default();
+            kept.clipboard_hidden_generation = hidden;
+            kept.recovery_feedback = feedback;
         } else if kept.selected.iter().any(|id| !kept.ids.contains(id)) {
             kept.confirm = false;
             kept.selected.retain(|id| kept.ids.contains(id));
@@ -16401,6 +16425,83 @@ impl DraftrApp {
             .collect()
     }
 
+    /// Notice IDs are independent of retained text and workspace drafts.
+    fn delivery_notice_items(&mut self) -> Vec<lantern::RecoveryItem> {
+        self.runtime.sync_retained_ids();
+        let kept = &mut self.dictate_ui.kept;
+        kept.notice_ids.retain(|id| self.runtime.retained_ids.contains(id));
+        kept.notice_ids.iter().filter_map(|&id| {
+            let (_, text) = self.runtime.resolve_recovery_stack_id(id)?;
+            Some(lantern::RecoveryItem { id, label: "Paste not confirmed".into(), text })
+        }).collect()
+    }
+
+    fn dismiss_delivery_notices(&mut self, ids: &[u64]) {
+        let kept = &mut self.dictate_ui.kept;
+        kept.notice_ids.retain(|id| !ids.contains(id));
+        if kept.expanded.is_some_and(|id| ids.contains(&id)) {
+            kept.expanded = kept.notice_ids.first().copied();
+        }
+        kept.recovery_feedback.clear();
+    }
+
+    fn apply_compact_recovery_action(
+        &mut self, action: lantern::CompactRecoveryAction, shown: &[lantern::RecoveryItem],
+        selected: usize, generation: u64,
+    ) {
+        use lantern::CompactRecoveryAction as A;
+        if action == A::None { return; }
+        {
+            let shared = self.core.shared.lock().unwrap();
+            if shared.rec_gen != generation || shared.phase != Phase::Idle { return; }
+        }
+        match action {
+            A::None => {},
+            A::Copy(id) => {
+                if !shown.iter().any(|i| i.id == id) { return; }
+                let Some((_, text)) = self.runtime.resolve_recovery_stack_id(id) else { return; };
+                if !self.preview() && winput::clipboard_recovery_pending() {
+                    self.dictate_ui.kept.recovery_feedback = "Resolve your clipboard first.".into();
+                } else if self.preview() || arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {
+                    self.dictate_ui.kept.copied = Some((id, Instant::now()));
+                    self.dictate_ui.kept.recovery_feedback.clear();
+                    if !self.preview() { self.core.cue(audio::Cue::Copied); }
+                } else {
+                    self.dictate_ui.kept.recovery_feedback = "Clipboard busy. Your text is kept.".into();
+                }
+            }
+            A::Dismiss(id) => {
+                if shown.iter().any(|i| i.id == id) { self.dismiss_delivery_notices(&[id]); }
+            }
+            A::ClearNotices => {
+                let ids = shown.iter().map(|i| i.id).collect::<Vec<_>>();
+                self.dismiss_delivery_notices(&ids);
+            }
+            A::Next => {
+                if !shown.is_empty() {
+                    self.dictate_ui.kept.expanded = Some(shown[(selected + 1) % shown.len()].id);
+                    self.dictate_ui.kept.recovery_feedback.clear();
+                }
+            }
+            A::RestorePrevious | A::KeepCurrent => {
+                if !self.preview() && winput::clipboard_recovery_pending() {
+                    let result = if action == A::RestorePrevious {
+                        winput::restore_delivery_clipboard(true)
+                    } else {
+                        winput::discard_delivery_clipboard(true)
+                    };
+                    self.dictate_ui.kept.recovery_feedback = if result["status"] == "uncertain" {
+                        result["message"].as_str().unwrap_or("Clipboard recovery failed. Try again.").to_owned()
+                    } else { String::new() };
+                }
+            }
+            A::Hide => {
+                self.dictate_ui.kept.clipboard_hidden_generation = Some(generation);
+                self.hide_lantern_reply_without_deleting_retained();
+            }
+        }
+    }
+
     fn load_kept_into_writing(&mut self, idx: usize) {
         self.cancel_active_lab_job();
         self.flush_lab_edits();
@@ -16584,12 +16685,16 @@ impl DraftrApp {
             .as_deref()
             .is_some_and(is_missed_delivery_outcome);
         let is_assistant_outcome = self.snap.outcome.as_deref() == Some("Screen Assistant");
-        let stack_items = if !recording && has_retained_outcome && is_missed_outcome {
-            self.recovery_stack_items()
+        let pending = !self.preview() && self.snap.phase == Phase::Idle
+            && winput::clipboard_recovery_pending();
+        if !pending { self.dictate_ui.kept.clipboard_hidden_generation = None; }
+        let pending_visible = pending && self.dictate_ui.kept.clipboard_hidden_generation != Some(self.snap.generation);
+        let stack_items = if self.snap.phase == Phase::Idle && (is_missed_outcome || pending_visible) {
+            self.delivery_notice_items()
         } else {
             Vec::new()
         };
-        let recovery = !stack_items.is_empty();
+        let recovery = pending_visible || !stack_items.is_empty();
         let assistant_answer = (!recording && !recovery && is_assistant_outcome)
             .then(|| {
                 self.assistant_reply
@@ -16651,12 +16756,14 @@ impl DraftrApp {
         }
         if self.preview()
             || !self.settings.floating_card
-            || (self.snap.phase == Phase::Idle && !has_retained_outcome)
+            || (self.snap.phase == Phase::Idle && !has_retained_outcome && !recovery)
+            || (self.snap.phase == Phase::Idle && is_missed_outcome && !recovery)
         {
             self.lantern.clear();
             return;
         }
         if show_reply_card && esc_edge && (self.lantern.is_hovered() || self.was_window_focused) {
+            self.dictate_ui.kept.clipboard_hidden_generation = Some(self.snap.generation);
             self.hide_lantern_reply_without_deleting_retained();
             return;
         }
@@ -16686,28 +16793,26 @@ impl DraftrApp {
 
         if recovery {
             self.lantern.set_polishing(false, "");
-            let rec_card = lantern::RecoveryCard {
-                generation: snap.generation,
-                items: &stack_items,
-                total: self.runtime.retained.len() + self.runtime.workspace_retained.len(),
-                expanded: self.dictate_ui.kept.expanded,
-                more: self.dictate_ui.kept.more,
-                pending: winput::clipboard_recovery_pending(),
-                copied: self.dictate_ui.kept.copied.filter(|(_, time)| time.elapsed().as_secs() < 3).map(|(id, _)| id),
-                show_lab_action: !self.settings.dictation_only,
+            let selected = stack_items.iter().position(|i| Some(i.id) == self.dictate_ui.kept.expanded).unwrap_or(0);
+            let generation = snap.generation;
+            let rec_card = lantern::CompactRecoveryCard {
+                generation, items: &stack_items, selected, pending,
+                copied: self.dictate_ui.kept.copied.is_some_and(|(id, time)|
+                    time.elapsed().as_secs() < 3 && stack_items.get(selected).is_some_and(|i| i.id == id)),
+                feedback: &self.dictate_ui.kept.recovery_feedback,
             };
             let single_card = lantern::Card {
                 generation: snap.generation,
                 recording: false,
                 recovery: true,
-                show_lab_action: rec_card.show_lab_action,
+                show_lab_action: false,
                 speaking: false,
                 caption,
-                text: stack_items[0].text.as_str(),
+                text: stack_items.get(selected).map_or("", |i| i.text.as_str()),
                 status,
             };
             self.lantern.update(&single_card, t, 0.0, self.lantern_animation);
-            let size = self.lantern.size_recovery_stack(ctx, work, &stack_items);
+            let size = self.lantern.size_compact_recovery(work, &rec_card);
             let anchor = snap.anchor;
             let animated = self.lantern_animation;
             let action = ctx.show_viewport_immediate(
@@ -16724,7 +16829,7 @@ impl DraftrApp {
                     .with_visible(false),
                 |ctx, class| {
                     if class == egui::ViewportClass::Embedded {
-                        return lantern::RecoveryAction::None;
+                        return lantern::CompactRecoveryAction::None;
                     }
                     let _ak_focus_guard = ui::AccessKitFocusGuard::new(ctx);
                     let pointer_down = ctx.input(|i| i.pointer.primary_down());
@@ -16739,15 +16844,15 @@ impl DraftrApp {
                             pointer_down,
                         )
                     {
-                        return lantern::RecoveryAction::None;
+                        return lantern::CompactRecoveryAction::None;
                     }
                     let delay = self.lantern.repaint_delay(false);
                     ctx.request_repaint_after(delay);
-                    self.lantern.draw_recovery_stack(ctx, &rec_card, false)
+                    self.lantern.draw_compact_recovery(ctx, &rec_card)
                 },
             );
             ctx.request_repaint_after(self.lantern.repaint_delay(false));
-            self.handle_recovery_stack_action_with_ctx(Some(ctx), action);
+            self.apply_compact_recovery_action(action, &stack_items, selected, generation);
         } else {
             let polishing_now = self.dictate_ui.polishing_active;
             self.lantern.set_polishing(polishing_now, &self.dictate_ui.live_clean_stream);
@@ -25402,7 +25507,9 @@ mod close_policy_tests {
     fn whats_new_has_correct_controls_and_consistent_archive_metadata() {
         let latest = crate::release_notes::current();
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
-        assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+        assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(), ["home.options"]);
+        let v1260 = crate::tour::release_tour_steps("1.26.0").unwrap();
+        assert_eq!(v1260.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             [if cfg!(windows) { "settings.smart_taps" } else { "settings.dictation_keys" }, "meetings.reader", "settings.integrations"]);
         let v1250 = crate::tour::release_tour_steps("1.25.0").unwrap();
         assert_eq!(v1250.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -25571,57 +25678,28 @@ mod close_policy_tests {
         for c in &out.shapes {
             gather_texts(&c.shape, &mut texts);
         }
-        let next_pos = click_pos(&texts, "Next");
-        let _ = click_at(&mut app, next_pos);
-        assert_eq!(app.whats_new_slide, 1);
-
-        let mut texts_s1 = Vec::new();
-        let out_s1 = ctx.run(
-            egui::RawInput {
+        for slide in 1..entry.highlights.len() {
+            let next_pos = click_pos(&texts, "Next");
+            let _ = click_at(&mut app, next_pos);
+            assert_eq!(app.whats_new_slide, slide);
+            let out = ctx.run(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
                 ..Default::default()
-            },
-            |ctx| {
-                let _ = app.render_shell(ctx, &p);
-            },
-        );
-        for c in &out_s1.shapes {
-            gather_texts(&c.shape, &mut texts_s1);
+            }, |ctx| { let _ = app.render_shell(ctx, &p); });
+            texts.clear();
+            for c in &out.shapes { gather_texts(&c.shape, &mut texts); }
+            let spot = crate::release_notes::spotlight_for(entry.version, slide);
+            assert!(texts.iter().any(|(_, t)| t.contains(entry.highlights[slide].title)));
+            assert!(texts.iter().any(|(_, t)| t == spot.cta_label));
         }
-        let s1_spot = crate::release_notes::spotlight_for(entry.version, 1);
-        assert!(texts_s1.iter().any(|(_, t)| t.contains(entry.highlights[1].title)));
-        assert!(texts_s1.iter().any(|(_, t)| t == s1_spot.cta_label));
-
-        // Advance to final slide (slide 2 for v1.23.0), assert "Walk me through it", and jump via its CTA.
-        let next_pos = click_pos(&texts_s1, "Next");
-        let _ = click_at(&mut app, next_pos);
-        assert_eq!(app.whats_new_slide, 2);
-
-        let mut texts_s2 = Vec::new();
-        let out_s2 = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = app.render_shell(ctx, &p);
-            },
-        );
-        for c in &out_s2.shapes {
-            gather_texts(&c.shape, &mut texts_s2);
-        }
-        let s2_spot = crate::release_notes::spotlight_for(entry.version, 2);
-        assert!(texts_s2.iter().any(|(_, t)| t.contains(entry.highlights[2].title)));
-        assert!(texts_s2.iter().any(|(_, t)| t == s2_spot.cta_label));
-        assert!(texts_s2.iter().any(|(_, t)| t == "Walk me through it"));
-
-        let jump_pos = click_pos(&texts_s2, s2_spot.cta_label);
+        let final_spot = crate::release_notes::spotlight_for(entry.version, entry.highlights.len()-1);
+        assert!(texts.iter().any(|(_, t)| t == "Walk me through it"));
+        let jump_pos = click_pos(&texts, final_spot.cta_label);
         let jump_actions = click_at(&mut app, jump_pos);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
-        assert!(jump_actions
-            .iter()
-            .any(|a| matches!(a, UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.integrations")));
+        assert!(jump_actions.iter().any(|a| matches!(a,
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "home.options")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -25650,7 +25728,7 @@ mod close_policy_tests {
         app.lantern_animation = false;
         for theme in crate::theme::ThemeId::ALL {
             app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
-            for (key, expected) in [(egui::Key::ArrowRight, 1), (egui::Key::ArrowLeft, 0)] {
+            for (key, expected) in [(egui::Key::ArrowRight, 1.min(entry.highlights.len()-1)), (egui::Key::ArrowLeft, 0)] {
                 let frame = ctx.run(egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
                     events: vec![egui::Event::Key {
@@ -25846,6 +25924,10 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "home.options");
+        let prior = app.tour_state.start_release_tour("1.26.0").unwrap();
+        app.apply_tour_nav(prior);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, crate::release_notes::PRIMARY_SHORTCUT_TARGET);
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
@@ -27091,6 +27173,34 @@ mod close_policy_tests {
         reopened.sync_lab_ui();
         assert_eq!(reopened.runtime.workspace_retained.len(), 1);
         assert_eq!(reopened.runtime.workspace_retained[0].1, "Saved one");
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn compact_notice_clear_preserves_text_and_late_arrivals() {
+        use crate::lantern::CompactRecoveryAction as A;
+        let path = test_profile("compact-notice-clear");
+        let mut app = make_test_app(&path);
+        for text in ["Unrelated draft", "First paste", "Second paste"] {
+            app.runtime.retained.push((text.into(), "Retained".into()));
+        }
+        app.runtime.sync_retained_ids();
+        let ids = app.runtime.retained_ids.clone();
+        app.dictate_ui.kept.notice_ids = vec![ids[2], ids[1]];
+        let shown = app.delivery_notice_items();
+        assert_eq!(shown.iter().map(|i| i.id).collect::<Vec<_>>(), [ids[2], ids[1]]);
+        app.runtime.retained.push(("Late paste".into(), "Missed".into()));
+        app.runtime.sync_retained_ids();
+        let late = *app.runtime.retained_ids.last().unwrap();
+        app.dictate_ui.kept.notice_ids.insert(0, late);
+        let generation = app.core.shared.lock().unwrap().rec_gen;
+        app.apply_compact_recovery_action(A::ClearNotices, &shown, 0, generation);
+        assert_eq!(app.dictate_ui.kept.notice_ids, [late]);
+        assert_eq!(app.runtime.retained.len(), 4);
+        let shown = app.delivery_notice_items();
+        app.apply_compact_recovery_action(A::Dismiss(late), &shown, 0, generation);
+        assert!(app.delivery_notice_items().is_empty());
+        assert_eq!(app.runtime.retained.len(), 4);
         remove_test_profile(&path);
     }
 

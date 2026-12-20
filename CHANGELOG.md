@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.26.1] - 2026-12-19
+
+- Simplified the failed-paste Lantern: one dictation at a time, direct Copy text and Dismiss, and Clear all notices without deleting kept text or History.
+- Restore the saved previous clipboard or keep the current clipboard directly in the Lantern, with recovery errors shown in place.
+
 ## [1.26.0] - 2026-12-19
 
 ### Windows

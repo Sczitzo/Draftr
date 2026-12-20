@@ -8,6 +8,8 @@ use eframe::egui::{
 use std::time::Duration;
 
 mod recording_card;
+mod recovery_preview;
+pub use recovery_preview::{CompactRecoveryAction, CompactRecoveryCard};
 pub use recording_card::{RECORDING_CARD_HEIGHT, RECORDING_CARD_WIDTH};
 
 pub const WIDTH: f32 = 380.0;

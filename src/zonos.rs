@@ -1255,20 +1255,7 @@ mod tests {
 
     #[cfg(windows)]
     fn spawn_dummy_sleeping_child() -> (Child, Option<JobGuard>) {
-        use std::os::windows::process::CommandExt;
-        let child = Command::new("cmd")
-            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .expect("spawn dummy sleeping child");
-        let job = JobGuard::create();
-        if let Some(ref g) = job {
-            let _ = g.assign(&child);
-        }
-        (child, job)
+        crate::test_child::spawn_sleeping_child()
     }
 
     #[test]

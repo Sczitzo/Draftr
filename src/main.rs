@@ -32,6 +32,8 @@ mod live_pipe;
 mod lantern_anim;
 mod lantern_style;
 mod local_llm;
+#[cfg(all(test, windows))]
+mod test_child;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -214,6 +216,13 @@ fn main() -> eframe::Result<()> {
                 eprintln!("Could not create the isolated Lantern preview profile: {error}");
                 std::process::exit(1);
             })),
+            "--recovery-preview" => {
+                opts.recovery_preview = true;
+                opts.lantern_preview = Some(new_lantern_preview_profile().unwrap_or_else(|error| {
+                    eprintln!("Could not create the isolated recovery preview profile: {error}");
+                    std::process::exit(1);
+                }));
+            }
             "--theme-preview" => opts.theme_preview = Some(new_lantern_preview_profile().unwrap_or_else(|error| {
                 eprintln!("Could not create the isolated theme preview profile: {error}");
                 std::process::exit(1);
@@ -381,7 +390,9 @@ fn main() -> eframe::Result<()> {
         }
     });
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(if opts.lantern_preview.is_some() {
+        .with_title(if opts.recovery_preview {
+            "Draftr - Paste Recovery Preview"
+        } else if opts.lantern_preview.is_some() {
             "Draftr - Lantern Comparison"
         } else if opts.theme_preview.is_some() {
             "Draftr - Signature Themes & Matrix Clean Preview"

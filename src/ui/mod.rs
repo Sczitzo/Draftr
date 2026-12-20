@@ -672,6 +672,9 @@ pub struct KeptState {
     pub expanded: Option<u64>,
     pub more: Option<u64>,
     pub copied: Option<(u64, std::time::Instant)>,
+    pub notice_ids: Vec<u64>,
+    pub clipboard_hidden_generation: Option<u64>,
+    pub recovery_feedback: String,
 }
 
 pub fn kept_label(id: u64) -> String {

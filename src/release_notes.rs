@@ -7,6 +7,7 @@
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HighlightVisual {
+    PasteRecovery,
     CompactLantern,
     ClassicDodge,
     LanternChase,
@@ -79,6 +80,17 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.26.1",
+        date: "December 2026",
+        summary: "Recover missed pastes and resolve the clipboard directly in the Lantern, without deleting dictated text.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Recover missed pastes in the Lantern",
+                detail: "Copy one dictation, dismiss its notice, or clear all notices without removing kept text. Restore the previous clipboard or keep the current clipboard right in the Lantern.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.26.0",
         date: "December 2026",
@@ -883,13 +895,18 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.26.1", 0) => HighlightSpotlight {
+            visual: HighlightVisual::PasteRecovery,
+            cta_label: "Open Lantern options",
+            target: HighlightTarget::Feature("home.options"),
+        },
         ("1.26.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::DictationKeys,
             cta_label: "Show Smart taps",
