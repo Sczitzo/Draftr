@@ -19,7 +19,7 @@
   <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="Draftr v1.26.0 offline voice dictation, Prompt Lab, and bot-free meeting notes for Windows">
+  <meta property="og:image:alt" content="Draftr v1.26.1 offline voice dictation, Prompt Lab, and bot-free meeting notes for Windows">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Draftr: Offline Voice Dictation and Meeting Memory for Windows &amp; Mac">
@@ -34,9 +34,9 @@
     "description": "Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, local MCP/CLI workspace automation, Ask Screen (Windows), and Prompt Lab for 64-bit Windows 10/11 and Apple Silicon macOS (14.2+).",
     "url": "https://sczitzo.github.io/Draftr/",
     "codeRepository": "https://github.com/Sczitzo/Draftr",
-    "softwareVersion": "1.26.0",
-    "fileSize": "729 MB",
-    "downloadUrl": "https://github.com/Sczitzo/Draftr/releases/download/v1.26.0/Draftr-v1.26.0-windows-x64.zip",
+    "softwareVersion": "1.26.1",
+    "fileSize": "733 MB",
+    "downloadUrl": "https://github.com/Sczitzo/Draftr/releases/download/v1.26.1/Draftr-v1.26.1-windows-x64.zip",
     "operatingSystem": "Windows 10, Windows 11 (x64), macOS 14.2+ (Apple Silicon arm64)",
     "applicationCategory": "UtilitiesApplication",
     "license": "https://opensource.org/licenses/MIT",
@@ -85,13 +85,14 @@
           <h1 id="hero-title">Voice typing and meeting memory for Windows and Mac</h1>
           <p class="lead">Speak offline on Windows or Apple Silicon Mac, record bot-free calls, and ask your AI directly.</p>
           <div class="hero-actions">
-            <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.0" class="btn-primary">Download for Windows</a>
+            <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.1" class="btn-primary">Download for Windows</a>
             <a href="https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg" class="btn-secondary">Download for macOS (Apple Silicon)</a>
             <a href="https://github.com/Sczitzo/Draftr" class="btn-secondary">View on GitHub</a>
           </div>
-          <p class="hero-note">New in Windows v1.26.0 &middot; Turn on Smart taps to double-tap your key to start. Tap once to finish with cleaned text or twice to keep your spoken corrections. Triple-tap while idle for the quick menu.</p>
+          <p class="hero-note">New in Windows v1.26.1 &middot; Recover missed pastes directly in the Lantern. Copy a dictation, dismiss or clear notices without deleting kept text, and resolve clipboard recovery in place.</p>
+          <p class="hero-note">Added in Windows v1.26.0 &middot; Turn on Smart taps to double-tap your key to start. Tap once to finish with cleaned text or twice to keep your spoken corrections. Triple-tap while idle for the quick menu.</p>
           <p class="hero-note">Review task changes across meetings in one request. Check every edit before choosing Apply all or Reject all. MCP stays read-only by default.</p>
-          <p class="hero-note">For Windows, download <code>Draftr-v1.26.0-windows-x64.zip</code> (729 MB, extract all 25 files); on Apple Silicon macOS 14.2+ download <code>Draftr-v1.24.1-macos-arm64.dmg</code> (14.7 MB). Because Draftr is an independent open-source app without a paid signing certificate, verify the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.0">Windows checksum</a> or <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1">Mac checksum</a> before opening the file.</p>
+          <p class="hero-note">For Windows, download <code>Draftr-v1.26.1-windows-x64.zip</code> (733 MB, extract all 25 files); on Apple Silicon macOS 14.2+ download <code>Draftr-v1.24.1-macos-arm64.dmg</code> (14.7 MB). Because Draftr is an independent open-source app without a paid signing certificate, verify the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.1">Windows checksum</a> or <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1">Mac checksum</a> before opening the file.</p>
           <div class="hero-meta-row" aria-label="Verified highlights">
             <span><strong>363 ms</strong> Windows CPU median</span>
             <span><strong>12.88x RT</strong> M2 CPU Whisper</span>
@@ -204,7 +205,7 @@
             <figure class="frame-media">
               <picture>
                 <source srcset="images/integrations.webp" type="image/webp">
-                <img src="images/integrations.png" alt="Draftr v1.26.0 App Preferences System and Connections screen in Midnight beacon showing one-click Copy Config JSON buttons for Claude Desktop, Cursor, Antigravity, and VS Code alongside Read-only default and Local CLI." width="1280" height="854" loading="lazy">
+                <img src="images/integrations.png" alt="Draftr v1.26.1 App Preferences System and Connections screen in Midnight beacon showing one-click Copy Config JSON buttons for Claude Desktop, Cursor, Antigravity, and VS Code alongside Read-only default and Local CLI." width="1280" height="854" loading="lazy">
               </picture>
               <figcaption class="frame-caption">Connect once in App Preferences, System &amp; Connections with one-click JSON copy (Draftr fills in your extracted portable folder path automatically on your PC) or run <code class="code-blue">draftr-cli.exe</code> in any terminal agent.</figcaption>
             </figure>
@@ -270,12 +271,12 @@
             <h3>Clean dictation, Lantern, and unified Tasks</h3>
             <p>Hold <code>Right Ctrl</code> (Windows) or <code>Right Option (⌥)</code> (macOS), or tap for hands-free mode, to resolve vocal fillers and spoken self-corrections locally while the floating Lantern keeps a 3-item Recovery stack. Meeting action items and Scratchpad checklists flow automatically into one <strong>Tasks</strong> list with <strong>Open source</strong> links.</p>
             <figure class="lantern-figure">
-              <img src="images/lantern.png" alt="Draftr v1.26.0 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, drag handle, and settings gear." width="711" height="396" loading="lazy">
+              <img src="images/lantern.png" alt="Draftr v1.26.1 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, drag handle, and settings gear." width="711" height="396" loading="lazy">
             </figure>
             <figure class="frame-media">
               <picture>
                 <source srcset="images/tasks.webp" type="image/webp">
-                <img src="images/tasks.png" alt="Draftr v1.26.0 Tasks screen in Midnight beacon showing unified manual, Scratchpad, and meeting action items with Open source buttons." width="1280" height="854" loading="lazy">
+                <img src="images/tasks.png" alt="Draftr v1.26.1 Tasks screen in Midnight beacon showing unified manual, Scratchpad, and meeting action items with Open source buttons." width="1280" height="854" loading="lazy">
               </picture>
             </figure>
           </article>
@@ -286,7 +287,7 @@
             <figure class="frame-media">
               <picture>
                 <source srcset="images/prompt-lab.webp" type="image/webp">
-                <img src="images/prompt-lab.png" alt="Draftr v1.26.0 Prompt Lab in Midnight beacon showing a scored 8/10 draft, rubric breakdown popover, Add project folder bar, and Refine actions." width="1280" height="854" loading="lazy">
+                <img src="images/prompt-lab.png" alt="Draftr v1.26.1 Prompt Lab in Midnight beacon showing a scored 8/10 draft, rubric breakdown popover, Add project folder bar, and Refine actions." width="1280" height="854" loading="lazy">
               </picture>
             </figure>
           </article>
@@ -297,7 +298,7 @@
             <figure class="frame-media">
               <picture>
                 <source srcset="images/scratchpad.webp" type="image/webp">
-                <img src="images/scratchpad.png" alt="Draftr v1.26.0 Scratchpad screen in Midnight beacon showing note search, All, Pinned, and folder filters, sample notes, and the checklist editor." width="1280" height="854" loading="lazy">
+                <img src="images/scratchpad.png" alt="Draftr v1.26.1 Scratchpad screen in Midnight beacon showing note search, All, Pinned, and folder filters, sample notes, and the checklist editor." width="1280" height="854" loading="lazy">
               </picture>
             </figure>
             <div class="link-row">
@@ -682,7 +683,7 @@
             <thead>
               <tr>
                 <th>Capability</th>
-                <th>Draftr (v1.26.0)</th>
+                <th>Draftr (v1.26.1)</th>
                 <th><a href="https://github.com/cjpais/Handy">Handy</a></th>
                 <th><a href="https://github.com/OpenWhispr/openwhispr">OpenWhispr</a></th>
                 <th><a href="https://github.com/SignalEngine/PipeVoice">PipeVoice</a></th>
@@ -698,7 +699,7 @@
               </tr>
               <tr>
                 <td><strong>Desktop runtime</strong></td>
-                <td>100% Pure Rust (<code>eframe</code> + Win32 / AppKit-Metal; 27.9 MB Windows exe, 14.7 MB macOS DMG)</td>
+                <td>100% Pure Rust (<code>eframe</code> + Win32 / AppKit-Metal; 28.0 MB Windows exe, 14.7 MB macOS DMG)</td>
                 <td>Tauri v2, Rust, and React</td>
                 <td>Electron, React, and TypeScript</td>
                 <td>Native Windows tray utility</td>
@@ -807,7 +808,7 @@
 │   └── ui/             # Native egui screens, Prompt Lab, Settings, and 10 WCAG AA-verified themes
 ├── examples/           # 3 self-contained PowerShell CLI and MCP automation examples
 ├── tools/              # Mechanics parity checker (check_mechanics.py) and Windows benchmark harness
-├── docs/images/readme/ # v1.26.0 screenshots and earlier animated GIFs
+├── docs/images/readme/ # v1.26.1 screenshots and earlier animated GIFs
 ├── assets/             # App icons and bundled Sora-SemiBold brand font
 └── .github/            # CI workflow, PR template, and structured bug/feature issue forms</code></pre>
         </div>
@@ -818,7 +819,7 @@
       <div class="container" id="windows-download-status">
         <div class="section-head">
           <h2 id="download-status-title">Check your computer and download</h2>
-          <p class="lead">Exact file sizes, hardware specs, GPU fallback behavior, and first-launch steps for <code>Draftr-v1.26.0-windows-x64.zip</code> and <code>Draftr-v1.24.1-macos-arm64.dmg</code>.</p>
+          <p class="lead">Exact file sizes, hardware specs, GPU fallback behavior, and first-launch steps for <code>Draftr-v1.26.1-windows-x64.zip</code> and <code>Draftr-v1.24.1-macos-arm64.dmg</code>.</p>
         </div>
 
         <dl class="spec-rows">
@@ -844,11 +845,11 @@
           <div class="spec-row">
             <dt>Windows download and SmartScreen</dt>
             <dd>
-              <p><strong>Current release:</strong> <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.0">Draftr v1.26.0 for Windows x64</a>. The ZIP is <strong>729 MB</strong> (allow <strong>2 GB free</strong> to download and extract all <strong>25 files</strong> / <strong>820 MB</strong> extracted: <strong>731.4 MB</strong> English speech model, <strong>27.9 MB</strong> <code>Draftr.exe</code>, <strong>3.8 MB</strong> <code>draftr-cli.exe</code>, and <strong>56.8 MB</strong> supporting files). Normal in-app updates download only ~31.7 MB and reuse your local speech model.</p>
+              <p><strong>Current release:</strong> <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.1">Draftr v1.26.1 for Windows x64</a>. The ZIP is <strong>733 MB</strong> (allow <strong>2 GB free</strong> to download and extract all <strong>25 files</strong> / <strong>820 MB</strong> extracted: <strong>731.4 MB</strong> English speech model, <strong>28.0 MB</strong> <code>Draftr.exe</code>, <strong>3.8 MB</strong> <code>draftr-cli.exe</code>, and <strong>56.8 MB</strong> supporting files). Normal in-app updates download only ~31.8 MB and reuse your local speech model.</p>
               <p>If Windows reports a missing MSVCP140 or VCRUNTIME140 file, install <a href="https://aka.ms/vc14/vc_redist.x64.exe">Microsoft’s Visual C++ x64 runtime</a> and reopen Draftr.</p>
-              <p><strong>Windows SmartScreen:</strong> <code>Draftr.exe</code> is not code-signed, so Windows SmartScreen will warn you (<em>“Windows protected your PC”</em>) on first launch. Compare the ZIP’s <code>SHA-256</code> hash against the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.0">v1.26.0 release page</a> first, then click <strong>More info</strong> and <strong>Run anyway</strong>. Normal in-app updates verify <code>SHA-256</code> and <code>Ed25519</code> signatures automatically.</p>
+              <p><strong>Windows SmartScreen:</strong> <code>Draftr.exe</code> is not code-signed, so Windows SmartScreen will warn you (<em>“Windows protected your PC”</em>) on first launch. Compare the ZIP’s <code>SHA-256</code> hash against the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.1">v1.26.1 release page</a> first, then click <strong>More info</strong> and <strong>Run anyway</strong>. Normal in-app updates verify <code>SHA-256</code> and <code>Ed25519</code> signatures automatically.</p>
               <div class="hero-actions">
-                <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.0" class="btn-primary">Download for Windows</a>
+                <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.1" class="btn-primary">Download for Windows</a>
                 <a href="faq.html" class="btn-secondary">Read all 25 verified FAQ answers</a>
               </div>
             </dd>
@@ -898,7 +899,7 @@
         <a href="guides/transcribe-mp3-offline.html">MP3 Guide</a>
         <a href="guides/transcribe-meeting-without-bot.html">Meetings Guide</a>
         <a href="#credit-and-voluntary-support">Support</a>
-        <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.0">Release v1.26.0</a>
+        <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.26.1">Release v1.26.1</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security</a>
         <a href="llms.txt">llms.txt</a>
         <a href="sitemap.xml">sitemap.xml</a>
