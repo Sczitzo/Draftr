@@ -43,7 +43,7 @@ pub enum Speech {
 impl Speech {
     pub fn label(&self) -> String {
         match self {
-            Speech::Dll(_) => "Parakeet 0.6B · CPU".into(),
+            Speech::Dll(_) => "Parakeet 0.6B".into(),
             Speech::WhisperServer(srv) => format!(
                 "whisper.cpp · {}",
                 srv.model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -508,7 +508,7 @@ pub fn probe(s: &Settings) -> Result<String, String> {
             if !crate::storage::effective_speech_model(&s.speech_model).is_file() {
                 return Err("the Parakeet model file wasn't found".into());
             }
-            Ok("Parakeet 0.6B · CPU".into())
+            Ok("Parakeet 0.6B".into())
         };
         let cli_ok = || -> Result<String, String> {
             if is_safe_custom_whisper_exe(&s.whisper_cli)
@@ -852,9 +852,13 @@ fn parakeet_threads(requested: i32) -> i32 {
         .map_or(requested, |classes| hybrid_threads(requested, logical, &classes))
 }
 
-// GPU recognition competes with local cleanup for VRAM. Keep it opt-in.
+// Windows probes Vulkan in the isolated worker. Unknown overrides stay on CPU.
 fn speech_gpu_requested() -> bool {
-    cfg!(windows) && std::env::var("DRAFTR_SPEECH_GPU").as_deref() == Ok("1")
+    cfg!(windows) && prefer_gpu(std::env::var_os("DRAFTR_SPEECH_GPU").as_deref())
+}
+
+fn prefer_gpu(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_none() || setting == Some(std::ffi::OsStr::new("1"))
 }
 
 #[cfg(windows)]
@@ -962,7 +966,7 @@ impl InProcessEngine {
             }
             let cdir = CString::new(dir.to_string_lossy().as_bytes()).map_err(|_| "bad runtime folder name")?;
             if init(cdir.as_ptr()) != 0 {
-                return Err("the speech runtime couldn't start its CPU backend".into());
+                return Err("the speech runtime couldn't start its backend".into());
             }
             let mut mp: ModelParams = std::mem::zeroed();
             let mut sp: SessionParams = std::mem::zeroed();
@@ -1239,6 +1243,24 @@ pub fn run_worker_main() -> i32 {
     }
 }
 
+// Only in the disposable worker. Closing its pipe lets the parent replay the audio on CPU.
+fn gpu_deadline(timeout: Duration) -> std::sync::mpsc::Sender<()> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (guard, cancel) = channel();
+    std::thread::spawn(move || {
+        if cancel.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
+            // A stalled GPU driver may hold locks needed by normal DLL shutdown.
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                TerminateProcess(GetCurrentProcess(), 124);
+            }
+            std::process::exit(124);
+        }
+    });
+    guard
+}
+
 fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
     let (dir, model, threads) = match read_init_req(inp) {
         Ok(cfg) => cfg,
@@ -1248,7 +1270,11 @@ fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
             return 1;
         }
     };
-    let mut engine = match InProcessEngine::load(&dir, &model, threads, speech_gpu_requested()) {
+    let gpu = speech_gpu_requested();
+    let guard = gpu.then(|| gpu_deadline(Duration::from_secs(30)));
+    let loaded = InProcessEngine::load(&dir, &model, threads, gpu);
+    drop(guard);
+    let mut engine = match loaded {
         Ok(e) => {
             if write_status_reply(out, Ok("")).is_err() || out.flush().is_err() {
                 return 1;
@@ -1264,7 +1290,11 @@ fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
     loop {
         match read_run_req(inp) {
             Ok(Some(samples)) => {
+                let guard = gpu.then(|| {
+                    gpu_deadline(Duration::from_secs(10 + (samples.len() / SAMPLE_RATE) as u64))
+                });
                 let res = engine.run_finite(&samples);
+                drop(guard);
                 let wire = match &res {
                     Ok(t) => write_status_reply(out, Ok(t)),
                     Err(e) => write_status_reply(out, Err(e)),
@@ -1371,9 +1401,9 @@ impl WorkerEngine {
         let exe = std::env::current_exe()
             .map_err(|e| format!("couldn't locate Draftr executable for speech worker: {e}"))?;
         let mut cmd = Command::new(exe);
+        cmd.env("DRAFTR_SPEECH_GPU", if gpu { "1" } else { "0" });
         if !gpu {
-            cmd.env_remove("DRAFTR_SPEECH_GPU")
-                .env("VK_DRIVER_FILES", "nonexistent")
+            cmd.env("VK_DRIVER_FILES", "nonexistent")
                 .env("VK_ICD_FILENAMES", "nonexistent");
         }
         cmd.arg("--speech-worker")
@@ -2442,7 +2472,40 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn speech_worker_falls_back_only_after_an_opted_in_gpu_failure() {
+    fn gpu_deadline_only_exits_a_stalled_worker() {
+        const CHILD: &str = "DRAFTR_TEST_STALLED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let _guard = gpu_deadline(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_secs(2));
+            return;
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "speech::tests::gpu_deadline_only_exits_a_stalled_worker"])
+            .env(CHILD, "1")
+            .status().unwrap();
+        assert_eq!(status.code(), Some(124));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn automatic_speech_uses_gpu_unless_overridden_and_pins_cpu_recovery() {
+        assert!(prefer_gpu(None));
+        assert!(prefer_gpu(Some("1".as_ref())));
+        for value in ["0", "", "unknown"] {
+            assert!(!prefer_gpu(Some(value.as_ref())));
+        }
+        let mut attempts = Vec::new();
+        let result = load_speech_worker(prefer_gpu(None), |gpu| {
+            attempts.push(gpu);
+            Err::<(), _>(if gpu { "GPU unavailable" } else { "CPU unavailable" }.to_owned())
+        });
+        assert_eq!(attempts, [true, false]);
+        assert_eq!(result.unwrap_err(), "CPU unavailable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn speech_worker_falls_back_only_after_a_gpu_failure() {
         for (gpu, fail, expected) in [
             (false, false, vec![false]), (true, false, vec![true]), (true, true, vec![true, false]),
         ] {
