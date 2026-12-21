@@ -4,12 +4,12 @@ version = "1.27.0"
 default-run = "draftr"
 edition = "2021"
 authors = ["Sczitzo"]
-description = "Draftr — fast, private, 100% pure-Rust local voice dictation, Command Mode, Prompt Lab, Screen Assistant, and meeting notetaker for Windows."
+description = "Draftr — fast, private, 100% pure-Rust local voice dictation, Command Mode, Prompt Lab, Screen Assistant (Windows), and bot-free meeting notetaker for Windows and Apple Silicon macOS."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/Sczitzo/draftr"
 homepage = "https://github.com/Sczitzo/draftr"
-keywords = ["dictation", "speech-to-text", "whisper", "parakeet", "windows"]
+keywords = ["dictation", "speech-to-text", "whisper", "windows", "macos"]
 categories = ["multimedia::audio", "accessibility", "text-processing"]
 
 [[bin]]

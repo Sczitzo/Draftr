@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 import hashlib
+import json
 import pathlib
 import re
 import shutil
@@ -14,6 +16,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+import tomllib
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
 
 
 TACO_DONATION_ID = "7UZT2UBJ6E9XG"
@@ -21,6 +28,14 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 GIF_MAGICS = (b"GIF87a", b"GIF89a")
 DEFAULT_FFMPEG = pathlib.Path(r"C:\Apps\FFmpeg\bin\ffmpeg.exe")
 _RUST_STR_RE = r'"((?:[^"\\]|\\.)*)"'
+INDEXNOW_HOST = "sczitzo.github.io"
+INDEXNOW_SITE_PREFIX = "https://sczitzo.github.io/Draftr"
+INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow"
+_INDEXNOW_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
+_INDEXNOW_USER_AGENT = "DraftrReleaseSync/1.0"
+_INDEXNOW_MAX_BODY_BYTES = 65_536
+_MAC_WORD_RE = re.compile(r"\bmac(?:os)?\b", re.IGNORECASE)
+_SITEMAP_LOC_TAGS = frozenset({"loc", "{http://www.sitemaps.org/schemas/sitemap/0.9}loc"})
 
 # Deterministic full-window + Lantern captures actively referenced in README.md (Midnight beacon).
 # Full-window captures are encoded to WebP (~20x smaller than textured PNGs) while lantern stays PNG.
@@ -349,6 +364,55 @@ def _check_component_sizes(text: str, label: str, dist_metrics: DistMetrics, err
             errors.append(f"{label}: missing {field_name} '{val} MB'")
 
 
+def _check_cargo_metadata(cargo_path: pathlib.Path, errors: list[str]) -> None:
+    try:
+        parsed = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        errors.append(f"Cargo.toml: invalid TOML ({exc})")
+        return
+    pkg = parsed.get("package")
+    if not isinstance(pkg, dict):
+        return
+
+    desc = pkg.get("description")
+    if isinstance(desc, str):
+        if not re.search(r"\bwindows\b", desc, re.IGNORECASE) or not _MAC_WORD_RE.search(desc):
+            errors.append("Cargo.toml: description must mention both Windows and macOS")
+
+    keywords = pkg.get("keywords")
+    if isinstance(keywords, list):
+        items = [item for item in keywords if isinstance(item, str)]
+        if len(items) > 5:
+            errors.append(f"Cargo.toml: keywords has {len(items)} entries (Cargo maximum is 5)")
+        lower_items = {item.lower() for item in items}
+        if "windows" not in lower_items or "macos" not in lower_items:
+            errors.append("Cargo.toml: keywords must include both 'windows' and 'macos'")
+
+
+def _check_og_image_alt(index_html: str, errors: list[str]) -> None:
+    for meta_m in re.finditer(r"<meta\b[^>]*>", index_html, re.IGNORECASE):
+        tag_html = meta_m.group(0)
+        is_og = re.search(r"""\bproperty\s*=\s*(?:"og:image:alt"|'og:image:alt')""", tag_html, re.IGNORECASE)
+        is_tw = re.search(r"""\bname\s*=\s*(?:"twitter:image:alt"|'twitter:image:alt')""", tag_html, re.IGNORECASE)
+        if not is_og and not is_tw:
+            continue
+        content_m = re.search(r"""\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')""", tag_html, re.IGNORECASE)
+        if content_m:
+            alt = content_m.group(1) if content_m.group(1) is not None else (content_m.group(2) or "")
+            if re.search(r"\bwindows\b", alt, re.IGNORECASE) and not _MAC_WORD_RE.search(alt):
+                attr_name = "og:image:alt" if is_og else "twitter:image:alt"
+                errors.append(f"gh-pages/index.html: {attr_name} mentions Windows without Mac/macOS")
+
+
+def _check_indexnow_key_files(pages_root: pathlib.Path, errors: list[str]) -> None:
+    for path in sorted(pages_root.glob("*.txt")):
+        if not path.is_file() or not _INDEXNOW_KEY_RE.fullmatch(path.stem):
+            continue
+        body = path.read_text(encoding="utf-8", errors="replace").strip()
+        if body != path.stem:
+            errors.append(f"gh-pages/{path.name}: IndexNow key file contents do not match filename")
+
+
 def verify_surfaces(
     main_root: pathlib.Path,
     pages_root: pathlib.Path | None = None,
@@ -358,6 +422,7 @@ def verify_surfaces(
 ) -> list[str]:
     errors: list[str] = []
     version = parse_cargo_version(main_root)
+    _check_cargo_metadata(main_root / "Cargo.toml", errors)
     tag = f"v{version}"
     if mac_version is not None and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mac_version):
         return ["Invalid macOS version. Use major.minor.patch."]
@@ -531,6 +596,8 @@ def verify_surfaces(
         if "lantern-v1.20.1.png" in index_html or "earlier v1.20.1 recording Lantern" in index_html:
             errors.append("gh-pages/index.html: still references stale lantern-v1.20.1.png")
         _check_alt_versions(index_html, "gh-pages/index.html", tag, errors)
+        _check_og_image_alt(index_html, errors)
+        _check_indexnow_key_files(pages_root, errors)
         _check_theme_counts(index_path, "gh-pages/index.html", expected_themes, errors)
         if dist_metrics is not None:
             zip_str = f"{dist_metrics.zip_mb} MB"
@@ -825,6 +892,182 @@ def build_reddit_brief(
     return "\n".join(lines) + "\n"
 
 
+def discover_indexnow_key(pages_root: pathlib.Path, explicit_key: str | None = None) -> str:
+    if explicit_key is not None:
+        key = explicit_key.strip()
+        if not _INDEXNOW_KEY_RE.fullmatch(key):
+            raise ValueError(f"Invalid IndexNow key '{key}': expected 32 lowercase hex characters")
+        key_file = pages_root / f"{key}.txt"
+        if not key_file.is_file():
+            raise ValueError(f"IndexNow key file missing: {key_file}")
+        if key_file.read_text(encoding="utf-8", errors="replace").strip() != key:
+            raise ValueError(f"IndexNow key file contents do not match key: {key_file}")
+        return key
+
+    matches = [
+        p for p in sorted(pages_root.glob("*.txt"))
+        if p.is_file() and _INDEXNOW_KEY_RE.fullmatch(p.stem)
+    ]
+    if not matches:
+        raise ValueError(f"No 32-hex IndexNow key .txt file found in {pages_root}")
+    if len(matches) > 1:
+        names = ", ".join(p.name for p in matches)
+        raise ValueError(f"Multiple IndexNow key files found in {pages_root} ({names}); pass --key")
+    key_file = matches[0]
+    key = key_file.stem
+    if key_file.read_text(encoding="utf-8", errors="replace").strip() != key:
+        raise ValueError(f"IndexNow key file contents do not match filename: {key_file}")
+    return key
+
+
+def collect_indexnow_urls(pages_root: pathlib.Path) -> list[str]:
+    sitemap_path = pages_root / "sitemap.xml"
+    if not sitemap_path.is_file():
+        raise ValueError(f"Missing sitemap.xml in {pages_root}")
+    try:
+        root = ET.fromstring(sitemap_path.read_text(encoding="utf-8"))
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid sitemap.xml in {pages_root}: {exc}") from exc
+
+    prefix_slash = f"{INDEXNOW_SITE_PREFIX}/"
+    raw_urls: list[str] = []
+    for elem in root.iter():
+        if elem.tag in _SITEMAP_LOC_TAGS:
+            text = (elem.text or "").strip()
+            if text:
+                raw_urls.append(text)
+    if not raw_urls:
+        raise ValueError(f"sitemap.xml in {pages_root} contains no <loc> URLs")
+    raw_urls.append(f"{INDEXNOW_SITE_PREFIX}/llms.txt")
+    raw_urls.append(f"{INDEXNOW_SITE_PREFIX}/sitemap.xml")
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for url in raw_urls:
+        if (
+            not url.startswith(prefix_slash)
+            or any(ch.isspace() for ch in url)
+            or "\\" in url
+            or ".." in url
+        ):
+            raise ValueError(f"Refusing IndexNow URL outside '{prefix_slash}': {url}")
+        if url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refused redirect to {newurl}", headers, fp)
+
+
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _default_http_get(url: str, no_cache: bool = False) -> tuple[int, str]:
+    headers = {"User-Agent": _INDEXNOW_USER_AGENT}
+    if no_cache:
+        headers["Cache-Control"] = "no-cache"
+        headers["Pragma"] = "no-cache"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = _no_redirect_opener()
+    try:
+        with opener.open(req, timeout=10) as resp:
+            return resp.getcode(), resp.read(_INDEXNOW_MAX_BODY_BYTES).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as err:
+        with err:
+            return err.code, err.read(_INDEXNOW_MAX_BODY_BYTES).decode("utf-8", errors="replace")
+
+
+def _default_http_post(url: str, payload: dict[str, object]) -> tuple[int, str]:
+    raw = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=raw,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": _INDEXNOW_USER_AGENT,
+        },
+        method="POST",
+    )
+    opener = _no_redirect_opener()
+    try:
+        with opener.open(req, timeout=15) as resp:
+            return resp.getcode(), resp.read(_INDEXNOW_MAX_BODY_BYTES).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as err:
+        with err:
+            return err.code, err.read(_INDEXNOW_MAX_BODY_BYTES).decode("utf-8", errors="replace")
+
+
+def submit_indexnow(
+    pages_root: pathlib.Path,
+    *,
+    key: str | None = None,
+    dry_run: bool = False,
+    max_key_attempts: int = 30,
+    poll_interval_s: float = 5.0,
+    http_get: Callable[[str, bool], tuple[int, str]] = _default_http_get,
+    http_post: Callable[[str, dict[str, object]], tuple[int, str]] = _default_http_post,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, object]:
+    resolved_key = discover_indexnow_key(pages_root, explicit_key=key)
+    urls = collect_indexnow_urls(pages_root)
+    key_url = f"{INDEXNOW_SITE_PREFIX}/{resolved_key}.txt"
+    payload: dict[str, object] = {
+        "host": INDEXNOW_HOST,
+        "key": resolved_key,
+        "keyLocation": key_url,
+        "urlList": urls,
+    }
+    if dry_run:
+        return {"dry_run": True, "payload": payload}
+
+    attempts = max(1, max_key_attempts)
+    key_live = False
+    last_key_detail = "no response"
+    for attempt in range(1, attempts + 1):
+        try:
+            status, body = http_get(key_url, True)
+            if status == 200 and body.strip() == resolved_key:
+                key_live = True
+                break
+            if status == 200:
+                last_key_detail = "HTTP 200 body mismatch"
+            else:
+                last_key_detail = f"HTTP {status}"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_key_detail = str(exc)
+        if attempt < attempts:
+            sleep_fn(poll_interval_s)
+    if not key_live:
+        raise ValueError(f"Live IndexNow key check failed for {key_url} (last: {last_key_detail})")
+
+    for url in urls:
+        url_ok = False
+        last_url_detail = "no response"
+        for attempt in range(1, attempts + 1):
+            try:
+                status, _ = http_get(url, True)
+                if status == 200:
+                    url_ok = True
+                    break
+                last_url_detail = f"HTTP {status}"
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_url_detail = str(exc)
+            if attempt < attempts:
+                sleep_fn(poll_interval_s)
+        if not url_ok:
+            raise ValueError(f"IndexNow target URL check failed for {url} (last: {last_url_detail})")
+
+    # Single-shot POST only — never auto-retry external POST submissions.
+    post_status, post_body = http_post(INDEXNOW_ENDPOINT, payload)
+    if post_status not in (200, 202):
+        raise ValueError(f"IndexNow submission failed with HTTP {post_status}: {post_body!r}")
+    return {"dry_run": False, "status": post_status, "body": post_body, "payload": payload}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -854,6 +1097,11 @@ def main(argv: list[str] | None = None) -> int:
     p_red = sub.add_parser("reddit-brief", help="Print verified release facts and watched Reddit posts for owner-approved drafts")
     p_red.add_argument("--main-root", type=pathlib.Path, default=pathlib.Path("."))
     p_red.add_argument("--dist", type=pathlib.Path, help="Optional dist/ folder containing the packaged ZIP and Draftr/")
+
+    p_idx = sub.add_parser("indexnow", help="Verify the live gh-pages IndexNow key and submit sitemap URLs + llms.txt")
+    p_idx.add_argument("--pages-root", type=pathlib.Path, required=True, help="gh-pages worktree path")
+    p_idx.add_argument("--key", help="Optional explicit 32-hex IndexNow key (auto-discovered by default)")
+    p_idx.add_argument("--dry-run", action="store_true", help="Print the IndexNow JSON payload without making network calls")
 
     args = parser.parse_args(argv)
 
@@ -928,6 +1176,19 @@ def main(argv: list[str] | None = None) -> int:
         main_root = args.main_root.resolve(strict=True)
         dist_dir = args.dist.resolve(strict=True) if args.dist else None
         print(build_reddit_brief(main_root, dist_dir=dist_dir), end="")
+        return 0
+
+    if args.command == "indexnow":
+        pages_root = args.pages_root.resolve(strict=True)
+        try:
+            result = submit_indexnow(pages_root, key=args.key, dry_run=args.dry_run)
+        except (ValueError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            return 1
+        if result["dry_run"]:
+            print(json.dumps(result["payload"], indent=2))
+        else:
+            print(f"OK: IndexNow accepted {len(result['payload']['urlList'])} URLs (HTTP {result['status']})")
         return 0
 
     return 2

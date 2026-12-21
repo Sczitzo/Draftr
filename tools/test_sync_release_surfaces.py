@@ -756,6 +756,237 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             self.assertTrue(any("missing Windows SHA-256 quickstart" in e for e in errors_missing), errors_missing)
             self.assertTrue(any("missing macOS SHA-256 quickstart" in e for e in errors_missing), errors_missing)
 
+    def test_verify_flags_windows_only_cargo_metadata_og_alt_and_corrupt_indexnow_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root, pages_root, _ = build_valid_fixture(pathlib.Path(tmp), version="1.23.0")
+
+            # Catch substring false-pass ("Windows machine"), commented multiline keywords, [[bin]] section,
+            # single-quoted og:image:alt, twitter:image:alt, and corrupt IndexNow key.
+            (main_root / "Cargo.toml").write_text(
+                '[package]\n'
+                'name = "draftr"\n'
+                'version = "1.23.0"\n'
+                'description = "Draftr voice dictation for your Windows machine."\n'
+                'keywords = [\n'
+                '  "dictation",\n'
+                '  "speech-to-text",\n'
+                '  "whisper",\n'
+                '  "parakeet",\n'
+                '  "windows",\n'
+                '  # "macos"\n'
+                '  "extra",\n'
+                ']\n'
+                '[[bin]]\n'
+                'name = "draftr"\n',
+                encoding="utf-8",
+            )
+            index_path = pages_root / "index.html"
+            orig_index = index_path.read_text(encoding="utf-8")
+            index_path.write_text(
+                orig_index.replace(
+                    "<head>",
+                    "<head>"
+                    "<meta property='og:image:alt' content='Draftr v1.23.0 for your Windows machine'>"
+                    '<meta name="twitter:image:alt" content="Draftr v1.23.0 for Windows">',
+                ),
+                encoding="utf-8",
+            )
+            key = "f69aeaf53b8ea761155d627d5152a260"
+            (pages_root / f"{key}.txt").write_text("wrong-key-body", encoding="utf-8")
+
+            errors = srs.verify_surfaces(main_root, pages_root=pages_root)
+            self.assertTrue(any("Cargo.toml" in e and "description" in e for e in errors), errors)
+            self.assertTrue(any("Cargo.toml" in e and "macos" in e for e in errors), errors)
+            self.assertTrue(any("Cargo.toml" in e and "5" in e for e in errors), errors)
+            self.assertTrue(any("og:image:alt" in e for e in errors), errors)
+            self.assertTrue(any("twitter:image:alt" in e for e in errors), errors)
+            self.assertTrue(any(f"{key}.txt" in e for e in errors), errors)
+
+            # Fix all fields (using single-quoted TOML strings too) and confirm verify_surfaces passes.
+            (main_root / "Cargo.toml").write_text(
+                '[package]\n'
+                'name = "draftr"\n'
+                'version = "1.23.0"\n'
+                'description = "Draftr voice dictation for Windows and Apple Silicon macOS."\n'
+                "keywords = ['dictation', 'speech-to-text', 'whisper', 'windows', 'macos']\n"
+                '[[bin]]\n'
+                'name = "draftr"\n',
+                encoding="utf-8",
+            )
+            index_path.write_text(
+                orig_index.replace(
+                    "<head>",
+                    '<head>'
+                    '<meta property="og:image:alt" content="Draftr v1.23.0 voice dictation for Windows and Mac">'
+                    '<meta name="twitter:image:alt" content="Draftr v1.23.0 for Windows and Mac">',
+                ),
+                encoding="utf-8",
+            )
+            (pages_root / f"{key}.txt").write_bytes(key.encode("ascii"))
+            self.assertEqual(srs.verify_surfaces(main_root, pages_root=pages_root), [])
+
+    def test_indexnow_discovery_dry_run_and_single_shot_post(self):
+        import contextlib
+        import io
+        import json
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, pages_root, _ = build_valid_fixture(pathlib.Path(tmp), version="1.23.0")
+            key = "f69aeaf53b8ea761155d627d5152a260"
+
+            # Missing key fails discovery.
+            with self.assertRaises(ValueError):
+                srs.discover_indexnow_key(pages_root)
+
+            # Directory matching <32-hex>.txt is ignored cleanly.
+            (pages_root / "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt").mkdir()
+            with self.assertRaises(ValueError):
+                srs.discover_indexnow_key(pages_root)
+            (pages_root / "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt").rmdir()
+
+            (pages_root / f"{key}.txt").write_bytes(key.encode("ascii"))
+            self.assertEqual(srs.discover_indexnow_key(pages_root), key)
+
+            # Ambiguous second key fails discovery unless explicit key is provided.
+            other_key = "0123456789abcdef0123456789abcdef"
+            (pages_root / f"{other_key}.txt").write_bytes(other_key.encode("ascii"))
+            with self.assertRaises(ValueError):
+                srs.discover_indexnow_key(pages_root)
+            self.assertEqual(srs.discover_indexnow_key(pages_root, explicit_key=key), key)
+            (pages_root / f"{other_key}.txt").unlink()
+
+            # Empty sitemap rejected; <image:loc> ignored; valid sitemap deduplicates in order.
+            orig_sitemap = (pages_root / "sitemap.xml").read_text(encoding="utf-8")
+            (pages_root / "sitemap.xml").write_text("<urlset/>\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                srs.collect_indexnow_urls(pages_root)
+
+            (pages_root / "sitemap.xml").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
+                'xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">\n'
+                '  <url><loc>https://sczitzo.github.io/Draftr/</loc>'
+                '<image:image><image:loc>https://cdn.example.com/img.png</image:loc></image:image></url>\n'
+                '</urlset>\n',
+                encoding="utf-8",
+            )
+            urls = srs.collect_indexnow_urls(pages_root)
+            self.assertEqual(
+                urls,
+                [
+                    "https://sczitzo.github.io/Draftr/",
+                    "https://sczitzo.github.io/Draftr/llms.txt",
+                    "https://sczitzo.github.io/Draftr/sitemap.xml",
+                ],
+            )
+
+            # Off-prefix URL in sitemap.xml is rejected.
+            (pages_root / "sitemap.xml").write_text(
+                "<urlset><url><loc>https://evil.example.com/phish</loc></url></urlset>\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                srs.collect_indexnow_urls(pages_root)
+            (pages_root / "sitemap.xml").write_text(orig_sitemap, encoding="utf-8")
+
+            # CLI --dry-run makes 0 network calls (proven by failing opener/urlopen) and outputs valid JSON.
+            buf = io.StringIO()
+            with mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("network called")), \
+                 mock.patch.object(srs, "_no_redirect_opener", side_effect=AssertionError("network called")), \
+                 contextlib.redirect_stdout(buf):
+                rc = srs.main(["indexnow", "--pages-root", str(pages_root), "--dry-run"])
+            self.assertEqual(rc, 0)
+            dry_payload = json.loads(buf.getvalue())
+            self.assertEqual(dry_payload["key"], key)
+            self.assertEqual(dry_payload["urlList"], urls)
+
+            # Live submission recovers from transient URLError + 404, verifies no_cache=True on URLs,
+            # and sends exactly 1 POST.
+            key_url = f"https://sczitzo.github.io/Draftr/{key}.txt"
+            key_gets = {"n": 0}
+            url_no_cache_flags: list[bool] = []
+            post_calls: list[tuple[str, dict]] = []
+
+            def fake_get(url: str, no_cache: bool = False) -> tuple[int, str]:
+                if url == key_url:
+                    key_gets["n"] += 1
+                    if key_gets["n"] == 1:
+                        raise urllib.error.URLError("transient dns blip")
+                    return (404, "not yet") if key_gets["n"] == 2 else (200, key)
+                url_no_cache_flags.append(no_cache)
+                return (200, "ok")
+
+            def fake_post_ok(url: str, payload: dict) -> tuple[int, str]:
+                post_calls.append((url, payload))
+                return (202, "")
+
+            result = srs.submit_indexnow(
+                pages_root,
+                http_get=fake_get,
+                http_post=fake_post_ok,
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(key_gets["n"], 3)
+            self.assertTrue(all(url_no_cache_flags) and len(url_no_cache_flags) == len(urls))
+            self.assertEqual(len(post_calls), 1)
+            self.assertEqual(post_calls[0][0], "https://api.indexnow.org/indexnow")
+            self.assertEqual(post_calls[0][1]["host"], "sczitzo.github.io")
+            self.assertEqual(post_calls[0][1]["key"], key)
+            self.assertEqual(post_calls[0][1]["keyLocation"], key_url)
+            self.assertEqual(post_calls[0][1]["urlList"], urls)
+            self.assertEqual(result["status"], 202)
+
+            # HTTP 200 with mismatched key body fails with explicit "body mismatch" and 0 POSTs.
+            mismatch_posts = {"n": 0}
+            with self.assertRaises(ValueError) as ctx_mismatch:
+                srs.submit_indexnow(
+                    pages_root,
+                    max_key_attempts=2,
+                    http_get=lambda url, no_cache=False: (200, "wrong-body"),
+                    http_post=lambda u, p: (mismatch_posts.__setitem__("n", mismatch_posts["n"] + 1) or (200, "")),
+                    sleep_fn=lambda _: None,
+                )
+            self.assertIn("body mismatch", str(ctx_mismatch.exception))
+            self.assertEqual(mismatch_posts["n"], 0)
+
+            # Non-200 target URL aborts before POST (0 POSTs).
+            bad_url_posts = {"n": 0}
+            with self.assertRaises(ValueError):
+                srs.submit_indexnow(
+                    pages_root,
+                    max_key_attempts=2,
+                    http_get=lambda url, no_cache=False: (200, key) if url == key_url else (404, "missing"),
+                    http_post=lambda u, p: (bad_url_posts.__setitem__("n", bad_url_posts["n"] + 1) or (200, "")),
+                    sleep_fn=lambda _: None,
+                )
+            self.assertEqual(bad_url_posts["n"], 0)
+
+            # Non-2xx POST fails immediately with ZERO retries (post_calls == 1).
+            fail_posts = {"n": 0}
+
+            def fake_post_fail(url: str, payload: dict) -> tuple[int, str]:
+                fail_posts["n"] += 1
+                return (422, "invalid key")
+
+            with self.assertRaises(ValueError):
+                srs.submit_indexnow(
+                    pages_root,
+                    http_get=lambda url, no_cache=False: (200, key if url == key_url else "ok"),
+                    http_post=fake_post_fail,
+                    sleep_fn=lambda _: None,
+                )
+            self.assertEqual(fail_posts["n"], 1)
+
+            # _NoRedirectHandler refuses 302/307 redirects instead of following or downgrading POST.
+            handler = srs._NoRedirectHandler()
+            req = urllib.request.Request("https://api.indexnow.org/indexnow", data=b"{}", method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx_redir:
+                handler.redirect_request(req, io.BytesIO(b""), 307, "Temporary Redirect", {}, "https://evil.example/x")
+            self.assertEqual(ctx_redir.exception.code, 307)
+
 
 if __name__ == "__main__":
     unittest.main()

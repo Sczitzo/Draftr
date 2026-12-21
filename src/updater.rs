@@ -32,6 +32,8 @@ const REPO_ID: &str = "1472242417";
 pub const MANIFEST_ASSET_NAME: &str = "update-manifest.json";
 
 const MAX_API_BYTES: usize = 256 * 1024;
+#[cfg(any(target_os = "macos", test))]
+const MAX_RELEASES_LIST_API_BYTES: usize = 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 #[derive(Clone, Debug)]
@@ -623,6 +625,112 @@ fn https_get_verified(
     ))
 }
 
+fn fetch_github_api_json(
+    agent: &ureq::Agent,
+    api_url: &str,
+    ua: &str,
+    max_bytes: usize,
+) -> Result<serde_json::Value, String> {
+    let resp = https_get_verified(
+        agent,
+        api_url,
+        UrlKind::GitHubApi,
+        ua,
+        Some("application/vnd.github+json"),
+        None,
+    )
+    .map_err(|e| format!("Could not check GitHub Releases: {}", e.into_message()))?;
+
+    let mut api_raw = Vec::new();
+    resp.into_reader()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut api_raw)
+        .map_err(|e| format!("Could not read release metadata: {e}"))?;
+    if api_raw.len() > max_bytes {
+        return Err("GitHub release metadata exceeded safety size limit.".into());
+    }
+    serde_json::from_slice(&api_raw)
+        .map_err(|e| format!("Could not parse release metadata: {e}"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn find_trusted_macos_dmg_asset(release: &serde_json::Value) -> Option<(&str, u64)> {
+    let assets = release["assets"].as_array()?;
+    assets.iter().find_map(|asset| {
+        let name = asset["name"].as_str()?;
+        if name.len() <= 4
+            || name.starts_with('.')
+            || name.contains(['/', '\\'])
+            || !name.to_ascii_lowercase().ends_with(".dmg")
+        {
+            return None;
+        }
+        let size = asset["size"].as_u64()?;
+        if size == 0 {
+            return None;
+        }
+        let download_url = asset["browser_download_url"].as_str()?;
+        if !is_allowed_download_url(download_url) {
+            return None;
+        }
+        Some((name, size))
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_release_update(
+    release: &serde_json::Value,
+    current: SemVer,
+) -> Result<Option<AvailableUpdate>, String> {
+    if release["draft"].as_bool() == Some(true) || release["prerelease"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or_else(|| "Latest release is missing a tag name.".to_owned())?;
+    let Some(tag_ver) = SemVer::parse_tag(tag) else {
+        return Ok(None);
+    };
+    if tag_ver <= current {
+        return Ok(None);
+    }
+    let Some((dmg_name, dmg_size)) = find_trusted_macos_dmg_asset(release) else {
+        return Ok(None);
+    };
+    let version = format!("{}.{}.{}", tag_ver.major, tag_ver.minor, tag_ver.patch);
+    let canonical_tag = if tag.trim().starts_with('v') {
+        format!("v{version}")
+    } else {
+        version.clone()
+    };
+    let release_url = format!(
+        "{}releases/tag/{canonical_tag}",
+        crate::diagnostics::APPROVED_GITHUB_PREFIX
+    );
+    let notes = release["body"].as_str().map(sanitize_notes).unwrap_or_default();
+    Ok(Some(AvailableUpdate {
+        version,
+        asset: dmg_name.to_owned(),
+        sha256: String::new(),
+        size: dmg_size,
+        signature: String::new(),
+        notes,
+        download_url: release_url,
+        companion_cli: None,
+    }))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn select_macos_update_from_releases(
+    releases: &[serde_json::Value],
+    current: SemVer,
+) -> Option<AvailableUpdate> {
+    releases
+        .iter()
+        .filter_map(|rel| parse_macos_release_update(rel, current).ok().flatten())
+        .max_by_key(|u| SemVer::parse_canonical(&u.version))
+}
+
 fn check_latest_github_release(
     repo: &str,
     current_version: &str,
@@ -639,26 +747,7 @@ fn check_latest_github_release(
     let ua = format!("draftr/{current_version}");
 
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let resp = https_get_verified(
-        &agent,
-        &api_url,
-        UrlKind::GitHubApi,
-        &ua,
-        Some("application/vnd.github+json"),
-        None,
-    )
-    .map_err(|e| format!("Could not check GitHub Releases: {}", e.into_message()))?;
-
-    let mut api_raw = Vec::new();
-    resp.into_reader()
-        .take((MAX_API_BYTES + 1) as u64)
-        .read_to_end(&mut api_raw)
-        .map_err(|e| format!("Could not read release metadata: {e}"))?;
-    if api_raw.len() > MAX_API_BYTES {
-        return Err("GitHub release metadata exceeded safety size limit.".into());
-    }
-    let release: serde_json::Value = serde_json::from_slice(&api_raw)
-        .map_err(|e| format!("Could not parse release metadata: {e}"))?;
+    let release = fetch_github_api_json(&agent, &api_url, &ua, MAX_API_BYTES)?;
 
     if release["draft"].as_bool() == Some(true) || release["prerelease"].as_bool() == Some(true) {
         return Ok(None);
@@ -676,22 +765,16 @@ fn check_latest_github_release(
     #[cfg(target_os = "macos")]
     {
         let _ = public_key_b64;
-        let release_url = release["html_url"]
-            .as_str()
-            .filter(|u| u.starts_with(crate::diagnostics::APPROVED_GITHUB_PREFIX))
-            .unwrap_or("https://github.com/Sczitzo/draftr/releases/latest")
-            .to_owned();
-        let notes = release["body"].as_str().map(sanitize_notes).unwrap_or_default();
-        return Ok(Some(AvailableUpdate {
-            version: format!("{}.{}.{}", tag_ver.major, tag_ver.minor, tag_ver.patch),
-            asset: String::new(),
-            sha256: String::new(),
-            size: 0,
-            signature: String::new(),
-            notes,
-            download_url: release_url,
-            companion_cli: None,
-        }));
+        if let Some(update) = parse_macos_release_update(&release, current)? {
+            return Ok(Some(update));
+        }
+        let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+        let releases_val =
+            fetch_github_api_json(&agent, &list_url, &ua, MAX_RELEASES_LIST_API_BYTES)?;
+        let releases = releases_val
+            .as_array()
+            .ok_or_else(|| "Could not parse GitHub releases list.".to_owned())?;
+        Ok(select_macos_update_from_releases(releases, current))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -908,6 +991,7 @@ fn stream_verified_pe_to_path(
 
 /// Enforces that `>= 1.18.0` releases cannot strip `cli_*` metadata when `draftr-cli.exe`
 /// is installed locally, while preserving backward compatibility for `< 1.18.0` and single-exe setups.
+#[cfg(any(not(target_os = "macos"), test))]
 fn release_requires_companion_cli(manifest_ver: SemVer, local_cli_installed: bool) -> bool {
     local_cli_installed && manifest_ver >= SemVer { major: 1, minor: 18, patch: 0 }
 }
@@ -2104,5 +2188,286 @@ mod tests {
         assert!(!release_requires_companion_cli(SemVer { major: 1, minor: 18, patch: 0 }, false));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_release_selection_requires_trusted_dmg_and_falls_back_past_windows_hotfix() {
+        let current = SemVer { major: 1, minor: 24, patch: 1 };
+        let win_only_1261 = serde_json::json!({
+            "tag_name": "v1.26.1",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/Sczitzo/Draftr/releases/tag/v1.26.1",
+            "body": "Windows hotfix",
+            "assets": [
+                {
+                    "name": "Draftr-v1.26.1-windows-x64.zip",
+                    "size": 733_403_489_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.26.1/Draftr-v1.26.1-windows-x64.zip"
+                },
+                {
+                    "name": "update-manifest.json",
+                    "size": 628_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.26.1/update-manifest.json"
+                }
+            ]
+        });
+        assert!(
+            parse_macos_release_update(&win_only_1261, current).unwrap().is_none(),
+            "Windows-only release without .dmg must not trigger a macOS update"
+        );
+
+        let cross_1270 = serde_json::json!({
+            "tag_name": "v1.27.0",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0",
+            "body": "Cross-platform release",
+            "assets": [
+                {
+                    "name": "Draftr-v1.27.0-windows-x64.zip",
+                    "size": 733_000_000_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.27.0/Draftr-v1.27.0-windows-x64.zip"
+                },
+                {
+                    "name": "Draftr-v1.27.0-macos-arm64.dmg",
+                    "size": 14_675_319_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.27.0/Draftr-v1.27.0-macos-arm64.dmg"
+                }
+            ]
+        });
+        let found = parse_macos_release_update(&cross_1270, current)
+            .unwrap()
+            .expect("cross-platform release with trusted .dmg must be accepted");
+        assert_eq!(found.version, "1.27.0");
+        assert_eq!(found.asset, "Draftr-v1.27.0-macos-arm64.dmg");
+        assert_eq!(found.size, 14_675_319);
+        assert_eq!(
+            found.download_url,
+            "https://github.com/Sczitzo/draftr/releases/tag/v1.27.0"
+        );
+        assert!(
+            crate::diagnostics::validate_approved_github_url(&found.download_url).is_ok(),
+            "canonical macOS release URL must pass APPROVED_GITHUB_PREFIX validation"
+        );
+
+        let win_only_1271 = serde_json::json!({
+            "tag_name": "v1.27.1",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/Sczitzo/Draftr/releases/tag/v1.27.1",
+            "body": "Windows-only hotfix",
+            "assets": [
+                {
+                    "name": "Draftr-v1.27.1-windows-x64.zip",
+                    "size": 733_000_000_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.27.1/Draftr-v1.27.1-windows-x64.zip"
+                }
+            ]
+        });
+        let old_1241 = serde_json::json!({
+            "tag_name": "v1.24.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "Draftr-v1.24.1-macos-arm64.dmg",
+                    "size": 14_675_319_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg"
+                }
+            ]
+        });
+        let picked = select_macos_update_from_releases(
+            &[win_only_1271.clone(), cross_1270.clone(), old_1241.clone()],
+            current,
+        )
+        .expect("should skip Windows-only v1.27.1 and select v1.27.0");
+        assert_eq!(picked.version, "1.27.0");
+        assert!(
+            select_macos_update_from_releases(
+                &[win_only_1271, cross_1270, old_1241],
+                SemVer { major: 1, minor: 27, patch: 0 },
+            )
+            .is_none()
+        );
+
+        // Adversarial / untrusted / draft / prerelease rejections.
+        let bad_cases = [
+            serde_json::json!({
+                "tag_name": "v1.28.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": "Draftr-v1.28.0-macos-arm64.dmg",
+                    "size": 14_000_000_u64,
+                    "browser_download_url": "https://evil.example.com/Draftr.dmg"
+                }]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.28.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": "Draftr-v1.28.0-macos-arm64.dmg",
+                    "size": 0_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.28.0/Draftr-v1.28.0-macos-arm64.dmg"
+                }]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.28.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": "../Draftr.dmg",
+                    "size": 14_000_000_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.28.0/Draftr.dmg"
+                }]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.28.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": ".dmg",
+                    "size": 14_000_000_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.28.0/.dmg"
+                }]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.28.0",
+                "draft": true,
+                "prerelease": false,
+                "assets": [{
+                    "name": "Draftr-v1.28.0-macos-arm64.dmg",
+                    "size": 14_000_000_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.28.0/Draftr-v1.28.0-macos-arm64.dmg"
+                }]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.28.0",
+                "draft": false,
+                "prerelease": true,
+                "assets": [{
+                    "name": "Draftr-v1.28.0-macos-arm64.dmg",
+                    "size": 14_000_000_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.28.0/Draftr-v1.28.0-macos-arm64.dmg"
+                }]
+            }),
+        ];
+        for bad in &bad_cases {
+            assert!(
+                parse_macos_release_update(bad, current).unwrap().is_none(),
+                "adversarial/untrusted release must be rejected: {bad}"
+            );
+        }
+
+        // Verify releases list API allowlist, 1 MiB list cap, numeric SemVer selection across
+        // unsorted/malformed entries, uppercase .DMG, second-asset fallback, and tag formats.
+        const { assert!(MAX_RELEASES_LIST_API_BYTES >= 1024 * 1024); }
+        assert!(is_allowed_url(
+            "https://api.github.com/repos/Sczitzo/draftr/releases?per_page=10",
+            UrlKind::GitHubApi
+        ));
+        assert!(is_allowed_url(
+            "https://api.github.com/repositories/1472242417/releases?per_page=10",
+            UrlKind::GitHubApi
+        ));
+
+        let v1_9 = serde_json::json!({
+            "tag_name": "v1.9.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "Draftr-v1.9.0-macos-arm64.dmg",
+                "size": 14_000_000_u64,
+                "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.9.0/Draftr-v1.9.0-macos-arm64.dmg"
+            }]
+        });
+        let v1_10_multi_asset = serde_json::json!({
+            "tag_name": " v1.10.0 ",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "fake.dmg",
+                    "size": 10_000_u64,
+                    "browser_download_url": "https://evil.example.com/fake.dmg"
+                },
+                {
+                    "name": "Draftr-v1.10.0-macos-arm64.DMG",
+                    "size": 15_000_000_u64,
+                    "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/v1.10.0/Draftr-v1.10.0-macos-arm64.DMG"
+                }
+            ]
+        });
+        let malformed_entry = serde_json::json!({ "draft": false });
+        let uppercase_v_tag = serde_json::json!({
+            "tag_name": "V9.9.9",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "Draftr-V9.9.9.dmg",
+                "size": 15_000_000_u64,
+                "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/V9.9.9/Draftr-V9.9.9.dmg"
+            }]
+        });
+        let highest = select_macos_update_from_releases(
+            &[malformed_entry, v1_9, uppercase_v_tag, v1_10_multi_asset],
+            SemVer { major: 1, minor: 8, patch: 0 },
+        )
+        .expect("must skip malformed/invalid tags and pick numeric 1.10.0 over 1.9.0");
+        assert_eq!(highest.version, "1.10.0");
+        assert_eq!(highest.asset, "Draftr-v1.10.0-macos-arm64.DMG");
+        assert_eq!(
+            highest.download_url,
+            "https://github.com/Sczitzo/draftr/releases/tag/v1.10.0"
+        );
+
+        let no_v_tag = serde_json::json!({
+            "tag_name": "1.28.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "Draftr-1.28.0-macos-arm64.dmg",
+                "size": 15_000_000_u64,
+                "browser_download_url": "https://github.com/Sczitzo/Draftr/releases/download/1.28.0/Draftr-1.28.0-macos-arm64.dmg"
+            }]
+        });
+        let parsed_no_v = parse_macos_release_update(&no_v_tag, current)
+            .unwrap()
+            .expect("canonical semver tag without v prefix should be accepted");
+        assert_eq!(
+            parsed_no_v.download_url,
+            "https://github.com/Sczitzo/draftr/releases/tag/1.28.0"
+        );
+    }
+
+    #[test]
+    fn cargo_manifest_describes_windows_and_macos_within_five_keywords() {
+        let desc = env!("CARGO_PKG_DESCRIPTION");
+        assert!(desc.contains("Windows"), "Cargo.toml description missing Windows: {desc}");
+        assert!(desc.contains("macOS"), "Cargo.toml description missing macOS: {desc}");
+
+        let manifest = include_str!("../Cargo.toml");
+        let kw_pos = manifest
+            .find("\nkeywords")
+            .expect("Cargo.toml must define keywords");
+        let kw_tail = &manifest[kw_pos..];
+        let start = kw_tail.find('[').expect("keywords missing '['");
+        let end = kw_tail[start..].find(']').expect("keywords missing ']'") + start;
+        let keywords: Vec<&str> = kw_tail[start + 1..end]
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or(""))
+            .flat_map(|line| line.split(','))
+            .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\''))
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(
+            keywords.len() <= 5,
+            "Cargo.toml keywords must have <= 5 entries, found {}: {keywords:?}",
+            keywords.len()
+        );
+        assert!(keywords.contains(&"windows"), "missing windows keyword: {keywords:?}");
+        assert!(keywords.contains(&"macos"), "missing macos keyword: {keywords:?}");
     }
 }
