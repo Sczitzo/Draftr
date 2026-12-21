@@ -8626,7 +8626,13 @@ fn confirm_short_ending(
     // Align short microphone buffers to preview frames without cutting speech.
     let mut audio = samples.to_vec();
     audio.resize(samples.len().next_multiple_of(PREVIEW_WIN), 0.);
-    let check = transcribe(&audio).ok()?;
+    let mut check = transcribe(&audio).ok()?;
+    // At an immediate stop the last frame can still lack punctuation.
+    // Try one extra silent frame only when the entire question is unchanged.
+    if mark == '?' && !moving && check.trim() == raw {
+        audio.resize(audio.len() + PREVIEW_WIN, 0.);
+        check = transcribe(&audio).ok()?;
+    }
     let expected = format!("{body}{mark}");
     (check.trim() == expected || (moving && check.trim() == body)).then_some(expected)
 }
@@ -11680,6 +11686,25 @@ mod offline_flow {
             let result = resolve_incremental_transcript(data, &cache, 8, "", "en", 0.004, true,
                 |_| panic!("no new evidence or too long")).unwrap();
             assert_eq!(result.raw, raw);
+        }
+    }
+
+    #[test]
+    fn immediate_question_retries_once_only_while_the_words_are_unchanged() {
+        let raw = "Did the new intern delete that";
+        let mut audio = vec![0.1; 43_680];
+        audio[38_080..].fill(0.);
+        for answer in ["Did the new intern delete that?", "Did the new intern delete this?", raw] {
+            let mut calls = 0;
+            let result = confirm_short_ending(raw, &audio, &mut |chunk| {
+                calls += 1;
+                assert_eq!(chunk.len(), 44_800 + (calls - 1) * PREVIEW_WIN);
+                assert_eq!(&chunk[..audio.len()], audio.as_slice());
+                assert!(chunk[audio.len()..].iter().all(|s| *s == 0.));
+                Ok(if calls == 1 { raw } else { answer }.to_owned())
+            });
+            assert_eq!(calls, 2);
+            assert_eq!(result.as_deref(), (answer == "Did the new intern delete that?").then_some(answer));
         }
     }
 
