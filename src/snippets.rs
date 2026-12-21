@@ -48,6 +48,10 @@ fn is_true(v: &bool) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Snippet {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preset_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone_only: bool,
     pub trigger: String,
     pub expansion: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -62,9 +66,19 @@ pub struct Snippet {
     pub created_unix: u64,
 }
 
+pub fn eligible_for_pass(items: &[Snippet], original: bool) -> std::borrow::Cow<'_, [Snippet]> {
+    if original || !items.iter().any(|s| s.standalone_only) {
+        std::borrow::Cow::Borrowed(items)
+    } else {
+        std::borrow::Cow::Owned(items.iter().filter(|s| !s.standalone_only).cloned().collect())
+    }
+}
+
 impl Default for Snippet {
     fn default() -> Self {
         Self {
+            preset_id: String::new(),
+            standalone_only: false,
             trigger: String::new(),
             expansion: String::new(),
             category: String::new(),
@@ -1219,6 +1233,10 @@ pub fn expand_with_stats(
         };
         for m in re.find_iter(text) {
             let (start, end) = (m.start(), m.end());
+            if snippet.standalone_only && (!text[..start].trim().is_empty()
+                || !matches!(text[end..].trim(), "" | "." | ",")) {
+                continue;
+            }
             if !has_snippet_boundaries(text, start, end)
                 || crate::formatting::range_overlaps_protected(&protected, start, end)
             {

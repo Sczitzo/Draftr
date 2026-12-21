@@ -40,6 +40,8 @@ pub enum DictSource {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(default)]
 pub struct DictionaryEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preset_pack: String,
     pub id: u64,
     pub wrong: String,
     pub right: String,
@@ -198,7 +200,7 @@ impl DictionaryStore {
             starred: false,
             source,
             hits: 0,
-            created_unix: unix,
+            preset_pack: String::new(), created_unix: unix,
         });
         Ok(id)
     }
@@ -226,6 +228,7 @@ impl DictionaryStore {
             });
         }
         let entry = &mut self.entries[pos];
+        entry.preset_pack.clear();
         entry.wrong = wrong_norm;
         entry.right = right_norm;
         entry.case_sensitive = case_sensitive;
@@ -480,7 +483,7 @@ pub fn migrate_from_vocab_csv(store: &mut DictionaryStore, vocab: &str) -> usize
                 starred: false,
                 source: DictSource::Manual,
                 hits: 0,
-                created_unix: unix,
+                preset_pack: String::new(), created_unix: unix,
             });
             added += 1;
         }
@@ -1007,7 +1010,7 @@ mod tests {
             starred: false,
             source: DictSource::Manual,
             hits: 0,
-            created_unix: 1_700_000_000,
+            preset_pack: String::new(), created_unix: 1_700_000_000,
         }
     }
 

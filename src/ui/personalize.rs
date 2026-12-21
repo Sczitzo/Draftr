@@ -914,7 +914,7 @@ pub fn render_dictionary_and_snippets(
     state: &mut DictionaryUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let compact = ui.available_width() < 520.0;
+    let compact = ui.available_width() < 720.0;
     let dict_count = view.dictionary.entries.len();
     let snip_count = view.settings.snippets.len();
     let pending_dot = (!view.dictionary.suggestions.is_empty()).then_some(p.accent);
@@ -948,12 +948,13 @@ pub fn render_dictionary_and_snippets(
             );
         });
         ui.add_space(6.0);
-        render_tabs(ui, state);
+        ui.horizontal_wrapped(|ui| { render_tabs(ui, state); super::presets::trigger(ui,p,state); });
     } else {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             widgets::page_title(ui, p, "Dictionary & snippets");
             render_tabs(ui, state);
+            super::presets::trigger(ui,p,state);
             ui.add_space(4.0);
             crate::ui::feature_options::render_feature_options_trigger(
                 ui,
@@ -995,6 +996,7 @@ pub fn render_dictionary_and_snippets(
     });
     ui.add_space(10.0);
 
+    super::presets::show(ui,p,view,state,actions);
     match state.tab {
         DictionaryTab::Dictionary => render_dictionary_tab(ui, p, view, state, actions),
         DictionaryTab::Snippets => render_snippets_tab(ui, p, view, state, actions),
@@ -1288,6 +1290,7 @@ fn render_dictionary_tab(
                 ui.add_space(6.0);
             }
             ui.push_id(("dict_entry", entry.id), |ui| {
+                state.presets.mark(ui,p,Some(entry.id),None);
                 if state.editing_entry_id == Some(entry.id) {
                     let narrow_edit = ui.available_width() < 520.0;
                     let can_save = !state.edit_right_input.trim().is_empty();
@@ -1913,6 +1916,7 @@ fn render_snippets_tab(
                 ui.add_space(8.0);
             }
             ui.push_id(("rich_snippet_row", orig_idx), |ui| {
+                state.presets.mark(ui,p,None,Some(snip));
                 let avail_w = ui.available_width();
                 let render_snip_meta = |ui: &mut Ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -3399,7 +3403,7 @@ mod tests {
                 starred: false,
                 source: DictSource::Manual,
                 hits: 12,
-                created_unix: 100,
+                preset_pack: String::new(), created_unix: 100,
             },
             DictionaryEntry {
                 id: 2,
@@ -3409,7 +3413,7 @@ mod tests {
                 starred: true,
                 source: DictSource::AutoLearned,
                 hits: 3,
-                created_unix: 300,
+                preset_pack: String::new(), created_unix: 300,
             },
             DictionaryEntry {
                 id: 3,
@@ -3419,7 +3423,7 @@ mod tests {
                 starred: false,
                 source: DictSource::Manual,
                 hits: 0,
-                created_unix: 200,
+                preset_pack: String::new(), created_unix: 200,
             },
         ];
 

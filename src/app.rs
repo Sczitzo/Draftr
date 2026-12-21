@@ -884,7 +884,7 @@ impl DraftrApp {
                         format: crate::snippets::SnippetFormat::Plain,
                         enabled: true,
                         use_count: 5,
-                        created_unix: 1_732_500_000,
+                        preset_id: String::new(), standalone_only: false, created_unix: 1_732_500_000,
                     },
                     crate::snippets::Snippet {
                         trigger: "standup".into(),
@@ -893,7 +893,7 @@ impl DraftrApp {
                         format: crate::snippets::SnippetFormat::RichHtml,
                         enabled: true,
                         use_count: 2,
-                        created_unix: 1_732_600_000,
+                        preset_id: String::new(), standalone_only: false, created_unix: 1_732_600_000,
                     },
                 ];
             }
@@ -1526,6 +1526,11 @@ impl DraftrApp {
             opts.dictionary_tab,
             opts.settings_section.as_deref(),
         );
+        if app.screenshot.is_some() && app.page == Page::Dictionary {
+            if let Some(query) = opts.settings_section.as_deref().and_then(|s| s.strip_prefix("presets:")) {
+                app.dictionary_ui.presets.preview(app.dictionary_ui.tab == ui::DictionaryTab::Dictionary, query);
+            }
+        }
         if app.page.is_writing_tool() {
             app.last_writing_page = app.page;
         }
@@ -3841,7 +3846,9 @@ impl DraftrApp {
         &mut self,
         f: impl FnOnce(&mut DictionaryStore) -> Result<R, String>,
     ) -> Result<R, String> {
-        self.mutate_dictionary_at(None, f)
+        let result = self.mutate_dictionary_at(None, f);
+        if result.is_ok() { self.dictionary_ui.presets.invalidate_words(); }
+        result
     }
 
     fn sync_vocab_from_dictionary(&mut self, mark_voice_profile_dirty: bool) {
@@ -4343,6 +4350,7 @@ impl DraftrApp {
         self.checklist = SetupChecklist::from_settings(&self.settings);
         self.invalidate_vocab_cache();
         self.dictionary_ui.last_removed = None;
+        self.dictionary_ui.presets = Default::default();
         self.insights_ui.vocab_undo = None;
         self.insights_ui.vocab_session_reviewed = 0;
         self.scratchpad_ui.last_undo = None;
@@ -6833,6 +6841,7 @@ impl DraftrApp {
                 }
                 UiAction::DeleteSnippet(idx) => {
                     if idx < self.settings.snippets.len() {
+                        self.dictionary_ui.presets.invalidate_snippet();
                         let removed = self.settings.snippets.remove(idx);
                         self.dictionary_ui.last_removed = Some(
                             ui::DictionaryUndoRecord::RemovedSnippet {
@@ -9394,6 +9403,58 @@ impl DraftrApp {
                 }
 
                 // Dictionary & Rich Snippets
+                UiAction::Preset(change) => {
+                    use ui::presets::Change;
+                    let mut state = self.dictionary_ui.presets.clone();
+                    let words = !matches!(change, Change::Save { .. } | Change::UndoSnippet);
+                    let undo = matches!(change, Change::UndoWords | Change::UndoSnippet);
+                    let res = if words {
+                        self.try_mutate_dictionary(|d| state.change_words(d, change))
+                    } else if self.settings_read_only && !self.preview() {
+                        Err("Settings are read-only.".into())
+                    } else {
+                        let mut next = self.settings.snippets.clone();
+                        state.change_snippet(&mut next,&self.dictionary,change).and_then(|()| {
+                            if !self.preview() {
+                                let mut conflict = false;
+                                let saved = storage::mutate_settings_locked(|disk| {
+                                    if disk.snippets != self.saved.snippets {
+                                        conflict = true;
+                                    } else {
+                                        disk.snippets = next.clone();
+                                    }
+                                })?;
+                                if conflict { return Err("Snippets changed elsewhere. Reload before saving.".into()); }
+                                self.saved.snippets = saved.snippets;
+                            } else {
+                                self.saved.snippets = next.clone();
+                            }
+                            self.settings.snippets = next;
+                            self.core.settings.lock().unwrap().snippets = self.settings.snippets.clone();
+                            Ok(())
+                        })
+                    };
+                    if let Err(e) = res {
+                        self.dictionary_ui.presets.error(e);
+                        continue;
+                    }
+                    self.dictionary_ui.presets = state;
+                    self.dictionary_ui.last_removed = None;
+                    self.insights_dirty = true;
+                    if !undo {
+                        self.checklist.mark_done("dict_or_snippet");
+                        self.checklist.sync_to_settings(&mut self.settings);
+                    }
+                    if words {
+                        self.insights_ui.vocab_undo = None;
+                        self.dictionary_ui.dict_search.clear();
+                        self.dictionary_ui.only_starred = false;
+                        self.sync_vocab_from_dictionary(true);
+                    } else {
+                        self.dictionary_ui.snippet_search.clear();
+                    }
+                    if undo { self.toast("Undone"); }
+                }
                 UiAction::DictAddEntry {
                     wrong,
                     right,
@@ -9634,6 +9695,7 @@ impl DraftrApp {
                 ) {
                     Ok(()) => {
                         self.insights_dirty = true;
+                        self.dictionary_ui.presets.invalidate_snippet();
                         self.dictionary_ui.clear_snippet_form();
                         self.dictionary_ui.snippet_composer_open = false;
                         self.checklist.mark_done("dict_or_snippet");
@@ -9654,6 +9716,7 @@ impl DraftrApp {
                         .map(|()| cat)
                 }) {
                     Ok(cat) => {
+                        self.dictionary_ui.presets.invalidate_snippet();
                         if let Some(snip) = self.settings.snippets.get_mut(index) {
                             snip.category = cat;
                             snip.format = format;
@@ -9667,6 +9730,7 @@ impl DraftrApp {
                     Err(e) => self.dictionary_ui.snippet_error = Some(e),
                 },
                 UiAction::SetSnippetEnabled { index, enabled } => {
+                    self.dictionary_ui.presets.invalidate_snippet();
                     if let Some(snip) = self.settings.snippets.get_mut(index) {
                         snip.enabled = enabled;
                         self.insights_dirty = true;
@@ -11028,6 +11092,7 @@ impl DraftrApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.page == Page::Dictionary && self.dictionary_ui.presets.is_open() { return; }
         if (self.meeting_approval.is_reviewing() && self.meeting_approval_available())
             || self.hotkey_modal.open
             || self.report_modal.open
@@ -18853,6 +18918,8 @@ pub(crate) fn update_snippet_at(
     {
         return Err(format!("A snippet named “{}” already exists.", updated.trigger));
     }
+    updated.preset_id = snippets[index].preset_id.clone();
+    updated.standalone_only = snippets[index].standalone_only;
     updated.created_unix = snippets[index].created_unix;
     updated.use_count = snippets[index].use_count;
     snippets[index] = updated;
@@ -28307,6 +28374,30 @@ mod close_policy_tests {
             "Reduced-motion tour reveal must settle without a continuous zero-delay repaint loop"
         );
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn preset_actions_sync_worker_and_keep_undo_separate() {
+        use crate::ui::{UiAction, presets::Change};
+        let path = test_profile("preset-worker-sync");
+        let mut app = make_test_app_on_page(&path, super::Page::Dictionary);
+        let ctx = eframe::egui::Context::default();
+        let mut v = crate::snippets::validate_snippet("follow up reply","A saved reply").unwrap();
+        v.preset_id = "S06".into();
+        v.standalone_only = true;
+        app.handle_actions(&ctx,vec![UiAction::Preset(Change::Save{value:v,expected:None})]);
+        assert_eq!(app.settings.snippets.len(),1);
+        assert_eq!(app.settings.snippets, app.core.settings.lock().unwrap().snippets);
+        app.handle_actions(&ctx,vec![UiAction::Preset(Change::Words{pack:"D03".into(),terms:vec!["GitHub".into(),"GitLab".into()]})]);
+        assert_eq!(app.dictionary.entries.len(),2);
+        assert!(app.core.settings.lock().unwrap().vocab.contains("GitHub"));
+        app.handle_actions(&ctx,vec![UiAction::Preset(Change::UndoSnippet)]);
+        assert!(app.core.settings.lock().unwrap().snippets.is_empty());
+        assert_eq!(app.dictionary.entries.len(),2);
+        app.handle_actions(&ctx,vec![UiAction::Preset(Change::UndoWords)]);
+        assert!(app.dictionary.entries.is_empty());
+        assert!(!app.core.settings.lock().unwrap().vocab.contains("GitHub"));
         remove_test_profile(&path);
     }
 

@@ -7873,9 +7873,11 @@ fn run_dictation_pipeline_full(
     let mut loaded_clip: Option<String> = None;
     // 2. Standalone snippet fast-path (supports dynamic variables + RichHtml + use_count).
     if !settings.snippets.is_empty() {
+        // Never create an isolated command through dictionary substitution.
+        let eligible = crate::snippets::eligible_for_pass(&settings.snippets, raw == after_dict);
         let standalone_res = expand_with_lazy_clipboard(
             &after_dict,
-            &settings.snippets,
+            &eligible,
             snippet_ctx,
             &mut fetched_clip,
             &mut loaded_clip,
@@ -8130,9 +8132,11 @@ fn run_dictation_pipeline_full(
     let mut rich_html: Option<String> = None;
     let mut matched_snippet_triggers: Vec<String> = Vec::new();
     if !settings.snippets.is_empty() {
+        // Only the original utterance can authorize a standalone expansion.
+        let inline = crate::snippets::eligible_for_pass(&settings.snippets, false);
         let snip_res = expand_with_lazy_clipboard(
             &current_text,
-            &settings.snippets,
+            &inline,
             snippet_ctx,
             &mut fetched_clip,
             &mut loaded_clip,
@@ -8324,7 +8328,8 @@ fn resolve_dictation_outcome(
         } else {
             cleaned.as_str()
         };
-        let expanded = crate::snippets::expand_with_stats(base, &settings.snippets, None);
+        let eligible = crate::snippets::eligible_for_pass(&settings.snippets, base == raw);
+        let expanded = crate::snippets::expand_with_stats(base, &eligible, None);
         if expanded.matched {
             cleaned = expanded.text;
         }
@@ -13799,7 +13804,7 @@ mod tests {
             hits: 0,
             starred: false,
             source: crate::dictionary::DictSource::Manual,
-            created_unix: 0,
+            preset_pack: String::new(), created_unix: 0,
         }];
         let fixed = apply_meeting_dictionary_postpass("we shipped drafter today", "Parakeet", &dict);
         assert_eq!(fixed, "we shipped Draftr today");
@@ -16758,6 +16763,27 @@ mod tests {
                 assert_eq!(cleaned, "We can't ship until it's verified.");
             }
             PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+    }
+
+    #[test]
+    fn preset_activation_only_accepts_original_whole_commands() {
+        let mut preset = crate::snippets::validate_snippet("follow up reply", "EXPANDED").unwrap();
+        preset.standalone_only = true;
+        let settings = Settings { snippets: vec![preset], ..Settings::default() };
+        for (raw, exact) in [("follow up reply.", true), ("don't say follow up reply", false)] {
+            let outcome = run_dictation_pipeline_with(
+                &settings, raw, crate::app_tone::TonePreset::Default,
+                crate::app_tone::ToneMatchSource::None, None, None, false, &[], None,
+                None, None, None, || None,
+                Some(("follow up reply".into(), String::new())),
+                |_, _, _| Ok("follow up reply".into()), |_, _, _| panic!("unexpected transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, matched_snippet_triggers, .. } = outcome else {
+                panic!("unexpected discard");
+            };
+            assert_eq!(cleaned.contains("EXPANDED"), exact);
+            assert_eq!(!matched_snippet_triggers.is_empty(), exact);
         }
     }
 

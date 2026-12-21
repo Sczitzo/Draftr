@@ -14,6 +14,7 @@ pub mod insights_view;
 pub mod meetings_history;
 pub(crate) mod meeting_approval;
 pub mod personalize;
+pub mod presets;
 pub mod report_modal;
 pub(crate) mod transform_editor;
 pub mod scratchpad_tasks;
@@ -528,6 +529,7 @@ pub enum DictionaryUndoRecord {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct DictionaryUiState {
+    pub presets: presets::State,
     pub tab: DictionaryTab,
     pub dict_search: String,
     pub snippet_search: String,
@@ -1605,6 +1607,7 @@ pub enum UiAction {
     TransformSendToLab(String),
 
     // Dictionary & Rich Snippets
+    Preset(presets::Change),
     DictAddEntry {
         wrong: String,
         right: String,
