@@ -875,14 +875,32 @@ fn is_common_english_homograph_usage(text: &str, start: usize, end: usize, term:
     if !matched.chars().all(char::is_lowercase) {
         return false;
     }
-    let prev_word = text[..start]
-        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-')
-        .rfind(|w| !w.is_empty())
-        .map(str::to_ascii_lowercase);
-    let next_word = text[end..]
-        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-')
-        .find(|w| !w.is_empty())
-        .map(str::to_ascii_lowercase);
+    let is_word_ch = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '’' | '-');
+    // Only read immediate adjacent words separated purely by horizontal spaces/tabs (never cross
+    // sentence or clause punctuation like `.`, `?`, `!`, `,`, `;`, `:`, or newlines).
+    let before_trim = text[..start].trim_end_matches([' ', '\t']);
+    let prev_word = if before_trim.chars().next_back().is_some_and(is_word_ch) {
+        let w_start = before_trim
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| is_word_ch(c))
+            .last()
+            .map_or(before_trim.len(), |(i, _)| i);
+        Some(before_trim[w_start..].to_ascii_lowercase().replace('’', "'"))
+    } else {
+        None
+    };
+    let after_trim = text[end..].trim_start_matches([' ', '\t']);
+    let next_word = if after_trim.chars().next().is_some_and(is_word_ch) {
+        let w_end = after_trim
+            .char_indices()
+            .take_while(|&(_, c)| is_word_ch(c))
+            .last()
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        Some(after_trim[..w_end].to_ascii_lowercase().replace('’', "'"))
+    } else {
+        None
+    };
     let prev = prev_word.as_deref().unwrap_or("");
     let next = next_word.as_deref().unwrap_or("");
 
@@ -940,9 +958,33 @@ fn is_common_english_homograph_usage(text: &str, start: usize, end: usize, term:
         "Whisper" => {
             let brand_next = matches!(
                 next,
-                "model" | "models" | "server" | "cli" | "cpp" | "large" | "medium" | "small" | "tiny" | "base"
+                "model"
+                    | "models"
+                    | "server"
+                    | "cli"
+                    | "cpp"
+                    | "large"
+                    | "medium"
+                    | "small"
+                    | "tiny"
+                    | "base"
+            );
+            let tech_prev = matches!(
+                prev,
+                "use"
+                    | "using"
+                    | "run"
+                    | "running"
+                    | "with"
+                    | "via"
+                    | "try"
+                    | "install"
+                    | "enable"
+                    | "configure"
+                    | "call"
             );
             !brand_next
+                && !tech_prev
                 && (matches!(
                     prev,
                     "a"
@@ -959,7 +1001,8 @@ fn is_common_english_homograph_usage(text: &str, start: usize, end: usize, term:
                         | "dont"
                         | "not"
                         | "can't"
-                ) || matches!(next, "to" | "in" | "about" | "that"))
+                ) || (matches!(prev, "" | "she" | "he" | "they" | "i" | "we" | "you")
+                    && matches!(next, "to" | "in" | "about" | "that")))
         }
         "Outlook" => {
             let brand_next = matches!(
@@ -1000,11 +1043,17 @@ fn is_common_english_homograph_usage(text: &str, start: usize, end: usize, term:
         }
         "Copilot" => {
             let brand_next = matches!(next, "chat" | "cli" | "studio" | "pro" | "workspace" | "extension");
-            !brand_next && matches!(prev, "my" | "our" | "their" | "the" | "a" | "as") && matches!(next, "flew" | "landed" | "took" | "sat" | "checked")
+            !brand_next
+                && matches!(prev, "my" | "our" | "their" | "the" | "a" | "as")
+                && matches!(next, "flew" | "landed" | "took" | "sat" | "checked")
         }
         "Perplexity" => {
             let brand_next = matches!(next, "pro" | "search" | "ai" | "app" | "api");
-            !brand_next && matches!(prev, "in" | "with" | "of" | "their" | "my" | "his" | "her")
+            !brand_next
+                && matches!(
+                    prev,
+                    "utter" | "complete" | "total" | "sheer" | "growing" | "my" | "their" | "his" | "her"
+                )
         }
         _ => false,
     }
@@ -10021,13 +10070,14 @@ mod tests {
 
     #[test]
     fn d03_developer_tools_benchmark_preserves_ordinary_english_controls() {
-        let vocab = "GitHub, GitLab, TypeScript, JavaScript, PostgreSQL, Kubernetes, Docker, SQLite, FastAPI, VS Code, Slack, Whisper, Outlook, Copilot";
+        let vocab = "GitHub, GitLab, TypeScript, JavaScript, PostgreSQL, Kubernetes, Docker, SQLite, FastAPI, VS Code, Slack, Whisper, Outlook, Copilot, Perplexity";
 
-        // 4 ordinary English controls must NOT be falsely capitalized as software brands.
+        // Ordinary English controls (including curly apostrophe) must NOT be falsely capitalized.
         for control in [
             "the docker unloaded the ship.",
             "cut me some slack today.",
             "she spoke in a quiet whisper.",
+            "don’t whisper to me.",
             "the outlook for tomorrow is sunny.",
         ] {
             let (out, count) = apply_vocab_postpass_with_exclusions(control, vocab, &[]);
@@ -10037,7 +10087,7 @@ mod tests {
             );
         }
 
-        // Technical / workplace utterances MUST capitalize the intended developer & tool terms.
+        // Technical / workplace utterances (including cross-sentence & tech verb patterns) MUST capitalize properly.
         let tech_cases = [
             (
                 "deploy the service with docker and kubernetes on github.",
@@ -10054,6 +10104,18 @@ mod tests {
             (
                 "transcribe audio locally with whisper and fastapi on postgresql.",
                 "transcribe audio locally with Whisper and FastAPI on PostgreSQL.",
+            ),
+            (
+                "I checked that. docker is running.",
+                "I checked that. Docker is running.",
+            ),
+            (
+                "search in perplexity and use whisper to transcribe in local mode.",
+                "search in Perplexity and use Whisper to transcribe in local mode.",
+            ),
+            (
+                "run whisper in local mode.",
+                "run Whisper in local mode.",
             ),
         ];
         for (input, expected) in tech_cases {

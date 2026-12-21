@@ -9409,7 +9409,8 @@ impl DraftrApp {
                     let words = !matches!(change, Change::Save { .. } | Change::UndoSnippet);
                     let undo = matches!(change, Change::UndoWords | Change::UndoSnippet);
                     let res = if words {
-                        self.try_mutate_dictionary(|d| state.change_words(d, change))
+                        let snips_snap = self.settings.snippets.clone();
+                        self.try_mutate_dictionary(|d| state.change_words(d, &snips_snap, change))
                     } else if self.settings_read_only && !self.preview() {
                         Err("Settings are read-only.".into())
                     } else {
@@ -9452,6 +9453,9 @@ impl DraftrApp {
                         self.sync_vocab_from_dictionary(true);
                     } else {
                         self.dictionary_ui.snippet_search.clear();
+                        if undo {
+                            self.dictionary_ui.editing_snippet_idx = None;
+                        }
                     }
                     if undo { self.toast("Undone"); }
                 }
@@ -9467,25 +9471,25 @@ impl DraftrApp {
                         &self.settings.snippets,
                     ) {
                         self.dictionary_ui.error = Some(conflict);
-                    } else {
-                        match self.try_mutate_dictionary(|store| {
-                            store.add_entry(&wrong, &right, case_sensitive, DictSource::Manual)
-                        }) {
-                            Ok(_) => {
-                                self.dictionary_ui.clear_dict_form();
-                                let right_lower = right.trim().to_lowercase();
-                                self.settings
-                                    .vocab_dismissed
-                                    .retain(|w| w.trim().to_lowercase() != right_lower);
-                                self.checklist.mark_done("dict_or_snippet");
-                                self.checklist.sync_to_settings(&mut self.settings);
-                                self.insights_ui.vocab_undo = None;
-                                self.insights_ui.vocab_session_reviewed = 0;
-                                self.sync_vocab_from_dictionary(true);
-                                self.toast("Added to Dictionary");
-                            }
-                            Err(e) => self.dictionary_ui.error = Some(e),
+                        continue;
+                    }
+                    match self.try_mutate_dictionary(|store| {
+                        store.add_entry(&wrong, &right, case_sensitive, DictSource::Manual)
+                    }) {
+                        Ok(_) => {
+                            self.dictionary_ui.clear_dict_form();
+                            let right_lower = right.trim().to_lowercase();
+                            self.settings
+                                .vocab_dismissed
+                                .retain(|w| w.trim().to_lowercase() != right_lower);
+                            self.checklist.mark_done("dict_or_snippet");
+                            self.checklist.sync_to_settings(&mut self.settings);
+                            self.insights_ui.vocab_undo = None;
+                            self.insights_ui.vocab_session_reviewed = 0;
+                            self.sync_vocab_from_dictionary(true);
+                            self.toast("Added to Dictionary");
                         }
+                        Err(e) => self.dictionary_ui.error = Some(e),
                     }
                 }
                 UiAction::DictUpdateEntry {
@@ -9501,24 +9505,24 @@ impl DraftrApp {
                         &self.settings.snippets,
                     ) {
                         self.dictionary_ui.error = Some(conflict);
-                    } else {
-                        match self.try_mutate_dictionary(|store| {
-                            store.update_entry(id, &wrong, &right, case_sensitive)
-                        }) {
-                            Ok(()) => {
-                                self.dictionary_ui.clear_dict_form();
-                                let right_lower = right.trim().to_lowercase();
-                                self.settings
-                                    .vocab_dismissed
-                                    .retain(|w| w.trim().to_lowercase() != right_lower);
-                                self.insights_ui.vocab_undo = None;
-                                self.insights_ui.vocab_session_reviewed = 0;
-                                self.invalidate_vocab_cache();
-                                self.sync_vocab_from_dictionary(true);
-                                self.toast("Rule updated");
-                            }
-                            Err(e) => self.dictionary_ui.error = Some(e),
+                        continue;
+                    }
+                    match self.try_mutate_dictionary(|store| {
+                        store.update_entry(id, &wrong, &right, case_sensitive)
+                    }) {
+                        Ok(()) => {
+                            self.dictionary_ui.clear_dict_form();
+                            let right_lower = right.trim().to_lowercase();
+                            self.settings
+                                .vocab_dismissed
+                                .retain(|w| w.trim().to_lowercase() != right_lower);
+                            self.insights_ui.vocab_undo = None;
+                            self.insights_ui.vocab_session_reviewed = 0;
+                            self.invalidate_vocab_cache();
+                            self.sync_vocab_from_dictionary(true);
+                            self.toast("Rule updated");
                         }
+                        Err(e) => self.dictionary_ui.error = Some(e),
                     }
                 }
                 UiAction::DictRemoveEntry(id) => {
@@ -9671,7 +9675,13 @@ impl DraftrApp {
                                 }
                             }
                             ui::DictionaryUndoRecord::RemovedSnippet { index, snippet } => {
-                                if self
+                                if let Some(conflict) = dict_conflict_for_snippet_trigger(
+                                    &snippet.trigger,
+                                    &self.dictionary.entries,
+                                ) {
+                                    self.dictionary_ui.snippet_error = Some(conflict.clone());
+                                    self.toast(conflict);
+                                } else if self
                                     .settings
                                     .snippets
                                     .iter()
@@ -9734,25 +9744,25 @@ impl DraftrApp {
                         dict_conflict_for_snippet_trigger(&trigger, &self.dictionary.entries)
                     {
                         self.dictionary_ui.snippet_error = Some(conflict);
-                    } else {
-                        match crate::snippets::add_snippet(
-                            &mut self.settings.snippets,
-                            &trigger,
-                            &expansion,
-                            &category,
-                            format,
-                        ) {
-                            Ok(()) => {
-                                self.insights_dirty = true;
-                                self.dictionary_ui.presets.invalidate_snippet();
-                                self.dictionary_ui.clear_snippet_form();
-                                self.dictionary_ui.snippet_composer_open = false;
-                                self.checklist.mark_done("dict_or_snippet");
-                                self.checklist.sync_to_settings(&mut self.settings);
-                                self.toast("Snippet added");
-                            }
-                            Err(e) => self.dictionary_ui.snippet_error = Some(e),
+                        continue;
+                    }
+                    match crate::snippets::add_snippet(
+                        &mut self.settings.snippets,
+                        &trigger,
+                        &expansion,
+                        &category,
+                        format,
+                    ) {
+                        Ok(()) => {
+                            self.insights_dirty = true;
+                            self.dictionary_ui.presets.invalidate_snippet();
+                            self.dictionary_ui.clear_snippet_form();
+                            self.dictionary_ui.snippet_composer_open = false;
+                            self.checklist.mark_done("dict_or_snippet");
+                            self.checklist.sync_to_settings(&mut self.settings);
+                            self.toast("Snippet added");
                         }
+                        Err(e) => self.dictionary_ui.snippet_error = Some(e),
                     }
                 }
                 UiAction::UpdateRichSnippet {
@@ -9767,32 +9777,25 @@ impl DraftrApp {
                         dict_conflict_for_snippet_trigger(&trigger, &self.dictionary.entries)
                     {
                         self.dictionary_ui.snippet_error = Some(conflict);
-                    } else {
-                        match crate::snippets::validate_snippet_category(&category).and_then(
-                            |cat| {
-                                update_snippet_at(
-                                    &mut self.settings.snippets,
-                                    index,
-                                    &trigger,
-                                    &expansion,
-                                )
-                                .map(|()| cat)
-                            },
-                        ) {
-                            Ok(cat) => {
-                                self.dictionary_ui.presets.invalidate_snippet();
-                                if let Some(snip) = self.settings.snippets.get_mut(index) {
-                                    snip.category = cat;
-                                    snip.format = format;
-                                    snip.enabled = enabled;
-                                }
-                                self.insights_dirty = true;
-                                self.dictionary_ui.clear_snippet_form();
-                                self.dictionary_ui.snippet_composer_open = false;
-                                self.toast("Snippet updated");
+                        continue;
+                    }
+                    match crate::snippets::validate_snippet_category(&category).and_then(|cat| {
+                        update_snippet_at(&mut self.settings.snippets, index, &trigger, &expansion)
+                            .map(|()| cat)
+                    }) {
+                        Ok(cat) => {
+                            self.dictionary_ui.presets.invalidate_snippet();
+                            if let Some(snip) = self.settings.snippets.get_mut(index) {
+                                snip.category = cat;
+                                snip.format = format;
+                                snip.enabled = enabled;
                             }
-                            Err(e) => self.dictionary_ui.snippet_error = Some(e),
+                            self.insights_dirty = true;
+                            self.dictionary_ui.clear_snippet_form();
+                            self.dictionary_ui.snippet_composer_open = false;
+                            self.toast("Snippet updated");
                         }
+                        Err(e) => self.dictionary_ui.snippet_error = Some(e),
                     }
                 }
                 UiAction::SetSnippetEnabled { index, enabled } => {
@@ -18974,16 +18977,18 @@ pub(crate) fn reconcile_startup_stores_at_with_mode(
 fn snippet_conflict_for_dict_rule(
     wrong: &str,
     right: &str,
-    case_sensitive: bool,
+    _case_sensitive: bool,
     snippets: &[crate::snippets::Snippet],
 ) -> Option<String> {
     let wrong_t = wrong.trim();
     let right_t = right.trim();
+    // Always probe case-insensitively because snippet triggers match case-insensitively and ASR
+    // capitalizes sentence starts (so a case-sensitive dict rule can still hijack a snippet).
     let probe = (!wrong_t.is_empty()).then(|| crate::dictionary::DictionaryEntry {
         id: 1,
         wrong: wrong_t.to_owned(),
         right: right_t.to_owned(),
-        case_sensitive,
+        case_sensitive: false,
         source: DictSource::Manual,
         ..Default::default()
     });
@@ -19013,7 +19018,24 @@ fn dict_conflict_for_snippet_trigger(
     if trig.is_empty() {
         return None;
     }
-    if !crate::dictionary::apply_replacements(trig, entries).1.is_empty() {
+    if entries.iter().any(|e| {
+        crate::snippets::triggers_equal(&e.right, trig)
+            || (!e.wrong.trim().is_empty() && crate::snippets::triggers_equal(&e.wrong, trig))
+    }) {
+        return Some(format!(
+            "A dictionary entry already uses “{trig}”. Choose another trigger or remove that entry first."
+        ));
+    }
+    let ci_entries: Vec<crate::dictionary::DictionaryEntry> = entries
+        .iter()
+        .filter(|e| !e.wrong.trim().is_empty())
+        .map(|e| {
+            let mut copy = e.clone();
+            copy.case_sensitive = false;
+            copy
+        })
+        .collect();
+    if !crate::dictionary::apply_replacements(trig, &ci_entries).1.is_empty() {
         return Some(format!(
             "A dictionary replacement rule changes “{trig}”. Update that rule or choose another trigger."
         ));
@@ -32351,6 +32373,64 @@ mod close_policy_tests {
             "5C: accept suggestion error must name the conflicting snippet trigger, got: {:?}",
             app.dictionary_ui.error
         );
+
+        // 3b. Case-sensitive dict rule "Follow-Up" -> "Followup" must ALSO be blocked against "follow-up reply".
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::DictAddEntry {
+                wrong: "Follow-Up".into(),
+                right: "Followup".into(),
+                case_sensitive: true,
+            }],
+        );
+        assert_eq!(
+            app.dictionary.entries.len(),
+            1,
+            "5C: case-sensitive dict rule must still be blocked against snippet trigger"
+        );
+
+        // 3c. Manual snippet matching a vocab-only entry ("", "VS Code") must be blocked symmetrically.
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::DictAddEntry {
+                wrong: String::new(),
+                right: "VS Code".into(),
+                case_sensitive: false,
+            }],
+        );
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::AddRichSnippet {
+                trigger: "vs code".into(),
+                expansion: "Visual Studio Code".into(),
+                category: "Dev".into(),
+                format: crate::snippets::SnippetFormat::Plain,
+            }],
+        );
+        assert_eq!(
+            app.settings.snippets.len(),
+            1,
+            "5C: manual snippet colliding with vocab-only dictionary entry must be blocked"
+        );
+        assert!(app.dictionary_ui.snippet_error.is_some());
+
+        // 3d. Undo-deleting a snippet after a conflicting dict rule was added must be blocked cleanly.
+        app.handle_actions(&ctx, vec![UiAction::DeleteSnippet(0)]);
+        assert!(app.settings.snippets.is_empty());
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::DictAddEntry {
+                wrong: "follow-up".into(),
+                right: "followup".into(),
+                case_sensitive: false,
+            }],
+        );
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert!(
+            app.settings.snippets.is_empty(),
+            "5C: undo-restoring deleted snippet must be blocked if a conflicting dict rule now exists"
+        );
+        assert!(app.dictionary_ui.snippet_error.is_some());
 
         // 4. Dirty manual snippet composer must stay intact when clicking a Starter template or opening Presets.
         app.dictionary_ui.snippet_composer_open = true;

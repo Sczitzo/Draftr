@@ -9855,8 +9855,11 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
             };
             if let (Ok(crate::winput::Delivery::Confirmed), Some(t)) = (&result, target) {
                 let app_name = t.app_name().unwrap_or_default();
+                let live_auto_learn = auto_learn_edits
+                    && !core.preview
+                    && core.settings().auto_learn_edits;
                 if should_spawn_autolearn_observer(
-                    auto_learn_edits,
+                    live_auto_learn,
                     t.is_ours(),
                     snippets_used,
                     &app_name,

@@ -2034,10 +2034,16 @@ fn render_snippets_tab(
 pub fn apply_snippet_template(state: &mut DictionaryUiState, tmpl: &SnippetTemplate) {
     let trig_t = state.snippet_trigger.trim();
     let exp_t = state.snippet_expansion.trim();
-    let matches_existing_template = SNIPPET_STARTER_TEMPLATES
-        .iter()
-        .any(|t| t.trigger == trig_t && t.expansion == exp_t);
-    if (!trig_t.is_empty() || !exp_t.is_empty()) && !matches_existing_template {
+    let cat_t = state.snippet_category.trim();
+    let matches_existing_template = state.editing_snippet_idx.is_none()
+        && SNIPPET_STARTER_TEMPLATES
+            .iter()
+            .any(|t| t.trigger == trig_t && t.expansion == exp_t && t.category == cat_t);
+    let has_dirty_input = state.editing_snippet_idx.is_some()
+        || !trig_t.is_empty()
+        || !exp_t.is_empty()
+        || !cat_t.is_empty();
+    if has_dirty_input && !matches_existing_template {
         state.snippet_error =
             Some("Clear or save your current draft before loading a starter template.".into());
         return;

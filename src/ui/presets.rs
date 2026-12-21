@@ -135,10 +135,26 @@ impl State {
         self.notice = None;
         self.scroll = true;
     }
-    pub fn change_words(&mut self, d: &mut DictionaryStore, change: Change) -> Result<(), String> {
+    pub fn change_words(
+        &mut self,
+        d: &mut DictionaryStore,
+        snips: &[Snippet],
+        change: Change,
+    ) -> Result<(), String> {
         // Stage first, even for the in-memory preview. Reject stale removals as a unit.
         let mut next = d.clone();
         let stale = "The dictionary changed. Review it again.";
+        let conflicts_with_snippet = |term: &str| {
+            snips
+                .iter()
+                .find(|s| snippets::triggers_equal(&s.trigger, term))
+                .map(|s| {
+                    format!(
+                        "Conflicts with voice snippet \"{}\". Choose a different word or edit that snippet first.",
+                        s.trigger
+                    )
+                })
+        };
         let undo = match change {
             Change::Words { pack, terms } => {
                 let mut added = vec![];
@@ -146,9 +162,12 @@ impl State {
                     if exists(&next, &t) {
                         continue;
                     }
+                    if let Some(msg) = conflicts_with_snippet(&t) {
+                        return Err(msg);
+                    }
                     let id = next.add_entry("", &t, false, DictSource::Manual)?;
                     let entry = next.entries.iter_mut().find(|e| e.id == id).ok_or(stale)?;
-                    if item(&pack).is_some_and(|i| i.words.contains(&entry.right)) {
+                    if pack == "_word" || item(&pack).is_some_and(|i| i.words.contains(&entry.right)) {
                         entry.preset_pack = pack.clone();
                     }
                     added.push(entry.clone());
@@ -190,6 +209,9 @@ impl State {
                             if exists(&next, &r.right) || next.entries.iter().any(|e| e.id == r.id)
                             {
                                 return Err(stale.into());
+                            }
+                            if let Some(msg) = conflicts_with_snippet(&r.right) {
+                                return Err(msg);
                             }
                             next.add_entry("", &r.right, false, DictSource::Manual)?;
                             *next.entries.last_mut().ok_or(stale)? = r.clone();
@@ -244,6 +266,7 @@ impl State {
                 let (added, old) = self.snippet.as_ref().ok_or(stale)?;
                 let i = s.iter().position(|x| same_snippet(x, added)).ok_or(stale)?;
                 if let Some(old) = old {
+                    validate(old, s, dict)?;
                     let uses = s[i].use_count;
                     s[i] = old.clone();
                     s[i].use_count = uses;
@@ -299,8 +322,18 @@ fn validate(v: &Snippet, s: &[Snippet], d: &DictionaryStore) -> Result<(), Strin
             return Err("Include your full https link.".into());
         }
     }
+    let ci_entries: Vec<DictionaryEntry> = d
+        .entries
+        .iter()
+        .filter(|e| !e.wrong.trim().is_empty())
+        .map(|e| {
+            let mut copy = e.clone();
+            copy.case_sensitive = false;
+            copy
+        })
+        .collect();
     if exists(d, &v.trigger)
-        || !crate::dictionary::apply_replacements(&v.trigger, &d.entries)
+        || !crate::dictionary::apply_replacements(&v.trigger, &ci_entries)
             .1
             .is_empty()
     {
@@ -662,13 +695,6 @@ impl Picker {
                             StrokeKind::Inside,
                         );
                     }
-                    paint.text(
-                        rect.left_center() + vec2(12., 0.),
-                        Align2::LEFT_CENTER,
-                        row.title(),
-                        FontId::proportional(14.),
-                        p.fg,
-                    );
                     let right = paint.text(
                         rect.right_center() - vec2(10., 0.),
                         Align2::RIGHT_CENTER,
@@ -683,6 +709,19 @@ impl Picker {
                             Stroke::new(1.7_f32, p.fg),
                         ));
                     }
+                    let title_right_limit = (right.left() - if added { 22. } else { 8. })
+                        .max(rect.left() + 40.);
+                    let title_clip = Rect::from_min_max(
+                        rect.min,
+                        pos2(title_right_limit, rect.max.y),
+                    );
+                    paint.with_clip_rect(title_clip).text(
+                        rect.left_center() + vec2(12., 0.),
+                        Align2::LEFT_CENTER,
+                        row.title(),
+                        FontId::proportional(14.),
+                        p.fg,
+                    );
                     if sel && (delta != 0 || changed) {
                         r.scroll_to_me(None)
                     }
@@ -721,7 +760,7 @@ impl Picker {
                     label(ui,t);
                     if allowed_words(v,std::iter::once(t.as_str())).is_empty(){info(ui,p,"Already in use. You can edit the original in your saved list.");title="Added".into()}
                     else{info(ui,p,"Guides spelling cleanup; Whisper biases speech up to 500 chars (shared with Cloud Prompt Lab when enabled).");title=short(t);
-                    edit=Some(Editor::Word(t.clone()));cmd=Some(Change::Words{pack:String::new(),terms:vec![t.clone()]})}
+                    edit=Some(Editor::Word(t.clone()));cmd=Some(Change::Words{pack:"_word".into(),terms:vec![t.clone()]})}
                 }
                 Choice::Pack(k)=>{
                     let def=item(k).unwrap();
@@ -921,7 +960,7 @@ impl Picker {
                     let terms = allowed_words(v, std::iter::once(t.as_str()));
                     if !terms.is_empty() && !t.contains(',') {
                         cmd = Some(Change::Words {
-                            pack: String::new(),
+                            pack: "_word".into(),
                             terms,
                         })
                     } else {
@@ -1091,11 +1130,9 @@ impl State {
             _ => false,
         };
         if persistent || is_recent {
-            let r = ui.horizontal(|ui| {
-                widgets::badge(ui, p, "From presets", Some(p.accent));
-            });
+            let r = widgets::badge(ui, p, "From presets", Some(p.accent));
             if is_recent && self.scroll {
-                r.response.scroll_to_me(Some(Align::Center));
+                r.scroll_to_me(Some(Align::Center));
                 self.scroll = false;
             }
         }
@@ -1144,6 +1181,7 @@ mod tests {
                 state
                     .change_words(
                         &mut dict,
+                        &snips,
                         Change::Words {
                             pack: i.id.clone(),
                             terms: i.words.clone(),
@@ -1221,6 +1259,7 @@ mod tests {
         assert!(state
             .change_words(
                 &mut d,
+                &s,
                 Change::Words {
                     pack: String::new(),
                     terms: vec!["Good".into(), "bad\0word".into()]
@@ -1231,6 +1270,7 @@ mod tests {
         state
             .change_words(
                 &mut d,
+                &s,
                 Change::Words {
                     pack: "D03".into(),
                     terms: item("D03").unwrap().words.clone(),
@@ -1250,12 +1290,12 @@ mod tests {
             .cloned()
             .collect();
         state
-            .change_words(&mut reload, Change::Remove(rows))
+            .change_words(&mut reload, &s, Change::Remove(rows))
             .unwrap();
         assert_eq!(reload.entries.len(), 3);
         assert_eq!(reload.entries[0].right, "GitHub");
         assert_eq!(reload.entries[1].right, "My GitLab");
-        state.change_words(&mut reload, Change::UndoWords).unwrap();
+        state.change_words(&mut reload, &s, Change::UndoWords).unwrap();
         assert_eq!(reload.entries.len(), 10);
         assert!(matches!(&results(true,"github")[0],Choice::Word(w) if w=="GitHub"));
     }
@@ -1267,9 +1307,11 @@ mod tests {
         let view = super::super::make_test_view(Page::Dictionary, &settings);
         for th in ThemeId::ALL {
             let p = th.palette();
-            theme::apply(&c, &p, 1.);
             for (width, zoom) in [(480., 1.0_f32), (480., 1.6_f32), (1140., 1.0_f32)] {
+                theme::apply(&c, &p, zoom);
                 c.set_pixels_per_point(zoom);
+                let logical_w = width / zoom;
+                let logical_h = 760. / zoom;
                 let mut state = DictionaryUiState::default();
                 let mut actions = vec![];
                 for dict in [false, true] {
@@ -1286,7 +1328,7 @@ mod tests {
                             RawInput {
                                 screen_rect: Some(Rect::from_min_size(
                                     Pos2::ZERO,
-                                    vec2(width, 760.),
+                                    vec2(logical_w, logical_h),
                                 )),
                                 events,
                                 ..Default::default()
@@ -1311,7 +1353,7 @@ mod tests {
                     assert_eq!(
                         state.presets.popup.as_ref().unwrap().idx,
                         1,
-                        "{width} {dict} {:?}",
+                        "{width}x{zoom} {dict} {:?}",
                         c.memory(|m| m.focused())
                     );
                     let q = if dict { "github" } else { "earlier" };
@@ -1322,8 +1364,8 @@ mod tests {
                         .data(|m| m.get_temp::<Rect>(Id::new("preset-primary")))
                         .unwrap();
                     assert!(
-                        rect.left() >= 0. && rect.right() <= width && rect.bottom() <= 760.,
-                        "{rect:?}"
+                        rect.left() >= 0. && rect.right() <= logical_w && rect.bottom() <= logical_h,
+                        "{rect:?} outside {logical_w}x{logical_h} (zoom={zoom})"
                     );
                     for pressed in [true, false] {
                         frame(
@@ -1515,6 +1557,7 @@ mod tests {
             state
                 .change_words(
                     &mut dict,
+                    &snips,
                     Change::Words {
                         pack: pack.into(),
                         terms: item(pack).unwrap().words[..2].to_vec(),
@@ -1522,6 +1565,17 @@ mod tests {
                 )
                 .unwrap();
         }
+        // Individual catalog word added via Choice::Word / Editor::Word must also keep From presets badge.
+        state
+            .change_words(
+                &mut dict,
+                &snips,
+                Change::Words {
+                    pack: "_word".into(),
+                    terms: vec!["Kubernetes".into()],
+                },
+            )
+            .unwrap();
         dict.add_entry("", "CustomWord", false, DictSource::Manual).unwrap();
 
         // Simulate restart / reload: fresh State::default() with zero transient undo memory.
@@ -1560,6 +1614,19 @@ mod tests {
         assert!(!render_has_badge(&mut fresh, None, Some(&reloaded_snips[2])));
         assert!(render_has_badge(&mut fresh, Some(&reloaded_dict.entries[0]), None));
         assert!(render_has_badge(&mut fresh, Some(&reloaded_dict.entries[2]), None));
+        let k8s_entry = reloaded_dict
+            .entries
+            .iter()
+            .find(|e| e.right == "Kubernetes")
+            .unwrap();
+        assert!(
+            render_has_badge(&mut fresh, Some(k8s_entry), None),
+            "individually added catalog word must persist From presets badge across restart"
+        );
+        assert!(
+            !removable(k8s_entry, "D03"),
+            "individually added catalog word must not be removed when removing pack D03"
+        );
         assert!(!render_has_badge(&mut fresh, reloaded_dict.entries.last(), None));
     }
 

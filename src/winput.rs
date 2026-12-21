@@ -2855,9 +2855,11 @@ mod imp {
 
     #[allow(unused_imports)]
     pub(crate) use super::clipboard_paste::{
-        autolearn_observer_gen_is_current, current_autolearn_observer_gen,
-        invalidate_autolearn_observers, is_autolearn_denylisted_exe,
+        autolearn_observer_gen_is_current, invalidate_autolearn_observers,
+        is_autolearn_denylisted_exe,
     };
+    #[cfg(test)]
+    pub(crate) use super::clipboard_paste::current_autolearn_observer_gen;
     #[allow(unused_imports)]
     pub use super::clipboard_paste::spawn_post_paste_edit_observer;
 
@@ -3441,6 +3443,7 @@ mod imp {
     pub(crate) fn invalidate_autolearn_observers() -> u64 {
         0
     }
+    #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn current_autolearn_observer_gen() -> u64 {
         0
@@ -3590,6 +3593,7 @@ mod imp {
     pub(crate) fn invalidate_autolearn_observers() -> u64 {
         0
     }
+    #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn current_autolearn_observer_gen() -> u64 {
         0

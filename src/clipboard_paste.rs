@@ -2962,6 +2962,7 @@ pub(crate) fn invalidate_autolearn_observers() -> u64 {
         .wrapping_add(1)
 }
 
+#[cfg(test)]
 pub(crate) fn current_autolearn_observer_gen() -> u64 {
     OBSERVER_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
