@@ -14,7 +14,7 @@ Draftr is a free, open-source app for 64-bit Windows 10/11 and Apple Silicon mac
 
 ## 1-Step Verify & Run (`v1.24.1`)
 
-**Windows 10/11 x64 (`PowerShell`)** — downloads the `729 MB` portable ZIP (includes the offline English CPU speech model; zero accounts, installers, or post-install downloads), verifies `SHA-256`, extracts to `%LOCALAPPDATA%\Programs\Draftr`, removes the temporary ZIP, and launches:
+**Windows 10/11 x64 (`PowerShell`)** — downloads the `729 MB` portable ZIP (includes the offline English speech model; zero accounts, installers, or post-install downloads), verifies `SHA-256`, extracts to `%LOCALAPPDATA%\Programs\Draftr`, removes the temporary ZIP, and launches:
 
 ```powershell
 & {
@@ -454,7 +454,7 @@ Choose from **10 WCAG AA-verified themes** in **App Preferences → Look & Mode*
 
 ## Limitations and Privacy
 
-- **Platforms & languages:** Prebuilt downloads cover **64-bit Windows 10/11 (x64)** (with bundled English `Parakeet 0.6B` on CPU) and **Apple Silicon macOS 14.2+ (`arm64`)** (`Draftr-v1.24.1-macos-arm64.dmg`, using downloadable Metal-accelerated Whisper models or Apple `SpeechAnalyzer` on macOS 26+). Download a multilingual Whisper model in **App Preferences → Shortcuts & Engines** for `99+` languages.
+- **Platforms & languages:** Prebuilt downloads cover **64-bit Windows 10/11 (x64)** (with bundled English `Parakeet 0.6B`) and **Apple Silicon macOS 14.2+ (`arm64`)** (`Draftr-v1.24.1-macos-arm64.dmg`, using downloadable Metal-accelerated Whisper models or Apple `SpeechAnalyzer` on macOS 26+). Download a multilingual Whisper model in **App Preferences → Shortcuts & Engines** for `99+` languages.
 - **macOS parity status:** Core dictation, native `NSPanel` Lantern, Menu Bar/Smart Dock, Command Mode, bot-free Meetings (mic + macOS 14.2+ CoreAudio Process Tap system audio), 7-format `AVAssetReader` file import, Built-in Metal `llama-server` / Ollama / Cloud BYOK, Writing/Prompt Lab/Tasks/Scratchpad/Insights, and local CLI/MCP all run natively on Apple Silicon macOS. **Currently Windows-only (coming to macOS next):** **Ask Screen** screenshot capture, **Media Auto-Pause** during dictation, **`draftr://` deep links**, `.wma` file decoding, and in-place binary self-updating (macOS performs a read-only GitHub Release check and opens the Releases page to download the latest `.dmg`).
 - **Speech accuracy:** Always double-check names, numbers, technical jargon, and punctuation around mid-sentence pauses.
 - **UIPI & permissions:** Windows blocks automated pasting into apps running as Administrator unless Draftr matches elevation; macOS requires **Microphone** and **Accessibility** permissions (plus **System Audio Recording** for Meetings). Blocked text stays safe in **Recovery**.

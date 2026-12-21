@@ -2208,7 +2208,7 @@ fn render_engine_quick_switcher_body(
             ui,
             p,
             "Speech engine",
-            Some("Runs locally on CPU for dictation and Meetings."),
+            Some("Runs locally for dictation and Meetings."),
             184.0,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -3572,6 +3572,36 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn speech_switcher_help_is_shared_across_backends() {
+        let ctx = test_ctx();
+        let settings = Settings::default();
+        let p = ThemeId::ClassicBlueprint.palette();
+        let window = FeatureWindow::Home;
+        let draw = |time, events| {
+            ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 760.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let view = crate::ui::make_test_view(window.to_page(), &settings);
+                    render_engine_quick_switcher_body(ui, &p, &view, window, &mut Vec::new());
+                });
+            })
+        };
+        let out = draw(0.0, vec![]);
+        let tip = out.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == "Speech engine" =>
+                Some(t.pos + vec2(t.galley.size().x + 16.0, t.galley.size().y / 2.0)),
+            _ => None,
+        }).unwrap();
+        draw(1.0, vec![Event::PointerMoved(tip)]);
+        let text = collect_texts(&draw(1.7, vec![]).shapes).join(" ");
+        assert!(text.contains("Runs locally for dictation and Meetings."), "{text}");
     }
 
     #[test]

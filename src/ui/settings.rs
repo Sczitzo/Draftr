@@ -6098,7 +6098,7 @@ fn render_voice_drilldown(
                                                     .color(p.fg),
                                             );
                                             let (badge_label, badge_color) = match entry.id {
-                                                PARAKEET_ID => ("Built-in CPU", p.green),
+                                                PARAKEET_ID => ("Built-in", p.green),
                                                 APPLE_SPEECH_ID => ("Apple Neural Engine", p.green),
                                                 QWEN3_ASR_ID => ("Qwen3 Accelerate", p.accent),
                                                 _ => ("whisper.cpp", p.accent),
@@ -12252,6 +12252,50 @@ mod tests {
             hover_texts.join(" ").contains("Detailed explanatory tooltip"),
             "hovering setting_row (?) icon must display tooltip, got: {hover_texts:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compact_parakeet_card_explains_acceleration_and_closes_with_escape() {
+        let size = vec2(480.0, 760.0);
+        for theme in ThemeId::ALL {
+            let (ctx, _) = init_modal_test_ctx();
+            let p = theme.palette();
+            crate::theme::apply(&ctx, &p, 1.0);
+            let settings = Settings { layout: LayoutId::Compact, theme, ..Default::default() };
+            let view = crate::ui::make_test_view(Page::Settings, &settings);
+            let mut state = SettingsUiState { voice_modal: 1, ..Default::default() };
+            let mut draw = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_voice_ai(ui, &p, &view, &mut state, &mut Vec::new());
+                });
+            });
+            draw(vec![]);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut found = false;
+            for shape in draw(vec![]).shapes {
+                let mut texts = Vec::new();
+                collect_modal_texts(&shape.shape, &mut texts);
+                for (text, rect) in texts {
+                    assert_ne!(text, "Built-in CPU");
+                    if text.contains("Automatic GPU selection with CPU fallback") {
+                        assert!(!text.contains("0 GB VRAM"));
+                        assert!(screen.intersect(shape.clip_rect).contains_rect(rect), "{theme:?} {rect:?}");
+                        found = true;
+                    }
+                }
+            }
+            assert!(found, "Missing Parakeet GPU guidance on {theme:?}");
+            draw(vec![Event::Key {
+                key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            assert_eq!(state.voice_modal, 0);
+        }
     }
 
     #[test]
