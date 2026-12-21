@@ -287,6 +287,7 @@ struct LiveCache {
     dict_fingerprint: DictFingerprint,
     committed_upto: usize,
     committed: Vec<CommittedPiece>,
+    inferred_periods: Vec<usize>,
     tail_end: usize,
     tail_text: String,
     failed: bool,
@@ -317,6 +318,7 @@ impl Default for LiveCache {
             dict_fingerprint: Vec::new(),
             committed_upto: 0,
             committed: Vec::new(),
+            inferred_periods: Vec::new(),
             tail_end: 0,
             tail_text: String::new(),
             failed: false,
@@ -2185,6 +2187,14 @@ fn find_commit_cut_with_bounds(
     find_live_cut(chunk, silence_rms, max_chunk, search_min, false)
 }
 
+fn confirm_preview_period(text: &mut String, check: &str) -> bool {
+    if check.trim().strip_suffix('.') != Some(text.as_str()) || crate::formatting::blocks_spoken_deletion(text) {
+        return false;
+    }
+    text.push('.');
+    true
+}
+
 // Call only for a piece with detected speech. A blank speculative result
 // must leave the audio available for the full retry at Finish.
 fn preview_piece_text(text: &str, smart_dll: bool) -> Option<String> {
@@ -2730,6 +2740,7 @@ fn live_preview(
             if failed {
                 break;
             }
+            let mut inferred_period = false;
             if smart_dll && (SMART_PAUSE..=8 * SR).contains(&rel_cut)
                 && !tail_has_speech(&piece[rel_cut - SMART_PAUSE..], silence_rms, true)
                 && piece_text.ends_with(char::is_alphabetic) && piece_text.split_whitespace().count() >= 4
@@ -2740,9 +2751,7 @@ fn live_preview(
                 let mut shifted = vec![0.; PREVIEW_WIN];
                 shifted.extend_from_slice(smart_audio(piece));
                 if let Ok(check) = eng.transcribe(&shifted, &vocab) {
-                    if check.trim().strip_suffix('.') == Some(piece_text.as_str()) {
-                        piece_text.push('.');
-                    }
+                    inferred_period = confirm_preview_period(&mut piece_text, &check);
                 }
             }
             local_off += rel_cut;
@@ -2753,6 +2762,10 @@ fn live_preview(
                 cache.committed_upto = committed_upto;
                 if !piece_text.is_empty() {
                     committed_raws.push(piece_text.clone());
+                    if inferred_period {
+                        let index = cache.committed.len();
+                        cache.inferred_periods.push(index);
+                    }
                     cache.committed.push(CommittedPiece {
                         raw: piece_text,
                         cleaned: PieceClean::Pending,
@@ -6523,7 +6536,8 @@ fn complete_request(text: &str) -> bool {
         .map(|s| s.strip_prefix("do not ").unwrap_or(s))
         .or_else(|| text.strip_prefix("Do not "));
     let imperative = if let Some(request) = request {
-        if text.starts_with("Do not ") && (request.split_whitespace().any(may_start_question)
+        if (text.starts_with("Do not ") || text.starts_with("Please do not "))
+            && (request.split_whitespace().any(may_start_question)
             || matches!(request.split_whitespace().last(), Some("I" | "you" | "we" | "they" | "he" | "she")))
         {
             return false;
@@ -8434,6 +8448,7 @@ fn shorter_question_gap(audio: &[f32], seam: usize) -> Option<Vec<f32>> {
 fn finish_cached_transcript(
     samples: &[f32],
     pieces: &[CommittedPiece],
+    inferred_periods: &[usize],
     tail_raw: String,
     tail_end: usize,
     language: &str,
@@ -8442,6 +8457,15 @@ fn finish_cached_transcript(
     let mut parts: Vec<_> = pieces.iter().map(|p| p.raw.clone()).collect();
     if !tail_raw.is_empty() {
         parts.push(tail_raw.clone());
+    }
+    // A preview break can turn "delete that" or "scratch that" into a command.
+    // Undo only inferred punctuation and invalidate cleanup that used it.
+    let mut restored = false;
+    for &i in inferred_periods {
+        if parts[i].ends_with('.') && crate::formatting::starts_spoken_deletion(&parts[i + 1..]) {
+            parts[i].pop();
+            restored = true;
+        }
     }
     let mut repaired = false;
     let end = if tail_raw.is_empty() {
@@ -8490,8 +8514,8 @@ fn finish_cached_transcript(
     IncrementalTranscript {
         raw: join_non_empty(&parts, ""),
         tail_raw,
-        committed_count: if repaired { 0 } else { pieces.len() },
-        preclean_eligible: !repaired,
+        committed_count: if repaired || restored { 0 } else { pieces.len() },
+        preclean_eligible: !repaired && !restored,
         repaired_question_pause: repaired,
     }
 }
@@ -8552,7 +8576,7 @@ fn resolve_incremental_transcript(
         && !tail_has_speech(&samples[cache.tail_end..], silence_rms, cache.smart)
     {
         return Ok(finish_cached_transcript(
-            samples, &cache.committed, cache.tail_text.trim().to_owned(), cache.tail_end, speech_language, &mut transcribe,
+            samples, &cache.committed, &cache.inferred_periods, cache.tail_text.trim().to_owned(), cache.tail_end, speech_language, &mut transcribe,
         ));
     }
 
@@ -8564,7 +8588,7 @@ fn resolve_incremental_transcript(
             String::new()
         };
         return Ok(finish_cached_transcript(
-            samples, &cache.committed, tail_raw, samples.len(), speech_language, &mut transcribe,
+            samples, &cache.committed, &cache.inferred_periods, tail_raw, samples.len(), speech_language, &mut transcribe,
         ));
     }
 
@@ -11091,6 +11115,7 @@ mod offline_flow {
             "Remember to call the driver make that the supervisor",
             "Please bring your notes have you seen them",
             "Please send the final report if",
+            "Please do not open the gate until they",
             "Remember to bring the the keys tomorrow",
             "Can we leave the boxes here overnight",
         ] {
@@ -11649,7 +11674,7 @@ mod offline_flow {
             let mut calls = 0;
             let next = "I can send it again.";
             let result = finish_cached_transcript(
-                &samples, &pieces, next.into(), samples.len(), language, &mut |_| {
+                &samples, &pieces, &[], next.into(), samples.len(), language, &mut |_| {
                     calls += 1;
                     Ok("Can you check I can send it".into())
                 },
@@ -11679,7 +11704,7 @@ mod offline_flow {
             ("Did you get my email yesterday, I can send it again?", false),
         ] {
             let result = finish_cached_transcript(
-                &samples, std::slice::from_ref(&piece), next.into(), samples.len(), "en",
+                &samples, std::slice::from_ref(&piece), &[], next.into(), samples.len(), "en",
                 &mut |_| Ok(heard.into()),
             );
             let mark = if expected { "?" } else { "" };
@@ -11714,7 +11739,7 @@ mod offline_flow {
         ] {
             let mut calls = 0;
             let result = finish_cached_transcript(
-                &samples, &pieces, "The settings before I send it.".into(), samples.len(), "en",
+                &samples, &pieces, &[], "The settings before I send it.".into(), samples.len(), "en",
                 &mut |clip| {
                     calls += 1;
                     if calls == 1 {
@@ -11748,7 +11773,7 @@ mod offline_flow {
             },
         ];
         let repair = |response: Result<&str, &str>| {
-            finish_cached_transcript(&samples, &pieces, String::new(), samples.len(), "en", &mut |clip| {
+            finish_cached_transcript(&samples, &pieces, &[], String::new(), samples.len(), "en", &mut |clip| {
                 assert_eq!(clip.len(), speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES);
                 response.map(str::to_owned).map_err(str::to_owned)
             })
@@ -11768,7 +11793,7 @@ mod offline_flow {
             assert_eq!(kept.raw, "Before I send that could you check? The settings for me. The rest stays here.");
             assert_eq!(kept.committed_count, 2);
         }
-        let final_question = finish_cached_transcript(&samples, &pieces[..1], String::new(), 8 * sr, "en", &mut |_| {
+        let final_question = finish_cached_transcript(&samples, &pieces[..1], &[], String::new(), 8 * sr, "en", &mut |_| {
             panic!("A question followed only by silence should keep the cached result")
         });
         assert_eq!(final_question.raw, pieces[0].raw);
@@ -11779,7 +11804,7 @@ mod offline_flow {
             CommittedPiece { raw: "The settings and make sure".into(), cleaned: PieceClean::Pending, sample_end: 4 * sr },
         ];
         let repaired = finish_cached_transcript(
-            &samples, &pieces, "The report is ready.".into(), samples.len(), "en", &mut |audio| {
+            &samples, &pieces, &[], "The report is ready.".into(), samples.len(), "en", &mut |audio| {
                 assert_eq!(audio.len(), 6 * sr);
                 Ok("Can you check the settings and make sure the report is ready?".into())
             },
@@ -12381,6 +12406,7 @@ mod offline_flow {
             "Do not send the letter until", "Do not open the gate instead close it",
             "Do not send the report is that clear", "Do not open the gate until I",
             "Do not close the window before they", "Do not close the window is it open",
+            "Please do not close the window before they",
             "Do not call the team can you check", "Do not send the invoice actually wait",
             "Can you do it and can you send it?", "Please open the", "Please send me a new line.",
             "Can someone check the file? Wait, I have the answer.", "Please use the word comma.",
@@ -17561,6 +17587,80 @@ mod tests {
             drop(state);
             assert_eq!(core.settings().quiet_mode, !quiet_mode);
         }
+    }
+
+    #[test]
+    fn inferred_break_before_delete_preserves_questions_and_prose_across_pieces() {
+        for (prefix, next) in [
+            ("Did the new intern", "Delete that?"),
+            ("If someone accidentally clicks", "Delete that, it breaks."),
+        ] {
+            let mut piece = prefix.to_owned();
+            confirm_preview_period(&mut piece, &format!("{prefix}."));
+            let mut cache = LiveCache {
+                gen: 7, smart: true, speech_language: "en".into(),
+                committed: vec![CommittedPiece {
+                    sample_end: 10, raw: piece.clone(), cleaned: PieceClean::Done(piece, String::new()),
+                }],
+                inferred_periods: vec![0], committed_upto: 10,
+                tail_end: 20, tail_text: next.to_owned(), ..Default::default()
+            };
+            for committed in [false, true] {
+                if committed {
+                    cache.committed.push(CommittedPiece {
+                        sample_end: 20, raw: cache.tail_text.clone(), cleaned: PieceClean::Pending,
+                    });
+                    cache.committed_upto = 20;
+                    cache.tail_text.clear();
+                }
+                let result = resolve_incremental_transcript(&[0.0; 20], &cache, 7, "", "en", 0.004, true,
+                    |_| panic!("expected the exact cached words")).unwrap();
+                let raw = result.raw;
+                let clean = crate::formatting::prepare_dictation(&raw, "");
+                assert!(!clean.discarded, "clean lost {raw}");
+                assert!(matches!(smart_plain_outcome(&raw), PipelineOutcome::Deliver { cleaned, .. }
+                    if cleaned.is_empty()), "plain lost {raw}");
+                assert_eq!(raw, format!("{prefix} {next}"));
+                assert!(!result.preclean_eligible);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_delete_verb_keeps_the_prior_sentence_when_the_next_is_scratched() {
+        let pieces = [CommittedPiece {
+            raw: "Please send the report.".into(), sample_end: 10, cleaned: PieceClean::Skipped,
+        }];
+        for tail in ["Delete the draft. Scratch that.", "Delete that file. Scratch that."] {
+            let result = finish_cached_transcript(&[], &pieces, &[0], tail.into(), 20, "en", &mut |_| unreachable!());
+            let PipelineOutcome::Deliver { cleaned, .. } = smart_plain_outcome(&result.raw)
+                else { panic!("lost the first request") };
+            assert_eq!(cleaned, "Please send the report.");
+            assert!(result.preclean_eligible);
+        }
+        assert!(crate::formatting::starts_spoken_deletion(&["Delete".into(), "that?".into()]));
+    }
+
+    #[test]
+    fn confirmed_pause_must_not_turn_negation_into_a_spoken_deletion() {
+        for (prefix, tail) in [
+            ("Please make sure you do not", "Delete that."),
+            ("Please make sure you never", "Scratch that."),
+            ("The point is we can't", "Delete that."),
+        ] {
+            let mut piece = prefix.to_owned();
+            confirm_preview_period(&mut piece, &format!("{prefix}."));
+            let raw = format!("{piece} {tail}");
+            let clean = crate::formatting::prepare_dictation(&raw, "");
+            assert!(!clean.discarded, "clean lost {raw}");
+            assert!(matches!(smart_plain_outcome(&raw),
+                PipelineOutcome::Deliver { cleaned, .. } if cleaned.is_empty()), "plain lost {raw}");
+            assert_eq!(piece, prefix);
+        }
+        let mut piece = "Send the report today".to_owned();
+        confirm_preview_period(&mut piece, "Send the report today.");
+        assert_eq!(piece, "Send the report today.");
+        assert!(matches!(smart_plain_outcome(&format!("{piece} Scratch that.")), PipelineOutcome::Discarded));
     }
 
     #[test]

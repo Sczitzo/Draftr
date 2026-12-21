@@ -7029,6 +7029,29 @@ fn try_targeted_scratch_replacement(
     Some(out)
 }
 
+// Match the command across a pause, without merging ordinary sentences that start with "Delete".
+pub(crate) fn starts_spoken_deletion(parts: &[String]) -> bool {
+    let mut words = parts.iter().flat_map(|part| part.split_whitespace());
+    let Some(verb) = words.next() else { return false };
+    if !verb.eq_ignore_ascii_case("delete") && !verb.eq_ignore_ascii_case("scratch") {
+        return false;
+    }
+    let Some(object) = words.next() else { return false };
+    if !object.trim_end_matches(['.', '?', '!', ',', ';']).eq_ignore_ascii_case("that") {
+        return false;
+    }
+    object.ends_with(['.', '?', '!', ',', ';']) || words.next().is_none()
+}
+
+// A speculative sentence break must not turn a protected phrase into a delete command.
+pub(crate) fn blocks_spoken_deletion(before: &str) -> bool {
+    matches!(prev_word_in_clause(before).as_deref(), Some(
+        "to" | "don't" | "not" | "never" | "can" | "can't" | "cannot" | "could" | "should"
+        | "would" | "will" | "won't" | "must" | "please" | "want" | "need" | "let's"
+        | "you" | "we" | "i" | "they"
+    ))
+}
+
 fn try_apply_one_scratch_command(text: &str) -> Option<String> {
     for caps in SCRATCH_CMD.captures_iter(text) {
         let sep = caps.name("sep")?;
@@ -7045,33 +7068,8 @@ fn try_apply_one_scratch_command(text: &str) -> Option<String> {
             continue;
         }
 
-        // Reject when preceded by modal/aux/infinitive/negation/subject words in the same clause.
-        if let Some(prev) = prev_word_in_clause(&text[..cmd.start()]) {
-            if matches!(
-                prev.as_str(),
-                "to" | "don't"
-                    | "not"
-                    | "never"
-                    | "can"
-                    | "can't"
-                    | "cannot"
-                    | "could"
-                    | "should"
-                    | "would"
-                    | "will"
-                    | "won't"
-                    | "must"
-                    | "please"
-                    | "want"
-                    | "need"
-                    | "let's"
-                    | "you"
-                    | "we"
-                    | "i"
-                    | "they"
-            ) {
-                continue;
-            }
+        if blocks_spoken_deletion(&text[..cmd.start()]) {
+            continue;
         }
 
         let sep_str = sep.as_str();
