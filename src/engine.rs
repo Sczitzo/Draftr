@@ -159,6 +159,7 @@ pub enum Cmd {
     AddAutoLearnCandidates {
         app_name: String,
         candidates: Vec<(String, String)>,
+        observer_gen: u64,
     },
 }
 
@@ -6352,8 +6353,17 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             Cmd::RefreshToolboxIndex => {
                 spawn_toolbox_index_refresh(&core);
             }
-            Cmd::AddAutoLearnCandidates { app_name, candidates } => {
-                if !core.preview && !candidates.is_empty() && core.settings().auto_learn_edits {
+            Cmd::AddAutoLearnCandidates {
+                app_name,
+                candidates,
+                observer_gen,
+            } => {
+                if should_persist_autolearn_candidates(
+                    core.preview,
+                    !candidates.is_empty(),
+                    core.settings().auto_learn_edits,
+                    crate::winput::autolearn_observer_gen_is_current(observer_gen),
+                ) {
                     record_autolearn_candidates_in(
                         &core,
                         &app_name,
@@ -7873,9 +7883,11 @@ fn run_dictation_pipeline_full(
     let mut loaded_clip: Option<String> = None;
     // 2. Standalone snippet fast-path (supports dynamic variables + RichHtml + use_count).
     if !settings.snippets.is_empty() {
+        // Never create an isolated command through dictionary substitution.
+        let eligible = crate::snippets::eligible_for_pass(&settings.snippets, raw == after_dict);
         let standalone_res = expand_with_lazy_clipboard(
             &after_dict,
-            &settings.snippets,
+            &eligible,
             snippet_ctx,
             &mut fetched_clip,
             &mut loaded_clip,
@@ -8130,9 +8142,11 @@ fn run_dictation_pipeline_full(
     let mut rich_html: Option<String> = None;
     let mut matched_snippet_triggers: Vec<String> = Vec::new();
     if !settings.snippets.is_empty() {
+        // Only the original utterance can authorize a standalone expansion.
+        let inline = crate::snippets::eligible_for_pass(&settings.snippets, false);
         let snip_res = expand_with_lazy_clipboard(
             &current_text,
-            &settings.snippets,
+            &inline,
             snippet_ctx,
             &mut fetched_clip,
             &mut loaded_clip,
@@ -8324,7 +8338,8 @@ fn resolve_dictation_outcome(
         } else {
             cleaned.as_str()
         };
-        let expanded = crate::snippets::expand_with_stats(base, &settings.snippets, None);
+        let eligible = crate::snippets::eligible_for_pass(&settings.snippets, base == raw);
+        let expanded = crate::snippets::expand_with_stats(base, &eligible, None);
         if expanded.matched {
             cleaned = expanded.text;
         }
@@ -9840,8 +9855,11 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
             };
             if let (Ok(crate::winput::Delivery::Confirmed), Some(t)) = (&result, target) {
                 let app_name = t.app_name().unwrap_or_default();
+                let live_auto_learn = auto_learn_edits
+                    && !core.preview
+                    && core.settings().auto_learn_edits;
                 if should_spawn_autolearn_observer(
-                    auto_learn_edits,
+                    live_auto_learn,
                     t.is_ours(),
                     snippets_used,
                     &app_name,
@@ -9855,11 +9873,12 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
                         t,
                         text.to_owned(),
                         existing_entries,
-                        move |candidates| {
+                        move |observer_gen, candidates| {
                             if !candidates.is_empty() {
                                 let _ = tx_cb.send(Cmd::AddAutoLearnCandidates {
                                     app_name: app_name.clone(),
                                     candidates,
+                                    observer_gen,
                                 });
                             }
                         },
@@ -9870,6 +9889,15 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
         },
         copy,
     );
+}
+
+pub(crate) fn should_persist_autolearn_candidates(
+    preview: bool,
+    has_candidates: bool,
+    auto_learn_edits: bool,
+    gen_is_current: bool,
+) -> bool {
+    !preview && has_candidates && auto_learn_edits && gen_is_current
 }
 
 fn set_live_note_for_gen(core: &Core, gen: u64, note: impl Into<String>) {
@@ -13799,7 +13827,7 @@ mod tests {
             hits: 0,
             starred: false,
             source: crate::dictionary::DictSource::Manual,
-            created_unix: 0,
+            preset_pack: String::new(), created_unix: 0,
         }];
         let fixed = apply_meeting_dictionary_postpass("we shipped drafter today", "Parakeet", &dict);
         assert_eq!(fixed, "we shipped Draftr today");
@@ -16758,6 +16786,27 @@ mod tests {
                 assert_eq!(cleaned, "We can't ship until it's verified.");
             }
             PipelineOutcome::Discarded => panic!("unexpected discard"),
+        }
+    }
+
+    #[test]
+    fn preset_activation_only_accepts_original_whole_commands() {
+        let mut preset = crate::snippets::validate_snippet("follow up reply", "EXPANDED").unwrap();
+        preset.standalone_only = true;
+        let settings = Settings { snippets: vec![preset], ..Settings::default() };
+        for (raw, exact) in [("follow up reply.", true), ("don't say follow up reply", false)] {
+            let outcome = run_dictation_pipeline_with(
+                &settings, raw, crate::app_tone::TonePreset::Default,
+                crate::app_tone::ToneMatchSource::None, None, None, false, &[], None,
+                None, None, None, || None,
+                Some(("follow up reply".into(), String::new())),
+                |_, _, _| Ok("follow up reply".into()), |_, _, _| panic!("unexpected transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, matched_snippet_triggers, .. } = outcome else {
+                panic!("unexpected discard");
+            };
+            assert_eq!(cleaned.contains("EXPANDED"), exact);
+            assert_eq!(!matched_snippet_triggers.is_empty(), exact);
         }
     }
 

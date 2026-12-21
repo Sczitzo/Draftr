@@ -1,0 +1,289 @@
+[
+  {
+    "id": "S06",
+    "name": "Gentle follow-up",
+    "group": "Replies",
+    "cue": "follow-up reply",
+    "text": "Just following up on my earlier message. Is there anything you need from me to move this forward?",
+    "alone": true,
+    "pilot": true,
+    "aliases": ["followup", "nudge", "check in"]
+  },
+  {
+    "id": "S04",
+    "name": "Plain language",
+    "group": "Chat prompts",
+    "cue": "plain language prompt",
+    "text": "Rewrite this in plain, natural language. Keep the facts, numbers, names, and any uncertainty unchanged. Use short, direct sentences without filler and explain any technical terms.",
+    "alone": true,
+    "pilot": true,
+    "aliases": ["natural wording", "conversational", "less robotic", "eli5", "simplify"]
+  },
+  {
+    "id": "S02",
+    "name": "Email signature",
+    "group": "Personal",
+    "cue": "my email signature",
+    "text": "",
+    "alone": true,
+    "pilot": true,
+    "aliases": ["signature", "signoff"]
+  },
+  {
+    "id": "S07",
+    "name": "Meeting times",
+    "group": "Replies",
+    "cue": "meeting times reply",
+    "text": "Could you send two or three times that work for you, along with your time zone? I\u2019ll confirm which one works on my end.",
+    "alone": true
+  },
+  {
+    "id": "S01",
+    "name": "Email address",
+    "group": "Personal",
+    "cue": "my email address",
+    "text": "",
+    "alone": true,
+    "aliases": ["email", "contact"]
+  },
+  {
+    "id": "S05",
+    "name": "Action summary",
+    "group": "Chat prompts",
+    "cue": "action summary prompt",
+    "text": "Summarize this in three bullets. Then list each action, who owns it and when it is due. Flag missing details instead of guessing.",
+    "alone": true,
+    "aliases": ["tldr", "recap", "action items"]
+  },
+  {
+    "id": "S19",
+    "name": "Confirm receipt",
+    "group": "Replies",
+    "cue": "receipt reply",
+    "text": "Thanks for sending this over. I\u2019ll review it and get back to you if I have questions.",
+    "alone": true
+  },
+  {
+    "id": "S03",
+    "name": "Booking link",
+    "group": "Personal",
+    "cue": "my booking link",
+    "text": "",
+    "alone": true,
+    "aliases": ["calendly", "schedule", "calendar"]
+  },
+  {
+    "id": "S09",
+    "name": "Project brief",
+    "group": "Chat prompts",
+    "cue": "project brief prompt",
+    "text": "Turn the request above into a project brief. Include the goal, constraints, deliverables and acceptance criteria. List unresolved decisions separately.",
+    "alone": true
+  },
+  {
+    "id": "S12",
+    "name": "Request issue details",
+    "group": "Replies",
+    "cue": "issue details request",
+    "text": "Which app and version are you using? Please describe what you expected, what happened instead and the steps that reproduce it. Leave out passwords and personal details.",
+    "alone": true
+  },
+  {
+    "id": "S13",
+    "name": "Code review",
+    "group": "Chat prompts",
+    "cue": "code review prompt",
+    "text": "Review this change for correctness, regressions and missing tests. Rank findings by severity, cite the relevant lines and suggest the smallest safe fix. Do not edit files.",
+    "alone": true
+  },
+  {
+    "id": "S14",
+    "name": "Evidence check",
+    "group": "Chat prompts",
+    "cue": "evidence check prompt",
+    "text": "Check each factual claim against primary sources. Link the supporting evidence, flag contradictions and identify what you could not verify.",
+    "alone": true
+  },
+  {
+    "id": "S15",
+    "name": "Daily update",
+    "group": "Chat prompts",
+    "cue": "daily update prompt",
+    "text": "Turn these notes into a short team update under Completed, Next and Blocked. Only include work mentioned in the notes.",
+    "alone": true
+  },
+  {
+    "id": "S21",
+    "name": "Meeting follow-up",
+    "group": "Chat prompts",
+    "cue": "meeting follow-up prompt",
+    "text": "Draft a separate follow-up for each person with an action in these meeting notes. Include the agreed task and deadline. Leave out any deadline the notes do not specify.",
+    "alone": true
+  },
+  {
+    "id": "S22",
+    "name": "Compare options",
+    "group": "Chat prompts",
+    "cue": "compare options prompt",
+    "text": "Compare these options by cost, effort, risk and reversibility. Recommend one and explain what information could change your choice.",
+    "alone": true
+  },
+  {
+    "id": "S24",
+    "name": "Reschedule",
+    "group": "Replies",
+    "cue": "reschedule reply",
+    "text": "Could we move our meeting to another time? Please send a couple of alternatives and your time zone. Thanks for being flexible.",
+    "alone": true
+  },
+  {
+    "id": "S16",
+    "name": "Video brief",
+    "group": "Chat prompts",
+    "cue": "video brief prompt",
+    "text": "Turn this idea into a 30-second vertical video script with a spoken hook, three visual beats and a final line that leads back to the opening.",
+    "alone": true
+  },
+  {
+    "id": "S18",
+    "name": "Project link",
+    "group": "Personal",
+    "cue": "my project link",
+    "text": "",
+    "alone": true
+  },
+  {
+    "id": "S23",
+    "name": "Request screenshot",
+    "group": "Replies",
+    "cue": "screenshot request",
+    "text": "Could you share a screenshot of the error? Please crop it to the error message and hide any names, account details or access codes.",
+    "alone": true
+  },
+  {
+    "id": "D03",
+    "name": "Developer tools",
+    "words": [
+      "GitHub",
+      "GitLab",
+      "TypeScript",
+      "JavaScript",
+      "PostgreSQL",
+      "Kubernetes",
+      "Docker",
+      "SQLite",
+      "FastAPI",
+      "VS Code"
+    ]
+  },
+  {
+    "id": "D02",
+    "name": "AI tools",
+    "words": [
+      "ChatGPT",
+      "OpenAI",
+      "Claude",
+      "Anthropic",
+      "Gemini",
+      "Copilot",
+      "Ollama",
+      "Whisper",
+      "Perplexity",
+      "DeepSeek"
+    ]
+  },
+  {
+    "id": "D05",
+    "name": "Business shorthand",
+    "words": [
+      "SaaS",
+      "B2B",
+      "B2C",
+      "KPI",
+      "CRM",
+      "EBITDA",
+      "ROI",
+      "OKR",
+      "ARR",
+      "QBR"
+    ]
+  },
+  {
+    "id": "D04",
+    "name": "Workplace apps",
+    "words": [
+      "Slack",
+      "Asana",
+      "Trello",
+      "SharePoint",
+      "OneDrive",
+      "Outlook",
+      "Calendly",
+      "Salesforce",
+      "PowerPoint",
+      "LinkedIn"
+    ]
+  },
+  {
+    "id": "D12",
+    "name": "AI terminology",
+    "aliases": ["finetuning", "ai"],
+    "words": [
+      "LLM",
+      "RAG",
+      "MCP",
+      "embeddings",
+      "tokenization",
+      "fine-tuning",
+      "multimodal",
+      "inference",
+      "quantization",
+      "vector database"
+    ]
+  },
+  {
+    "id": "D07",
+    "name": "Academic writing",
+    "words": [
+      "meta-analysis",
+      "longitudinal",
+      "methodology",
+      "peer-reviewed",
+      "reproducibility",
+      "confounder",
+      "qualitative",
+      "quantitative"
+    ]
+  },
+  {
+    "id": "D08",
+    "name": "Accounting terms",
+    "words": [
+      "amortization",
+      "accrual",
+      "reconciliation",
+      "receivables",
+      "depreciation",
+      "liquidity",
+      "GAAP",
+      "IFRS"
+    ]
+  },
+  {
+    "id": "D06",
+    "name": "Video and audio",
+    "aliases": ["broll", "video"],
+    "words": [
+      "DaVinci Resolve",
+      "CapCut",
+      "Premiere Pro",
+      "After Effects",
+      "B-roll",
+      "voiceover",
+      "keyframe",
+      "TikTok",
+      "YouTube",
+      "Audacity"
+    ]
+  }
+]

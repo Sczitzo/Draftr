@@ -870,6 +870,195 @@ fn split_structured_vocab(term: &str) -> Option<Vec<String>> {
     (has_structure && parts.len() >= 2).then_some(parts)
 }
 
+fn is_common_english_homograph_usage(text: &str, start: usize, end: usize, term: &str) -> bool {
+    let matched = &text[start..end];
+    if !matched.chars().all(char::is_lowercase) {
+        return false;
+    }
+    let is_word_ch = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '’' | '-');
+    // Only read immediate adjacent words separated purely by horizontal spaces/tabs (never cross
+    // sentence or clause punctuation like `.`, `?`, `!`, `,`, `;`, `:`, or newlines).
+    let before_trim = text[..start].trim_end_matches([' ', '\t']);
+    let prev_word = if before_trim.chars().next_back().is_some_and(is_word_ch) {
+        let w_start = before_trim
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| is_word_ch(c))
+            .last()
+            .map_or(before_trim.len(), |(i, _)| i);
+        Some(before_trim[w_start..].to_ascii_lowercase().replace('’', "'"))
+    } else {
+        None
+    };
+    let after_trim = text[end..].trim_start_matches([' ', '\t']);
+    let next_word = if after_trim.chars().next().is_some_and(is_word_ch) {
+        let w_end = after_trim
+            .char_indices()
+            .take_while(|&(_, c)| is_word_ch(c))
+            .last()
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        Some(after_trim[..w_end].to_ascii_lowercase().replace('’', "'"))
+    } else {
+        None
+    };
+    let prev = prev_word.as_deref().unwrap_or("");
+    let next = next_word.as_deref().unwrap_or("");
+
+    match term {
+        "Docker" => {
+            let tech_next = matches!(
+                next,
+                "image"
+                    | "images"
+                    | "container"
+                    | "containers"
+                    | "compose"
+                    | "daemon"
+                    | "hub"
+                    | "desktop"
+                    | "file"
+                    | "volume"
+                    | "volumes"
+                    | "network"
+                    | "swarm"
+                    | "build"
+                    | "run"
+                    | "engine"
+                    | "registry"
+                    | "socket"
+                    | "cli"
+                    | "pod"
+                    | "cluster"
+            );
+            !tech_next && matches!(prev, "the" | "a" | "an" | "every" | "each" | "that" | "this")
+        }
+        "Slack" => {
+            let brand_next = matches!(
+                next,
+                "channel"
+                    | "channels"
+                    | "workspace"
+                    | "thread"
+                    | "message"
+                    | "messages"
+                    | "bot"
+                    | "app"
+                    | "dm"
+                    | "huddle"
+                    | "notification"
+                    | "webhook"
+                    | "connect"
+            );
+            !brand_next
+                && (matches!(
+                    prev,
+                    "some" | "any" | "no" | "little" | "more" | "much" | "the" | "too"
+                ) || next == "off")
+        }
+        "Whisper" => {
+            let brand_next = matches!(
+                next,
+                "model"
+                    | "models"
+                    | "server"
+                    | "cli"
+                    | "cpp"
+                    | "large"
+                    | "medium"
+                    | "small"
+                    | "tiny"
+                    | "base"
+            );
+            let tech_prev = matches!(
+                prev,
+                "use"
+                    | "using"
+                    | "run"
+                    | "running"
+                    | "with"
+                    | "via"
+                    | "try"
+                    | "install"
+                    | "enable"
+                    | "configure"
+                    | "call"
+            );
+            !brand_next
+                && !tech_prev
+                && (matches!(
+                    prev,
+                    "a"
+                        | "an"
+                        | "quiet"
+                        | "soft"
+                        | "low"
+                        | "hushed"
+                        | "faint"
+                        | "stage"
+                        | "hoarse"
+                        | "to"
+                        | "don't"
+                        | "dont"
+                        | "not"
+                        | "can't"
+                ) || (matches!(prev, "" | "she" | "he" | "they" | "i" | "we" | "you")
+                    && matches!(next, "to" | "in" | "about" | "that")))
+        }
+        "Outlook" => {
+            let brand_next = matches!(
+                next,
+                "calendar"
+                    | "inbox"
+                    | "mail"
+                    | "email"
+                    | "invite"
+                    | "meeting"
+                    | "account"
+                    | "app"
+                    | "client"
+                    | "pst"
+                    | "ost"
+            );
+            !brand_next
+                && matches!(
+                    prev,
+                    "the"
+                        | "a"
+                        | "an"
+                        | "positive"
+                        | "negative"
+                        | "bleak"
+                        | "bright"
+                        | "sunny"
+                        | "economic"
+                        | "market"
+                        | "weather"
+                        | "future"
+                        | "long-term"
+                )
+        }
+        "Audacity" => {
+            let brand_next = matches!(next, "project" | "track" | "audio" | "app" | "plugin" | "export");
+            !brand_next && matches!(prev, "the" | "such" | "sheer")
+        }
+        "Copilot" => {
+            let brand_next = matches!(next, "chat" | "cli" | "studio" | "pro" | "workspace" | "extension");
+            !brand_next
+                && matches!(prev, "my" | "our" | "their" | "the" | "a" | "as")
+                && matches!(next, "flew" | "landed" | "took" | "sat" | "checked")
+        }
+        "Perplexity" => {
+            let brand_next = matches!(next, "pro" | "search" | "ai" | "app" | "api");
+            !brand_next
+                && matches!(
+                    prev,
+                    "utter" | "complete" | "total" | "sheer" | "growing" | "my" | "their" | "his" | "her"
+                )
+        }
+        _ => false,
+    }
+}
+
 fn build_exact_vocab_pattern(term: &str) -> String {
     let pieces: Vec<String> = term.split_whitespace().map(regex::escape).collect();
     format!("(?i){}", pieces.join(r"[ \t]+"))
@@ -950,6 +1139,7 @@ pub(crate) fn apply_vocab_postpass_with_exclusions(
                 if !has_whole_word_boundaries(text, s, e)
                     || overlaps(&backtick_ranges, s, e)
                     || overlaps(&email_ranges, s, e)
+                    || is_common_english_homograph_usage(text, s, e, term)
                 {
                     continue;
                 }
@@ -9875,6 +10065,62 @@ mod tests {
                 has_possible_period_pause(pause_split),
                 "expected has_possible_period_pause to flag conjunction split: {pause_split}"
             );
+        }
+    }
+
+    #[test]
+    fn d03_developer_tools_benchmark_preserves_ordinary_english_controls() {
+        let vocab = "GitHub, GitLab, TypeScript, JavaScript, PostgreSQL, Kubernetes, Docker, SQLite, FastAPI, VS Code, Slack, Whisper, Outlook, Copilot, Perplexity";
+
+        // Ordinary English controls (including curly apostrophe) must NOT be falsely capitalized.
+        for control in [
+            "the docker unloaded the ship.",
+            "cut me some slack today.",
+            "she spoke in a quiet whisper.",
+            "don’t whisper to me.",
+            "the outlook for tomorrow is sunny.",
+        ] {
+            let (out, count) = apply_vocab_postpass_with_exclusions(control, vocab, &[]);
+            assert_eq!(
+                out, control,
+                "ordinary English control must not be falsely capitalized: got '{out}' (count={count})"
+            );
+        }
+
+        // Technical / workplace utterances (including cross-sentence & tech verb patterns) MUST capitalize properly.
+        let tech_cases = [
+            (
+                "deploy the service with docker and kubernetes on github.",
+                "deploy the service with Docker and Kubernetes on GitHub.",
+            ),
+            (
+                "build the docker image in vs code using typescript and sqlite.",
+                "build the Docker image in VS Code using TypeScript and SQLite.",
+            ),
+            (
+                "send the note on slack and check my outlook calendar.",
+                "send the note on Slack and check my Outlook calendar.",
+            ),
+            (
+                "transcribe audio locally with whisper and fastapi on postgresql.",
+                "transcribe audio locally with Whisper and FastAPI on PostgreSQL.",
+            ),
+            (
+                "I checked that. docker is running.",
+                "I checked that. Docker is running.",
+            ),
+            (
+                "search in perplexity and use whisper to transcribe in local mode.",
+                "search in Perplexity and use Whisper to transcribe in local mode.",
+            ),
+            (
+                "run whisper in local mode.",
+                "run Whisper in local mode.",
+            ),
+        ];
+        for (input, expected) in tech_cases {
+            let (out, _) = apply_vocab_postpass_with_exclusions(input, vocab, &[]);
+            assert_eq!(out, expected, "technical utterance capitalization mismatch");
         }
     }
 }

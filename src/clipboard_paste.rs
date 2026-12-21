@@ -2956,13 +2956,28 @@ fn extract_relevant_edit_window_with(
 /// that probes the focused UIA element at `t + 6s` and `t + 12s`, aborts immediately if focus,
 /// process, password state, or `RuntimeId` changes, and invokes `on_candidates` with any
 /// `dictionary::extract_edit_candidates` matches.
+pub(crate) fn invalidate_autolearn_observers() -> u64 {
+    OBSERVER_GEN
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1)
+}
+
+#[cfg(test)]
+pub(crate) fn current_autolearn_observer_gen() -> u64 {
+    OBSERVER_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn autolearn_observer_gen_is_current(gen: u64) -> bool {
+    OBSERVER_GEN.load(std::sync::atomic::Ordering::Acquire) == gen
+}
+
 pub fn spawn_post_paste_edit_observer<F>(
     target: Target,
     pasted_text: String,
     existing_entries: Vec<crate::dictionary::DictionaryEntry>,
     on_candidates: F,
 ) where
-    F: FnOnce(Vec<(String, String)>) + Send + 'static,
+    F: FnOnce(u64, Vec<(String, String)>) + Send + 'static,
 {
     use std::sync::atomic::Ordering;
 
@@ -3031,14 +3046,14 @@ pub fn spawn_post_paste_edit_observer<F>(
 
             if !wait_until(start + Duration::from_secs(12)) {
                 if OBSERVER_GEN.load(Ordering::Acquire) == my_gen && !cands_6s.is_empty() {
-                    on_candidates(cands_6s);
+                    on_candidates(my_gen, cands_6s);
                 }
                 return;
             }
             let cands_12s = match read_focused_uia_probe(target, &initial_runtime_id) {
                 UiaProbeResult::Abort => {
                     if OBSERVER_GEN.load(Ordering::Acquire) == my_gen && !cands_6s.is_empty() {
-                        on_candidates(cands_6s);
+                        on_candidates(my_gen, cands_6s);
                     }
                     return;
                 }
@@ -3061,8 +3076,8 @@ pub fn spawn_post_paste_edit_observer<F>(
             } else {
                 cands_6s
             };
-            if !best.is_empty() {
-                on_candidates(best);
+            if OBSERVER_GEN.load(Ordering::Acquire) == my_gen && !best.is_empty() {
+                on_candidates(my_gen, best);
             }
         });
 }
@@ -4018,7 +4033,7 @@ mod tests {
         // Guardrails: own PID and empty text never spawn an observer or invoke callback.
         let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&called);
-        spawn_post_paste_edit_observer(Target::our_fixture(), "hello".into(), Vec::new(), move |_| {
+        spawn_post_paste_edit_observer(Target::our_fixture(), "hello".into(), Vec::new(), move |_, _| {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
