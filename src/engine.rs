@@ -9,6 +9,7 @@ use crate::style_profile::StyleLevel;
 use crate::transforms::{TransformRecipe, TransformResult, TransformTier};
 use crate::winput::Target;
 use crate::ui_wake::UiWake;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -2677,6 +2678,10 @@ fn live_preview(
             if snapshot.gen != gen || !alive(&core) {
                 return;
             }
+            // Reusing a preview must not move the end of the audio it heard.
+            if snapshot.prepared_for(&audio, silence_rms).is_some() {
+                continue;
+            }
             if !snapshot.failed && quiet_finish(&audio, n, silence_rms)
                 && speech::peak_window_rms(&audio) >= silence_rms
             {
@@ -2684,7 +2689,7 @@ fn live_preview(
                 if let Ok(transcript) = resolve_incremental_transcript(
                     &audio, &snapshot, gen, &vocab, &snapshot.speech_language, silence_rms,
                     true, |chunk| {
-                        let text = eng.transcribe(smart_audio(chunk), &vocab)?;
+                        let text = eng.transcribe(&smart_audio(chunk), &vocab)?;
                         if !text.is_empty() && chunk.len() <= speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES {
                             last_decode = Some(SmartDecode::new(chunk, &text));
                         }
@@ -2729,7 +2734,8 @@ fn live_preview(
             let piece = &uncommitted[local_off..local_off + rel_cut];
             let mut piece_text = String::new();
             if tail_has_speech(piece, silence_rms, smart) {
-                match eng.transcribe(if smart_dll { smart_audio(piece) } else { piece }, &vocab) {
+                let input = if smart_dll { smart_audio(piece) } else { Cow::Borrowed(piece) };
+                match eng.transcribe(&input, &vocab) {
                     Ok(t) => match preview_piece_text(&t, smart_dll) {
                         Some(text) => piece_text = text,
                         None => failed = true,
@@ -2749,7 +2755,7 @@ fn live_preview(
             {
                 // One shifted decode can confirm a missing period. Never replace words.
                 let mut shifted = vec![0.; PREVIEW_WIN];
-                shifted.extend_from_slice(smart_audio(piece));
+                shifted.extend_from_slice(&smart_audio(piece));
                 if let Ok(check) = eng.transcribe(&shifted, &vocab) {
                     inferred_period = confirm_preview_period(&mut piece_text, &check);
                 }
@@ -2781,7 +2787,8 @@ fn live_preview(
         let remaining = &uncommitted[local_off..];
         if speculative_tail && !failed && remaining.len() > SR / 2 && alive(&core) {
             if tail_has_speech(remaining, silence_rms, smart) {
-                match eng.transcribe(if smart_dll { smart_audio(remaining) } else { remaining }, &vocab) {
+                let input = if smart_dll { smart_audio(remaining) } else { Cow::Borrowed(remaining) };
+                match eng.transcribe(&input, &vocab) {
                     Ok(t) => tail_text = t.trim().to_string(),
                     Err(_) => failed = true,
                 }
@@ -6424,7 +6431,8 @@ fn finished_request_or_reference(text: &str, vocab: &str) -> bool {
         return false;
     }
     let request = if text.ends_with('?') {
-        ["Can you ", "Can we ", "Can someone ", "Could you ", "Would you ", "What does ", "Where is "]
+        ["Can you ", "Can we ", "Can someone ", "Could you ", "Would you ", "What does ", "Where is ",
+         "Did you ", "Do we ", "What time ", "When did ", "Which "]
             .iter().any(|prefix| text.starts_with(prefix))
     } else {
         text.starts_with("Please ") || text.starts_with("Explain ") || text.starts_with("Do not ")
@@ -8312,12 +8320,23 @@ struct SmartPause {
     stop_hint: Option<Instant>,
 }
 
-fn smart_audio(audio: &[f32]) -> &[f32] {
+fn smart_audio(audio: &[f32]) -> Cow<'_, [f32]> {
     // Device gates can supply seconds of exact zeros before the first word.
     // Keep 200 ms of lead-in, never trim background noise or the ending.
     let zeros = audio.iter().take_while(|&&v| v == 0.0).count();
     let skip = zeros.saturating_sub(2 * PREVIEW_WIN) / PREVIEW_WIN * PREVIEW_WIN;
-    &audio[skip..]
+    let speech = &audio[skip..];
+    // Tiny tails can stall the first GPU call of that size and lose a final
+    // word. Supply a full second immediately, without waiting on the mic.
+    if !speech.is_empty() && speech.len() < speech::SAMPLE_RATE {
+        let mut padded = vec![0.; speech::SAMPLE_RATE];
+        padded[..speech.len()].copy_from_slice(speech);
+        // Padding must not push a quiet word below the DLL's silence gate.
+        if speech::rms(&padded) >= 1e-4 {
+            return Cow::Owned(padded);
+        }
+    }
+    Cow::Borrowed(speech)
 }
 
 // Another preview can move the commit boundary while the bounded
@@ -8408,6 +8427,14 @@ struct PreparedSpeech {
     end: usize,
     committed: usize,
     transcript: IncrementalTranscript,
+}
+
+impl LiveCache {
+    fn prepared_for(&self, samples: &[f32], threshold: f32) -> Option<&PreparedSpeech> {
+        self.prepared.as_ref().filter(|ready| {
+            ready.committed == self.committed_upto && quiet_finish(samples, ready.end, threshold)
+        })
+    }
 }
 
 // Require a quiet seam and check 10 ms frames after it. Averaging over 100 ms
@@ -8561,6 +8588,49 @@ fn short_pause_context(
     Some(context.to_owned())
 }
 
+// A short preview can end too early for the recognizer to resolve the last
+// punctuation. Only confirm at Stop, with the same words and no spoken edits.
+fn confirm_short_ending(
+    raw: &str, samples: &[f32], transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
+) -> Option<String> {
+    if raw.len() > 160 || raw.contains(['!', '\n']) || raw.ends_with('?')
+        || crate::formatting::apply_spoken_commands(raw).1
+    {
+        return None;
+    }
+    let lead = raw.split_whitespace().next()?.to_ascii_lowercase();
+    let (body, mark, moving) = if let Some((left, word)) = raw.split_once("? ") {
+        // Move an existing mark only after an unfinished question like
+        // "Which file did you? Send." Leave two complete thoughts alone.
+        let word = word.strip_suffix('.').unwrap_or(word);
+        if !matches!(lead.as_str(), "which" | "what" | "when" | "where" | "why" | "how")
+            || !left.split_whitespace().rev().nth(1).is_some_and(|v| matches!(v, "did" | "do" | "does"))
+            || !matches!(left.split_whitespace().last()?, "you" | "we" | "they" | "he" | "she" | "I")
+            || word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        (format!("{left} {}", word.to_ascii_lowercase()), '?', true)
+    } else if let Some((left, word)) = raw.split_once(". ") {
+        if !left.starts_with("Please ") || !word.eq_ignore_ascii_case("now") {
+            return None;
+        }
+        (format!("{left} now"), '.', false)
+    } else if raw.ends_with(char::is_alphabetic) && !raw.contains(['.', '?'])
+        && (crate::formatting::may_start_question(&lead) || matches!(lead.as_str(), "when" | "which" | "whose" | "whom"))
+    {
+        (raw.to_owned(), '?', false)
+    } else {
+        return None;
+    };
+    // Align short microphone buffers to preview frames without cutting speech.
+    let mut audio = samples.to_vec();
+    audio.resize(samples.len().next_multiple_of(PREVIEW_WIN), 0.);
+    let check = transcribe(&audio).ok()?;
+    let expected = format!("{body}{mark}");
+    (check.trim() == expected || (moving && check.trim() == body)).then_some(expected)
+}
+
 fn resolve_incremental_transcript(
     samples: &[f32],
     cache: &LiveCache,
@@ -8580,12 +8650,21 @@ fn resolve_incremental_transcript(
         && cache.committed_upto <= samples.len();
 
     if can_reuse && cache.smart {
-        if let Some(ready) = &cache.prepared {
-            if ready.committed == cache.committed_upto
-                && quiet_finish(samples, ready.end, silence_rms)
+        if let Some(ready) = cache.prepared_for(samples, silence_rms) {
+            let mut result = ready.transcript.clone();
+            if cache.sealed && speech_language == "en"
+                && samples.len() <= 6 * speech::SAMPLE_RATE
+                && samples.len() - ready.end >= PREVIEW_WIN
             {
-                return Ok(ready.transcript.clone());
+                if let Some(text) = confirm_short_ending(&result.raw, samples, &mut transcribe) {
+                    result.repaired_question_pause = text.ends_with('?');
+                    result.tail_raw.clone_from(&text);
+                    result.raw = text;
+                    result.committed_count = 0;
+                    result.preclean_eligible = false;
+                }
             }
+            return Ok(result);
         }
     }
 
@@ -9753,7 +9832,7 @@ fn process_dictation_into_delivery(
             can_reuse_engine,
             |slice| match g.as_mut() {
                 Some(e @ Speech::Dll(_)) if cache_snapshot.gen == gen && cache_snapshot.smart => {
-                    e.transcribe(smart_audio(slice), &effective_vocab)
+                    e.transcribe(&smart_audio(slice), &effective_vocab)
                 }
                 Some(e) => e.transcribe(slice, &effective_vocab),
                 None => Err("the speech engine isn't loaded".into()),
@@ -11404,6 +11483,19 @@ mod offline_flow {
     }
 
     #[test]
+    fn smart_short_audio_keeps_all_speech_and_pads_only_the_end() {
+        let sr = speech::SAMPLE_RATE;
+        for len in [6080, 6400, 6720, sr - 1, sr, sr + 1] {
+            let mut audio = vec![0.02; len];
+            audio[len - 1] = -0.1;
+            let input = smart_audio(&audio);
+            assert_eq!(input.len(), len.max(sr));
+            assert_eq!(&input[..len], &audio[..]);
+            assert!(input[len..].iter().all(|s| *s == 0.0));
+        }
+    }
+
+    #[test]
     fn smart_preview_retries_speech_when_the_decoder_returns_blank() {
         assert_eq!(preview_piece_text("  ", true), None);
         assert_eq!(preview_piece_text(" yes ", true).as_deref(), Some("yes"));
@@ -11533,6 +11625,135 @@ mod offline_flow {
         assert_eq!(read(&cache, &audio), "fresh");
         audio.extend(vec![0.15; 1600]);
         assert_eq!(read(&cache, &audio), "fresh");
+    }
+
+    #[test]
+    fn smart_finish_confirms_only_the_punctuation_of_a_cached_question() {
+        let raw = "Did the new intern delete that";
+        let mut audio = vec![0.1; 53_000];
+        audio[38_080..].fill(0.0);
+        let mut cache = LiveCache {
+            gen: 8, smart: true, sealed: true, prepared: Some(PreparedSpeech {
+                end: 39_680, committed: 0,
+                transcript: IncrementalTranscript {
+                    raw: raw.into(), tail_raw: raw.into(), committed_count: 0,
+                    preclean_eligible: true, repaired_question_pause: false,
+                },
+            }),
+            ..LiveCache::default()
+        };
+        for answer in [Some("Did the new intern delete that?"), Some("Did the new intern delete that."),
+            Some("Did the new intern delete this?"), Some("Did the new intern delete that? No."), None]
+        {
+            let mut calls = 0;
+            let result = resolve_incremental_transcript(&audio, &cache, 8, "", "en", 0.004, true, |chunk| {
+                calls += 1;
+                assert_eq!(&chunk[..audio.len()], audio.as_slice());
+                assert!(chunk[audio.len()..].iter().all(|s| *s == 0.));
+                answer.map(str::to_owned).ok_or_else(|| "unavailable".into())
+            }).unwrap();
+            assert_eq!(calls, 1);
+            if answer == Some("Did the new intern delete that?") {
+                assert_eq!(result.raw, format!("{raw}?"));
+                assert_eq!(result.tail_raw, result.raw);
+                assert!(result.repaired_question_pause && !result.preclean_eligible);
+                assert!(matches!(smart_plain_outcome(&result.raw), PipelineOutcome::Deliver { cleaned, .. } if cleaned.is_empty()));
+            } else {
+                assert_eq!(result.raw, raw);
+                assert!(!result.repaired_question_pause);
+            }
+        }
+        for text in ["Did the new intern delete that?", "We reviewed the plan", "What a nice day!",
+            "Did he say 3.14", "Did Sam send that? I think so"]
+        {
+            cache.prepared.as_mut().unwrap().transcript.raw = text.into();
+            let result = resolve_incremental_transcript(&audio, &cache, 8, "", "en", 0.004, true,
+                |_| panic!("unnecessary recheck for {text}")).unwrap();
+            assert_eq!(result.raw, text);
+        }
+        cache.prepared.as_mut().unwrap().transcript.raw = raw.into();
+        cache.sealed = false;
+        resolve_incremental_transcript(&audio, &cache, 8, "", "en", 0.004, true,
+            |_| panic!("live preview should not recheck")).unwrap();
+        cache.sealed = true;
+        for data in [&audio[..39_680], &vec![0.0; 10 * speech::SAMPLE_RATE][..]] {
+            let result = resolve_incremental_transcript(data, &cache, 8, "", "en", 0.004, true,
+                |_| panic!("no new evidence or too long")).unwrap();
+            assert_eq!(result.raw, raw);
+        }
+    }
+
+    #[test]
+    fn question_check_aligns_frames_and_skips_spoken_commands() {
+        let mut audio = vec![0.1; 52_480];
+        audio[38_080..].fill(0.);
+        for text in ["Did the new intern delete that", "When did the meeting start", "Which file did you send",
+                     "Can we start new paragraph", "Can we add new line", "Can you send it scratch that"] {
+            let cache = LiveCache {
+                gen: 8, smart: true, sealed: true, prepared: Some(PreparedSpeech {
+                    end: 39_680, committed: 0,
+                    transcript: IncrementalTranscript {
+                        raw: text.into(), tail_raw: text.into(), committed_count: 0,
+                        preclean_eligible: true, repaired_question_pause: false,
+                    },
+                }),
+                ..LiveCache::default()
+            };
+            let command = text.starts_with("Can ");
+            let result = resolve_incremental_transcript(&audio, &cache, 8, "", "en", 0.004, true, |chunk| {
+                assert!(!command, "must preserve spoken formatting");
+                assert_eq!(chunk.len(), 52_800);
+                assert_eq!(&chunk[..audio.len()], audio.as_slice());
+                assert!(chunk[audio.len()..].iter().all(|s| *s == 0.));
+                Ok(format!("{text}?"))
+            }).unwrap();
+            assert_eq!(result.raw, if command { text.to_owned() } else { format!("{text}?") });
+        }
+    }
+
+    #[test]
+    fn cached_question_only_moves_a_mark_across_a_confirmed_short_continuation() {
+        let mut audio = vec![0.1; 48_000];
+        audio[36_000..].fill(0.0);
+        for (text, confirmation, expected) in [
+            ("Which file did you? Send.", "Which file did you send?", "Which file did you send?"),
+            ("Which file did you? Send.", "Which file did you send", "Which file did you send?"),
+            ("Which file did you? Send.", "Which file did you lend?", "Which file did you? Send."),
+            ("Which file did you? Send.", "Which file did you? Send.", "Which file did you? Send."),
+            ("Did you sign? Wait.", "Did you sign wait?", "Did you sign? Wait."),
+            ("Did you finish? Next.", "Did you finish next?", "Did you finish? Next."),
+            ("Where are you? Stop.", "Where are you stop?", "Where are you? Stop."),
+            ("Please send the file. Now", "Please send the file now.", "Please send the file now."),
+            ("Please send the file. Now", "Please send the file later.", "Please send the file. Now"),
+            ("Please send the file. Now", "Please send the file. Now.", "Please send the file. Now"),
+        ] {
+            let cache = LiveCache {
+                gen: 8, smart: true, sealed: true, prepared: Some(PreparedSpeech {
+                    end: 39_680, committed: 0,
+                    transcript: IncrementalTranscript {
+                        raw: text.into(), tail_raw: text.into(), committed_count: 0,
+                        preclean_eligible: true, repaired_question_pause: false,
+                    },
+                }),
+                ..LiveCache::default()
+            };
+            let result = resolve_incremental_transcript(&audio, &cache, 8, "", "en", 0.004, true,
+                |_| Ok(confirmation.into())).unwrap();
+            assert_eq!(result.raw, expected);
+        }
+    }
+
+    #[test]
+    fn clean_short_questions_with_an_existing_mark_keep_their_words() {
+        for text in ["Did you send the report?", "Did you finish the report?", "When did the meeting start?",
+                     "What time does the store close?", "Do we need another copy?", "Which file did you send?"] {
+            assert!(finished_request_or_reference(text, ""), "{text}");
+        }
+        for text in ["Did you send the report", "Did you you send the report?", "Did you mean Monday or Tuesday?",
+                     "When did the meeting start? Never mind.", "What time um is it?", "Did you start new paragraph?"] {
+            assert!(!finished_request_or_reference(text, ""), "{text}");
+        }
+        assert!(!finished_request_or_reference("Did you send the report?", "report"));
     }
 
     #[test]
