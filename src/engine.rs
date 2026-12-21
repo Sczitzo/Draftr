@@ -6537,7 +6537,7 @@ fn complete_request(text: &str) -> bool {
         .or_else(|| text.strip_prefix("Do not "));
     let imperative = if let Some(request) = request {
         if (text.starts_with("Do not ") || text.starts_with("Please do not "))
-            && (request.split_whitespace().any(may_start_question)
+            && (request.split_whitespace().any(crate::formatting::may_start_question)
             || matches!(request.split_whitespace().last(), Some("I" | "you" | "we" | "they" | "he" | "she")))
         {
             return false;
@@ -6553,12 +6553,6 @@ fn complete_request(text: &str) -> bool {
     ))
 }
 
-fn may_start_question(word: &str) -> bool {
-    matches!(word, "can" | "could" | "should" | "would" | "will" | "is" | "are" | "does" | "did"
-        | "do" | "have" | "has" | "had" | "was" | "were" | "may" | "might" | "shall"
-        | "what" | "where" | "why" | "how" | "who")
-}
-
 // Only the final period can change in a verified prose tail. Leave ambiguous
 // breaks, corrections and incomplete clauses to the normal cleanup path.
 fn finish_prose_request(tail: &str, vocab: &str) -> Option<String> {
@@ -6571,7 +6565,7 @@ fn finish_prose_request(tail: &str, vocab: &str) -> Option<String> {
     for word in words.split(' ') {
         if !word.bytes().all(|b| b.is_ascii_lowercase())
             || crate::formatting::is_tighten_filler(word)
-            || may_start_question(word)
+            || crate::formatting::may_start_question(word)
             || matches!(word, "sorry" | "wait" | "instead" | "maybe" | "no" | "or" | "but"
                 | "please" | "remember")
             || (seen.contains(&word) && !matches!(word, "a" | "the"))
@@ -17711,6 +17705,32 @@ mod tests {
                 |chunk| Ok(if chunk.len() == sr { fresh } else { context }.into())).unwrap();
             assert_eq!(result.raw, format!("{first} {fresh}"));
         }
+    }
+
+    #[test]
+    fn missing_question_mark_must_not_discard_a_spoken_question() {
+        for raw in [
+            "Did the new intern delete that",
+            "Did the new intern. Delete that.",
+            "Did the new intern? Delete that.",
+            "Can Sam delete that.",
+            "When did Sam delete that",
+            "Which assistant did you see delete that",
+            "Will the new intern delete that",
+            "May Sam delete that",
+            "Keep this. Why did Sam delete that",
+        ] {
+            let clean = crate::formatting::prepare_dictation(raw, "");
+            assert_eq!(clean.corrected, raw, "{raw}");
+            assert!(matches!(smart_plain_outcome(raw), PipelineOutcome::Deliver { cleaned, .. }
+                if cleaned.is_empty()), "{raw}");
+        }
+        assert!(matches!(smart_plain_outcome("Did Bob sign? Scratch that."), PipelineOutcome::Discarded));
+        for cancelled in ["Will called yesterday. Delete that.", "May paid me. Delete that."] {
+            assert!(matches!(smart_plain_outcome(cancelled), PipelineOutcome::Discarded), "{cancelled}");
+        }
+        assert!(matches!(smart_plain_outcome("Did Bob sign? Send it. Delete that."),
+            PipelineOutcome::Deliver { cleaned, .. } if cleaned == "Did Bob sign?"));
     }
 
     #[test]

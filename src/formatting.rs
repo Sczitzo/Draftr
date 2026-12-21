@@ -217,6 +217,12 @@ fn question_mark_anchors(text: &str) -> Vec<(String, usize)> {
     questions
 }
 
+pub(crate) fn may_start_question(word: &str) -> bool {
+    matches!(word, "can" | "could" | "should" | "would" | "will" | "is" | "are" | "does" | "did"
+        | "do" | "have" | "has" | "had" | "was" | "were" | "may" | "might" | "shall"
+        | "what" | "where" | "why" | "how" | "who")
+}
+
 // Avoid a second listen for ordinary unpunctuated speech. A direct question
 // followed by a new subject is a candidate, never evidence by itself.
 pub(crate) fn possible_missing_question(left: &str, next: &str) -> bool {
@@ -7087,6 +7093,26 @@ fn try_apply_one_scratch_command(text: &str) -> Option<String> {
             // A pause in a negative request can sound like a full stop.
             // Preserve explicit “Scratch that” after a completed sentence.
             let before = text[..sep.start()].trim_end();
+            // The same question may be decoded with a missing or misplaced "?".
+            // An ambiguous final "delete that" must not erase the question.
+            if at_end {
+                let start = find_sentence_start(before, before.len());
+                let mut clause = before[start..].split_whitespace();
+                let lead = clause.next().unwrap_or_default().to_ascii_lowercase();
+                if let Some(subject) = clause.next() {
+                    let question = match lead.as_str() {
+                        "when" | "which" | "whose" | "whom" => true,
+                        // Will and May can be names in a completed statement.
+                        "will" | "may" if has_period_sep => subject.starts_with(char::is_uppercase)
+                            || matches!(subject, "you" | "he" | "she" | "it" | "they" | "we"
+                                | "the" | "a" | "an" | "my" | "your" | "our" | "their" | "someone" | "anyone"),
+                        _ => may_start_question(&lead),
+                    };
+                    if question {
+                        continue;
+                    }
+                }
+            }
             if after.as_str().contains('?') || prev_word_in_clause(before).is_some_and(|word| {
                 matches!(word.as_str(), "not" | "never" | "cannot") || word.ends_with("n't")
             }) {
