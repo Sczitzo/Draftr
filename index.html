@@ -19,7 +19,7 @@
   <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="Draftr v1.27.0 offline voice dictation, Prompt Lab, and bot-free meeting notes for Windows">
+  <meta property="og:image:alt" content="Draftr v1.27.0 offline voice dictation, Prompt Lab, and bot-free meeting notes for Windows and Mac">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Draftr: Offline Voice Dictation and Meeting Memory for Windows &amp; Mac">
@@ -699,14 +699,14 @@
               </tr>
               <tr>
                 <td><strong>Desktop runtime</strong></td>
-                <td>100% Pure Rust (<code>eframe</code> + Win32 / AppKit-Metal; 28.2 MB Windows exe, 14.7 MB macOS DMG)</td>
+                <td>100% Pure Rust (<code>eframe</code> + Win32 / AppKit-Metal; 28.9 MB Windows exe, 14.7 MB macOS DMG)</td>
                 <td>Tauri v2, Rust, and React</td>
                 <td>Electron, React, and TypeScript</td>
                 <td>Native Windows tray utility</td>
               </tr>
               <tr>
                 <td><strong>Offline speech</strong></td>
-                <td>Bundled Parakeet 0.6B CPU on Windows (820 MB extracted) plus Metal/CPU Whisper (99+ langs) and Apple SpeechAnalyzer (macOS 26+)</td>
+                <td>Bundled Parakeet 0.6B CPU on Windows (821 MB extracted) plus Metal/CPU Whisper (99+ langs) and Apple SpeechAnalyzer (macOS 26+)</td>
                 <td>Local Parakeet and Whisper (downloaded on setup)</td>
                 <td>Local Whisper and Parakeet plus Cloud BYOK</td>
                 <td>Local Whisper (~150 MB) plus Deepgram / OpenAI BYOK</td>
@@ -845,7 +845,7 @@
           <div class="spec-row">
             <dt>Windows download and SmartScreen</dt>
             <dd>
-              <p><strong>Current release:</strong> <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0">Draftr v1.27.0 for Windows x64</a>. The ZIP is <strong>730 MB</strong> (allow <strong>2 GB free</strong> to download and extract all <strong>25 files</strong> / <strong>820 MB</strong> extracted: <strong>731.4 MB</strong> English speech model, <strong>28.2 MB</strong> <code>Draftr.exe</code>, <strong>3.8 MB</strong> <code>draftr-cli.exe</code>, and <strong>56.8 MB</strong> supporting files). Normal in-app updates download only ~32.1 MB and reuse your local speech model.</p>
+              <p><strong>Current release:</strong> <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0">Draftr v1.27.0 for Windows x64</a>. The ZIP is <strong>730 MB</strong> (allow <strong>2 GB free</strong> to download and extract all <strong>25 files</strong> / <strong>821 MB</strong> extracted: <strong>731.4 MB</strong> English speech model, <strong>28.9 MB</strong> <code>Draftr.exe</code>, <strong>3.9 MB</strong> <code>draftr-cli.exe</code>, and <strong>56.7 MB</strong> supporting files). Normal in-app updates download only ~32.8 MB and reuse your local speech model.</p>
               <p>If Windows reports a missing MSVCP140 or VCRUNTIME140 file, install <a href="https://aka.ms/vc14/vc_redist.x64.exe">Microsoft’s Visual C++ x64 runtime</a> and reopen Draftr.</p>
               <p><strong>Windows SmartScreen:</strong> <code>Draftr.exe</code> is not code-signed, so Windows SmartScreen will warn you (<em>“Windows protected your PC”</em>) on first launch. Compare the ZIP’s <code>SHA-256</code> hash against the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0">v1.27.0 release page</a> first, then click <strong>More info</strong> and <strong>Run anyway</strong>. Normal in-app updates verify <code>SHA-256</code> and <code>Ed25519</code> signatures automatically.</p>
               <div class="hero-actions">
