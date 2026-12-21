@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 /// Maximum number of saved meeting notes retained locally in `meetings.json`.
 pub const MAX_MEETINGS: usize = 500;
 /// Filename for incremental crash-recovery meeting transcripts in `data_dir()`.
-const DRAFT_FILENAME: &str = "meeting-draft.json";
+pub(crate) const DRAFT_FILENAME: &str = "meeting-draft.json";
 
 /// 160 ms pause window at 16 kHz used to find safe word-boundary chunk cuts.
 const PAUSE_WIN_16K: usize = 2_560;
@@ -308,6 +308,8 @@ pub fn reconcile_completed_action_items(
 #[serde(default)]
 #[allow(dead_code)]
 pub struct MeetingDraft {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub my_notes: String,
     pub id: u64,
     pub ts: String,
     pub loopback_used: bool,
@@ -338,14 +340,40 @@ pub fn clear_draft() {
 
 #[allow(dead_code)]
 pub fn save_draft_at(path: &Path, draft: &MeetingDraft) -> std::io::Result<()> {
+    save_matching_draft_at(path, draft, draft.id)
+}
+
+/// A failed read is not permission to replace another recording's only copy.
+/// Caller holds Core::draft_io. The final note may have been assigned a new
+/// ID if the original ID was claimed by an import during recording.
+pub(crate) fn save_matching_draft_at(
+    path: &Path,
+    draft: &MeetingDraft,
+    expected_id: u64,
+) -> std::io::Result<()> {
+    if load_draft_strict_at(path)?.is_some_and(|old| old.id != expected_id) {
+        return Err(std::io::Error::other("Another meeting draft is pending"));
+    }
     let json = serde_json::to_vec_pretty(draft)?;
     storage::atomic_write(path, &json)
 }
 
 #[allow(dead_code)]
 pub fn load_draft_at(path: &Path) -> Option<MeetingDraft> {
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    load_draft_strict_at(path).ok().flatten()
+}
+
+pub(crate) fn load_draft_strict_at(path: &Path) -> std::io::Result<Option<MeetingDraft>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let draft: MeetingDraft = serde_json::from_slice(&bytes)?;
+    if draft.id == 0 && draft.parts.is_empty() && draft.segments.is_empty() && draft.my_notes.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid meeting draft"));
+    }
+    Ok(Some(draft))
 }
 
 #[allow(dead_code)]
@@ -401,9 +429,6 @@ where
 pub fn load_meetings_from_strict(path: &Path) -> Result<Vec<MeetingNote>, String> {
     match std::fs::read_to_string(path) {
         Ok(raw) => {
-            if raw.trim().is_empty() {
-                return Ok(Vec::new());
-            }
             let mut notes: Vec<MeetingNote> = serde_json::from_str(&raw)
                 .map_err(|e| format!("meetings.json is invalid JSON: {e}"))?;
             notes.truncate(MAX_MEETINGS);
@@ -2019,6 +2044,7 @@ mod tests {
         assert!(load_draft_at(&draft_path).is_none());
 
         let draft1 = MeetingDraft {
+            my_notes: "Preserve me".into(),
             id: 42,
             ts: "2026-11-25 16:00".into(),
             loopback_used: true,

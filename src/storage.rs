@@ -1654,13 +1654,21 @@ impl HistoryEntry {
 }
 
 pub(crate) fn load_history_from(dir: &Path) -> Vec<HistoryEntry> {
-    let mut rows = read_history_rows(&dir.join("history.1.jsonl"));
-    rows.extend(read_history_rows(&dir.join("history.jsonl")));
-    rows
+    let active = dir.join("history.jsonl");
+    let archive = std::fs::read(dir.join("history.1.jsonl")).unwrap_or_default();
+    let current = std::fs::read(&active).unwrap_or_default();
+    // Read-only clients must see one logical history even if the live file
+    // is still locked against replacement. Never infer overlap from row text.
+    let skip = pending_history_rotation(&active).ok().flatten()
+        .and_then(|r| r.committed_prefix(&archive, &current))
+        .unwrap_or(0);
+    parse_history_rows(&archive).chain(parse_history_rows(&current[skip..])).collect()
 }
 
 pub fn load_history() -> Vec<HistoryEntry> {
     flush_history_updates();
+    // CLI/MCP already hold this lock when calling load_history_from directly.
+    let _lock = DataWriteLock::acquire().ok();
     load_history_from(&data_dir())
 }
 
@@ -1700,11 +1708,13 @@ pub fn record_api_attempt() -> std::io::Result<()> {
     record_api_attempt_at(&data_dir().join("api-attempts.txt"), month)
 }
 
+fn parse_history_rows(bytes: &[u8]) -> impl Iterator<Item = HistoryEntry> + '_ {
+    bytes.split(|byte| *byte == b'\n').filter_map(|row| serde_json::from_slice(row).ok())
+}
+
+#[cfg(test)]
 fn read_history_rows(path: &Path) -> Vec<HistoryEntry> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    bytes.split(|byte| *byte == b'\n').filter_map(|row| serde_json::from_slice(row).ok()).collect()
+    parse_history_rows(&std::fs::read(path).unwrap_or_default()).collect()
 }
 
 /// Vocabulary words already listed (split on commas, new lines, and semicolons).
@@ -1943,6 +1953,7 @@ pub fn update_latest_history_outcome_async(entry: HistoryEntry, outcome: String)
 fn replace_history_outcome(path: &Path, entry: &HistoryEntry, outcome: &str) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Read};
     const REWRITE_LIMIT: u64 = 8 * 1024 * 1024;
+    finish_history_rotation(path)?;
     let mut history = Vec::new();
     std::fs::File::open(path)?.take(REWRITE_LIMIT + 1).read_to_end(&mut history)?;
     let mut original = serde_json::to_vec(entry)?;
@@ -1975,11 +1986,72 @@ fn trim_jsonl_tail(bytes: &[u8], max_len: usize) -> &[u8] {
     &bytes[tail_start..]
 }
 
+pub(crate) const HISTORY_ROTATION_FILE: &str = "history.rotation.json";
+
+// Only fingerprints and the split offset go into the intent file. The two
+// JSONL files remain ordinary, independently readable legacy history files.
+#[derive(Serialize, Deserialize)]
+struct HistoryRotation {
+    prefix_len: usize,
+    original: [u8; 32],
+    next_archive: [u8; 32],
+}
+
+impl HistoryRotation {
+    fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+        use ring::digest::{digest, SHA256};
+        digest(&SHA256, bytes).as_ref().try_into().expect("SHA-256 length")
+    }
+
+    fn committed_prefix(&self, archive: &[u8], current: &[u8]) -> Option<usize> {
+        let prefix = current.get(..self.prefix_len)?;
+        (prefix.ends_with(b"\n")
+            && !archive.is_empty()
+            && (archive.ends_with(prefix) || prefix.ends_with(archive))
+            && Self::fingerprint(current) == self.original
+            && Self::fingerprint(archive) == self.next_archive)
+            .then_some(self.prefix_len)
+    }
+}
+
+fn pending_history_rotation(path: &Path) -> std::io::Result<Option<HistoryRotation>> {
+    match std::fs::read(path.with_file_name(HISTORY_ROTATION_FILE)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_history_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    }
+}
+
+// Called under DataWriteLock before any append or outcome rewrite. There is
+// only one state requiring a repair: archive replaced, current still original.
+// Before the first rename or after the second, no history bytes need changing.
+fn finish_history_rotation(path: &Path) -> std::io::Result<bool> {
+    let Some(rotation) = pending_history_rotation(path)? else { return Ok(false) };
+    let archive = read_history_bytes(&path.with_extension("1.jsonl"))?;
+    let current = read_history_bytes(path)?;
+    let skip = rotation.committed_prefix(&archive, &current);
+    if let Some(offset) = skip {
+        atomic_write(path, &current[offset..])?;
+    }
+    remove_history_file(&path.with_file_name(HISTORY_ROTATION_FILE))?;
+    Ok(skip.is_some())
+}
+
 fn rotate_history_if_needed(
     path: &Path,
     max_bytes: u64,
     keep_bytes: usize,
 ) -> std::io::Result<bool> {
+    if finish_history_rotation(path)? {
+        return Ok(true);
+    }
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1997,26 +2069,26 @@ fn rotate_history_if_needed(
     let tail_start = bytes.len() - kept_tail.len();
     let rotated_prefix = &bytes[..tail_start];
     if !rotated_prefix.is_empty() {
-        let archive_name = path
-            .file_stem()
-            .map(|s| format!("{}.1.jsonl", s.to_string_lossy()))
-            .unwrap_or_else(|| "history.1.jsonl".into());
-        let archive_path = path.with_file_name(archive_name);
-        let mut combined = match std::fs::read(&archive_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let archive_path = path.with_extension("1.jsonl");
+        let mut combined = read_history_bytes(&archive_path)?;
         if !combined.is_empty() && !combined.ends_with(b"\n") {
             combined.push(b'\n');
         }
         combined.extend_from_slice(rotated_prefix);
         let bounded_archive = trim_jsonl_tail(&combined, max_bytes.min(usize::MAX as u64) as usize);
+        let intent = path.with_file_name(HISTORY_ROTATION_FILE);
+        let rotation = HistoryRotation {
+            prefix_len: tail_start,
+            original: HistoryRotation::fingerprint(&bytes),
+            next_archive: HistoryRotation::fingerprint(bounded_archive),
+        };
+        atomic_write(&intent, &serde_json::to_vec(&rotation)?)?;
         atomic_write(&archive_path, bounded_archive)?;
+        atomic_write(path, kept_tail)?;
+        remove_history_file(&intent)?;
+        return Ok(true);
     }
-
-    atomic_write(path, kept_tail)?;
-    Ok(true)
+    Ok(false)
 }
 
 fn append_history_row_with_limits(
@@ -2238,6 +2310,83 @@ mod history_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_history_rotation_survives_each_locked_destination_and_two_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for locked in ["history.1.jsonl", "history.jsonl"] {
+            let dir = std::env::temp_dir().join(format!(
+                "draftr-history-locked-{}-{locked}", std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("history.jsonl");
+            let archive = dir.join("history.1.jsonl");
+            // Legitimate repeated rows cross the archive/current boundary.
+            // These legacy records carry neither a sequence number nor a timestamp.
+            std::fs::write(&archive, b"{\"raw\":\"0\"}\n").unwrap();
+            let current = (0..10).map(|i| format!("{{\"raw\":\"{i}\"}}\n")).collect::<String>();
+            std::fs::write(&file, &current).unwrap();
+            let expected = ["0", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            let rows = || load_history_from(&dir).into_iter().map(|r| r.raw).collect::<Vec<_>>();
+            let rotate = || rotate_history_if_needed(
+                &file, current.len() as u64 - 1, current.len() * 7 / 10,
+            );
+            let blocker = std::fs::OpenOptions::new().read(true)
+                .share_mode(1).open(dir.join(locked)).unwrap(); // FILE_SHARE_READ only
+            assert!(rotate().is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), current);
+            assert_eq!(rows(), expected);
+            assert!(rotate().is_err());
+            assert_eq!(rows(), expected);
+            drop(blocker);
+            assert!(rotate().unwrap());
+            assert_eq!(rows(), expected);
+            assert!(!rotate().unwrap());
+            assert_eq!(rows(), expected);
+            assert!(!dir.join(HISTORY_ROTATION_FILE).exists());
+            assert_eq!(read_history_rows(&file).len() + read_history_rows(&archive).len(), 11);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn history_outcome_write_finishes_interrupted_rotation_without_replaying_the_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-history-replay-{}", std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let archive = dir.join("history.1.jsonl");
+        let marker = dir.join(HISTORY_ROTATION_FILE);
+        let entry = HistoryEntry { raw: "Same".into(), ..Default::default() };
+        let mut row = serde_json::to_vec(&entry).unwrap();
+        row.push(b'\n');
+        let original = row.repeat(3);
+        let intent = serde_json::to_vec(&HistoryRotation {
+            prefix_len: row.len(),
+            original: HistoryRotation::fingerprint(&original),
+            next_archive: HistoryRotation::fingerprint(&row),
+        }).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        std::fs::write(&archive, &row).unwrap();
+        // No marker means all identical rows are legitimate.
+        assert_eq!(load_history_from(&dir).len(), 4);
+        std::fs::write(&marker, &intent).unwrap();
+        assert_eq!(load_history_from(&dir).len(), 3);
+        replace_history_outcome(&path, &entry, "confirmed").unwrap();
+        assert!(!marker.exists());
+        // Simulate a crash after both replacements but before cleanup.
+        std::fs::write(&marker, &intent).unwrap();
+        assert!(!finish_history_rotation(&path).unwrap());
+        let rows = load_history_from(&dir);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.last().unwrap().outcome, "confirmed");
+        assert!(rows[..2].iter().all(|r| r.outcome.is_empty()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn clear_history_in_removes_voice_profile_cache_and_app_icons() {
         let dir = std::env::temp_dir().join(format!(
@@ -2250,6 +2399,7 @@ mod history_tests {
         let files = [
             dir.join("history.jsonl"),
             dir.join("history.1.jsonl"),
+            dir.join(HISTORY_ROTATION_FILE),
             dir.join(APP_ICONS_FILE),
             dir.join(crate::voice_profile::CACHE_FILENAME),
             dir.join(crate::diagnostics::FLIGHT_RECORDER_FILE),
@@ -2282,19 +2432,34 @@ fn remove_history_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
+// Shared with diagnostics and Clear logs. Keep the CLI storage module
+// independent of the GUI-only diagnostics implementation.
+pub(crate) static DIAGNOSTIC_LOG_IO: Mutex<()> = Mutex::new(());
+
 pub(crate) fn clear_history_in(dir: &Path) -> std::io::Result<()> {
-    let mut first_err: Option<std::io::Error> = None;
+    // Never orphan a cached narrative by erasing its source first. If the
+    // cache is locked, leave the rows in place and let the user retry.
+    remove_history_file(&dir.join(crate::voice_profile::CACHE_FILENAME))?;
+    let mut first_err = {
+        let _log = DIAGNOSTIC_LOG_IO.lock().unwrap_or_else(|e| e.into_inner());
+        remove_history_file(&dir.join(crate::diagnostics::FLIGHT_RECORDER_FILE)).err()
+    };
     for name in [
         "history.jsonl",
         "history.1.jsonl",
         APP_ICONS_FILE,
-        crate::voice_profile::CACHE_FILENAME,
-        crate::diagnostics::FLIGHT_RECORDER_FILE,
     ] {
         if let Err(err) = remove_history_file(&dir.join(name)) {
             if first_err.is_none() {
                 first_err = Some(err);
             }
+        }
+    }
+    // If both JSONL files survived a partial clear, keep the intent until
+    // retry so an interrupted rotation stays readable without duplicates.
+    if !dir.join("history.jsonl").try_exists()? || !dir.join("history.1.jsonl").try_exists()? {
+        if let Err(err) = remove_history_file(&dir.join(HISTORY_ROTATION_FILE)) {
+            first_err.get_or_insert(err);
         }
     }
     match first_err {

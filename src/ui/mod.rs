@@ -353,6 +353,7 @@ pub enum ScratchpadUndoRecord {
     DeletedNote(crate::scratchpad::ScratchNote),
     RestoredVersion {
         note_id: u64,
+        restored: Box<crate::scratchpad::ScratchNote>,
         previous_title: String,
         previous_body: String,
         previous_versions: Vec<crate::scratchpad::NoteVersion>,
@@ -376,7 +377,7 @@ pub struct ScratchpadDirtyEdit {
     pub note_id: u64,
     pub title: String,
     pub body: String,
-    pub pre_session_body: String,
+    pub baseline: crate::scratchpad::ScratchNote,
     pub edited_at: std::time::Instant,
     pub retry_after: Option<std::time::Instant>,
     pub validation_failed: bool,
@@ -926,6 +927,8 @@ pub enum ThemeFilter {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct SettingsUiState {
+    /// Refresh from the saved permission before rendering either settings layout.
+    pub mcp_access_warning: Option<&'static str>,
     pub section: SettingsSection,
     pub filter: String,
     pub claude_model_input: String,
@@ -1519,6 +1522,7 @@ pub enum UiAction {
     ScratchpadCopyMarkdown(u64),
     ScratchpadStartDictation,
     ScratchpadInsertChecklist(u64),
+    ScratchpadKeepDraft(u64),
     ScratchpadCompactBack,
     ScratchpadUndo,
     ScratchpadDismissUndo,
@@ -1535,7 +1539,7 @@ pub enum UiAction {
         text: String,
         due_date: Option<String>,
     },
-    TaskToggle(String), // stable key: "manual:<id>" | "scratch:<note_id>:<line>" | "meeting:<id>:<idx>"
+    TaskToggle(String), // opaque task key from the current list
     TaskSetPriority {
         id: u64,
         priority: TaskPriority,

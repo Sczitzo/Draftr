@@ -1162,7 +1162,7 @@ impl DraftrApp {
         } else {
             style_profile::load_style_profile()
         };
-        let voice_profile_cache = if preview {
+        let voice_profile_cache = if preview || history.is_empty() {
             VoiceProfileCache::default()
         } else {
             voice_profile::load_cache()
@@ -2671,7 +2671,15 @@ impl DraftrApp {
             return mutate(&mut self.scratchpad);
         }
         let (updated, out) = scratchpad::mutate_scratchpad_locked(mutate)?;
+        // Pin, move and late dictation can also import external edits to the
+        // displayed note. Never pair an old editor with a newer baseline.
+        let refresh_editor = self.scratchpad_ui.selected_note_id.is_some_and(|id| {
+            self.scratchpad.get(id) != updated.get(id)
+        });
         self.scratchpad = updated;
+        if refresh_editor && !self.scratchpad_ui.dirty {
+            self.sync_selected_scratchpad_editor();
+        }
         Ok(out)
     }
 
@@ -2701,24 +2709,23 @@ impl DraftrApp {
             .is_some_and(|d| d.note_id != id)
         {
             self.flush_scratchpad_edits();
+            if self.scratchpad_ui.dirty_note.is_some() {
+                self.sync_selected_scratchpad_editor();
+                return;
+            }
         }
-        let pre_session_body = self
-            .scratchpad_ui
-            .dirty_note
-            .as_ref()
-            .filter(|d| d.note_id == id)
-            .map(|d| d.pre_session_body.clone())
-            .unwrap_or_else(|| {
-                self.scratchpad
-                    .get(id)
-                    .map(|n| n.body.clone())
-                    .unwrap_or_default()
-            });
+        let baseline = match self.scratchpad_ui.dirty_note.take() {
+            Some(edit) => edit.baseline,
+            None => {
+                let Some(note) = self.scratchpad.get(id) else { return };
+                note.clone()
+            }
+        };
         self.scratchpad_ui.dirty_note = Some(ui::ScratchpadDirtyEdit {
             note_id: id,
             title,
             body,
-            pre_session_body,
+            baseline,
             edited_at: Instant::now(),
             retry_after: None,
             validation_failed: false,
@@ -2732,19 +2739,15 @@ impl DraftrApp {
         };
         let now_unix = storage::now_unix();
         let res = self.try_mutate_scratchpad(|store| {
-            store.try_update_note(
-                edit.note_id,
-                &edit.title,
-                &edit.body,
-                None,
-                Some(&edit.pre_session_body),
-                now_unix,
-            )
+            store.try_save_draft(&edit.baseline, &edit.title, &edit.body, now_unix)
         });
         match res {
-            Ok(_) => {
+            Ok(saved_id) => {
                 self.scratchpad_ui.dirty = false;
                 self.scratchpad_ui.error = None;
+                if saved_id != edit.note_id {
+                    self.show_recovered_scratchpad(saved_id);
+                }
                 self.refresh_unified_tasks();
             }
             Err(e) => {
@@ -2882,6 +2885,58 @@ impl DraftrApp {
 
     fn invalidate_vocab_cache(&mut self) {
         self.cached_vocab_suggestions = None;
+    }
+
+    fn history_writer_busy(&self) -> bool {
+        self.core.phase() != Phase::Idle
+            || self.core.stacked_in_flight() > 0
+            || self.core.draft_delivery_pending.load(Ordering::Acquire)
+            || self.core.file_import_active()
+            || self.file_import.active
+    }
+
+    fn clear_history_with(
+        &mut self,
+        clear: impl FnOnce() -> std::io::Result<()>,
+        reload: impl FnOnce() -> Vec<HistoryEntry>,
+    ) {
+        // Producers enqueue History before going idle. Drain their last events,
+        // including recovery text and outcome changes, before the disk flush.
+        if self.history_writer_busy() {
+            self.toast("Finish active dictation or audio import before clearing History.");
+            return;
+        }
+        self.drain_events();
+        if self.history_writer_busy() {
+            self.toast("Finish active dictation or audio import before clearing History.");
+            return;
+        }
+        self.cancel_narrative_job();
+        self.clear_report_modal_receipt_state();
+        let result = clear();
+        // Deletions can partially succeed. Reconcile with surviving files even
+        // on error and never leave a stale narrative or row index on screen.
+        self.history = if result.is_err() { reload() } else { Vec::new() };
+        self.voice_profile_cache = VoiceProfileCache::default();
+        self.insights_ui.narrative_error = None;
+        self.insights_ui.selected_day = None;
+        self.insights_ui.export_status = None;
+        self.insights_ui.vocab_session_reviewed = 0;
+        self.settings_ui.confirm_clear_history = false;
+        self.feature_options.confirm_clear_history = false;
+        self.history_ui = ui::HistoryUiState {
+            grouping: self.history_ui.grouping,
+            ..Default::default()
+        };
+        self.invalidate_history_cache();
+        self.invalidate_vocab_cache();
+        self.refresh_insights_cache();
+        match result {
+            Ok(()) => self.toast("History cleared"),
+            Err(err) => self.toast(format!(
+                "History clear incomplete. Some local files remain. Retry Clear history when files are available. {err}"
+            )),
+        }
     }
 
     fn invalidate_history_cache(&mut self) {
@@ -3881,7 +3936,30 @@ impl DraftrApp {
         }
     }
 
+    fn show_recovered_scratchpad(&mut self, id: u64) {
+        self.scratchpad_ui.selected_note_id = Some(id);
+        self.scratchpad_ui.selected_folder_id = None;
+        self.scratchpad_ui.filter.clear();
+        self.scratchpad_ui.last_undo = None;
+        self.sync_selected_scratchpad_editor();
+        self.push_storage_warning("This note changed elsewhere. Your edits were saved in a separate Scratchpad note.".into());
+    }
+
+    // Do not run a queued action against the old note after a conflict.
+    fn scratchpad_ready_for_action(&mut self) -> bool {
+        let selected = self.scratchpad_ui.selected_note_id;
+        self.flush_scratchpad_edits();
+        self.scratchpad_ui.dirty_note.is_none() && self.scratchpad_ui.selected_note_id == selected
+    }
+
     fn sync_selected_scratchpad_editor(&mut self) {
+        if let Some(edit) = self.scratchpad_ui.dirty_note.as_ref() {
+            self.scratchpad_ui.selected_note_id = Some(edit.note_id);
+            self.scratchpad_ui.editor_title.clone_from(&edit.title);
+            self.scratchpad_ui.editor_body.clone_from(&edit.body);
+            self.scratchpad_ui.dirty = true;
+            return;
+        }
         let selected = self.scratchpad_ui.selected_note_id.and_then(|id| self.scratchpad.get(id));
         if self.scratchpad_transform.as_ref().is_some_and(|pending| {
             selected.is_none_or(|note| note.id != pending.note_id)
@@ -3907,7 +3985,7 @@ impl DraftrApp {
     }
 
     fn jump_to_scratchpad_note(&mut self, note_id: u64) {
-        self.flush_scratchpad_edits();
+        if !self.scratchpad_ready_for_action() { return; }
         if let Some(note) = self.scratchpad.get(note_id) {
             self.scratchpad_ui.filter.clear();
             let folder_hides_note = match self.scratchpad_ui.selected_folder_id.as_deref() {
@@ -4176,7 +4254,7 @@ impl DraftrApp {
         } else {
             None
         };
-        let mut dirty_merge_err: Option<String> = None;
+        let mut recovered_id = None;
 
         type ReloadBundle = (
             DictionaryStore,
@@ -4215,23 +4293,13 @@ impl DraftrApp {
                 let mut ext_sp = scratchpad::load_scratchpad_from_strict(&sp_path)?;
                 let ext_tasks = tasks::load_tasks_from_strict(&tasks_path)?;
                 if let Some(ref edit) = dirty_snapshot {
-                    let now_unix = storage::now_unix();
-                    match ext_sp.try_update_note(
-                        edit.note_id,
-                        &edit.title,
-                        &edit.body,
-                        None,
-                        Some(&edit.pre_session_body),
-                        now_unix,
-                    ) {
-                        Ok(true) => {
-                            scratchpad::save_scratchpad_to(&sp_path, &ext_sp)
-                                .map_err(|e| format!("Could not save Scratchpad: {e}"))?;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            dirty_merge_err = Some(e);
-                        }
+                    let saved_id = ext_sp.try_save_draft(
+                        &edit.baseline, &edit.title, &edit.body, storage::now_unix(),
+                    )?;
+                    scratchpad::save_scratchpad_to(&sp_path, &ext_sp)
+                        .map_err(|e| format!("Could not save Scratchpad: {e}"))?;
+                    if saved_id != edit.note_id {
+                        recovered_id = Some(saved_id);
                     }
                 }
                 Some((ext_folders, ext_sp, ext_tasks))
@@ -4248,6 +4316,8 @@ impl DraftrApp {
             Err(msg) => {
                 if let Some(ds) = dirty_snapshot {
                     self.scratchpad_ui.dirty_note = Some(ds);
+                    self.scratchpad_ui.error = Some(msg.clone());
+                    self.sync_selected_scratchpad_editor();
                 }
                 self.push_storage_warning(msg.clone());
                 return Err(msg);
@@ -4282,18 +4352,11 @@ impl DraftrApp {
         if let Some((ext_folders, ext_sp, ext_tasks)) = other_stores {
             self.folders = ext_folders;
             self.scratchpad = ext_sp;
-            if let Some(err) = dirty_merge_err {
-                if let Some(mut edit) = dirty_snapshot {
-                    edit.validation_failed = true;
-                    edit.retry_after = None;
-                    self.scratchpad_ui.dirty_note = Some(edit);
-                }
-                self.scratchpad_ui.dirty = true;
-                self.scratchpad_ui.error = Some(err.clone());
-                self.push_storage_warning(format!("Could not merge Scratchpad edit: {err}"));
+            self.scratchpad_ui.dirty = false;
+            self.scratchpad_ui.error = None;
+            if let Some(id) = recovered_id {
+                self.show_recovered_scratchpad(id);
             } else {
-                self.scratchpad_ui.dirty = false;
-                self.scratchpad_ui.error = None;
                 self.sync_selected_scratchpad_editor();
             }
             self.tasks_store = ext_tasks;
@@ -4307,7 +4370,6 @@ impl DraftrApp {
             if is_live_dir {
                 self.transforms = transforms::load_transforms();
                 self.style_profile = style_profile::load_style_profile();
-                self.voice_profile_cache = voice_profile::load_cache();
                 self.meeting_templates = meeting_qa::all_templates();
                 self.meeting_skills = meeting_qa::all_skills();
             }
@@ -4323,6 +4385,11 @@ impl DraftrApp {
             }
             if is_live_dir {
                 self.history = storage::load_history();
+                self.voice_profile_cache = if self.history.is_empty() {
+                    VoiceProfileCache::default()
+                } else {
+                    voice_profile::load_cache()
+                };
                 self.history_ui.open_ids.clear();
                 self.invalidate_history_cache();
             }
@@ -4884,7 +4951,7 @@ impl DraftrApp {
         if self.page != Page::Scratchpad || self.settings.dictation_only || self.scratchpad_transform.is_some() {
             return;
         }
-        self.flush_scratchpad_edits();
+        if !self.scratchpad_ready_for_action() { return; }
         let Some(note) = self.scratchpad.get(note_id).filter(|note| !note.body.trim().is_empty()) else {
             self.toast("The Scratchpad note is empty or missing.");
             return;
@@ -5480,7 +5547,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::SaveAudioImportToScratchpad => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     let text = self.file_import.transcript.trim().to_owned();
                     if !self.settings.dictation_only && !text.is_empty() {
                         let title = if self.file_import.file_name.trim().is_empty() {
@@ -6209,41 +6276,10 @@ impl DraftrApp {
 
                 // History
                 UiAction::ClearHistory => {
-                    if self.core.phase() != Phase::Idle
-                        || self.core.stacked_in_flight() > 0
-                        || self.core.file_import_active()
-                        || self.file_import.active
-                    {
-                        self.toast("Finish active dictation or audio import before clearing History.");
+                    if self.preview() {
+                        self.clear_history_with(|| Ok(()), Vec::new);
                     } else {
-                        if !self.preview() {
-                            if let Err(e) = storage::clear_history() {
-                                self.toast(format!("Could not clear history: {e}"));
-                                continue;
-                            }
-                        }
-                        self.cancel_narrative_job();
-                        self.voice_profile_cache = VoiceProfileCache::default();
-                        self.insights_ui.narrative_error = None;
-                        self.insights_ui.selected_day = None;
-                        self.insights_ui.export_status = None;
-                        self.insights_ui.vocab_session_reviewed = 0;
-                        self.history.clear();
-                        self.history_ui.confirm_clear = false;
-                        self.history_ui.filter.clear();
-                        self.history_ui.drill_query = false;
-                        self.history_ui.clear_drill();
-                        self.history_ui.open_ids.clear();
-                        self.history_ui.collapsed_groups.clear();
-                        self.history_ui.selected_group = None;
-                        self.history_ui.jump_target = None;
-                        self.history_ui.jump_frames = 0;
-                        self.history_ui.cached_icon_map = Default::default();
-                        self.history_ui.cached_icon_sig = (0, 0, 0);
-                        self.invalidate_history_cache();
-                        self.invalidate_vocab_cache();
-                        self.clear_report_modal_receipt_state();
-                        self.toast("History cleared");
+                        self.clear_history_with(storage::clear_history, storage::load_history);
                     }
                 }
 
@@ -6713,6 +6749,10 @@ impl DraftrApp {
                         self.toast("Finish active dictation, meeting, audio import, or benchmark before switching speech models.");
                     } else {
                         self.persist();
+                        if let Some(msg) = self.pending_permission_warning() {
+                            self.toast(msg);
+                            continue;
+                        }
                         let ok = crate::settings_bridge::set_speech_model(&self.core, &id);
                         if ok {
                             self.settings = self.core.settings.lock().unwrap().clone();
@@ -6863,7 +6903,17 @@ impl DraftrApp {
                 UiAction::SetEngineLocalModel(m) => self.settings.engine_local_model = m,
                 UiAction::SetJudgeLocalModel(m) => self.settings.judge_local_model = m,
                 UiAction::SetCloudEnabled(v) => {
+                    if v && self.settings_read_only {
+                        self.toast("Settings are read-only. Repair settings access before enabling this permission.");
+                        continue;
+                    }
                     self.settings.cloud_enabled = v;
+                    self.core.settings.lock().unwrap().cloud_enabled = v;
+                    if !v && self.runtime.active_lab_job.as_ref()
+                        .is_some_and(|job| job.provider != PromptProvider::Local)
+                    {
+                        self.cancel_active_lab_job();
+                    }
                     self.settings_ui.voice_preview_error = None;
                     if !v {
                         self.core.cancel_assistant_stream();
@@ -7448,6 +7498,10 @@ impl DraftrApp {
                     let target = self.hotkey_modal.target;
                     let ack = self.hotkey_modal.warning_acknowledged;
                     self.persist();
+                    if let Some(msg) = self.pending_permission_warning() {
+                        self.toast(msg);
+                        continue;
+                    }
                     let saved = winput::save_hotkey_for_slot(&self.core, target, &val, ack);
                     if saved {
                         self.cancel_hotkey_modal();
@@ -7470,6 +7524,10 @@ impl DraftrApp {
                 UiAction::HotkeyModalClear => {
                     if self.hotkey_modal.target == crate::settings_bridge::HotkeySlot::CleanDictation {
                         self.persist();
+                        if let Some(msg) = self.pending_permission_warning() {
+                            self.toast(msg);
+                            continue;
+                        }
                         let cleared = winput::clear_clean_hotkey(&self.core);
                         self.cancel_hotkey_modal();
                         if cleared {
@@ -8043,8 +8101,8 @@ impl DraftrApp {
                 }
                 UiAction::MeetingSetLiveNotes(notes) => {
                     self.meeting_ui.live_notes = notes.clone();
-                    if !self.preview() {
-                        self.core.set_meeting_live_notes(notes);
+                    if !self.preview() && !self.core.set_meeting_live_notes(notes.clone()) && !notes.is_empty() {
+                        self.runtime.retained.push((notes, "The meeting stopped. Copy your last notepad edit here.".into()));
                     }
                 }
                 UiAction::MeetingAddCustomTemplate {
@@ -8114,7 +8172,7 @@ impl DraftrApp {
                     scope,
                     color_slot,
                 } => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     match self.try_mutate_folders(|store| {
                         store
                             .create_folder(&name, scope, color_slot)
@@ -8133,7 +8191,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::FolderRename { id, name } => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     match self.try_mutate_folders(|store| store.rename_folder(&id, &name)) {
                         Ok(()) => {
                             if self.scratchpad_ui.renaming_folder_id.as_deref() == Some(id.as_str())
@@ -8148,7 +8206,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::FolderSetScope { id, scope } => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     match self.try_mutate_folders(|store| store.set_folder_scope(&id, scope)) {
                         Ok(()) => {
                             self.scratchpad_ui.error = None;
@@ -8167,7 +8225,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::FolderDelete(id) => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     match self.try_mutate_folders(|store| {
                         let snap = store.find(&id).cloned();
                         let deleted = store.delete_folder(&id);
@@ -8253,7 +8311,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadCreate { folder_id } => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     let now_unix = storage::now_unix();
                     let auto_pin =
                         folder_id.as_deref() == Some(scratchpad::PINNED_FOLDER_SENTINEL);
@@ -8281,22 +8339,36 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadSelect(id) => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     if self.scratchpad.get(id).is_some() {
                         self.scratchpad_ui.selected_note_id = Some(id);
                         self.scratchpad_ui.compact_editor_open = true;
                         self.sync_selected_scratchpad_editor();
                     }
                 }
+                UiAction::ScratchpadKeepDraft(id) => {
+                    if self.scratchpad_ui.dirty_note.as_ref().is_some_and(|d| d.note_id == id) {
+                        let edit = self.scratchpad_ui.dirty_note.take().unwrap();
+                        let text = if edit.title.is_empty() {
+                            edit.body
+                        } else {
+                            format!("{}\n\n{}", edit.title, edit.body)
+                        };
+                        self.runtime.retained.push((text, "Unsaved Scratchpad edit. Copy this before quitting.".into()));
+                        self.scratchpad_ui.error = None;
+                        self.sync_selected_scratchpad_editor();
+                        self.switch_page(Page::Dictate);
+                    }
+                }
                 UiAction::ScratchpadCompactBack => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     self.scratchpad_ui.compact_editor_open = false;
                 }
                 UiAction::ScratchpadUpdate { id, title, body } => {
                     self.stage_scratchpad_edit(id, title, body);
                 }
                 UiAction::ScratchpadDelete(id) => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     match self.try_mutate_scratchpad(|store| {
                         let snap = store.get(id).cloned();
                         let deleted = store.delete_note(id);
@@ -8320,7 +8392,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadTogglePin(id) => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     if let Err(e) = self.try_mutate_scratchpad(|store| {
                         let _ = store.toggle_pin(id);
                         Ok(())
@@ -8329,7 +8401,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadMoveFolder { id, folder_id } => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     if let Err(e) = self.try_mutate_scratchpad(|store| {
                         let _ = store.move_to_folder(id, folder_id);
                         Ok(())
@@ -8338,9 +8410,13 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadRestoreVersion { id, version_index } => {
-                    self.flush_scratchpad_edits();
+                    let displayed = self.scratchpad.get(id).cloned();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     let now_unix = storage::now_unix();
                     match self.try_mutate_scratchpad(|store| {
+                        if store.get(id) != displayed.as_ref() {
+                            return Err("This note changed. Review its history before restoring.".into());
+                        }
                         let before = store.get(id).map(|n| {
                             (
                                 n.title.clone(),
@@ -8364,6 +8440,7 @@ impl DraftrApp {
                             self.scratchpad_ui.last_undo =
                                 Some(ui::ScratchpadUndoRecord::RestoredVersion {
                                     note_id: id,
+                                    restored: Box::new(self.scratchpad.get(id).unwrap().clone()),
                                     previous_title,
                                     previous_body,
                                     previous_versions,
@@ -8383,7 +8460,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadSendToLab(id) => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     if let Some(note) = self.scratchpad.get(id).cloned() {
                         let payload = if scratchpad::is_distinct_custom_title(&note.title, &note.body)
                         {
@@ -8404,7 +8481,7 @@ impl DraftrApp {
                     self.request_scratchpad_transform(ctx, note_id, recipe_id);
                 }
                 UiAction::ScratchpadCopyMarkdown(id) => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     if let Some(note) = self.scratchpad.get(id) {
                         let folder_name = note
                             .folder_id
@@ -8419,7 +8496,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadExportMarkdown(id) => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     if let Some(note) = self.scratchpad.get(id) {
                         let folder_name = note
                             .folder_id
@@ -8458,7 +8535,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadStartDictation => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     if self.scratchpad_ui.selected_note_id.is_none() {
                         let now_unix = storage::now_unix();
                         let raw_folder = self.scratchpad_ui.selected_folder_id.clone();
@@ -8535,7 +8612,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::ScratchpadUndo => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     match self.scratchpad_ui.last_undo.take() {
                         Some(ui::ScratchpadUndoRecord::DeletedNote(mut note)) => {
                             if let Some(ref fid) = note.folder_id {
@@ -8564,6 +8641,7 @@ impl DraftrApp {
                         }
                         Some(ui::ScratchpadUndoRecord::RestoredVersion {
                             note_id,
+                            restored,
                             previous_title,
                             previous_body,
                             previous_versions,
@@ -8571,6 +8649,7 @@ impl DraftrApp {
                         }) => {
                             let backup = ui::ScratchpadUndoRecord::RestoredVersion {
                                 note_id,
+                                restored: restored.clone(),
                                 previous_title: previous_title.clone(),
                                 previous_body: previous_body.clone(),
                                 previous_versions: previous_versions.clone(),
@@ -8580,10 +8659,14 @@ impl DraftrApp {
                                 let Some(note) = store.get_mut(note_id) else {
                                     return Ok(false);
                                 };
+                                if note != restored.as_ref() {
+                                    return Err("This note changed after restore. Review it before editing.".into());
+                                }
                                 note.title = previous_title;
                                 note.body = previous_body;
                                 note.versions = previous_versions;
                                 note.updated_unix = previous_updated_unix;
+                                note.revision = note.revision.saturating_add(1);
                                 Ok(true)
                             }) {
                                 Ok(true) => {
@@ -8663,7 +8746,7 @@ impl DraftrApp {
 
                 // Unified Tasks
                 UiAction::OpenTasksFilter(filter) => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { continue; }
                     self.tasks_ui.filter = filter;
                     self.tasks_ui.search.clear();
                     self.switch_page(Page::Tasks);
@@ -8706,7 +8789,7 @@ impl DraftrApp {
                     }
                 }
                 UiAction::TaskToggle(key) => {
-                    self.flush_scratchpad_edits();
+                    if key.starts_with("scratch:") && !self.scratchpad_ready_for_action() { continue; }
                     let now_unix = storage::now_unix();
                     if let Some(rest) = key.strip_prefix("manual:") {
                         if let Ok(id) = rest.parse::<u64>() {
@@ -8718,33 +8801,18 @@ impl DraftrApp {
                                 }
                             }
                         }
-                    } else if let Some(rest) = key.strip_prefix("scratch:") {
-                        let mut parts = rest.split(':');
-                        if let (Some(note_id), Some(line_idx)) = (
-                            parts.next().and_then(|s| s.parse::<u64>().ok()),
-                            parts.next().and_then(|s| s.parse::<usize>().ok()),
-                        ) {
-                            match self.try_mutate_scratchpad(|store| {
-                                let Some(note) = store.get_mut(note_id) else {
-                                    return Ok(None);
-                                };
-                                let Some((updated_body, new_done)) =
-                                    scratchpad::toggle_checklist_line(&note.body, line_idx)
-                                else {
-                                    return Ok(None);
-                                };
-                                note.body = updated_body;
-                                note.updated_unix = now_unix;
-                                Ok(Some(new_done))
-                            }) {
-                                Ok(Some(_)) => {
-                                    self.sync_selected_scratchpad_editor();
-                                    self.refresh_unified_tasks();
+                    } else if key.starts_with("scratch:") {
+                        match self.try_mutate_scratchpad(|store| tasks::toggle_scratch_task(&key, store, now_unix)) {
+                            Ok(_) => {
+                                self.sync_selected_scratchpad_editor();
+                                self.refresh_unified_tasks();
+                            }
+                            Err(e) => {
+                                if !self.preview() {
+                                    let _ = self.reload_external_stores();
                                 }
-                                Ok(None) => {}
-                                Err(e) => self.push_storage_warning(format!(
-                                    "Could not save Scratchpad checklist: {e}"
-                                )),
+                                self.refresh_unified_tasks();
+                                self.push_storage_warning(format!("Could not save Scratchpad checklist: {e}"));
                             }
                         }
                     } else if let Some(rest) = key.strip_prefix("meeting:") {
@@ -10082,7 +10150,12 @@ impl DraftrApp {
                     self.settings.auto_learn_edits = v;
                 }
                 UiAction::SetMcpAllowWrites(v) => {
+                    if v && self.settings_read_only {
+                        self.toast("Settings are read-only. Repair settings access before enabling this permission.");
+                        continue;
+                    }
                     self.settings.mcp_allow_writes = v;
+                    self.core.settings.lock().unwrap().mcp_allow_writes = v;
                 }
                 UiAction::CopyMcpConfig(client) => {
                     self.settings_ui.mcp_client_copied = Some(client.clone());
@@ -10423,7 +10496,7 @@ impl DraftrApp {
                     }
                 }
                 UiEvent::History(e) => {
-                    if e.kind != "file_import" {
+                    if Self::is_tray_dictation(&e) {
                         self.last_unsaved_dictation = None;
                     }
                     self.history.push(e);
@@ -10840,28 +10913,56 @@ impl DraftrApp {
         self.apply_capture_exclusion();
     }
 
+    fn mcp_access_warning(&self) -> Option<&'static str> {
+        if self.settings_read_only {
+            Some("Access unknown")
+        } else if self.settings.mcp_allow_writes == self.saved.mcp_allow_writes {
+            None
+        } else if self.saved.mcp_allow_writes {
+            Some("Unsaved · was on")
+        } else {
+            Some("Unsaved · was off")
+        }
+    }
+
+    fn pending_permission_warning(&self) -> Option<&'static str> {
+        if self.settings.mcp_allow_writes != self.saved.mcp_allow_writes {
+            Some("MCP/CLI access is unsaved. Other clients still use the saved permission. Restore settings access and retry.")
+        } else if self.settings.cloud_enabled != self.saved.cloud_enabled {
+            Some("Cloud access is unsaved. Restarting could restore the previous setting. Restore settings access and retry.")
+        } else {
+            None
+        }
+    }
+
     fn persist(&mut self) {
-        if self.settings != self.saved {
-            if !self.preview() && !self.settings_read_only {
-                match persist_settings_rmw_at(
-                    &storage::data_dir().join("settings.json"),
-                    &mut self.settings,
-                    &mut self.saved,
-                ) {
-                    Ok(()) => {
-                        self.storage_warnings
-                            .retain(|w| !w.starts_with("Could not save settings:"));
-                    }
-                    Err(e) => {
-                        self.push_storage_warning(format!("Could not save settings: {e}"));
-                        *self.core.settings.lock().unwrap() = self.settings.clone();
-                        return;
-                    }
-                }
-            } else {
-                self.saved = self.settings.clone();
+        if self.settings == self.saved {
+            // A user may undo an edit while the file is still locked.
+            self.storage_warnings.retain(|w| !w.starts_with("Could not save settings:"));
+            return;
+        }
+        let path = (!self.preview()).then(|| storage::data_dir().join("settings.json"));
+        self.persist_to(path.as_deref());
+    }
+
+    fn persist_to(&mut self, path: Option<&std::path::Path>) {
+        let result = if self.settings_read_only {
+            // Startup could not safely read this profile. Never mark an edit as durable.
+            Err("Settings are read-only for this session.".to_owned())
+        } else if let Some(path) = path {
+            persist_settings_rmw_at(path, &mut self.settings, &mut self.saved)
+        } else {
+            self.saved = self.settings.clone();
+            Ok(())
+        };
+        // Apply revocations to the current session even when persistence fails.
+        *self.core.settings.lock().unwrap() = self.settings.clone();
+        match result {
+            Ok(()) => self.storage_warnings.retain(|w| !w.starts_with("Could not save settings:")),
+            Err(e) => {
+                let warning = self.pending_permission_warning().map(str::to_owned).unwrap_or(e);
+                self.push_storage_warning(format!("Could not save settings: {warning}"));
             }
-            *self.core.settings.lock().unwrap() = self.settings.clone();
         }
     }
 
@@ -11267,7 +11368,7 @@ impl DraftrApp {
                 }
                 Page::Meetings => Some(egui::Id::new(crate::ui::meetings_history::MEETINGS_SEARCH_ID)),
                 Page::Scratchpad => {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { return; }
                     self.scratchpad_ui.compact_editor_open = false;
                     self.scratchpad_ui.focus_search_requested = true;
                     Some(egui::Id::new(crate::ui::SCRATCHPAD_SEARCH_ID))
@@ -11483,7 +11584,7 @@ impl DraftrApp {
                 } else if self.scratchpad_ui.show_versions {
                     self.scratchpad_ui.show_versions = false;
                 } else if scratchpad_compact_esc {
-                    self.flush_scratchpad_edits();
+                    if !self.scratchpad_ready_for_action() { return; }
                     self.scratchpad_ui.compact_editor_open = false;
                 } else if !self.scratchpad_ui.filter.is_empty() {
                     self.scratchpad_ui.filter.clear();
@@ -11548,6 +11649,17 @@ impl DraftrApp {
         }
     }
 
+    fn is_tray_dictation(entry: &HistoryEntry) -> bool {
+        // Older dictations and current native recordings use an empty kind.
+        matches!(entry.kind.as_str(), "" | "dictate" | "dictation") && !entry.is_non_dictation()
+    }
+
+    fn tray_dictation(history: &[HistoryEntry]) -> Option<&HistoryEntry> {
+        // An empty newest dictation must not expose an older private one.
+        history.iter().rev().find(|entry| Self::is_tray_dictation(entry))
+            .filter(|entry| !entry.text().trim().is_empty())
+    }
+
     fn copy_last_dictation(&mut self, copy: impl FnOnce(String) -> bool) {
         if self.core.phase() != Phase::Idle || self.core.stacked_in_flight() > 0
             || self.core.draft_delivery_pending.load(Ordering::Acquire)
@@ -11568,7 +11680,7 @@ impl DraftrApp {
             } else {
                 self.toast("Latest dictation is no longer in Kept. Nothing copied.");
             }
-        } else if let Some(entry) = self.history.last() {
+        } else if let Some(entry) = Self::tray_dictation(&self.history) {
             let text = crate::file_import::history_copy(entry, entry.text());
             if !text.is_empty() && copy(text) {
                 self.core.cue(audio::Cue::Copied);
@@ -11703,7 +11815,7 @@ impl DraftrApp {
                 &status,
                 &self.favorites,
                 self.last_unsaved_dictation
-                    .map_or_else(|| !self.history.is_empty(), |id| self.runtime.retained_ids.contains(&id)),
+                    .map_or_else(|| Self::tray_dictation(&self.history).is_some(), |id| self.runtime.retained_ids.contains(&id)),
                 self.meeting_ui.active,
                 self.meeting_ui.summarizing,
                 self.settings.quiet_mode,
@@ -11763,6 +11875,9 @@ impl DraftrApp {
     }
 
     fn update_restart_block_reason(&self) -> Option<&'static str> {
+        if let Some(msg) = self.pending_permission_warning() {
+            return Some(msg);
+        }
         let phase = self.core.shared.lock().unwrap().phase;
         if phase == Phase::Recording {
             return Some("Finish or cancel the recording first.");
@@ -11832,10 +11947,13 @@ impl DraftrApp {
     fn can_safely_restart(&mut self) -> Result<(), &'static str> {
         self.flush_all_debounced();
         self.drain_events();
+        if self.pending_permission_warning().is_some() {
+            self.persist();
+        }
         if let Some(reason) = self.update_restart_block_reason() {
             return Err(reason);
         }
-        Ok(())
+        self.core.retry_pending_meeting().map_err(|_| "Meeting notes are still pending. Retry after storage is available.")
     }
 
     fn apply_ready_update_step(&mut self, ctx: &egui::Context) {
@@ -11858,6 +11976,11 @@ impl DraftrApp {
         self.cancel_active_lab_job();
         self.flush_all_debounced();
         self.persist();
+        if let Some(msg) = self.pending_permission_warning() {
+            self.core.capture_paused.store(was_paused, Ordering::Release);
+            self.runtime.updater.set_error(msg.to_owned());
+            return;
+        }
         self.settings_ui.clear_api_key_drafts();
         storage::flush_history_updates();
         let current_exe = match std::env::current_exe() {
@@ -11870,20 +11993,27 @@ impl DraftrApp {
         };
         self.core.stop_tts();
         self.core.live.shutdown();
-        self.call_detect_stop.store(true, Ordering::Release);
         self.core.shutdown_media_duck();
         local_llm::supervisor().shutdown_blocking();
         zonos::supervisor().shutdown_blocking();
         self.core.try_shutdown_speech();
-        match updater::swap_and_relaunch(
+        let result = updater::swap_and_relaunch(
             &current_exe,
             &staged_path,
             &update,
             updater::CURRENT_VERSION,
             updater::UPDATE_PUBLIC_KEY_B64,
             true,
-        ) {
+        );
+        self.finish_update_swap(ctx, was_paused, result);
+    }
+
+    fn finish_update_swap(&mut self, ctx: &egui::Context, was_paused: bool, result: Result<(), String>) {
+        match result {
             Ok(()) => {
+                // The poller owns no update files. Keep this exact worker (including
+                // its snooze state) alive until the replacement has started.
+                self.call_detect_stop.store(true, Ordering::Release);
                 self.quitting = true;
                 self.runtime.benchmarker.cancel();
                 self.core
@@ -11926,8 +12056,17 @@ impl DraftrApp {
         self.cancel_active_lab_job();
         self.flush_all_debounced();
         self.persist();
+        if let Some(msg) = self.pending_permission_warning() {
+            return reject(&self.core, msg);
+        }
         self.settings_ui.clear_api_key_drafts();
         self.drain_events();
+        if self.scratchpad_ui.dirty_note.is_some() || self.meeting_ui.dirty_my_notes.is_some() {
+            return reject(&self.core, "Resolve unsaved note edits before quitting.");
+        }
+        if self.core.retry_pending_meeting().is_err() {
+            return reject(&self.core, "Meeting notes are still pending. Retry quitting after storage is available.");
+        }
         if self.runtime.workspace.has_unsaved_recovery() || !self.runtime.retained.is_empty() {
             return reject(&self.core, "Review kept text on Home. Save a copy, then remove temporary items before quitting.");
         }
@@ -14747,6 +14886,7 @@ impl DraftrApp {
             combined_retained.push((text.clone(), msg.clone()));
         }
 
+        self.settings_ui.mcp_access_warning = self.mcp_access_warning();
         let view = UiView {
             page: self.page,
             settings: &self.settings,
@@ -15423,7 +15563,13 @@ impl DraftrApp {
     }
 
     fn append_dictation_to_scratchpad(&mut self, bound_note_id: Option<u64>, trimmed: &str) {
-        self.flush_scratchpad_edits();
+        if !self.scratchpad_ready_for_action() {
+            self.runtime.retained.push((
+                trimmed.to_owned(),
+                "Review the Scratchpad edit before adding this dictation.".into(),
+            ));
+            return;
+        }
         let now_unix = storage::now_unix();
         match bound_note_id {
             Some(note_id) => {
@@ -15617,8 +15763,8 @@ impl DraftrApp {
             }
             FocusedDraftrField::MeetingLiveNotes => {
                 append_block_text(&mut self.meeting_ui.live_notes, trimmed);
-                if !self.preview() {
-                    self.core.set_meeting_live_notes(self.meeting_ui.live_notes.clone());
+                if !self.preview() && !self.core.set_meeting_live_notes(self.meeting_ui.live_notes.clone()) {
+                    self.runtime.retained.push((trimmed.to_owned(), "The meeting stopped. Copy your dictation here.".into()));
                 }
                 return true;
             }
@@ -18834,7 +18980,7 @@ fn sync_meeting_ui_from_core(
     meeting_ui.mic_muted_for_dictation = snap.mic_muted_for_dictation;
     meeting_ui.live_segments = snap.live_segments;
     if !meeting_ui.active && !meeting_ui.summarizing {
-        meeting_ui.live_notes.clear();
+        meeting_ui.live_notes = snap.live_notes;
         meeting_ui.browse_archive_during_live = false;
     } else if !was_live && (meeting_ui.active || meeting_ui.summarizing) {
         meeting_ui.live_notes = snap.live_notes;
@@ -26951,6 +27097,32 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn tray_copy_only_uses_the_latest_real_dictation() {
+        use crate::storage::HistoryEntry;
+        let path = test_profile("tray-kind");
+        let mut app = make_test_app(&path);
+        let other = |kind: &str, outcome: &str| HistoryEntry {
+            raw: "unrelated".into(), kind: kind.into(), outcome: outcome.into(), ..Default::default()
+        };
+        for row in [other("file_import", ""), other("command", ""), other("voice_test", ""),
+                    other("", "Voice test"), other("future_kind", "")] {
+            app.history = vec![row];
+            assert!(super::DraftrApp::tray_dictation(&app.history).is_none());
+            app.copy_last_dictation(|_| panic!("unrelated row copied"));
+            app.history.insert(0, HistoryEntry { cleaned: "newest".into(), ..Default::default() });
+            app.history.insert(0, HistoryEntry { raw: "old".into(), ..Default::default() });
+            let mut copied = None;
+            app.copy_last_dictation(|text| { copied = Some(text); true });
+            assert_eq!(copied.as_deref(), Some("newest"));
+        }
+        app.history.push(HistoryEntry::default());
+        app.copy_last_dictation(|_| panic!("older text exposed"));
+        app.history.clear();
+        app.copy_last_dictation(|_| panic!("copied after clear"));
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn tray_never_copies_older_text_after_a_failed_save() {
         use crate::engine::UiEvent;
         let path = test_profile("unsaved-tray");
@@ -26969,8 +27141,13 @@ mod close_policy_tests {
         app.core.emit(UiEvent::History(crate::storage::HistoryEntry {
             raw: "Unrelated import".into(), kind: "file_import".into(), ..Default::default()
         }));
+        for kind in ["command", "voice_test"] {
+            app.core.emit(UiEvent::History(crate::storage::HistoryEntry {
+                raw: "Not a dictation".into(), kind: kind.into(), ..Default::default()
+            }));
+        }
         app.drain_events();
-        app.copy_last_dictation(|_| panic!("import must not replace the unsaved dictation"));
+        app.copy_last_dictation(|_| panic!("other rows must not replace the unsaved dictation"));
         app.remove_retained_at(0);
         app.copy_last_dictation(|_| panic!("removal is not permission to copy older text"));
         app.core.emit(UiEvent::History(crate::storage::HistoryEntry {
@@ -27087,6 +27264,141 @@ mod close_policy_tests {
         let mut reopened = make_test_app(&path);
         reopened.sync_lab_ui();
         assert!(reopened.runtime.workspace_retained.is_empty());
+        remove_test_profile(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permission_write_failure_blocks_restart_and_retries_without_losing_other_settings() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = test_profile("permission-retry");
+        let file = path.join("settings.json");
+        let mut app = make_test_app(&path);
+        app.settings.cloud_enabled = true;
+        app.settings.mcp_allow_writes = true;
+        app.saved = app.settings.clone();
+        let mut external = app.saved.clone();
+        external.quiet_mode = !app.settings.quiet_mode;
+        std::fs::write(&file, serde_json::to_vec_pretty(&external).unwrap()).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        app.settings.cloud_enabled = false;
+        app.settings.mcp_allow_writes = false;
+        app.persist_to(Some(&file));
+        assert!(app.saved.cloud_enabled && app.saved.mcp_allow_writes);
+        assert!(crate::storage::load_settings_from_strict(&file).unwrap().cloud_enabled);
+        assert!(!app.core.settings.lock().unwrap().cloud_enabled);
+        assert!(!app.core.settings.lock().unwrap().mcp_allow_writes);
+        assert!(app.update_restart_block_reason().unwrap().contains("unsaved"));
+        assert!(app.storage_warnings.iter().any(|w| w.contains("MCP/CLI access is unsaved")));
+        drop(held);
+        app.persist_to(Some(&file));
+        let reloaded = crate::storage::load_settings_from_strict(&file).unwrap();
+        assert!(!reloaded.cloud_enabled && !reloaded.mcp_allow_writes);
+        assert_eq!(reloaded.quiet_mode, external.quiet_mode);
+        assert!(app.pending_permission_warning().is_none());
+        assert!(!app.storage_warnings.iter().any(|w| w.starts_with("Could not save settings:")));
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn reverting_permissions_after_dismissing_warning_resets_core_immediately() {
+        use crate::ui::UiAction;
+        let path = test_profile("permissions-reverted");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.handle_actions(&ctx, vec![UiAction::SetCloudEnabled(true), UiAction::SetMcpAllowWrites(true)]);
+        app.persist_to(Some(&path)); // A directory is not a writable settings file.
+        assert!(app.pending_permission_warning().is_some());
+        app.storage_warnings.clear();
+        app.handle_actions(&ctx, vec![UiAction::SetCloudEnabled(false), UiAction::SetMcpAllowWrites(false)]);
+        assert!(!app.core.settings.lock().unwrap().cloud_enabled);
+        assert!(!app.core.settings.lock().unwrap().mcp_allow_writes);
+        assert!(app.pending_permission_warning().is_none());
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn unreadable_startup_has_unknown_access_and_no_pending_revocation() {
+        let path = test_profile("unreadable-permissions");
+        let file = path.join("settings.json");
+        std::fs::create_dir(&file).unwrap();
+        let outcome = crate::storage::load_settings_with_outcome_from(&file);
+        assert!(outcome.read_only_on_disk);
+        let mut app = make_test_app(&path);
+        app.settings_read_only = outcome.read_only_on_disk;
+        app.settings = outcome.settings;
+        app.saved = super::prepare_startup_settings_baseline(
+            &mut app.settings, outcome.is_fresh_install, false,
+        );
+        assert!(!app.saved.cloud_enabled && !app.saved.mcp_allow_writes);
+        assert_eq!(app.mcp_access_warning(), Some("Access unknown"));
+        assert!(app.pending_permission_warning().is_none());
+        assert!(app.can_safely_restart().is_ok());
+        std::fs::remove_dir(&file).unwrap();
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn mcp_badge_tracks_unsaved_changes_and_deliberate_undo() {
+        let path = test_profile("permission-badge");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        for (saved, warning) in [(true, "Unsaved · was on"), (false, "Unsaved · was off")] {
+            app.saved.mcp_allow_writes = saved;
+            app.handle_actions(&ctx, vec![crate::ui::UiAction::SetMcpAllowWrites(!saved)]);
+            app.persist_to(Some(&path)); // A directory cannot accept the new setting.
+            assert_eq!(app.mcp_access_warning(), Some(warning));
+            app.handle_actions(&ctx, vec![crate::ui::UiAction::SetMcpAllowWrites(saved)]);
+            app.persist();
+            assert_eq!(app.mcp_access_warning(), None);
+            assert!(app.pending_permission_warning().is_none());
+        }
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn read_only_permissions_cannot_be_enabled_or_falsely_acknowledged_on_exit() {
+        let path = test_profile("permissions-readonly");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.settings_read_only = true;
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::SetCloudEnabled(true),
+            crate::ui::UiAction::SetMcpAllowWrites(true)]);
+        assert!(!app.settings.cloud_enabled && !app.settings.mcp_allow_writes);
+        for cloud in [true, false] {
+            app.saved.cloud_enabled = cloud;
+            app.saved.mcp_allow_writes = !cloud;
+            assert!(app.quit_app(&ctx).unwrap_err().contains("unsaved"));
+            assert!(!app.quitting);
+            assert!(app.can_safely_restart().unwrap_err().contains("unsaved"));
+            assert_eq!(app.saved.cloud_enabled, cloud);
+            assert_eq!(app.saved.mcp_allow_writes, !cloud);
+        }
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn failed_update_preserves_call_poller_pause_state_and_error_across_retries() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        let path = test_profile("failed-update");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        let stop = Arc::clone(&app.call_detect_stop);
+        let shared = Arc::clone(&app.call_detect_shared);
+        for paused in [true, false] {
+            app.core.capture_paused.store(true, Ordering::Release);
+            shared.lock().unwrap().enabled = !paused;
+            app.finish_update_swap(&ctx, paused, Err("Update rollback failed.".into()));
+            assert!(!app.quitting);
+            assert!(!stop.load(Ordering::Acquire));
+            assert!(Arc::ptr_eq(&stop, &app.call_detect_stop));
+            assert!(Arc::ptr_eq(&shared, &app.call_detect_shared));
+            assert_eq!(shared.lock().unwrap().enabled, !paused);
+            assert_eq!(app.core.capture_paused.load(Ordering::Acquire), paused);
+            assert!(matches!(app.runtime.updater.snapshot().phase,
+                crate::updater::UpdatePhase::Error(ref msg) if msg.contains("rollback failed")));
+        }
         remove_test_profile(&path);
     }
 
@@ -28401,6 +28713,81 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn clear_history_drains_old_rows_keeps_recovery_and_accepts_new_rows() {
+        use crate::engine::{RetainedKind, UiEvent};
+        let path = test_profile("history-clear-queue");
+        let mut app = make_test_app_on_page(&path, super::Page::Insights);
+        let ctx = eframe::egui::Context::default();
+        let row = |text: &str| crate::storage::HistoryEntry {
+            cleaned: text.into(), raw: text.into(), kind: "dictation".into(),
+            ..Default::default()
+        };
+        app.core.emit(UiEvent::History(row("old private words")));
+        app.core.emit(UiEvent::Retained {
+            text: "draft".into(), reason: "kept".into(), kind: RetainedKind::Draft,
+        });
+        app.history_ui.last_filter = "private".into();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::ClearHistory]);
+        app.drain_events();
+        assert!(app.history.is_empty());
+        assert!(app.history_ui.last_filter.is_empty());
+        assert_eq!(app.voice_profile.total_words, 0);
+        assert_eq!(app.runtime.retained[0].0, "draft");
+        app.core.emit(UiEvent::History(row("after clear")));
+        app.drain_events();
+        app.refresh_insights_cache();
+        assert_eq!(app.history.len(), 1);
+        assert_eq!(app.history[0].cleaned, "after clear");
+        remove_test_profile(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_history_locked_file_reconciles_rows_invalidates_workers_and_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let path = test_profile("history-clear-partial");
+        let mut app = make_test_app_on_page(&path, super::Page::Insights);
+        let files = ["history.jsonl", "history.1.jsonl", "app-icons.json",
+            crate::voice_profile::CACHE_FILENAME, crate::diagnostics::FLIGHT_RECORDER_FILE];
+        for &locked in &files {
+            for &name in &files {
+                std::fs::write(path.join(name), format!("{{\"raw\":\"{name}\"}}\n")).unwrap();
+            }
+            let reader = std::fs::OpenOptions::new().read(true).share_mode(3)
+                .open(path.join(locked)).unwrap();
+            app.history = crate::storage::load_history_from(&path);
+            assert_eq!(app.history.len(), 2);
+            app.voice_profile_cache.narrative = "stale".into();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let report = Arc::new(AtomicBool::new(false));
+            app.narrative_cancel = Some(cancel.clone());
+            app.report_cancel = Some(report.clone());
+            let clear = || crate::storage::clear_history_in(&path);
+            let reload = || crate::storage::load_history_from(&path);
+            app.clear_history_with(clear, reload);
+            assert!(app.toast.as_ref().unwrap().0.contains("incomplete"));
+            assert!(cancel.load(Ordering::Acquire) && report.load(Ordering::Acquire));
+            assert!(app.voice_profile_cache.narrative.is_empty());
+            assert!(path.join(locked).exists());
+            let expected = if locked == crate::voice_profile::CACHE_FILENAME {
+                assert!(files.iter().all(|name| path.join(name).exists()));
+                2
+            } else {
+                usize::from(locked.starts_with("history."))
+            };
+            assert_eq!(app.history.len(), expected);
+            assert_eq!(reload().len(), app.history.len());
+            drop(reader);
+            app.clear_history_with(clear, reload);
+            assert_eq!(app.toast.as_ref().unwrap().0, "History cleared");
+            assert!(files.iter().all(|name| !path.join(name).exists()));
+            assert!(reload().is_empty() && app.history.is_empty());
+        }
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn clear_history_wipes_voice_profile_cache_cancels_narrative_and_blocks_when_busy() {
         let path = test_profile("clear_history_privacy");
         let mut app = make_test_app_on_page(&path, super::Page::Insights);
@@ -28709,6 +29096,138 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn scratchpad_failed_save_blocks_navigation_quit_and_late_dictation_until_fixed() {
+        use crate::ui::UiAction;
+        let path = test_profile("scratchpad-pending");
+        let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
+        let ctx = eframe::egui::Context::default();
+        let a = app.scratchpad.create_note("A", "first", None, "manual", 1).id;
+        let b = app.scratchpad.create_note("B", "second", None, "manual", 2).id;
+        let oversized = "x".repeat(crate::scratchpad::MAX_NOTE_BODY_BYTES + 1);
+        app.handle_actions(&ctx, vec![UiAction::ScratchpadSelect(a)]);
+        app.scratchpad_ui.editor_body = oversized.clone();
+        app.handle_actions(&ctx, vec![
+            UiAction::ScratchpadUpdate { id: a, title: "A".into(), body: oversized.clone() },
+            UiAction::ScratchpadSelect(b),
+            UiAction::ScratchpadUpdate { id: b, title: "B".into(), body: "wrong".into() },
+            UiAction::ScratchpadDelete(a),
+        ]);
+        assert!(app.quit_app(&ctx).unwrap_err().contains("unsaved"));
+        assert!(!app.quitting);
+        assert!(app.can_safely_restart().is_err());
+        app.append_dictation_to_scratchpad(Some(a), "late voice");
+        assert_eq!(app.runtime.retained.last().unwrap().0, "late voice");
+        assert_eq!(app.scratchpad_ui.selected_note_id, Some(a));
+        assert_eq!(app.scratchpad_ui.editor_body, oversized);
+        assert_eq!(app.scratchpad_ui.dirty_note.as_ref().unwrap().body, oversized);
+        assert_eq!(app.scratchpad.get(a).unwrap().body, "first");
+        assert_eq!(app.scratchpad.get(b).unwrap().body, "second");
+        app.stage_scratchpad_edit(a, "A".into(), "corrected".into());
+        app.handle_actions(&ctx, vec![UiAction::ScratchpadSelect(b)]);
+        assert_eq!(app.scratchpad_ui.selected_note_id, Some(b));
+        assert_eq!(app.scratchpad.get(a).unwrap().body, "corrected");
+        assert!(app.scratchpad_ui.dirty_note.is_none());
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn scratchpad_conflict_reload_keeps_external_state_and_selects_local_recovery_once() {
+        for deleted in [false, true] {
+            let path = test_profile("scratchpad-conflict");
+            let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
+            let id = app.scratchpad.create_note("Plan", "base", None, "manual", 1).id;
+            app.scratchpad_ui.selected_note_id = Some(id);
+            app.sync_selected_scratchpad_editor();
+            app.stage_scratchpad_edit(id, "Plan".into(), "- [ ] Local".into());
+            let mut external = app.scratchpad.clone();
+            if deleted {
+                external.delete_note(id);
+            } else {
+                external.get_mut(id).unwrap().body = "external".into();
+            }
+            let file = path.join("scratchpad.json");
+            crate::scratchpad::save_scratchpad_to(&file, &external).unwrap();
+            for _ in 0..2 {
+                app.reload_external_stores_in(&path, true).unwrap();
+                let disk = crate::scratchpad::load_scratchpad_from_strict(&file).unwrap();
+                assert_eq!(disk.get(id).map(|n| n.body.as_str()), (!deleted).then_some("external"));
+                let selected = app.scratchpad_ui.selected_note_id.unwrap();
+                assert_ne!(selected, id);
+                assert_eq!(disk.get(selected).unwrap().body, "- [ ] Local");
+                assert_eq!(app.scratchpad_ui.editor_body, "- [ ] Local");
+                assert_eq!(disk.notes.len(), external.notes.len() + 1);
+                assert!(app.scratchpad_ui.dirty_note.is_none());
+                assert!(app.unified_tasks.iter().any(|t| t.text == "Local"));
+            }
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    #[test]
+    fn scratchpad_full_conflict_can_move_to_kept_text_without_overwriting_disk() {
+        use crate::ui::UiAction;
+        let path = test_profile("scratchpad-full");
+        let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
+        let ctx = eframe::egui::Context::default();
+        let id = app.scratchpad.create_note("Plan", "before", None, "manual", 1).id;
+        app.scratchpad_ui.selected_note_id = Some(id);
+        app.sync_selected_scratchpad_editor();
+        app.stage_scratchpad_edit(id, "Plan".into(), "local".into());
+        app.scratchpad.get_mut(id).unwrap().body = "external".into();
+        while app.scratchpad.notes.len() < crate::scratchpad::MAX_SCRATCHPAD_NOTES {
+            app.scratchpad.create_note("", "extra", None, "manual", 1);
+        }
+        app.flush_scratchpad_edits();
+        assert!(app.scratchpad_ui.dirty_note.is_some());
+        app.handle_actions(&ctx, vec![UiAction::ScratchpadKeepDraft(id)]);
+        assert_eq!(app.runtime.retained.last().unwrap().0, "Plan\n\nlocal");
+        assert_eq!(app.scratchpad.get(id).unwrap().body, "external");
+        assert!(app.scratchpad_ui.dirty_note.is_none());
+        assert!(app.quit_app(&ctx).unwrap_err().contains("kept text"));
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn scratchpad_restore_undo_must_not_overwrite_later_edits() {
+        use crate::ui::UiAction;
+        let path = test_profile("scratchpad-undo");
+        let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
+        let ctx = eframe::egui::Context::default();
+        let n = app.scratchpad.create_note("Plan", "before", None, "manual", 1);
+        let id = n.id;
+        app.scratchpad.get_mut(id).unwrap().versions.push(crate::scratchpad::NoteVersion {
+            title: "Plan".into(), body: "prior".into(), ..Default::default()
+        });
+        app.handle_actions(&ctx, vec![UiAction::ScratchpadSelect(id),
+            UiAction::ScratchpadRestoreVersion { id, version_index: 0 }]);
+        assert_eq!(app.scratchpad.get(id).unwrap().body, "prior");
+        app.scratchpad.get_mut(id).unwrap().body = "newer".into();
+        app.handle_actions(&ctx, vec![UiAction::ScratchpadUndo]);
+        assert_eq!(app.scratchpad.get(id).unwrap().body, "newer");
+        assert!(app.scratchpad_ui.error.is_some());
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn scratchpad_ui_rejects_reordered_checklist_then_accepts_fresh_key() {
+        let path = test_profile("scratchpad-key");
+        let mut app = make_test_app_on_page(&path, super::Page::Tasks);
+        let ctx = eframe::egui::Context::default();
+        let id = app.scratchpad.create_note("List", "- [ ] Alpha\n- [ ] Beta", None, "manual", 1).id;
+        app.refresh_unified_tasks();
+        let alpha = |a: &super::DraftrApp| a.unified_tasks.iter().find(|t| t.text == "Alpha").unwrap().key.clone();
+        let old = alpha(&app);
+        let reordered = "- [ ] Beta\n- [ ] Alpha";
+        app.scratchpad.get_mut(id).unwrap().body = reordered.into();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::TaskToggle(old)]);
+        assert_eq!(app.scratchpad.get(id).unwrap().body, reordered);
+        let fresh = alpha(&app);
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::TaskToggle(fresh)]);
+        assert_eq!(app.scratchpad.get(id).unwrap().body.to_lowercase(), "- [ ] beta\n- [x] alpha");
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn debounced_scratchpad_typing_merges_with_external_mcp_reload_and_flushes_on_transitions() {
         let path = test_profile("scratchpad-debounce-merge");
         let mut app = make_test_app_on_page(&path, super::Page::Scratchpad);
@@ -29010,6 +29529,7 @@ mod close_policy_tests {
         // Post-restore edit invalidates stale RestoredVersion undo; oversized flush preserves dirty_note.
         app.scratchpad_ui.last_undo = Some(crate::ui::ScratchpadUndoRecord::RestoredVersion {
             note_id: nid,
+            restored: Box::new(app.scratchpad.get(nid).unwrap().clone()),
             previous_title: "Old".into(),
             previous_body: "Old".into(),
             previous_versions: Vec::new(),

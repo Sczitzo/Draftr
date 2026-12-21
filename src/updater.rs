@@ -1156,93 +1156,159 @@ pub fn swap_and_relaunch(
     {
     verify_staged_file(staged_path, update, current_version, public_key_b64)?;
 
-    let backup = backup_exe_path(current_exe);
-    clear_or_retire_backup_with(&backup, remove_file_if_regular)?;
+    swap_verified_binaries(current_exe, staged_path, update.companion_cli.is_some(), retry_rename, || {
+        if launch_replacement {
+            std::process::Command::new(current_exe)
+                .arg("--after-update")
+                .arg(std::process::id().to_string())
+                .spawn()?;
+        }
+        Ok(())
+    })
+    }
+}
 
-    // Track companion CLI swap so both binaries roll back together on any failure.
-    let cli_swap = if update.companion_cli.is_some() {
-        let cli_target = companion_cli_path_for_exe(current_exe)
-            .ok_or_else(|| "Could not determine companion CLI install path.".to_owned())?;
-        let cli_staged = companion_cli_staged_path_for_staged_exe(staged_path)
-            .ok_or_else(|| "Could not determine companion CLI staging path.".to_owned())?;
-        let cli_backup = backup_exe_path(&cli_target);
-        clear_or_retire_backup_with(&cli_backup, remove_file_if_regular)?;
-        Some((cli_target, cli_staged, cli_backup))
-    } else {
-        None
+// A successful rename alone does not establish that the previous pair is back.
+// Read the old binaries once before touching either path, then again on failure.
+fn installed_digest(path: &Path) -> Result<Option<ring::digest::Digest>, String> {
+    if is_symlink_or_reparse(path)? {
+        return Err(format!("Refusing to update a link at {}.", path.display()));
+    }
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Could not open {}: {e}", path.display())),
     };
+    let mut hasher = Context::new(&SHA256);
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        if n == 0 {
+            return Ok(Some(hasher.finish()));
+        }
+        hasher.update(&buffer[..n]);
+    }
+}
 
-    let mut cli_had_original = false;
-    let mut cli_installed = false;
-    if let Some((ref cli_target, ref cli_staged, ref cli_backup)) = cli_swap {
-        if is_symlink_or_reparse(cli_target)? {
-            return Err(format!("Refusing symlink companion CLI {}.", cli_target.display()));
+struct BinarySwap {
+    target: PathBuf,
+    staged: PathBuf,
+    backup: PathBuf,
+    original: Option<ring::digest::Digest>,
+    moved: bool,
+    installed: bool,
+}
+
+impl BinarySwap {
+    fn prepare(target: PathBuf, staged: PathBuf, optional: bool) -> Result<Self, String> {
+        let backup = backup_exe_path(&target);
+        let original = installed_digest(&target)?;
+        if original.is_none() && (!optional || backup.try_exists().map_err(|e| e.to_string())?) {
+            return Err(format!(
+                "{} is missing. Check {} and restore the previous installation before updating.",
+                target.display(), backup.display()
+            ));
         }
-        if cli_target.exists() {
-            retry_rename(cli_target, cli_backup).map_err(|e| {
-                format!("Could not move current draftr-cli.exe aside for update: {e}")
-            })?;
-            cli_had_original = true;
-        }
-        if let Err(err) = retry_rename(cli_staged, cli_target) {
-            if cli_had_original {
-                let _ = retry_rename(cli_backup, cli_target);
-            }
-            return Err(format!("Could not install new draftr-cli.exe (rolled back): {err}"));
-        }
-        cli_installed = true;
+        Ok(Self { target, staged, backup, original, moved: false, installed: false })
     }
 
-    let rollback_cli = |installed: bool, had_original: bool| {
-        if installed {
-            if let Some((ref cli_target, ref cli_staged, ref cli_backup)) = cli_swap {
-                let _ = retry_rename(cli_target, cli_staged);
-                if had_original {
-                    let _ = retry_rename(cli_backup, cli_target);
-                }
+    fn install(&mut self, rename: &impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+        if self.original.is_some() {
+            rename(&self.target, &self.backup)
+                .map_err(|e| format!("Could not move {} aside: {e}", self.target.display()))?;
+            self.moved = true;
+        }
+        rename(&self.staged, &self.target)
+            .map_err(|e| format!("Could not install {}: {e}", self.target.display()))?;
+        self.installed = true;
+        Ok(())
+    }
+
+    fn rollback(&self, rename: &impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if self.installed {
+            if let Err(e) = rename(&self.target, &self.staged) {
+                errors.push(format!("could not move the replacement aside ({e})"));
             }
         }
-    };
+        if self.moved {
+            if let Err(e) = rename(&self.backup, &self.target) {
+                errors.push(format!("could not restore {} ({e})", self.backup.display()));
+            }
+        }
+        match installed_digest(&self.target) {
+            Ok(actual) if actual.as_ref().map(|d| d.as_ref()) == self.original.as_ref().map(|d| d.as_ref()) => return Ok(()),
+            Ok(_) => errors.push("previous installation state does not match".into()),
+            Err(e) => errors.push(e),
+        }
+        // An occupied target normally means .old is safe to clean on next launch.
+        // Keep an unrestored original out of that cleanup namespace.
+        let mut backup = self.backup.clone();
+        if self.moved && self.target.exists() && self.backup.exists() {
+            let mut recovery = self.target.as_os_str().to_owned();
+            recovery.push(".recovery");
+            let recovery = PathBuf::from(recovery);
+            // A running CLI can deny renames but still allow reads. Keep a
+            // verified copy outside the startup cleanup namespace in that case.
+            let rescue = (|| -> Result<PathBuf, String> {
+                let mut dest = recovery.clone();
+                if dest.try_exists().map_err(|e| e.to_string())? {
+                    dest = recovery.with_extension(format!("recovery.{}", std::process::id()));
+                }
+                let mut source = File::open(&self.backup).map_err(|e| e.to_string())?;
+                let mut out = fs::OpenOptions::new().write(true).create_new(true)
+                    .open(&dest).map_err(|e| e.to_string())?;
+                std::io::copy(&mut source, &mut out).map_err(|e| e.to_string())?;
+                out.sync_all().map_err(|e| e.to_string())?;
+                drop(out);
+                if installed_digest(&dest)?.as_ref().map(|d| d.as_ref()) != self.original.as_ref().map(|d| d.as_ref()) {
+                    return Err("recovery copy did not match the original".into());
+                }
+                Ok(dest)
+            })();
+            match rescue {
+                Ok(path) => backup = path,
+                Err(e) => errors.push(format!("copy the .old backup before restarting Draftr ({e})")),
+            }
+        }
+        Err(format!("{}: {}. Check {}.", self.target.display(), errors.join(", "), backup.display()))
+    }
+}
 
-    if let Err(e) = retry_rename(current_exe, &backup) {
-        rollback_cli(cli_installed, cli_had_original);
+fn swap_verified_binaries(
+    current_exe: &Path,
+    staged_path: &Path,
+    with_cli: bool,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    launch: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut binaries = Vec::new();
+    if with_cli {
+        let target = companion_cli_path_for_exe(current_exe)
+            .ok_or("Could not determine companion CLI install path.")?;
+        let staged = companion_cli_staged_path_for_staged_exe(staged_path)
+            .ok_or("Could not determine companion CLI staging path.")?;
+        binaries.push(BinarySwap::prepare(target, staged, true)?);
+    }
+    binaries.push(BinarySwap::prepare(current_exe.into(), staged_path.into(), false)?);
+    for binary in &binaries {
+        clear_or_retire_backup_with(&binary.backup, remove_file_if_regular)?;
+    }
+    let result = binaries.iter_mut().try_for_each(|binary| binary.install(&rename))
+        .and_then(|_| launch().map_err(|e| format!("New Draftr update failed to launch: {e}")));
+    if let Err(reason) = result {
+        let failures: Vec<_> = binaries.iter().rev()
+            .filter_map(|binary| binary.rollback(&rename).err())
+            .collect();
+        if failures.is_empty() {
+            return Err(format!("{reason}. Update rolled back. Previous installation verified."));
+        }
         return Err(format!(
-            "Could not move current Draftr executable aside for update: {e}"
+            "Update rollback failed. {} Restore the previous files or reinstall the previous release. {reason}",
+            failures.join(" ")
         ));
     }
-
-    if let Err(err) = retry_rename(staged_path, current_exe) {
-        rollback_cli(cli_installed, cli_had_original);
-        return match retry_rename(&backup, current_exe) {
-            Ok(()) => Err(format!("Could not install new Draftr update (rolled back): {err}")),
-            Err(rb) => Err(format!(
-                "Could not install new Draftr update ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
-                backup.display()
-            )),
-        };
-    }
-
-    if launch_replacement {
-        let spawn = std::process::Command::new(current_exe)
-            .arg("--after-update")
-            .arg(std::process::id().to_string())
-            .spawn();
-        if let Err(err) = spawn {
-            rollback_cli(cli_installed, cli_had_original);
-            let _ = retry_rename(current_exe, staged_path);
-            return match retry_rename(&backup, current_exe) {
-                Ok(()) => Err(format!(
-                    "New Draftr update failed to launch (rolled back to previous version): {err}"
-                )),
-                Err(rb) => Err(format!(
-                    "New Draftr update failed to launch ({err}) and rollback failed ({rb}); previous executable is saved at {}.",
-                    backup.display()
-                )),
-            };
-        }
-    }
     Ok(())
-    }
 }
 
 /// Runs BEFORE `single_instance()` ONLY when launched with `--after-update <pid>`.
@@ -1271,6 +1337,10 @@ pub fn cleanup_update_files() {
 }
 
 fn cleanup_single_binary_update_files(target: &Path) {
+    // A missing target can leave its only recoverable copy at .old.
+    if !target.is_file() {
+        return;
+    }
     let backup = backup_exe_path(target);
     if backup.exists() {
         // Non-blocking single attempt so a long-lived IDE MCP session mapping `Draftr.exe.old`
@@ -1818,6 +1888,81 @@ mod tests {
             "cancel_or_postpone must transition Downloading -> Available immediately, got: {:?}",
             mgr.snapshot().phase
         );
+    }
+
+    #[test]
+    fn update_rollback_verifies_both_paths_and_protects_unrestored_backups() {
+        use std::io::{Error, ErrorKind};
+        let root = std::env::temp_dir().join(format!(
+            "draftr-rollback-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        for case in ["cli-install", "gui-move", "gui-install", "launch", "new-cli", "bad-restore",
+                     "cli-lost", "both-lost", "cli-occupied"] {
+            let dir = root.join(case);
+            fs::create_dir_all(&dir).unwrap();
+            let gui = dir.join("Draftr.exe");
+            let cli = dir.join(CLI_ASSET_NAME);
+            let staged = staged_exe_path(&gui);
+            let staged_cli = staged_exe_path(&cli);
+            fs::write(&gui, b"old GUI").unwrap();
+            if case != "new-cli" {
+                fs::write(&cli, b"old CLI").unwrap();
+            }
+            fs::write(&staged, b"next GUI").unwrap();
+            fs::write(&staged_cli, b"next CLI").unwrap();
+            let result = swap_verified_binaries(&gui, &staged, true, |from, to| {
+                let denied = match case {
+                    "cli-install" => from == staged_cli,
+                    "gui-move" => from == gui,
+                    "gui-install" => from == staged,
+                    "cli-lost" => to == cli,
+                    "both-lost" => from == backup_exe_path(&cli) || from == backup_exe_path(&gui),
+                    "cli-occupied" => from == cli && to == staged_cli || from == backup_exe_path(&cli),
+                    _ => false,
+                };
+                if denied {
+                    return Err(Error::from(ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)?;
+                if case == "bad-restore" && from == backup_exe_path(&cli) {
+                    fs::write(to, b"wrong CLI")?;
+                }
+                Ok(())
+            }, || Err(Error::other("launch failure")));
+            let message = result.unwrap_err();
+            cleanup_update_files_for(&gui);
+            if case == "both-lost" {
+                assert!(message.contains("Draftr.exe.old"));
+                assert_eq!(fs::read(backup_exe_path(&gui)).unwrap(), b"old GUI");
+                assert!(!gui.exists());
+            } else {
+                assert_eq!(fs::read(&gui).unwrap(), b"old GUI");
+            }
+            if matches!(case, "cli-lost" | "both-lost" | "cli-occupied" | "bad-restore") {
+                assert!(message.contains("rollback failed"), "{case}: {message}");
+                assert!(message.contains(CLI_ASSET_NAME));
+                assert!(!message.contains("rolled back"));
+                if case == "cli-occupied" {
+                    cleanup_single_binary_update_files(&cli);
+                    assert!(message.contains("draftr-cli.exe.recovery"));
+                    assert_eq!(fs::read(dir.join("draftr-cli.exe.recovery")).unwrap(), b"old CLI");
+                } else if case != "bad-restore" {
+                    assert!(!cli.exists());
+                    assert_eq!(fs::read(backup_exe_path(&cli)).unwrap(), b"old CLI");
+                    // A retry must not silently treat the missing CLI as a first install.
+                    assert!(BinarySwap::prepare(cli.clone(), staged_cli, true).is_err());
+                }
+            } else {
+                assert!(message.contains("rolled back"), "{case}: {message}");
+                if case == "new-cli" {
+                    assert!(!cli.exists());
+                } else {
+                    assert_eq!(fs::read(&cli).unwrap(), b"old CLI");
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

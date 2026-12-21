@@ -121,7 +121,7 @@ pub const RELEASES: &[ReleaseEntry] = &[
             },
             ReleaseHighlight {
                 title: "Keep control of assistant requests",
-                detail: "MCP starts read-only. Enable Allow MCP write tools to receive task requests. If a meeting changes or 15 minutes pass, ask for a fresh request.",
+                detail: "MCP starts read-only. Enable Allow MCP/CLI writes to receive task requests. If a meeting changes or 15 minutes pass, ask for a fresh request.",
             },
         ],
     },

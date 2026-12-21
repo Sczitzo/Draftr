@@ -2094,8 +2094,7 @@ fn render_window_options_body(
                     },
                 );
                 compact_divider(ui, p);
-                let can_clear = !view.history.is_empty()
-                    && view.snap.phase == crate::engine::Phase::Idle
+                let can_clear = view.snap.phase == crate::engine::Phase::Idle
                     && view.stacked_in_flight == 0
                     && !view.file_import.active;
                 if !can_clear {
@@ -2106,7 +2105,7 @@ fn render_window_options_body(
                     p,
                     "Dictation history",
                     Some(
-                        "Clears history and Voice Profile stats. Drafts, Scratchpad & Meetings stay safe.",
+                        "Clears history and caches. Keeps drafts, notes and exported cards.",
                     ),
                     150.0,
                     |ui| {

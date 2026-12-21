@@ -363,6 +363,8 @@ pub struct MeetingState {
     draft_id: u64,
     draft_ts: String,
     active_template_id: Option<String>,
+    saving_recording: bool,
+    pending_draft: Option<crate::meeting::MeetingDraft>,
     pub live_notes: String,
     pub live_segments: Vec<crate::meeting::TranscriptSegment>,
     pub last_completed_note_id: Option<u64>,
@@ -703,16 +705,16 @@ impl Core {
         let initial_notes = if preview {
             sample_meeting_notes()
         } else {
-            let mut loaded = crate::meeting::load_meetings();
-            if let Some(msg) = recover_meeting_draft_into(
-                &mut loaded,
-                crate::meeting::load_draft(),
-                crate::meeting::save_meetings,
-                crate::meeting::clear_draft,
-            ) {
-                initial_meeting_status = msg;
+            match recover_meeting_archive(&crate::storage::data_dir()) {
+                Ok((notes, status)) => {
+                    initial_meeting_status = status.unwrap_or_default();
+                    notes
+                }
+                Err(err) => {
+                    initial_meeting_status = format!("Meeting recovery paused. {err}");
+                    crate::meeting::load_meetings()
+                }
             }
-            loaded
         };
         let core = Arc::new(Core {
             shared: Mutex::new(Shared {
@@ -937,11 +939,61 @@ impl Core {
         self.repaint();
     }
 
-    pub fn set_meeting_live_notes(&self, notes: String) {
+    pub fn set_meeting_live_notes(&self, notes: String) -> bool {
         let mut m = self.meeting.lock().unwrap();
-        if m.active || m.transcribing {
-            m.live_notes = notes;
+        if !m.active {
+            return false;
         }
+        m.live_notes = notes;
+        true
+    }
+
+    /// Don't let Quit, update or a new recording abandon the only in-memory copy.
+    pub fn retry_pending_meeting(&self) -> Result<(), String> {
+        self.retry_pending_meeting_with(|draft| {
+            let expected_id = self.meeting.lock().unwrap().draft_id;
+            crate::meeting::save_matching_draft_at(
+                &crate::storage::data_dir().join(crate::meeting::DRAFT_FILENAME),
+                draft,
+                expected_id,
+            )
+        })
+    }
+
+    fn retry_pending_meeting_with(
+        &self,
+        save: impl FnOnce(&crate::meeting::MeetingDraft) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        let _io = self.draft_io.lock().unwrap();
+        let draft = {
+            let m = self.meeting.lock().unwrap();
+            if m.saving_recording {
+                return Err("Meeting save is still in progress. Please try again.".into());
+            }
+            let Some(draft) = m.pending_draft.clone() else { return Ok(()); };
+            draft
+        };
+        save(&draft).map_err(|e| format!("Meeting still unsaved. Please retry. {e}"))?;
+        let mut m = self.meeting.lock().unwrap();
+        m.pending_draft = None;
+        m.live_notes.clear();
+        m.status = "Meeting draft saved for recovery.".into();
+        Ok(())
+    }
+
+    fn prepare_meeting_archive(&self) -> Result<(), String> {
+        self.retry_pending_meeting()?;
+        let _draft = self.draft_io.lock().unwrap();
+        let _io = self.meetings_io.lock().unwrap();
+        let dir = crate::storage::data_dir();
+        let (notes, _) = recover_meeting_archive(&dir)?;
+        if dir.join(crate::meeting::DRAFT_FILENAME).try_exists().map_err(|e| e.to_string())? {
+            return Err("Recover the previous meeting draft before recording another meeting.".into());
+        }
+        let mut m = self.meeting.lock().unwrap();
+        m.notes = notes;
+        m.notes_ver = m.notes_ver.wrapping_add(1);
+        Ok(())
     }
 
     pub fn cancel_meeting_qa(&self) {
@@ -1799,8 +1851,11 @@ impl Core {
         S: FnOnce(&crate::meeting::MeetingDraft) -> std::io::Result<()>,
     {
         let _io = self.draft_io.lock().unwrap();
-        if self.meeting.lock().unwrap().gen != my_gen {
-            return Ok(false);
+        {
+            let m = self.meeting.lock().unwrap();
+            if m.gen != my_gen || !m.active {
+                return Ok(false);
+            }
         }
         match save_draft(draft) {
             Ok(()) => Ok(true),
@@ -3927,9 +3982,10 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
     } else {
         join_non_empty(&parts, "")
     };
-    if transcript.is_empty() {
+    if transcript.is_empty() && live_notes.trim().is_empty() {
         {
             let mut m = core.meeting.lock().unwrap();
+            m.saving_recording = false;
             if m.gen == my_gen {
                 m.transcribing = false;
                 m.started = None;
@@ -4003,30 +4059,46 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
             if !preview {
                 core.clear_meeting_draft_for_id_with(draft_id, &mut load_draft, &mut clear_draft);
             }
+            let mut m = core.meeting.lock().unwrap();
+            m.saving_recording = false;
+            if transcript.is_empty() {
+                if m.gen == my_gen {
+                    m.transcribing = false;
+                    m.started = None;
+                    m.last_completed_note_id = Some(saved_note_id);
+                    m.status = format!("Saved typed meeting notes. {}", chunk_warning
+                        .unwrap_or_else(|| "No speech was detected.".into()));
+                }
+                drop(m);
+                core.repaint();
+                return;
+            }
         }
         Ok(false) => return,
         Err(err) => {
-            let mut draft_err: Option<std::io::Error> = None;
-            if !preview {
-                let _io = core.draft_io.lock().unwrap();
-                let (same_gen, idle) = {
-                    let m = core.meeting.lock().unwrap();
-                    (m.gen == my_gen, !m.active && !m.transcribing)
-                };
-                if same_gen || (idle && load_draft().is_none_or(|d| d.id == draft_id)) {
-                    if let Err(e) = save_draft(&crate::meeting::MeetingDraft {
-                        id: if draft_id != 0 { draft_id } else { now_unix },
-                        ts: ts.clone(),
-                        loopback_used,
-                        duration_secs,
-                        parts,
-                        segments,
-                    }) {
-                        draft_err = Some(e);
-                    }
-                }
-            }
+            let draft = crate::meeting::MeetingDraft {
+                id: if saved_note_id != 0 { saved_note_id } else if draft_id != 0 { draft_id } else { now_unix },
+                ts: ts.clone(),
+                loopback_used,
+                duration_secs,
+                parts,
+                segments,
+                my_notes: live_notes,
+            };
+            let _io = core.draft_io.lock().unwrap();
+            let draft_err = if preview {
+                None
+            } else if load_draft().is_some_and(|d| d.id != draft_id) {
+                Some(std::io::Error::other("Another meeting draft is pending"))
+            } else {
+                save_draft(&draft).err()
+            };
             let mut m = core.meeting.lock().unwrap();
+            m.saving_recording = false;
+            if draft_err.is_some() {
+                m.live_notes = draft.my_notes.clone();
+                m.pending_draft = Some(draft);
+            }
             if m.gen == my_gen || (!m.active && !m.transcribing) {
                 if m.gen == my_gen {
                     m.transcribing = false;
@@ -4036,7 +4108,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
                     Some(de) => {
                         format!("Couldn't save meeting note to disk: {err} (draft backup failed: {de})")
                     }
-                    None => format!("Couldn't save meeting note to disk: {err}"),
+                    None => format!("Saved recovery draft. Couldn't save meeting note to disk: {err}"),
                 };
             }
             drop(m);
@@ -4147,6 +4219,45 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
     }
 }
 
+/// Keep ownership of Stop's audio and notes until the worker has started.
+/// On thread exhaustion, finish on the controller instead of dropping the job.
+fn run_meeting_finalizer(
+    job: impl FnOnce() + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    let pending = Arc::new(Mutex::new(Some(job)));
+    let worker = pending.clone();
+    if spawn(Box::new(move || {
+        let job = worker.lock().unwrap().take().unwrap();
+        job();
+    })).is_err() {
+        let job = pending.lock().unwrap().take().unwrap();
+        job();
+    }
+}
+
+/// Read, merge, cap and replace under one interprocess lock. Never feed a
+/// display-only fallback (empty on read errors) into an archive write.
+fn recover_meeting_archive(
+    dir: &std::path::Path,
+) -> Result<(Vec<crate::meeting::MeetingNote>, Option<String>), String> {
+    let _lock = crate::storage::DataWriteLock::acquire()?;
+    let path = dir.join("meetings.json");
+    let mut notes = crate::meeting::load_meetings_from_strict(&path)?;
+    let backup = dir.join(crate::meeting::DRAFT_FILENAME);
+    let Some(draft) = crate::meeting::load_draft_strict_at(&backup)
+        .map_err(|e| format!("Unreadable meeting draft. {e}"))? else {
+        return Ok((notes, None));
+    };
+    let status = recover_meeting_draft_into(
+        &mut notes,
+        Some(draft),
+        |candidate| crate::meeting::save_meetings_to(&path, candidate),
+        || crate::meeting::clear_draft_at(&backup),
+    );
+    Ok((notes, status))
+}
+
 fn recover_meeting_draft_into<S, C>(
     notes: &mut Vec<crate::meeting::MeetingNote>,
     draft: Option<crate::meeting::MeetingDraft>,
@@ -4158,10 +4269,6 @@ where
     C: FnOnce(),
 {
     let draft = draft?;
-    if draft.id != 0 && notes.iter().any(|n| n.id == draft.id) {
-        clear_draft();
-        return None;
-    }
     let transcript = if !draft.segments.is_empty() {
         let rendered = crate::meeting::format_segments_transcript(&draft.segments);
         if rendered.is_empty() {
@@ -4172,7 +4279,7 @@ where
     } else {
         join_non_empty(&draft.parts, "")
     };
-    if transcript.is_empty() {
+    if transcript.is_empty() && draft.my_notes.trim().is_empty() {
         clear_draft();
         return None;
     }
@@ -4182,10 +4289,26 @@ where
         draft.ts
     };
     let max_existing = notes.iter().map(|n| n.id).max().unwrap_or(0);
-    let id = if draft.id != 0 {
+    // Imports can claim a recording's ID. A matching number alone does
+    // not prove the draft was committed. A completed recording may also
+    // contain additional speech after the last checkpoint.
+    let recovered_title = format!("Recovered Meeting — {ts}");
+    let occupied = draft.id != 0 && notes.iter().any(|n| n.id == draft.id);
+    if notes.iter().any(|n| {
+        (n.id == draft.id || n.title == recovered_title)
+            && n.ts == ts
+            && (draft.my_notes.is_empty() || n.my_notes == draft.my_notes)
+            && n.transcript.starts_with(&transcript)
+    }) {
+        clear_draft();
+        return None;
+    }
+    let id = if draft.id != 0 && !occupied {
         draft.id
+    } else if let Some(id) = max_existing.checked_add(1) {
+        id
     } else {
-        max_existing.saturating_add(1)
+        return Some("No free meeting ID. The recovery draft was kept.".into());
     };
     let mut candidate = notes.clone();
     candidate.insert(
@@ -4193,11 +4316,12 @@ where
         crate::meeting::MeetingNote {
             id,
             ts: ts.clone(),
-            title: format!("Recovered Meeting — {ts}"),
+            title: recovered_title,
             duration_secs: draft.duration_secs,
             loopback_used: draft.loopback_used,
             transcript,
             segments: draft.segments,
+            my_notes: draft.my_notes,
             summary: String::new(),
             action_items: Vec::new(),
             ..Default::default()
@@ -4208,7 +4332,7 @@ where
         Ok(()) => {
             *notes = candidate;
             clear_draft();
-            Some("Recovered unsaved meeting transcript from previous session.".into())
+            Some("Recovered unsaved meeting from previous session.".into())
         }
         Err(err) => Some(format!(
             "Found unsaved meeting draft, but couldn't save it: {err}"
@@ -5388,6 +5512,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         continue;
                     }
                 }
+                if !core.preview {
+                    if let Err(err) = core.prepare_meeting_archive() {
+                        let _ = reply.send(Err(format!("Meeting recovery paused. {err}")));
+                        continue;
+                    }
+                }
                 let s = core.settings();
                 let my_gen = {
                     let mut m = core.meeting.lock().unwrap();
@@ -5448,6 +5578,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 const MAX_CHUNK_SECS: usize = 25;
                                 let max_chunk_samples = MAX_CHUNK_SECS * speech::SAMPLE_RATE;
                                 let mut out = MeetingDrainOutput::default();
+                                let mut saved_notes = String::new();
                                 loop {
                                     std::thread::sleep(Duration::from_millis(500));
                                     let keep_going = {
@@ -5456,6 +5587,25 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     };
                                     if !keep_going {
                                         break;
+                                    }
+                                    // Checkpoint typed edits even if no speech chunk is ready.
+                                    let notes = drain_core.meeting.lock().unwrap().live_notes.clone();
+                                    if !drain_core.preview && notes != saved_notes {
+                                        let draft = crate::meeting::MeetingDraft {
+                                            id: draft_id,
+                                            ts: draft_ts.clone(),
+                                            loopback_used,
+                                            duration_secs: drain_rec.lock().unwrap()
+                                                .total_duration_secs_for_gen(my_gen).unwrap_or_default(),
+                                            my_notes: notes.clone(),
+                                            parts: out.parts.clone(),
+                                            segments: out.segments.clone(),
+                                        };
+                                        match drain_core.save_meeting_draft_for_gen(my_gen, &draft) {
+                                            Ok(true) => saved_notes = notes,
+                                            Ok(false) => return out,
+                                            Err(_) => {}
+                                        }
                                     }
                                     let ready = drain_rec.lock().unwrap().buffered_len_16k_for_gen(my_gen);
                                     if ready > 0 && out.carry.len() + ready >= max_chunk_samples {
@@ -5606,14 +5756,14 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                                 ts: draft_ts.clone(),
                                                 loopback_used,
                                                 duration_secs,
+                                                my_notes: drain_core.meeting.lock().unwrap().live_notes.clone(),
                                                 parts: out.parts.clone(),
                                                 segments: out.segments.clone(),
                                             };
-                                            if matches!(
-                                                drain_core.save_meeting_draft_for_gen(my_gen, &draft),
-                                                Ok(false)
-                                            ) {
-                                                return out;
+                                            match drain_core.save_meeting_draft_for_gen(my_gen, &draft) {
+                                                Ok(true) => saved_notes = draft.my_notes,
+                                                Ok(false) => return out,
+                                                Err(_) => {}
                                             }
                                         }
                                     }
@@ -5643,6 +5793,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         m.transcribing = true;
                         m.elapsed_secs = elapsed_wall;
                         m.status = "Transcribing remaining audio…".into();
+                        m.saving_recording = true;
                         let live_notes = std::mem::take(&mut m.live_notes);
                         m.live_segments.clear();
                         let work_cancel = m
@@ -5688,9 +5839,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 let _ = reply.send(Ok(()));
 
                 let fin_core = core.clone();
-                let _ = std::thread::Builder::new()
-                    .name("meeting-finalize".into())
-                    .spawn(move || {
+                run_meeting_finalizer(
+                    move || {
                         let s = fin_core.settings().with_meetings_ai_override();
                         let dict_entries = {
                             let _io = fin_core.dictionary_io.lock().unwrap();
@@ -5733,7 +5883,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 )
                             },
                             crate::meeting::save_meetings,
-                            crate::meeting::save_draft,
+                            |draft| crate::meeting::save_matching_draft_at(
+                                &crate::storage::data_dir().join(crate::meeting::DRAFT_FILENAME),
+                                draft,
+                                draft_id,
+                            ),
                             crate::meeting::load_draft,
                             crate::meeting::clear_draft,
                             |transcript| {
@@ -5752,7 +5906,12 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             },
                             true,
                         );
-                    });
+                    },
+                    |job| std::thread::Builder::new()
+                        .name("meeting-finalize".into())
+                        .spawn(job)
+                        .map(|_| ()),
+                );
             }
             Cmd::ResummarizeMeeting { id, reply } => {
                 if core.engine_loading() || matches!(core.shared.lock().unwrap().engine, EngineState::Loading) {
@@ -13743,6 +13902,7 @@ mod tests {
     fn draft_recovery_commits_only_on_save_success_and_guards_benchmark_reload() {
         let mut notes = vec![sample_note(5, "Existing")];
         let draft = crate::meeting::MeetingDraft {
+            my_notes: String::new(),
             id: 6,
             ts: "2026-11-25 12:30".into(),
             loopback_used: true,
@@ -14457,6 +14617,7 @@ mod tests {
         let mut disk_notes: Vec<crate::meeting::MeetingNote> = Vec::new();
         let on_disk_draft: std::cell::RefCell<Option<crate::meeting::MeetingDraft>> =
             std::cell::RefCell::new(Some(crate::meeting::MeetingDraft {
+                my_notes: String::new(),
                 id: 100,
                 ts: "2026-11-25 14:00".into(),
                 loopback_used: true,
@@ -14518,6 +14679,7 @@ mod tests {
             m.draft_id = 200;
         }
         let newer_draft = std::cell::RefCell::new(Some(crate::meeting::MeetingDraft {
+            my_notes: String::new(),
             id: 200,
             ts: "2026-11-25 14:10".into(),
             loopback_used: false,
@@ -14882,6 +15044,7 @@ mod tests {
             m.status = "Recording meeting…".into();
         }
         let draft = crate::meeting::MeetingDraft {
+            my_notes: String::new(),
             id: 77,
             ts: "2026-11-30 11:00".into(),
             loopback_used: true,
@@ -14919,8 +15082,7 @@ mod tests {
         assert!(core.save_meeting_draft_for_gen_with(7, &draft, |_| Ok(())).unwrap());
     }
 
-    #[test]
-    fn finalize_meeting_with_preserves_draft_id_and_recover_is_idempotent() {
+    fn recording_test_core() -> Arc<Core> {
         let (tx, _rx) = mpsc::channel();
         let (ui_tx, _ui_rx) = mpsc::channel();
         let core = Arc::new(Core {
@@ -15010,6 +15172,148 @@ mod tests {
             ui_wake: Mutex::new(None),
         });
 
+        core
+    }
+
+    #[test]
+    fn meeting_worker_start_failure_still_runs_stop_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_meeting_finalizer(
+            move || tx.send("Typed decision").unwrap(),
+            |_| Err(std::io::Error::other("cannot spawn worker")),
+        );
+        assert_eq!(rx.try_recv().unwrap(), "Typed decision");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn meeting_recovery_preserves_distinct_typed_draft_with_colliding_id() {
+        let mut notes = vec![sample_note(42, "Imported")];
+        let draft = crate::meeting::MeetingDraft {
+            id: 42,
+            ts: "2026-12-20 11:00".into(),
+            my_notes: "Other decision".into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            recover_meeting_draft_into(&mut notes, Some(draft.clone()), |_| Ok(()), || {});
+            assert_eq!(notes.len(), 2);
+            assert_eq!(notes[0].my_notes, "Other decision");
+            assert_ne!(notes[0].id, 42);
+            assert_eq!(notes[1].title, "Imported");
+        }
+    }
+
+    #[test]
+    fn meeting_recovery_preserves_damaged_archive_and_merges_latest_revision_once() {
+        use crate::meeting::*;
+        let dir = std::env::temp_dir().join(format!("draftr-recover-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("meetings.json");
+        let backup = dir.join(DRAFT_FILENAME);
+        save_draft_at(&backup, &MeetingDraft {
+            id: 42,
+            my_notes: "Typed decision".into(),
+            ..Default::default()
+        }).unwrap();
+        let original = std::fs::read(&backup).unwrap();
+        for damaged in ["[{}", "", "  "] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(recover_meeting_archive(&dir).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+            assert_eq!(std::fs::read(&backup).unwrap(), original);
+        }
+        save_meetings_to(&path, &[sample_note(21, "Old")]).unwrap();
+        let stale = load_meetings_from_strict(&path).unwrap();
+        mutate_meetings_locked_at(&dir, |notes| {
+            notes[0].title = "Newer edit".into();
+            true
+        }).unwrap();
+        assert_eq!(stale[0].title, "Old");
+        for restart in 0..2 {
+            let (notes, status) = recover_meeting_archive(&dir).unwrap();
+            assert_eq!(status.is_some(), restart == 0);
+            assert_eq!(notes.len(), 2);
+            assert_eq!(notes[0].my_notes, "Typed decision");
+            assert!(notes[0].transcript.is_empty());
+            assert_eq!(notes[1].title, "Newer edit");
+            assert!(!backup.exists());
+        }
+        let archive = std::fs::read(&path).unwrap();
+        for invalid in ["{", "{}", r#"{"id":99,"my_notes":"Other recording"}"#] {
+            std::fs::write(&backup, invalid).unwrap();
+            if invalid != r#"{"id":99,"my_notes":"Other recording"}"# {
+                assert!(recover_meeting_archive(&dir).is_err());
+            }
+            let core = recording_test_core();
+            core.meeting.lock().unwrap().pending_draft = Some(MeetingDraft {
+                id: 42,
+                my_notes: "Retry".into(),
+                ..Default::default()
+            });
+            assert!(core.retry_pending_meeting_with(|d| save_draft_at(&backup, d)).is_err());
+            assert!(core.meeting.lock().unwrap().pending_draft.is_some());
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), invalid);
+            assert_eq!(std::fs::read(&path).unwrap(), archive);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn meeting_typed_notes_survive_silence_failed_recognition_and_write_retry() {
+        for (failed_chunks, fail_primary, fail_backup) in [
+            (0, false, false), (1, false, false), (1, true, false), (0, true, true),
+        ] {
+            let core = recording_test_core();
+            core.meeting.lock().unwrap().saving_recording = true;
+            assert!(core.retry_pending_meeting_with(|_| panic!()).is_err());
+            assert!(!core.set_meeting_live_notes("too late".into()));
+            let mut backup = None;
+            let mut cleared = false;
+            finalize_meeting_tracks_with(
+                &core, 2, 42, "2026-12-20".into(), None, "Typed decision".into(), false, 30,
+                MeetingDrainOutput { failed_chunks, ..Default::default() },
+                &[], &[], |_, _, _, _| panic!(),
+                |notes| {
+                    assert_eq!(notes[0].my_notes, "Typed decision");
+                    assert!(notes[0].transcript.is_empty());
+                    if fail_primary { Err(std::io::Error::other("denied")) } else { Ok(()) }
+                },
+                |d| {
+                    if fail_backup { return Err(std::io::Error::other("disk full")); }
+                    backup = Some(d.clone());
+                    Ok(())
+                },
+                || Some(crate::meeting::MeetingDraft { id: 42, ..Default::default() }),
+                || cleared = true,
+                |_| panic!("Do not call AI without speech"), false,
+            );
+            let snap = core.meeting_typed_snapshot(None);
+            assert!(!snap.transcribing);
+            assert_eq!(cleared, !fail_primary);
+            if fail_backup {
+                assert_eq!(snap.live_notes, "Typed decision");
+                assert!(core.retry_pending_meeting_with(|_| Err(std::io::Error::other("denied"))).is_err());
+                core.retry_pending_meeting_with(|d| {
+                    backup = Some(d.clone());
+                    Ok(())
+                }).unwrap();
+                assert!(core.meeting_typed_snapshot(None).live_notes.is_empty());
+            }
+            if fail_primary {
+                assert_eq!(backup.unwrap().my_notes, "Typed decision");
+            } else {
+                assert_eq!(snap.last_completed_note_id, Some(42));
+                assert_eq!(snap.notes.unwrap()[0].my_notes, "Typed decision");
+            }
+        }
+    }
+
+    #[test]
+    fn finalize_meeting_with_preserves_draft_id_and_recover_is_idempotent() {
+        let core = recording_test_core();
         let segs = vec![
             crate::meeting::TranscriptSegment {
                 speaker: crate::meeting::Speaker::Microphone,
@@ -15065,6 +15369,7 @@ mod tests {
 
         // 2. Crash between save_meetings and clear_draft: recover_meeting_draft_into must NOT duplicate!
         let leftover_draft = crate::meeting::MeetingDraft {
+            my_notes: String::new(),
             id: 42,
             ts: "2020-01-01 00:00".into(),
             loopback_used: true,
@@ -15085,6 +15390,7 @@ mod tests {
 
         // 3. Real unfinalized draft with segments recovers with draft.id and rendered speaker transcript.
         let new_draft = crate::meeting::MeetingDraft {
+            my_notes: String::new(),
             id: 99,
             ts: "2026-11-30 12:00".into(),
             loopback_used: true,

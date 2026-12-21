@@ -929,6 +929,14 @@ fn render_scratchpad_editor_pane(
                 );
             });
 
+            if state.dirty_note.as_ref().is_some_and(|edit| {
+                edit.note_id == note_id && (edit.validation_failed || edit.retry_after.is_some())
+            }) && widgets::secondary_btn(ui, p, "Keep on Home", true)
+                .on_hover_text("Move unsaved text to Home temporarily. Copy it before quitting.")
+                .clicked()
+            {
+                actions.push(UiAction::ScratchpadKeepDraft(note_id));
+            }
             if widgets::secondary_btn(ui, p, "Copy", has_body).clicked() {
                 actions.push(UiAction::CopyText(crate::file_import::label_copy(note.incomplete, state.editor_body.clone()), "Copied note"));
             }
@@ -2294,7 +2302,7 @@ mod tests {
             }
         }
         ctx.set_fonts(fonts);
-        let p = ThemeId::ClassicBlueprint.palette();
+        let theme = std::cell::Cell::new(ThemeId::ClassicBlueprint);
         let settings = Settings::default();
         let snap = Snap {
             phase: Phase::Idle,
@@ -2401,7 +2409,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        render_scratchpad(ui, &p, &view, scratch_ui, actions);
+                        render_scratchpad(ui, &theme.get().palette(), &view, scratch_ui, actions);
                     });
                 },
             )
@@ -2481,6 +2489,44 @@ mod tests {
                 .any(|a| matches!(a, UiAction::ScratchpadStartDictation)),
             "Dictate here must emit ScratchpadStartDictation, got {actions:?}"
         );
+        // A failed save must leave the recovery action visible at compact width.
+        scratch_ui.error = Some("Could not save this change. Copy your text or keep it on Home.".into());
+        scratch_ui.dirty_note = Some(crate::ui::ScratchpadDirtyEdit {
+            note_id,
+            title: String::new(),
+            body: scratch_ui.editor_body.clone(),
+            baseline: scratch_store.get(note_id).unwrap().clone(),
+            edited_at: std::time::Instant::now(),
+            retry_after: None,
+            validation_failed: true,
+        });
+        for palette in ThemeId::ALL {
+            theme.set(palette);
+            let out = run_frame(&mut scratch_ui, &mut actions, vec![]);
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "Keep on Home" && t.pos.y + t.galley.size().y <= 704.0)),
+                "Recovery action outside Compact view for {palette:?}");
+        }
+        let key = |key, pressed| egui::Event::Key {
+            key, physical_key: None, pressed, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        actions.clear();
+        for _ in 0..40 {
+            let out = run_frame(&mut scratch_ui, &mut actions, vec![
+                key(egui::Key::Tab, true), key(egui::Key::Tab, false),
+            ]);
+            let Some(id) = ctx.memory(|m| m.focused()) else { continue; };
+            let Some(response) = ctx.read_response(id) else { continue; };
+            if out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                if t.galley.text() == "Keep on Home" && response.rect.contains(t.pos))) {
+                let _ = run_frame(&mut scratch_ui, &mut actions, vec![
+                    key(egui::Key::Enter, true), key(egui::Key::Enter, false),
+                ]);
+                break;
+            }
+        }
+        assert!(actions.iter().any(|a| matches!(a, UiAction::ScratchpadKeepDraft(_))));
     }
 
     #[test]

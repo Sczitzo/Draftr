@@ -893,6 +893,7 @@ fn render_live_notepad_studio(
         let resp = ui.add(
             TextEdit::multiline(&mut state.live_notes)
                 .id(Id::new(MEETING_LIVE_NOTES_ID))
+                .interactive(state.active)
                 .desired_rows(rows)
                 .desired_width(ui.available_width())
                 .hint_text("Jot key decisions, names, or follow-ups while the meeting runs..."),
@@ -3223,6 +3224,11 @@ pub fn render_history(
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         let total = view.history.len();
+        let can_clear = view.snap.phase == crate::engine::Phase::Idle
+            && view.stacked_in_flight == 0 && !view.file_import.active;
+        if !can_clear {
+            state.confirm_clear = false;
+        }
         let footer_note = if total == 0 {
             "History stays private on your device.".to_owned()
         } else if total == 1 {
@@ -3241,7 +3247,7 @@ pub fn render_history(
                     state.confirm_clear = false;
                     actions.push(UiAction::ClearHistory);
                 }
-            } else if danger_ghost_btn(ui, p, "Clear history", total > 0).clicked() {
+            } else if danger_ghost_btn(ui, p, "Clear history", can_clear).clicked() {
                 state.confirm_clear = true;
             }
         });

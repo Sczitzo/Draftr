@@ -483,6 +483,41 @@ mod tests {
     }
 
     #[test]
+    fn mcp_checklist_key_expires_on_insertion_and_successful_use() {
+        let dir = temp_dir("scratch-key");
+        let ctx = AutomationContext::for_dir(dir.clone(), None);
+        let path = dir.join("scratchpad.json");
+        std::fs::write(&path, r#"[{"id":1,"body":"- [ ] First"}]"#).unwrap();
+        std::fs::write(dir.join("settings.json"), br#"{"mcp_allow_writes":true}"#).unwrap();
+        let call = |name: &str, args: Value| {
+            handle_message(&json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":name, "arguments":args}
+            }).to_string(), &ctx).unwrap()["result"].clone()
+        };
+        let list = || {
+            let result = call("list_tasks", json!({"source":"scratchpad"}));
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let toggle = |key: &Value| call("manage_task", json!({"action":"toggle", "task_key":key}));
+        let initial = list();
+        let changed = r#"[{"id":1,"body":"- [ ] Inserted\n- [ ] First"}]"#;
+        std::fs::write(&path, changed).unwrap();
+        let stale = toggle(&initial["tasks"][0]["key"]);
+        assert_eq!(stale["isError"], true);
+        assert!(stale["content"][0]["text"].as_str().unwrap().contains("Refresh"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        let current = list();
+        let key = &current["tasks"][1]["key"];
+        assert_eq!(toggle(key)["isError"], false);
+        assert_eq!(toggle(key)["isError"], true);
+        let remaining = list();
+        assert_eq!(remaining["open_count"], 1);
+        assert_eq!(remaining["tasks"][0]["text"], "Inserted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn mcp_meeting_task_requests_do_not_apply_or_list_an_approval_tool() {
         let dir = temp_dir("meeting-review");
         let ctx = AutomationContext::for_dir(dir.clone(), Some(true));

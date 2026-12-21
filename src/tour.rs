@@ -449,7 +449,7 @@ const RELEASE_1_26_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1260-access",
         title: "Choose assistant access",
-        body: "MCP starts read-only. Allow MCP write tools enables supported edits. Meeting task changes still need your approval in Draftr.",
+        body: "MCP starts read-only. Allow MCP/CLI writes enables supported edits. Meeting task changes still need your approval in Draftr.",
         ..RELEASE_1_25_0_TOUR_STEPS[2]
     },
 ];

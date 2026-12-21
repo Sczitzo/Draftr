@@ -424,7 +424,7 @@ impl TaskStore {
 /// Aggregated view of any task regardless of source (Manual, Scratchpad, or Meeting).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnifiedTask {
-    /// Stable identifier such as `"manual:1"`, `"scratch:4:2"`, or `"meeting:12:0"`.
+    /// Opaque key. Scratchpad keys expire whenever their source note changes.
     pub key: String,
     pub standalone_id: Option<u64>,
     pub text: String,
@@ -530,9 +530,14 @@ pub fn aggregate_tasks_with_meeting_states_at(
         } else {
             format!("Scratchpad: {}", note.title.trim())
         };
-        for item in extract_checklist_lines(&note.body) {
+        let items = extract_checklist_lines(&note.body);
+        if items.is_empty() {
+            continue;
+        }
+        let revision = scratch_revision(note);
+        for item in items {
             out.push(UnifiedTask {
-                key: format!("scratch:{}:{}", note.id, item.line_index),
+                key: scratch_key(note.id, item.line_index, &revision),
                 standalone_id: None,
                 text: item.text,
                 done: item.done,
@@ -651,8 +656,57 @@ fn toggle_meeting_action(
     Some(next)
 }
 
-/// Toggle a unified task by its stable key (`"manual:<id>"`, `"scratch:<note_id>:<line>"`,
-/// or `"meeting:<meeting_id>:<item_index>"`) for CLI/MCP convenience.
+// Hash the note once per list. Include exact text for edits made outside Draftr,
+// even if the timestamp and revision were left unchanged.
+fn scratch_revision(note: &ScratchNote) -> ring::digest::Context {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    for field in [note.id, note.created_unix, note.updated_unix, note.revision, note.title.len() as u64] {
+        hash.update(&field.to_le_bytes());
+    }
+    hash.update(note.title.as_bytes());
+    hash.update(note.body.as_bytes());
+    hash
+}
+
+fn scratch_key(id: u64, index: usize, revision: &ring::digest::Context) -> String {
+    use base64::Engine;
+    let mut hash = revision.clone();
+    hash.update(&(index as u64).to_le_bytes());
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash.finish().as_ref());
+    format!("scratch:{id}:{index}:{token}")
+}
+
+/// Check and apply against the freshly loaded note under the caller's write lock.
+/// A successful write consumes the key, even after two toggles in one second.
+pub fn toggle_scratch_task(
+    key: &str,
+    scratchpad: &mut ScratchpadStore,
+    now_unix: u64,
+) -> Result<bool, String> {
+    const STALE: &str = "This checklist changed or its key expired. Refresh Tasks and select the item again.";
+    let mut parts = key.strip_prefix("scratch:").ok_or(STALE)?.split(':');
+    let id = parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or(STALE)?;
+    let index = parts.next().and_then(|v| v.parse::<usize>().ok()).ok_or(STALE)?;
+    let mut matches = scratchpad.notes.iter_mut().filter(|n| n.id == id);
+    let note = matches.next().ok_or(STALE)?;
+    if matches.next().is_some() {
+        return Err("Multiple notes share this ID. Review the source notes in Scratchpad.".into());
+    }
+    if key != scratch_key(id, index, &scratch_revision(note)) {
+        return Err(STALE.into());
+    }
+    // Equal labels can represent different tasks. Never search or relocate by text.
+    if !extract_checklist_lines(&note.body).iter().any(|item| item.line_index == index) {
+        return Err(STALE.into());
+    }
+    let (body, done) = toggle_checklist_line(&note.body, index).ok_or(STALE)?;
+    note.revision = note.revision.checked_add(1).ok_or("Scratchpad revision limit reached.")?;
+    note.body = body;
+    note.updated_unix = now_unix;
+    Ok(done)
+}
+
+/// Toggle a unified task by its listed key.
 pub fn toggle_task_by_key(
     key: &str,
     store: &mut TaskStore,
@@ -666,15 +720,7 @@ pub fn toggle_task_by_key(
             let id = parts.next()?.parse::<u64>().ok()?;
             store.toggle_standalone(id, now_unix)
         }
-        "scratch" => {
-            let note_id = parts.next()?.parse::<u64>().ok()?;
-            let line_index = parts.next()?.parse::<usize>().ok()?;
-            let note = scratchpad.get_mut(note_id)?;
-            let (updated_body, new_done) = toggle_checklist_line(&note.body, line_index)?;
-            note.body = updated_body;
-            note.updated_unix = now_unix;
-            Some(new_done)
-        }
+        "scratch" => toggle_scratch_task(key.trim(), scratchpad, now_unix).ok(),
         "meeting" => {
             let meeting_id = parts.next()?.parse::<u64>().ok()?;
             let item_index = parts.next()?.parse::<usize>().ok()?;
@@ -746,6 +792,73 @@ pub fn save_tasks_to(path: &Path, store: &TaskStore) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn first_scratch_key(store: &ScratchpadStore) -> String {
+        aggregate_tasks(&TaskStore::default(), &store.notes, &[])[0].key.clone()
+    }
+
+    #[test]
+    fn scratch_keys_bind_exact_note_and_line_even_when_time_is_unchanged() {
+        let mut store = ScratchpadStore::default();
+        let original = "- [ ] Alpha\n- [ ] Beta";
+        let id = store.create_note("List", original, None, "manual", 10).id;
+        let key = first_scratch_key(&store);
+        assert!(key.starts_with(&format!("scratch:{id}:0:")));
+        for invalid in [
+            format!("scratch:{id}:0"),
+            key.replace(":0:", ":1:"),
+            format!("{key}:extra"),
+        ] {
+            assert!(toggle_scratch_task(&invalid, &mut store, 10).is_err());
+            assert_eq!(store.get(id).unwrap().body, original);
+        }
+        for body in [
+            "- [ ] Beta\n- [ ] Alpha",
+            "- [ ] New\n- [ ] Alpha\n- [ ] Beta",
+            "- [ ] Beta",
+            "- [ ] Alpha\r\n- [ ] Beta",
+            "- [ ] Edited\n- [ ] Beta",
+            "- [x] Alpha\n- [ ] Beta",
+        ] {
+            store.get_mut(id).unwrap().body = body.into();
+            let before = store.notes.clone();
+            assert!(toggle_scratch_task(&key, &mut store, 10).is_err());
+            assert_eq!(store.notes, before);
+        }
+        store.delete_note(id);
+        assert!(toggle_scratch_task(&key, &mut store, 10).is_err());
+    }
+
+    #[test]
+    fn scratch_distinguishes_duplicate_labels_and_rejects_ambiguous_note_ids() {
+        let mut store = ScratchpadStore::default();
+        let id = store.create_note("List", "- [ ] Same\n* [ ] Same", None, "manual", 10).id;
+        let tasks = aggregate_tasks(&TaskStore::default(), &store.notes, &[]);
+        assert_ne!(tasks[0].key, tasks[1].key);
+        assert!(toggle_scratch_task(&tasks[1].key, &mut store, 10).unwrap());
+        assert_eq!(store.get(id).unwrap().body, "- [ ] Same\n* [x] Same");
+        assert!(toggle_scratch_task(&tasks[0].key, &mut store, 10).is_err());
+        let key = first_scratch_key(&store);
+        store.notes.push(store.notes[0].clone());
+        let before = store.notes.clone();
+        assert!(toggle_scratch_task(&key, &mut store, 10).is_err());
+        assert_eq!(store.notes, before);
+    }
+
+    #[test]
+    fn scratch_consumes_key_even_if_two_toggles_restore_original_body_in_one_second() {
+        let mut store = ScratchpadStore::default();
+        let body = "Heading\r\n  * [ ] Alpha\r\n";
+        let id = store.create_note("List", body, None, "manual", 10).id;
+        let key = first_scratch_key(&store);
+        assert!(toggle_scratch_task(&key, &mut store, 10).unwrap());
+        assert_eq!(store.get(id).unwrap().body, "Heading\r\n  * [x] Alpha\r\n");
+        assert!(toggle_scratch_task(&key, &mut store, 10).is_err());
+        let fresh = first_scratch_key(&store);
+        assert!(!toggle_scratch_task(&fresh, &mut store, 10).unwrap());
+        assert_eq!(store.get(id).unwrap().body, body);
+        assert!(toggle_scratch_task(&key, &mut store, 10).is_err());
+    }
 
     #[test]
     fn unified_tasks_aggregates_filters_and_toggles_all_three_sources() {

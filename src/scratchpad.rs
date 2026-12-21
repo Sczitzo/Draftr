@@ -306,6 +306,9 @@ pub struct NoteVersion {
 #[serde(default)]
 pub struct ScratchNote {
     pub id: u64,
+    /// Content changes, including two edits within a single clock tick.
+    #[serde(default)]
+    pub revision: u64,
     pub title: String,
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -438,6 +441,11 @@ impl ScratchpadStore {
         source: &str,
         now_unix: u64,
     ) -> Result<&ScratchNote, String> {
+        self.validate_new_note(title, body)?;
+        Ok(self.create_note(title, body, folder_id, source, now_unix))
+    }
+
+    fn validate_new_note(&self, title: &str, body: &str) -> Result<(), String> {
         if self.notes.len() >= MAX_SCRATCHPAD_NOTES {
             return Err(format!(
                 "You can keep up to {MAX_SCRATCHPAD_NOTES} Scratchpad notes. Delete an older note to add more."
@@ -454,7 +462,7 @@ impl ScratchpadStore {
                 MAX_NOTE_BODY_BYTES / 1024
             ));
         }
-        Ok(self.create_note(title, body, folder_id, source, now_unix))
+        Ok(())
     }
 
     /// Create a new note with monotonic ID and return a reference to it.
@@ -472,6 +480,7 @@ impl ScratchpadStore {
 
         let note = ScratchNote {
             id,
+            revision: 0,
             title: derive_note_title(title, body),
             body: body.to_owned(),
             folder_id: sanitize_folder_id(folder_id),
@@ -493,6 +502,7 @@ impl ScratchpadStore {
     /// Restore a previously deleted note (for 1-step Undo), bumping ID only on collision.
     pub fn restore_note(&mut self, mut note: ScratchNote) -> u64 {
         note.folder_id = sanitize_folder_id(note.folder_id);
+        note.revision = note.revision.saturating_add(1);
         if note.id == 0 || self.notes.iter().any(|n| n.id == note.id) {
             let max_existing = self.notes.iter().map(|n| n.id).max().unwrap_or(0);
             let id = self.next_id.max(max_existing.saturating_add(1));
@@ -513,6 +523,50 @@ impl ScratchpadStore {
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut ScratchNote> {
         self.notes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// Apply an editor draft to the latest store under the caller's write lock.
+    /// A different returned ID means another writer changed or deleted the source.
+    /// Keep their version intact and give the draft its own identity. Errors leave
+    /// the store untouched so the editor can retain and retry the entire draft.
+    pub fn try_save_draft(
+        &mut self,
+        baseline: &ScratchNote,
+        title: &str,
+        body: &str,
+        now_unix: u64,
+    ) -> Result<u64, String> {
+        let id = baseline.id;
+        let mut matches = self.notes.iter().filter(|n| n.id == id);
+        if let Some(current) = matches.next() {
+            if matches.next().is_some() {
+                return Err("Duplicate Scratchpad note IDs. Copy your draft before reloading.".into());
+            }
+            // Exact text also protects legacy files and edits outside Draftr.
+            if current.created_unix == baseline.created_unix {
+                if current.body == body && current.title == derive_note_title(title, body) {
+                    return Ok(id);
+                }
+                if current.revision == baseline.revision
+                    && current.title == baseline.title
+                    && current.body == baseline.body
+                {
+                    self.try_update_note(id, title, body, None, Some(&baseline.body), now_unix)?;
+                    return Ok(id);
+                }
+            }
+        }
+
+        // Validate before changing next_id. Even an empty replacement store
+        // must not redirect late dictation or old checklist keys to this copy.
+        self.validate_new_note(title, body)?;
+        let highest = self.notes.iter().map(|n| n.id).max().unwrap_or(0).max(id);
+        let fresh = highest.checked_add(1).ok_or("No free Scratchpad note ID.")?;
+        self.next_id = self.next_id.max(fresh);
+        self.create_note(title, body, None, "recovered", now_unix);
+        let copy = self.notes.last_mut().expect("just created a recovery note");
+        copy.incomplete = baseline.incomplete;
+        Ok(copy.id)
     }
 
     /// Validated note update supporting session-baseline snapshotting and non-truncating cap guards
@@ -560,6 +614,7 @@ impl ScratchpadStore {
         }
         note.title = resolved_title;
         note.body = new_body.to_owned();
+        note.revision = note.revision.saturating_add(1);
         note.updated_unix = now_unix;
         Ok(true)
     }
@@ -597,6 +652,7 @@ impl ScratchpadStore {
         trim_note_versions(&mut note.versions);
         note.title = target.title;
         note.body = target.body;
+        note.revision = note.revision.saturating_add(1);
         note.updated_unix = now_unix;
         true
     }
@@ -1045,6 +1101,96 @@ mod tests {
         }
         assert_eq!(store.folders.len(), MAX_FOLDERS);
         assert!(store.create_folder("Overflow Folder", FolderScope::Shared, 0).is_err());
+    }
+
+    #[test]
+    fn scratchpad_draft_byte_limit_is_atomic_and_retryable() {
+        let mut store = ScratchpadStore::default();
+        let original = store.create_note("A", "old", None, "manual", 1).clone();
+        let before = store.clone();
+        let at_limit = "é".repeat(MAX_NOTE_BODY_BYTES / 2);
+        let over = format!("{at_limit}x");
+        assert!(store.try_save_draft(&original, "A", &over, 1).is_err());
+        assert_eq!(store, before);
+        let id = store.try_save_draft(&original, "A", &at_limit, 1).unwrap();
+        assert_eq!(id, original.id);
+        let saved = store.get(id).unwrap();
+        assert_eq!(saved.body, at_limit);
+        assert_eq!(saved.versions[0].body, "old");
+        assert_eq!(saved.revision, 1);
+        let saved = store.clone();
+        assert_eq!(store.try_save_draft(&original, "A", &at_limit, 1), Ok(id));
+        assert_eq!(store, saved);
+    }
+
+    #[test]
+    fn scratchpad_draft_preserves_concurrent_edits_after_two_reloads() {
+        let mut store = ScratchpadStore::default();
+        let id = store.create_note("A", "- [ ] call", None, "file_import", 10).id;
+        store.get_mut(id).unwrap().incomplete = true;
+        let original = store.get(id).unwrap().clone();
+        let other = store.create_note("B", "other", None, "manual", 10).clone();
+        // Simulate an external checklist editor with no revision or time update.
+        store.get_mut(id).unwrap().body = "- [x] call".into();
+        let external = store.get(id).unwrap().clone();
+        let local = "- [ ] call\nMy notes";
+        let copy_id = store.try_save_draft(&original, "A", local, 10).unwrap();
+        assert_ne!(copy_id, id);
+        let path = std::env::temp_dir().join(format!("draftr-draft-{}.json", std::process::id()));
+        save_scratchpad_to(&path, &store).unwrap();
+        for _ in 0..2 {
+            store = load_scratchpad_from_strict(&path).unwrap();
+            assert_eq!(store.notes.len(), 3);
+            assert_eq!(store.get(id), Some(&external));
+            assert_eq!(store.get(other.id), Some(&other));
+            let copy = store.get(copy_id).unwrap();
+            assert_eq!(copy.body, local);
+            assert_eq!(copy.title, "A");
+            assert!(copy.incomplete);
+            assert_eq!(copy.source, "recovered");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn scratchpad_draft_checks_titles_deletion_and_capacity() {
+        let mut store = ScratchpadStore::default();
+        let original = store.create_note("A", "old", None, "manual", 1).clone();
+        store.get_mut(original.id).unwrap().title = "outside".into();
+        let recovered = store.try_save_draft(&original, "local", "old", 2).unwrap();
+        assert_eq!(store.get(original.id).unwrap().title, "outside");
+        assert_eq!(store.get(recovered).unwrap().title, "local");
+
+        let mut replaced = ScratchpadStore::default();
+        let retry = replaced.try_save_draft(&original, "A", "draft", 2).unwrap();
+        assert!(retry > original.id);
+        assert!(replaced.get(original.id).is_none());
+        assert_eq!(replaced.get(retry).unwrap().body, "draft");
+        while replaced.notes.len() < MAX_SCRATCHPAD_NOTES {
+            replaced.create_note("Other", "", None, "manual", 3);
+        }
+        let before = replaced.clone();
+        assert!(replaced.try_save_draft(&original, "A", "more", 3).is_err());
+        assert_eq!(replaced, before);
+    }
+
+    #[test]
+    fn scratchpad_draft_merges_metadata_and_detects_same_second_restore() {
+        let mut store: ScratchpadStore = serde_json::from_str(
+            r#"{"notes":[{"id":1,"title":"Plan","body":"draft"}]}"#,
+        ).unwrap();
+        let original = store.get(1).unwrap().clone();
+        assert_eq!(original.revision, 0);
+        store.toggle_pin(1);
+        assert_eq!(store.try_save_draft(&original, "Plan", "local", 1), Ok(1));
+        assert!(store.get(1).unwrap().pinned);
+        let before = store.get(1).unwrap().clone();
+        assert!(store.update_note(1, "Plan", "second", Some("edit"), 1));
+        assert!(store.restore_version(1, 0, 1));
+        let restored = store.get(1).unwrap();
+        assert_eq!(restored.body, before.body);
+        assert!(restored.revision > before.revision);
+        assert_ne!(store.try_save_draft(&before, "Plan", "late", 1).unwrap(), 1);
     }
 
     #[test]

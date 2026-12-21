@@ -257,13 +257,16 @@ fn load_transforms_in(dir: &Path) -> Result<transforms::TransformStore, ToolErro
         .map_err(ToolError::Execution)
 }
 
-fn require_writes_allowed(ctx: &AutomationContext) -> Result<(), ToolError> {
+// Do not authorize a queued write against a permission that may have been
+// revoked by the time its turn arrives. Hold the same lock through the edit.
+fn authorized_write_lock(ctx: &AutomationContext) -> Result<DataWriteLock, ToolError> {
+    let lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
     let allowed = match ctx.allow_writes_override {
         Some(v) => v,
         None => load_settings_in(&ctx.data_dir)?.mcp_allow_writes,
     };
     if allowed {
-        Ok(())
+        Ok(lock)
     } else {
         Err(ToolError::Execution(
             "Writes are disabled (read-only mode). Enable \"Allow MCP/CLI writes\" in Draftr Settings -> Integrations, or pass --allow-writes in draftr-cli.".into(),
@@ -1177,10 +1180,9 @@ fn parse_priority(raw: Option<&str>) -> Result<TaskPriority, ToolError> {
 fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolError> {
     let action = req_str(args, "action")?.trim().to_ascii_lowercase();
     if action == "batch" {
-        require_writes_allowed(ctx)?;
+        let _lock = authorized_write_lock(ctx)?;
         let changes = args.get("changes").filter(|_| args.as_object().is_some_and(|o| o.len() == 2))
             .ok_or_else(|| ToolError::InvalidParams("A batch requires only action and changes.".into()))?;
-        let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
         return meeting_task_approval::propose_batch(ctx, changes);
     }
     if args.get("changes").is_some() {
@@ -1191,9 +1193,8 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
             "Unsupported manage_task action '{action}' (expected add, toggle, set_done, set_open, or batch)."
         )));
     }
-    require_writes_allowed(ctx)?;
+    let _lock = authorized_write_lock(ctx)?;
 
-    let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
     let now_unix = storage::now_unix();
 
     match action.as_str() {
@@ -1234,26 +1235,27 @@ fn tool_manage_task(ctx: &AutomationContext, args: &Value) -> Result<Value, Tool
                     "Meeting tasks require set_done or set_open and approval in Draftr.".into(),
                 ));
             }
-            let mut store = load_tasks_in(&ctx.data_dir)?;
-            let mut scratch = load_scratchpad_in(&ctx.data_dir)?;
-            let new_done = tasks::toggle_task_by_key(
-                &normalized_key,
-                &mut store,
-                &mut scratch,
-                &mut [],
-                now_unix,
-            )
-            .ok_or_else(|| {
-                ToolError::Execution(format!(
-                    "Task '{normalized_key}' not found (expected manual:<id>, scratch:<note_id>:<line>; use set_done or set_open for meeting tasks)."
-                ))
-            })?;
-
-            if normalized_key.starts_with("manual:") {
-                save_tasks_in(&ctx.data_dir, &store)?;
-            } else if normalized_key.starts_with("scratch:") {
+            let new_done = if normalized_key.starts_with("scratch:") {
+                let mut scratch = load_scratchpad_in(&ctx.data_dir)?;
+                let done = tasks::toggle_scratch_task(&normalized_key, &mut scratch, now_unix)
+                    .map_err(ToolError::Execution)?;
                 save_scratchpad_in(&ctx.data_dir, &scratch)?;
-            }
+                done
+            } else {
+                let mut store = load_tasks_in(&ctx.data_dir)?;
+                let done = tasks::toggle_task_by_key(
+                    &normalized_key,
+                    &mut store,
+                    &mut ScratchpadStore::default(),
+                    &mut [],
+                    now_unix,
+                )
+                .ok_or_else(|| ToolError::Execution(format!(
+                    "Task '{normalized_key}' not found. Use a current task key from list_tasks."
+                )))?;
+                save_tasks_in(&ctx.data_dir, &store)?;
+                done
+            };
             maybe_notify_gui(ctx);
 
             Ok(json!({
@@ -1344,7 +1346,7 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
             }))
         }
         "add" => {
-            require_writes_allowed(ctx)?;
+            let _lock = authorized_write_lock(ctx)?;
             let title = opt_str(args, "title")?.unwrap_or("").trim();
             let body = opt_str(args, "body")?.unwrap_or("");
             if title.is_empty() && body.trim().is_empty() {
@@ -1356,7 +1358,6 @@ fn tool_scratchpad(ctx: &AutomationContext, args: &Value) -> Result<Value, ToolE
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
 
-            let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
             let folders = scratchpad::load_folders_from_strict(&ctx.data_dir.join("folders.json"))
                 .map_err(ToolError::Execution)?;
             let folder_id = match folder_param {
@@ -1593,7 +1594,7 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             voice_profile::load_cache_from(&ctx.data_dir.join("voice-profile-cache.json"));
         let archetype_matches =
             cache.archetype_id.is_empty() || cache.archetype_id == profile.archetype.id();
-        let cached_narrative = if cache.narrative.trim().is_empty() || !archetype_matches {
+        let cached_narrative = if all_history.is_empty() || cache.narrative.trim().is_empty() || !archetype_matches {
             Value::Null
         } else {
             Value::String(cache.narrative)
@@ -1650,12 +1651,11 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             }))
         }
         "add_dict" => {
-            require_writes_allowed(ctx)?;
+            let _lock = authorized_write_lock(ctx)?;
             let wrong = opt_str(args, "wrong")?.unwrap_or("");
             let right = req_str(args, "right")?;
             let case_sensitive = opt_bool(args, "case_sensitive", false)?;
 
-            let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
             let settings_path = ctx.data_dir.join("settings.json");
             let settings_existed = settings_path.exists();
             let mut store = dictionary::load_from_strict(&ctx.data_dir.join("dictionary.json"))
@@ -1699,7 +1699,7 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             }))
         }
         "add_snippet" => {
-            require_writes_allowed(ctx)?;
+            let _lock = authorized_write_lock(ctx)?;
             let trigger = req_str(args, "trigger")?;
             let expansion = req_str(args, "expansion")?;
             let category = opt_str(args, "category")?.unwrap_or("");
@@ -1710,7 +1710,6 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             let _ = snippets::validate_snippet_category(category)
                 .map_err(ToolError::InvalidParams)?;
 
-            let _lock = DataWriteLock::acquire().map_err(ToolError::Execution)?;
             let settings_path = ctx.data_dir.join("settings.json");
             let settings_existed = settings_path.exists();
             let mut settings = storage::load_settings_from_strict(&settings_path)
@@ -1948,6 +1947,82 @@ mod tests {
     }
 
     #[test]
+    fn insights_does_not_return_an_orphaned_voice_narrative() {
+        let dir = temp_data_dir("empty-history-profile");
+        let ctx = AutomationContext::for_dir(dir.clone(), None);
+        let path = dir.join(voice_profile::CACHE_FILENAME);
+        let cache = voice_profile::VoiceProfileCache {
+            narrative: "old private narrative".into(), ..Default::default()
+        };
+        voice_profile::save_cache_to(&path, &cache).unwrap();
+        let insights = execute_tool(&ctx, "get_insights", &json!({"include_profile": true})).unwrap();
+        assert!(insights["voice_profile"]["archetype"].is_string());
+        assert!(insights["voice_profile"]["cached_narrative"].is_null());
+        assert!(!insights.to_string().contains(&cache.narrative));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_checklist_requests_consume_one_key_only_once() {
+        let dir = temp_data_dir("scratch-race");
+        let path = dir.join("scratchpad.json");
+        std::fs::write(&path, r#"[{"id":1,"body":"- [ ] Alpha\n- [ ] Beta"}]"#).unwrap();
+        let cli = AutomationContext::for_dir(dir.clone(), Some(true));
+        let mut mcp = AutomationContext::for_dir(dir.clone(), None);
+        mcp.caller_source = "mcp".into();
+        let listed = execute_tool(&cli, "list_tasks", &json!({})).unwrap();
+        let args = json!({"action":"toggle", "task_key":listed["tasks"][0]["key"]});
+        let blocked = execute_tool(&mcp, "manage_task", &args).unwrap_err();
+        assert!(matches!(blocked, ToolError::Execution(msg) if msg.contains("Writes are disabled")));
+        std::fs::write(dir.join("settings.json"), br#"{"mcp_allow_writes":true}"#).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let toggle = |ctx: &AutomationContext| {
+            barrier.wait();
+            execute_tool(ctx, "manage_task", &args)
+        };
+        let results = std::thread::scope(|s| {
+            let other = s.spawn(|| toggle(&mcp));
+            [toggle(&cli), other.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        assert!(results.iter().any(|r| matches!(r, Err(ToolError::Execution(msg)) if msg.contains("Refresh"))));
+        let store = load_scratchpad_in(&dir).unwrap();
+        assert_eq!(store.notes[0].body, "- [x] Alpha\n- [ ] Beta");
+        assert_eq!(store.notes[0].revision, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn queued_write_rechecks_revocation_and_long_running_client_stays_read_only() {
+        let dir = temp_data_dir("queued-revocation");
+        save_settings_in(&dir, &Settings { mcp_allow_writes: true, ..Settings::default() }).unwrap();
+        let ctx = AutomationContext::for_dir(dir.clone(), None);
+        let args = json!({"action":"add", "text":"Before revocation"});
+        execute_tool(&ctx, "manage_task", &args).unwrap();
+        let path = dir.join("tasks.json");
+        let before = std::fs::read(&path).unwrap();
+
+        let lock = DataWriteLock::acquire().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::scope(|scope| {
+            let client = &ctx;
+            let queued = scope.spawn(move || {
+                tx.send(()).unwrap();
+                execute_tool(client, "manage_task", &json!({"action":"add", "text":"Queued"}))
+            });
+            rx.recv().unwrap();
+            save_settings_in(&dir, &Settings::default()).unwrap();
+            drop(lock);
+            queued.join().unwrap()
+        });
+        for result in [worker, execute_tool(&ctx, "manage_task", &args)] {
+            assert!(matches!(result, Err(ToolError::Execution(msg)) if msg.contains("Writes are disabled")));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn read_only_by_default_blocks_all_write_actions_and_allows_reads() {
         let dir = temp_data_dir("readonly");
         // Default settings.json has mcp_allow_writes = false.
@@ -2162,6 +2237,8 @@ mod tests {
         let open_tasks = execute_tool(&ctx, "list_tasks", &json!({"status": "open"})).unwrap();
         assert_eq!(open_tasks["open_count"], 3); // 1 manual + 1 scratchpad + 1 meeting
 
+        let scratch_key = open_tasks["tasks"].as_array().unwrap().iter()
+            .find(|row| row["text"] == "Verify CLI exit codes").unwrap()["key"].clone();
         // Manual and scratchpad toggle directly; meeting tasks require local approval.
         assert_eq!(
             execute_tool(&ctx, "manage_task", &json!({"action": "toggle", "task_key": manual_key}))
@@ -2172,7 +2249,7 @@ mod tests {
             execute_tool(
                 &ctx,
                 "manage_task",
-                &json!({"action": "toggle", "task_key": format!("scratch:{note_id}:0")})
+                &json!({"action": "toggle", "task_key": scratch_key})
             )
             .unwrap()["done"],
             true

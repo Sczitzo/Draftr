@@ -323,6 +323,7 @@ pub(crate) fn dismiss_vocab_word(settings: &mut Settings, word: &str) -> Result<
 }
 
 pub(crate) fn clear_log_files(dir: &std::path::Path) -> Result<(), String> {
+    let _log = crate::storage::DIAGNOSTIC_LOG_IO.lock().unwrap_or_else(|e| e.into_inner());
     let mut first_error = None;
     for name in [
         "last-error.txt",

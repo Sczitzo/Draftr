@@ -129,8 +129,7 @@ pub(crate) struct DiagnosticContext {
 }
 
 fn diag_log_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+    &crate::storage::DIAGNOSTIC_LOG_IO
 }
 
 const MAX_DIAG_READ_BYTES: u64 = 64 * 1024;

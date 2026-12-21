@@ -362,7 +362,7 @@ pub(crate) fn resolve_meeting_task_proposal(
     // Recheck the durable write preference inside the serialization boundary. A
     // request staged before the user turned writes off is no longer applicable.
     if !load_settings_in(dir).map_err(|e| e.message().to_owned())?.mcp_allow_writes {
-        return Err("MCP writes are now off. No meeting task was changed.".into());
+        return Err("MCP/CLI writes are now off. No meeting task was changed.".into());
     }
     let changes: Vec<_> = pending.edits().map(|e| Change {
         meeting_id: e.meeting_id, item_index: e.item_index, desired_done: e.desired_done,

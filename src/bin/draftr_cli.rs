@@ -1401,6 +1401,46 @@ mod cli_tests {
     }
 
     #[test]
+    fn cli_rejects_reordered_legacy_and_replayed_checklist_keys_without_writing() {
+        let dir = temp_dir("scratch-key");
+        let profile = dir.to_string_lossy();
+        let path = dir.join("scratchpad.json");
+        std::fs::write(&path, r#"[{"id":1,"body":"- [ ] Alpha\n- [ ] Beta"}]"#).unwrap();
+        let list = || {
+            let (code, out, err) = execute_cli(&sv(&[
+                "--data-dir", profile.as_ref(), "--json", "tasks", "list",
+            ]));
+            assert_eq!(code, 0, "{err}");
+            serde_json::from_str::<Value>(&out).unwrap()["tasks"].clone()
+        };
+        let toggle = |key: &str| execute_cli(&sv(&[
+            "--data-dir", profile.as_ref(), "--allow-writes", "--json", "tasks", "toggle", key,
+        ]));
+        let listed = list();
+        assert_eq!(listed[0]["text"], "Alpha");
+        let key = listed[0]["key"].as_str().unwrap();
+        let moved = r#"[{"id":1,"body":"- [ ] Beta\n- [ ] Alpha"}]"#;
+        std::fs::write(&path, moved).unwrap();
+        for stale in [key, "scratch:1:0"] {
+            let (code, _, err) = toggle(stale);
+            assert_eq!(code, 1, "{err}");
+            assert!(err.contains("Refresh"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), moved);
+        }
+        let fresh = list();
+        assert_eq!(fresh[1]["text"], "Alpha");
+        let new_key = fresh[1]["key"].as_str().unwrap();
+        assert_eq!(toggle(new_key).0, 0);
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(toggle(new_key).0, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let remaining = list();
+        assert_eq!(remaining.as_array().unwrap().len(), 1);
+        assert_eq!(remaining[0]["text"], "Beta");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn cli_meeting_task_requests_only_stage_reviews() {
         let dir = temp_dir("meeting-review");
         let profile = dir.to_string_lossy();

@@ -278,13 +278,13 @@ Every release bundles a silent local **MCP** (*Model Context Protocol*, the loca
 | *"Pull my Scratchpad notes or recent voice dictations about the release."* | `scratchpad` / `search_dictations` / `get_last_dictation` | `notes list` / `dictations search` / `dictations last` |
 | *"Show my weekly dictation stats or sync team dictionary terms."* | `get_insights` / `manage_personalization` | `insights` / `dict list` / `snippets list` / `transforms list` |
 
-On Windows, enable **Allow MCP write tools** in **App Preferences → System & Connections** to receive meeting task requests. A CLI flag alone cannot enable meeting task changes. Choose **Review request** in Draftr. Confirm the exact meeting and task, then choose **Apply: mark Done** or **Apply: mark Open**. **Cancel** (or **Esc**) dismisses the dialog without deciding; **Reject** declines the request. Neither changes the saved task.
+On Windows, enable **Allow MCP/CLI writes** in **App Preferences → System & Connections** to receive meeting task requests. A CLI flag alone cannot enable meeting task changes. Choose **Review request** in Draftr. Confirm the exact meeting and task, then choose **Apply: mark Done** or **Apply: mark Open**. **Cancel** (or **Esc**) dismisses the dialog without deciding; **Reject** declines the request. Neither changes the saved task.
 
 For grouped changes, an MCP client can send `manage_task` with `action: "batch"` and 2–20 distinct status changes. Use the meeting task keys from `list_tasks`. Each change needs a `task_key` and an action of `set_done` or `set_open`. Review every meeting and proposed edit, scrolling to the end if needed. **Apply all** saves the group together. **Reject all** declines it. If a meeting changes or the request expires after 15 minutes, request a fresh review. The CLI supports individual task requests.
 
 **Practical boundaries:**
 - **Saved meetings & GPU-safe excerpts:** A call becomes queryable as soon as you finish and save the meeting (`meetings.json`). `draftr-cli.exe` always runs in instant offline keyword/Tier-0 mode, and while Draftr is open or minimized to the tray reserving Built-in GPU VRAM, `Draftr.exe mcp` never spawns a second Built-in GPU model — using local Ollama if running, or instant `0 MB` offline `[MM:SS]` keyword excerpts and Tier-0 formatting.
-- **Safe read-only default:** MCP and CLI start read-only so agents can search and read right away without modifying your data. Turn on **Allow MCP write tools** in **App Preferences → System & Connections** (or pass `--allow-writes` to `draftr-cli.exe`) to let an agent edit supported non-meeting tasks or save new Scratchpad notes. There are no tools for remote microphone access, screen capture, or deleting everything.
+- **Safe read-only default:** MCP and CLI start read-only so agents can search and read right away without modifying your data. Turn on **Allow MCP/CLI writes** in **App Preferences → System & Connections** (or pass `--allow-writes` to `draftr-cli.exe`) to let an agent edit supported non-meeting tasks or save new Scratchpad notes. There are no tools for remote microphone access, screen capture, or deleting everything.
 
 ### Minimal working CLI example (offline sample data)
 
@@ -468,9 +468,9 @@ Capture quick voice or text notes in **Scratchpad** with folders, pinning, and v
 
 **Why it helps:** Turn your local Draftr meetings, Live Notepad notes, Scratchpad, dictations, and Tasks into live context your AI assistant can query directly — even when Draftr is closed, with zero copy-pasting.
 
-Open **App Preferences → System & Connections** to copy one-click MCP configurations for **Claude Desktop**, **Cursor**, **Antigravity**, or **VS Code** (`Draftr.exe mcp`, read-only by default until you turn on **Allow MCP write tools**), test the MCP handshake, and inspect `draftr-cli.exe` commands. On your PC, Draftr automatically fills in the exact folder where you extracted the portable ZIP (the screenshot below shows a redacted placeholder path).
+Open **App Preferences → System & Connections** to copy one-click MCP configurations for **Claude Desktop**, **Cursor**, **Antigravity**, or **VS Code** (`Draftr.exe mcp`, read-only by default until you turn on **Allow MCP/CLI writes**), test the MCP handshake, and inspect `draftr-cli.exe` commands. On your PC, Draftr automatically fills in the exact folder where you extracted the portable ZIP (the screenshot below shows a redacted placeholder path).
 
-![Settings Integrations screen in Midnight beacon showing 1-click Copy Config JSON buttons for Claude Desktop, Cursor, Antigravity, and VS Code, Read-only default badge, Test MCP Handshake, Allow MCP write tools toggle, and Local CLI section.](docs/images/readme/integrations.webp)
+![Settings Integrations screen in Midnight beacon showing 1-click Copy Config JSON buttons for Claude Desktop, Cursor, Antigravity, and VS Code, Read-only default badge, Test MCP Handshake, Allow MCP/CLI writes toggle, and Local CLI section.](docs/images/readme/integrations.webp)
 
 ### Themes and layouts
 

@@ -296,7 +296,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::Integrations,
         title: "Local MCP server & write tools",
         location: "Integrations · MCP",
-        keywords: "integrations mcp model context protocol claude desktop cursor antigravity vscode handshake write tools",
+        keywords: "integrations mcp model context protocol claude desktop cursor antigravity vscode handshake write tools allow mcp/cli writes permissions",
         dictation_only_ok: false,
         target: SettingsSearchTarget::Tab,
         target_key: "integrations.mcp",
@@ -533,7 +533,7 @@ fn is_compact_settings_chrome(view: &UiView<'_>, avail_w: f32) -> bool {
     view.settings.layout == LayoutId::Compact || avail_w < 520.0
 }
 
-fn settings_section_summary(sec: SettingsSection, view: &UiView<'_>) -> String {
+fn settings_section_summary(sec: SettingsSection, view: &UiView<'_>, state: &SettingsUiState) -> String {
     match sec {
         SettingsSection::General => {
             if view.hotkey_display.is_empty() {
@@ -555,7 +555,9 @@ fn settings_section_summary(sec: SettingsSection, view: &UiView<'_>) -> String {
         SettingsSection::PromptLab => view.settings.prompt_engine.label().to_owned(),
         SettingsSection::System => format!("v{}", crate::updater::CURRENT_VERSION),
         SettingsSection::Integrations => {
-            if view.settings.mcp_allow_writes {
+            if let Some(warning) = state.mcp_access_warning {
+                warning.to_owned()
+            } else if view.settings.mcp_allow_writes {
                 "MCP Read/Write".to_owned()
             } else {
                 "MCP Read-only".to_owned()
@@ -897,7 +899,7 @@ fn render_compact_top_bar(
                         ui.add_space(2.0);
                     }
                     let selected = state.section == sec;
-                    let summary = settings_section_summary(sec, view);
+                    let summary = settings_section_summary(sec, view, state);
                     let (row_r, row_resp) =
                         ui.allocate_exact_size(vec2(list_w, 34.0), Sense::click());
                     row_resp.widget_info(|| {
@@ -1642,7 +1644,9 @@ pub(crate) fn render_integrations_mcp_card(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let (mode_badge, mode_tint) = if view.settings.mcp_allow_writes {
+    let (mode_badge, mode_tint) = if let Some(warning) = state.mcp_access_warning {
+        (warning, Some(p.amber))
+    } else if view.settings.mcp_allow_writes {
         ("Write tools enabled", Some(p.amber))
     } else {
         ("Read-only default", Some(p.green))
@@ -1839,9 +1843,9 @@ pub(crate) fn render_integrations_mcp_card(
                 if setting_toggle_row(
                     ui,
                     p,
-                    "Allow MCP write tools",
+                    "Allow MCP/CLI writes",
                     Some(
-                        "Read-only by default — enable only if you want AI tools to add tasks, notes, or dictionary entries.",
+                        "MCP and CLI can add tasks, notes, dictionary entries and snippets, and toggle tasks or checklists. Meeting task changes need approval. CLI --allow-writes overrides this switch for direct edits.",
                     ),
                     &mut allow_writes,
                 ) {
@@ -9284,7 +9288,8 @@ pub(crate) fn render_system_maintenance_card(
         let history_busy = view.snap.phase != crate::engine::Phase::Idle
             || view.stacked_in_flight > 0
             || view.file_import.active;
-        let can_clear_history = !view.history.is_empty() && !history_busy;
+        // Allow retry when the rows were removed but a cache file was locked.
+        let can_clear_history = !history_busy;
         if !can_clear_history {
             state.confirm_clear_history = false;
         }
@@ -9293,8 +9298,8 @@ pub(crate) fn render_system_maintenance_card(
             ui,
             p,
             "Clear dictation history",
-            "Removes all history entries and cached Voice Profile stats.",
-            Some("This also clears cached app icons. Saved drafts and notes stay in place."),
+            "Removes history, Voice Profile cache, app icons and delivery receipts.",
+            Some("Saved drafts, notes and exported cards stay in place."),
             |ui| {
                 if state.confirm_clear_history {
                     if widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
@@ -10728,6 +10733,9 @@ mod tests {
 
         // 2. Integrations registers `settings.integrations` and renders all 5 workbench cards
         ui_state.section = SettingsSection::Integrations;
+        ui_state.mcp_access_warning = Some("Unsaved · was on");
+        assert_eq!(settings_section_summary(SettingsSection::Integrations, &view, &ui_state),
+            "Unsaved · was on");
         for (w, h) in [(900.0, 1400.0), (480.0, 2200.0)] {
             tour_registry.begin_frame();
             let mut actions = Vec::new();
@@ -10757,7 +10765,9 @@ mod tests {
             assert!(joined.contains("Copy Antigravity"));
             assert!(joined.contains("Copy VS Code"));
             assert!(joined.contains("Test MCP Handshake"));
-            assert!(joined.contains("Allow MCP write tools"));
+            assert!(joined.contains("Allow MCP/CLI writes"));
+            assert!(joined.contains("Unsaved · was on"));
+            assert!(!joined.contains("Read-only default"));
             assert!(joined.contains("Local CLI (draftr-cli.exe)"));
             assert!(joined.contains("draftr-cli meetings list --json"));
             assert!(joined.contains("Deep Links (draftr://)"));
