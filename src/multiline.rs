@@ -312,8 +312,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_plain_rich_edit_accepts_one_verified_replacement() {
-        verify_native_replacements(1);
+    fn native_plain_rich_edit_verifies_each_selection_shape() {
+        verify_native_replacements(5);
     }
 
     #[test]
@@ -357,14 +357,25 @@ mod tests {
             };
             assert!(verified_field(target, false).is_none(), "formatted fields use recovery");
             assert_eq!(SendMessageW(field.0, WM_USER + 89, TM_PLAINTEXT, 0), 0); // EM_SETTEXTMODE
-            for _ in 0..iterations {
+            // Rich Edit counts CRLF as one position. Vary selections and tag payloads to catch stale edits.
+            let long = "Do not send the report until the meeting at 4:15. ".repeat(40);
+            for i in 0..iterations {
                 assert_ne!(SendMessageW(field.0, WM_SETTEXT, 0, w!("First\r\nreplace last") as isize), 0);
-                SendMessageW(field.0, 0x00B1, 6, 13); // EM_SETSEL
+                let (start, end, prefix, body, suffix) = match i % 5 {
+                    0 => (6, 13, "First\r\n", "café\nsecond", " last"),
+                    1 => (0, 0, "", "漢字 🍎", "First\r\nreplace last"),
+                    2 => (18, 18, "First\r\nreplace last", "\r\nAfter\n\nend", ""),
+                    3 => (0, 18, "", long.as_str(), ""),
+                    _ => (5, 6, "First", " — ", "replace last"),
+                };
+                let text = format!("{body}#{i}");
+                SendMessageW(field.0, 0x00B1, start, end); // EM_SETSEL
                 let changed = DeliveryError::from("Focus changed.");
-                assert_eq!(deliver("café\nsecond", target, || Err("Focus changed.".into())), Err(changed));
+                assert_eq!(deliver(&text, target, || Err("Focus changed.".into())), Err(changed));
                 assert_eq!(String::from_utf16(&value(field.0).unwrap()).unwrap(), "First\r\nreplace last");
-                assert_eq!(deliver("café\nsecond", target, || Ok(())), Ok(()));
-                assert_eq!(String::from_utf16(&value(field.0).unwrap()).unwrap(), "First\r\ncafé\r\nsecond last");
+                assert_eq!(deliver(&text, target, || Ok(())), Ok(()));
+                let expected = format!("{prefix}{}{suffix}", text.replace("\r\n", "\n").replace('\n', "\r\n"));
+                assert_eq!(String::from_utf16(&value(field.0).unwrap()).unwrap(), expected, "round {i}");
             }
         }
     }

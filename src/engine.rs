@@ -6494,12 +6494,7 @@ fn local_finished_text(
     // Only finish complete imperative requests at Stop. Never make a
     // partial preview, a question or a trailing conjunction into a statement.
     if settings.style == crate::storage::Style::Tighten && !ends_sentence(text) {
-        let request = text.strip_prefix("Please ").unwrap_or(text);
-        let request = request.strip_prefix("do not ").unwrap_or(request);
-        if text.starts_with("Please ")
-            && matches!(request.split_once(' '), Some(("send" | "bring" | "check" | "open" | "close" | "save" | "call" | "review", _)))
-            && !matches!(text.split_whitespace().last(), Some("the" | "a" | "an" | "to" | "on" | "in" | "at" | "with" | "from" | "my" | "your" | "for" | "of" | "if" | "until" | "when" | "before" | "after" | "unless" | "because" | "by" | "while" | "as" | "into" | "that" | "which" | "without" | "about" | "once"))
-        {
+        if text.starts_with("Please ") && complete_request(text) {
             let sentence = format!("{text}.");
             if finished_request_or_reference(&sentence, vocab) {
                 return Some(sentence);
@@ -6510,6 +6505,46 @@ fn local_finished_text(
         (settings.style == crate::storage::Style::Tighten
             && finished_request_or_reference(text, vocab)).then(|| text.clone())
     })
+}
+
+fn complete_request(text: &str) -> bool {
+    let imperative = if let Some(request) = text.strip_prefix("Please ") {
+        let request = request.strip_prefix("do not ").unwrap_or(request);
+        matches!(request.split_once(' '), Some(("send" | "bring" | "check" | "open" | "close" | "save" | "call" | "review", _)))
+    } else {
+        text.starts_with("Remember to ")
+    };
+    imperative && !matches!(text.split_whitespace().last(), Some(
+        "the" | "a" | "an" | "to" | "on" | "in" | "at" | "with" | "from" | "my" | "your"
+        | "for" | "of" | "if" | "until" | "when" | "before" | "after" | "unless" | "because"
+        | "by" | "while" | "as" | "into" | "that" | "which" | "without" | "about" | "once"
+    ))
+}
+
+// Only the final period can change in a verified prose tail. Leave ambiguous
+// breaks, corrections and incomplete clauses to the normal cleanup path.
+fn finish_prose_request(tail: &str, vocab: &str) -> Option<String> {
+    let body = tail.strip_suffix('.').unwrap_or(tail);
+    if body.len() >= 160 || !complete_request(body) || body.contains(" make that ") {
+        return None;
+    }
+    let mut seen = Vec::new();
+    let words = body.strip_prefix("Please do not ").unwrap_or(body.split_once(' ')?.1);
+    for word in words.split(' ') {
+        if !word.bytes().all(|b| b.is_ascii_lowercase())
+            || crate::formatting::is_tighten_filler(word)
+            || matches!(word, "sorry" | "wait" | "instead" | "maybe" | "no" | "or" | "but"
+                | "can" | "could" | "should" | "would" | "will" | "is" | "are" | "does" | "did"
+                | "do" | "have" | "has" | "had" | "was" | "were" | "may" | "might" | "shall"
+                | "what" | "where" | "why" | "how" | "who" | "please" | "remember")
+            || (seen.contains(&word) && !matches!(word, "a" | "the"))
+        {
+            return None;
+        }
+        seen.push(word);
+    }
+    let sentence = format!("{body}.");
+    clean_short_text(&sentence, vocab).then_some(sentence)
 }
 
 fn clean_short_text(raw: &str, effective_vocab: &str) -> bool {
@@ -8660,7 +8695,11 @@ fn assemble_precleaned_with_exclusions(
             parts.push(cleaned.clone());
         }
     }
-    let local_tail = if default_clock {
+    let local_tail = if prose && pair.is_none()
+        && raw.strip_suffix(tail_raw).is_some_and(|prefix| prefix.ends_with(". "))
+    {
+        finish_prose_request(tail_raw, vocab)
+    } else if default_clock {
         let prefix = prepared.corrected.strip_suffix(tail_raw)?;
         let original = raw.strip_prefix(prefix)?;
         let tail = crate::formatting::prepare_dictation_for_delivery(original, vocab, exclusions, true);
@@ -10925,6 +10964,60 @@ mod offline_flow {
             "I will send the updated map tomorrow morning. Please call me after you leave the office."] {
             pieces[3].cleaned = PieceClean::Done(bad.into(), String::new());
             assert!(assemble_precleaned(&s, &raw, &pieces, "", |_| panic!()).is_none());
+        }
+    }
+
+    #[test]
+    fn incremental_prose_finishes_clear_last_requests_without_another_model_call() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "Please keep the red office door closed.",
+            "The evening team will arrive before dark.",
+            "The boxes will stay in the hallway.",
+            "We can collect them in the morning.",
+        ];
+        let pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i + 1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        for tail in [
+            "Remember to reserve the room near the library and tell the team about the new location",
+            "Please do not open the gate until the driver arrives",
+            "Remember to take the keys with you.",
+        ] {
+            let raw = format!("{} {tail}", parts.join(" "));
+            let pre = assemble_precleaned(&s, &raw, &pieces, tail, |_| panic!("redundant tail call")).unwrap();
+            let result = run_dictation_pipeline(
+                &s, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, Some(pre),
+                |_, _, _| panic!("rewrote the full passage"), |_, _, _| panic!("unexpected transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, note, .. } = result else { panic!("discarded") };
+            assert!(note.is_empty());
+            assert_eq!(if cleaned.is_empty() { &raw } else { &cleaned }, &format!("{}.", raw.trim_end_matches('.')));
+        }
+        for tail in [
+            "Remember to check with the driver before",
+            "Remember to check the gate Can we leave",
+            "Remember to check the gate can we leave",
+            "Please send the send the letter.",
+            "Remember to bring the chairs bring the chairs tomorrow.",
+            "Remember to close the outside gate and",
+            "Remember to check the gates and please call if",
+            "Remember to check the gate should we leave",
+            "Remember to check the gate do we have time",
+            "Remember to call the driver make that the supervisor",
+            "Please bring your notes have you seen them",
+            "Please send the final report if",
+            "Remember to bring the the keys tomorrow",
+            "Can we leave the boxes here overnight",
+        ] {
+            let raw = format!("{} {tail}", parts.join(" "));
+            let mut consulted = false;
+            let result = assemble_precleaned(&s, &raw, &pieces, tail, |t| {
+                consulted = true;
+                Ok(t.into())
+            });
+            assert!(consulted || result.is_none(), "guessed punctuation for {tail}");
         }
     }
 
