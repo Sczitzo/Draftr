@@ -6484,6 +6484,19 @@ fn local_finished_text(
     }
     let text = &prepared.corrected;
     if prepared.locally_edited {
+        // A single corrected meeting day is already complete. Leave
+        // alternatives, extra clauses and custom wording on the normal path.
+        if prepared.self_corrected && prepared.fixes.corrections == 1
+            && settings.style == crate::storage::Style::Tighten
+            && ["Meet ", "Please meet ", "Let's meet ", "We can meet "].iter()
+                .find_map(|prefix| text.strip_prefix(prefix))
+                .and_then(|rest| rest.strip_suffix('.'))
+                .is_some_and(|day| matches!(day.strip_prefix("on ").unwrap_or(day),
+                    "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"))
+            && clean_short_text(text, vocab)
+        {
+            return Some(text.clone());
+        }
         // A final clock correction may follow several finished sentences.
         // Check every sentence, not just the replacement, before skipping AI.
         if !prepared.only_clock_correction || vocab_could_match_raw(vocab, text)
@@ -12823,6 +12836,35 @@ mod offline_flow {
         let PipelineOutcome::Deliver { cleaned, note, .. } = result else { panic!() };
         assert_eq!(cleaned, format!("{prefix}Meet me at the north entrance at 4:15."));
         assert!(note.is_empty());
+    }
+
+    #[test]
+    fn corrected_weekday_uses_the_confirmed_day_without_a_second_rewrite() {
+        let s = Settings { cleanup: true, style: crate::storage::Style::Tighten, ..Settings::default() };
+        let default = crate::app_tone::TonePreset::Default;
+        for (raw, expected) in [
+            ("Let's meet Monday, sorry, Tuesday.", "Let's meet Tuesday."),
+            ("Let's meet Friday, sorry, Sunday.", "Let's meet Sunday."),
+            ("Meet Tuesday, sorry, Wednesday.", "Meet Wednesday."),
+        ] {
+            let outcome = run_dictation_pipeline(
+                &s, raw, default, None, None, false, &[], None, None, None, None, None,
+                |_, _, _| panic!("redundant cleanup for {raw}"),
+                |_, _, _| panic!("unexpected transformation"),
+            );
+            let PipelineOutcome::Deliver { cleaned, note, .. } = outcome else { panic!("missing text") };
+            assert_eq!(cleaned, expected);
+            assert!(note.is_empty());
+            assert!(matches!(smart_plain_outcome(raw), PipelineOutcome::Deliver { cleaned, .. } if cleaned.is_empty()));
+            let prepared = crate::formatting::prepare_dictation_for_delivery(raw, "", &[], true);
+            assert!(local_finished_text(&s, &prepared, default, "meet").is_none());
+        }
+        for raw in ["Let's meet Monday, sorry, Tuesday or Thursday.",
+            "Let's meet Monday, sorry, Tuesday?", "Maybe meet Monday, sorry, Tuesday.",
+            "Let's meet Monday, sorry, Tuesday. Call me first."] {
+            let prepared = crate::formatting::prepare_dictation_for_delivery(raw, "", &[], true);
+            assert!(local_finished_text(&s, &prepared, default, "").is_none(), "{raw}");
+        }
     }
 
     #[test]
