@@ -1379,11 +1379,103 @@ fn format_exit_status(status: Option<std::process::ExitStatus>) -> String {
 }
 
 #[cfg(windows)]
+type WorkerReply = io::Result<Result<String, String>>;
+
+#[cfg(windows)]
+struct WorkerReplies {
+    rx: std::sync::mpsc::Receiver<WorkerReply>,
+    pending: bool,
+}
+
+#[cfg(windows)]
+impl WorkerReplies {
+    fn start(mut stdout: BufReader<std::process::ChildStdout>) -> io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().name("speech-replies".into()).spawn(move || loop {
+            let reply = read_status_reply(&mut stdout);
+            let failed = reply.is_err();
+            if tx.send(reply).is_err() || failed { break; }
+        })?;
+        Ok(Self { rx, pending: false })
+    }
+
+    fn wait(&self) -> WorkerReply {
+        self.rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
+    fn poll(&self, budget: Duration) -> io::Result<Option<Result<String, String>>> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.rx.recv_timeout(budget) {
+            Ok(result) => result.map(Some),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn exchange(
+        &mut self, stdin: &mut impl Write, chunk: &[f32], budget: Option<Duration>,
+        mut cpu: impl FnMut() -> Result<String, String>,
+    ) -> WorkerReply {
+        // No request IDs. Drain the startup ack or exactly one obsolete reply before sending again.
+        let mut budget = budget;
+        if self.pending {
+            let previous = match self.poll(Duration::ZERO)? {
+                Some(reply) => reply,
+                None => {
+                    if let Ok(text) = cpu() { return Ok(Ok(text)); }
+                    budget = None;
+                    self.wait()?
+                }
+            };
+            self.pending = false;
+            if previous.is_err() { return Ok(previous); }
+        }
+        write_run_req(stdin, chunk)?;
+        stdin.flush()?;
+        if let Some(limit) = budget {
+            if let Some(reply) = self.poll(limit)? { return Ok(reply); }
+            if let Ok(text) = cpu() {
+                self.pending = true;
+                return Ok(Ok(text));
+            }
+        }
+        // On CPU failure the current GPU reply is still valid and covered by the child watchdog.
+        self.wait()
+    }
+}
+
+// Short previews can be fast before the first sentence-sized GPU request is ready.
+#[cfg(windows)]
+#[derive(Default)]
+struct GpuWarmup {
+    fast: u8,
+}
+
+#[cfg(windows)]
+impl GpuWarmup {
+    const SHORT_PREVIEWS: u8 = 12;
+
+    fn active(&self) -> bool {
+        self.fast < Self::SHORT_PREVIEWS
+    }
+
+    fn observe(&mut self, missed_budget: bool, samples: usize) {
+        if !self.active() { return; }
+        self.fast = if missed_budget { 0 } else { self.fast + 1 };
+        if self.fast >= 4 && samples >= 3 * SAMPLE_RATE {
+            self.fast = Self::SHORT_PREVIEWS;
+        }
+    }
+}
+
+#[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
 struct WorkerEngine {
     child: std::process::Child,
     stdin: Option<BufWriter<std::process::ChildStdin>>,
-    stdout: BufReader<std::process::ChildStdout>,
+    replies: WorkerReplies,
+    standby: Option<Box<WorkerEngine>>,
+    warmup: GpuWarmup,
     _job: Option<JobGuard>,
     dir: PathBuf,
     model: PathBuf,
@@ -1425,21 +1517,38 @@ impl WorkerEngine {
             .take()
             .map(BufWriter::new)
             .ok_or_else(|| "speech worker stdin missing".to_string())?;
-        let mut stdout = child
+        let stdout = child
             .stdout
             .take()
             .map(BufReader::new)
             .ok_or_else(|| "speech worker stdout missing".to_string())?;
 
-        let init_res = (|| -> Result<(), String> {
+        let mut standby = None;
+        let init_res = (|| -> Result<WorkerReplies, String> {
             write_init_req(&mut stdin, dir, model, threads)
                 .and_then(|_| stdin.flush())
                 .map_err(|e| format!("couldn't send speech worker setup: {e}"))?;
-            match read_status_reply(&mut stdout) {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(msg)) => Err(msg),
-                Err(e) => Err(format!("speech worker stopped during load: {e}")),
-            }
+            let mut replies = WorkerReplies::start(stdout)
+                .map_err(|e| format!("couldn't read speech worker replies: {e}"))?;
+            // Only report ready when at least one worker has actually loaded the requested model.
+            let reply = if gpu {
+                match replies.poll(Duration::from_millis(100)) {
+                    Ok(None) => {
+                        if let Ok(cpu) = Self::spawn(dir, model, threads, false) {
+                            standby = Some(Box::new(cpu));
+                            replies.pending = true;
+                            return Ok(replies);
+                        }
+                        replies.wait()
+                    }
+                    Ok(Some(reply)) => Ok(reply),
+                    Err(e) => Err(e),
+                }
+            } else {
+                replies.wait()
+            };
+            reply.map_err(|e| format!("speech worker stopped during load: {e}"))??;
+            Ok(replies)
         })();
 
         if let Err(err) = init_res {
@@ -1461,7 +1570,9 @@ impl WorkerEngine {
         Ok(Self {
             child,
             stdin: Some(stdin),
-            stdout,
+            replies: init_res?,
+            standby,
+            warmup: GpuWarmup::default(),
             _job: job,
             dir: dir.to_path_buf(),
             model: model.to_path_buf(),
@@ -1475,9 +1586,26 @@ impl WorkerEngine {
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "speech worker stdin closed"))?;
-        write_run_req(stdin, chunk)?;
-        stdin.flush()?;
-        read_status_reply(&mut self.stdout)
+        // After startup use the normal GPU watchdog. A slow preview must not reload a second model.
+        let budget = (self.gpu && self.warmup.active())
+            .then(|| Duration::from_millis(100 + 10 * (chunk.len() / SAMPLE_RATE) as u64));
+        let mut missed_budget = false;
+        let result = self.replies.exchange(stdin, chunk, budget, || {
+            missed_budget = true;
+            if self.standby.is_none() {
+                self.standby = Some(Box::new(Self::spawn(&self.dir, &self.model, self.threads, false)?));
+            }
+            self.standby.as_mut().unwrap().run(chunk)
+        });
+        if budget.is_some() && matches!(result, Ok(Ok(_))) {
+            self.warmup.observe(missed_budget, chunk.len());
+            if !self.warmup.active() {
+                if let Some(cpu) = self.standby.take() {
+                    let _ = std::thread::Builder::new().spawn(move || drop(cpu));
+                }
+            }
+        }
+        result
     }
 
     fn run(&mut self, chunk: &[f32]) -> Result<String, String> {
@@ -1487,7 +1615,10 @@ impl WorkerEngine {
         match self.try_exchange(chunk) {
             Ok(Err(_)) if self.gpu => {
                 self.shutdown_child();
-                *self = Self::spawn(&self.dir, &self.model, self.threads, false)?;
+                *self = match self.standby.take() {
+                    Some(cpu) => *cpu,
+                    None => Self::spawn(&self.dir, &self.model, self.threads, false)?,
+                };
                 self.run(chunk)
             }
             Ok(res) => res,
@@ -1502,6 +1633,11 @@ impl WorkerEngine {
                     "speech-worker",
                     &format!("Worker exited unexpectedly ({exit_note}), respawning"),
                 );
+                // A retained standby may also have exited. Let it perform its one normal restart.
+                if let Some(cpu) = self.standby.take() {
+                    *self = *cpu;
+                    return self.run(chunk);
+                }
                 let mut fresh = Self::spawn(&self.dir, &self.model, self.threads, false)?;
                 let retry = fresh.try_exchange(chunk);
                 match retry {
@@ -2469,6 +2605,81 @@ impl Drop for WhisperPipeWorker {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[cfg(windows)]
+    #[test]
+    fn warm_gpu_never_reloads_the_cpu_for_a_slow_preview() {
+        let mut warmup = GpuWarmup::default();
+        for _ in 0..4 { warmup.observe(false, SAMPLE_RATE); }
+        assert!(warmup.active());
+        warmup.observe(true, 3 * SAMPLE_RATE);
+        for _ in 0..3 { warmup.observe(false, 3 * SAMPLE_RATE); }
+        assert!(warmup.active());
+        warmup.observe(false, 3 * SAMPLE_RATE);
+        assert!(!warmup.active());
+        warmup.observe(true, SAMPLE_RATE);
+        assert!(!warmup.active());
+
+        let mut short = GpuWarmup::default();
+        for _ in 0..12 { short.observe(false, SAMPLE_RATE); }
+        assert!(!short.active());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_gpu_never_queues_audio_or_reuses_a_late_transcript() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let mut replies = WorkerReplies { rx, pending: false };
+        let mut wire = Vec::new();
+        let budget = Some(Duration::ZERO);
+        let cpu = || Ok("early words".to_owned());
+        for sample in [0.1, 0.2] {
+            assert_eq!(replies.exchange(&mut wire, &[sample], budget, cpu).unwrap(), cpu());
+        }
+        tx.send(Ok(Ok("late words".to_owned()))).unwrap();
+        tx.send(Ok(Ok("new words".to_owned()))).unwrap();
+        assert_eq!(replies.exchange(&mut wire, &[0.3], budget, cpu).unwrap(), Ok("new words".into()));
+        let mut sent = Cursor::new(wire);
+        assert_eq!(read_run_req(&mut sent).unwrap().unwrap(), [0.1]);
+        assert_eq!(read_run_req(&mut sent).unwrap().unwrap(), [0.3]);
+        assert_eq!(sent.position(), sent.get_ref().len() as u64);
+        assert_eq!(replies.exchange(&mut Vec::new(), &[0.4], budget, cpu).unwrap(), cpu());
+        drop(tx);
+        let failure = replies.exchange(&mut Vec::new(), &[0.5], budget, cpu).unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_failure_keeps_the_current_gpu_reply_without_resending() {
+        for pending in [false, true] {
+            let (tx, rx) = std::sync::mpsc::sync_channel(2);
+            let mut replies = WorkerReplies { rx, pending };
+            let mut wire = Vec::new();
+            let reply = replies.exchange(&mut wire, &[0.1], Some(Duration::ZERO), || {
+                if pending { tx.send(Ok(Ok("previous".into()))).unwrap(); }
+                tx.send(Ok(Ok("current".into()))).unwrap();
+                Err("CPU unavailable".into())
+            });
+            assert_eq!(reply.unwrap(), Ok("current".into()));
+            let mut sent = Cursor::new(wire);
+            assert_eq!(read_run_req(&mut sent).unwrap().unwrap(), [0.1]);
+            assert_eq!(sent.position(), sent.get_ref().len() as u64);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn late_gpu_setup_failure_does_not_send_audio_to_an_unready_worker() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut replies = WorkerReplies { rx, pending: true };
+        let mut wire = Vec::new();
+        tx.send(Ok(Err("GPU unavailable".into()))).unwrap();
+        let result = replies.exchange(&mut wire, &[0.1], Some(Duration::ZERO), || unreachable!());
+        assert_eq!(result.unwrap(), Err("GPU unavailable".into()));
+        assert!(wire.is_empty());
+        assert!(!replies.pending);
+    }
 
     #[cfg(windows)]
     #[test]

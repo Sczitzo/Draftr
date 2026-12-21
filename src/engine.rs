@@ -6494,7 +6494,7 @@ fn local_finished_text(
     // Only finish complete imperative requests at Stop. Never make a
     // partial preview, a question or a trailing conjunction into a statement.
     if settings.style == crate::storage::Style::Tighten && !ends_sentence(text) {
-        if text.starts_with("Please ") && complete_request(text) {
+        if (text.starts_with("Please ") || text.starts_with("Do not ")) && complete_request(text) {
             let sentence = format!("{text}.");
             if finished_request_or_reference(&sentence, vocab) {
                 return Some(sentence);
@@ -6508,8 +6508,15 @@ fn local_finished_text(
 }
 
 fn complete_request(text: &str) -> bool {
-    let imperative = if let Some(request) = text.strip_prefix("Please ") {
-        let request = request.strip_prefix("do not ").unwrap_or(request);
+    let request = text.strip_prefix("Please ")
+        .map(|s| s.strip_prefix("do not ").unwrap_or(s))
+        .or_else(|| text.strip_prefix("Do not "));
+    let imperative = if let Some(request) = request {
+        if text.starts_with("Do not ") && (request.split_whitespace().any(may_start_question)
+            || matches!(request.split_whitespace().last(), Some("I" | "you" | "we" | "they" | "he" | "she")))
+        {
+            return false;
+        }
         matches!(request.split_once(' '), Some(("send" | "bring" | "check" | "open" | "close" | "save" | "call" | "review", _)))
     } else {
         text.starts_with("Remember to ")
@@ -6519,6 +6526,12 @@ fn complete_request(text: &str) -> bool {
         | "for" | "of" | "if" | "until" | "when" | "before" | "after" | "unless" | "because"
         | "by" | "while" | "as" | "into" | "that" | "which" | "without" | "about" | "once"
     ))
+}
+
+fn may_start_question(word: &str) -> bool {
+    matches!(word, "can" | "could" | "should" | "would" | "will" | "is" | "are" | "does" | "did"
+        | "do" | "have" | "has" | "had" | "was" | "were" | "may" | "might" | "shall"
+        | "what" | "where" | "why" | "how" | "who")
 }
 
 // Only the final period can change in a verified prose tail. Leave ambiguous
@@ -6533,10 +6546,9 @@ fn finish_prose_request(tail: &str, vocab: &str) -> Option<String> {
     for word in words.split(' ') {
         if !word.bytes().all(|b| b.is_ascii_lowercase())
             || crate::formatting::is_tighten_filler(word)
+            || may_start_question(word)
             || matches!(word, "sorry" | "wait" | "instead" | "maybe" | "no" | "or" | "but"
-                | "can" | "could" | "should" | "would" | "will" | "is" | "are" | "does" | "did"
-                | "do" | "have" | "has" | "had" | "was" | "were" | "may" | "might" | "shall"
-                | "what" | "where" | "why" | "how" | "who" | "please" | "remember")
+                | "please" | "remember")
             || (seen.contains(&word) && !matches!(word, "a" | "the"))
         {
             return None;
@@ -12207,6 +12219,8 @@ mod offline_flow {
         for raw in [
             "Please do not send the twelve blue tickets",
             "Please bring the spare keys",
+            "Do not send anyone the report until I say yes",
+            "Do not open the gate before Friday",
             "Please change the delivery date from Monday to next Thursday.",
             "Do not send anyone the report until I say yes.",
         ] {
@@ -12293,6 +12307,10 @@ mod offline_flow {
             "What time should we meet at three thirty, make that 415",
             "Please send the report before", "Please bring the keys unless",
             "Please check the ticket because", "Please send it by",
+            "Do not send the letter until", "Do not open the gate instead close it",
+            "Do not send the report is that clear", "Do not open the gate until I",
+            "Do not close the window before they", "Do not close the window is it open",
+            "Do not call the team can you check", "Do not send the invoice actually wait",
             "Can you do it and can you send it?", "Please open the", "Please send me a new line.",
             "Can someone check the file? Wait, I have the answer.", "Please use the word comma.",
             "The ticket is AZ-74291, sorry, AZ-74219.", "Order AB-1234. wait until Monday.",
