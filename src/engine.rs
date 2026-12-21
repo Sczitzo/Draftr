@@ -7385,7 +7385,8 @@ fn clock_keeps_context(source: &str, candidate: &str) -> bool {
         let lower = word.trim_end_matches(',').to_ascii_lowercase();
         ambiguous |= lower.ends_with("n't") || lower.ends_with("n’t") || matches!(lower.as_str(),
             "no" | "not" | "never" | "unless" | "without" | "say" | "said" | "says" | "tell"
-            | "told" | "ask" | "asked" | "think" | "thought" | "write" | "wrote" | "quote");
+            | "told" | "ask" | "asked" | "think" | "thought" | "write" | "wrote" | "quote"
+            | "avoid" | "stop" | "telling" | "saying" | "asking" | "writing" | "quoting");
         length += 1;
         let Some(next) = output.next() else { return false };
         if next != word {
@@ -7423,6 +7424,28 @@ fn verified_group(group: &[CommittedPiece], cleaned: &str) -> Option<String> {
         }
     }
     model.next().is_none().then_some(text)
+}
+
+// The model must confirm the exact recorded breaks. A period in the middle
+// of a piece, a changed word or a continued prohibition needs full context.
+fn intact_group(group: &[CommittedPiece], verified: &str) -> bool {
+    let raw = group.iter().map(|p| p.raw.trim()).collect::<Vec<_>>().join(" ");
+    let mut remaining = verified;
+    for piece in group {
+        let Some(rest) = remaining.strip_prefix(piece.raw.trim()) else { return false };
+        remaining = if piece.cleaned == PieceClean::Joined {
+            let Some(after) = rest.strip_prefix(". ") else { return false };
+            after
+        } else {
+            rest
+        };
+    }
+    remaining.is_empty() && clock_keeps_context(&raw, verified)
+}
+
+fn prose_keeps_context(source: &str, candidate: &str) -> bool {
+    let body = if source.ends_with('.') { candidate } else { candidate.strip_suffix('.').unwrap_or(candidate) };
+    body == source || (intact_prose(candidate) && clock_keeps_context(source, body))
 }
 
 // Long declarative passages can trigger the thinking-pause guard on ". The".
@@ -7708,8 +7731,7 @@ fn run_dictation_pipeline_full(
                         !prepared.self_corrected && (!needs_context || (
                             !prepared.locally_edited && prose_eligible(settings, policy.effective_tone, dict_count,
                                 &effective_vocab, &prepared.corrected)
-                            && (text == &prepared.corrected
-                                || (!prepared.corrected.ends_with('.') && text.strip_suffix('.') == Some(prepared.corrected.as_str())))
+                            && prose_keeps_context(&prepared.corrected, text)
                             && prepared.is_safe_output_for_style(text, settings.style, &[])
                         ))
                     }
@@ -8569,7 +8591,20 @@ fn assemble_precleaned_with_exclusions(
     let prose = !prepared.locally_edited && committed.len() >= 4
         && prose_eligible(settings, tone, 0, vocab, raw)
         && crate::formatting::has_possible_period_pause(raw);
-    if prose && committed.iter().any(|p| !p.raw.ends_with('.') || p.raw.contains(". ")) {
+    // A stop can arrive before the last fragment has a partner. Validate that
+    // single seam with the live tail instead of sending the whole passage.
+    let pair = committed.last().filter(|last| prose && last.cleaned == PieceClean::Skipped
+        && !tail_raw.is_empty() && last.raw.ends_with(char::is_alphabetic)
+        && !last.raw.contains('.') && last.raw.len() + tail_raw.len() <= 320)
+        .map(|last| (format!("{} {tail_raw}", last.raw), format!("{}. {tail_raw}", last.raw)));
+    let (committed, tail_raw) = match &pair {
+        Some((joined, expected)) if clock_keeps_context(joined, expected) =>
+            (&committed[..committed.len() - 1], joined.as_str()),
+        Some(_) => return None,
+        None => (committed, tail_raw),
+    };
+    if prose && committed.iter().any(|p| p.raw.contains(". ")
+        || (!p.raw.ends_with('.') && p.cleaned != PieceClean::Joined)) {
         return None;
     }
     let reusable_raw = |piece: &CommittedPiece| (default_clock || prose) && piece.cleaned == PieceClean::Skipped
@@ -8614,7 +8649,11 @@ fn assemble_precleaned_with_exclusions(
             note = piece_note.clone();
         }
         if (default_clock || prose) && !cleaned.is_empty() {
-            parts.push(verified_group(group, cleaned)?);
+            let verified = verified_group(group, cleaned)?;
+            if prose && group.len() > 1 && !intact_group(group, &verified) {
+                return None;
+            }
+            parts.push(verified);
         } else if cleaned.is_empty() {
             parts.push(piece.raw.clone());
         } else {
@@ -8667,8 +8706,15 @@ fn assemble_precleaned_with_exclusions(
             tail_cleaned
         }
     };
+    if prose {
+        let expected = pair.as_ref().map_or(tail_raw, |(_, expected)| expected.as_str());
+        if tail_part != expected && (expected.ends_with('.') || tail_part.strip_suffix('.') != Some(expected)) {
+            return None;
+        }
+    }
     let combined = join_non_empty(&parts, &tail_part);
-    if combined == raw && !prepared.only_clock_correction {
+    // The context guard needs the verified text even when cleanup made no edits.
+    if combined == raw && !prepared.only_clock_correction && !(prose && raw.ends_with('.')) {
         return Some((String::new(), note));
     }
     let preserved_triggers = matched_snippet_triggers(prepared.model_input(), &settings.snippets);
@@ -10802,6 +10848,87 @@ mod offline_flow {
     }
 
     #[test]
+    fn incremental_prose_keeps_verified_unchanged_output_with_or_without_tail() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "Please keep the red office door closed.",
+            "The evening team will arrive before dark.",
+            "The boxes will stay in the hallway.",
+            "We can collect them in the morning.",
+            "We should keep the entrance clear until then.",
+        ];
+        let raw = parts.join(" ");
+        let pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i+1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        for (prefix, tail) in [(&pieces[..4], parts[4]), (&pieces[..], "")] {
+            let pre = assemble_precleaned(&s, &raw, prefix, tail, |t| Ok(t.into())).unwrap();
+            let result = run_dictation_pipeline(
+                &s, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, Some(pre),
+                |_, _, _| panic!("already clean passage submitted again"), |_, _, _| panic!("unexpected transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, .. } = result else { panic!("discarded") };
+            assert!(cleaned.is_empty() || cleaned == raw);
+        }
+    }
+
+    #[test]
+    fn incremental_prose_checks_only_the_unfinished_pair_at_stop() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "The team will meet in the morning.",
+            "The movers will collect the boxes tomorrow.",
+            "We can share a ride to work.",
+            "I will send the updated map tomorrow morning",
+        ];
+        let tail = "Please call me before you leave the office";
+        let raw = format!("{} {tail}", parts.join(" "));
+        let mut pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i+1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        pieces[3].cleaned = PieceClean::Skipped;
+        let clean = |replacement: &str| assemble_precleaned(&s, &raw, &pieces, tail, |t| {
+            assert_eq!(t, format!("{} {tail}", parts[3]));
+            Ok(format!("{}. {}.", parts[3], tail.replace("before", replacement)))
+        });
+        assert_eq!(clean("before").unwrap().0, format!("{}.", raw.replace("morning Please", "morning. Please")));
+        assert!(clean("after").is_none());
+    }
+
+    #[test]
+    fn incremental_prose_reuses_a_confirmed_break_without_rewriting_the_passage() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "Our office is moving across town next month.",
+            "The movers will collect all the boxes tomorrow.",
+            "I will send the updated map tomorrow morning",
+            "Please call me before you leave the office.",
+            "We can move the remaining boxes together.",
+        ];
+        let raw = parts.join(" ");
+        let expected = raw.replace("morning Please", "morning. Please");
+        let mut pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i+1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        pieces[2].cleaned = PieceClean::Joined;
+        pieces[3].cleaned = PieceClean::Done(format!("{}. {}", parts[2], parts[3]), String::new());
+        let pre = assemble_precleaned(&s, &raw, &pieces, "", |_| panic!("no tail")).unwrap();
+        assert_eq!(pre.0, expected);
+        let result = run_dictation_pipeline(
+            &s, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+            &[], None, None, None, None, Some(pre),
+            |_, _, _| panic!("rewrote verified prose"), |_, _, _| panic!("unexpected transform"),
+        );
+        assert!(matches!(result, PipelineOutcome::Deliver { cleaned, .. } if cleaned == expected));
+        for bad in ["I will send the updated map. Tomorrow morning Please call me before you leave the office.",
+            "I will send the updated map tomorrow morning. Please call me after you leave the office."] {
+            pieces[3].cleaned = PieceClean::Done(bad.into(), String::new());
+            assert!(assemble_precleaned(&s, &raw, &pieces, "", |_| panic!()).is_none());
+        }
+    }
+
+    #[test]
     fn incremental_prose_requires_intact_sentences_and_a_verified_tail() {
         let s = Settings { cleanup: true, ..Settings::default() };
         let parts = [
@@ -10851,6 +10978,8 @@ mod offline_flow {
         let (text, _) = assemble(&pieces).unwrap();
         assert_eq!(text, "The forecast looks good. Last week we checked the gate. Please keep it closed. Meet at 4:15.");
         assert!(clock_keeps_context(&text.replace("gate.", "gate"), &text));
+        assert!(!clock_keeps_context("We should avoid telling the staff Please bring all the boxes home tomorrow.",
+            "We should avoid telling the staff. Please bring all the boxes home tomorrow."));
         assert!(!clock_keeps_context("Never say Please stop", "Never say. Please stop"));
         assert!(!clock_keeps_context("Do not tell them We approve the transfer. Meet at 4:15.",
             "Do not tell them. We approve the transfer. Meet at 4:15."));

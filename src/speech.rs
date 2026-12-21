@@ -852,6 +852,19 @@ fn parakeet_threads(requested: i32) -> i32 {
         .map_or(requested, |classes| hybrid_threads(requested, logical, &classes))
 }
 
+// GPU recognition competes with local cleanup for VRAM. Keep it opt-in.
+fn speech_gpu_requested() -> bool {
+    cfg!(windows) && std::env::var("DRAFTR_SPEECH_GPU").as_deref() == Ok("1")
+}
+
+#[cfg(windows)]
+fn load_speech_worker<T>(gpu: bool, mut start: impl FnMut(bool) -> Result<T, String>) -> Result<T, String> {
+    if gpu {
+        if let Ok(worker) = start(true) { return Ok(worker); }
+    }
+    start(false)
+}
+
 impl DllEngine {
     pub fn load(dir: &Path, model: &Path, threads: i32) -> Result<Self, String> {
         let dll = dir.join("transcribe.dll");
@@ -863,11 +876,13 @@ impl DllEngine {
         }
         #[cfg(all(windows, not(test)))]
         {
-            WorkerEngine::spawn(dir, model, parakeet_threads(threads)).map(|w| Self { backend: DllBackend::Worker(w) })
+            let threads = parakeet_threads(threads);
+            load_speech_worker(speech_gpu_requested(), |gpu| WorkerEngine::spawn(dir, model, threads, gpu))
+                .map(|w| Self { backend: DllBackend::Worker(w) })
         }
         #[cfg(any(not(windows), test))]
         {
-            InProcessEngine::load(dir, model, threads)
+            InProcessEngine::load(dir, model, threads, false)
                 .map(|e| Self { backend: DllBackend::InProcess(e) })
         }
     }
@@ -900,7 +915,7 @@ struct InProcessEngine {
 unsafe impl Send for InProcessEngine {}
 
 impl InProcessEngine {
-    fn load(dir: &Path, model: &Path, threads: i32) -> Result<Self, String> {
+    fn load(dir: &Path, model: &Path, threads: i32, gpu: bool) -> Result<Self, String> {
         let dll = dir.join("transcribe.dll");
         if !dll.is_file() {
             return Err(format!("transcribe.dll wasn't found in {}", dir.display()));
@@ -960,13 +975,26 @@ impl InProcessEngine {
             {
                 return Err("transcribe.dll uses settings this app doesn't understand".into());
             }
-            mp.backend = 1; // CPU, as the original: never competes for GPU memory.
+            mp.backend = if gpu { 3 } else { 1 }; // transcribe 0.4.2 Vulkan / CPU
+            type ModelBackend = unsafe extern "C" fn(*const c_void) -> *const std::ffi::c_char;
+            let backend = if gpu {
+                Some(sym!(ModelBackend, b"transcribe_model_backend\0"))
+            } else {
+                None
+            };
             sp.n_threads = threads;
             let cmodel = CString::new(model.to_string_lossy().as_bytes()).map_err(|_| "bad model file name")?;
             let mut m: *mut c_void = std::ptr::null_mut();
             let rc = model_load(cmodel.as_ptr(), &mp, &mut m);
             if rc != 0 || m.is_null() {
                 return Err(format!("the speech model couldn't be loaded: {}", why(rc)));
+            }
+            if let Some(backend) = backend {
+                let name = backend(m);
+                if name.is_null() || !CStr::from_ptr(name).to_bytes().starts_with(b"Vulkan") {
+                    model_free(m);
+                    return Err("Vulkan speech acceleration unavailable".into());
+                }
             }
             let mut s: *mut c_void = std::ptr::null_mut();
             let rc = session_init(m, &sp, &mut s);
@@ -1188,9 +1216,10 @@ fn isolate_protocol_stdout() -> Option<(std::fs::File, Option<std::fs::File>)> {
 pub fn run_worker_main() -> i32 {
     #[cfg(windows)]
     {
-        // Suppress ggml-vulkan ICD discovery so nvoglv64.dll is never loaded into the speech worker.
-        std::env::set_var("VK_DRIVER_FILES", "nonexistent");
-        std::env::set_var("VK_ICD_FILENAMES", "nonexistent");
+        if !speech_gpu_requested() {
+            std::env::set_var("VK_DRIVER_FILES", "nonexistent");
+            std::env::set_var("VK_ICD_FILENAMES", "nonexistent");
+        }
 
         let Some((proto_file, _nul_guard)) = isolate_protocol_stdout() else {
             return 1;
@@ -1219,7 +1248,7 @@ fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
             return 1;
         }
     };
-    let mut engine = match InProcessEngine::load(&dir, &model, threads) {
+    let mut engine = match InProcessEngine::load(&dir, &model, threads, speech_gpu_requested()) {
         Ok(e) => {
             if write_status_reply(out, Ok("")).is_err() || out.flush().is_err() {
                 return 1;
@@ -1329,21 +1358,25 @@ struct WorkerEngine {
     dir: PathBuf,
     model: PathBuf,
     threads: i32,
+    gpu: bool,
 }
 
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
 impl WorkerEngine {
-    fn spawn(dir: &Path, model: &Path, threads: i32) -> Result<Self, String> {
+    fn spawn(dir: &Path, model: &Path, threads: i32, gpu: bool) -> Result<Self, String> {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
 
         let exe = std::env::current_exe()
             .map_err(|e| format!("couldn't locate Draftr executable for speech worker: {e}"))?;
         let mut cmd = Command::new(exe);
+        if !gpu {
+            cmd.env_remove("DRAFTR_SPEECH_GPU")
+                .env("VK_DRIVER_FILES", "nonexistent")
+                .env("VK_ICD_FILENAMES", "nonexistent");
+        }
         cmd.arg("--speech-worker")
-            .env("VK_DRIVER_FILES", "nonexistent")
-            .env("VK_ICD_FILENAMES", "nonexistent")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1403,6 +1436,7 @@ impl WorkerEngine {
             dir: dir.to_path_buf(),
             model: model.to_path_buf(),
             threads,
+            gpu,
         })
     }
 
@@ -1421,6 +1455,11 @@ impl WorkerEngine {
             return Ok(String::new());
         }
         match self.try_exchange(chunk) {
+            Ok(Err(_)) if self.gpu => {
+                self.shutdown_child();
+                *self = Self::spawn(&self.dir, &self.model, self.threads, false)?;
+                self.run(chunk)
+            }
             Ok(res) => res,
             Err(err)
                 if matches!(
@@ -1433,7 +1472,7 @@ impl WorkerEngine {
                     "speech-worker",
                     &format!("Worker exited unexpectedly ({exit_note}), respawning"),
                 );
-                let mut fresh = Self::spawn(&self.dir, &self.model, self.threads)?;
+                let mut fresh = Self::spawn(&self.dir, &self.model, self.threads, false)?;
                 let retry = fresh.try_exchange(chunk);
                 match retry {
                     Ok(res) => {
@@ -2400,6 +2439,22 @@ impl Drop for WhisperPipeWorker {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[cfg(windows)]
+    #[test]
+    fn speech_worker_falls_back_only_after_an_opted_in_gpu_failure() {
+        for (gpu, fail, expected) in [
+            (false, false, vec![false]), (true, false, vec![true]), (true, true, vec![true, false]),
+        ] {
+            let mut attempts = Vec::new();
+            let active = load_speech_worker(gpu, |use_gpu| {
+                attempts.push(use_gpu);
+                if use_gpu && fail { Err("GPU unavailable".into()) } else { Ok(use_gpu) }
+            }).unwrap();
+            assert_eq!(attempts, expected);
+            assert_eq!(active, gpu && !fail);
+        }
+    }
 
     #[cfg(windows)]
     #[test]
