@@ -2159,6 +2159,7 @@ const PREVIEW_WIN: usize = 1600; // 100 ms at 16 kHz
 const PAUSE_COMMIT_MIN: usize = 4 * speech::SAMPLE_RATE;
 const PAUSE_LOOKAHEAD: usize = 5600; // 350 ms lookahead margin from live edge
 const PAUSE_MIN_CHUNK: usize = 2 * speech::SAMPLE_RATE;
+const SMART_PAUSE: usize = 6 * PREVIEW_WIN;
 const TRAILING_SILENCE_WIN: usize = 5; // 500 ms quiet at live edge -> commit tail
 #[cfg_attr(not(test), allow(dead_code))]
 const MAX_LIVE_CHUNK: usize = 18 * speech::SAMPLE_RATE;
@@ -2199,6 +2200,29 @@ fn find_live_cut(
     };
     let n = chunk.len();
     let search_min = search_min.min(max_chunk);
+    if smart {
+        // Anchor every decision to the first quiet frame after speech. Polling
+        // later, even after speech resumes, must select the same samples.
+        let mut last_voice = 0;
+        let mut brief = None;
+        for (i, frame) in chunk.chunks_exact(160).enumerate() {
+            let start = i * 160;
+            if speech::rms(frame) >= silence_rms {
+                let gap = start - last_voice;
+                if brief.is_none() && last_voice >= PAUSE_MIN_CHUNK && (2560..=4800).contains(&gap) {
+                    brief = Some((start.max(PAUSE_COMMIT_MIN) + PAUSE_LOOKAHEAD, last_voice + gap / 2));
+                }
+                last_voice = start + 160;
+            } else if last_voice > 0
+                && start + 160 == last_voice.max(speech::SAMPLE_RATE) + SMART_PAUSE {
+                return Some(start + 160);
+            }
+            if let Some((ready, cut)) = brief {
+                if start + 160 >= ready { return Some(cut); }
+            }
+        }
+        if n < max_chunk { return None; }
+    }
     let trailing_samples = TRAILING_SILENCE_WIN * PREVIEW_WIN;
     if n >= speech::SAMPLE_RATE + trailing_samples {
         let tail_start = n - trailing_samples;
@@ -2613,7 +2637,7 @@ fn live_preview(
             } else if !pending && !pause.checked_pause && n >= committed_upto + MIN_AUDIO
                 && matches!(core.engine.try_lock().as_deref(), Ok(Some(Speech::Dll(_))))
             {
-                let window = TRAILING_SILENCE_WIN * PREVIEW_WIN;
+                let window = SMART_PAUSE;
                 let tail = tap.range_16k(n - window, n);
                 due |= pause.commit_due(n - committed_upto, &tail, silence_rms);
             }
@@ -2702,6 +2726,21 @@ fn live_preview(
             }
             if failed {
                 break;
+            }
+            if smart_dll && (SMART_PAUSE..=8 * SR).contains(&rel_cut)
+                && !tail_has_speech(&piece[rel_cut - SMART_PAUSE..], silence_rms, true)
+                && piece_text.ends_with(char::is_alphabetic) && piece_text.split_whitespace().count() >= 4
+                && alive(&core) && !pause.pending(Instant::now())
+                && core.live_cache.0.lock().unwrap().finish_requested.is_none()
+            {
+                // One shifted decode can confirm a missing period. Never replace words.
+                let mut shifted = vec![0.; PREVIEW_WIN];
+                shifted.extend_from_slice(smart_audio(piece));
+                if let Ok(check) = eng.transcribe(&shifted, &vocab) {
+                    if check.trim().strip_suffix('.') == Some(piece_text.as_str()) {
+                        piece_text.push('.');
+                    }
+                }
             }
             local_off += rel_cut;
             committed_upto += rel_cut;
@@ -7365,7 +7404,7 @@ fn clock_keeps_context(source: &str, candidate: &str) -> bool {
 
 // Copy only model-confirmed periods at recorded breaks. Preserve the source
 // even when the model also suggested capitalization or introductory commas.
-fn clock_group(group: &[CommittedPiece], cleaned: &str) -> Option<String> {
+fn verified_group(group: &[CommittedPiece], cleaned: &str) -> Option<String> {
     let mut model = cleaned.split_whitespace();
     let mut text = String::new();
     for piece in group {
@@ -7386,6 +7425,47 @@ fn clock_group(group: &[CommittedPiece], cleaned: &str) -> Option<String> {
     model.next().is_none().then_some(text)
 }
 
+// Long declarative passages can trigger the thinking-pause guard on ". The".
+// Only consider reusing intact sentences. Never infer a break inside a clause.
+fn intact_prose(text: &str) -> bool {
+    if !text.bytes().all(|b| b.is_ascii_alphabetic() || b" ,.".contains(&b)) {
+        return false;
+    }
+    let mut previous = None;
+    let mut count = 0;
+    for part in text.strip_suffix('.').unwrap_or(text).split(". ") {
+        let mut words = part.split(' ');
+        let Some(first) = words.next() else { return false };
+        if !first.starts_with(char::is_uppercase) || part.contains('.') || part.ends_with(',')
+            || part.split_whitespace().count() < 6
+            || matches!(part.rsplit(' ').next(), Some("the" | "a" | "an" | "and" | "or" | "but"
+                | "with" | "to" | "from" | "of" | "at" | "for" | "about" | "if" | "that" | "my" | "your"))
+        {
+            return false;
+        }
+        if previous.is_some_and(|left: &str| crate::formatting::has_possible_period_pause(&format!("{left}. {part}"))) {
+            match first {
+                "The" if words.any(|word| matches!(word, "is" | "are" | "was" | "were"
+                    | "has" | "have" | "had" | "will" | "can" | "should" | "must" | "needs"
+                    | "starts" | "ends" | "belongs" | "requires" | "includes" | "calls")) => {}
+                "Before" | "After" | "If" | "When" if part.contains(", ") => {}
+                "On" if words.next().is_some_and(|w| w.starts_with(char::is_uppercase)) => {}
+                _ => return false,
+            }
+        }
+        previous = Some(part);
+        count += 1;
+    }
+    count >= 4
+}
+
+fn prose_eligible(s: &Settings, tone: crate::app_tone::TonePreset, dict_count: u32,
+    vocab: &str, text: &str) -> bool {
+    tone == crate::app_tone::TonePreset::Default && dict_count == 0
+        && s.style == crate::storage::Style::Tighten && s.snippets.is_empty()
+        && !vocab_could_match_raw(vocab, text) && intact_prose(text)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_wait_for_preclean(
     s: &Settings,
@@ -7395,6 +7475,7 @@ fn should_wait_for_preclean(
     raw: &str,
     auto_recipe_active: bool,
     has_style_prompt_block: bool,
+    allow_prose: bool,
 ) -> bool {
     !prepared_check.discarded
         && s.cleanup
@@ -7404,7 +7485,8 @@ fn should_wait_for_preclean(
         && prepared_check.local_list.is_none()
         && !has_cross_chunk_command(raw)
         && (prepared_check.only_clock_correction
-            || !crate::formatting::has_possible_period_pause(&prepared_check.corrected))
+            || !crate::formatting::has_possible_period_pause(&prepared_check.corrected)
+            || (allow_prose && committed_count >= 4 && !prepared_check.locally_edited))
         && !auto_recipe_active
         && !has_style_prompt_block
 }
@@ -7623,7 +7705,13 @@ fn run_dictation_pipeline_full(
                             && prepared.is_safe_output_for_style(text, settings.style,
                                 &matched_snippet_triggers(prepared.model_input(), &settings.snippets))
                     } else {
-                        !needs_context && !prepared.self_corrected
+                        !prepared.self_corrected && (!needs_context || (
+                            !prepared.locally_edited && prose_eligible(settings, policy.effective_tone, dict_count,
+                                &effective_vocab, &prepared.corrected)
+                            && (text == &prepared.corrected
+                                || (!prepared.corrected.ends_with('.') && text.strip_suffix('.') == Some(prepared.corrected.as_str())))
+                            && prepared.is_safe_output_for_style(text, settings.style, &[])
+                        ))
                     }
             })
         {
@@ -8181,7 +8269,7 @@ impl SmartPause {
     // Only reschedule a normal preview. The actual cut must still pass
     // find_live_cut on the full, uncommitted audio before anything is saved.
     fn commit_due(&mut self, len: usize, edge: &[f32], threshold: f32) -> bool {
-        let window = TRAILING_SILENCE_WIN * PREVIEW_WIN;
+        let window = SMART_PAUSE;
         let quiet = edge.len() == window && !tail_has_speech(edge, threshold, true);
         let ready = quiet && len >= speech::SAMPLE_RATE + window;
         let due = ready && !self.checked_pause;
@@ -8475,9 +8563,16 @@ fn assemble_precleaned_with_exclusions(
     // A correction can replace words in an already committed piece.
     // Keep only complete, byte-identical source spans before that edit.
     // Validate the recombined text against the full corrected utterance below.
-    let default_clock = prepared.only_clock_correction && tone == crate::app_tone::TonePreset::Default
+    let default_style = tone == crate::app_tone::TonePreset::Default
         && settings.snippets.is_empty() && !vocab_could_match_raw(vocab, raw);
-    let reusable_raw = |piece: &CommittedPiece| default_clock && piece.cleaned == PieceClean::Skipped
+    let default_clock = prepared.only_clock_correction && default_style;
+    let prose = !prepared.locally_edited && committed.len() >= 4
+        && prose_eligible(settings, tone, 0, vocab, raw)
+        && crate::formatting::has_possible_period_pause(raw);
+    if prose && committed.iter().any(|p| !p.raw.ends_with('.') || p.raw.contains(". ")) {
+        return None;
+    }
+    let reusable_raw = |piece: &CommittedPiece| (default_clock || prose) && piece.cleaned == PieceClean::Skipped
         && clean_short_text(&piece.raw, vocab);
     let (committed, tail_raw) = if prepared.only_clock_correction {
         let mut rest = prepared.corrected.as_str();
@@ -8518,8 +8613,8 @@ fn assemble_precleaned_with_exclusions(
         if note.is_empty() && !piece_note.is_empty() {
             note = piece_note.clone();
         }
-        if default_clock && !cleaned.is_empty() {
-            parts.push(clock_group(group, cleaned)?);
+        if (default_clock || prose) && !cleaned.is_empty() {
+            parts.push(verified_group(group, cleaned)?);
         } else if cleaned.is_empty() {
             parts.push(piece.raw.clone());
         } else {
@@ -9552,6 +9647,8 @@ fn process_dictation_into_delivery(
         &raw_after_dict,
         auto_recipe_active,
         policy.style_prompt_block.is_some(),
+        transcript.committed_count >= 4 && prose_eligible(&s, policy.effective_tone, dict_count,
+            &effective_vocab, &raw_after_dict),
     ) && (dict_count > 0
         || local_finished_text(&s, &prepared_check, policy.effective_tone, &effective_vocab).is_none())
     {
@@ -10705,6 +10802,38 @@ mod offline_flow {
     }
 
     #[test]
+    fn incremental_prose_requires_intact_sentences_and_a_verified_tail() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "Please keep the red office door closed.",
+            "The evening team will arrive before dark.",
+            "The boxes will stay in the hallway.",
+            "We can collect them in the morning.",
+        ];
+        let pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i+1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        let tail = "Please remember to close the outside gate";
+        let raw = format!("{} {tail}", parts.join(" "));
+        let prep = crate::formatting::prepare_dictation_for_delivery(&raw, "", &[], true);
+        assert!(should_wait_for_preclean(&s, &prep, true, pieces.len(), &raw, false, false,
+            prose_eligible(&s, crate::app_tone::TonePreset::Default, 0, "", &raw)));
+        assert!(!prose_eligible(&s, crate::app_tone::TonePreset::Default, 1, "", &raw));
+        assert!(!intact_prose(&raw.replace(parts[0], "Please make sure you bring along.")
+            .replace(parts[1], "The blue folder from my desk.")));
+        for bad in ["With the boxes at the front door.", "The other gate?", "Before the team arrives at the station."] {
+            assert!(!intact_prose(&raw.replace(parts[2], bad)));
+        }
+        let pre = assemble_precleaned(&s, &raw, &pieces, tail, |t| Ok(format!("{t}."))).unwrap();
+        let result = run_dictation_pipeline(
+            &s, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+            &[], None, None, None, None, Some(pre),
+            |_, _, _| panic!("rewrote verified prose"), |_, _, _| panic!("unexpected transform"),
+        );
+        assert!(matches!(result, PipelineOutcome::Deliver { cleaned, .. } if cleaned == format!("{raw}.")));
+    }
+
+    #[test]
     fn incremental_clock_preserves_words_and_verified_sentence_breaks() {
         let s = Settings { cleanup: true, ..Settings::default() };
         let first = "The forecast looks good.";
@@ -10770,7 +10899,7 @@ mod offline_flow {
         let raw = "Please keep the gate closed. The meeting starts at 3:30. Actually, make that 415.";
         let prep = crate::formatting::prepare_dictation_for_delivery(raw, "", &[], true);
         assert!(crate::formatting::has_possible_period_pause(&prep.corrected));
-        assert!(should_wait_for_preclean(&s, &prep, true, 2, raw, false, false));
+        assert!(should_wait_for_preclean(&s, &prep, true, 2, raw, false, false, false));
         for (text, may_reuse) in [
             ("Please keep the gate closed. The meeting starts at 4:15.", true),
             ("Please keep the gate closed. The meeting starts at 415.", false),
@@ -10842,6 +10971,35 @@ mod offline_flow {
     }
 
     #[test]
+    fn smart_cut_commits_a_short_word_after_enough_silence() {
+        let sr = speech::SAMPLE_RATE;
+        let mut audio = vec![0.; 3*sr];
+        let cut = |data: &[f32]| find_live_cut(data, 0.004, MAX_LIVE_CHUNK, MAX_LIVE_SEARCH_MIN, true);
+        assert_eq!(cut(&audio), None);
+        audio[..sr/2].fill(0.12);
+        assert_eq!(cut(&audio), Some(sr + SMART_PAUSE));
+        assert_eq!(cut(&audio[..sr + SMART_PAUSE]), cut(&audio));
+    }
+
+    #[test]
+    fn smart_cut_is_independent_of_worker_timing() {
+        let sr = speech::SAMPLE_RATE;
+        let mut audio = vec![0.12; 11 * sr];
+        audio[3*sr..4*sr].fill(0.);
+        audio[8*sr..9*sr].fill(0.);
+        let cut = |n| find_live_cut(&audio[..n], 0.004, MAX_LIVE_CHUNK, MAX_LIVE_SEARCH_MIN, true);
+        let first = cut(4 * sr).unwrap();
+        assert!(first > 3*sr && first < 4*sr);
+        for n in (4*sr..audio.len()).step_by(317) {
+            assert_eq!(cut(n), Some(first), "poll at {n}");
+        }
+        // A shorter hesitation inside a clause must not win over the sentence break.
+        audio[3*sr..4*sr].fill(0.12);
+        audio[3*sr..3*sr+8320].fill(0.);
+        assert!(find_live_cut(&audio, 0.004, MAX_LIVE_CHUNK, MAX_LIVE_SEARCH_MIN, true).unwrap() > 8*sr);
+    }
+
+    #[test]
     fn smart_cut_preserves_a_soft_syllable_inside_an_apparent_pause() {
         let mut samples = vec![0.12; 80000];
         samples[48000..51200].fill(0.);
@@ -10849,7 +11007,11 @@ mod offline_flow {
         let cut = |s: &[f32]| find_live_cut(s, 0.004, 288000, 240000, true);
         assert_eq!(cut(&samples), None);
         samples[49440..49600].fill(0.);
-        assert!(cut(&samples).is_some());
+        let first = cut(&samples).unwrap();
+        // A short interior gap needs resumed speech and lookahead. Once confirmed,
+        // it remains the same cut even if the next poll sees another pause.
+        samples.extend(vec![0.; SMART_PAUSE]);
+        assert_eq!(cut(&samples), Some(first));
     }
 
     #[test]
@@ -10873,7 +11035,7 @@ mod offline_flow {
     #[test]
     fn smart_preview_commits_a_full_pause_between_regular_updates() {
         let sr = speech::SAMPLE_RATE;
-        let quiet = vec![0.0; TRAILING_SILENCE_WIN * PREVIEW_WIN];
+        let quiet = vec![0.0; SMART_PAUSE];
         let mut pause = SmartPause::default();
         assert!(!pause.commit_due(sr, &quiet, SILENCE_RMS));
         assert!(!pause.commit_due(3*sr, &quiet[1..], SILENCE_RMS));
@@ -16164,9 +16326,9 @@ mod tests {
         // 4. `should_wait_for_preclean` returns false when auto_recipe or style_prompt_block is active
         //    (preventing wasted up-to-15s waits and discarded tail LLM calls).
         let prep = crate::formatting::prepare_dictation("Hello world.", "");
-        assert!(should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, false));
-        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", true, false));
-        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, true));
+        assert!(should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, false, false));
+        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", true, false, false));
+        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, true, false));
 
         // 5. `is_already_clean_short` honors dictionary-merged `effective_vocab`.
         let dict_entries = vec![DictionaryEntry {
@@ -16831,7 +16993,7 @@ mod tests {
             crate::style_profile::StyleLevel::Formal;
 
         let prep = crate::formatting::prepare_dictation("Hello world.", "");
-        assert!(!should_wait_for_preclean(&s_plain, &prep, true, 1, "Hello world.", false, false));
+        assert!(!should_wait_for_preclean(&s_plain, &prep, true, 1, "Hello world.", false, false, false));
 
         let dict = vec![crate::dictionary::DictionaryEntry {
             id: 1,
