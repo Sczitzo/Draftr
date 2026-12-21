@@ -409,8 +409,14 @@ const RELEASE_1_27_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1270-dictation",
         title: "Choose your finish",
-        body: "Bundled English speech can use the CPU while the GPU starts. With Smart taps on, double-tap to start and tap once for cleaned text or twice for plain text.",
+        body: "Bundled English speech uses the CPU while the GPU starts, then frees the CPU standby once ready. With Smart taps on, double-tap to start and tap once for cleaned text or twice for plain text.",
         ..RELEASE_1_26_0_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1270-safety",
+        title: "Verified companion updates & saved work",
+        body: "Windows updates verify both Draftr.exe and draftr-cli.exe before replacing files, while Meetings, Scratchpad, Tasks, and privacy settings guard against interrupted or stale writes.",
+        ..RELEASE_1_18_0_TOUR_STEPS[1]
     },
     TourStep {
         id: "v1270-clipboard",

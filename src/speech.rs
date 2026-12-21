@@ -1285,7 +1285,15 @@ fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
     };
     let gpu = speech_gpu_requested();
     let guard = gpu.then(|| gpu_deadline(Duration::from_secs(30)));
-    let loaded = InProcessEngine::load(&dir, &model, threads, gpu);
+    let loaded = InProcessEngine::load(&dir, &model, threads, gpu).and_then(|mut e| {
+        // Prime the Vulkan compute graph while startup CPU standby is still serving
+        // immediate dictations so the first real utterance after standby reap stays on GPU.
+        if gpu {
+            let warmup = vec![0.0_f32; 3 * SAMPLE_RATE];
+            e.run_finite(&warmup)?;
+        }
+        Ok(e)
+    });
     drop(guard);
     let mut engine = match loaded {
         Ok(e) => {
@@ -1402,12 +1410,29 @@ struct WorkerReplies {
 
 #[cfg(windows)]
 impl WorkerReplies {
-    fn start(mut stdout: BufReader<std::process::ChildStdout>) -> io::Result<Self> {
+    fn start_with_init(
+        stdout: BufReader<std::process::ChildStdout>,
+        on_init: Option<Box<dyn FnOnce(bool) + Send>>,
+    ) -> io::Result<Self> {
+        Self::start_reader_with_init(stdout, on_init)
+    }
+
+    fn start_reader_with_init<R: Read + Send + 'static>(
+        mut reader: R,
+        mut on_init: Option<Box<dyn FnOnce(bool) + Send>>,
+    ) -> io::Result<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new().name("speech-replies".into()).spawn(move || loop {
-            let reply = read_status_reply(&mut stdout);
+            let reply = read_status_reply(&mut reader);
+            let init_ok = matches!(reply, Ok(Ok(_)));
             let failed = reply.is_err();
-            if tx.send(reply).is_err() || failed { break; }
+            let sent = tx.send(reply).is_ok();
+            // Queue the init reply into `rx` BEFORE triggering standby reap so
+            // `exchange()` never sees `GpuReady` while `rx` is still empty.
+            if let Some(cb) = on_init.take() {
+                cb(init_ok);
+            }
+            if !sent || failed { break; }
         })?;
         Ok(Self { rx, pending: false })
     }
@@ -1491,14 +1516,160 @@ impl GpuWarmup {
 }
 
 #[cfg(windows)]
+enum InitStandby<T> {
+    WaitingForGpu,
+    GpuReady,
+    GpuFailed,
+    Armed(T),
+    InUse { reap_on_return: bool, prior_failed: bool },
+}
+
+#[cfg(windows)]
+struct StandbyCell<T>(std::sync::Mutex<InitStandby<T>>);
+
+#[cfg(windows)]
+impl<T> StandbyCell<T> {
+    fn new() -> Self {
+        Self(std::sync::Mutex::new(InitStandby::WaitingForGpu))
+    }
+
+    fn arm(&self, standby: T) -> Option<T> {
+        let mut g = crate::storage::lock_unpoisoned(&self.0);
+        match *g {
+            InitStandby::WaitingForGpu | InitStandby::GpuFailed => {
+                *g = InitStandby::Armed(standby);
+                None
+            }
+            InitStandby::GpuReady | InitStandby::InUse { .. } => Some(standby),
+            InitStandby::Armed(_) => {
+                match std::mem::replace(&mut *g, InitStandby::Armed(standby)) {
+                    InitStandby::Armed(prev) => Some(prev),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn on_gpu_init(&self, ok: bool) -> Option<T> {
+        let mut g = crate::storage::lock_unpoisoned(&self.0);
+        if ok {
+            match &mut *g {
+                InitStandby::InUse { reap_on_return, .. } => {
+                    *reap_on_return = true;
+                    None
+                }
+                _ => match std::mem::replace(&mut *g, InitStandby::GpuReady) {
+                    InitStandby::Armed(v) => Some(v),
+                    _ => None,
+                },
+            }
+        } else {
+            match &mut *g {
+                InitStandby::WaitingForGpu => *g = InitStandby::GpuFailed,
+                InitStandby::InUse { prior_failed, .. } => *prior_failed = true,
+                _ => {}
+            }
+            None
+        }
+    }
+
+    fn take(&self) -> Option<T> {
+        let mut g = crate::storage::lock_unpoisoned(&self.0);
+        if matches!(*g, InitStandby::Armed(_)) {
+            match std::mem::replace(&mut *g, InitStandby::GpuReady) {
+                InitStandby::Armed(v) => Some(v),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Runs `f` on the standby (spawning via `init` if needed) WITHOUT holding the mutex
+    /// across blocking process spawn or transcription I/O. Returns any standby that must
+    /// be reaped outside the lock if GPU init completed while it was checked out.
+    fn with_or_init<E>(
+        &self,
+        init: impl FnOnce() -> Result<T, E>,
+        f: impl FnOnce(&mut T) -> Result<String, E>,
+    ) -> (Result<String, E>, Option<T>) {
+        let (existing, was_waiting) = {
+            let mut g = crate::storage::lock_unpoisoned(&self.0);
+            let prior_failed = matches!(*g, InitStandby::GpuFailed);
+            let was_waiting = matches!(*g, InitStandby::WaitingForGpu);
+            let prev = std::mem::replace(
+                &mut *g,
+                InitStandby::InUse { reap_on_return: false, prior_failed },
+            );
+            let existing = match prev {
+                InitStandby::Armed(v) => Some(v),
+                _ => None,
+            };
+            (existing, was_waiting)
+        };
+
+        let mut standby = match existing {
+            Some(v) => v,
+            None => match init() {
+                Ok(v) => v,
+                Err(e) => {
+                    let mut g = crate::storage::lock_unpoisoned(&self.0);
+                    if let InitStandby::InUse { reap_on_return, prior_failed } = *g {
+                        *g = if reap_on_return {
+                            InitStandby::GpuReady
+                        } else if prior_failed {
+                            InitStandby::GpuFailed
+                        } else if was_waiting {
+                            InitStandby::WaitingForGpu
+                        } else {
+                            InitStandby::GpuReady
+                        };
+                    }
+                    return (Err(e), None);
+                }
+            },
+        };
+
+        let result = f(&mut standby);
+        let reap = {
+            let mut g = crate::storage::lock_unpoisoned(&self.0);
+            match *g {
+                InitStandby::InUse { reap_on_return: true, .. } => {
+                    *g = InitStandby::GpuReady;
+                    Some(standby)
+                }
+                _ => {
+                    *g = InitStandby::Armed(standby);
+                    None
+                }
+            }
+        };
+        (result, reap)
+    }
+
+    fn is_armed(&self) -> bool {
+        let g = crate::storage::lock_unpoisoned(&self.0);
+        matches!(*g, InitStandby::Armed(_))
+    }
+}
+
+#[cfg(windows)]
+fn reap_standby_async(cpu: WorkerEngine) {
+    let _ = std::thread::Builder::new()
+        .name("speech-standby-reap".into())
+        .spawn(move || drop(cpu));
+}
+
+#[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
 struct WorkerEngine {
     child: std::process::Child,
     stdin: Option<BufWriter<std::process::ChildStdin>>,
     replies: WorkerReplies,
-    standby: Option<Box<WorkerEngine>>,
+    standby: std::sync::Arc<StandbyCell<WorkerEngine>>,
     warmup: GpuWarmup,
     _job: Option<JobGuard>,
+    exe: PathBuf,
     dir: PathBuf,
     model: PathBuf,
     threads: i32,
@@ -1509,11 +1680,21 @@ struct WorkerEngine {
 #[cfg_attr(test, allow(dead_code))]
 impl WorkerEngine {
     fn spawn(dir: &Path, model: &Path, threads: i32, gpu: bool) -> Result<Self, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("couldn't locate Draftr executable for speech worker: {e}"))?;
+        Self::spawn_with_exe(&exe, dir, model, threads, gpu)
+    }
+
+    fn spawn_with_exe(
+        exe: &Path,
+        dir: &Path,
+        model: &Path,
+        threads: i32,
+        gpu: bool,
+    ) -> Result<Self, String> {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
 
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("couldn't locate Draftr executable for speech worker: {e}"))?;
         let mut cmd = Command::new(exe);
         cmd.env("DRAFTR_SPEECH_GPU", if gpu { "1" } else { "0" });
         if !gpu {
@@ -1545,19 +1726,29 @@ impl WorkerEngine {
             .map(BufReader::new)
             .ok_or_else(|| "speech worker stdout missing".to_string())?;
 
-        let mut standby = None;
+        let standby = std::sync::Arc::new(StandbyCell::new());
         let init_res = (|| -> Result<WorkerReplies, String> {
             write_init_req(&mut stdin, dir, model, threads)
                 .and_then(|_| stdin.flush())
                 .map_err(|e| format!("couldn't send speech worker setup: {e}"))?;
-            let mut replies = WorkerReplies::start(stdout)
+            let on_init: Option<Box<dyn FnOnce(bool) + Send>> = gpu.then(|| {
+                let standby_reap = std::sync::Arc::clone(&standby);
+                Box::new(move |ok: bool| {
+                    if let Some(cpu) = standby_reap.on_gpu_init(ok) {
+                        reap_standby_async(cpu);
+                    }
+                }) as Box<dyn FnOnce(bool) + Send>
+            });
+            let mut replies = WorkerReplies::start_with_init(stdout, on_init)
                 .map_err(|e| format!("couldn't read speech worker replies: {e}"))?;
             // Only report ready when at least one worker has actually loaded the requested model.
             let reply = if gpu {
                 match replies.poll(Duration::from_millis(100)) {
                     Ok(None) => {
-                        if let Ok(cpu) = Self::spawn(dir, model, threads, false) {
-                            standby = Some(Box::new(cpu));
+                        if let Ok(cpu) = Self::spawn_with_exe(exe, dir, model, threads, false) {
+                            if let Some(extra) = standby.arm(cpu) {
+                                reap_standby_async(extra);
+                            }
                             replies.pending = true;
                             return Ok(replies);
                         }
@@ -1596,6 +1787,7 @@ impl WorkerEngine {
             standby,
             warmup: GpuWarmup::default(),
             _job: job,
+            exe: exe.to_path_buf(),
             dir: dir.to_path_buf(),
             model: model.to_path_buf(),
             threads,
@@ -1608,14 +1800,28 @@ impl WorkerEngine {
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "speech worker stdin closed"))?;
-        let budget = self.warmup.budget(self.gpu, finishing, chunk.len());
+        // Keep the tight warmup deadline while a startup CPU standby is already warm;
+        // once reaped, only cold-spawn a CPU standby on a genuine >1.5 s GPU stall.
+        let budget = self
+            .warmup
+            .budget(self.gpu, finishing, chunk.len())
+            .map(|b| if self.standby.is_armed() { b } else { b.max(Duration::from_millis(1_500)) });
         let mut missed_budget = false;
+        let exe = &self.exe;
+        let dir = &self.dir;
+        let model = &self.model;
+        let threads = self.threads;
+        let standby = &self.standby;
         let result = self.replies.exchange(stdin, chunk, budget, || {
             missed_budget = true;
-            if self.standby.is_none() {
-                self.standby = Some(Box::new(Self::spawn(&self.dir, &self.model, self.threads, false)?));
+            let (out, reap) = standby.with_or_init(
+                || Self::spawn_with_exe(exe, dir, model, threads, false),
+                |cpu| cpu.run(chunk, false),
+            );
+            if let Some(cpu) = reap {
+                reap_standby_async(cpu);
             }
-            self.standby.as_mut().unwrap().run(chunk, false)
+            out
         });
         if budget.is_some() && matches!(result, Ok(Ok(_))) {
             // Retain the standby across a late reply and consecutive stop checks.
@@ -1625,7 +1831,7 @@ impl WorkerEngine {
             self.warmup.observe(missed_budget, chunk.len());
             if !self.warmup.active() {
                 if let Some(cpu) = self.standby.take() {
-                    let _ = std::thread::Builder::new().spawn(move || drop(cpu));
+                    reap_standby_async(cpu);
                 }
             }
         }
@@ -1640,8 +1846,8 @@ impl WorkerEngine {
             Ok(Err(_)) if self.gpu => {
                 self.shutdown_child();
                 *self = match self.standby.take() {
-                    Some(cpu) => *cpu,
-                    None => Self::spawn(&self.dir, &self.model, self.threads, false)?,
+                    Some(cpu) => cpu,
+                    None => Self::spawn_with_exe(&self.exe, &self.dir, &self.model, self.threads, false)?,
                 };
                 self.run(chunk, false)
             }
@@ -1659,10 +1865,10 @@ impl WorkerEngine {
                 );
                 // A retained standby may also have exited. Let it perform its one normal restart.
                 if let Some(cpu) = self.standby.take() {
-                    *self = *cpu;
+                    *self = cpu;
                     return self.run(chunk, false);
                 }
-                let mut fresh = Self::spawn(&self.dir, &self.model, self.threads, false)?;
+                let mut fresh = Self::spawn_with_exe(&self.exe, &self.dir, &self.model, self.threads, false)?;
                 let retry = fresh.try_exchange(chunk, false);
                 match retry {
                     Ok(res) => {
@@ -1719,6 +1925,7 @@ impl WorkerEngine {
 #[cfg(windows)]
 impl Drop for WorkerEngine {
     fn drop(&mut self) {
+        let _ = self.standby.take();
         self.shutdown_child();
     }
 }
@@ -2632,6 +2839,121 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn standby_cell_reaps_armed_cpu_when_gpu_init_succeeds() {
+        let cell = StandbyCell::new();
+        assert!(cell.arm("cpu-1").is_none());
+        assert!(cell.is_armed());
+        assert_eq!(cell.on_gpu_init(true), Some("cpu-1"));
+        assert!(!cell.is_armed());
+        assert_eq!(cell.take(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn standby_cell_reaps_late_cpu_if_gpu_finished_during_cpu_spawn() {
+        let cell = StandbyCell::new();
+        assert_eq!(cell.on_gpu_init(true), None);
+        assert_eq!(cell.arm("cpu-late"), Some("cpu-late"));
+        assert!(!cell.is_armed());
+        assert_eq!(cell.take(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn standby_cell_preserves_cpu_on_gpu_init_failure_before_or_after_spawn() {
+        let fail_first = StandbyCell::new();
+        assert_eq!(fail_first.on_gpu_init(false), None);
+        assert_eq!(fail_first.arm("cpu-after-fail"), None);
+        assert!(fail_first.is_armed());
+        assert_eq!(fail_first.take(), Some("cpu-after-fail"));
+
+        let arm_first = StandbyCell::new();
+        assert_eq!(arm_first.arm("cpu-before-fail"), None);
+        assert_eq!(arm_first.on_gpu_init(false), None);
+        assert!(arm_first.is_armed());
+        assert_eq!(arm_first.take(), Some("cpu-before-fail"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn standby_cell_respawns_on_demand_after_startup_reap() {
+        let cell = StandbyCell::new();
+        assert!(cell.arm("cpu-startup").is_none());
+        assert_eq!(cell.on_gpu_init(true), Some("cpu-startup"));
+        assert!(!cell.is_armed());
+
+        let mut spawns = 0usize;
+        let (out, reap): (Result<String, String>, Option<&str>) = cell.with_or_init(
+            || {
+                spawns += 1;
+                Ok("cpu-runtime")
+            },
+            |cpu| Ok(format!("from-{cpu}")),
+        );
+        assert_eq!(out.unwrap(), "from-cpu-runtime");
+        assert_eq!(reap, None);
+        assert_eq!(spawns, 1);
+        assert!(cell.is_armed());
+        assert_eq!(cell.take(), Some("cpu-runtime"));
+        assert!(!cell.is_armed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn standby_cell_reaps_without_blocking_when_gpu_finishes_mid_fallback() {
+        let cell = StandbyCell::new();
+        assert!(cell.arm("cpu-startup").is_none());
+        let (out, reap): (Result<String, String>, Option<&str>) = cell.with_or_init(
+            || unreachable!("already armed"),
+            |cpu| {
+                // GPU init finishes while CPU fallback is running unlocked.
+                assert_eq!(cell.on_gpu_init(true), None);
+                Ok(format!("from-{cpu}"))
+            },
+        );
+        assert_eq!(out.unwrap(), "from-cpu-startup");
+        assert_eq!(reap, Some("cpu-startup"));
+        assert!(!cell.is_armed());
+        assert_eq!(cell.take(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_replies_queues_init_ack_before_reaping_standby() {
+        let mut framed = Vec::new();
+        write_status_reply(&mut framed, Ok("")).unwrap();
+        write_status_reply(&mut framed, Ok("first gpu words")).unwrap();
+
+        let standby = std::sync::Arc::new(StandbyCell::new());
+        assert!(standby.arm("cpu-startup").is_none());
+        let (reaped_tx, reaped_rx) = std::sync::mpsc::channel();
+        let standby_cb = std::sync::Arc::clone(&standby);
+        let mut replies = WorkerReplies::start_reader_with_init(
+            Cursor::new(framed),
+            Some(Box::new(move |ok| {
+                let reaped = standby_cb.on_gpu_init(ok);
+                let _ = reaped_tx.send(reaped);
+            })),
+        )
+        .unwrap();
+        replies.pending = true;
+
+        assert_eq!(reaped_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some("cpu-startup"));
+        assert!(!standby.is_armed());
+        let mut wire = Vec::new();
+        // Because `tx.send(init_ack)` ran before `on_init`, `poll(ZERO)` drains the init ack
+        // immediately and never invokes the CPU fallback closure.
+        let reply = replies
+            .exchange(&mut wire, &[0.1], Some(Duration::from_secs(1)), || {
+                panic!("CPU fallback must not run after init ack was queued")
+            })
+            .unwrap();
+        assert_eq!(reply, Ok("first gpu words".into()));
+        assert!(!replies.pending);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn warm_gpu_never_reloads_the_cpu_for_a_slow_preview() {
         let mut warmup = GpuWarmup::default();
         for _ in 0..4 { warmup.observe(false, SAMPLE_RATE); }
@@ -3280,6 +3602,77 @@ mod tests {
         assert!(!is_safe_custom_speech_file(r"\\attacker\share\ggml-small.bin"));
         assert!(!is_safe_custom_speech_file(r"\\?\UNC\attacker\share\model.bin"));
         assert!(is_safe_custom_speech_file(r"G:\Apps\Draftr\models\ggml-small.bin"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "live RTX 4060 Vulkan startup standby reaper smoke test"]
+    fn vulkan_worker_reaps_cpu_standby_automatically_once_gpu_loads() {
+        let exe = std::env::var_os("DRAFTR_LIVE_SMOKE_EXE")
+            .map(PathBuf::from)
+            .expect("set DRAFTR_LIVE_SMOKE_EXE to packaged Draftr.exe");
+        assert!(exe.is_file(), "missing exe: {}", exe.display());
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .expect("LOCALAPPDATA must be set");
+        let runtime_dir = local_app_data
+            .join("Draftr")
+            .join("runtimes")
+            .join("transcribe-0.4.2-cpu-vulkan");
+        assert!(
+            runtime_dir.join("transcribe.dll").is_file(),
+            "missing runtime at {}",
+            runtime_dir.display()
+        );
+        let user_profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .expect("USERPROFILE must be set");
+        let model = user_profile
+            .join(".cache")
+            .join("huggingface")
+            .join("hub")
+            .join("models--handy-computer--parakeet-unified-en-0.6b-gguf")
+            .join("snapshots")
+            .join("7e948f21b7bdbac698d3318db9d350f1096f3b6c")
+            .join("parakeet-unified-en-0.6b-Q8_0.gguf");
+        assert!(model.is_file(), "missing model at {}", model.display());
+
+        let t0 = Instant::now();
+        let mut worker = WorkerEngine::spawn_with_exe(&exe, &runtime_dir, &model, 6, true)
+            .expect("spawn GPU WorkerEngine");
+        let spawn_ms = t0.elapsed().as_millis();
+        let gpu_pid = worker.child.id();
+        let initially_armed = worker.standby.is_armed();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while worker.standby.is_armed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let reaped_ms = t0.elapsed().as_millis();
+        assert!(
+            !worker.standby.is_armed(),
+            "CPU standby stayed armed after {reaped_ms} ms (spawn={spawn_ms} ms)"
+        );
+        // Allow the detached `speech-standby-reap` thread to finish shutting down the CPU child.
+        std::thread::sleep(Duration::from_millis(600));
+
+        let sample = crate::tts::synthesize_sapi_wav_16k("Testing automatic standby cleanup on Vulkan.")
+            .expect("SAPI synthesis");
+        let run_res = worker.run(&sample, true);
+        let text = run_res.expect("GPU run after standby reap failed");
+        assert!(worker.gpu, "worker must remain on GPU after standby reap");
+        assert!(
+            !worker.standby.is_armed(),
+            "GPU run should not re-arm CPU standby on normal RTX 4060 inference"
+        );
+        assert!(
+            text.to_ascii_lowercase().contains("standby") || text.to_ascii_lowercase().contains("testing"),
+            "unexpected GPU transcript: {text:?}"
+        );
+        eprintln!(
+            "vulkan_worker_reaps_cpu_standby: gpu_pid={gpu_pid} spawn={spawn_ms}ms initially_armed={initially_armed} reaped_at={reaped_ms}ms text={text:?}"
+        );
+        drop(worker);
     }
 
     #[cfg(windows)]

@@ -83,11 +83,15 @@ pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
         version: "1.27.0",
         date: "December 2026",
-        summary: "Start dictating sooner on Windows. Draftr can use the CPU while the GPU warms up and finish more cleanup while you speak.",
+        summary: "Faster cold-start dictation on Windows with automatic CPU standby release, safer Meetings and Scratchpad saves, and clipboard overwrite protection.",
         highlights: &[
             ReleaseHighlight {
                 title: "Faster first dictation",
-                detail: "Bundled English recognition uses the same local model on the CPU while the GPU gets ready. With Smart taps, tap once to clean up or twice to keep spoken corrections.",
+                detail: "Bundled English recognition uses the CPU while Vulkan GPU speech warms up, then closes the CPU standby automatically to save memory. With Smart taps, tap once to clean up or twice to keep spoken corrections.",
+            },
+            ReleaseHighlight {
+                title: "Safer notes, tasks and updates",
+                detail: "Meetings and Scratchpad preserve drafts across crashes or write errors, CLI and MCP task edits reject stale keys, privacy opt-outs verify disk saves, and Windows updates check both Draftr.exe and draftr-cli.exe.",
             },
             ReleaseHighlight {
                 title: "Protect newer clipboard content",
@@ -917,7 +921,7 @@ pub fn has_release_walkthrough(version: &str) -> bool {
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.27.0", 1) | ("1.26.1", 0) => HighlightSpotlight {
+        ("1.27.0", 2) | ("1.26.1", 0) => HighlightSpotlight {
             visual: HighlightVisual::PasteRecovery,
             cta_label: "Open Lantern options",
             target: HighlightTarget::Feature("home.options"),
@@ -926,6 +930,11 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             visual: HighlightVisual::DictationKeys,
             cta_label: "Show Smart taps",
             target: HighlightTarget::Feature(PRIMARY_SHORTCUT_TARGET),
+        },
+        ("1.27.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::AppUpdates,
+            cta_label: "Show updates",
+            target: HighlightTarget::Feature("settings.updates"),
         },
         ("1.26.0", 1) | ("1.25.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::MeetingsAdaptiveReader,

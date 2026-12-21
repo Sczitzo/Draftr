@@ -6,11 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Windows v1.27.0 candidate
+## [1.27.0] - 2026-12-21
 
-- Start bundled English dictation on the CPU while the GPU prepares the same model. Automatically fall back to the CPU if the GPU fails.
-- Reuse completed recognition and cleanup during long dictations. Keep spoken revisions available with a double tap and preserve explicit time corrections in cleaned text.
-- Recheck clipboard ownership and sequence before sending Ctrl+V to avoid pasting a newer copy by mistake.
+### Windows
+
+- Start bundled English dictation on the CPU while Vulkan GPU speech prepares the same local model, then automatically close the CPU standby once the GPU worker is ready (falling back to CPU automatically if GPU acceleration fails, or set `DRAFTR_SPEECH_GPU=0` for CPU-only mode).
+- Reuse completed recognition and cleanup during long dictations, preserve questions and statement endings across Smart Taps pauses, keep spoken revisions available with a double tap, and preserve explicit time corrections in cleaned text.
+- Recheck clipboard ownership and sequence before sending Ctrl+V to avoid pasting over a newer copy.
+- Preserve Meetings archives and typed Live Notepad notes across damaged history, write failures, or empty transcripts.
+- Protect Scratchpad edits on failed disk writes, guard Quit with unsaved changes, and preserve both versions when a note changes on disk externally.
+- Enforce revision-backed task keys across Scratchpad, CLI, and MCP so stale positional task keys are rejected instead of toggling the wrong item.
+- Harden History atomic clear and rotation, verify cloud opt-out and MCP revocation saves on disk errors, and verify both `Draftr.exe` and `draftr-cli.exe` across Windows update swaps and rollback.
 
 ## [1.26.1] - 2026-12-19
 
