@@ -81,6 +81,21 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.27.0",
+        date: "December 2026",
+        summary: "Start dictating sooner on Windows. Draftr can use the CPU while the GPU warms up and finish more cleanup while you speak.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Faster first dictation",
+                detail: "Bundled English recognition uses the same local model on the CPU while the GPU gets ready. With Smart taps, tap once to clean up or twice to keep spoken corrections.",
+            },
+            ReleaseHighlight {
+                title: "Protect newer clipboard content",
+                detail: "Draftr checks the clipboard again before pasting. If you copied something else, check the destination and use the Lantern to recover any missing text.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.26.1",
         date: "December 2026",
         summary: "Recover missed pastes and resolve the clipboard directly in the Lantern, without deleting dictated text.",
@@ -895,19 +910,19 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.26.1", 0) => HighlightSpotlight {
+        ("1.27.0", 1) | ("1.26.1", 0) => HighlightSpotlight {
             visual: HighlightVisual::PasteRecovery,
             cta_label: "Open Lantern options",
             target: HighlightTarget::Feature("home.options"),
         },
-        ("1.26.0", 0) => HighlightSpotlight {
+        ("1.27.0" | "1.26.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::DictationKeys,
             cta_label: "Show Smart taps",
             target: HighlightTarget::Feature(PRIMARY_SHORTCUT_TARGET),

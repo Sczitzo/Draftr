@@ -25507,7 +25507,11 @@ mod close_policy_tests {
     fn whats_new_has_correct_controls_and_consistent_archive_metadata() {
         let latest = crate::release_notes::current();
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
-        assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(), ["home.options"]);
+        assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            [if cfg!(windows) { "settings.smart_taps" } else { "settings.dictation_keys" }, "home.options"]);
+        let v1261 = crate::tour::release_tour_steps("1.26.1").unwrap();
+        assert_eq!(v1261.iter().map(|s| s.target_id).collect::<Vec<_>>(), ["home.options"]);
         let v1260 = crate::tour::release_tour_steps("1.26.0").unwrap();
         assert_eq!(v1260.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             [if cfg!(windows) { "settings.smart_taps" } else { "settings.dictation_keys" }, "meetings.reader", "settings.integrations"]);
@@ -25924,6 +25928,13 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, crate::release_notes::PRIMARY_SHORTCUT_TARGET);
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "home.options");
+        let recovery = app.tour_state.start_release_tour("1.26.1").unwrap();
+        app.apply_tour_nav(recovery);
         assert_eq!(app.page, super::Page::Dictate);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "home.options");
         let prior = app.tour_state.start_release_tour("1.26.0").unwrap();

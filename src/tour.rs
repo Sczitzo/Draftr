@@ -405,6 +405,21 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_27_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1270-dictation",
+        title: "Choose your finish",
+        body: "Bundled English speech can use the CPU while the GPU starts. With Smart taps on, double-tap to start and tap once for cleaned text or twice for plain text.",
+        ..RELEASE_1_26_0_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1270-clipboard",
+        title: "Keep your latest copy",
+        body: "If the clipboard changes before a paste, check the original app. If the words are missing, use Copy in the Lantern to recover them.",
+        ..RELEASE_1_26_1_TOUR_STEPS[0]
+    },
+];
+
 const RELEASE_1_26_1_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1261-recovery",
@@ -740,6 +755,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.27.0" => Some(RELEASE_1_27_0_TOUR_STEPS),
         "1.26.1" => Some(RELEASE_1_26_1_TOUR_STEPS),
         "1.26.0" => Some(RELEASE_1_26_0_TOUR_STEPS),
         "1.25.0" => Some(RELEASE_1_25_0_TOUR_STEPS),

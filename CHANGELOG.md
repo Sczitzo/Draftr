@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Windows v1.27.0 candidate
+
+- Start bundled English dictation on the CPU while the GPU prepares the same model. Automatically fall back to the CPU if the GPU fails.
+- Reuse completed recognition and cleanup during long dictations. Keep spoken revisions available with a double tap and preserve explicit time corrections in cleaned text.
+- Recheck clipboard ownership and sequence before sending Ctrl+V to avoid pasting a newer copy by mistake.
+
 ## [1.26.1] - 2026-12-19
 
 - Simplified the failed-paste Lantern: one dictation at a time, direct Copy text and Dismiss, and Clear all notices without deleting kept text or History.
