@@ -83,7 +83,7 @@ pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
         version: "1.27.0",
         date: "December 2026",
-        summary: "Faster cold-start dictation on Windows with automatic CPU standby release, safer Meetings and Scratchpad saves, and clipboard overwrite protection.",
+        summary: "Faster cold-start dictation with CPU-standby release, Prompt Lab intent fidelity, Dictionary & Snippets Presets, and safer saves and updates.",
         highlights: &[
             ReleaseHighlight {
                 title: "Faster first dictation",
@@ -91,11 +91,15 @@ pub const RELEASES: &[ReleaseEntry] = &[
             },
             ReleaseHighlight {
                 title: "Safer notes, tasks and updates",
-                detail: "Meetings and Scratchpad preserve drafts across crashes or write errors, CLI and MCP task edits reject stale keys, privacy opt-outs verify disk saves, and Windows updates check both Draftr.exe and draftr-cli.exe.",
+                detail: "Meetings and Scratchpad preserve drafts across write errors, CLI and MCP task edits reject stale keys, privacy opt-outs verify disk saves, and updates verify Draftr.exe, draftr-cli.exe, and macOS DMGs.",
             },
             ReleaseHighlight {
                 title: "Protect newer clipboard content",
                 detail: "Draftr checks the clipboard again before pasting. If you copied something else, check the destination and use the Lantern to recover any missing text.",
+            },
+            ReleaseHighlight {
+                title: "Prompt Lab fidelity & Presets",
+                detail: "Prompt Lab now refines drafts without flipping exploratory intent or permissions using source-aware scoring, and Dictionary & Snippets adds an offline Presets library with safe standalone defaults.",
             },
         ],
     },
@@ -935,6 +939,11 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             visual: HighlightVisual::AppUpdates,
             cta_label: "Show updates",
             target: HighlightTarget::Feature("settings.updates"),
+        },
+        ("1.27.0", 3) => HighlightSpotlight {
+            visual: HighlightVisual::PromptLabFooterAndAi,
+            cta_label: "Open Prompt Lab",
+            target: HighlightTarget::Feature("lab.engineer"),
         },
         ("1.26.0", 1) | ("1.25.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::MeetingsAdaptiveReader,

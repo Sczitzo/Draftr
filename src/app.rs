@@ -5644,22 +5644,31 @@ impl DraftrApp {
                 UiAction::AcceptVocabSuggestion(word) => {
                     match crate::settings_bridge::validate_vocab_word(&word).map(str::to_owned) {
                         Ok(clean) => {
-                            let lower = clean.to_lowercase();
-                            match self.try_mutate_dictionary(|store| {
-                                store.add_entry("", &clean, false, DictSource::Manual)
-                            }) {
-                                Ok(_) => {
-                                    self.settings
-                                        .vocab_dismissed
-                                        .retain(|w| w.to_lowercase() != lower);
-                                    self.checklist.mark_done("dict_or_snippet");
-                                    self.checklist.sync_to_settings(&mut self.settings);
-                                    self.insights_ui.vocab_undo = None;
-                                    self.insights_ui.vocab_session_reviewed = 0;
-                                    self.sync_vocab_from_dictionary(true);
-                                    self.toast(format!("Added “{clean}” to Dictionary"));
+                            if let Some(conflict) = snippet_conflict_for_dict_rule(
+                                "",
+                                &clean,
+                                false,
+                                &self.settings.snippets,
+                            ) {
+                                self.toast(conflict);
+                            } else {
+                                let lower = clean.to_lowercase();
+                                match self.try_mutate_dictionary(|store| {
+                                    store.add_entry("", &clean, false, DictSource::Manual)
+                                }) {
+                                    Ok(_) => {
+                                        self.settings
+                                            .vocab_dismissed
+                                            .retain(|w| w.to_lowercase() != lower);
+                                        self.checklist.mark_done("dict_or_snippet");
+                                        self.checklist.sync_to_settings(&mut self.settings);
+                                        self.insights_ui.vocab_undo = None;
+                                        self.insights_ui.vocab_session_reviewed = 0;
+                                        self.sync_vocab_from_dictionary(true);
+                                        self.toast(format!("Added “{clean}” to Dictionary"));
+                                    }
+                                    Err(msg) => self.toast(msg),
                                 }
-                                Err(msg) => self.toast(msg),
                             }
                         }
                         Err(msg) => self.toast(msg),
@@ -25937,7 +25946,7 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
-            [if cfg!(windows) { "settings.smart_taps" } else { "settings.dictation_keys" }, "settings.updates", "home.options"]);
+            [if cfg!(windows) { "settings.smart_taps" } else { "settings.dictation_keys" }, "settings.updates", "home.options", "lab.engineer"]);
         let v1261 = crate::tour::release_tour_steps("1.26.1").unwrap();
         assert_eq!(v1261.iter().map(|s| s.target_id).collect::<Vec<_>>(), ["home.options"]);
         let v1260 = crate::tour::release_tour_steps("1.26.0").unwrap();
@@ -26131,7 +26140,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "home.options")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "lab.engineer")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);

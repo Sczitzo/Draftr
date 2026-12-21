@@ -16,7 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Preserve Meetings archives and typed Live Notepad notes across damaged history, write failures, or empty transcripts.
 - Protect Scratchpad edits on failed disk writes, guard Quit with unsaved changes, and preserve both versions when a note changes on disk externally.
 - Enforce revision-backed task keys across Scratchpad, CLI, and MCP so stale positional task keys are rejected instead of toggling the wrong item.
-- Harden History atomic clear and rotation, verify cloud opt-out and MCP revocation saves on disk errors, and verify both `Draftr.exe` and `draftr-cli.exe` across Windows update swaps and rollback.
+- Harden History atomic clear and rotation, verify cloud opt-out and MCP revocation saves on disk errors, verify both `Draftr.exe` and `draftr-cli.exe` across Windows update swaps and rollback, and filter macOS release checks on trusted `.dmg` assets.
+- Default Prompt Lab to Refine mode with source-aware Step 2 scoring ceilings (`<original_draft>` + `<candidate_draft>`) so rewrites preserve exploratory framing, permissions, and factual references while keeping unaccepted annotations separate.
+- Add an offline searchable Dictionary & Snippets Presets library (19 starter snippets and 8 dictionary packs with persistent `"From presets"` badges, per-tab Undo, standalone-only PII safety defaults, conflict checks, and homograph protection).
 
 ## [1.26.1] - 2026-12-19
 

@@ -5379,7 +5379,7 @@ fn render_lab_project_popover(
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Tip: drag & drop any project folder onto Prompt Lab. Files stay local until you run Engineer, Refine, or Check.",
+                            "Tip: drag & drop any project folder onto Prompt Lab. Files stay local until you run Refine or Check.",
                         )
                         .size(11.5)
                         .color(p.muted),

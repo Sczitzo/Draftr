@@ -391,7 +391,7 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
         page: Page::Lab,
         settings_section: None,
         title: "Improve your prompt",
-        body: "With text in Draft, choose Engineer to review it. After a review, use Refine to apply your selected changes.",
+        body: "With text in Draft, choose Refine to improve it while preserving intent, or Check for a scored review.",
         sample_action: Some(TourSampleAction::LoadLabSamplePrompt),
     },
     TourStep {
@@ -415,7 +415,7 @@ const RELEASE_1_27_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1270-safety",
         title: "Verified companion updates & saved work",
-        body: "Windows updates verify both Draftr.exe and draftr-cli.exe before replacing files, while Meetings, Scratchpad, Tasks, and privacy settings guard against interrupted or stale writes.",
+        body: "Windows updates verify both Draftr.exe and draftr-cli.exe before replacing files (and macOS checks filter on .dmg assets), while Meetings, Scratchpad, Tasks, and privacy settings guard against interrupted writes.",
         ..RELEASE_1_18_0_TOUR_STEPS[1]
     },
     TourStep {
@@ -423,6 +423,12 @@ const RELEASE_1_27_0_TOUR_STEPS: &[TourStep] = &[
         title: "Keep your latest copy",
         body: "If the clipboard changes before a paste, check the original app. If the words are missing, use Copy in the Lantern to recover them.",
         ..RELEASE_1_26_1_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1270-prompt-lab",
+        title: "Refine prompts without intent drift",
+        body: "Prompt Lab defaults to Refine with source-aware scoring that preserves tentative wording and permissions. Explore Dictionary & Snippets for the new offline Presets library.",
+        ..RELEASE_1_14_3_TOUR_STEPS[2]
     },
 ];
 

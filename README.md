@@ -12,7 +12,7 @@ Draftr is a free, open-source app for 64-bit Windows 10/11 and Apple Silicon mac
 
 **Windows 10/11 x64:** 730 MB portable ZIP, with offline English speech included. **Mac:** 14.7 MB DMG for Apple Silicon on macOS 14.2+, with speech model setup after launch.
 
-**New in Windows v1.27.0:** Start dictating sooner while Vulkan GPU speech warms up (the CPU standby closes automatically once GPU is ready), protect newer clipboard copies before pasting, and keep Meetings, Scratchpad, Tasks, privacy settings, and companion updates safe across interruptions or stale writes. Missed-paste recovery and clipboard resolution remain directly in the Lantern.
+**New in Windows v1.27.0:** Start dictating sooner while Vulkan GPU speech warms up (the CPU standby closes automatically once GPU is ready), refine prompts in **Prompt Lab** with source-aware scoring that preserves exploratory intent and permissions, browse the new offline **Dictionary & Snippets Presets** library (with persistent badges, per-tab Undo, and standalone PII safety defaults), protect newer clipboard copies before pasting, and keep Meetings, Scratchpad, Tasks, privacy settings, and companion updates safe across interruptions. Missed-paste recovery and clipboard resolution remain directly in the Lantern.
 
 **Added in Windows v1.26.0** • Enable **Smart taps** in App Preferences to choose how dictation ends. Double-tap your primary key to start, then tap once for cleaned text or twice to keep spoken corrections. Text appears when you finish. Triple-tap while idle to open the quick menu. For example, “Monday, sorry, Tuesday” becomes “Tuesday” with one tap. Two taps keep both days.
 
@@ -70,7 +70,7 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 - **Windows runtime.** If Draftr fails to start with error `0xc0000135` or Windows reports a missing `MSVCP140.dll`, `VCRUNTIME140.dll` or `VCRUNTIME140_1.dll`, install [Microsoft’s Visual C++ v14 Redistributable for x64](https://aka.ms/vc14/vc_redist.x64.exe) and reopen Draftr. For an offline PC, save the installer before disconnecting. Draftr does not install this prerequisite or include it in app updates. [Microsoft’s download guide](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)
 
 - **CPU & RAM (offline English dictation):** 64-bit Windows 10 or 11 (x64) or **Apple Silicon macOS 14.2 Sonoma+** (`arm64` — M1/M2/M3/M4) and a microphone. On Windows, bundled English speech (`Parakeet 0.6B`) tries Vulkan automatically and falls back to CPU if the GPU is unavailable or fails. The speech worker can retain graphics memory while idle. Set `DRAFTR_SPEECH_GPU=0` before starting Draftr to use CPU recognition. On Apple Silicon Mac, Draftr runs native Metal-accelerated Whisper (or Apple SpeechAnalyzer on macOS 26+) and caps CPU fallback threads to Apple Performance cores for `8 GB+` unified-memory Macs. **8 GB+ system RAM** is recommended; latency on older 4-core Windows laptops has not been benchmarked. No dedicated GPU, account, API key, Python, or Node.js is required.
-- **Disk space:** On Windows, allow **2 GB free** on the same drive to download (`730 MB`) and extract (`820 MB`) the ZIP. On macOS, `Draftr-v1.24.1-macos-arm64.dmg` is **14.7 MB** plus whichever offline speech model you choose in **App Preferences → Shortcuts & Engines** (for example, `Whisper Small.en` ~190 MB or `Large v3 Turbo` ~574 MB). Leave extra room for recordings and any optional local AI models you download.
+- **Disk space:** On Windows, allow **2 GB free** on the same drive to download (`730 MB`) and extract (`821 MB`) the ZIP. On macOS, `Draftr-v1.24.1-macos-arm64.dmg` is **14.7 MB** plus whichever offline speech model you choose in **App Preferences → Shortcuts & Engines** (for example, `Whisper Small.en` ~190 MB or `Large v3 Turbo` ~574 MB). Leave extra room for recordings and any optional local AI models you download.
 - **Optional Built-in Local AI cleanup (GPU & automatic fallback):** Downloadable in one click inside **App Preferences → Shortcuts & Engines**, built-in `llama-server` runs on Vulkan GPUs (Windows) or Apple Metal GPUs (macOS) (`0 MB` startup VRAM; unloads back to `0 MB` after 3 minutes idle or when a fullscreen 3D game runs on Windows) with Apache-2.0 models including:
   - **Qwen 2.5 1.5B (`Q4_K_M`)** — `986 MB` disk, `~1.5 GB` VRAM *(fast default; fits 4 GB GPUs and 8 GB Apple Silicon Macs)*
   - **Qwen 3 4B (`Q4_K_M`)** — `2.5 GB` disk, `~3.3 GB` VRAM *(balanced; suited for 6–8 GB+ GPUs)*
@@ -89,7 +89,7 @@ Run the command for your platform in the folder where you saved the download. If
 
 ```powershell
 $zip = ".\Draftr-v1.27.0-windows-x64.zip"
-if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "84EEBF94513BF09C0FE793B19A8A0D08148D0776EFD12A6882809516A22333EE") { throw "SHA-256 mismatch" }
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "8999D56910A5582144115A346B8476006A6AB169455E65BE1E709D6BDED798D7") { throw "SHA-256 mismatch" }
 ```
 
 **macOS Terminal**
@@ -104,17 +104,17 @@ echo "2818eb0427fff628234da23870c955d24c25fdb6d1eada6714b1a94c0bd31a3e  Draftr-v
 
 Download the Windows ZIP from [v1.27.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it.
 
-- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~32.1 MB) verify SHA-256 and Ed25519 signatures before replacing binaries.
+- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~32.8 MB) verify SHA-256 and Ed25519 signatures before replacing binaries.
 
 | Inside the v1.27.0 Windows ZIP | Extracted size |
 | --- | ---: |
 | English speech model | 731.4 MB |
-| Desktop app (`Draftr.exe`) | 28.2 MB |
-| Command-line app (`draftr-cli.exe`) | 3.8 MB |
-| Speech runtime, setup files and documentation | 56.8 MB |
-| **Total for all 25 files** | **820.3 MB** |
+| Desktop app (`Draftr.exe`) | 28.9 MB |
+| Command-line app (`draftr-cli.exe`) | 3.9 MB |
+| Speech runtime, setup files and documentation | 56.7 MB |
+| **Total for all 25 files** | **820.9 MB** |
 
-The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~32.1 MB) and reuse your local English speech model. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0)
+The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~32.8 MB) and reuse your local English speech model. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0)
 
 #### Portable lifecycle, system tray & shortcuts
 
@@ -247,8 +247,8 @@ Draftr offers free, open-source Windows dictation, local file transcription and 
 | Capability | **Draftr (`v1.27.0`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
 | --- | --- | --- | --- | --- |
 | **Platforms** | Windows 10/11 x64, macOS 14.2+ (Apple Silicon) | Windows, macOS, Linux | Windows, macOS, Linux | Windows 10/11 |
-| **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `28.2 MB` Windows exe, `14.7 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
-| **Offline speech engines** | Bundled Parakeet 0.6B CPU on Windows (`820 MB` extracted) + Metal/CPU Whisper (`99+` langs) & Apple SpeechAnalyzer (macOS 26+) | Local Parakeet & Whisper (downloaded on setup) | Local Whisper & Parakeet + Cloud BYOK | Local Whisper (`~150 MB`) + Deepgram / OpenAI BYOK |
+| **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `28.9 MB` Windows exe, `14.7 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
+| **Offline speech engines** | Bundled Parakeet 0.6B CPU on Windows (`821 MB` extracted) + Metal/CPU Whisper (`99+` langs) & Apple SpeechAnalyzer (macOS 26+) | Local Parakeet & Whisper (downloaded on setup) | Local Whisper & Parakeet + Cloud BYOK | Local Whisper (`~150 MB`) + Deepgram / OpenAI BYOK |
 | **Local AI cleanup & rewrites** | Built-in `llama.cpp` (Vulkan/Metal + CPU fallback) + Ollama + Cloud BYOK + Command Mode & Prompt Lab | Focused on raw speech-to-text | Local & Cloud BYOK cleanup, assistant & translation | Ollama or Gemini / OpenAI cleanup |
 | **Bot-free meeting notes** | Local mic + system audio (WASAPI / CoreAudio Process Tap), Live Notepad, speaker grouping & Tasks | No | Call detection, dual audio & local/cloud diarization | Dual mic + system audio recorder & AI notes |
 | **CLI & MCP automation** | Bundled `draftr-cli` + local `draftr mcp` (read-only default) | Community CLI offshoots | Public API & MCP server | Focused on tray push-to-talk |

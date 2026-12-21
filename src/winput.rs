@@ -3439,18 +3439,21 @@ mod imp {
     pub(crate) fn take_last_paste_telemetry() -> Option<super::PasteFlightTelemetry> {
         None
     }
+    static AUTOLEARN_OBSERVER_GEN: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+
     #[allow(dead_code)]
     pub(crate) fn invalidate_autolearn_observers() -> u64 {
-        0
+        AUTOLEARN_OBSERVER_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
     }
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn current_autolearn_observer_gen() -> u64 {
-        0
+        AUTOLEARN_OBSERVER_GEN.load(std::sync::atomic::Ordering::Acquire)
     }
     #[allow(dead_code)]
-    pub(crate) fn autolearn_observer_gen_is_current(_gen: u64) -> bool {
-        true
+    pub(crate) fn autolearn_observer_gen_is_current(gen: u64) -> bool {
+        gen == AUTOLEARN_OBSERVER_GEN.load(std::sync::atomic::Ordering::Acquire)
     }
     #[allow(dead_code)]
     pub fn spawn_post_paste_edit_observer<F>(
@@ -3589,18 +3592,21 @@ mod imp {
     pub(crate) fn take_last_paste_telemetry() -> Option<super::PasteFlightTelemetry> {
         None
     }
+    static AUTOLEARN_OBSERVER_GEN: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+
     #[allow(dead_code)]
     pub(crate) fn invalidate_autolearn_observers() -> u64 {
-        0
+        AUTOLEARN_OBSERVER_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
     }
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn current_autolearn_observer_gen() -> u64 {
-        0
+        AUTOLEARN_OBSERVER_GEN.load(std::sync::atomic::Ordering::Acquire)
     }
     #[allow(dead_code)]
-    pub(crate) fn autolearn_observer_gen_is_current(_gen: u64) -> bool {
-        true
+    pub(crate) fn autolearn_observer_gen_is_current(gen: u64) -> bool {
+        gen == AUTOLEARN_OBSERVER_GEN.load(std::sync::atomic::Ordering::Acquire)
     }
     #[allow(dead_code)]
     pub fn spawn_post_paste_edit_observer<F>(
