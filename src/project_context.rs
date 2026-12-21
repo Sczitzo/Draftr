@@ -437,7 +437,12 @@ fn push_unique(list: &mut Vec<String>, item: impl Into<String>) {
     }
 }
 
-fn extract_doc_verification_commands(canonical_root: &Path, files: &[IndexedFile]) -> Vec<String> {
+fn extract_doc_verification_commands(
+    canonical_root: &Path,
+    root_display: &str,
+    project_name: &str,
+    files: &[IndexedFile],
+) -> Vec<String> {
     const DOC_NAMES: [&str; 2] = ["agents.md", "claude.md"];
     const CMD_PREFIXES: [&str; 8] = [
         "cargo test",
@@ -449,6 +454,12 @@ fn extract_doc_verification_commands(canonical_root: &Path, files: &[IndexedFile
         "npm run ",
         "pytest",
     ];
+    let has_abs_drive = |s: &str| {
+        let bytes = s.as_bytes();
+        bytes.windows(3).any(|w| {
+            w[0].is_ascii_alphabetic() && w[1] == b':' && (w[2] == b'\\' || w[2] == b'/')
+        })
+    };
     let mut found = Vec::new();
     for doc_name in DOC_NAMES {
         let Some(rel) = files.iter().find_map(|f| {
@@ -472,7 +483,14 @@ fn extract_doc_verification_commands(canonical_root: &Path, files: &[IndexedFile
             }
             let lower = trimmed.to_ascii_lowercase();
             if CMD_PREFIXES.iter().any(|p| lower.starts_with(p)) {
-                push_unique(&mut found, trimmed);
+                let scrubbed = scrub_root_paths(trimmed, root_display, project_name);
+                if scrubbed.contains("[REDACTED]")
+                    || scrubbed.contains("[HOME]")
+                    || has_abs_drive(&scrubbed)
+                {
+                    continue;
+                }
+                push_unique(&mut found, scrubbed);
                 if found.len() >= 10 {
                     return found;
                 }
@@ -484,10 +502,13 @@ fn extract_doc_verification_commands(canonical_root: &Path, files: &[IndexedFile
 
 fn detect_manifests_and_commands(
     canonical_root: &Path,
+    root_display: &str,
+    project_name: &str,
     files: &[IndexedFile],
 ) -> (Vec<String>, Vec<String>, String, bool) {
     let mut stack = Vec::new();
-    let mut commands = extract_doc_verification_commands(canonical_root, files);
+    let mut commands =
+        extract_doc_verification_commands(canonical_root, root_display, project_name, files);
     let mut summary_parts = Vec::new();
     let mut has_manifest = false;
 
@@ -963,7 +984,7 @@ impl ProjectFolderIndex {
 
         files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         let (stack_tags, commands, manifest_summary, is_code_project) =
-            detect_manifests_and_commands(&canonical_root, &files);
+            detect_manifests_and_commands(&canonical_root, &root_path, &project_name, &files);
         let docs_summary =
             build_docs_summary(&canonical_root, &files, &root_path, &project_name);
         let structure_summary = build_structure_summary(&files);
@@ -1707,7 +1728,7 @@ mod tests {
         fs::write(dir.join("Cargo.lock"), "# lockfile\nversion = 4\n").unwrap();
         fs::write(
             dir.join("AGENTS.md"),
-            "# Repo\nRequired: `cargo test --locked`, `cargo clippy --locked --all-targets`, `cargo build --release --locked`, and `python tools/check_mechanics.py`.\n",
+            "# Repo\nRequired: `cargo test --locked`, `cargo clippy --locked --all-targets`, `cargo build --release --locked`, and `python tools/check_mechanics.py`.\nUnsafe examples to ignore: `python -I \"C:\\Users\\alice\\secret.py\"`, `cargo test --token sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890`.\n",
         )
         .unwrap();
         fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -1726,6 +1747,11 @@ mod tests {
         assert!(
             !idx.commands.iter().any(|c| c == "cargo test"),
             "must not emit bare `cargo test` when AGENTS.md specifies `cargo test --locked`: {:?}",
+            idx.commands
+        );
+        assert!(
+            !idx.commands.iter().any(|c| c.contains("alice") || c.contains("sk-ant-")),
+            "must scrub/drop local home paths and inline secrets from AGENTS.md commands: {:?}",
             idx.commands
         );
         let _ = fs::remove_dir_all(&dir);

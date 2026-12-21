@@ -2007,6 +2007,10 @@ impl DraftrApp {
         self.lab_ui.assessment_stale = self.lab_draft_dirty.is_some()
             || self.lab_draft_save_error.is_some()
             || snap.get("stale").and_then(Value::as_bool).unwrap_or(false);
+        self.lab_ui.unsaved_recovery = snap
+            .get("unsaved_recovery")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if let Some(dp) = snap.get("draft_pass").filter(|v| v.is_object()) {
             let msg = dp.get("message").and_then(Value::as_str).unwrap_or("");
             self.lab_ui.status_note = msg.to_owned();
@@ -2403,7 +2407,7 @@ impl DraftrApp {
             let writing_toolbox = if checking_only {
                 None
             } else {
-                let base_writing_sys = cleanup::engineer_system_with_contexts(
+                let base_writing_sys = cleanup::refine_system_with_contexts(
                     target,
                     &settings.vocab,
                     self.lab_app_context.as_deref(),
@@ -2429,12 +2433,13 @@ impl DraftrApp {
                     false,
                     true,
                 );
+                let checking_extra = if checking_only { 0 } else { draft.len().saturating_add(64) };
                 let checking_budget = cleanup::prompt_lab_context_char_budget(
                     settings.prompt_judge,
                     true,
                     &base_checking_sys,
                     draft,
-                    0,
+                    checking_extra,
                 )
                 .min(crate::toolbox::MAX_TOOLBOX_PROMPT_CHARS);
                 let body = tb.build_for_draft(draft, gaps, note, checking_budget);
@@ -2487,7 +2492,7 @@ impl DraftrApp {
         let (writing_render, writing_toolbox) = if checking_only {
             (crate::project_context::ProjectContextRender::default(), None)
         } else {
-            let base_writing_sys = cleanup::engineer_system_with_contexts(
+            let base_writing_sys = cleanup::refine_system_with_contexts(
                 target,
                 &settings.vocab,
                 self.lab_app_context.as_deref(),
@@ -2525,12 +2530,13 @@ impl DraftrApp {
             true,
             has_tb,
         );
+        let checking_extra = if checking_only { 0 } else { draft.len().saturating_add(64) };
         let total_checking_budget = cleanup::prompt_lab_context_char_budget(
             settings.prompt_judge,
             true,
             &base_checking_sys,
             draft,
-            0,
+            checking_extra,
         );
         let checking_toolbox = tb_index.as_ref().and_then(|tb| {
             let tb_cap = if settings.prompt_judge == PromptProvider::Local {
@@ -10620,9 +10626,10 @@ impl DraftrApp {
                     self.cancel_lab_job_if_busy();
                     self.flush_lab_edits();
                     if self.runtime.workspace.is_read_only() {
-                        self.runtime.workspace.retain(
+                        let _ = self.runtime.workspace.retain_and_note(
                             &t,
                             "Prompt Lab is read-only. Copy your dictation from recovery.",
+                            "Prompt Lab is read-only. Your dictation is open in recovery in memory only — copy it before closing.",
                         );
                     } else if let Some((context, _)) =
                         draft.filter(|(_, stamp)| *stamp == self.draft_change_stamp)
@@ -10631,9 +10638,10 @@ impl DraftrApp {
                             self.lab_app_context = app_label;
                         }
                     } else {
-                        self.runtime.workspace.retain(
+                        let _ = self.runtime.workspace.retain_and_note(
                             &t,
                             "The active draft changed while dictating. Copy your dictation into the draft you want.",
+                            "The active draft changed while dictating. Your dictation is open in recovery in memory only — could not be saved to disk; copy it before closing.",
                         );
                     }
                     self.sync_lab_ui();

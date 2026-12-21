@@ -790,18 +790,23 @@ mod tests {
     }
 
     fn should_retry_pipe_open(error: &std::io::Error) -> bool {
-        error.kind() == std::io::ErrorKind::NotFound
+        error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(231)
     }
 
     #[test]
     fn pipe_client_retry_fails_fast_on_permission_denied() {
         let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
         let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "not found yet");
+        let busy = std::io::Error::from_raw_os_error(231);
         assert!(
             !should_retry_pipe_open(&denied),
             "D3: PermissionDenied under restricted tokens must fail fast instead of looping until PIPE_TIMEOUT"
         );
         assert!(should_retry_pipe_open(&missing));
+        assert!(
+            should_retry_pipe_open(&busy),
+            "D3: transient ERROR_PIPE_BUSY (231) before ConnectNamedPipe must still retry"
+        );
     }
 
     #[test]

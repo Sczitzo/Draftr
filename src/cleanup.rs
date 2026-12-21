@@ -655,6 +655,13 @@ pub fn fit_local_assess_request(system: &mut String, user_prompt: &mut String) {
         PROJECT_CONTEXT_ASSESS,
         Some(PROJECT_CONTEXT_ASSESS_PARTIAL),
     );
+    if check_local_context_budget(system, user_prompt, ASSESS_MAX_TOKENS).is_ok() {
+        return;
+    }
+    // If Step 1's rewrite is still too long with <original_draft> prepended for an 8 GB local
+    // model's NUM_CTX, trim or drop <original_draft> so Step 2 still completes (deterministic
+    // Rust diff_intent_signals still validates against the full original draft).
+    fit_xml_block(system, user_prompt, "original_draft", "", None);
 }
 
 #[cfg(test)]
@@ -1097,16 +1104,49 @@ fn assessment_json_schema(strict: bool) -> Value {
             "format": criterion
         }
     });
+    let mut gap_item = json!({
+        "type": "object",
+        "required": ["issue", "tier"],
+        "properties": {
+            "issue": { "type": "string" },
+            "tier": {
+                "type": "string",
+                "enum": ["critical", "meaningful", "optional", "stylistic"]
+            }
+        }
+    });
+    let mut violations = json!({
+        "type": "object",
+        "required": [
+            "unauthorized_permission_change",
+            "intent_changed",
+            "invented_requirement_or_citation",
+            "contradictory_instructions",
+            "missing_essential_success_criteria"
+        ],
+        "properties": {
+            "unauthorized_permission_change": { "type": "boolean" },
+            "intent_changed": { "type": "boolean" },
+            "invented_requirement_or_citation": { "type": "boolean" },
+            "contradictory_instructions": { "type": "boolean" },
+            "missing_essential_success_criteria": { "type": "boolean" }
+        }
+    });
+    if strict {
+        gap_item["additionalProperties"] = json!(false);
+        violations["additionalProperties"] = json!(false);
+    }
     let mut root = json!({
         "type": "object",
-        "required": ["score", "criteria", "gaps"],
+        "required": ["score", "criteria", "gaps", "violations"],
         "properties": {
             "score": score,
             "criteria": criteria,
             "gaps": {
                 "type": "array",
-                "items": { "type": "string" }
-            }
+                "items": gap_item
+            },
+            "violations": violations
         }
     });
     if strict {
@@ -4440,6 +4480,8 @@ pub fn run_prompt_stage_cancelable(
         ),
         PromptProvider::Local => return Err("Unknown prompt provider".into()),
     };
+    static CLOUD_HTTP_SEND_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
     let mut send_count = 0usize;
     let resp = execute_cloud_with_retry_guarded(
         provider,
@@ -4461,6 +4503,7 @@ pub fn run_prompt_stage_cancelable(
             }
         },
     )?;
+    CLOUD_HTTP_SEND_COUNT.fetch_add(send_count, Ordering::Relaxed);
     let raw = if stream {
         let mut reader = BufReader::new(resp.into_reader());
         match provider {
@@ -7010,7 +7053,7 @@ mod local_tests {
         assert_eq!(ollama["think"], false);
         assert_eq!(
             ollama["format"]["required"],
-            json!(["score", "criteria", "gaps"])
+            json!(["score", "criteria", "gaps", "violations"])
         );
         assert!(
             ollama["format"]["properties"].get("improved").is_none(),
@@ -7050,7 +7093,7 @@ mod local_tests {
         assert!(gemini_assess["generationConfig"]["responseSchema"]["properties"]["criteria"].is_object());
         assert_eq!(
             gemini_assess["generationConfig"]["responseSchema"]["required"],
-            json!(["score", "criteria", "gaps"])
+            json!(["score", "criteria", "gaps", "violations"])
         );
         assert!(gemini_assess["generationConfig"]["responseSchema"]["properties"].get("improved").is_none());
         assert!(gemini_assess["generationConfig"]["responseSchema"].get("additionalProperties").is_none());
@@ -8944,6 +8987,7 @@ mod local_tests {
     }
 
     #[test]
+    #[allow(clippy::result_large_err)]
     fn cloud_retry_is_connect_only_under_shared_deadline_and_counts_sends() {
         use std::io::{Read, Write};
         use std::net::{Shutdown, TcpListener};

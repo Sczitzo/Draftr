@@ -6876,7 +6876,16 @@ fn render_lab_status_bars(
 
     if !view.retained.is_empty() {
         let n = view.retained.len();
-        let rec_msg = if n == 1 {
+        let rec_msg = if state.unsaved_recovery {
+            if n == 1 {
+                "1 recovery item in memory only — could not be saved to disk; copy before closing."
+                    .to_owned()
+            } else {
+                format!(
+                    "{n} recovery items available (unsaved items in memory only — copy before closing)."
+                )
+            }
+        } else if n == 1 {
             "1 saved rewrite or recovery item available.".to_owned()
         } else {
             format!("{n} saved rewrites and recovery items available.")
@@ -7031,8 +7040,10 @@ fn render_annotations_margin(
             if total_count == 0 {
                 let empty_msg = if !has_draft {
                     "Write or dictate a draft to refine or check readiness."
-                } else if state.assessment.is_some() && !state.assessment_stale {
+                } else if is_paste_ready && !state.assessment_stale {
                     "Ready as written — keep original and copy, or add a note below for Refine."
+                } else if state.assessment.is_some() && !state.assessment_stale {
+                    "No annotations returned for this check — add a note below for Refine, or click Re-check."
                 } else {
                     "Click Check for review annotations, or add a note below for Refine."
                 };
@@ -7227,9 +7238,9 @@ fn render_annotation_cards_list(
                     if cb_resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(if included {
-                            "Included in Engineer / Refine (click to exclude)"
+                            "Included in Refine (click to exclude)"
                         } else {
-                            "Excluded from Engineer / Refine (click to include)"
+                            "Excluded from Refine (click to include)"
                         })
                         .clicked()
                     {
@@ -8206,6 +8217,10 @@ fn render_score_breakdown_tooltip_inner(
                 }
             });
         });
+
+        if let Some(reason) = a.ceiling_reason.as_deref().filter(|s| !s.trim().is_empty()) {
+            render_tooltip_callout(ui, p, tooltip_w, Some("Score cap: "), reason, "!");
+        }
 
         let min_val = a
             .criteria
@@ -13552,89 +13567,9 @@ mod tests {
     #[test]
     fn compact_480x760_empty_lab_shows_sample_prompt_above_fold_and_refine_default() {
         let (ctx, p) = test_egui_ctx(ThemeId::ClassicBlueprint);
-        let settings = crate::storage::Settings::default();
-        let snap = crate::app::Snap {
-            phase: Phase::Idle,
-            started: None,
-            generation: 0,
-            anchor: 0,
-            engine: EngineState::Ready("Parakeet".into()),
-            status: String::new(),
-            live_text: String::new(),
-            live_note: String::new(),
-            recording_error: String::new(),
-            outcome: None,
-        };
-        let levels = std::collections::VecDeque::new();
-        let history_stats = crate::ui::HistoryStatsView::default();
-        let model_status = crate::ui::ModelStatusSnapshot::default();
-        let update_status = crate::updater::UpdateSnapshot::default();
-        let file_import = crate::engine::FileImportSnapshot::default();
-        let local_llm_status = crate::local_llm::LocalLlmStatus {
-            runtime_installed: false,
-            running: false,
-            model_id: None,
-            cpu_fallback: false,
-            in_flight: 0,
-            idle_unload_secs: 60,
-            last_error: None,
-        };
-        let installed_ids = std::collections::HashSet::new();
-        let stores = crate::ui::test_stores();
-        let view = UiView {
-            page: Page::Lab,
-            settings: &settings,
-            snap: &snap,
-            levels: &levels,
-            history: &[],
-            history_stats: &history_stats,
-            favorites: &[],
-            vocab_suggestions: &[],
-            models: &[],
-            ollama_available: false,
-            mics: crate::ui::test_default_mics(),
-            model_status: &model_status,
-            update_status: &update_status,
-            api_keys_present: (false, false, false),
-            elevenlabs_key_present: false,
-            hotkey_display: "Ctrl + Space",
-            hotkey_parts: &[],
-            demo_recording: false,
-            demo_score_tooltip: false,
-            retained: &[],
-            clipboard_recovery: false,
-            assistant_reply: None,
-            assistant_speaking: false,
-            meeting_active: false,
-            file_import: &file_import,
-            toast: None,
-            time_secs: 0.0,
-            dictionary: &stores.dictionary,
-            folders: &stores.folders,
-            scratchpad: &stores.scratchpad,
-            tasks_store: &stores.tasks_store,
-            unified_tasks: &stores.unified_tasks,
-            transforms: &stores.transforms,
-            transform_run: &stores.transform_run,
-            style_profile: &stores.style_profile,
-            insights_report: &stores.insights_report,
-            voice_profile: &stores.voice_profile,
-            voice_profile_cache: &stores.voice_profile_cache,
-            meeting_templates: &stores.meeting_templates,
-            meeting_skills: &stores.meeting_skills,
-            meeting_qa: &stores.meeting_qa,
-            local_llm_status: &local_llm_status,
-            installed_local_llm_ids: &installed_ids,
-            vibe_stats: &stores.vibe_stats,
-            active_call: None,
-            tour_registry: &stores.tour_registry,
-            checklist: &stores.checklist,
-            mic_quiz: &stores.mic_quiz,
-            stacked_in_flight: 0,
-            deeplink_os_registered: false,
-            feature_options_open: None,
-            engine_popover_open: None,
-        };
+        let mut settings = crate::storage::Settings::default();
+        settings.layout = crate::theme::LayoutId::Compact;
+        let view = crate::ui::make_test_view(Page::Lab, &settings);
         let mut state = LabUiState::default();
         let mut actions = Vec::new();
         let out = ctx.run(
@@ -13661,15 +13596,15 @@ mod tests {
             .map(|(_, r)| *r)
             .expect("7E: Try a sample prompt must render on empty Compact 480x760");
         assert!(
-            sample_rect.bottom() <= 700.0,
-            "7E: Try a sample prompt must sit above the Compact 480x760 fold/footer, got bottom={}",
-            sample_rect.bottom()
+            sample_rect.bottom() <= 700.0 && sample_rect.right() <= 480.0,
+            "7E: Try a sample prompt must sit above the Compact 480x760 fold/footer, got {sample_rect:?}"
         );
         assert!(
             texts.iter().any(|(t, _)| t == "Refine"),
             "default unscored primary CTA must be Refine: {texts:?}"
         );
 
+        // Verify wide scored/stale badges stay within 480px Compact width and unsaved_recovery banner is honest.
         let ready_assess = LabAssessmentView {
             score: Some(9.0),
             prev_score: None,
@@ -13693,6 +13628,52 @@ mod tests {
         assert!(
             badge.contains("Ready as written") && badge.contains("v1"),
             "0-gap 9/10 badge must state Ready as written with revision binding, got: {badge}"
+        );
+
+        let retained_items = vec![(
+            "Canceled rewrite in memory only".to_owned(),
+            "Draft recovery text".to_owned(),
+        )];
+        let mut unsaved_view = crate::ui::make_test_view(Page::Lab, &settings);
+        unsaved_view.retained = &retained_items;
+        let mut scored_state = LabUiState {
+            draft: "Explore whether Writing and Tactile should share actions.".into(),
+            assessment: Some(ready_assess),
+            unsaved_recovery: true,
+            ..Default::default()
+        };
+        let out_scored = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("compact_footer_test_2").show(ctx, |ui| {
+                    render_lab_compact_footer(ui, &p, &unsaved_view, &mut scored_state, &mut actions);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_lab_with_footer_mode(ui, &p, &unsaved_view, &mut scored_state, true, &mut actions);
+                });
+            },
+        );
+        let mut scored_texts = Vec::new();
+        for clipped in &out_scored.shapes {
+            collect_text_rects(&clipped.shape, &mut scored_texts);
+        }
+        let badge_rect = scored_texts
+            .iter()
+            .find(|(t, _)| t.contains("Ready as written"))
+            .map(|(_, r)| *r)
+            .expect("Ready as written badge must render in Compact 480x760");
+        assert!(
+            badge_rect.right() <= 480.0,
+            "Ready as written badge must not overflow 480px width: {badge_rect:?}"
+        );
+        assert!(
+            scored_texts
+                .iter()
+                .any(|(t, _)| t.contains("in memory only") && !t.contains("saved rewrite")),
+            "7B: unsaved_recovery banner must report memory-only recovery, got: {scored_texts:?}"
         );
     }
 }

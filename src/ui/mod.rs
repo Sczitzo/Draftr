@@ -734,6 +734,7 @@ pub struct LabUiState {
     pub status_note: String,
     pub status_kind: String,
     pub status_retained: bool,
+    pub unsaved_recovery: bool,
     pub error: Option<String>,
     pub saved_note: String,
     pub version_label: String,

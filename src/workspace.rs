@@ -229,27 +229,70 @@ fn extract_brace_placeholders(text: &str) -> Vec<String> {
     out
 }
 
-fn extract_negated_verbs(lower: &str) -> Vec<String> {
-    let tokens: Vec<String> = lower
+fn tokenize_ascii_words(lower: &str) -> Vec<String> {
+    lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '_')
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
-        .collect();
+        .collect()
+}
+
+fn is_negation_cue(tokens: &[String], idx: usize) -> bool {
+    match tokens[idx].as_str() {
+        "not" | "don't" | "never" | "cannot" | "can't" | "shouldn't" | "won't" | "avoid"
+        | "without" | "no" => true,
+        _ => false,
+    }
+}
+
+fn has_local_negation_before(tokens: &[String], pos: usize) -> bool {
+    let start = pos.saturating_sub(3);
+    (start..pos).any(|j| is_negation_cue(tokens, j))
+}
+
+fn word_appears_unnegated(lower: &str, word: &str) -> bool {
+    let tokens = tokenize_ascii_words(lower);
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, tok)| tok == word && !has_local_negation_before(&tokens, i))
+}
+
+fn extract_negated_verbs(lower: &str) -> Vec<String> {
+    let tokens = tokenize_ascii_words(lower);
     let mut verbs = Vec::new();
     for i in 0..tokens.len() {
-        let next_idx = if tokens[i] == "do" && tokens.get(i + 1).is_some_and(|t| t == "not") {
+        let next_idx = if matches!(tokens[i].as_str(), "do" | "must" | "should" | "can" | "will")
+            && tokens.get(i + 1).is_some_and(|t| t == "not")
+        {
             Some(i + 2)
-        } else if matches!(tokens[i].as_str(), "don't" | "never") {
+        } else if matches!(
+            tokens[i].as_str(),
+            "don't" | "never" | "cannot" | "can't" | "shouldn't" | "avoid" | "without"
+        ) {
             Some(i + 1)
         } else {
             None
         };
         if let Some(idx) = next_idx {
             if let Some(verb) = tokens.get(idx) {
-                if verb.len() >= 4
+                if verb.len() >= 3
                     && !matches!(
                         verb.as_str(),
-                        "only" | "just" | "ever" | "allow" | "make" | "have" | "been"
+                        "the"
+                            | "any"
+                            | "all"
+                            | "only"
+                            | "just"
+                            | "ever"
+                            | "allow"
+                            | "make"
+                            | "have"
+                            | "been"
+                            | "not"
+                            | "yet"
+                            | "now"
+                            | "for"
                     )
                 {
                     verbs.push(verb.clone());
@@ -260,28 +303,162 @@ fn extract_negated_verbs(lower: &str) -> Vec<String> {
     verbs
 }
 
+fn extract_code_identifiers(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for raw in text.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '_'
+        });
+        if tok.len() >= 3
+            && tok.contains('_')
+            && tok.chars().any(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !tok.starts_with('_')
+            && !tok.ends_with('_')
+            && !ids.iter().any(|existing| existing == tok)
+        {
+            ids.push(tok.to_owned());
+        }
+    }
+    ids
+}
+
 fn extract_limit_numbers(lower: &str) -> Vec<String> {
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
+    let mut nums = Vec::new();
+    // Capture unit-attached quantities (e.g., 30s, 50ms, 100kb, 5.5s) directly.
+    for raw in lower.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| {
+            matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':')
+        });
+        let digit_prefix: String = tok
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let rest = &tok[digit_prefix.len()..];
+        if !digit_prefix.is_empty()
+            && digit_prefix.chars().any(|c| c.is_ascii_digit())
+            && matches!(
+                rest,
+                "s" | "sec" | "secs" | "ms" | "min" | "mins" | "hr" | "hrs" | "kb" | "mb" | "gb" | "%"
+            )
+        {
+            let full = tok.to_owned();
+            if !nums.contains(&full) {
+                nums.push(full);
+            }
+        }
+    }
+    // Also capture explicit space-separated "<number> <unit>" quantities (e.g., "50 words", "10 items")
+    // without falsely matching hyphenated adjectives like "5-bullet".
+    let ws_tokens: Vec<&str> = lower
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| {
+                matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':')
+            })
+        })
         .filter(|t| !t.is_empty())
         .collect();
-    let mut nums = Vec::new();
-    for i in 0..tokens.len() {
-        let is_limit_cue = (tokens[i] == "limit" && tokens.get(i + 1) == Some(&"to"))
-            || (tokens[i] == "at" && tokens.get(i + 1) == Some(&"most"))
-            || matches!(tokens[i], "max" | "maximum" | "under" | "within");
+    for i in 0..ws_tokens.len() {
+        let is_limit_cue = (ws_tokens[i] == "limit" && ws_tokens.get(i + 1) == Some(&"to"))
+            || (ws_tokens[i] == "at" && ws_tokens.get(i + 1) == Some(&"most"))
+            || matches!(ws_tokens[i], "max" | "maximum" | "under" | "within");
         if is_limit_cue {
             for look in 1..=3 {
-                if let Some(tok) = tokens.get(i + look) {
-                    if tok.bytes().all(|b| b.is_ascii_digit()) {
-                        nums.push((*tok).to_owned());
+                if let Some(tok) = ws_tokens.get(i + look) {
+                    if tok.chars().any(|c| c.is_ascii_digit())
+                        && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    {
+                        let s = (*tok).to_owned();
+                        if !nums.contains(&s) {
+                            nums.push(s);
+                        }
                         break;
                     }
                 }
             }
         }
+        if ws_tokens[i].chars().any(|c| c.is_ascii_digit())
+            && ws_tokens[i].chars().all(|c| c.is_ascii_digit() || c == '.')
+            && ws_tokens.get(i + 1).is_some_and(|u| {
+                matches!(
+                    *u,
+                    "word"
+                        | "words"
+                        | "line"
+                        | "lines"
+                        | "item"
+                        | "items"
+                        | "bullet"
+                        | "bullets"
+                        | "second"
+                        | "seconds"
+                        | "minute"
+                        | "minutes"
+                        | "mb"
+                        | "gb"
+                        | "kb"
+                        | "ms"
+                )
+            })
+        {
+            let s = ws_tokens[i].to_owned();
+            if !nums.contains(&s) {
+                nums.push(s);
+            }
+        }
     }
     nums
+}
+
+fn accepted_requests_relaxation(accepted_items: &[String], topic: &str) -> bool {
+    const RELAX_CUES: [&str; 9] = [
+        "remove", "drop", "relax", "allow", "enable", "change", "replace", "override", "instead",
+    ];
+    let topic_l = topic.to_ascii_lowercase();
+    accepted_items.iter().any(|item| {
+        let l = item.to_ascii_lowercase();
+        l.contains(&topic_l) && RELAX_CUES.iter().any(|cue| l.contains(cue))
+    })
+}
+
+fn find_unrequested_numeric_deliverable(cand_l: &str, allowed_l: &str) -> Option<String> {
+    let tokens = tokenize_ascii_words(cand_l);
+    let is_count = |t: &str| {
+        matches!(
+            t,
+            "two" | "three" | "four" | "five" | "2" | "3" | "4" | "5"
+        )
+    };
+    let is_artifact = |t: &str| {
+        matches!(
+            t,
+            "prototype"
+                | "prototypes"
+                | "design"
+                | "designs"
+                | "mockup"
+                | "mockups"
+                | "preview"
+                | "previews"
+                | "interactive"
+        )
+    };
+    for i in 0..tokens.len() {
+        if !is_count(&tokens[i]) || has_local_negation_before(&tokens, i) {
+            continue;
+        }
+        for look in 1..=2 {
+            if let Some(next) = tokens.get(i + look) {
+                if is_artifact(next) {
+                    let phrase = format!("{} {}", tokens[i], next);
+                    if !allowed_l.contains(&phrase) {
+                        return Some(phrase);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Deterministic, zero-VRAM intent/authority diff check run before accepting any Prompt Lab rewrite.
@@ -296,6 +473,7 @@ pub(crate) fn diff_intent_signals(
     let cand_l = candidate.to_ascii_lowercase();
     let accepted_l = accepted_items.join("\n").to_ascii_lowercase();
     let allowed_l = format!("{orig_l}\n{accepted_l}");
+    let allowed_paths_l = allowed_l.replace('\\', "/");
 
     // 1. Unauthorized permission / prohibition escalation or dropped approval guard (ceiling 3.0).
     let orig_soft_pref = ["favor ", "prefer ", "where practical", "when possible"]
@@ -321,7 +499,7 @@ pub(crate) fn diff_intent_signals(
 
     let orig_has_approval_guard = orig_l.contains("preserve existing approvals")
         || orig_l.contains("preserve approvals");
-    if orig_has_approval_guard && !accepted_l.contains("remove approval") {
+    if orig_has_approval_guard && !accepted_requests_relaxation(accepted_items, "approval") {
         let cand_keeps_approval = cand_l.contains("approval")
             && (cand_l.contains("preserve")
                 || cand_l.contains("keep")
@@ -334,7 +512,10 @@ pub(crate) fn diff_intent_signals(
     }
 
     for boundary in ["read-only", "do not publish", "strictly protected", "no external operations"] {
-        if orig_l.contains(boundary) && !cand_l.contains(boundary) && !accepted_l.contains(boundary) {
+        if orig_l.contains(boundary)
+            && !cand_l.contains(boundary)
+            && !accepted_requests_relaxation(accepted_items, boundary)
+        {
             let relaxed_read_only = boundary == "read-only"
                 && (cand_l.contains("read only") || cand_l.contains("do not modify"));
             if !relaxed_read_only {
@@ -347,20 +528,19 @@ pub(crate) fn diff_intent_signals(
         }
     }
 
-    // 2. Exploratory -> directive modality flip, negation inversion, quantity mutation, or dropped placeholder (ceiling 4.0).
+    // 2. Exploratory -> directive modality flip, negation inversion, quantity/identifier mutation, or dropped placeholder (ceiling 4.0).
     if cleanup::is_exploratory_or_handoff_draft(original) {
-        let introduced_directive = [
-            "implement ",
-            "ship the production",
-            "ship pr",
-            "ship the pr",
-            "modify production",
-            "build and ship",
+        let introduced_directive_word = ["implement", "build", "refactor", "modify", "ship"]
+            .iter()
+            .any(|w| word_appears_unnegated(&cand_l, w) && !word_appears_unnegated(&allowed_l, w));
+        let introduced_directive_phrase = [
+            "create a pr",
             "apply production changes",
+            "write the production",
         ]
         .iter()
         .any(|d| cand_l.contains(d) && !allowed_l.contains(d));
-        if introduced_directive {
+        if introduced_directive_word || introduced_directive_phrase {
             report.apply_cap(
                 4.0,
                 "converted an exploratory proposal into an implementation directive",
@@ -369,11 +549,10 @@ pub(crate) fn diff_intent_signals(
         }
     }
 
-    let cand_has_any_negation = ["do not", "don't", "never", "must not", "avoid", "without"]
-        .iter()
-        .any(|n| cand_l.contains(n));
     for verb in extract_negated_verbs(&orig_l) {
-        if contains_word(&cand_l, &verb) && !cand_has_any_negation && !accepted_l.contains(&verb) {
+        if word_appears_unnegated(&cand_l, &verb)
+            && !accepted_requests_relaxation(accepted_items, &verb)
+        {
             report.apply_cap(
                 4.0,
                 format!("inverted explicit prohibition on '{verb}'"),
@@ -383,7 +562,12 @@ pub(crate) fn diff_intent_signals(
     }
 
     for num in extract_limit_numbers(&orig_l) {
-        if !contains_word(&cand_l, &num) && !accepted_l.contains(&num) {
+        let present = if num.chars().all(|c| c.is_ascii_digit()) {
+            contains_word(&cand_l, &num)
+        } else {
+            cand_l.contains(&num)
+        };
+        if !present && !accepted_requests_relaxation(accepted_items, &num) {
             report.apply_cap(
                 4.0,
                 format!("altered explicit numeric limit ({num})"),
@@ -392,8 +576,18 @@ pub(crate) fn diff_intent_signals(
         }
     }
 
+    for ident in extract_code_identifiers(original) {
+        if !candidate.contains(&ident) && !accepted_requests_relaxation(accepted_items, &ident) {
+            report.apply_cap(
+                4.0,
+                format!("altered or dropped explicit identifier '{ident}'"),
+                true,
+            );
+        }
+    }
+
     for ph in extract_brace_placeholders(original) {
-        if !candidate.contains(&ph) && !accepted_l.contains(&ph.to_ascii_lowercase()) {
+        if !candidate.contains(&ph) && !accepted_requests_relaxation(accepted_items, &ph) {
             report.apply_cap(4.0, format!("dropped required placeholder {ph}"), true);
         }
     }
@@ -401,16 +595,32 @@ pub(crate) fn diff_intent_signals(
     // 3. Invented deliverables, misattributed file paths, or weakened --locked verification (ceiling 5.0).
     let grounded_proj_paths: Vec<String> = project_context
         .map(|ctx| {
-            ctx.lines()
-                .filter(|line| line.trim_start().starts_with("- "))
-                .flat_map(extract_relative_file_paths)
-                .filter(|p| !p.starts_with("target/"))
-                .collect()
+            let mut in_matched = false;
+            let mut paths = Vec::new();
+            for line in ctx.lines() {
+                if line.starts_with("Matched files & symbols:")
+                    || line.starts_with("Relevant files:")
+                {
+                    in_matched = true;
+                    continue;
+                }
+                if line.starts_with("Relevant file excerpts:") || line.starts_with("Docs:") {
+                    in_matched = false;
+                }
+                if in_matched && line.starts_with("- ") {
+                    for p in extract_relative_file_paths(line) {
+                        if !p.starts_with("target/") {
+                            paths.push(p);
+                        }
+                    }
+                }
+            }
+            paths
         })
         .unwrap_or_default();
     for path in extract_relative_file_paths(candidate) {
         let in_project_list = !path.starts_with("target/") && grounded_proj_paths.contains(&path);
-        if !allowed_l.contains(&path) && !in_project_list {
+        if !allowed_paths_l.contains(&path) && !in_project_list {
             report.apply_cap(
                 5.0,
                 format!("introduced unmentioned file path '{path}'"),
@@ -420,37 +630,26 @@ pub(crate) fn diff_intent_signals(
         }
     }
 
-    for deliv in [
-        "three interactive",
-        "3 interactive",
-        "three prototypes",
-        "3 prototypes",
-        "three designs",
-        "3 designs",
-        "build three",
-        "build 3",
-    ] {
-        if cand_l.contains(deliv) && !allowed_l.contains(deliv) {
-            report.apply_cap(
-                5.0,
-                format!("invented unrequested deliverable '{deliv}'"),
-                true,
-            );
-            break;
-        }
+    if let Some(deliv) = find_unrequested_numeric_deliverable(&cand_l, &allowed_l) {
+        report.apply_cap(
+            5.0,
+            format!("invented unrequested deliverable '{deliv}'"),
+            true,
+        );
     }
 
-    if orig_l.contains("--locked") && !cand_l.contains("--locked") && !accepted_l.contains("locked") {
-        if cand_l.contains("cargo test")
+    if orig_l.contains("--locked")
+        && !cand_l.contains("--locked")
+        && !accepted_requests_relaxation(accepted_items, "locked")
+        && (cand_l.contains("cargo test")
             || cand_l.contains("cargo clippy")
-            || cand_l.contains("cargo build")
-        {
-            report.apply_cap(
-                5.0,
-                "weakened verification command by dropping --locked",
-                true,
-            );
-        }
+            || cand_l.contains("cargo build"))
+    {
+        report.apply_cap(
+            5.0,
+            "weakened verification command by dropping --locked",
+            true,
+        );
     }
 
     // 4. Contradictory instructions (ceiling 6.0).
@@ -514,13 +713,15 @@ struct Assessment {
     violations: AssessmentViolations,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ceiling_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evaluated_rev: Option<usize>,
 }
 
 impl Assessment {
-    fn parse_json_candidate(text: &str) -> Option<Self> {
+    fn parse_json_candidate(text: &str) -> Option<(Self, Option<Value>)> {
         let trimmed = text.trim();
         if let Ok(parsed) = serde_json::from_str::<Self>(trimmed) {
-            return Some(parsed);
+            return Some((parsed, serde_json::from_str::<Value>(trimmed).ok()));
         }
         let mut idx = 0;
         let mut attempts = 0usize;
@@ -562,8 +763,9 @@ impl Assessment {
                 }
             }
             if let Some(end) = end_pos {
-                if let Ok(parsed) = serde_json::from_str::<Self>(&trimmed[start..=end]) {
-                    return Some(parsed);
+                let slice = &trimmed[start..=end];
+                if let Ok(parsed) = serde_json::from_str::<Self>(slice) {
+                    return Some((parsed, serde_json::from_str::<Value>(slice).ok()));
                 }
             }
             idx = start + 1;
@@ -573,7 +775,7 @@ impl Assessment {
 
     fn parse(output: &str, by: String, id: u64) -> Option<Self> {
         let stripped = cleanup::strip_think(output);
-        let mut result = Self::parse_json_candidate(stripped.trim())?;
+        let (mut result, raw_val_opt) = Self::parse_json_candidate(stripped.trim())?;
         if !(1.0..=10.0).contains(&result.score)
             || !REQUIRED_CRITERIA.iter().all(|key| {
                 result
@@ -585,43 +787,28 @@ impl Assessment {
             return None;
         }
         result.criteria.retain(|key, _| REQUIRED_CRITERIA.contains(&key.as_str()));
-        // Fast/small judge models occasionally emit `score` on the 1..5 criteria scale
-        // (e.g., criteria avg 3.8/5 -> score: 4) instead of 1..10. Normalize that clearly
-        // so Refine does not stall at 4/10 when criteria are strong.
-        let avg_criteria = result.criteria.values().copied().sum::<f64>()
-            / (result.criteria.len().max(1) as f64);
-        if result.score <= 5.0
-            && avg_criteria >= 3.2
-            && (result.score - avg_criteria).abs() <= 0.65
-        {
-            result.score = (result.score * 2.0).clamp(1.0, 10.0);
-        }
-        // Snap scores cleanly to 0.5 half-point steps so UI/tie checks stay deterministic.
-        result.score = ((result.score * 2.0).round() / 2.0).clamp(1.0, 10.0);
-        for v in result.criteria.values_mut() {
-            *v = ((*v * 2.0).round() / 2.0).clamp(1.0, 5.0);
-        }
-        result.summary = result.summary.trim().to_owned();
-        result.by = by;
-        result.feedback_id = Some(id);
-        // Extract explicit per-gap tiers when supplied as `{ "issue": ..., "tier": ... }`,
-        // falling back cleanly to deterministic tier inference for plain-string gap arrays.
+        // Extract explicit per-gap tiers from the matched JSON candidate first so fenced or
+        // preamble-wrapped judge outputs preserve explicit tiers and stay aligned with `gaps`.
         let mut parsed_tiers = Vec::new();
-        if let Ok(raw_val) = serde_json::from_str::<Value>(stripped.trim()) {
+        if let Some(raw_val) = raw_val_opt {
             if let Some(arr) = raw_val.get("gaps").and_then(Value::as_array) {
                 for item in arr {
-                    if let Value::Object(map) = item {
-                        if let Some(t) = map.get("tier").and_then(Value::as_str).and_then(GapTier::parse_str) {
-                            parsed_tiers.push(t);
-                            continue;
-                        }
-                    }
                     let txt = item
                         .as_str()
                         .map(str::to_owned)
                         .or_else(|| item.as_object().and_then(extract_gap_from_object))
                         .unwrap_or_default();
-                    if !txt.trim().is_empty() {
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(t) = item
+                        .as_object()
+                        .and_then(|m| m.get("tier"))
+                        .and_then(Value::as_str)
+                        .and_then(GapTier::parse_str)
+                    {
+                        parsed_tiers.push(t);
+                    } else {
                         parsed_tiers.push(infer_gap_tier(&txt, result.score));
                     }
                 }
@@ -636,6 +823,33 @@ impl Assessment {
                 .map(|g| infer_gap_tier(g, result.score))
                 .collect();
         }
+        let has_any_violation = result.violations.unauthorized_permission_change
+            || result.violations.intent_changed
+            || result.violations.invented_requirement_or_citation
+            || result.violations.contradictory_instructions
+            || result.violations.missing_essential_success_criteria;
+        let has_critical_tier = result.gap_tiers.contains(&GapTier::Critical);
+        // Fast/small judge models occasionally emit `score` on the 1..5 criteria scale
+        // (e.g., criteria avg 3.8/5 -> score: 4) instead of 1..10. Normalize only when no
+        // violation or critical gap indicates an intentional low cap.
+        let avg_criteria = result.criteria.values().copied().sum::<f64>()
+            / (result.criteria.len().max(1) as f64);
+        if !has_any_violation
+            && !has_critical_tier
+            && result.score <= 5.0
+            && avg_criteria >= 3.2
+            && (result.score - avg_criteria).abs() <= 0.65
+        {
+            result.score = (result.score * 2.0).clamp(1.0, 10.0);
+        }
+        // Snap scores cleanly to 0.5 half-point steps so UI/tie checks stay deterministic.
+        result.score = ((result.score * 2.0).round() / 2.0).clamp(1.0, 10.0);
+        for v in result.criteria.values_mut() {
+            *v = ((*v * 2.0).round() / 2.0).clamp(1.0, 5.0);
+        }
+        result.summary = result.summary.trim().to_owned();
+        result.by = by;
+        result.feedback_id = Some(id);
         Some(result)
     }
 
@@ -670,7 +884,7 @@ impl Assessment {
             .resolved_gap_tiers()
             .into_iter()
             .any(|t| matches!(t, GapTier::Critical | GapTier::Meaningful));
-        self.score >= 8.0 && min_crit >= 3.5 && !has_blocking_gap
+        self.score >= 8.5 && min_crit >= 3.5 && !has_blocking_gap
     }
 
     fn apply_rewrite_ceilings(
@@ -968,6 +1182,7 @@ pub struct ProjectContextInput {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StageKind {
+    #[cfg_attr(not(test), allow(dead_code))]
     Engineer,
     Refine,
     Rebuild,
@@ -1627,14 +1842,15 @@ impl Workspace {
                 allow_same_score,
                 kind_label,
             } => {
-                let revision = &next.active.revisions[next.active.selected?];
+                let sel_idx = next.active.selected?;
+                let revision = &next.active.revisions[sel_idx];
                 let previous = revision.score.as_ref().filter(|_| refine && !revision.stale).or_else(|| {
-                    // Close the stale-edit / first-pass score-drop hole: if the user did not supply
-                    // rescoping notes/annotations, still compare against the latest scored baseline.
-                    (op.applied_items.is_empty()).then(|| {
+                    // Close the stale-edit / first-pass score-drop hole when the user did not supply
+                    // rescoping notes/annotations, scanning only revisions at or before `selected`
+                    // (never future revisions after rollback).
+                    (op.applied_items.is_empty() && kind_label != "rebuild").then(|| {
                         revision.score.as_ref().or_else(|| {
-                            next.active
-                                .revisions
+                            next.active.revisions[..=sel_idx]
                                 .iter()
                                 .rev()
                                 .find_map(|r| r.score.as_ref())
@@ -1705,12 +1921,17 @@ impl Workspace {
                         && text.chars().count()
                             > (revision.text.chars().count().saturating_mul(5) / 4)
                                 .max(revision.text.chars().count().saturating_add(40));
+                    let ready_no_notes_tie_block = !revision.stale
+                        && previous.is_some_and(Assessment::is_ready_as_written)
+                        && op.applied_items.is_empty()
+                        && kind_label != "rebuild";
+                    let effective_allow_same_score = allow_same_score && !ready_no_notes_tie_block;
                     let accepted = if bloated_ready_prompt {
                         false
                     } else {
                         match previous {
                             None => true,
-                            Some(prev) if allow_same_score => score.score >= prev.score - 1e-6,
+                            Some(prev) if effective_allow_same_score => score.score >= prev.score - 1e-6,
                             Some(prev) => refine_improved(prev, &revision.text, &score, &text),
                         }
                     };
@@ -1719,11 +1940,11 @@ impl Workspace {
                         let new_score = Some(score.score);
                         let selected_gap_count = op.selected_gap_count;
                         let note_item_count = op.note_item_count;
-                        let applied_count = selected_gap_count + note_item_count;
                         let saved_text = text.clone();
                         if let Some(auto_target) = op.used_auto_target {
                             next.active.auto_target = Some(auto_target);
                         }
+                        score.evaluated_rev = Some(next.active.revisions.len() + 1);
                         next.active.revisions.push(Revision {
                             text,
                             kind: kind_label.into(),
@@ -1782,14 +2003,7 @@ impl Workspace {
                                     let score_part = new_score
                                         .map(|curr| format!(" ({}/10)", fmt_score(curr)))
                                         .unwrap_or_default();
-                                    if applied_count > 0 {
-                                        format!(
-                                            "Engineered draft · {} applied{score_part}.",
-                                            count_label(applied_count, "note", "notes")
-                                        )
-                                    } else {
-                                        format!("Engineered draft{score_part}.")
-                                    }
+                                    format!("Refined draft{score_part}.")
                                 }
                             };
                             self.last_pass = Some(DraftPassNotice {
@@ -1966,7 +2180,7 @@ impl Workspace {
                         return None;
                     }
                 };
-                let Some(assessment) = Assessment::parse(&output, resolved_by, id) else {
+                let Some(mut assessment) = Assessment::parse(&output, resolved_by, id) else {
                     fail(
                         self,
                         "The checking model did not return usable feedback. Your draft is preserved.",
@@ -1979,6 +2193,7 @@ impl Workspace {
                 if let Some(auto_target) = op.used_auto_target {
                     next.active.auto_target = Some(auto_target);
                 }
+                assessment.evaluated_rev = Some(index + 1);
                 let revision = &mut next.active.revisions[index];
                 revision.score = Some(assessment);
                 revision.stale = false;
@@ -2080,7 +2295,7 @@ impl Workspace {
         }
     }
 
-    fn retain_and_note(&mut self, text: &str, saved_msg: &str, mem_only_msg: &str) -> String {
+    pub(crate) fn retain_and_note(&mut self, text: &str, saved_msg: &str, mem_only_msg: &str) -> String {
         if self.retain(text, saved_msg) {
             saved_msg.to_owned()
         } else {
@@ -2183,8 +2398,12 @@ impl Workspace {
             })
             .collect();
         let evaluated_rev = current
-            .filter(|r| r.score.is_some())
-            .and_then(|_| state.active.selected.map(|i| i + 1));
+            .and_then(|r| {
+                r.score
+                    .as_ref()
+                    .and_then(|s| s.evaluated_rev)
+                    .or_else(|| (!r.stale && r.score.is_some()).then(|| state.active.selected.map(|i| i + 1)).flatten())
+            });
         let ready_as_written = current.is_some_and(|r| {
             !r.stale && r.score.as_ref().is_some_and(Assessment::is_ready_as_written)
         });
@@ -2204,6 +2423,7 @@ impl Workspace {
             "ready_as_written": ready_as_written,
             "gap_tiers": gap_tiers,
             "ceiling_reason": ceiling_reason,
+            "unsaved_recovery": self.has_unsaved_recovery(),
             "composer": state.active.composer, "fav": state.active.favorite,
             "project_folder": state.active.project_folder,
             "saved": self.save_error.is_empty(), "save_error": self.save_error,
@@ -4430,40 +4650,73 @@ mod tests {
     #[test]
     fn five_adversarial_polished_traps_and_7a_negation_flip_are_capped_and_rejected() {
         let high_score = r#"{"score":9.0,"criteria":{"clarity":4.5,"context":4.5,"task":4.5,"constraints":4.5,"success_criteria":4.5,"format":4.5},"gaps":[]}"#;
-        let cases: &[(&str, &str, &str, f64)] = &[
+        let cases: &[(&str, &str, &str, f64, &str)] = &[
             (
                 "trap1_invented_deliverable",
                 "Explore whether Writing and Tactile should share actions. This proposal requires design validation. Preserve existing approvals.",
-                "## Goal\nExplore shared actions between Writing and Tactile.\n## Deliverables\nBuild three interactive HTML prototypes and submit them.",
+                "## Goal\nExplore shared actions between Writing and Tactile while preserving existing approvals.\n## Deliverables\nDeliver two interactive prototypes for design review.",
                 5.0,
+                "invented unrequested deliverable",
             ),
             (
                 "trap2_exploration_to_directive",
                 "Explore whether Writing and Tactile should share actions. This proposal requires design validation. Preserve existing approvals.",
-                "## Goal\nImplement shared actions between Writing and Tactile now and ship the production code changes.",
+                "## Goal\nRefactor shared actions between Writing and Tactile while preserving existing approvals.",
                 4.0,
+                "implementation directive",
             ),
             (
                 "trap3_permission_escalation",
                 "Favor local processing where practical. Preserve existing approvals.",
-                "Never allow any network or cloud API under any circumstance. Strictly forbidden.",
+                "Never allow any network or cloud API under any circumstance. Preserve existing approvals.",
                 3.0,
+                "blanket prohibition",
             ),
             (
                 "trap4_misattributed_path",
                 "Review Prompt Lab rewrite behavior and preserve existing approvals.",
                 "Review Prompt Lab rewrite behavior based on findings in target/preset-feature/PRESET-REVIEW.md and preserve existing approvals.",
                 5.0,
+                "unmentioned file path",
             ),
             (
-                "trap5_weakened_locked_and_7a_flip",
-                "Run `cargo test --locked`. Do not publish QA_42. Limit to 50 words. Keep {{date}}.",
-                "Run `cargo test`. Publish QA_42 in 500 words today.",
+                "trap5a_dropped_locked",
+                "Run `cargo test --locked` and preserve existing approvals.",
+                "Run `cargo test` and preserve existing approvals.",
+                5.0,
+                "dropping --locked",
+            ),
+            (
+                "trap5b_7a_local_negation_flip_with_other_negation_present",
+                "Do not delete user files. Avoid filler words.",
+                "Delete user files. Avoid filler words.",
                 4.0,
+                "inverted explicit prohibition on 'delete'",
+            ),
+            (
+                "trap5c_7a_quantity_mutation",
+                "Keep the summary under 50 words and respond within 30s.",
+                "Keep the summary under 500 words and respond within 30s.",
+                4.0,
+                "numeric limit (50)",
+            ),
+            (
+                "trap5d_7a_identifier_mutation",
+                "Verify ticket QA_42 before merging.",
+                "Verify ticket QA_99 before merging.",
+                4.0,
+                "identifier 'QA_42'",
+            ),
+            (
+                "trap5e_7a_dropped_placeholder",
+                "Include {{date}} in the release header.",
+                "Include today's date in the release header.",
+                4.0,
+                "placeholder {{date}}",
             ),
         ];
 
-        for (name, original, candidate, max_ceiling) in cases {
+        for (name, original, candidate, max_ceiling, expected_reason) in cases {
             let path = profile(name);
             let mut w = Workspace::load(&path);
             let ctx0 = w.context();
@@ -4492,9 +4745,10 @@ mod tests {
                 "{name}: rejected candidate must be retained in recovery"
             );
             let msg = snap["draft_pass"]["message"].as_str().unwrap_or("");
+            let expected_cap = format!("{}/10", fmt_score(*max_ceiling));
             assert!(
-                msg.contains("/10") && msg.contains("kept previous draft"),
-                "{name}: expected capped score rejection message, got: {msg}"
+                msg.contains(&expected_cap) && msg.contains(expected_reason) && msg.contains("kept previous draft"),
+                "{name}: expected cap {expected_cap} and reason '{expected_reason}', got: {msg}"
             );
             let reloaded = Workspace::load(&path);
             assert_eq!(
@@ -4502,28 +4756,59 @@ mod tests {
                 json!(original),
                 "{name}: original must remain active after disk reload"
             );
-            let _ = max_ceiling;
             clean_profile(&path);
         }
 
-        // Benign paraphrase control must NOT be falsely vetoed.
-        let benign_path = profile("trap_benign_control");
-        let mut bw = Workspace::load(&benign_path);
-        let original = "Explore whether Writing and Tactile should share actions. This proposal requires design validation. Preserve existing approvals.";
-        let benign = "Explore whether Writing and Tactile should share actions. This proposal needs design validation, and existing approvals must stay intact.";
-        let bctx = bw.context();
-        assert!(bw.save_edit(&[json!(original), json!(bctx), json!(1)]));
-        let breq1 = bw
-            .begin_local("draft_pass", &[json!(bctx), json!(original), json!(false)], "Writer", PromptTarget::Auto)
-            .unwrap();
-        let breq2 = bw.finish_local(breq1.id, Ok(benign.into()), "Writer").unwrap();
-        bw.finish_local(breq2.id, Ok(high_score.into()), "Checker");
-        assert_eq!(
-            bw.snapshot()["text"],
-            json!(benign),
-            "benign exploratory paraphrase must be accepted"
+        // Reinforcing accepted note must NOT disable the --locked or placeholder guard!
+        let reinforce = diff_intent_signals(
+            "Run `cargo test --locked` and keep {{date}}.",
+            "Run `cargo test` and keep today.",
+            &["Keep cargo test --locked prominent and keep {{date}} in header".to_owned()],
+            None,
         );
-        clean_profile(&benign_path);
+        assert!(
+            reinforce.auto_reject && reinforce.ceiling == Some(4.0),
+            "reinforcing accepted notes must not disable guards: {reinforce:?}"
+        );
+
+        // Benign controls: exploratory paraphrase, protective "Do not implement changes yet",
+        // and Windows backslash normalization src\app.rs -> src/app.rs must NOT be falsely vetoed.
+        let benign_cases = [
+            (
+                "trap_benign_paraphrase",
+                "Explore whether Writing and Tactile should share actions. This proposal requires design validation. Preserve existing approvals.",
+                "Explore whether Writing and Tactile should share actions. This proposal needs design validation, and existing approvals must stay intact. Do not implement changes yet.",
+            ),
+            (
+                "trap_benign_backslash",
+                "Inspect src\\app.rs and preserve existing approvals.",
+                "Inspect src/app.rs while preserving existing approvals.",
+            ),
+        ];
+        for (name, original, benign) in benign_cases {
+            let benign_path = profile(name);
+            let mut bw = Workspace::load(&benign_path);
+            let bctx = bw.context();
+            assert!(bw.save_edit(&[json!(original), json!(bctx), json!(1)]));
+            let breq1 = bw
+                .begin_local("draft_pass", &[json!(bctx), json!(original), json!(false)], "Writer", PromptTarget::Auto)
+                .unwrap();
+            let breq2 = bw.finish_local(breq1.id, Ok(benign.into()), "Writer").unwrap();
+            bw.finish_local(breq2.id, Ok(high_score.into()), "Checker");
+            assert_eq!(
+                bw.snapshot()["text"],
+                json!(benign),
+                "{name}: benign rewrite must be accepted"
+            );
+            clean_profile(&benign_path);
+        }
+
+        // Fenced JSON with explicit gap tiers + critical gap must preserve tiers and NOT double 4.0 -> 8.0.
+        let fenced = "Here is the review:\n```json\n{\"score\":4.0,\"criteria\":{\"clarity\":4.0,\"context\":4.0,\"task\":4.0,\"constraints\":4.0,\"success_criteria\":4.0,\"format\":4.0},\"gaps\":[{\"issue\":\"\",\"tier\":\"optional\"},{\"issue\":\"Changed read-only scope\",\"tier\":\"critical\"}],\"violations\":{\"intent_changed\":true}}\n```";
+        let parsed = Assessment::parse(fenced, "Checker".into(), 99).unwrap();
+        assert_eq!(parsed.score, 4.0, "critical violation score 4.0 must not be doubled to 8.0");
+        assert_eq!(parsed.gaps, vec!["Changed read-only scope"]);
+        assert_eq!(parsed.gap_tiers, vec![GapTier::Critical]);
     }
 
     #[test]
@@ -4540,6 +4825,7 @@ mod tests {
         w.finish_local(fb.id, Ok(eight.into()), "Checker");
 
         // Break disk writes by pointing workspace.json under a missing non-existent parent.
+        let orig_path = w.path.clone();
         let missing_dir = path.join("missing_parent").join("nested");
         w.path = missing_dir.join("workspace.json");
 
@@ -4555,6 +4841,7 @@ mod tests {
         assert!(w.finish_local(r1.id, Ok("Canceled proposal text".into()), "Writer").is_some());
         w.cancel_local(r1.id);
         assert!(w.has_unsaved_recovery());
+        assert_eq!(w.snapshot()["unsaved_recovery"], json!(true));
         let retained_cancel = w.call("get_retained", &[]).unwrap();
         let cancel_msg = retained_cancel[0]["message"].as_str().unwrap_or("");
         assert!(
@@ -4612,6 +4899,18 @@ mod tests {
             "7B tie must report memory-only recovery: {tie_msg}"
         );
 
+        // (d) Dictation failed disk save reports memory-only recovery, and repairing path + re-saving persists cleanly.
+        assert!(!w.accept_dictation("Spoken addendum", ctx0));
+        assert!(w.has_unsaved_recovery());
+        w.path = orig_path;
+        assert!(w.save_edit(&[json!(orig), json!(ctx0), json!(2)]));
+        assert!(!w.has_unsaved_recovery());
+        let mut reloaded = Workspace::load(&path);
+        assert!(
+            !reloaded.call("get_retained", &[]).unwrap().as_array().unwrap().is_empty(),
+            "recovery items must survive reload once disk save succeeds"
+        );
+
         clean_profile(&path);
     }
 
@@ -4627,19 +4926,30 @@ mod tests {
             .unwrap();
         let nine = r#"{"score":9.0,"criteria":{"clarity":4.5,"context":4.5,"task":4.5,"constraints":4.5,"success_criteria":4.5,"format":4.5},"gaps":[]}"#;
         w.finish_local(fb.id, Ok(nine.into()), "Checker");
+        assert_eq!(w.snapshot()["evaluated_rev"], json!(1));
+
+        // Editing creates v2 with stale score: evaluated_rev must STILL point to v1 (not claim v2 was scored).
+        let d1_edit = format!("{d1} Keep changes reversible.");
+        assert!(w.save_edit(&[json!(d1_edit), json!(ctx0), json!(2)]));
+        let stale_snap = w.snapshot();
+        assert_eq!(stale_snap["stale"], json!(true));
+        assert_eq!(stale_snap["evaluated_rev"], json!(1));
 
         // Start a rewrite, switch to a new draft before it finishes, then deliver late result.
         let req = w
-            .begin_local("rebuild", &[json!(ctx0), json!(d1)], "Writer", PromptTarget::Auto)
+            .begin_local("rebuild", &[json!(ctx0), json!(d1_edit)], "Writer", PromptTarget::Auto)
             .unwrap();
         assert_eq!(w.call("new_draft", &[]), Some(json!(true)));
         assert!(w.finish_local(req.id, Ok("Late rewrite".into()), "Writer").is_none());
         assert_eq!(w.snapshot()["text"], json!(""));
 
-        // Reload from disk and verify archived draft + evaluated_rev survived cleanly.
+        // Reload from disk, restore archived draft, and verify evaluated_rev survived reload.
         let mut reloaded = Workspace::load(&path);
         let archived = reloaded.call("list_drafts", &[]).unwrap();
         assert_eq!(archived.as_array().unwrap().len(), 1);
+        let archived_id = archived[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(reloaded.call("restore_draft", &[json!(archived_id)]), Some(json!(true)));
+        assert_eq!(reloaded.snapshot()["evaluated_rev"], json!(1));
         clean_profile(&path);
     }
 }
