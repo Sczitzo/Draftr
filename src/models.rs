@@ -64,8 +64,8 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         name: "Parakeet Unified English 0.6B",
         tag: "Built-in · Fastest English",
         size_mb: 640,
-        ram_note: "~0.7 GB RAM · 0 GB VRAM (CPU)",
-        note: "English only. Fast and leaves your GPU completely free.",
+        ram_note: "GPU memory use varies",
+        note: "English only. Automatic GPU selection with CPU fallback.",
     },
     #[cfg(target_os = "macos")]
     SpeechCatalogEntry {

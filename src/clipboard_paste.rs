@@ -288,13 +288,8 @@ fn should_trigger_manual_restore(
         && (reader_pid == 0 || (reader_pid != own_pid && reader_matches_foreground))
 }
 
-fn can_inject_paste_clipboard(
-    still_owner: bool,
-    current_seq: u32,
-    active_seq: u32,
-    pre_paste_rendered: bool,
-) -> bool {
-    still_owner && (current_seq == active_seq || pre_paste_rendered)
+fn can_inject_paste_clipboard(still_owner: bool, current_seq: u32, active_seq: u32) -> bool {
+    still_owner && current_seq != 0 && current_seq == active_seq
 }
 
 fn clear_manual_active() {
@@ -1783,29 +1778,21 @@ fn deliver_with_html(
     };
 
     // Phase 2: re-check focus, mouse/paste keys, and clipboard ownership, then inject Ctrl+V once.
-    let can_send = ![0x01, 0x02, 0x04, i32::from(VK_V)].iter().any(|&k| down(k))
-        && ready().is_ok()
-        && {
-            let still_owner = unsafe { GetClipboardOwner() } == owner;
-            let cur_seq = unsafe { GetClipboardSequenceNumber() };
-            let (mut active_seq, mut pre_rendered) = {
-                let guard = ACTIVE.lock().unwrap();
-                guard
-                    .as_ref()
-                    .map_or((0, false), |d| (d.sequence, d.pre_paste_rendered))
-            };
-            if still_owner && cur_seq != active_seq && !pre_rendered {
-                // Close any sub-microsecond window where WM_RENDERFORMAT just incremented the
-                // sequence via SetClipboardData and is about to update ACTIVE.
-                std::thread::sleep(Duration::from_millis(2));
-                let guard = ACTIVE.lock().unwrap();
-                if let Some(d) = guard.as_ref() {
-                    active_seq = d.sequence;
-                    pre_rendered = d.pre_paste_rendered;
-                }
-            }
-            can_inject_paste_clipboard(still_owner, cur_seq, active_seq, pre_rendered)
-        };
+    let destination_ready = || ![0x01, 0x02, 0x04, i32::from(VK_V)].iter().any(|&k| down(k))
+        && ready().is_ok();
+    let can_send = destination_ready() && {
+        // A delayed render updates ACTIVE after SetClipboardData changes the sequence.
+        // Re-sample both sides once. An earlier render never excuses a later mismatch.
+        let current = || can_inject_paste_clipboard(
+            unsafe { GetClipboardOwner() } == owner,
+            unsafe { GetClipboardSequenceNumber() },
+            active_sequence(),
+        );
+        current() || {
+            std::thread::sleep(Duration::from_millis(2));
+            destination_ready() && current()
+        }
+    };
 
     let sent_count = if can_send {
         if let Some(d) = ACTIVE.lock().unwrap().as_mut() {
@@ -3537,12 +3524,11 @@ mod tests {
     }
 
     #[test]
-    fn can_inject_paste_clipboard_allows_pre_paste_rendered_when_still_owner() {
-        assert!(can_inject_paste_clipboard(true, 10, 10, false));
-        assert!(can_inject_paste_clipboard(true, 11, 10, true));
-        assert!(!can_inject_paste_clipboard(true, 11, 10, false));
-        assert!(!can_inject_paste_clipboard(false, 10, 10, false));
-        assert!(!can_inject_paste_clipboard(false, 11, 10, true));
+    fn can_inject_paste_clipboard_requires_current_sequence_even_after_render() {
+        assert!(can_inject_paste_clipboard(true, 11, 11));
+        assert!(!can_inject_paste_clipboard(true, 11, 10));
+        assert!(!can_inject_paste_clipboard(true, 0, 0));
+        assert!(!can_inject_paste_clipboard(false, 10, 10));
     }
 
     #[test]

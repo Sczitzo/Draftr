@@ -254,6 +254,7 @@ impl InAppDictationKind {
 enum PieceClean {
     Pending,
     Skipped,
+    Joined, // Cleaned with the next complete piece.
     Done(String, String),
 }
 
@@ -2161,6 +2162,7 @@ const PREVIEW_WIN: usize = 1600; // 100 ms at 16 kHz
 const PAUSE_COMMIT_MIN: usize = 4 * speech::SAMPLE_RATE;
 const PAUSE_LOOKAHEAD: usize = 5600; // 350 ms lookahead margin from live edge
 const PAUSE_MIN_CHUNK: usize = 2 * speech::SAMPLE_RATE;
+const SMART_PAUSE: usize = 6 * PREVIEW_WIN;
 const TRAILING_SILENCE_WIN: usize = 5; // 500 ms quiet at live edge -> commit tail
 #[cfg_attr(not(test), allow(dead_code))]
 const MAX_LIVE_CHUNK: usize = 18 * speech::SAMPLE_RATE;
@@ -2201,6 +2203,29 @@ fn find_live_cut(
     };
     let n = chunk.len();
     let search_min = search_min.min(max_chunk);
+    if smart {
+        // Anchor every decision to the first quiet frame after speech. Polling
+        // later, even after speech resumes, must select the same samples.
+        let mut last_voice = 0;
+        let mut brief = None;
+        for (i, frame) in chunk.chunks_exact(160).enumerate() {
+            let start = i * 160;
+            if speech::rms(frame) >= silence_rms {
+                let gap = start - last_voice;
+                if brief.is_none() && last_voice >= PAUSE_MIN_CHUNK && (2560..=4800).contains(&gap) {
+                    brief = Some((start.max(PAUSE_COMMIT_MIN) + PAUSE_LOOKAHEAD, last_voice + gap / 2));
+                }
+                last_voice = start + 160;
+            } else if last_voice > 0
+                && start + 160 == last_voice.max(speech::SAMPLE_RATE) + SMART_PAUSE {
+                return Some(start + 160);
+            }
+            if let Some((ready, cut)) = brief {
+                if start + 160 >= ready { return Some(cut); }
+            }
+        }
+        if n < max_chunk { return None; }
+    }
     let trailing_samples = TRAILING_SILENCE_WIN * PREVIEW_WIN;
     if n >= speech::SAMPLE_RATE + trailing_samples {
         let tail_start = n - trailing_samples;
@@ -2455,7 +2480,16 @@ fn preclean_worker(
                     .enumerate()
                     .find(|(_, p)| p.cleaned == PieceClean::Pending)
                 {
-                    break Some((idx, piece.raw.clone()));
+                    // Include unfinished fragments only once a sentence closes.
+                    let mut start = idx;
+                    if ends_sentence(&piece.raw) {
+                        while start > 0 && !ends_sentence(&cache.committed[start - 1].raw) {
+                            start -= 1;
+                        }
+                    }
+                    let raw = cache.committed[start..=idx].iter()
+                        .map(|p| p.raw.trim()).collect::<Vec<_>>().join(" ");
+                    break Some((start, idx, raw));
                 }
                 if cache.sealed {
                     return;
@@ -2463,7 +2497,7 @@ fn preclean_worker(
                 cache = cvar.wait(cache).unwrap();
             }
         };
-        let Some((idx, raw)) = next_job else { return };
+        let Some((start, idx, raw)) = next_job else { return };
         if !settings.cleanup || cancel.load(Ordering::Acquire) {
             return;
         }
@@ -2507,6 +2541,11 @@ fn preclean_worker(
         let mut cache = lock.lock().unwrap();
         if cache.gen != gen || cache.abandoned {
             return;
+        }
+        if matches!(outcome, PieceClean::Done(_, _)) && idx < cache.committed.len() {
+            for piece in &mut cache.committed[start..idx] {
+                piece.cleaned = PieceClean::Joined;
+            }
         }
         if let Some(piece) = cache.committed.get_mut(idx) {
             piece.cleaned = outcome;
@@ -2590,7 +2629,7 @@ fn live_preview(
         let interval = if pending { SR / 200 } else { SR / 40 };
         // Longer recordings only prefetch on an actual stop request.
         // Bound that one snapshot to five minutes (about 19 MB at 16 kHz).
-        if smart && (SmartPause::eligible(n) || pending)
+        if smart && n >= SR
             && (requested.is_some() || n >= checked_end + interval)
         {
             checked_end = n;
@@ -2601,11 +2640,11 @@ fn live_preview(
             } else if !pending && !pause.checked_pause && n >= committed_upto + MIN_AUDIO
                 && matches!(core.engine.try_lock().as_deref(), Ok(Some(Speech::Dll(_))))
             {
-                let window = TRAILING_SILENCE_WIN * PREVIEW_WIN;
+                let window = SMART_PAUSE;
                 let tail = tap.range_16k(n - window, n);
                 due |= pause.commit_due(n - committed_upto, &tail, silence_rms);
             }
-            prepare = pause.prepare(due, quiet);
+            prepare = (SmartPause::eligible(n) || pending) && pause.prepare(due, quiet);
         }
         if !due && !prepare {
             continue;
@@ -2690,6 +2729,21 @@ fn live_preview(
             }
             if failed {
                 break;
+            }
+            if smart_dll && (SMART_PAUSE..=8 * SR).contains(&rel_cut)
+                && !tail_has_speech(&piece[rel_cut - SMART_PAUSE..], silence_rms, true)
+                && piece_text.ends_with(char::is_alphabetic) && piece_text.split_whitespace().count() >= 4
+                && alive(&core) && !pause.pending(Instant::now())
+                && core.live_cache.0.lock().unwrap().finish_requested.is_none()
+            {
+                // One shifted decode can confirm a missing period. Never replace words.
+                let mut shifted = vec![0.; PREVIEW_WIN];
+                shifted.extend_from_slice(smart_audio(piece));
+                if let Ok(check) = eng.transcribe(&shifted, &vocab) {
+                    if check.trim().strip_suffix('.') == Some(piece_text.as_str()) {
+                        piece_text.push('.');
+                    }
+                }
             }
             local_off += rel_cut;
             committed_upto += rel_cut;
@@ -6451,12 +6505,7 @@ fn local_finished_text(
     // Only finish complete imperative requests at Stop. Never make a
     // partial preview, a question or a trailing conjunction into a statement.
     if settings.style == crate::storage::Style::Tighten && !ends_sentence(text) {
-        let request = text.strip_prefix("Please ").unwrap_or(text);
-        let request = request.strip_prefix("do not ").unwrap_or(request);
-        if text.starts_with("Please ")
-            && matches!(request.split_once(' '), Some(("send" | "bring" | "check" | "open" | "close" | "save" | "call" | "review", _)))
-            && !matches!(text.split_whitespace().last(), Some("the" | "a" | "an" | "to" | "on" | "in" | "at" | "with" | "from" | "my" | "your" | "for" | "of" | "if" | "until" | "when" | "before" | "after" | "unless" | "because" | "by" | "while" | "as" | "into" | "that" | "which" | "without" | "about" | "once"))
-        {
+        if (text.starts_with("Please ") || text.starts_with("Do not ")) && complete_request(text) {
             let sentence = format!("{text}.");
             if finished_request_or_reference(&sentence, vocab) {
                 return Some(sentence);
@@ -6467,6 +6516,58 @@ fn local_finished_text(
         (settings.style == crate::storage::Style::Tighten
             && finished_request_or_reference(text, vocab)).then(|| text.clone())
     })
+}
+
+fn complete_request(text: &str) -> bool {
+    let request = text.strip_prefix("Please ")
+        .map(|s| s.strip_prefix("do not ").unwrap_or(s))
+        .or_else(|| text.strip_prefix("Do not "));
+    let imperative = if let Some(request) = request {
+        if text.starts_with("Do not ") && (request.split_whitespace().any(may_start_question)
+            || matches!(request.split_whitespace().last(), Some("I" | "you" | "we" | "they" | "he" | "she")))
+        {
+            return false;
+        }
+        matches!(request.split_once(' '), Some(("send" | "bring" | "check" | "open" | "close" | "save" | "call" | "review", _)))
+    } else {
+        text.starts_with("Remember to ")
+    };
+    imperative && !matches!(text.split_whitespace().last(), Some(
+        "the" | "a" | "an" | "to" | "on" | "in" | "at" | "with" | "from" | "my" | "your"
+        | "for" | "of" | "if" | "until" | "when" | "before" | "after" | "unless" | "because"
+        | "by" | "while" | "as" | "into" | "that" | "which" | "without" | "about" | "once"
+    ))
+}
+
+fn may_start_question(word: &str) -> bool {
+    matches!(word, "can" | "could" | "should" | "would" | "will" | "is" | "are" | "does" | "did"
+        | "do" | "have" | "has" | "had" | "was" | "were" | "may" | "might" | "shall"
+        | "what" | "where" | "why" | "how" | "who")
+}
+
+// Only the final period can change in a verified prose tail. Leave ambiguous
+// breaks, corrections and incomplete clauses to the normal cleanup path.
+fn finish_prose_request(tail: &str, vocab: &str) -> Option<String> {
+    let body = tail.strip_suffix('.').unwrap_or(tail);
+    if body.len() >= 160 || !complete_request(body) || body.contains(" make that ") {
+        return None;
+    }
+    let mut seen = Vec::new();
+    let words = body.strip_prefix("Please do not ").unwrap_or(body.split_once(' ')?.1);
+    for word in words.split(' ') {
+        if !word.bytes().all(|b| b.is_ascii_lowercase())
+            || crate::formatting::is_tighten_filler(word)
+            || may_start_question(word)
+            || matches!(word, "sorry" | "wait" | "instead" | "maybe" | "no" | "or" | "but"
+                | "please" | "remember")
+            || (seen.contains(&word) && !matches!(word, "a" | "the"))
+        {
+            return None;
+        }
+        seen.push(word);
+    }
+    let sentence = format!("{body}.");
+    clean_short_text(&sentence, vocab).then_some(sentence)
 }
 
 fn clean_short_text(raw: &str, effective_vocab: &str) -> bool {
@@ -7330,11 +7431,120 @@ fn preclean_chunk_eligible(
     s.cleanup && s.live_preview && !auto_recipe_active && !has_style_prompt_block
 }
 
-// Even an added comma can reverse "No more changes". Only accept
-// the exact corrected text with optional final punctuation on the time.
+// A cached clock edit may finish a sentence but must never rewrite its words
+// or insert a comma (e.g. "No more changes" vs "No, more changes").
 fn clock_keeps_context(source: &str, candidate: &str) -> bool {
-    candidate == source || (source.ends_with(|c: char| c.is_ascii_digit())
-        && candidate.strip_suffix('.') == Some(source))
+    let mut output = candidate.split(' ');
+    let mut words = source.split(' ').peekable();
+    let mut length = 0;
+    let mut ambiguous = false;
+    while let Some(word) = words.next() {
+        // A pause can introduce reported speech or continue a prohibition.
+        let lower = word.trim_end_matches(',').to_ascii_lowercase();
+        ambiguous |= lower.ends_with("n't") || lower.ends_with("n’t") || matches!(lower.as_str(),
+            "no" | "not" | "never" | "unless" | "without" | "say" | "said" | "says" | "tell"
+            | "told" | "ask" | "asked" | "think" | "thought" | "write" | "wrote" | "quote"
+            | "avoid" | "stop" | "telling" | "saying" | "asking" | "writing" | "quoting");
+        length += 1;
+        let Some(next) = output.next() else { return false };
+        if next != word {
+            if next.strip_suffix('.') != Some(word) { return false; }
+            match words.peek() {
+                None if word.ends_with(|c: char| c.is_ascii_digit()) => {}
+                Some(&("Please" | "Bring" | "Keep" | "Remember" | "We" | "Those" | "This" | "The" | "Meet"))
+                    if !ambiguous && length >= 4 && word.ends_with(char::is_alphabetic) => {}
+                _ => return false,
+            }
+        }
+        if ends_sentence(next) { length = 0; ambiguous = false; }
+    }
+    output.next().is_none()
+}
+
+// Copy only model-confirmed periods at recorded breaks. Preserve the source
+// even when the model also suggested capitalization or introductory commas.
+fn verified_group(group: &[CommittedPiece], cleaned: &str) -> Option<String> {
+    let mut model = cleaned.split_whitespace();
+    let mut text = String::new();
+    for piece in group {
+        let mut words = piece.raw.split_whitespace().peekable();
+        while let Some(word) = words.next() {
+            let token = model.next()?;
+            if !text.is_empty() { text.push(' '); }
+            text.push_str(word);
+            if token.strip_suffix('.') == Some(word) && piece.cleaned == PieceClean::Joined
+                && words.peek().is_none()
+            {
+                text.push('.');
+            } else if !word.eq_ignore_ascii_case(token) && token.strip_suffix(',') != Some(word) {
+                return None;
+            }
+        }
+    }
+    model.next().is_none().then_some(text)
+}
+
+// The model must confirm the exact recorded breaks. A period in the middle
+// of a piece, a changed word or a continued prohibition needs full context.
+fn intact_group(group: &[CommittedPiece], verified: &str) -> bool {
+    let raw = group.iter().map(|p| p.raw.trim()).collect::<Vec<_>>().join(" ");
+    let mut remaining = verified;
+    for piece in group {
+        let Some(rest) = remaining.strip_prefix(piece.raw.trim()) else { return false };
+        remaining = if piece.cleaned == PieceClean::Joined {
+            let Some(after) = rest.strip_prefix(". ") else { return false };
+            after
+        } else {
+            rest
+        };
+    }
+    remaining.is_empty() && clock_keeps_context(&raw, verified)
+}
+
+fn prose_keeps_context(source: &str, candidate: &str) -> bool {
+    let body = if source.ends_with('.') { candidate } else { candidate.strip_suffix('.').unwrap_or(candidate) };
+    body == source || (intact_prose(candidate) && clock_keeps_context(source, body))
+}
+
+// Long declarative passages can trigger the thinking-pause guard on ". The".
+// Only consider reusing intact sentences. Never infer a break inside a clause.
+fn intact_prose(text: &str) -> bool {
+    if !text.bytes().all(|b| b.is_ascii_alphabetic() || b" ,.".contains(&b)) {
+        return false;
+    }
+    let mut previous = None;
+    let mut count = 0;
+    for part in text.strip_suffix('.').unwrap_or(text).split(". ") {
+        let mut words = part.split(' ');
+        let Some(first) = words.next() else { return false };
+        if !first.starts_with(char::is_uppercase) || part.contains('.') || part.ends_with(',')
+            || part.split_whitespace().count() < 6
+            || matches!(part.rsplit(' ').next(), Some("the" | "a" | "an" | "and" | "or" | "but"
+                | "with" | "to" | "from" | "of" | "at" | "for" | "about" | "if" | "that" | "my" | "your"))
+        {
+            return false;
+        }
+        if previous.is_some_and(|left: &str| crate::formatting::has_possible_period_pause(&format!("{left}. {part}"))) {
+            match first {
+                "The" if words.any(|word| matches!(word, "is" | "are" | "was" | "were"
+                    | "has" | "have" | "had" | "will" | "can" | "should" | "must" | "needs"
+                    | "starts" | "ends" | "belongs" | "requires" | "includes" | "calls")) => {}
+                "Before" | "After" | "If" | "When" if part.contains(", ") => {}
+                "On" if words.next().is_some_and(|w| w.starts_with(char::is_uppercase)) => {}
+                _ => return false,
+            }
+        }
+        previous = Some(part);
+        count += 1;
+    }
+    count >= 4
+}
+
+fn prose_eligible(s: &Settings, tone: crate::app_tone::TonePreset, dict_count: u32,
+    vocab: &str, text: &str) -> bool {
+    tone == crate::app_tone::TonePreset::Default && dict_count == 0
+        && s.style == crate::storage::Style::Tighten && s.snippets.is_empty()
+        && !vocab_could_match_raw(vocab, text) && intact_prose(text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7346,6 +7556,7 @@ fn should_wait_for_preclean(
     raw: &str,
     auto_recipe_active: bool,
     has_style_prompt_block: bool,
+    allow_prose: bool,
 ) -> bool {
     !prepared_check.discarded
         && s.cleanup
@@ -7355,7 +7566,8 @@ fn should_wait_for_preclean(
         && prepared_check.local_list.is_none()
         && !has_cross_chunk_command(raw)
         && (prepared_check.only_clock_correction
-            || !crate::formatting::has_possible_period_pause(&prepared_check.corrected))
+            || !crate::formatting::has_possible_period_pause(&prepared_check.corrected)
+            || (allow_prose && committed_count >= 4 && !prepared_check.locally_edited))
         && !auto_recipe_active
         && !has_style_prompt_block
 }
@@ -7574,7 +7786,12 @@ fn run_dictation_pipeline_full(
                             && prepared.is_safe_output_for_style(text, settings.style,
                                 &matched_snippet_triggers(prepared.model_input(), &settings.snippets))
                     } else {
-                        !needs_context && !prepared.self_corrected
+                        !prepared.self_corrected && (!needs_context || (
+                            !prepared.locally_edited && prose_eligible(settings, policy.effective_tone, dict_count,
+                                &effective_vocab, &prepared.corrected)
+                            && prose_keeps_context(&prepared.corrected, text)
+                            && prepared.is_safe_output_for_style(text, settings.style, &[])
+                        ))
                     }
             })
         {
@@ -8132,7 +8349,7 @@ impl SmartPause {
     // Only reschedule a normal preview. The actual cut must still pass
     // find_live_cut on the full, uncommitted audio before anything is saved.
     fn commit_due(&mut self, len: usize, edge: &[f32], threshold: f32) -> bool {
-        let window = TRAILING_SILENCE_WIN * PREVIEW_WIN;
+        let window = SMART_PAUSE;
         let quiet = edge.len() == window && !tail_has_speech(edge, threshold, true);
         let ready = quiet && len >= speech::SAMPLE_RATE + window;
         let due = ready && !self.checked_pause;
@@ -8420,13 +8637,36 @@ fn assemble_precleaned_with_exclusions(
         || (prepared.self_corrected && !prepared.only_clock_correction)
         || prepared.local_list.is_some()
         || has_cross_chunk_command(raw)
-        || committed.iter().any(|p| !matches!(p.cleaned, PieceClean::Done(_, _)))
     {
         return None;
     }
     // A correction can replace words in an already committed piece.
     // Keep only complete, byte-identical source spans before that edit.
     // Validate the recombined text against the full corrected utterance below.
+    let default_style = tone == crate::app_tone::TonePreset::Default
+        && settings.snippets.is_empty() && !vocab_could_match_raw(vocab, raw);
+    let default_clock = prepared.only_clock_correction && default_style;
+    let prose = !prepared.locally_edited && committed.len() >= 4
+        && prose_eligible(settings, tone, 0, vocab, raw)
+        && crate::formatting::has_possible_period_pause(raw);
+    // A stop can arrive before the last fragment has a partner. Validate that
+    // single seam with the live tail instead of sending the whole passage.
+    let pair = committed.last().filter(|last| prose && last.cleaned == PieceClean::Skipped
+        && !tail_raw.is_empty() && last.raw.ends_with(char::is_alphabetic)
+        && !last.raw.contains('.') && last.raw.len() + tail_raw.len() <= 320)
+        .map(|last| (format!("{} {tail_raw}", last.raw), format!("{}. {tail_raw}", last.raw)));
+    let (committed, tail_raw) = match &pair {
+        Some((joined, expected)) if clock_keeps_context(joined, expected) =>
+            (&committed[..committed.len() - 1], joined.as_str()),
+        Some(_) => return None,
+        None => (committed, tail_raw),
+    };
+    if prose && committed.iter().any(|p| p.raw.contains(". ")
+        || (!p.raw.ends_with('.') && p.cleaned != PieceClean::Joined)) {
+        return None;
+    }
+    let reusable_raw = |piece: &CommittedPiece| (default_clock || prose) && piece.cleaned == PieceClean::Skipped
+        && clean_short_text(&piece.raw, vocab);
     let (committed, tail_raw) = if prepared.only_clock_correction {
         let mut rest = prepared.corrected.as_str();
         let mut keep = None;
@@ -8435,6 +8675,8 @@ fn assemble_precleaned_with_exclusions(
                 break;
             };
             rest = after;
+            if piece.cleaned == PieceClean::Joined { continue; }
+            if !matches!(piece.cleaned, PieceClean::Done(_, _)) && !reusable_raw(piece) { break; }
             if ends_sentence(piece.raw.trim()) && !rest.is_empty() {
                 keep = Some((&committed[..=i], rest));
             }
@@ -8443,9 +8685,18 @@ fn assemble_precleaned_with_exclusions(
     } else {
         (committed, tail_raw)
     };
+    if committed.last()?.cleaned == PieceClean::Joined { return None; }
     let mut parts: Vec<String> = Vec::with_capacity(committed.len());
     let mut note = String::new();
-    for piece in committed {
+    let mut start = 0;
+    for (i, piece) in committed.iter().enumerate() {
+        if piece.cleaned == PieceClean::Joined { continue; }
+        let group = &committed[start..=i];
+        start = i + 1;
+        if group.len() == 1 && reusable_raw(piece) {
+            parts.push(piece.raw.clone());
+            continue;
+        }
         let PieceClean::Done(cleaned, piece_note) = &piece.cleaned else {
             return None;
         };
@@ -8455,13 +8706,37 @@ fn assemble_precleaned_with_exclusions(
         if note.is_empty() && !piece_note.is_empty() {
             note = piece_note.clone();
         }
-        if cleaned.is_empty() {
+        if (default_clock || prose) && !cleaned.is_empty() {
+            let verified = verified_group(group, cleaned)?;
+            if prose && group.len() > 1 && !intact_group(group, &verified) {
+                return None;
+            }
+            parts.push(verified);
+        } else if cleaned.is_empty() {
             parts.push(piece.raw.clone());
         } else {
             parts.push(cleaned.clone());
         }
     }
-    let tail_part = if tail_raw.is_empty() {
+    let local_tail = if prose && pair.is_none()
+        && raw.strip_suffix(tail_raw).is_some_and(|prefix| prefix.ends_with(". "))
+    {
+        finish_prose_request(tail_raw, vocab)
+    } else if default_clock {
+        let prefix = prepared.corrected.strip_suffix(tail_raw)?;
+        let original = raw.strip_prefix(prefix)?;
+        let tail = crate::formatting::prepare_dictation_for_delivery(original, vocab, exclusions, true);
+        if tail.only_clock_correction && tail.corrected == tail_raw {
+            local_finished_text(settings, &tail, tone, vocab)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let tail_part = if let Some(text) = local_tail {
+        text
+    } else if tail_raw.is_empty() {
         String::new()
     } else {
         let (tail_cleaned, tail_note) = match clean_transcript_outcome_with_exclusions(
@@ -8475,6 +8750,12 @@ fn assemble_precleaned_with_exclusions(
                 TranscriptResult::Discarded => return None,
                 TranscriptResult::Deliver { cleaned, note } => (cleaned, note),
             };
+        if prepared.only_clock_correction && !tail_cleaned.is_empty() && tail_cleaned != tail_raw
+            && !(tail_raw.ends_with(|c: char| c.is_ascii_digit())
+                && tail_cleaned.strip_suffix('.') == Some(tail_raw))
+        {
+            return None;
+        }
         if tail_cleaned.contains('\n') {
             return None;
         }
@@ -8487,8 +8768,15 @@ fn assemble_precleaned_with_exclusions(
             tail_cleaned
         }
     };
+    if prose {
+        let expected = pair.as_ref().map_or(tail_raw, |(_, expected)| expected.as_str());
+        if tail_part != expected && (expected.ends_with('.') || tail_part.strip_suffix('.') != Some(expected)) {
+            return None;
+        }
+    }
     let combined = join_non_empty(&parts, &tail_part);
-    if combined == raw && !prepared.only_clock_correction {
+    // The context guard needs the verified text even when cleanup made no edits.
+    if combined == raw && !prepared.only_clock_correction && !(prose && raw.ends_with('.')) {
         return Some((String::new(), note));
     }
     let preserved_triggers = matched_snippet_triggers(prepared.model_input(), &settings.snippets);
@@ -9507,6 +9795,8 @@ fn process_dictation_into_delivery(
         &raw_after_dict,
         auto_recipe_active,
         policy.style_prompt_block.is_some(),
+        transcript.committed_count >= 4 && prose_eligible(&s, policy.effective_tone, dict_count,
+            &effective_vocab, &raw_after_dict),
     ) && (dict_count > 0
         || local_finished_text(&s, &prepared_check, policy.effective_tone, &effective_vocab).is_none())
     {
@@ -10680,6 +10970,233 @@ mod offline_flow {
     }
 
     #[test]
+    fn incremental_prose_keeps_verified_unchanged_output_with_or_without_tail() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "Please keep the red office door closed.",
+            "The evening team will arrive before dark.",
+            "The boxes will stay in the hallway.",
+            "We can collect them in the morning.",
+            "We should keep the entrance clear until then.",
+        ];
+        let raw = parts.join(" ");
+        let pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i+1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        for (prefix, tail) in [(&pieces[..4], parts[4]), (&pieces[..], "")] {
+            let pre = assemble_precleaned(&s, &raw, prefix, tail, |t| Ok(t.into())).unwrap();
+            let result = run_dictation_pipeline(
+                &s, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, Some(pre),
+                |_, _, _| panic!("already clean passage submitted again"), |_, _, _| panic!("unexpected transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, .. } = result else { panic!("discarded") };
+            assert!(cleaned.is_empty() || cleaned == raw);
+        }
+    }
+
+    #[test]
+    fn incremental_prose_checks_only_the_unfinished_pair_at_stop() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "The team will meet in the morning.",
+            "The movers will collect the boxes tomorrow.",
+            "We can share a ride to work.",
+            "I will send the updated map tomorrow morning",
+        ];
+        let tail = "Please call me before you leave the office";
+        let raw = format!("{} {tail}", parts.join(" "));
+        let mut pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i+1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        pieces[3].cleaned = PieceClean::Skipped;
+        let clean = |replacement: &str| assemble_precleaned(&s, &raw, &pieces, tail, |t| {
+            assert_eq!(t, format!("{} {tail}", parts[3]));
+            Ok(format!("{}. {}.", parts[3], tail.replace("before", replacement)))
+        });
+        assert_eq!(clean("before").unwrap().0, format!("{}.", raw.replace("morning Please", "morning. Please")));
+        assert!(clean("after").is_none());
+    }
+
+    #[test]
+    fn incremental_prose_reuses_a_confirmed_break_without_rewriting_the_passage() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "Our office is moving across town next month.",
+            "The movers will collect all the boxes tomorrow.",
+            "I will send the updated map tomorrow morning",
+            "Please call me before you leave the office.",
+            "We can move the remaining boxes together.",
+        ];
+        let raw = parts.join(" ");
+        let expected = raw.replace("morning Please", "morning. Please");
+        let mut pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i+1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        pieces[2].cleaned = PieceClean::Joined;
+        pieces[3].cleaned = PieceClean::Done(format!("{}. {}", parts[2], parts[3]), String::new());
+        let pre = assemble_precleaned(&s, &raw, &pieces, "", |_| panic!("no tail")).unwrap();
+        assert_eq!(pre.0, expected);
+        let result = run_dictation_pipeline(
+            &s, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+            &[], None, None, None, None, Some(pre),
+            |_, _, _| panic!("rewrote verified prose"), |_, _, _| panic!("unexpected transform"),
+        );
+        assert!(matches!(result, PipelineOutcome::Deliver { cleaned, .. } if cleaned == expected));
+        for bad in ["I will send the updated map. Tomorrow morning Please call me before you leave the office.",
+            "I will send the updated map tomorrow morning. Please call me after you leave the office."] {
+            pieces[3].cleaned = PieceClean::Done(bad.into(), String::new());
+            assert!(assemble_precleaned(&s, &raw, &pieces, "", |_| panic!()).is_none());
+        }
+    }
+
+    #[test]
+    fn incremental_prose_finishes_clear_last_requests_without_another_model_call() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "Please keep the red office door closed.",
+            "The evening team will arrive before dark.",
+            "The boxes will stay in the hallway.",
+            "We can collect them in the morning.",
+        ];
+        let pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i + 1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        for tail in [
+            "Remember to reserve the room near the library and tell the team about the new location",
+            "Please do not open the gate until the driver arrives",
+            "Remember to take the keys with you.",
+        ] {
+            let raw = format!("{} {tail}", parts.join(" "));
+            let pre = assemble_precleaned(&s, &raw, &pieces, tail, |_| panic!("redundant tail call")).unwrap();
+            let result = run_dictation_pipeline(
+                &s, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+                &[], None, None, None, None, Some(pre),
+                |_, _, _| panic!("rewrote the full passage"), |_, _, _| panic!("unexpected transform"),
+            );
+            let PipelineOutcome::Deliver { cleaned, note, .. } = result else { panic!("discarded") };
+            assert!(note.is_empty());
+            assert_eq!(if cleaned.is_empty() { &raw } else { &cleaned }, &format!("{}.", raw.trim_end_matches('.')));
+        }
+        for tail in [
+            "Remember to check with the driver before",
+            "Remember to check the gate Can we leave",
+            "Remember to check the gate can we leave",
+            "Please send the send the letter.",
+            "Remember to bring the chairs bring the chairs tomorrow.",
+            "Remember to close the outside gate and",
+            "Remember to check the gates and please call if",
+            "Remember to check the gate should we leave",
+            "Remember to check the gate do we have time",
+            "Remember to call the driver make that the supervisor",
+            "Please bring your notes have you seen them",
+            "Please send the final report if",
+            "Remember to bring the the keys tomorrow",
+            "Can we leave the boxes here overnight",
+        ] {
+            let raw = format!("{} {tail}", parts.join(" "));
+            let mut consulted = false;
+            let result = assemble_precleaned(&s, &raw, &pieces, tail, |t| {
+                consulted = true;
+                Ok(t.into())
+            });
+            assert!(consulted || result.is_none(), "guessed punctuation for {tail}");
+        }
+    }
+
+    #[test]
+    fn incremental_prose_requires_intact_sentences_and_a_verified_tail() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let parts = [
+            "Please keep the red office door closed.",
+            "The evening team will arrive before dark.",
+            "The boxes will stay in the hallway.",
+            "We can collect them in the morning.",
+        ];
+        let pieces: Vec<_> = parts.iter().enumerate().map(|(i, &raw)| CommittedPiece {
+            sample_end: i+1, raw: raw.into(), cleaned: PieceClean::Done(raw.into(), String::new()),
+        }).collect();
+        let tail = "Please remember to close the outside gate";
+        let raw = format!("{} {tail}", parts.join(" "));
+        let prep = crate::formatting::prepare_dictation_for_delivery(&raw, "", &[], true);
+        assert!(should_wait_for_preclean(&s, &prep, true, pieces.len(), &raw, false, false,
+            prose_eligible(&s, crate::app_tone::TonePreset::Default, 0, "", &raw)));
+        assert!(!prose_eligible(&s, crate::app_tone::TonePreset::Default, 1, "", &raw));
+        assert!(!intact_prose(&raw.replace(parts[0], "Please make sure you bring along.")
+            .replace(parts[1], "The blue folder from my desk.")));
+        for bad in ["With the boxes at the front door.", "The other gate?", "Before the team arrives at the station."] {
+            assert!(!intact_prose(&raw.replace(parts[2], bad)));
+        }
+        let pre = assemble_precleaned(&s, &raw, &pieces, tail, |t| Ok(format!("{t}."))).unwrap();
+        let result = run_dictation_pipeline(
+            &s, &raw, crate::app_tone::TonePreset::Default, None, None, false,
+            &[], None, None, None, None, Some(pre),
+            |_, _, _| panic!("rewrote verified prose"), |_, _, _| panic!("unexpected transform"),
+        );
+        assert!(matches!(result, PipelineOutcome::Deliver { cleaned, .. } if cleaned == format!("{raw}.")));
+    }
+
+    #[test]
+    fn incremental_clock_preserves_words_and_verified_sentence_breaks() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let first = "The forecast looks good.";
+        let second = "Last week we checked the gate";
+        let third = "Please keep it closed.";
+        let tail = "Meet at 3:30. Actually, make that 415.";
+        let raw = format!("{first} {second} {third} {tail}");
+        let mut pieces = [
+            CommittedPiece { raw: first.into(), cleaned: PieceClean::Skipped, sample_end: 1 },
+            CommittedPiece { raw: second.into(), cleaned: PieceClean::Joined, sample_end: 2 },
+            CommittedPiece { raw: third.into(), sample_end: 3,
+                cleaned: PieceClean::Done("Last week, we checked the gate. Please keep it closed.".into(), String::new()) },
+        ];
+        let assemble = |pieces: &[CommittedPiece]| assemble_precleaned(&s, &raw, pieces, tail, |_| panic!("finished clock needs no model"));
+        let (text, _) = assemble(&pieces).unwrap();
+        assert_eq!(text, "The forecast looks good. Last week we checked the gate. Please keep it closed. Meet at 4:15.");
+        assert!(clock_keeps_context(&text.replace("gate.", "gate"), &text));
+        assert!(!clock_keeps_context("We should avoid telling the staff Please bring all the boxes home tomorrow.",
+            "We should avoid telling the staff. Please bring all the boxes home tomorrow."));
+        assert!(!clock_keeps_context("Never say Please stop", "Never say. Please stop"));
+        assert!(!clock_keeps_context("Do not tell them We approve the transfer. Meet at 4:15.",
+            "Do not tell them. We approve the transfer. Meet at 4:15."));
+        pieces[2].cleaned = PieceClean::Done("Last week we checked the gate. Please open it.".into(), String::new());
+        assert!(assemble(&pieces).is_none());
+    }
+
+    #[test]
+    fn incremental_join_never_reuses_a_partial_group() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let sentence = "Please keep the gate closed.";
+        let pieces = [
+            CommittedPiece { raw: "Please".into(), cleaned: PieceClean::Joined, sample_end: 1 },
+            CommittedPiece { raw: "keep the".into(), cleaned: PieceClean::Joined, sample_end: 2 },
+            CommittedPiece { raw: "gate closed.".into(),
+                cleaned: PieceClean::Done(sentence.into(), String::new()), sample_end: 3 },
+        ];
+        let tail = "Meet at 3:30. Actually, make that 415.";
+        let raw = format!("{sentence} {tail}");
+        assert!(assemble_precleaned(&s, &raw, &pieces[..2], tail, |_| panic!()).is_none());
+        let (text, _) = assemble_precleaned(&s, &raw, &pieces, tail, |t| Ok(t.into())).unwrap();
+        assert_eq!(text, "Please keep the gate closed. Meet at 4:15.");
+    }
+
+    #[test]
+    fn incremental_clock_reuses_only_finished_prefix() {
+        let s = Settings { cleanup: true, ..Settings::default() };
+        let first = "Please keep the gate closed.";
+        let raw = format!("{first} The meeting starts at 3:30. Actually, make that 415.");
+        let pieces = [
+            CommittedPiece { raw: first.into(), cleaned: PieceClean::Done(first.into(), String::new()), sample_end: 1 },
+            CommittedPiece { raw: "The meeting starts at 3:30.".into(), cleaned: PieceClean::Skipped, sample_end: 2 },
+        ];
+        let result = assemble_precleaned(&s, &raw, &pieces, "Actually, make that 415.", |tail| {
+            assert_eq!(tail, "The meeting starts at 4:15.");
+            Ok(tail.into())
+        }).unwrap();
+        assert_eq!(result.0, "Please keep the gate closed. The meeting starts at 4:15.");
+    }
+
+    #[test]
     fn finish_clock_can_reuse_a_complete_sentence_before_the_meeting() {
         assert!(!clock_keeps_context("No more changes. Meet at 4:15.", "No, more changes. Meet at 4:15."));
         assert!(clock_keeps_context("Meet at 4:15", "Meet at 4:15."));
@@ -10687,7 +11204,7 @@ mod offline_flow {
         let raw = "Please keep the gate closed. The meeting starts at 3:30. Actually, make that 415.";
         let prep = crate::formatting::prepare_dictation_for_delivery(raw, "", &[], true);
         assert!(crate::formatting::has_possible_period_pause(&prep.corrected));
-        assert!(should_wait_for_preclean(&s, &prep, true, 2, raw, false, false));
+        assert!(should_wait_for_preclean(&s, &prep, true, 2, raw, false, false, false));
         for (text, may_reuse) in [
             ("Please keep the gate closed. The meeting starts at 4:15.", true),
             ("Please keep the gate closed. The meeting starts at 415.", false),
@@ -10759,6 +11276,35 @@ mod offline_flow {
     }
 
     #[test]
+    fn smart_cut_commits_a_short_word_after_enough_silence() {
+        let sr = speech::SAMPLE_RATE;
+        let mut audio = vec![0.; 3*sr];
+        let cut = |data: &[f32]| find_live_cut(data, 0.004, MAX_LIVE_CHUNK, MAX_LIVE_SEARCH_MIN, true);
+        assert_eq!(cut(&audio), None);
+        audio[..sr/2].fill(0.12);
+        assert_eq!(cut(&audio), Some(sr + SMART_PAUSE));
+        assert_eq!(cut(&audio[..sr + SMART_PAUSE]), cut(&audio));
+    }
+
+    #[test]
+    fn smart_cut_is_independent_of_worker_timing() {
+        let sr = speech::SAMPLE_RATE;
+        let mut audio = vec![0.12; 11 * sr];
+        audio[3*sr..4*sr].fill(0.);
+        audio[8*sr..9*sr].fill(0.);
+        let cut = |n| find_live_cut(&audio[..n], 0.004, MAX_LIVE_CHUNK, MAX_LIVE_SEARCH_MIN, true);
+        let first = cut(4 * sr).unwrap();
+        assert!(first > 3*sr && first < 4*sr);
+        for n in (4*sr..audio.len()).step_by(317) {
+            assert_eq!(cut(n), Some(first), "poll at {n}");
+        }
+        // A shorter hesitation inside a clause must not win over the sentence break.
+        audio[3*sr..4*sr].fill(0.12);
+        audio[3*sr..3*sr+8320].fill(0.);
+        assert!(find_live_cut(&audio, 0.004, MAX_LIVE_CHUNK, MAX_LIVE_SEARCH_MIN, true).unwrap() > 8*sr);
+    }
+
+    #[test]
     fn smart_cut_preserves_a_soft_syllable_inside_an_apparent_pause() {
         let mut samples = vec![0.12; 80000];
         samples[48000..51200].fill(0.);
@@ -10766,7 +11312,11 @@ mod offline_flow {
         let cut = |s: &[f32]| find_live_cut(s, 0.004, 288000, 240000, true);
         assert_eq!(cut(&samples), None);
         samples[49440..49600].fill(0.);
-        assert!(cut(&samples).is_some());
+        let first = cut(&samples).unwrap();
+        // A short interior gap needs resumed speech and lookahead. Once confirmed,
+        // it remains the same cut even if the next poll sees another pause.
+        samples.extend(vec![0.; SMART_PAUSE]);
+        assert_eq!(cut(&samples), Some(first));
     }
 
     #[test]
@@ -10790,7 +11340,7 @@ mod offline_flow {
     #[test]
     fn smart_preview_commits_a_full_pause_between_regular_updates() {
         let sr = speech::SAMPLE_RATE;
-        let quiet = vec![0.0; TRAILING_SILENCE_WIN * PREVIEW_WIN];
+        let quiet = vec![0.0; SMART_PAUSE];
         let mut pause = SmartPause::default();
         assert!(!pause.commit_due(sr, &quiet, SILENCE_RMS));
         assert!(!pause.commit_due(3*sr, &quiet[1..], SILENCE_RMS));
@@ -11740,6 +12290,8 @@ mod offline_flow {
         for raw in [
             "Please do not send the twelve blue tickets",
             "Please bring the spare keys",
+            "Do not send anyone the report until I say yes",
+            "Do not open the gate before Friday",
             "Please change the delivery date from Monday to next Thursday.",
             "Do not send anyone the report until I say yes.",
         ] {
@@ -11826,6 +12378,10 @@ mod offline_flow {
             "What time should we meet at three thirty, make that 415",
             "Please send the report before", "Please bring the keys unless",
             "Please check the ticket because", "Please send it by",
+            "Do not send the letter until", "Do not open the gate instead close it",
+            "Do not send the report is that clear", "Do not open the gate until I",
+            "Do not close the window before they", "Do not close the window is it open",
+            "Do not call the team can you check", "Do not send the invoice actually wait",
             "Can you do it and can you send it?", "Please open the", "Please send me a new line.",
             "Can someone check the file? Wait, I have the answer.", "Please use the word comma.",
             "The ticket is AZ-74291, sorry, AZ-74219.", "Order AB-1234. wait until Monday.",
@@ -16081,9 +16637,9 @@ mod tests {
         // 4. `should_wait_for_preclean` returns false when auto_recipe or style_prompt_block is active
         //    (preventing wasted up-to-15s waits and discarded tail LLM calls).
         let prep = crate::formatting::prepare_dictation("Hello world.", "");
-        assert!(should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, false));
-        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", true, false));
-        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, true));
+        assert!(should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, false, false));
+        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", true, false, false));
+        assert!(!should_wait_for_preclean(&settings, &prep, true, 1, "Hello world.", false, true, false));
 
         // 5. `is_already_clean_short` honors dictionary-merged `effective_vocab`.
         let dict_entries = vec![DictionaryEntry {
@@ -16749,7 +17305,7 @@ mod tests {
             crate::style_profile::StyleLevel::Formal;
 
         let prep = crate::formatting::prepare_dictation("Hello world.", "");
-        assert!(!should_wait_for_preclean(&s_plain, &prep, true, 1, "Hello world.", false, false));
+        assert!(!should_wait_for_preclean(&s_plain, &prep, true, 1, "Hello world.", false, false, false));
 
         let dict = vec![crate::dictionary::DictionaryEntry {
             id: 1,
