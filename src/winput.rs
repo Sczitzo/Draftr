@@ -2854,7 +2854,10 @@ mod imp {
     }
 
     #[allow(unused_imports)]
-    pub(crate) use super::clipboard_paste::is_autolearn_denylisted_exe;
+    pub(crate) use super::clipboard_paste::{
+        autolearn_observer_gen_is_current, current_autolearn_observer_gen,
+        invalidate_autolearn_observers, is_autolearn_denylisted_exe,
+    };
     #[allow(unused_imports)]
     pub use super::clipboard_paste::spawn_post_paste_edit_observer;
 
@@ -3435,13 +3438,25 @@ mod imp {
         None
     }
     #[allow(dead_code)]
+    pub(crate) fn invalidate_autolearn_observers() -> u64 {
+        0
+    }
+    #[allow(dead_code)]
+    pub(crate) fn current_autolearn_observer_gen() -> u64 {
+        0
+    }
+    #[allow(dead_code)]
+    pub(crate) fn autolearn_observer_gen_is_current(_gen: u64) -> bool {
+        true
+    }
+    #[allow(dead_code)]
     pub fn spawn_post_paste_edit_observer<F>(
         _target: Target,
         _pasted_text: String,
         _existing_entries: Vec<crate::dictionary::DictionaryEntry>,
         _on_candidates: F,
     ) where
-        F: FnOnce(Vec<(String, String)>) + Send + 'static,
+        F: FnOnce(u64, Vec<(String, String)>) + Send + 'static,
     {
     }
 }
@@ -3572,13 +3587,25 @@ mod imp {
         None
     }
     #[allow(dead_code)]
+    pub(crate) fn invalidate_autolearn_observers() -> u64 {
+        0
+    }
+    #[allow(dead_code)]
+    pub(crate) fn current_autolearn_observer_gen() -> u64 {
+        0
+    }
+    #[allow(dead_code)]
+    pub(crate) fn autolearn_observer_gen_is_current(_gen: u64) -> bool {
+        true
+    }
+    #[allow(dead_code)]
     pub fn spawn_post_paste_edit_observer<F>(
         _target: Target,
         _pasted_text: String,
         _existing_entries: Vec<crate::dictionary::DictionaryEntry>,
         _on_candidates: F,
     ) where
-        F: FnOnce(Vec<(String, String)>) + Send + 'static,
+        F: FnOnce(u64, Vec<(String, String)>) + Send + 'static,
     {
     }
 }

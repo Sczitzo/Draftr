@@ -17,6 +17,8 @@ struct Item {
     cue: String,
     text: String,
     alone: bool,
+    pilot: bool,
+    aliases: Vec<String>,
     words: Vec<String>,
 }
 fn catalog() -> &'static [Item] {
@@ -33,6 +35,12 @@ fn normalized(t: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+fn fold_punct(t: &str) -> String {
+    t.chars()
+        .filter(|c| !matches!(c, '-' | '‐' | '‑' | '\'' | '’' | '_'))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 fn installed<'a>(s: &'a [Snippet], id: &str) -> Option<&'a Snippet> {
     s.iter().find(|x| x.preset_id == id)
@@ -315,6 +323,7 @@ fn validate(v: &Snippet, s: &[Snippet], d: &DictionaryStore) -> Result<(), Strin
 
 #[derive(Clone, Debug, PartialEq)]
 enum Choice {
+    Starter(String),
     Snippet(String),
     Pack(String),
     Word(String),
@@ -323,13 +332,14 @@ enum Choice {
 impl Choice {
     fn title(&self) -> &str {
         match self {
-            Self::Snippet(s) | Self::Pack(s) => &item(s).unwrap().name,
+            Self::Starter(s) | Self::Snippet(s) | Self::Pack(s) => &item(s).unwrap().name,
             Self::Word(t) => t,
             Self::Paste => "Paste a list",
         }
     }
     fn section(&self) -> &str {
         match self {
+            Self::Starter(_) => "Recommended starters",
             Self::Snippet(s) => &item(s).unwrap().group,
             Self::Pack(_) => "Collections",
             Self::Word(_) => "Words",
@@ -338,11 +348,26 @@ impl Choice {
     }
 }
 fn results(dict: bool, q: &str) -> Vec<Choice> {
-    let q = normalized(q);
-    let hits = |s: &str| q.split_whitespace().all(|k| s.to_lowercase().contains(k));
+    let q_norm = normalized(q);
+    let q_tokens: Vec<(String, String)> = q_norm
+        .split_whitespace()
+        .map(|k| (k.to_owned(), fold_punct(k)))
+        .collect();
+    let hits = |s: &str| {
+        if q_tokens.is_empty() {
+            return true;
+        }
+        let low = s.to_lowercase();
+        let folded = fold_punct(s);
+        q_tokens
+            .iter()
+            .all(|(k, kf)| low.contains(k.as_str()) || (!kf.is_empty() && folded.contains(kf.as_str())))
+    };
     let mut list = vec![];
     if dict {
-        if !q.is_empty() {
+        if q_norm.is_empty() {
+            list.push(Choice::Paste);
+        } else {
             for it in catalog() {
                 for w in &it.words {
                     if hits(w) {
@@ -350,20 +375,38 @@ fn results(dict: bool, q: &str) -> Vec<Choice> {
                     }
                 }
             }
-            list.sort_by_key(|w| normalized(w.title()) != q);
+            let q_fold = fold_punct(&q_norm);
+            list.sort_by_key(|w| {
+                let exact = normalized(w.title()) == q_norm || fold_punct(w.title()) == q_fold;
+                !exact
+            });
         }
         for it in catalog().iter().filter(|i| !i.words.is_empty()) {
-            if hits(&it.name) || it.words.iter().any(|w| hits(w)) {
+            let alias_str = it.aliases.join(" ");
+            if hits(&format!("{} {}", it.name, alias_str)) || it.words.iter().any(|w| hits(w)) {
                 list.push(Choice::Pack(it.id.clone()))
             }
         }
-        if !q.is_empty() && hits("paste a list") {
+        if !q_norm.is_empty() && hits("paste a list import names") {
             list.push(Choice::Paste)
         }
+    } else if q_norm.is_empty() {
+        for it in catalog().iter().filter(|i| i.words.is_empty() && i.pilot) {
+            list.push(Choice::Starter(it.id.clone()));
+        }
+        for group in ["Replies", "Personal", "Chat prompts"] {
+            for it in catalog()
+                .iter()
+                .filter(|i| i.group == group && !i.pilot)
+            {
+                list.push(Choice::Snippet(it.id.clone()));
+            }
+        }
     } else {
-        for group in ["Replies", "Personal", "AI prompts"] {
+        for group in ["Replies", "Personal", "Chat prompts"] {
             for it in catalog().iter().filter(|i| i.group == group) {
-                if hits(&format!("{} {} {} {}", group, it.name, it.cue, it.text)) {
+                let alias_str = it.aliases.join(" ");
+                if hits(&format!("{} {} {} {} {}", group, it.name, it.cue, it.text, alias_str)) {
                     list.push(Choice::Snippet(it.id.clone()))
                 }
             }
@@ -488,6 +531,7 @@ impl Picker {
         } else {
             0
         };
+        let activate_enter = press(Key::Enter);
         let mut changed = false;
         ui.horizontal(|ui| {
             let trailing = if self.dict { 110. } else { 68. };
@@ -563,16 +607,28 @@ impl Picker {
                         label(ui, group)
                     }
                     let (status, added) = match row {
-                        Choice::Snippet(k) if installed(&v.settings.snippets, k).is_some() => {
+                        Choice::Starter(k) | Choice::Snippet(k)
+                            if installed(&v.settings.snippets, k).is_some() =>
+                        {
                             ("Added".into(), true)
                         }
-                        Choice::Snippet(k) if item(k).unwrap().text.is_empty() => {
+                        Choice::Starter(k) | Choice::Snippet(k)
+                            if item(k).unwrap().text.is_empty() =>
+                        {
                             ("Set up".into(), false)
                         }
-                        Choice::Pack(k) => (
-                            format!("Review {}", count(item(k).unwrap().words.len())),
-                            false,
-                        ),
+                        Choice::Pack(k) => {
+                            let words = &item(k).unwrap().words;
+                            let installed_n =
+                                words.iter().filter(|w| exists(v.dictionary, w)).count();
+                            if installed_n == words.len() && !words.is_empty() {
+                                ("Added".into(), true)
+                            } else if installed_n > 0 {
+                                (format!("{installed_n}/{} added", words.len()), false)
+                            } else {
+                                (format!("Review {}", count(words.len())), false)
+                            }
+                        }
                         Choice::Word(w) if exists(v.dictionary, w) => ("Added".into(), true),
                         _ => (String::new(), false),
                     };
@@ -644,13 +700,16 @@ impl Picker {
         let mut title = String::new();
         ScrollArea::vertical().id_salt(("preset-info",self.dict,self.idx)).max_height((height-list_h-85.).max(70.)).auto_shrink([false,false]).show(ui,|ui|{
             match current{
-                Choice::Snippet(k)=>{
+                Choice::Starter(k) | Choice::Snippet(k)=>{
                     let def=item(k).unwrap();
                     let old=installed(&v.settings.snippets,k).cloned();
                     let val=old.clone().unwrap_or_else(||draft(def));
                     ui.horizontal_wrapped(|ui|{label(ui,"Say");ui.label(&val.trigger);});
                     if val.expansion.is_empty(){info(ui,p,"Set up your own details before adding this snippet.")}
                     else{label(ui,"Inserts");ui.label(&val.expansion);}
+                    if def.group == "Chat prompts" {
+                        info(ui, p, "Inserts prompt text into your target app — does not run Draftr AI.");
+                    }
                     info(ui,p,if val.standalone_only{"Spoken on its own"}else{"Also works inside a sentence"});
                     let editor=Editor::Snippet(val.clone(),old.clone());
                     if old.is_some(){title="Edit snippet".into();open=Some(editor)}
@@ -661,13 +720,13 @@ impl Picker {
                 Choice::Word(t)=>{
                     label(ui,t);
                     if allowed_words(v,std::iter::once(t.as_str())).is_empty(){info(ui,p,"Already in use. You can edit the original in your saved list.");title="Added".into()}
-                    else{info(ui,p,"Only this spelling will be added. Recognition depends on the speech model.");title=short(t);
+                    else{info(ui,p,"Guides spelling cleanup; Whisper biases speech up to 500 chars (shared with Cloud Prompt Lab when enabled).");title=short(t);
                     edit=Some(Editor::Word(t.clone()));cmd=Some(Change::Words{pack:String::new(),terms:vec![t.clone()]})}
                 }
                 Choice::Pack(k)=>{
                     let def=item(k).unwrap();
                     label(ui,&def.name);ui.label(def.words.join(", "));
-                    info(ui,p,"Review the list and choose which spellings to add.");
+                    info(ui,p,"Guides spelling cleanup; Whisper biases speech up to 500 chars (shared with Cloud Prompt Lab when enabled).");
                     title="Review words".into();open=Some(Editor::Pack(k.clone(),Default::default()))
                 }
                 Choice::Paste=>{info(ui,p,"Paste your own names or terms, one per line. Duplicates are skipped.");title="Paste a list".into();open=Some(Editor::Paste(String::new()))}
@@ -676,16 +735,16 @@ impl Picker {
         widgets::hline_soft(ui, p);
         ui.horizontal(|ui| {
             if ui.available_width() > 420. {
-                info(ui, p, "Up / Down   Navigate      Esc   Close")
+                info(ui, p, "Up / Down   Navigate      Enter   Select      Esc   Close")
             } else if ui.available_width() > 330. {
-                info(ui, p, "Up / Down     Esc   Close")
+                info(ui, p, "Up / Down   Enter   Esc")
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button = widgets::primary_btn(ui, p, &title, cmd.is_some() || open.is_some());
                 #[cfg(test)]
                 ui.ctx()
                     .data_mut(|m| m.insert_temp(Id::new("preset-primary"), button.rect));
-                if button.clicked() {
+                if button.clicked() || (activate_enter && (cmd.is_some() || open.is_some())) {
                     if let Some(c) = cmd {
                         actions.push(UiAction::Preset(c))
                     } else {
@@ -1012,10 +1071,18 @@ pub fn show(
     }
 }
 impl State {
-    pub fn mark(&mut self, ui: &mut Ui, p: &Palette, word: Option<u64>, snip: Option<&Snippet>) {
-        let yes = match (word, snip) {
-            (Some(id), _) => {
-                matches!(&self.words,Some(WordUndo::Added(rows)) if rows.iter().any(|e|e.id==id))
+    pub fn mark(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        entry: Option<&DictionaryEntry>,
+        snip: Option<&Snippet>,
+    ) {
+        let persistent = entry.is_some_and(|e| !e.preset_pack.is_empty())
+            || snip.is_some_and(|s| !s.preset_id.is_empty());
+        let is_recent = match (entry, snip) {
+            (Some(e), _) => {
+                matches!(&self.words, Some(WordUndo::Added(rows)) if rows.iter().any(|r| r.id == e.id))
             }
             (_, Some(s)) => self
                 .snippet
@@ -1023,17 +1090,13 @@ impl State {
                 .is_some_and(|(x, _)| same_snippet(x, s)),
             _ => false,
         };
-        if yes {
-            let r = ui.label(
-                RichText::new("From presets")
-                    .small()
-                    .strong()
-                    .background_color(p.accent_soft())
-                    .color(p.fg),
-            );
-            if self.scroll {
-                r.scroll_to_me(Some(Align::Center));
-                self.scroll = false
+        if persistent || is_recent {
+            let r = ui.horizontal(|ui| {
+                widgets::badge(ui, p, "From presets", Some(p.accent));
+            });
+            if is_recent && self.scroll {
+                r.response.scroll_to_me(Some(Align::Center));
+                self.scroll = false;
             }
         }
     }
@@ -1089,7 +1152,7 @@ mod tests {
                     .unwrap();
             }
         }
-        assert_eq!((snips.len(), dict.entries.len()), (20, 76));
+        assert_eq!((snips.len(), dict.entries.len()), (19, 76));
         let stored: Vec<Snippet> =
             serde_json::from_slice(&serde_json::to_vec(&snips).unwrap()).unwrap();
         assert_eq!(stored, snips);
@@ -1205,7 +1268,8 @@ mod tests {
         for th in ThemeId::ALL {
             let p = th.palette();
             theme::apply(&c, &p, 1.);
-            for width in [480., 1140.] {
+            for (width, zoom) in [(480., 1.0_f32), (480., 1.6_f32), (1140., 1.0_f32)] {
+                c.set_pixels_per_point(zoom);
                 let mut state = DictionaryUiState::default();
                 let mut actions = vec![];
                 for dict in [false, true] {
@@ -1286,5 +1350,383 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn s01_personal_presets_default_standalone_and_chat_prompts_relabel() {
+        for pid in ["S01", "S02", "S03", "S18"] {
+            let it = item(pid).unwrap_or_else(|| panic!("missing personal preset {pid}"));
+            assert!(
+                it.alone,
+                "personal preset {pid} must default to standalone_only (alone: true) to prevent PII disclosure"
+            );
+        }
+        assert!(
+            catalog().iter().all(|i| i.group != "AI prompts"),
+            "AI prompts group must be relabeled to Chat prompts to avoid confusion with Draftr Writing AI"
+        );
+        assert!(
+            item("S20").is_none(),
+            "S20 Natural wording must be consolidated into S04 Plain language"
+        );
+        let snip_count = catalog().iter().filter(|i| i.words.is_empty()).count();
+        let word_count: usize = catalog().iter().map(|i| i.words.len()).sum();
+        assert_eq!((snip_count, word_count), (19, 76));
+        let pilot_ids: Vec<&str> = catalog()
+            .iter()
+            .filter(|i| i.pilot)
+            .map(|i| i.id.as_str())
+            .collect();
+        for pid in ["S06", "S04", "S02"] {
+            assert!(
+                pilot_ids.contains(&pid),
+                "focused pilot must flag {pid}: {pilot_ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forty_case_standalone_negation_mention_and_substitution_matrix() {
+        let mut snips = Vec::new();
+        let dict = DictionaryStore::default();
+        let mut state = State::default();
+        for (id, custom) in [
+            ("S01", Some("demo@localhost.test")),
+            ("S02", Some("Best,\nDemo User")),
+            ("S04", None),
+            ("S06", None),
+        ] {
+            let mut v = draft(item(id).unwrap());
+            if let Some(exp) = custom {
+                v.expansion = exp.into();
+            }
+            state
+                .change_snippet(
+                    &mut snips,
+                    &dict,
+                    Change::Save {
+                        value: v,
+                        expected: None,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(snips.len(), 4);
+
+        // 10 positive standalone cases (exact & ASR trailing `.`/`,`) -> 10/10 must expand
+        let positives: [(&str, &str); 10] = [
+            ("my email address", "demo@localhost.test"),
+            ("my email address.", "demo@localhost.test"),
+            ("My email address,", "demo@localhost.test"),
+            ("my email signature", "Best,\nDemo User"),
+            ("my email signature.", "Best,\nDemo User"),
+            ("plain language prompt", "Rewrite this in plain"),
+            ("plain language prompt.", "Rewrite this in plain"),
+            ("follow-up reply", "Just following up on my earlier message."),
+            ("follow-up reply.", "Just following up on my earlier message."),
+            ("Follow-up reply,", "Just following up on my earlier message."),
+        ];
+        for (utterance, expected_prefix) in positives {
+            let res = snippets::expand_with_stats(utterance, &snips, None);
+            assert!(
+                res.matched && res.standalone && res.text.starts_with(expected_prefix),
+                "positive standalone failed for '{utterance}': {res:?}"
+            );
+        }
+
+        // 30 inline / negated / quoted / meta-mention cases -> 0/30 unintended expansions
+        let negatives: [&str; 30] = [
+            "Do not share my email address publicly.",
+            "Please never post my email address online.",
+            "Can you confirm my email address is updated?",
+            "I forgot to update my email address in settings.",
+            "Do not put my email address on the invoice.",
+            "Send the draft to my email address later.",
+            "He asked about my email address yesterday.",
+            "Keep my email address private in this report.",
+            "Update my email signature before Friday.",
+            "Do not include my email signature on SMS.",
+            "Check whether my email signature looks right.",
+            "Remove the phone number from my email signature.",
+            "My email signature needs a new title.",
+            "I wrote a plain language prompt for the guide.",
+            "Do not use plain language prompt on legal text.",
+            "The plain language prompt should stay concise.",
+            "Let us review the plain language prompt today.",
+            "Avoid calling plain language prompt by mistake.",
+            "We tested plain language prompt yesterday.",
+            "Never trigger follow-up reply inside a note.",
+            "Draft a gentle follow-up reply for Jessica.",
+            "I mentioned follow-up reply in the audit.",
+            "We renamed the follow-up reply trigger.",
+            "Please check the follow-up reply wording.",
+            "Do not send a follow-up reply yet.",
+            "Quoted \"my email address\" should not expand.",
+            "Quoted \"follow-up reply\" stays literal.",
+            "In meetings say my email address carefully.",
+            "This doc explains my email signature format.",
+            "Remember why plain language prompt is static.",
+        ];
+        let mut false_triggers = 0usize;
+        for utterance in negatives {
+            let res = snippets::expand_with_stats(utterance, &snips, None);
+            if res.matched {
+                false_triggers += 1;
+            }
+        }
+        assert_eq!(
+            false_triggers, 0,
+            "expected 0/30 unintended expansions across inline/negated/mention matrix"
+        );
+    }
+
+    fn collect_texts(shape: &epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn from_presets_badge_persists_across_multiple_adds_and_reload() {
+        let mut snips = Vec::new();
+        let mut dict = DictionaryStore::default();
+        let mut state = State::default();
+        for id in ["S06", "S04"] {
+            state
+                .change_snippet(
+                    &mut snips,
+                    &dict,
+                    Change::Save {
+                        value: draft(item(id).unwrap()),
+                        expected: None,
+                    },
+                )
+                .unwrap();
+        }
+        snippets::add_snippet(&mut snips, "manual phrase", "Manual text", "", SnippetFormat::Plain)
+            .unwrap();
+        for pack in ["D03", "D02"] {
+            state
+                .change_words(
+                    &mut dict,
+                    Change::Words {
+                        pack: pack.into(),
+                        terms: item(pack).unwrap().words[..2].to_vec(),
+                    },
+                )
+                .unwrap();
+        }
+        dict.add_entry("", "CustomWord", false, DictSource::Manual).unwrap();
+
+        // Simulate restart / reload: fresh State::default() with zero transient undo memory.
+        let reloaded_snips: Vec<Snippet> =
+            serde_json::from_slice(&serde_json::to_vec(&snips).unwrap()).unwrap();
+        let reloaded_dict: DictionaryStore =
+            serde_json::from_slice(&serde_json::to_vec(&dict).unwrap()).unwrap();
+
+        let c = Context::default();
+        crate::app::install_fonts(&c);
+        let p = ThemeId::ClassicBlueprint.palette();
+        theme::apply(&c, &p, 1.0);
+
+        let mut fresh = State::default();
+        let render_has_badge = |st: &mut State, entry: Option<&DictionaryEntry>, snip: Option<&Snippet>| -> bool {
+            let out = c.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 200.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        st.mark(ui, &p, entry, snip);
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts.iter().any(|t| t == "From presets")
+        };
+
+        assert!(render_has_badge(&mut fresh, None, Some(&reloaded_snips[0])));
+        assert!(render_has_badge(&mut fresh, None, Some(&reloaded_snips[1])));
+        assert!(!render_has_badge(&mut fresh, None, Some(&reloaded_snips[2])));
+        assert!(render_has_badge(&mut fresh, Some(&reloaded_dict.entries[0]), None));
+        assert!(render_has_badge(&mut fresh, Some(&reloaded_dict.entries[2]), None));
+        assert!(!render_has_badge(&mut fresh, reloaded_dict.entries.last(), None));
+    }
+
+    #[test]
+    fn keyboard_enter_activates_selected_row_and_search_folds_punctuation_and_shows_paste() {
+        let unfiltered_dict = results(true, "");
+        assert!(
+            matches!(unfiltered_dict.first(), Some(Choice::Paste)),
+            "unfiltered dictionary browse must show Paste a list first under Personal: {unfiltered_dict:?}"
+        );
+        assert!(
+            results(false, "followup").iter().any(|c| matches!(c, Choice::Snippet(id) if id == "S06")),
+            "punctuation-folded search 'followup' must match S06"
+        );
+        assert!(
+            results(true, "broll").iter().any(|c| matches!(c, Choice::Word(w) if w == "B-roll")),
+            "punctuation-folded search 'broll' must match B-roll"
+        );
+        assert!(
+            results(true, "finetuning").iter().any(|c| matches!(c, Choice::Word(w) if w == "fine-tuning")),
+            "punctuation-folded search 'finetuning' must match fine-tuning"
+        );
+        assert!(
+            results(false, "calendly").iter().any(|c| matches!(c, Choice::Snippet(id) if id == "S03")),
+            "alias search 'calendly' must match S03"
+        );
+        assert!(
+            results(false, "tldr").iter().any(|c| matches!(c, Choice::Snippet(id) if id == "S05")),
+            "alias search 'tldr' must match S05"
+        );
+        assert!(
+            results(false, "natural wording").iter().any(|c| matches!(c, Choice::Snippet(id) if id == "S04")),
+            "alias search 'natural wording' must match consolidated S04"
+        );
+
+        // Keyboard Enter in Picker::browse must activate the selected row without Tab-traversing.
+        let c = Context::default();
+        crate::app::install_fonts(&c);
+        let settings = Settings::default();
+        let view = super::super::make_test_view(Page::Dictionary, &settings);
+        let p = ThemeId::ClassicBlueprint.palette();
+        theme::apply(&c, &p, 1.0);
+        let mut state = DictionaryUiState {
+            tab: DictionaryTab::Snippets,
+            ..Default::default()
+        };
+        state.presets.preview(false, "followup");
+        let mut actions = Vec::new();
+        for _ in 0..3 {
+            let _ = c.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 760.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| show(ui, &p, &view, &mut state, &mut actions));
+                },
+            );
+        }
+        let _ = c.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 760.))),
+                events: vec![Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| show(ui, &p, &view, &mut state, &mut actions));
+            },
+        );
+        assert!(
+            matches!(actions.pop(), Some(UiAction::Preset(Change::Save { .. }))),
+            "pressing Enter on a ready snippet row must emit UiAction::Preset(Change::Save)"
+        );
+    }
+
+    #[test]
+    fn pack_progress_and_engine_honest_disclosure_render() {
+        let c = Context::default();
+        crate::app::install_fonts(&c);
+        let p = ThemeId::ClassicBlueprint.palette();
+        theme::apply(&c, &p, 1.0);
+        let settings = Settings::default();
+        let mut dict = DictionaryStore::default();
+        for w in &item("D03").unwrap().words[..4] {
+            dict.add_entry("", w, false, DictSource::Manual).unwrap();
+        }
+        for w in &item("D02").unwrap().words {
+            dict.add_entry("", w, false, DictSource::Manual).unwrap();
+        }
+        let mut view = super::super::make_test_view(Page::Dictionary, &settings);
+        view.dictionary = &dict;
+
+        let mut state = DictionaryUiState {
+            tab: DictionaryTab::Dictionary,
+            ..Default::default()
+        };
+        state.presets.preview(true, "");
+        let mut actions = Vec::new();
+        for _ in 0..3 {
+            let _ = c.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 760.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| show(ui, &p, &view, &mut state, &mut actions));
+                },
+            );
+        }
+        // Select D03 pack (index 1 after Choice::Paste) so its preview renders too
+        state.presets.popup.as_mut().unwrap().idx = 1;
+        let out_dict = c.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 760.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| show(ui, &p, &view, &mut state, &mut actions));
+            },
+        );
+        let mut dict_texts = Vec::new();
+        for clipped in &out_dict.shapes {
+            collect_texts(&clipped.shape, &mut dict_texts);
+        }
+        assert!(
+            dict_texts.iter().any(|t| t == "4/10 added"),
+            "D03 partial install must show '4/10 added', got: {dict_texts:?}"
+        );
+        assert!(
+            dict_texts.iter().any(|t| t == "Added"),
+            "D02 full install must show 'Added', got: {dict_texts:?}"
+        );
+        assert!(
+            dict_texts.iter().any(|t| t.contains("500 chars")),
+            "dictionary preview must include honest Whisper 500-char / cleanup disclosure: {dict_texts:?}"
+        );
+
+        // Chat prompts snippet preview must clarify it does not run Draftr AI.
+        state.tab = DictionaryTab::Snippets;
+        state.presets.preview(false, "plain language");
+        let mut out_snip = None;
+        for _ in 0..3 {
+            out_snip = Some(c.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 760.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| show(ui, &p, &view, &mut state, &mut actions));
+                },
+            ));
+        }
+        let mut snip_texts = Vec::new();
+        for clipped in &out_snip.unwrap().shapes {
+            collect_texts(&clipped.shape, &mut snip_texts);
+        }
+        assert!(
+            snip_texts
+                .iter()
+                .any(|t| t.contains("does not run Draftr AI")),
+            "Chat prompts preview must disclose that it inserts prompt text without running Draftr AI: {snip_texts:?}"
+        );
     }
 }

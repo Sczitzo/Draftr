@@ -159,6 +159,7 @@ pub enum Cmd {
     AddAutoLearnCandidates {
         app_name: String,
         candidates: Vec<(String, String)>,
+        observer_gen: u64,
     },
 }
 
@@ -6352,8 +6353,17 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             Cmd::RefreshToolboxIndex => {
                 spawn_toolbox_index_refresh(&core);
             }
-            Cmd::AddAutoLearnCandidates { app_name, candidates } => {
-                if !core.preview && !candidates.is_empty() && core.settings().auto_learn_edits {
+            Cmd::AddAutoLearnCandidates {
+                app_name,
+                candidates,
+                observer_gen,
+            } => {
+                if should_persist_autolearn_candidates(
+                    core.preview,
+                    !candidates.is_empty(),
+                    core.settings().auto_learn_edits,
+                    crate::winput::autolearn_observer_gen_is_current(observer_gen),
+                ) {
                     record_autolearn_candidates_in(
                         &core,
                         &app_name,
@@ -9860,11 +9870,12 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
                         t,
                         text.to_owned(),
                         existing_entries,
-                        move |candidates| {
+                        move |observer_gen, candidates| {
                             if !candidates.is_empty() {
                                 let _ = tx_cb.send(Cmd::AddAutoLearnCandidates {
                                     app_name: app_name.clone(),
                                     candidates,
+                                    observer_gen,
                                 });
                             }
                         },
@@ -9875,6 +9886,15 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
         },
         copy,
     );
+}
+
+pub(crate) fn should_persist_autolearn_candidates(
+    preview: bool,
+    has_candidates: bool,
+    auto_learn_edits: bool,
+    gen_is_current: bool,
+) -> bool {
+    !preview && has_candidates && auto_learn_edits && gen_is_current
 }
 
 fn set_live_note_for_gen(core: &Core, gen: u64, note: impl Into<String>) {

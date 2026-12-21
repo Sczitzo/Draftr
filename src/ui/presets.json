@@ -1,11 +1,23 @@
 [
   {
+    "id": "S06",
+    "name": "Gentle follow-up",
+    "group": "Replies",
+    "cue": "follow-up reply",
+    "text": "Just following up on my earlier message. Is there anything you need from me to move this forward?",
+    "alone": true,
+    "pilot": true,
+    "aliases": ["followup", "nudge", "check in"]
+  },
+  {
     "id": "S04",
     "name": "Plain language",
-    "group": "AI prompts",
+    "group": "Chat prompts",
     "cue": "plain language prompt",
-    "text": "Rewrite this in plain language. Keep the facts, numbers and names unchanged. Use short sentences and explain any technical terms.",
-    "alone": true
+    "text": "Rewrite this in plain, natural language. Keep the facts, numbers, names, and any uncertainty unchanged. Use short, direct sentences without filler and explain any technical terms.",
+    "alone": true,
+    "pilot": true,
+    "aliases": ["natural wording", "conversational", "less robotic", "eli5", "simplify"]
   },
   {
     "id": "S02",
@@ -13,7 +25,9 @@
     "group": "Personal",
     "cue": "my email signature",
     "text": "",
-    "alone": true
+    "alone": true,
+    "pilot": true,
+    "aliases": ["signature", "signoff"]
   },
   {
     "id": "S07",
@@ -24,36 +38,22 @@
     "alone": true
   },
   {
-    "id": "S20",
-    "name": "Natural wording",
-    "group": "AI prompts",
-    "cue": "natural wording prompt",
-    "text": "Make this sound conversational and direct. Remove filler and clich\u00e9s, keep my meaning and preserve any uncertainty. Return only the revised text.",
-    "alone": true
-  },
-  {
     "id": "S01",
     "name": "Email address",
     "group": "Personal",
     "cue": "my email address",
     "text": "",
-    "alone": false
-  },
-  {
-    "id": "S06",
-    "name": "Gentle follow-up",
-    "group": "Replies",
-    "cue": "follow-up reply",
-    "text": "Just following up on my earlier message. Is there anything you need from me to move this forward?",
-    "alone": true
+    "alone": true,
+    "aliases": ["email", "contact"]
   },
   {
     "id": "S05",
     "name": "Action summary",
-    "group": "AI prompts",
+    "group": "Chat prompts",
     "cue": "action summary prompt",
     "text": "Summarize this in three bullets. Then list each action, who owns it and when it is due. Flag missing details instead of guessing.",
-    "alone": true
+    "alone": true,
+    "aliases": ["tldr", "recap", "action items"]
   },
   {
     "id": "S19",
@@ -69,12 +69,13 @@
     "group": "Personal",
     "cue": "my booking link",
     "text": "",
-    "alone": true
+    "alone": true,
+    "aliases": ["calendly", "schedule", "calendar"]
   },
   {
     "id": "S09",
     "name": "Project brief",
-    "group": "AI prompts",
+    "group": "Chat prompts",
     "cue": "project brief prompt",
     "text": "Turn the request above into a project brief. Include the goal, constraints, deliverables and acceptance criteria. List unresolved decisions separately.",
     "alone": true
@@ -90,7 +91,7 @@
   {
     "id": "S13",
     "name": "Code review",
-    "group": "AI prompts",
+    "group": "Chat prompts",
     "cue": "code review prompt",
     "text": "Review this change for correctness, regressions and missing tests. Rank findings by severity, cite the relevant lines and suggest the smallest safe fix. Do not edit files.",
     "alone": true
@@ -98,7 +99,7 @@
   {
     "id": "S14",
     "name": "Evidence check",
-    "group": "AI prompts",
+    "group": "Chat prompts",
     "cue": "evidence check prompt",
     "text": "Check each factual claim against primary sources. Link the supporting evidence, flag contradictions and identify what you could not verify.",
     "alone": true
@@ -106,7 +107,7 @@
   {
     "id": "S15",
     "name": "Daily update",
-    "group": "AI prompts",
+    "group": "Chat prompts",
     "cue": "daily update prompt",
     "text": "Turn these notes into a short team update under Completed, Next and Blocked. Only include work mentioned in the notes.",
     "alone": true
@@ -114,7 +115,7 @@
   {
     "id": "S21",
     "name": "Meeting follow-up",
-    "group": "AI prompts",
+    "group": "Chat prompts",
     "cue": "meeting follow-up prompt",
     "text": "Draft a separate follow-up for each person with an action in these meeting notes. Include the agreed task and deadline. Leave out any deadline the notes do not specify.",
     "alone": true
@@ -122,7 +123,7 @@
   {
     "id": "S22",
     "name": "Compare options",
-    "group": "AI prompts",
+    "group": "Chat prompts",
     "cue": "compare options prompt",
     "text": "Compare these options by cost, effort, risk and reversibility. Recommend one and explain what information could change your choice.",
     "alone": true
@@ -138,7 +139,7 @@
   {
     "id": "S16",
     "name": "Video brief",
-    "group": "AI prompts",
+    "group": "Chat prompts",
     "cue": "video brief prompt",
     "text": "Turn this idea into a 30-second vertical video script with a spoken hook, three visual beats and a final line that leads back to the opening.",
     "alone": true
@@ -226,6 +227,7 @@
   {
     "id": "D12",
     "name": "AI terminology",
+    "aliases": ["finetuning", "ai"],
     "words": [
       "LLM",
       "RAG",
@@ -270,6 +272,7 @@
   {
     "id": "D06",
     "name": "Video and audio",
+    "aliases": ["broll", "video"],
     "words": [
       "DaVinci Resolve",
       "CapCut",

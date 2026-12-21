@@ -9459,46 +9459,68 @@ impl DraftrApp {
                     wrong,
                     right,
                     case_sensitive,
-                } => match self.try_mutate_dictionary(|store| {
-                    store.add_entry(&wrong, &right, case_sensitive, DictSource::Manual)
-                }) {
-                    Ok(_) => {
-                        self.dictionary_ui.clear_dict_form();
-                        let right_lower = right.trim().to_lowercase();
-                        self.settings
-                            .vocab_dismissed
-                            .retain(|w| w.trim().to_lowercase() != right_lower);
-                        self.checklist.mark_done("dict_or_snippet");
-                        self.checklist.sync_to_settings(&mut self.settings);
-                        self.insights_ui.vocab_undo = None;
-                        self.insights_ui.vocab_session_reviewed = 0;
-                        self.sync_vocab_from_dictionary(true);
-                        self.toast("Added to Dictionary");
+                } => {
+                    if let Some(conflict) = snippet_conflict_for_dict_rule(
+                        &wrong,
+                        &right,
+                        case_sensitive,
+                        &self.settings.snippets,
+                    ) {
+                        self.dictionary_ui.error = Some(conflict);
+                    } else {
+                        match self.try_mutate_dictionary(|store| {
+                            store.add_entry(&wrong, &right, case_sensitive, DictSource::Manual)
+                        }) {
+                            Ok(_) => {
+                                self.dictionary_ui.clear_dict_form();
+                                let right_lower = right.trim().to_lowercase();
+                                self.settings
+                                    .vocab_dismissed
+                                    .retain(|w| w.trim().to_lowercase() != right_lower);
+                                self.checklist.mark_done("dict_or_snippet");
+                                self.checklist.sync_to_settings(&mut self.settings);
+                                self.insights_ui.vocab_undo = None;
+                                self.insights_ui.vocab_session_reviewed = 0;
+                                self.sync_vocab_from_dictionary(true);
+                                self.toast("Added to Dictionary");
+                            }
+                            Err(e) => self.dictionary_ui.error = Some(e),
+                        }
                     }
-                    Err(e) => self.dictionary_ui.error = Some(e),
-                },
+                }
                 UiAction::DictUpdateEntry {
                     id,
                     wrong,
                     right,
                     case_sensitive,
-                } => match self.try_mutate_dictionary(|store| {
-                    store.update_entry(id, &wrong, &right, case_sensitive)
-                }) {
-                    Ok(()) => {
-                        self.dictionary_ui.clear_dict_form();
-                        let right_lower = right.trim().to_lowercase();
-                        self.settings
-                            .vocab_dismissed
-                            .retain(|w| w.trim().to_lowercase() != right_lower);
-                        self.insights_ui.vocab_undo = None;
-                        self.insights_ui.vocab_session_reviewed = 0;
-                        self.invalidate_vocab_cache();
-                        self.sync_vocab_from_dictionary(true);
-                        self.toast("Rule updated");
+                } => {
+                    if let Some(conflict) = snippet_conflict_for_dict_rule(
+                        &wrong,
+                        &right,
+                        case_sensitive,
+                        &self.settings.snippets,
+                    ) {
+                        self.dictionary_ui.error = Some(conflict);
+                    } else {
+                        match self.try_mutate_dictionary(|store| {
+                            store.update_entry(id, &wrong, &right, case_sensitive)
+                        }) {
+                            Ok(()) => {
+                                self.dictionary_ui.clear_dict_form();
+                                let right_lower = right.trim().to_lowercase();
+                                self.settings
+                                    .vocab_dismissed
+                                    .retain(|w| w.trim().to_lowercase() != right_lower);
+                                self.insights_ui.vocab_undo = None;
+                                self.insights_ui.vocab_session_reviewed = 0;
+                                self.invalidate_vocab_cache();
+                                self.sync_vocab_from_dictionary(true);
+                                self.toast("Rule updated");
+                            }
+                            Err(e) => self.dictionary_ui.error = Some(e),
+                        }
                     }
-                    Err(e) => self.dictionary_ui.error = Some(e),
-                },
+                }
                 UiAction::DictRemoveEntry(id) => {
                     if let Ok(Some(removed)) = self.try_mutate_dictionary(|store| {
                         let cloned = store.entries.iter().find(|e| e.id == id).cloned();
@@ -9532,13 +9554,24 @@ impl DraftrApp {
                     });
                 }
                 UiAction::DictAcceptSuggestion(id) => {
+                    let snippets_snapshot = self.settings.snippets.clone();
                     match self.try_mutate_dictionary(|store| {
-                        let right = store
+                        let sug = store
                             .suggestions
                             .iter()
                             .find(|s| s.id == id)
-                            .map(|s| s.right.clone())
-                            .unwrap_or_default();
+                            .cloned();
+                        if let Some(s) = sug.as_ref() {
+                            if let Some(conflict) = snippet_conflict_for_dict_rule(
+                                &s.wrong,
+                                &s.right,
+                                false,
+                                &snippets_snapshot,
+                            ) {
+                                return Err(conflict);
+                            }
+                        }
+                        let right = sug.map(|s| s.right).unwrap_or_default();
                         store.accept_suggestion(id).map(|_| right)
                     }) {
                         Ok(right) => {
@@ -9582,6 +9615,16 @@ impl DraftrApp {
                     if let Some(rec) = self.dictionary_ui.last_removed.take() {
                         match rec {
                             ui::DictionaryUndoRecord::RemovedEntry(entry) => {
+                                if let Some(conflict) = snippet_conflict_for_dict_rule(
+                                    &entry.wrong,
+                                    &entry.right,
+                                    entry.case_sensitive,
+                                    &self.settings.snippets,
+                                ) {
+                                    self.dictionary_ui.error = Some(conflict.clone());
+                                    self.toast(conflict);
+                                    continue;
+                                }
                                 let right_lower = entry.right.trim().to_lowercase();
                                 match self.try_mutate_dictionary(|store| {
                                     let new_id = store.add_entry(
@@ -9686,24 +9729,32 @@ impl DraftrApp {
                     expansion,
                     category,
                     format,
-                } => match crate::snippets::add_snippet(
-                    &mut self.settings.snippets,
-                    &trigger,
-                    &expansion,
-                    &category,
-                    format,
-                ) {
-                    Ok(()) => {
-                        self.insights_dirty = true;
-                        self.dictionary_ui.presets.invalidate_snippet();
-                        self.dictionary_ui.clear_snippet_form();
-                        self.dictionary_ui.snippet_composer_open = false;
-                        self.checklist.mark_done("dict_or_snippet");
-                        self.checklist.sync_to_settings(&mut self.settings);
-                        self.toast("Snippet added");
+                } => {
+                    if let Some(conflict) =
+                        dict_conflict_for_snippet_trigger(&trigger, &self.dictionary.entries)
+                    {
+                        self.dictionary_ui.snippet_error = Some(conflict);
+                    } else {
+                        match crate::snippets::add_snippet(
+                            &mut self.settings.snippets,
+                            &trigger,
+                            &expansion,
+                            &category,
+                            format,
+                        ) {
+                            Ok(()) => {
+                                self.insights_dirty = true;
+                                self.dictionary_ui.presets.invalidate_snippet();
+                                self.dictionary_ui.clear_snippet_form();
+                                self.dictionary_ui.snippet_composer_open = false;
+                                self.checklist.mark_done("dict_or_snippet");
+                                self.checklist.sync_to_settings(&mut self.settings);
+                                self.toast("Snippet added");
+                            }
+                            Err(e) => self.dictionary_ui.snippet_error = Some(e),
+                        }
                     }
-                    Err(e) => self.dictionary_ui.snippet_error = Some(e),
-                },
+                }
                 UiAction::UpdateRichSnippet {
                     index,
                     trigger,
@@ -9711,24 +9762,39 @@ impl DraftrApp {
                     category,
                     format,
                     enabled,
-                } => match crate::snippets::validate_snippet_category(&category).and_then(|cat| {
-                    update_snippet_at(&mut self.settings.snippets, index, &trigger, &expansion)
-                        .map(|()| cat)
-                }) {
-                    Ok(cat) => {
-                        self.dictionary_ui.presets.invalidate_snippet();
-                        if let Some(snip) = self.settings.snippets.get_mut(index) {
-                            snip.category = cat;
-                            snip.format = format;
-                            snip.enabled = enabled;
+                } => {
+                    if let Some(conflict) =
+                        dict_conflict_for_snippet_trigger(&trigger, &self.dictionary.entries)
+                    {
+                        self.dictionary_ui.snippet_error = Some(conflict);
+                    } else {
+                        match crate::snippets::validate_snippet_category(&category).and_then(
+                            |cat| {
+                                update_snippet_at(
+                                    &mut self.settings.snippets,
+                                    index,
+                                    &trigger,
+                                    &expansion,
+                                )
+                                .map(|()| cat)
+                            },
+                        ) {
+                            Ok(cat) => {
+                                self.dictionary_ui.presets.invalidate_snippet();
+                                if let Some(snip) = self.settings.snippets.get_mut(index) {
+                                    snip.category = cat;
+                                    snip.format = format;
+                                    snip.enabled = enabled;
+                                }
+                                self.insights_dirty = true;
+                                self.dictionary_ui.clear_snippet_form();
+                                self.dictionary_ui.snippet_composer_open = false;
+                                self.toast("Snippet updated");
+                            }
+                            Err(e) => self.dictionary_ui.snippet_error = Some(e),
                         }
-                        self.insights_dirty = true;
-                        self.dictionary_ui.clear_snippet_form();
-                        self.dictionary_ui.snippet_composer_open = false;
-                        self.toast("Snippet updated");
                     }
-                    Err(e) => self.dictionary_ui.snippet_error = Some(e),
-                },
+                }
                 UiAction::SetSnippetEnabled { index, enabled } => {
                     self.dictionary_ui.presets.invalidate_snippet();
                     if let Some(snip) = self.settings.snippets.get_mut(index) {
@@ -10212,6 +10278,10 @@ impl DraftrApp {
                 }
                 UiAction::SetAutoLearnEdits(v) => {
                     self.settings.auto_learn_edits = v;
+                    self.core.settings.lock().unwrap().auto_learn_edits = v;
+                    if !v {
+                        let _ = winput::invalidate_autolearn_observers();
+                    }
                 }
                 UiAction::SetMcpAllowWrites(v) => {
                     if v && self.settings_read_only {
@@ -18899,6 +18969,56 @@ pub(crate) fn reconcile_startup_stores_at_with_mode(
         }
     }
     checklist
+}
+
+fn snippet_conflict_for_dict_rule(
+    wrong: &str,
+    right: &str,
+    case_sensitive: bool,
+    snippets: &[crate::snippets::Snippet],
+) -> Option<String> {
+    let wrong_t = wrong.trim();
+    let right_t = right.trim();
+    let probe = (!wrong_t.is_empty()).then(|| crate::dictionary::DictionaryEntry {
+        id: 1,
+        wrong: wrong_t.to_owned(),
+        right: right_t.to_owned(),
+        case_sensitive,
+        source: DictSource::Manual,
+        ..Default::default()
+    });
+    for snip in snippets {
+        let exact_match = (!wrong_t.is_empty() && crate::snippets::triggers_equal(wrong_t, &snip.trigger))
+            || (!right_t.is_empty() && crate::snippets::triggers_equal(right_t, &snip.trigger));
+        let rewrites_trigger = probe.as_ref().is_some_and(|entry| {
+            !crate::dictionary::apply_replacements(&snip.trigger, std::slice::from_ref(entry))
+                .1
+                .is_empty()
+        });
+        if exact_match || rewrites_trigger {
+            return Some(format!(
+                "Conflicts with voice snippet “{}”. Edit or remove that snippet trigger first.",
+                snip.trigger
+            ));
+        }
+    }
+    None
+}
+
+fn dict_conflict_for_snippet_trigger(
+    trigger: &str,
+    entries: &[crate::dictionary::DictionaryEntry],
+) -> Option<String> {
+    let trig = trigger.trim();
+    if trig.is_empty() {
+        return None;
+    }
+    if !crate::dictionary::apply_replacements(trig, entries).1.is_empty() {
+        return Some(format!(
+            "A dictionary replacement rule changes “{trig}”. Update that rule or choose another trigger."
+        ));
+    }
+    None
 }
 
 pub(crate) fn update_snippet_at(
@@ -32131,5 +32251,170 @@ mod close_policy_tests {
         super::apply_screenshot_settings_preset(&mut su_live, false, Some("integrations"));
         assert!(su_live.search_scroll_to_key.is_none());
         assert!(!su_live.search_scroll_align_top);
+    }
+
+    #[test]
+    fn preset_5c_dict_conflict_blocks_snippet_hijack_and_dirty_composer_stays_intact() {
+        use crate::ui::UiAction;
+
+        let profile = test_profile("preset-5c-conflict-and-dirty");
+        let mut app = make_test_app_on_page(&profile, super::Page::Dictionary);
+        let ctx = eframe::egui::Context::default();
+
+        // Install a voice snippet whose trigger is "follow-up reply".
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::AddRichSnippet {
+                trigger: "follow-up reply".into(),
+                expansion: "Just checking in on my last note.".into(),
+                category: "Replies".into(),
+                format: crate::snippets::SnippetFormat::Plain,
+            }],
+        );
+        assert_eq!(app.settings.snippets.len(), 1);
+
+        // 1. DictAddEntry that would rewrite part of "follow-up reply" must be blocked cleanly.
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::DictAddEntry {
+                wrong: "follow-up".into(),
+                right: "followup".into(),
+                case_sensitive: false,
+            }],
+        );
+        assert!(
+            app.dictionary.entries.is_empty(),
+            "5C: dictionary rule hijacking snippet trigger must not be saved"
+        );
+        assert!(
+            app.dictionary_ui
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("follow-up reply")),
+            "5C: error must name the conflicting snippet trigger, got: {:?}",
+            app.dictionary_ui.error
+        );
+
+        // 2. DictUpdateEntry turning a benign rule into a snippet-hijacking rule must be blocked.
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::DictAddEntry {
+                wrong: "draftrr".into(),
+                right: "Draftr".into(),
+                case_sensitive: false,
+            }],
+        );
+        let benign_id = app.dictionary.entries[0].id;
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::DictUpdateEntry {
+                id: benign_id,
+                wrong: "reply".into(),
+                right: "response".into(),
+                case_sensitive: false,
+            }],
+        );
+        assert_eq!(
+            app.dictionary.entries[0].wrong, "draftrr",
+            "5C: update hijacking snippet trigger must leave original dictionary rule intact"
+        );
+        assert!(
+            app.dictionary_ui
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("follow-up reply")),
+            "5C: update error must name the conflicting snippet trigger, got: {:?}",
+            app.dictionary_ui.error
+        );
+
+        // 3. DictAcceptSuggestion hijacking a snippet trigger must be blocked cleanly.
+        let sug_id = app.dictionary.allocate_id();
+        app.dictionary.suggestions.push(crate::dictionary::AutoLearnSuggestion {
+            id: sug_id,
+            wrong: "follow-up".into(),
+            right: "followup".into(),
+            app_name: "Slack".into(),
+            count: 2,
+            last_unix: 1_700_000_000,
+        });
+        app.handle_actions(&ctx, vec![UiAction::DictAcceptSuggestion(sug_id)]);
+        assert_eq!(
+            app.dictionary.entries.len(),
+            1,
+            "5C: accepting a learned suggestion that hijacks a snippet trigger must be blocked"
+        );
+        assert!(
+            app.dictionary_ui
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("follow-up reply")),
+            "5C: accept suggestion error must name the conflicting snippet trigger, got: {:?}",
+            app.dictionary_ui.error
+        );
+
+        // 4. Dirty manual snippet composer must stay intact when clicking a Starter template or opening Presets.
+        app.dictionary_ui.snippet_composer_open = true;
+        app.dictionary_ui.snippet_trigger = "my custom draft trigger".into();
+        app.dictionary_ui.snippet_expansion = "Unsaved personal draft body".into();
+        crate::ui::personalize::apply_snippet_template(
+            &mut app.dictionary_ui,
+            &crate::ui::personalize::SNIPPET_STARTER_TEMPLATES[0],
+        );
+        assert_eq!(app.dictionary_ui.snippet_trigger, "my custom draft trigger");
+        assert_eq!(app.dictionary_ui.snippet_expansion, "Unsaved personal draft body");
+        assert!(app.dictionary_ui.snippet_error.is_some());
+
+        app.dictionary_ui.presets.preview(false, "");
+        assert!(app.dictionary_ui.presets.is_open());
+        assert_eq!(app.dictionary_ui.snippet_trigger, "my custom draft trigger");
+        assert_eq!(app.dictionary_ui.snippet_expansion, "Unsaved personal draft body");
+
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn preset_5a_disable_autolearn_invalidates_observer_gen_immediately() {
+        use crate::ui::UiAction;
+
+        let profile = test_profile("preset-5a-observer-gen");
+        let mut app = make_test_app_on_page(&profile, super::Page::Dictionary);
+        let ctx = eframe::egui::Context::default();
+
+        app.handle_actions(&ctx, vec![UiAction::SetAutoLearnEdits(true)]);
+        assert!(app.core.settings.lock().unwrap().auto_learn_edits);
+        let old_gen = crate::winput::current_autolearn_observer_gen();
+        assert!(crate::winput::autolearn_observer_gen_is_current(old_gen));
+
+        // Disabling Auto-Learn must update core.settings immediately AND bump observer generation.
+        app.handle_actions(&ctx, vec![UiAction::SetAutoLearnEdits(false)]);
+        assert!(
+            !app.core.settings.lock().unwrap().auto_learn_edits,
+            "5A: core.settings().auto_learn_edits must update synchronously on toggle off"
+        );
+        assert!(
+            !crate::winput::autolearn_observer_gen_is_current(old_gen),
+            "5A: disabling Auto-Learn must invalidate in-flight observer generation immediately"
+        );
+
+        // Even after toggling Auto-Learn back ON, stale candidates from old_gen must be rejected.
+        app.handle_actions(&ctx, vec![UiAction::SetAutoLearnEdits(true)]);
+        assert!(
+            !crate::engine::should_persist_autolearn_candidates(
+                false,
+                true,
+                app.core.settings.lock().unwrap().auto_learn_edits,
+                crate::winput::autolearn_observer_gen_is_current(old_gen),
+            ),
+            "5A: stale observer_gen candidates must never persist after Off -> On toggle"
+        );
+        let fresh_gen = crate::winput::current_autolearn_observer_gen();
+        assert!(crate::engine::should_persist_autolearn_candidates(
+            false,
+            true,
+            app.core.settings.lock().unwrap().auto_learn_edits,
+            crate::winput::autolearn_observer_gen_is_current(fresh_gen),
+        ));
+
+        remove_test_profile(&profile);
     }
 }

@@ -1290,7 +1290,7 @@ fn render_dictionary_tab(
                 ui.add_space(6.0);
             }
             ui.push_id(("dict_entry", entry.id), |ui| {
-                state.presets.mark(ui,p,Some(entry.id),None);
+                state.presets.mark(ui, p, Some(entry), None);
                 if state.editing_entry_id == Some(entry.id) {
                     let narrow_edit = ui.available_width() < 520.0;
                     let can_save = !state.edit_right_input.trim().is_empty();
@@ -2030,7 +2030,18 @@ fn render_snippets_tab(
 }
 
 /// Pre-fill snippet editor state from a clickable starter template chip.
+/// Preserves unsaved non-template user drafts rather than silently overwriting them.
 pub fn apply_snippet_template(state: &mut DictionaryUiState, tmpl: &SnippetTemplate) {
+    let trig_t = state.snippet_trigger.trim();
+    let exp_t = state.snippet_expansion.trim();
+    let matches_existing_template = SNIPPET_STARTER_TEMPLATES
+        .iter()
+        .any(|t| t.trigger == trig_t && t.expansion == exp_t);
+    if (!trig_t.is_empty() || !exp_t.is_empty()) && !matches_existing_template {
+        state.snippet_error =
+            Some("Clear or save your current draft before loading a starter template.".into());
+        return;
+    }
     state.snippet_composer_open = true;
     state.editing_snippet_idx = None;
     state.snippet_trigger = tmpl.trigger.to_owned();
