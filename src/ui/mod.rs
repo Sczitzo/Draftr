@@ -643,8 +643,12 @@ pub struct LabAssessmentView {
     pub prev_score: Option<f32>,
     pub summary: String,
     pub gaps: Vec<String>,
+    pub gap_tiers: Vec<String>,
     pub criteria: Vec<(String, f32)>,
     pub by: String,
+    pub evaluated_rev: Option<usize>,
+    pub ready_as_written: bool,
+    pub ceiling_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

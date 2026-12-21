@@ -3551,6 +3551,12 @@ pub(crate) fn is_paste_ready_assessment(assess: Option<&LabAssessmentView>) -> b
     let Some(a) = assess else {
         return false;
     };
+    if a.ceiling_reason.is_some() {
+        return false;
+    }
+    if a.ready_as_written {
+        return true;
+    }
     let Some(score) = a.score else {
         return false;
     };
@@ -3559,7 +3565,11 @@ pub(crate) fn is_paste_ready_assessment(assess: Option<&LabAssessmentView>) -> b
         .iter()
         .map(|(_, v)| (*v).clamp(0.0, 5.0))
         .fold(5.0_f32, f32::min);
-    score >= 8.5 && min_crit >= 3.5
+    let has_blocking_tier = a
+        .gap_tiers
+        .iter()
+        .any(|t| matches!(t.as_str(), "critical" | "meaningful"));
+    score >= 8.5 && min_crit >= 3.5 && !has_blocking_tier
 }
 
 pub(crate) fn has_actionable_refine_input(state: &LabUiState) -> bool {
@@ -3955,8 +3965,8 @@ fn render_lab_cta_row(
             }
         } else {
             let eng_enabled = has_draft && !busy;
-            let eng_resp = widgets::primary_btn(ui, p, "Engineer", eng_enabled)
-                .on_hover_text("Ctrl+Enter · Engineer prompt and score readiness")
+            let eng_resp = widgets::primary_btn(ui, p, "Refine", eng_enabled)
+                .on_hover_text("Ctrl+Enter · Refine clarity while preserving intent and scope")
                 .on_disabled_hover_text(if busy {
                     "Wait for the active pass to finish"
                 } else {
@@ -4042,11 +4052,11 @@ fn render_compact_top_cta_btn(
         )
     } else {
         (
-            "Engineer",
+            "Refine",
             cta.has_draft && !busy,
             true,
-            "Ctrl+Enter · Engineer prompt and score readiness",
-            "Write a draft to engineer",
+            "Ctrl+Enter · Refine clarity while preserving intent and scope",
+            "Write a draft to refine",
         )
     };
     let (fg, fill, stroke) = if !enabled {
@@ -5959,6 +5969,22 @@ fn render_draft_deck_body(
             )
             .wrap(),
         );
+    } else if !busy {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.label(
+                RichText::new("Start from a draft or try an example:")
+                    .size(11.5)
+                    .color(p.muted),
+            );
+            if widgets::secondary_btn(ui, p, "Try a sample prompt", true).clicked() {
+                state.draft = LAB_SAMPLE_PROMPT.to_owned();
+                actions.push(UiAction::LabDraftChanged(state.draft.clone()));
+                ui.ctx()
+                    .memory_mut(|m| m.request_focus(egui::Id::new(LAB_DRAFT_ID)));
+            }
+        });
     }
 
     score_resp_out.expect("badge response created")
@@ -6935,8 +6961,6 @@ fn render_annotations_margin(
     panel_w: f32,
     actions: &mut Vec<UiAction>,
 ) {
-    let has_fresh_grade =
-        state.assessment.as_ref().and_then(|a| a.score).is_some() && !state.assessment_stale;
     let is_paste_ready = is_paste_ready_assessment(state.assessment.as_ref());
     let is_optional_polish = is_paste_ready && !state.assessment_stale;
     let gaps: Vec<String> = state
@@ -7006,11 +7030,11 @@ fn render_annotations_margin(
 
             if total_count == 0 {
                 let empty_msg = if !has_draft {
-                    "Write or dictate a draft to engineer or check readiness."
+                    "Write or dictate a draft to refine or check readiness."
                 } else if state.assessment.is_some() && !state.assessment_stale {
-                    "No gaps flagged — ready to copy, or add a note below for Refine."
+                    "Ready as written — keep original and copy, or add a note below for Refine."
                 } else {
-                    "Click Check for review annotations, or add a note below for Engineer."
+                    "Click Check for review annotations, or add a note below for Refine."
                 };
                 ui.add(
                     egui::Label::new(
@@ -7021,15 +7045,6 @@ fn render_annotations_margin(
                     )
                     .wrap(),
                 );
-                if !has_draft && !busy {
-                    ui.add_space(6.0);
-                    if widgets::secondary_btn(ui, p, "Try a sample prompt", true).clicked() {
-                        state.draft = LAB_SAMPLE_PROMPT.to_owned();
-                        actions.push(UiAction::LabDraftChanged(state.draft.clone()));
-                        ui.ctx()
-                            .memory_mut(|m| m.request_focus(egui::Id::new(LAB_DRAFT_ID)));
-                    }
-                }
             } else {
                 // Let annotation/optional-polish cards expand vertically with content inside the page's outer ScrollArea.
                 render_annotation_cards_list(
@@ -7082,7 +7097,7 @@ fn render_annotations_margin(
             if state.selected_gaps != prev_gaps || state.custom_annotations.len() != prev_custom_len {
                 actions.push(UiAction::LabPreviewInputsChanged);
             }
-            let target_btn = if has_fresh_grade { "Refine" } else { "Engineer" };
+            let target_btn = "Refine";
             ui.label(
                 RichText::new(format!("Checked items & typed notes apply on {target_btn}"))
                     .size(11.5)
@@ -7675,7 +7690,7 @@ fn readiness_badge(
             .and_then(|a| a.score)
             .or_else(|| assess.and_then(|a| a.prev_score))
         {
-            return (format!("Edited · last {}/10", fmt_half(last)), None);
+            return (format!("Edited · unscored (last {}/10)", fmt_half(last)), None);
         }
         return ("Not checked".to_owned(), None);
     }
@@ -7686,12 +7701,16 @@ fn readiness_badge(
         return ("Not checked".to_owned(), None);
     };
     let s = fmt_half(score);
+    let rev_prefix = a
+        .evaluated_rev
+        .map(|v| format!("v{v} · "))
+        .unwrap_or_default();
     if is_paste_ready_assessment(Some(a)) {
-        (format!("Paste ready · {s}/10"), Some(p.green))
+        (format!("Ready as written · {rev_prefix}{s}/10"), Some(p.green))
     } else if score >= 6.0 {
-        (format!("Keep refining · {s}/10"), Some(p.amber))
+        (format!("Keep refining · {rev_prefix}{s}/10"), Some(p.amber))
     } else {
-        (format!("Needs detail · {s}/10"), Some(p.rec))
+        (format!("Needs detail · {rev_prefix}{s}/10"), Some(p.rec))
     }
 }
 
@@ -8587,6 +8606,10 @@ mod tests {
                 "Add explicit max length or target audience constraints.".into(),
                 "Specify fallback behavior when no files match.".into(),
             ],
+            gap_tiers: Vec::new(),
+            evaluated_rev: None,
+            ready_as_written: false,
+            ceiling_reason: None,
         }
     }
 
@@ -8607,11 +8630,11 @@ mod tests {
         let mut a = sample_assessment(None);
         assert_eq!(
             readiness_badge(&p, Some(&a), false),
-            ("Paste ready · 8.5/10".to_owned(), Some(p.green))
+            ("Ready as written · 8.5/10".to_owned(), Some(p.green))
         );
         assert_eq!(
             readiness_badge(&p, Some(&a), true),
-            ("Edited · last 8.5/10".to_owned(), None)
+            ("Edited · unscored (last 8.5/10)".to_owned(), None)
         );
 
         // Even at 8.5 overall, a weak criterion (< 3.5) keeps the user refining.
@@ -8788,6 +8811,7 @@ mod tests {
             summary: String::new(),
             criteria: Vec::new(),
             gaps: Vec::new(),
+            ..Default::default()
         };
         let legacy_geom = run_tooltip_geometry(ThemeId::Paper, Some(&legacy), false);
         assert!((legacy_geom.equation_rect.width() - 344.0).abs() <= 0.5);
@@ -12118,7 +12142,7 @@ mod tests {
             }
             let texts = assert_painted_texts_clean(&out, width, &format!("proj unattached w={width}"));
             assert!(texts.iter().any(|(t, _)| t == "Add project folder"));
-            assert!(texts.iter().any(|(t, _)| t == "Engineer"));
+            assert!(texts.iter().any(|(t, _)| t == "Refine"));
 
             // Toolbox pill renders cleanly alongside unattached & attached project bar at Compact and Desktop widths
             let mut st_tb = LabUiState {
@@ -12217,18 +12241,18 @@ mod tests {
             assert!(att_texts.iter().any(|(t, _)| t == "Workspace folders"));
             assert!(att_texts.iter().any(|(t, _)| t == "Hide context preview"));
             if use_pinned_lab_footer(layout, width) {
-                if let Some((_, eng_rect)) = att_texts.iter().find(|(t, _)| t == "Engineer") {
+                if let Some((_, eng_rect)) = att_texts.iter().find(|(t, _)| t == "Refine") {
                     assert!(
                         eng_rect.bottom() <= 760.0,
-                        "Engineer CTA pushed below fold at Compact w={width}: {eng_rect:?}"
+                        "Refine CTA pushed below fold at Compact w={width}: {eng_rect:?}"
                     );
                 } else {
-                    panic!("Engineer CTA missing at Compact w={width}");
+                    panic!("Refine CTA missing at Compact w={width}");
                 }
             } else {
                 assert!(
-                    att_texts.iter().any(|(t, _)| t == "Engineer"),
-                    "Engineer CTA missing at w={width}"
+                    att_texts.iter().any(|(t, _)| t == "Refine"),
+                    "Refine CTA missing at w={width}"
                 );
             }
         }
@@ -12439,11 +12463,11 @@ mod tests {
         let short_texts = collect_clean(&out_short, 840.0, "short draft");
         let short_eng: Vec<Rect> = short_texts
             .iter()
-            .filter(|(t, _)| t == "Engineer")
+            .filter(|(t, _)| t == "Refine")
             .map(|(_, r)| *r)
             .collect();
-        assert_eq!(short_eng.len(), 1, "expected only 1 Engineer CTA for short draft: {short_eng:?}");
-        assert!(short_eng[0].top() > 300.0, "expected bottom Engineer CTA, got {:?}", short_eng[0]);
+        assert_eq!(short_eng.len(), 1, "expected only 1 Refine CTA for short draft: {short_eng:?}");
+        assert!(short_eng[0].top() > 300.0, "expected bottom Refine CTA, got {:?}", short_eng[0]);
 
         // 2. Long draft (840x560, Sidebar, pinned_footer = false): small top Engineer appears in Draft header & clicking emits LabEngineer.
         let long_draft = (1..=35)
@@ -12471,10 +12495,10 @@ mod tests {
         let long_texts = collect_clean(&out_long, 840.0, "long draft");
         let top_eng_rect = long_texts
             .iter()
-            .filter(|(t, r)| t == "Engineer" && r.top() < 220.0)
+            .filter(|(t, r)| t == "Refine" && r.top() < 220.0)
             .map(|(_, r)| *r)
             .next()
-            .expect("expected compact top Engineer CTA in Draft header for long draft");
+            .expect("expected compact top Refine CTA in Draft header for long draft");
         assert!(top_eng_rect.height() <= 26.0, "top CTA text height unexpected: {top_eng_rect:?}");
         assert!(top_eng_rect.right() <= 840.0);
 
@@ -12596,11 +12620,11 @@ mod tests {
         let compact_texts = collect_clean(&out_compact, 480.0, "compact long draft");
         let compact_eng: Vec<Rect> = compact_texts
             .iter()
-            .filter(|(t, _)| t == "Engineer")
+            .filter(|(t, _)| t == "Refine")
             .map(|(_, r)| *r)
             .collect();
-        assert_eq!(compact_eng.len(), 1, "expected only 1 Engineer CTA in Compact: {compact_eng:?}");
-        assert!(compact_eng[0].top() > 600.0, "expected Engineer CTA in pinned Compact footer: {:?}", compact_eng[0]);
+        assert_eq!(compact_eng.len(), 1, "expected only 1 Refine CTA in Compact: {compact_eng:?}");
+        assert!(compact_eng[0].top() > 600.0, "expected Refine CTA in pinned Compact footer: {:?}", compact_eng[0]);
     }
 
     #[test]
@@ -13453,8 +13477,8 @@ mod tests {
         for clipped in &out.shapes {
             collect_text_rects(&clipped.shape, &mut texts);
         }
-        let eng_count = texts.iter().filter(|(t, _)| t == "Engineer").count();
-        assert_eq!(eng_count, 1, "must render exactly 1 Engineer button");
+        let eng_count = texts.iter().filter(|(t, _)| t == "Refine").count();
+        assert_eq!(eng_count, 1, "must render exactly 1 Refine button");
         assert!(
             !texts.iter().any(|(t, _)| t.contains("Ollama offline")),
             "Built-in AI must never show false Ollama offline badge: {texts:?}"
@@ -13522,6 +13546,153 @@ mod tests {
         assert!(
             missing_texts.iter().any(|(t, _)| t == "Check Settings"),
             "missing selected GGUF under BuiltIn must surface Check Settings: {missing_texts:?}"
+        );
+    }
+
+    #[test]
+    fn compact_480x760_empty_lab_shows_sample_prompt_above_fold_and_refine_default() {
+        let (ctx, p) = test_egui_ctx(ThemeId::ClassicBlueprint);
+        let settings = crate::storage::Settings::default();
+        let snap = crate::app::Snap {
+            phase: Phase::Idle,
+            started: None,
+            generation: 0,
+            anchor: 0,
+            engine: EngineState::Ready("Parakeet".into()),
+            status: String::new(),
+            live_text: String::new(),
+            live_note: String::new(),
+            recording_error: String::new(),
+            outcome: None,
+        };
+        let levels = std::collections::VecDeque::new();
+        let history_stats = crate::ui::HistoryStatsView::default();
+        let model_status = crate::ui::ModelStatusSnapshot::default();
+        let update_status = crate::updater::UpdateSnapshot::default();
+        let file_import = crate::engine::FileImportSnapshot::default();
+        let local_llm_status = crate::local_llm::LocalLlmStatus {
+            runtime_installed: false,
+            running: false,
+            model_id: None,
+            cpu_fallback: false,
+            in_flight: 0,
+            idle_unload_secs: 60,
+            last_error: None,
+        };
+        let installed_ids = std::collections::HashSet::new();
+        let stores = crate::ui::test_stores();
+        let view = UiView {
+            page: Page::Lab,
+            settings: &settings,
+            snap: &snap,
+            levels: &levels,
+            history: &[],
+            history_stats: &history_stats,
+            favorites: &[],
+            vocab_suggestions: &[],
+            models: &[],
+            ollama_available: false,
+            mics: crate::ui::test_default_mics(),
+            model_status: &model_status,
+            update_status: &update_status,
+            api_keys_present: (false, false, false),
+            elevenlabs_key_present: false,
+            hotkey_display: "Ctrl + Space",
+            hotkey_parts: &[],
+            demo_recording: false,
+            demo_score_tooltip: false,
+            retained: &[],
+            clipboard_recovery: false,
+            assistant_reply: None,
+            assistant_speaking: false,
+            meeting_active: false,
+            file_import: &file_import,
+            toast: None,
+            time_secs: 0.0,
+            dictionary: &stores.dictionary,
+            folders: &stores.folders,
+            scratchpad: &stores.scratchpad,
+            tasks_store: &stores.tasks_store,
+            unified_tasks: &stores.unified_tasks,
+            transforms: &stores.transforms,
+            transform_run: &stores.transform_run,
+            style_profile: &stores.style_profile,
+            insights_report: &stores.insights_report,
+            voice_profile: &stores.voice_profile,
+            voice_profile_cache: &stores.voice_profile_cache,
+            meeting_templates: &stores.meeting_templates,
+            meeting_skills: &stores.meeting_skills,
+            meeting_qa: &stores.meeting_qa,
+            local_llm_status: &local_llm_status,
+            installed_local_llm_ids: &installed_ids,
+            vibe_stats: &stores.vibe_stats,
+            active_call: None,
+            tour_registry: &stores.tour_registry,
+            checklist: &stores.checklist,
+            mic_quiz: &stores.mic_quiz,
+            stacked_in_flight: 0,
+            deeplink_os_registered: false,
+            feature_options_open: None,
+            engine_popover_open: None,
+        };
+        let mut state = LabUiState::default();
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("compact_footer_test").show(ctx, |ui| {
+                    render_lab_compact_footer(ui, &p, &view, &mut state, &mut actions);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_lab_with_footer_mode(ui, &p, &view, &mut state, true, &mut actions);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_text_rects(&clipped.shape, &mut texts);
+        }
+        let sample_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Try a sample prompt")
+            .map(|(_, r)| *r)
+            .expect("7E: Try a sample prompt must render on empty Compact 480x760");
+        assert!(
+            sample_rect.bottom() <= 700.0,
+            "7E: Try a sample prompt must sit above the Compact 480x760 fold/footer, got bottom={}",
+            sample_rect.bottom()
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "Refine"),
+            "default unscored primary CTA must be Refine: {texts:?}"
+        );
+
+        let ready_assess = LabAssessmentView {
+            score: Some(9.0),
+            prev_score: None,
+            summary: String::new(),
+            gaps: Vec::new(),
+            criteria: vec![
+                ("clarity".into(), 4.5),
+                ("context".into(), 4.5),
+                ("task".into(), 4.5),
+                ("constraints".into(), 4.5),
+                ("success criteria".into(), 4.5),
+                ("format".into(), 4.5),
+            ],
+            by: "Checker".into(),
+            gap_tiers: Vec::new(),
+            evaluated_rev: Some(1),
+            ready_as_written: true,
+            ceiling_reason: None,
+        };
+        let (badge, _) = readiness_badge(&p, Some(&ready_assess), false);
+        assert!(
+            badge.contains("Ready as written") && badge.contains("v1"),
+            "0-gap 9/10 badge must state Ready as written with revision binding, got: {badge}"
         );
     }
 }
