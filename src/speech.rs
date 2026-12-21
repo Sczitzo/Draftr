@@ -138,6 +138,19 @@ impl Speech {
         vocab: &str,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<String, String> {
+        self.transcribe_inner(samples, vocab, cancel, false)
+    }
+
+    pub(crate) fn transcribe_smart(
+        &mut self, samples: &[f32], vocab: &str, finishing: bool,
+    ) -> Result<String, String> {
+        self.transcribe_inner(samples, vocab, None, finishing)
+    }
+
+    fn transcribe_inner(
+        &mut self, samples: &[f32], vocab: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>, finishing: bool,
+    ) -> Result<String, String> {
         let is_canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         match self {
             Speech::Dll(e) => {
@@ -149,7 +162,7 @@ impl Speech {
                     if rms(chunk) < 1e-4 {
                         continue;
                     }
-                    let t = e.run(chunk)?;
+                    let t = e.run(chunk, finishing)?;
                     if !t.is_empty() {
                         parts.push(t);
                     }
@@ -891,7 +904,7 @@ impl DllEngine {
         }
     }
 
-    fn run(&mut self, chunk: &[f32]) -> Result<String, String> {
+    fn run(&mut self, chunk: &[f32], _finishing: bool) -> Result<String, String> {
         match &mut self.backend {
             #[cfg(any(not(windows), test))]
             DllBackend::InProcess(e) => {
@@ -899,7 +912,7 @@ impl DllEngine {
                 e.run_finite(&clean)
             }
             #[cfg(windows)]
-            DllBackend::Worker(w) => w.run(chunk),
+            DllBackend::Worker(w) => w.run(chunk, _finishing),
         }
     }
 }
@@ -1418,11 +1431,13 @@ impl WorkerReplies {
     ) -> WorkerReply {
         // No request IDs. Drain the startup ack or exactly one obsolete reply before sending again.
         let mut budget = budget;
+        // A blank fallback cannot supersede valid speech still on the GPU.
+        let mut fallback = || cpu().ok().filter(|text| !text.trim().is_empty());
         if self.pending {
             let previous = match self.poll(Duration::ZERO)? {
                 Some(reply) => reply,
                 None => {
-                    if let Ok(text) = cpu() { return Ok(Ok(text)); }
+                    if let Some(text) = fallback() { return Ok(Ok(text)); }
                     budget = None;
                     self.wait()?
                 }
@@ -1434,7 +1449,7 @@ impl WorkerReplies {
         stdin.flush()?;
         if let Some(limit) = budget {
             if let Some(reply) = self.poll(limit)? { return Ok(reply); }
-            if let Ok(text) = cpu() {
+            if let Some(text) = fallback() {
                 self.pending = true;
                 return Ok(Ok(text));
             }
@@ -1457,6 +1472,13 @@ impl GpuWarmup {
 
     fn active(&self) -> bool {
         self.fast < Self::SHORT_PREVIEWS
+    }
+
+    fn budget(&self, gpu: bool, finishing: bool, samples: usize) -> Option<Duration> {
+        // A new input length can stall even a warm GPU. Only actual stops
+        // retain the startup deadline, never ordinary background previews.
+        (gpu && (self.active() || finishing))
+            .then(|| Duration::from_millis(100 + 10 * (samples / SAMPLE_RATE) as u64))
     }
 
     fn observe(&mut self, missed_budget: bool, samples: usize) {
@@ -1581,23 +1603,25 @@ impl WorkerEngine {
         })
     }
 
-    fn try_exchange(&mut self, chunk: &[f32]) -> io::Result<Result<String, String>> {
+    fn try_exchange(&mut self, chunk: &[f32], finishing: bool) -> io::Result<Result<String, String>> {
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "speech worker stdin closed"))?;
-        // After startup use the normal GPU watchdog. A slow preview must not reload a second model.
-        let budget = (self.gpu && self.warmup.active())
-            .then(|| Duration::from_millis(100 + 10 * (chunk.len() / SAMPLE_RATE) as u64));
+        let budget = self.warmup.budget(self.gpu, finishing, chunk.len());
         let mut missed_budget = false;
         let result = self.replies.exchange(stdin, chunk, budget, || {
             missed_budget = true;
             if self.standby.is_none() {
                 self.standby = Some(Box::new(Self::spawn(&self.dir, &self.model, self.threads, false)?));
             }
-            self.standby.as_mut().unwrap().run(chunk)
+            self.standby.as_mut().unwrap().run(chunk, false)
         });
         if budget.is_some() && matches!(result, Ok(Ok(_))) {
+            // Retain the standby across a late reply and consecutive stop checks.
+            if missed_budget && finishing {
+                self.warmup = GpuWarmup::default();
+            }
             self.warmup.observe(missed_budget, chunk.len());
             if !self.warmup.active() {
                 if let Some(cpu) = self.standby.take() {
@@ -1608,18 +1632,18 @@ impl WorkerEngine {
         result
     }
 
-    fn run(&mut self, chunk: &[f32]) -> Result<String, String> {
+    fn run(&mut self, chunk: &[f32], finishing: bool) -> Result<String, String> {
         if chunk.is_empty() {
             return Ok(String::new());
         }
-        match self.try_exchange(chunk) {
+        match self.try_exchange(chunk, finishing) {
             Ok(Err(_)) if self.gpu => {
                 self.shutdown_child();
                 *self = match self.standby.take() {
                     Some(cpu) => *cpu,
                     None => Self::spawn(&self.dir, &self.model, self.threads, false)?,
                 };
-                self.run(chunk)
+                self.run(chunk, false)
             }
             Ok(res) => res,
             Err(err)
@@ -1636,10 +1660,10 @@ impl WorkerEngine {
                 // A retained standby may also have exited. Let it perform its one normal restart.
                 if let Some(cpu) = self.standby.take() {
                     *self = *cpu;
-                    return self.run(chunk);
+                    return self.run(chunk, false);
                 }
                 let mut fresh = Self::spawn(&self.dir, &self.model, self.threads, false)?;
-                let retry = fresh.try_exchange(chunk);
+                let retry = fresh.try_exchange(chunk, false);
                 match retry {
                     Ok(res) => {
                         *self = fresh;
@@ -2627,6 +2651,17 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_new_final_chunk_can_stall_even_after_gpu_warmup() {
+        let mut gpu = GpuWarmup::default();
+        for _ in 0..12 { gpu.observe(false, 16_000); }
+        assert!(!gpu.active());
+        assert_eq!(gpu.budget(true, false, 42_804), None);
+        assert_eq!(gpu.budget(false, true, 42_804), None);
+        assert_eq!(gpu.budget(true, true, 42_804), Some(Duration::from_millis(120)));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn cold_gpu_never_queues_audio_or_reuses_a_late_transcript() {
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let mut replies = WorkerReplies { rx, pending: false };
@@ -2664,6 +2699,26 @@ mod tests {
             assert_eq!(reply.unwrap(), Ok("current".into()));
             let mut sent = Cursor::new(wire);
             assert_eq!(read_run_req(&mut sent).unwrap().unwrap(), [0.1]);
+            assert_eq!(sent.position(), sent.get_ref().len() as u64);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blank_cpu_reply_cannot_replace_the_final_words() {
+        for pending in [false, true] {
+            let (tx, rx) = std::sync::mpsc::sync_channel(2);
+            let mut replies = WorkerReplies { rx, pending };
+            let mut wire = Vec::new();
+            let reply = replies.exchange(&mut wire, &[0.2], Some(Duration::ZERO), || {
+                if pending { tx.send(Ok(Ok("obsolete words".into()))).unwrap(); }
+                tx.send(Ok(Ok("do not send".into()))).unwrap();
+                Ok("  ".into())
+            });
+            assert_eq!(reply.unwrap(), Ok("do not send".into()));
+            assert!(!replies.pending);
+            let mut sent = Cursor::new(wire);
+            assert_eq!(read_run_req(&mut sent).unwrap().unwrap(), [0.2]);
             assert_eq!(sent.position(), sent.get_ref().len() as u64);
         }
     }

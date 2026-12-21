@@ -2689,7 +2689,7 @@ fn live_preview(
                 if let Ok(transcript) = resolve_incremental_transcript(
                     &audio, &snapshot, gen, &vocab, &snapshot.speech_language, silence_rms,
                     true, |chunk| {
-                        let text = eng.transcribe(&smart_audio(chunk), &vocab)?;
+                        let text = eng.transcribe_smart(&smart_audio(chunk), &vocab, pending)?;
                         if !text.is_empty() && chunk.len() <= speech::WHISPER_SERVER_MAX_CHUNK_SAMPLES {
                             last_decode = Some(SmartDecode::new(chunk, &text));
                         }
@@ -8430,6 +8430,11 @@ struct PreparedSpeech {
 }
 
 impl LiveCache {
+    fn matches_audio(&self, gen: u64, vocab: &str, language: &str, len: usize) -> bool {
+        self.gen == gen && !self.failed && !self.abandoned && self.vocab == vocab
+            && self.speech_language == language && self.committed_upto <= len
+    }
+
     fn prepared_for(&self, samples: &[f32], threshold: f32) -> Option<&PreparedSpeech> {
         self.prepared.as_ref().filter(|ready| {
             ready.committed == self.committed_upto && quiet_finish(samples, ready.end, threshold)
@@ -8647,13 +8652,7 @@ fn resolve_incremental_transcript(
     can_reuse_engine: bool,
     mut transcribe: impl FnMut(&[f32]) -> Result<String, String>,
 ) -> Result<IncrementalTranscript, String> {
-    let can_reuse = can_reuse_engine
-        && cache.gen == gen
-        && !cache.failed
-        && !cache.abandoned
-        && cache.vocab == vocab
-        && cache.speech_language == speech_language
-        && cache.committed_upto <= samples.len();
+    let can_reuse = can_reuse_engine && cache.matches_audio(gen, vocab, speech_language, samples.len());
 
     if can_reuse && cache.smart {
         if let Some(ready) = cache.prepared_for(samples, silence_rms) {
@@ -9747,6 +9746,79 @@ fn finish_live_polishing_for_gen(core: &Core, gen: u64) {
     }
 }
 
+// One internal pause can make "now" a separate sentence. Check the audio
+// itself because the preview may have committed on either side of the gap.
+fn confirm_joined_request(
+    raw: &str, samples: &[f32], transcribe: impl FnOnce(&[f32]) -> Result<String, String>,
+) -> Option<String> {
+    let prefix = raw.strip_suffix(". Now.")?;
+    if samples.len() > 6 * speech::SAMPLE_RATE || !prefix.starts_with("Please ")
+        || prefix.contains(['.', '?', '!', '\n']) || crate::formatting::apply_spoken_commands(raw).1
+    {
+        return None;
+    }
+    let mut gap = 0;
+    let last = samples.iter().rposition(|v| v.abs() >= 0.001)?;
+    for (i, &v) in samples[..=last].iter().enumerate().rev() {
+        if v.abs() < 0.001 {
+            gap += 1;
+        } else if gap >= speech::SAMPLE_RATE / 2 {
+            if gap > 8 * PREVIEW_WIN || last - i - gap > speech::SAMPLE_RATE {
+                return None;
+            }
+            // Keep 250 ms around the words. Never change the recording itself.
+            let from = i + 1 + speech::SAMPLE_RATE / 8;
+            let to = i + 1 + gap - speech::SAMPLE_RATE / 8;
+            let clip = [&samples[..from], &samples[to..]].concat();
+            let check = transcribe(&clip).ok()?;
+            return matches!(check.trim().strip_prefix(prefix), Some(" now." | ", now." | " now" | ", now"))
+                .then(|| format!("{prefix} now."));
+        } else {
+            gap = 0;
+        }
+    }
+    None
+}
+
+fn confirm_statement_period(
+    raw: &mut String, samples: &[f32], committed: usize, tail: &str,
+    transcribe: impl FnOnce(&[f32]) -> Result<String, String>,
+) {
+    // Confirm a missing period on just the
+    // last phrase, keeping the original words even when the decoder disagrees.
+    let limit = 6 * speech::SAMPLE_RATE;
+    let (phrase, audio) = if samples.len() <= limit {
+        (raw.as_str(), samples)
+    } else if committed > 0 && committed < samples.len()
+        && raw.strip_suffix(tail).is_some_and(|p| p.trim_end().ends_with(['.', '?', '!']))
+    {
+        (tail, &samples[committed..])
+    } else {
+        return;
+    };
+    if audio.len() > limit || !phrase.ends_with(char::is_alphabetic)
+        || phrase.contains(['.', '?', '!', '\n', ':', '/', '@'])
+        || phrase.split_whitespace().count() < 4 || crate::formatting::blocks_spoken_deletion(phrase)
+    {
+        return;
+    }
+    let lead = phrase.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    if crate::formatting::may_start_question(&lead) || matches!(lead.as_str(), "when" | "which" | "whose" | "whom")
+        || crate::formatting::apply_spoken_commands(raw).1
+    {
+        return;
+    }
+    // Normalize only exact zero padding. Never trim a soft final sound.
+    let Some(last) = audio.iter().rposition(|&v| v != 0.) else { return };
+    let mut clip = audio[..=last].to_vec();
+    clip.resize(clip.len() + speech::SAMPLE_RATE * 150 / 1000, 0.);
+    if let Ok(check) = transcribe(&clip) {
+        if check.trim().strip_suffix('.') == Some(phrase) {
+            raw.push('.');
+        }
+    }
+}
+
 // The ordinary cleanup-off path still rewrites self-corrections and can run
 // transforms. A Smart plain finish keeps the recognizer's words, while still
 // honoring explicit commands such as "scratch that" and "new line".
@@ -9828,7 +9900,7 @@ fn process_dictation_into_delivery(
             cache.clone()
         };
         let can_reuse_engine = g.as_ref().is_some_and(Speech::supports_live_preview);
-        resolve_incremental_transcript(
+        let mut result = resolve_incremental_transcript(
             &samples,
             &cache_snapshot,
             gen,
@@ -9838,12 +9910,37 @@ fn process_dictation_into_delivery(
             can_reuse_engine,
             |slice| match g.as_mut() {
                 Some(e @ Speech::Dll(_)) if cache_snapshot.gen == gen && cache_snapshot.smart => {
-                    e.transcribe(&smart_audio(slice), &effective_vocab)
+                    e.transcribe_smart(&smart_audio(slice), &effective_vocab, true)
                 }
                 Some(e) => e.transcribe(slice, &effective_vocab),
                 None => Err("the speech engine isn't loaded".into()),
             },
-        )
+        );
+        if can_reuse_engine && cache_snapshot.smart && s.speech_language == "en"
+            && cache_snapshot.matches_audio(gen, &effective_vocab, &s.speech_language, samples.len())
+        {
+            if let (Ok(t), Some(engine @ Speech::Dll(_))) = (&mut result, g.as_mut()) {
+                let decode = |clip: &[f32]| engine.transcribe_smart(&smart_audio(clip), &effective_vocab, true);
+                if t.raw.ends_with(". Now.") {
+                    if let Some(joined) = confirm_joined_request(&t.raw, &samples, decode) {
+                        t.raw = joined;
+                        t.tail_raw.clone_from(&t.raw);
+                        t.committed_count = 0;
+                        t.preclean_eligible = false;
+                    }
+                } else if capture.smart_plain || samples.len() <= 6 * speech::SAMPLE_RATE {
+                    let before = t.raw.len();
+                    confirm_statement_period(&mut t.raw, &samples, cache_snapshot.committed_upto, &t.tail_raw, decode);
+                    if t.raw.len() != before && !capture.smart_plain {
+                        // Only short requests need a new cleanup after a confirmed edit.
+                        t.tail_raw.clone_from(&t.raw);
+                        t.committed_count = 0;
+                        t.preclean_eligible = false;
+                    }
+                }
+            }
+        }
+        result
     };
     let speech_secs = t0.elapsed().as_secs_f32();
     let transcript = match transcription {
@@ -11631,6 +11728,91 @@ mod offline_flow {
         assert_eq!(read(&cache, &audio), "fresh");
         audio.extend(vec![0.15; 1600]);
         assert_eq!(read(&cache, &audio), "fresh");
+    }
+
+    #[test]
+    fn plain_stop_requires_identical_words_before_adding_a_period() {
+        let mut audio = vec![0.1; 31_355];
+        audio.extend([0.; 8000]);
+        for original in ["The meeting is at noon", "Let's meet Monday, sorry, Tuesday"] {
+            let mut text = original.to_owned();
+            confirm_statement_period(&mut text, &audio, 18_560, "Tuesday", |clip| {
+                assert_eq!(&clip[..31_355], &audio[..31_355]);
+                assert!(clip[31_355..].iter().all(|s| *s == 0.));
+                Ok(format!("{original}."))
+            });
+            assert_eq!(text, format!("{original}."));
+        }
+        for check in ["The meeting is at one.", "The meeting is at noon?", "The meeting is at noon", ""] {
+            let mut text = "The meeting is at noon".to_owned();
+            confirm_statement_period(&mut text, &audio, 0, "", |_| Ok(check.into()));
+            assert_eq!(text, "The meeting is at noon");
+        }
+        for raw in ["Did you delete that", "We said new paragraph", "The meeting is at noon.",
+            "Meet Sam", "Send the file to", "Schedule the call tomorrow?"] {
+            let mut text = raw.to_owned();
+            confirm_statement_period(&mut text, &audio, 0, "", |_| panic!("unexpected retry for {raw}"));
+            assert_eq!(text, raw);
+        }
+    }
+
+    #[test]
+    fn long_plain_stop_checks_only_the_final_phrase() {
+        let mut audio = vec![0.1; 116 * speech::SAMPLE_RATE];
+        let end = audio.len();
+        audio[end-911..].fill(0.);
+        let tail = "Please tell everyone about the new location";
+        let mut raw = format!("Previous words. {tail}");
+        confirm_statement_period(&mut raw, &audio, end-86_240, tail, |chunk| {
+            assert!(chunk.len() < 6 * speech::SAMPLE_RATE);
+            assert_eq!(&chunk[..86_240-911], &audio[end-86_240..end-911]);
+            Ok(format!("{tail}."))
+        });
+        assert_eq!(raw, format!("Previous words. {tail}."));
+        let mut question = "Can you check the latest figures for us".to_owned();
+        confirm_statement_period(&mut question, &audio, end-86_240, "the latest figures for us",
+            |_| Ok("the latest figures for us.".into()));
+        assert_eq!(question, "Can you check the latest figures for us");
+        for cut in [0, end+1, end] {
+            let mut text = format!("Previous words. {tail}");
+            confirm_statement_period(&mut text, &audio, cut, tail, |_| panic!("invalid boundary"));
+        }
+    }
+
+    #[test]
+    fn short_request_joins_now_only_after_an_identical_continuation() {
+        let mut audio = vec![0.1; 40000];
+        audio[22000..33000].fill(0.);
+        for (reply, expected) in [
+            ("Please close the door, now.", Some("Please close the door now.")),
+            ("Please close the door now.", Some("Please close the door now.")),
+            ("Please close a door now.", None), ("Please close the door. Now.", None),
+            ("Please close the door now?", None), ("Please close the door later.", None),
+        ] {
+            let result = confirm_joined_request("Please close the door. Now.", &audio, |clip| {
+                assert_eq!(&clip[..22000], &audio[..22000]);
+                assert_eq!(&clip[clip.len()-7000..], &audio[33000..]);
+                Ok(reply.into())
+            });
+            assert_eq!(result.as_deref(), expected);
+        }
+        for raw in ["We closed the door. Now.", "Please close the door. Wait.", "Please stop? Now.",
+                    "Please close it. New paragraph. Now."] {
+            assert!(confirm_joined_request(raw, &audio, |_| panic!("must keep {raw}")).is_none());
+        }
+        audio[10_000..22_000].fill(0.);
+        assert!(confirm_joined_request("Please close the door. Now.", &audio,
+            |_| panic!("keep a long intentional pause")).is_none());
+    }
+
+    #[test]
+    fn final_phrase_checks_require_the_same_live_recording_and_settings() {
+        let cache = LiveCache { gen: 7, committed_upto: 24_000, ..LiveCache::default() };
+        assert!(cache.matches_audio(7, "", "en", 24_000));
+        assert!(!cache.matches_audio(8, "", "en", 24_000));
+        assert!(!cache.matches_audio(7, "Eric", "en", 24_000));
+        assert!(!cache.matches_audio(7, "", "de", 24_000));
+        assert!(!cache.matches_audio(7, "", "en", 23_999));
     }
 
     #[test]
