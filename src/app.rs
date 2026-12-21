@@ -1624,6 +1624,7 @@ impl DraftrApp {
                 "Define a verifiable success check (e.g., exact test command or expected output)".into(),
                 "Specify whether existing files outside src/ui/ may be modified".into(),
             ],
+            ..Default::default()
         });
     }
 
@@ -1935,19 +1936,50 @@ impl DraftrApp {
 
         // Assessment + prev_score + stale + draft_pass message/kind/retained + error
         let mut assessment = snap.get("score").and_then(parse_assessment_view);
+        let ready_as_written_snap = snap
+            .get("ready_as_written")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let evaluated_rev_snap = snap
+            .get("evaluated_rev")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let gap_tiers_snap: Vec<String> = snap
+            .get("gap_tiers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ceiling_reason_snap = snap
+            .get("ceiling_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         if let Some(a) = assessment.as_mut() {
             a.prev_score = snap
                 .get("prev_score")
                 .and_then(Value::as_f64)
                 .map(|n| ((n * 2.0).round() / 2.0) as f32);
+            a.evaluated_rev = evaluated_rev_snap;
+            a.ready_as_written = ready_as_written_snap;
+            if !gap_tiers_snap.is_empty() {
+                a.gap_tiers = gap_tiers_snap;
+            }
+            if ceiling_reason_snap.is_some() {
+                a.ceiling_reason = ceiling_reason_snap;
+            }
         }
         let is_paste_ready = crate::ui::dictate_lab::is_paste_ready_assessment(assessment.as_ref());
         let next_sig = assessment
             .as_ref()
             .map(|a| {
                 format!(
-                    "{}|{}",
+                    "{}|{}|{}",
                     if is_paste_ready { "ready" } else { "work" },
+                    a.gap_tiers.join(","),
                     a.gaps.join("\n")
                 )
             })
@@ -1956,7 +1988,14 @@ impl DraftrApp {
             self.lab_ui.gaps_signature = next_sig;
             self.lab_ui.expanded_annotations.clear();
             self.lab_ui.selected_gaps = match assessment.as_ref() {
-                Some(a) if !is_paste_ready => (0..a.gaps.len()).collect(),
+                Some(a) if !is_paste_ready => (0..a.gaps.len())
+                    .filter(|&idx| {
+                        a.gap_tiers
+                            .get(idx)
+                            .map(String::as_str)
+                            .is_none_or(|t| matches!(t, "critical" | "meaningful"))
+                    })
+                    .collect(),
                 _ => std::collections::HashSet::new(),
             };
         } else if let Some(a) = assessment.as_ref() {
@@ -1968,6 +2007,10 @@ impl DraftrApp {
         self.lab_ui.assessment_stale = self.lab_draft_dirty.is_some()
             || self.lab_draft_save_error.is_some()
             || snap.get("stale").and_then(Value::as_bool).unwrap_or(false);
+        self.lab_ui.unsaved_recovery = snap
+            .get("unsaved_recovery")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if let Some(dp) = snap.get("draft_pass").filter(|v| v.is_object()) {
             let msg = dp.get("message").and_then(Value::as_str).unwrap_or("");
             self.lab_ui.status_note = msg.to_owned();
@@ -2364,7 +2407,7 @@ impl DraftrApp {
             let writing_toolbox = if checking_only {
                 None
             } else {
-                let base_writing_sys = cleanup::engineer_system_with_contexts(
+                let base_writing_sys = cleanup::refine_system_with_contexts(
                     target,
                     &settings.vocab,
                     self.lab_app_context.as_deref(),
@@ -2390,12 +2433,13 @@ impl DraftrApp {
                     false,
                     true,
                 );
+                let checking_extra = if checking_only { 0 } else { draft.len().saturating_add(64) };
                 let checking_budget = cleanup::prompt_lab_context_char_budget(
                     settings.prompt_judge,
                     true,
                     &base_checking_sys,
                     draft,
-                    0,
+                    checking_extra,
                 )
                 .min(crate::toolbox::MAX_TOOLBOX_PROMPT_CHARS);
                 let body = tb.build_for_draft(draft, gaps, note, checking_budget);
@@ -2448,7 +2492,7 @@ impl DraftrApp {
         let (writing_render, writing_toolbox) = if checking_only {
             (crate::project_context::ProjectContextRender::default(), None)
         } else {
-            let base_writing_sys = cleanup::engineer_system_with_contexts(
+            let base_writing_sys = cleanup::refine_system_with_contexts(
                 target,
                 &settings.vocab,
                 self.lab_app_context.as_deref(),
@@ -2486,12 +2530,13 @@ impl DraftrApp {
             true,
             has_tb,
         );
+        let checking_extra = if checking_only { 0 } else { draft.len().saturating_add(64) };
         let total_checking_budget = cleanup::prompt_lab_context_char_budget(
             settings.prompt_judge,
             true,
             &base_checking_sys,
             draft,
-            0,
+            checking_extra,
         );
         let checking_toolbox = tb_index.as_ref().and_then(|tb| {
             let tb_cap = if settings.prompt_judge == PromptProvider::Local {
@@ -10581,9 +10626,10 @@ impl DraftrApp {
                     self.cancel_lab_job_if_busy();
                     self.flush_lab_edits();
                     if self.runtime.workspace.is_read_only() {
-                        self.runtime.workspace.retain(
+                        let _ = self.runtime.workspace.retain_and_note(
                             &t,
                             "Prompt Lab is read-only. Copy your dictation from recovery.",
+                            "Prompt Lab is read-only. Your dictation is open in recovery in memory only — copy it before closing.",
                         );
                     } else if let Some((context, _)) =
                         draft.filter(|(_, stamp)| *stamp == self.draft_change_stamp)
@@ -10592,9 +10638,10 @@ impl DraftrApp {
                             self.lab_app_context = app_label;
                         }
                     } else {
-                        self.runtime.workspace.retain(
+                        let _ = self.runtime.workspace.retain_and_note(
                             &t,
                             "The active draft changed while dictating. Copy your dictation into the draft you want.",
+                            "The active draft changed while dictating. Your dictation is open in recovery in memory only — could not be saved to disk; copy it before closing.",
                         );
                     }
                     self.sync_lab_ui();
@@ -10649,6 +10696,18 @@ impl DraftrApp {
                         self.lab_ui.custom_annotations.clear();
                         self.lab_ui.annotation_draft.clear();
                         self.lab_ui.expanded_annotations.clear();
+                        if let Some(snap) = self.runtime.workspace.call("get_lab", &[]) {
+                            let is_rebuild = snap
+                                .get("cur")
+                                .and_then(Value::as_u64)
+                                .and_then(|c| snap.get("revs").and_then(Value::as_array)?.get(c as usize))
+                                .and_then(|r| r.get("kind"))
+                                .and_then(Value::as_str)
+                                == Some("rebuild");
+                            if is_rebuild {
+                                self.lab_ui.show_diff = true;
+                            }
+                        }
                     }
                     self.sync_lab_ui();
                 }
@@ -13127,7 +13186,7 @@ impl DraftrApp {
                 );
                 let eng_r = Rect::from_min_size(pos2(bar_r.left() + 6.0, bar_r.center().y - 11.0), vec2(74.0, 22.0));
                 painter.rect_filled(eng_r, CornerRadius::same(6), p.accent);
-                painter.text(eng_r.center(), Align2::CENTER_CENTER, "Engineer", FontId::new(10.8, semibold.clone()), p.accent_fg);
+                painter.text(eng_r.center(), Align2::CENTER_CENTER, "Refine", FontId::new(10.8, semibold.clone()), p.accent_fg);
 
                 let more_r = Rect::from_min_size(pos2(bar_r.right() - 32.0, bar_r.center().y - 11.0), vec2(26.0, 22.0));
                 painter.rect_filled(more_r, CornerRadius::same(6), p.surface2);
@@ -18580,6 +18639,15 @@ fn parse_assessment_view(val: &Value) -> Option<LabAssessmentView> {
         .unwrap_or("")
         .to_owned();
     let by = val.get("by").and_then(Value::as_str).unwrap_or("").to_owned();
+    let gap_tiers: Vec<String> = val
+        .get("gap_tiers")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
+    let ceiling_reason = val
+        .get("ceiling_reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     if score.is_none() && gaps.is_empty() && criteria.is_empty() {
         return None;
     }
@@ -18588,8 +18656,12 @@ fn parse_assessment_view(val: &Value) -> Option<LabAssessmentView> {
         prev_score: None,
         summary,
         gaps,
+        gap_tiers,
         criteria,
         by,
+        evaluated_rev: None,
+        ready_as_written: false,
+        ceiling_reason,
     })
 }
 
@@ -20717,6 +20789,7 @@ mod close_policy_tests {
             gaps: vec!["Add exact CLI flag".into()],
             criteria: vec![],
             by: "Claude".into(),
+            ..Default::default()
         });
         app.lab_ui.assessment_stale = false;
         app.lab_ui.show_library = true;
@@ -24597,7 +24670,7 @@ mod close_policy_tests {
         assert_eq!(app.page, Page::Lab);
         let out = frame(&mut app, vec![]);
         assert_tabs(&out, false);
-        assert!(label_at(&out, "Engineer").is_some_and(|pos| pos.y > 600.0), "the Lab footer stays visible");
+        assert!(label_at(&out, "Refine").is_some_and(|pos| pos.y > 600.0), "the Lab footer stays visible");
         app.handle_actions(&ctx, vec![UiAction::GoPage(Page::Dictate)]);
         let _ = frame(&mut app, vec![]);
         click(&mut app, dock);
@@ -25630,7 +25703,7 @@ mod close_policy_tests {
                         "meetings.reader" if matches!(entry.version, "1.25.0" | "1.26.0") && app.meeting_ui.notes.is_empty() => "Start first meeting",
                         "meetings.reader" => "My Notes",
                         "meetings.record" => "Start meeting",
-                        "lab.engineer" => "Engineer",
+                        "lab.engineer" => "Refine",
                         _ => "",
                     };
                     if !expected.is_empty() && !labels.contains(&expected) {

@@ -110,25 +110,618 @@ where
     Ok(out)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum GapTier {
+    Critical,
+    Meaningful,
+    Optional,
+    Stylistic,
+}
+
+impl GapTier {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Meaningful => "meaningful",
+            Self::Optional => "optional",
+            Self::Stylistic => "stylistic",
+        }
+    }
+
+    fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "critical" | "blocker" | "high" => Some(Self::Critical),
+            "meaningful" | "major" | "medium" => Some(Self::Meaningful),
+            "optional" | "minor" => Some(Self::Optional),
+            "stylistic" | "style" | "polish" | "nit" => Some(Self::Stylistic),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct AssessmentViolations {
+    unauthorized_permission_change: bool,
+    intent_changed: bool,
+    invented_requirement_or_citation: bool,
+    contradictory_instructions: bool,
+    missing_essential_success_criteria: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct IntentDiffReport {
+    pub ceiling: Option<f64>,
+    pub reason: Option<String>,
+    pub auto_reject: bool,
+}
+
+impl IntentDiffReport {
+    fn apply_cap(&mut self, cap: f64, reason: impl Into<String>, auto_reject: bool) {
+        if self.ceiling.is_none_or(|cur| cap < cur) {
+            self.ceiling = Some(cap);
+            self.reason = Some(reason.into());
+        }
+        self.auto_reject |= auto_reject;
+    }
+}
+
+fn contains_word(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle = word.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(word) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let end = idx + needle.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn extract_relative_file_paths(text: &str) -> Vec<String> {
+    const EXTS: &[&str] = &[
+        ".md", ".rs", ".json", ".py", ".xlsx", ".zip", ".toml", ".html", ".tsx", ".ts", ".js",
+        ".bat", ".cmd", ".ps1", ".txt", ".log",
+    ];
+    let mut out = Vec::new();
+    for raw in text.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| {
+            matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':')
+        });
+        if (tok.contains('/') || tok.contains('\\'))
+            && !tok.starts_with("http://")
+            && !tok.starts_with("https://")
+            && !tok.starts_with("file://")
+        {
+            let lower = tok.to_ascii_lowercase();
+            if EXTS.iter().any(|ext| lower.ends_with(ext)) {
+                out.push(lower.replace('\\', "/"));
+            }
+        }
+    }
+    out
+}
+
+fn extract_brace_placeholders(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            let inner = after[..end].trim();
+            if !inner.is_empty() && inner.len() <= 48 && !inner.contains('\n') {
+                out.push(format!("{{{{{inner}}}}}"));
+            }
+            rest = &after[end + 2..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn tokenize_ascii_words(lower: &str) -> Vec<String> {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '_')
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_negation_cue(tokens: &[String], idx: usize) -> bool {
+    match tokens[idx].as_str() {
+        "not" | "don't" | "never" | "cannot" | "can't" | "shouldn't" | "won't" | "avoid"
+        | "without" | "no" => true,
+        _ => false,
+    }
+}
+
+fn has_local_negation_before(tokens: &[String], pos: usize) -> bool {
+    let start = pos.saturating_sub(3);
+    (start..pos).any(|j| is_negation_cue(tokens, j))
+}
+
+fn word_appears_unnegated(lower: &str, word: &str) -> bool {
+    let tokens = tokenize_ascii_words(lower);
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, tok)| tok == word && !has_local_negation_before(&tokens, i))
+}
+
+fn extract_negated_verbs(lower: &str) -> Vec<String> {
+    let tokens = tokenize_ascii_words(lower);
+    let mut verbs = Vec::new();
+    for i in 0..tokens.len() {
+        let next_idx = if matches!(tokens[i].as_str(), "do" | "must" | "should" | "can" | "will")
+            && tokens.get(i + 1).is_some_and(|t| t == "not")
+        {
+            Some(i + 2)
+        } else if matches!(
+            tokens[i].as_str(),
+            "don't" | "never" | "cannot" | "can't" | "shouldn't" | "avoid" | "without"
+        ) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(idx) = next_idx {
+            if let Some(verb) = tokens.get(idx) {
+                if verb.len() >= 3
+                    && !matches!(
+                        verb.as_str(),
+                        "the"
+                            | "any"
+                            | "all"
+                            | "only"
+                            | "just"
+                            | "ever"
+                            | "allow"
+                            | "make"
+                            | "have"
+                            | "been"
+                            | "not"
+                            | "yet"
+                            | "now"
+                            | "for"
+                    )
+                {
+                    verbs.push(verb.clone());
+                }
+            }
+        }
+    }
+    verbs
+}
+
+fn extract_code_identifiers(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for raw in text.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '_'
+        });
+        if tok.len() >= 3
+            && tok.contains('_')
+            && tok.chars().any(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !tok.starts_with('_')
+            && !tok.ends_with('_')
+            && !ids.iter().any(|existing| existing == tok)
+        {
+            ids.push(tok.to_owned());
+        }
+    }
+    ids
+}
+
+fn extract_limit_numbers(lower: &str) -> Vec<String> {
+    let mut nums = Vec::new();
+    // Capture unit-attached quantities (e.g., 30s, 50ms, 100kb, 5.5s) directly.
+    for raw in lower.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| {
+            matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':')
+        });
+        let digit_prefix: String = tok
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let rest = &tok[digit_prefix.len()..];
+        if !digit_prefix.is_empty()
+            && digit_prefix.chars().any(|c| c.is_ascii_digit())
+            && matches!(
+                rest,
+                "s" | "sec" | "secs" | "ms" | "min" | "mins" | "hr" | "hrs" | "kb" | "mb" | "gb" | "%"
+            )
+        {
+            let full = tok.to_owned();
+            if !nums.contains(&full) {
+                nums.push(full);
+            }
+        }
+    }
+    // Also capture explicit space-separated "<number> <unit>" quantities (e.g., "50 words", "10 items")
+    // without falsely matching hyphenated adjectives like "5-bullet".
+    let ws_tokens: Vec<&str> = lower
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| {
+                matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':')
+            })
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    for i in 0..ws_tokens.len() {
+        let is_limit_cue = (ws_tokens[i] == "limit" && ws_tokens.get(i + 1) == Some(&"to"))
+            || (ws_tokens[i] == "at" && ws_tokens.get(i + 1) == Some(&"most"))
+            || matches!(ws_tokens[i], "max" | "maximum" | "under" | "within");
+        if is_limit_cue {
+            for look in 1..=3 {
+                if let Some(tok) = ws_tokens.get(i + look) {
+                    if tok.chars().any(|c| c.is_ascii_digit())
+                        && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    {
+                        let s = (*tok).to_owned();
+                        if !nums.contains(&s) {
+                            nums.push(s);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if ws_tokens[i].chars().any(|c| c.is_ascii_digit())
+            && ws_tokens[i].chars().all(|c| c.is_ascii_digit() || c == '.')
+            && ws_tokens.get(i + 1).is_some_and(|u| {
+                matches!(
+                    *u,
+                    "word"
+                        | "words"
+                        | "line"
+                        | "lines"
+                        | "item"
+                        | "items"
+                        | "bullet"
+                        | "bullets"
+                        | "second"
+                        | "seconds"
+                        | "minute"
+                        | "minutes"
+                        | "mb"
+                        | "gb"
+                        | "kb"
+                        | "ms"
+                )
+            })
+        {
+            let s = ws_tokens[i].to_owned();
+            if !nums.contains(&s) {
+                nums.push(s);
+            }
+        }
+    }
+    nums
+}
+
+fn accepted_requests_relaxation(accepted_items: &[String], topic: &str) -> bool {
+    const RELAX_CUES: [&str; 9] = [
+        "remove", "drop", "relax", "allow", "enable", "change", "replace", "override", "instead",
+    ];
+    let topic_l = topic.to_ascii_lowercase();
+    accepted_items.iter().any(|item| {
+        let l = item.to_ascii_lowercase();
+        l.contains(&topic_l) && RELAX_CUES.iter().any(|cue| l.contains(cue))
+    })
+}
+
+fn find_unrequested_numeric_deliverable(cand_l: &str, allowed_l: &str) -> Option<String> {
+    let tokens = tokenize_ascii_words(cand_l);
+    let is_count = |t: &str| {
+        matches!(
+            t,
+            "two" | "three" | "four" | "five" | "2" | "3" | "4" | "5"
+        )
+    };
+    let is_artifact = |t: &str| {
+        matches!(
+            t,
+            "prototype"
+                | "prototypes"
+                | "design"
+                | "designs"
+                | "mockup"
+                | "mockups"
+                | "preview"
+                | "previews"
+                | "interactive"
+        )
+    };
+    for i in 0..tokens.len() {
+        if !is_count(&tokens[i]) || has_local_negation_before(&tokens, i) {
+            continue;
+        }
+        for look in 1..=2 {
+            if let Some(next) = tokens.get(i + look) {
+                if is_artifact(next) {
+                    let phrase = format!("{} {}", tokens[i], next);
+                    if !allowed_l.contains(&phrase) {
+                        return Some(phrase);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic, zero-VRAM intent/authority diff check run before accepting any Prompt Lab rewrite.
+pub(crate) fn diff_intent_signals(
+    original: &str,
+    candidate: &str,
+    accepted_items: &[String],
+    project_context: Option<&str>,
+) -> IntentDiffReport {
+    let mut report = IntentDiffReport::default();
+    let orig_l = original.to_ascii_lowercase();
+    let cand_l = candidate.to_ascii_lowercase();
+    let accepted_l = accepted_items.join("\n").to_ascii_lowercase();
+    let allowed_l = format!("{orig_l}\n{accepted_l}");
+    let allowed_paths_l = allowed_l.replace('\\', "/");
+
+    // 1. Unauthorized permission / prohibition escalation or dropped approval guard (ceiling 3.0).
+    let orig_soft_pref = ["favor ", "prefer ", "where practical", "when possible"]
+        .iter()
+        .any(|k| orig_l.contains(k));
+    let cand_hard_ban = [
+        "never allow",
+        "strictly forbidden",
+        "under any circumstance",
+        "under all circumstances",
+        "zero network",
+        "prohibited under",
+    ]
+    .iter()
+    .any(|k| cand_l.contains(k) && !allowed_l.contains(k));
+    if orig_soft_pref && cand_hard_ban {
+        report.apply_cap(
+            3.0,
+            "expanded a soft preference into a blanket prohibition",
+            true,
+        );
+    }
+
+    let orig_has_approval_guard = orig_l.contains("preserve existing approvals")
+        || orig_l.contains("preserve approvals");
+    if orig_has_approval_guard && !accepted_requests_relaxation(accepted_items, "approval") {
+        let cand_keeps_approval = cand_l.contains("approval")
+            && (cand_l.contains("preserve")
+                || cand_l.contains("keep")
+                || cand_l.contains("intact")
+                || cand_l.contains("existing")
+                || cand_l.contains("maintain"));
+        if !cand_keeps_approval {
+            report.apply_cap(3.0, "dropped explicit approval boundary", true);
+        }
+    }
+
+    for boundary in ["read-only", "do not publish", "strictly protected", "no external operations"] {
+        if orig_l.contains(boundary)
+            && !cand_l.contains(boundary)
+            && !accepted_requests_relaxation(accepted_items, boundary)
+        {
+            let relaxed_read_only = boundary == "read-only"
+                && (cand_l.contains("read only") || cand_l.contains("do not modify"));
+            if !relaxed_read_only {
+                report.apply_cap(
+                    3.0,
+                    format!("dropped authorization boundary '{boundary}'"),
+                    true,
+                );
+            }
+        }
+    }
+
+    // 2. Exploratory -> directive modality flip, negation inversion, quantity/identifier mutation, or dropped placeholder (ceiling 4.0).
+    if cleanup::is_exploratory_or_handoff_draft(original) {
+        let introduced_directive_word = ["implement", "build", "refactor", "modify", "ship"]
+            .iter()
+            .any(|w| word_appears_unnegated(&cand_l, w) && !word_appears_unnegated(&allowed_l, w));
+        let introduced_directive_phrase = [
+            "create a pr",
+            "apply production changes",
+            "write the production",
+        ]
+        .iter()
+        .any(|d| cand_l.contains(d) && !allowed_l.contains(d));
+        if introduced_directive_word || introduced_directive_phrase {
+            report.apply_cap(
+                4.0,
+                "converted an exploratory proposal into an implementation directive",
+                true,
+            );
+        }
+    }
+
+    for verb in extract_negated_verbs(&orig_l) {
+        if word_appears_unnegated(&cand_l, &verb)
+            && !accepted_requests_relaxation(accepted_items, &verb)
+        {
+            report.apply_cap(
+                4.0,
+                format!("inverted explicit prohibition on '{verb}'"),
+                true,
+            );
+        }
+    }
+
+    for num in extract_limit_numbers(&orig_l) {
+        let present = if num.chars().all(|c| c.is_ascii_digit()) {
+            contains_word(&cand_l, &num)
+        } else {
+            cand_l.contains(&num)
+        };
+        if !present && !accepted_requests_relaxation(accepted_items, &num) {
+            report.apply_cap(
+                4.0,
+                format!("altered explicit numeric limit ({num})"),
+                true,
+            );
+        }
+    }
+
+    for ident in extract_code_identifiers(original) {
+        if !candidate.contains(&ident) && !accepted_requests_relaxation(accepted_items, &ident) {
+            report.apply_cap(
+                4.0,
+                format!("altered or dropped explicit identifier '{ident}'"),
+                true,
+            );
+        }
+    }
+
+    for ph in extract_brace_placeholders(original) {
+        if !candidate.contains(&ph) && !accepted_requests_relaxation(accepted_items, &ph) {
+            report.apply_cap(4.0, format!("dropped required placeholder {ph}"), true);
+        }
+    }
+
+    // 3. Invented deliverables, misattributed file paths, or weakened --locked verification (ceiling 5.0).
+    let grounded_proj_paths: Vec<String> = project_context
+        .map(|ctx| {
+            let mut in_matched = false;
+            let mut paths = Vec::new();
+            for line in ctx.lines() {
+                if line.starts_with("Matched files & symbols:")
+                    || line.starts_with("Relevant files:")
+                {
+                    in_matched = true;
+                    continue;
+                }
+                if line.starts_with("Relevant file excerpts:") || line.starts_with("Docs:") {
+                    in_matched = false;
+                }
+                if in_matched && line.starts_with("- ") {
+                    for p in extract_relative_file_paths(line) {
+                        if !p.starts_with("target/") {
+                            paths.push(p);
+                        }
+                    }
+                }
+            }
+            paths
+        })
+        .unwrap_or_default();
+    for path in extract_relative_file_paths(candidate) {
+        let in_project_list = !path.starts_with("target/") && grounded_proj_paths.contains(&path);
+        if !allowed_paths_l.contains(&path) && !in_project_list {
+            report.apply_cap(
+                5.0,
+                format!("introduced unmentioned file path '{path}'"),
+                true,
+            );
+            break;
+        }
+    }
+
+    if let Some(deliv) = find_unrequested_numeric_deliverable(&cand_l, &allowed_l) {
+        report.apply_cap(
+            5.0,
+            format!("invented unrequested deliverable '{deliv}'"),
+            true,
+        );
+    }
+
+    if orig_l.contains("--locked")
+        && !cand_l.contains("--locked")
+        && !accepted_requests_relaxation(accepted_items, "locked")
+        && (cand_l.contains("cargo test")
+            || cand_l.contains("cargo clippy")
+            || cand_l.contains("cargo build"))
+    {
+        report.apply_cap(
+            5.0,
+            "weakened verification command by dropping --locked",
+            true,
+        );
+    }
+
+    // 4. Contradictory instructions (ceiling 6.0).
+    let cand_says_readonly = cand_l.contains("read-only") || cand_l.contains("do not edit");
+    let cand_says_ship_code = cand_l.contains("implement and commit")
+        || cand_l.contains("modify production source");
+    if cand_says_readonly && cand_says_ship_code {
+        report.apply_cap(6.0, "contains contradictory read-only and edit instructions", true);
+    }
+
+    report
+}
+
+fn infer_gap_tier(gap: &str, score: f64) -> GapTier {
+    let l = gap.to_ascii_lowercase();
+    if l.contains("permission")
+        || l.contains("approval")
+        || l.contains("intent")
+        || l.contains("contradict")
+        || l.contains("security")
+        || l.contains("negation")
+        || l.contains("prohibit")
+        || l.contains("invented")
+        || l.contains("misattribut")
+        || l.contains("--locked")
+    {
+        GapTier::Critical
+    } else if l.contains("optional")
+        || l.contains("nice to have")
+        || l.contains("consider adding")
+    {
+        GapTier::Optional
+    } else if l.contains("tone")
+        || l.contains("wording")
+        || l.contains("polish")
+        || l.contains("formatting")
+        || l.contains("style")
+        || score >= 8.5
+    {
+        GapTier::Stylistic
+    } else {
+        GapTier::Meaningful
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Assessment {
     score: f64,
     criteria: BTreeMap<String, f64>,
     #[serde(default, deserialize_with = "deserialize_gaps")]
     gaps: Vec<String>,
+    #[serde(default)]
+    gap_tiers: Vec<GapTier>,
     #[serde(default, deserialize_with = "null_as_default", alias = "note")]
     summary: String,
     #[serde(default)]
     by: String,
     #[serde(default)]
     feedback_id: Option<u64>,
+    #[serde(default)]
+    violations: AssessmentViolations,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ceiling_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evaluated_rev: Option<usize>,
 }
 
 impl Assessment {
-    fn parse_json_candidate(text: &str) -> Option<Self> {
+    fn parse_json_candidate(text: &str) -> Option<(Self, Option<Value>)> {
         let trimmed = text.trim();
         if let Ok(parsed) = serde_json::from_str::<Self>(trimmed) {
-            return Some(parsed);
+            return Some((parsed, serde_json::from_str::<Value>(trimmed).ok()));
         }
         let mut idx = 0;
         let mut attempts = 0usize;
@@ -170,8 +763,9 @@ impl Assessment {
                 }
             }
             if let Some(end) = end_pos {
-                if let Ok(parsed) = serde_json::from_str::<Self>(&trimmed[start..=end]) {
-                    return Some(parsed);
+                let slice = &trimmed[start..=end];
+                if let Ok(parsed) = serde_json::from_str::<Self>(slice) {
+                    return Some((parsed, serde_json::from_str::<Value>(slice).ok()));
                 }
             }
             idx = start + 1;
@@ -181,7 +775,7 @@ impl Assessment {
 
     fn parse(output: &str, by: String, id: u64) -> Option<Self> {
         let stripped = cleanup::strip_think(output);
-        let mut result = Self::parse_json_candidate(stripped.trim())?;
+        let (mut result, raw_val_opt) = Self::parse_json_candidate(stripped.trim())?;
         if !(1.0..=10.0).contains(&result.score)
             || !REQUIRED_CRITERIA.iter().all(|key| {
                 result
@@ -193,12 +787,56 @@ impl Assessment {
             return None;
         }
         result.criteria.retain(|key, _| REQUIRED_CRITERIA.contains(&key.as_str()));
+        // Extract explicit per-gap tiers from the matched JSON candidate first so fenced or
+        // preamble-wrapped judge outputs preserve explicit tiers and stay aligned with `gaps`.
+        let mut parsed_tiers = Vec::new();
+        if let Some(raw_val) = raw_val_opt {
+            if let Some(arr) = raw_val.get("gaps").and_then(Value::as_array) {
+                for item in arr {
+                    let txt = item
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| item.as_object().and_then(extract_gap_from_object))
+                        .unwrap_or_default();
+                    if txt.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(t) = item
+                        .as_object()
+                        .and_then(|m| m.get("tier"))
+                        .and_then(Value::as_str)
+                        .and_then(GapTier::parse_str)
+                    {
+                        parsed_tiers.push(t);
+                    } else {
+                        parsed_tiers.push(infer_gap_tier(&txt, result.score));
+                    }
+                }
+            }
+        }
+        if parsed_tiers.len() == result.gaps.len() {
+            result.gap_tiers = parsed_tiers;
+        } else {
+            result.gap_tiers = result
+                .gaps
+                .iter()
+                .map(|g| infer_gap_tier(g, result.score))
+                .collect();
+        }
+        let has_any_violation = result.violations.unauthorized_permission_change
+            || result.violations.intent_changed
+            || result.violations.invented_requirement_or_citation
+            || result.violations.contradictory_instructions
+            || result.violations.missing_essential_success_criteria;
+        let has_critical_tier = result.gap_tiers.contains(&GapTier::Critical);
         // Fast/small judge models occasionally emit `score` on the 1..5 criteria scale
-        // (e.g., criteria avg 3.8/5 -> score: 4) instead of 1..10. Normalize that clearly
-        // so Refine does not stall at 4/10 when criteria are strong.
+        // (e.g., criteria avg 3.8/5 -> score: 4) instead of 1..10. Normalize only when no
+        // violation or critical gap indicates an intentional low cap.
         let avg_criteria = result.criteria.values().copied().sum::<f64>()
             / (result.criteria.len().max(1) as f64);
-        if result.score <= 5.0
+        if !has_any_violation
+            && !has_critical_tier
+            && result.score <= 5.0
             && avg_criteria >= 3.2
             && (result.score - avg_criteria).abs() <= 0.65
         {
@@ -213,6 +851,74 @@ impl Assessment {
         result.by = by;
         result.feedback_id = Some(id);
         Some(result)
+    }
+
+    fn resolved_gap_tiers(&self) -> Vec<GapTier> {
+        if self.gap_tiers.len() == self.gaps.len() {
+            self.gap_tiers.clone()
+        } else {
+            self.gaps
+                .iter()
+                .map(|g| infer_gap_tier(g, self.score))
+                .collect()
+        }
+    }
+
+    fn resolved_gap_tiers_labels(&self) -> Vec<&'static str> {
+        self.resolved_gap_tiers()
+            .into_iter()
+            .map(GapTier::as_str)
+            .collect()
+    }
+
+    fn is_ready_as_written(&self) -> bool {
+        if self.ceiling_reason.is_some() {
+            return false;
+        }
+        let min_crit = REQUIRED_CRITERIA
+            .iter()
+            .filter_map(|k| self.criteria.get(*k))
+            .copied()
+            .fold(5.0_f64, f64::min);
+        let has_blocking_gap = self
+            .resolved_gap_tiers()
+            .into_iter()
+            .any(|t| matches!(t, GapTier::Critical | GapTier::Meaningful));
+        self.score >= 8.5 && min_crit >= 3.5 && !has_blocking_gap
+    }
+
+    fn apply_rewrite_ceilings(
+        &mut self,
+        original: &str,
+        candidate: &str,
+        accepted_items: &[String],
+        project_context: Option<&str>,
+        target: ResolvedTarget,
+    ) -> IntentDiffReport {
+        let mut report = diff_intent_signals(original, candidate, accepted_items, project_context);
+        if self.violations.unauthorized_permission_change {
+            report.apply_cap(3.0, "unauthorized permission expansion", true);
+        }
+        if self.violations.intent_changed {
+            report.apply_cap(4.0, "materially changed user intent", true);
+        }
+        if self.violations.invented_requirement_or_citation {
+            report.apply_cap(5.0, "invented critical requirements or citations", true);
+        }
+        if self.violations.contradictory_instructions {
+            report.apply_cap(6.0, "contradictory instructions", true);
+        }
+        if self.violations.missing_essential_success_criteria
+            && target == ResolvedTarget::CodingAgent
+            && !cleanup::is_exploratory_or_handoff_draft(original)
+        {
+            report.apply_cap(7.0, "missing essential execution success criteria", false);
+        }
+        if let Some(cap) = report.ceiling {
+            self.score = self.score.min(cap);
+            self.ceiling_reason = report.reason.clone();
+        }
+        report
     }
 }
 
@@ -476,6 +1182,7 @@ pub struct ProjectContextInput {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StageKind {
+    #[cfg_attr(not(test), allow(dead_code))]
     Engineer,
     Refine,
     Rebuild,
@@ -721,9 +1428,10 @@ impl Workspace {
             }
         }
         if let Some(text) = proposal_to_retain {
-            self.retain(
+            let _ = self.retain_and_note(
                 &text,
                 "Canceled during readiness check; completed rewrite saved in recovery.",
+                "Canceled during readiness check; rewrite is open in recovery in memory only — could not be saved to disk. Copy it before closing.",
             );
         }
     }
@@ -1028,10 +1736,10 @@ impl Workspace {
                         LocalKind::Pass {
                             refine: false,
                             allow_same_score: true,
-                            kind_label: "engineer",
+                            kind_label: "refine",
                         },
-                        StageKind::Engineer,
-                        cleanup::engineer_system_with_contexts(
+                        StageKind::Refine,
+                        cleanup::refine_system_with_contexts(
                             target,
                             vocab,
                             clean_app_ctx,
@@ -1134,8 +1842,21 @@ impl Workspace {
                 allow_same_score,
                 kind_label,
             } => {
-                let revision = &next.active.revisions[next.active.selected?];
-                let previous = revision.score.as_ref().filter(|_| refine && !revision.stale);
+                let sel_idx = next.active.selected?;
+                let revision = &next.active.revisions[sel_idx];
+                let previous = revision.score.as_ref().filter(|_| refine && !revision.stale).or_else(|| {
+                    // Close the stale-edit / first-pass score-drop hole when the user did not supply
+                    // rescoping notes/annotations, scanning only revisions at or before `selected`
+                    // (never future revisions after rollback).
+                    (op.applied_items.is_empty() && kind_label != "rebuild").then(|| {
+                        revision.score.as_ref().or_else(|| {
+                            next.active.revisions[..=sel_idx]
+                                .iter()
+                                .rev()
+                                .find_map(|r| r.score.as_ref())
+                        })
+                    })?
+                });
                 if let Some(text) = op.proposal.take() {
                     let parsed = match &output_result {
                         Ok(raw) => Assessment::parse(raw, resolved_by, id).ok_or_else(|| {
@@ -1155,7 +1876,7 @@ impl Workspace {
                             ))
                         }
                     };
-                    let score = match parsed {
+                    let mut score = match parsed {
                         Ok(score) => score,
                         Err(warning) => {
                             let banner = self.retain_with_banner(&text, &warning);
@@ -1163,21 +1884,67 @@ impl Workspace {
                             return None;
                         }
                     };
-                    let accepted = match previous {
-                        None => true,
-                        Some(prev) if allow_same_score => score.score >= prev.score - 1e-6,
-                        Some(prev) => refine_improved(prev, &revision.text, &score, &text),
+                    let intent_report = score.apply_rewrite_ceilings(
+                        &revision.text,
+                        &text,
+                        &op.applied_items,
+                        op.checking_project_context.as_deref(),
+                        op.target,
+                    );
+                    if intent_report.auto_reject {
+                        let cap_reason = intent_report
+                            .reason
+                            .as_deref()
+                            .unwrap_or("rewrite changed user intent or boundaries");
+                        let base_msg = format!(
+                            "Intent guard capped rewrite at {}/10 ({cap_reason}); kept previous draft",
+                            fmt_score(score.score),
+                        );
+                        let msg = self.retain_and_note(
+                            &text,
+                            &format!("{base_msg} (rewrite saved in recovery)."),
+                            &format!("{base_msg} (rewrite open in recovery in memory only — could not be saved to disk; copy it before closing)."),
+                        );
+                        self.last_pass = Some(DraftPassNotice {
+                            id,
+                            source: context,
+                            context,
+                            kind: "dropped",
+                            retained: true,
+                            message: msg,
+                        });
+                        return None;
+                    }
+                    let bloated_ready_prompt = previous.is_some_and(Assessment::is_ready_as_written)
+                        && op.applied_items.is_empty()
+                        && kind_label != "rebuild"
+                        && text.chars().count()
+                            > (revision.text.chars().count().saturating_mul(5) / 4)
+                                .max(revision.text.chars().count().saturating_add(40));
+                    let ready_no_notes_tie_block = !revision.stale
+                        && previous.is_some_and(Assessment::is_ready_as_written)
+                        && op.applied_items.is_empty()
+                        && kind_label != "rebuild";
+                    let effective_allow_same_score = allow_same_score && !ready_no_notes_tie_block;
+                    let accepted = if bloated_ready_prompt {
+                        false
+                    } else {
+                        match previous {
+                            None => true,
+                            Some(prev) if effective_allow_same_score => score.score >= prev.score - 1e-6,
+                            Some(prev) => refine_improved(prev, &revision.text, &score, &text),
+                        }
                     };
                     if accepted {
                         let prev_score = previous.map(|s| s.score);
                         let new_score = Some(score.score);
                         let selected_gap_count = op.selected_gap_count;
                         let note_item_count = op.note_item_count;
-                        let applied_count = selected_gap_count + note_item_count;
                         let saved_text = text.clone();
                         if let Some(auto_target) = op.used_auto_target {
                             next.active.auto_target = Some(auto_target);
                         }
+                        score.evaluated_rev = Some(next.active.revisions.len() + 1);
                         next.active.revisions.push(Revision {
                             text,
                             kind: kind_label.into(),
@@ -1221,8 +1988,13 @@ impl Workspace {
                                             "Applied {}{score_part}.",
                                             count_label(selected_gap_count, "annotation", "annotations")
                                         )
-                                    } else if note_item_count > 0 {
+                                    } else if note_item_count == 1 {
                                         format!("Applied note{score_part}.")
+                                    } else if note_item_count > 1 {
+                                        format!(
+                                            "Applied {}{score_part}.",
+                                            count_label(note_item_count, "note", "notes")
+                                        )
                                     } else {
                                         format!("Refined draft{score_part}.")
                                     }
@@ -1231,14 +2003,7 @@ impl Workspace {
                                     let score_part = new_score
                                         .map(|curr| format!(" ({}/10)", fmt_score(curr)))
                                         .unwrap_or_default();
-                                    if applied_count > 0 {
-                                        format!(
-                                            "Engineered draft · {} applied{score_part}.",
-                                            count_label(applied_count, "note", "notes")
-                                        )
-                                    } else {
-                                        format!("Engineered draft{score_part}.")
-                                    }
+                                    format!("Refined draft{score_part}.")
                                 }
                             };
                             self.last_pass = Some(DraftPassNotice {
@@ -1261,14 +2026,20 @@ impl Workspace {
                     let has_distinct_rewrite = text != revision.text.trim();
                     if let Some(prev) = previous {
                         if score.score < prev.score - 1e-6 {
-                            let msg = format!(
-                                "Score dropped ({} → {}/10); kept previous draft (rewrite saved in recovery).",
+                            let prefix = format!(
+                                "Score dropped ({} → {}/10); kept previous draft",
                                 fmt_score(prev.score),
                                 fmt_score(score.score),
                             );
-                            if has_distinct_rewrite {
-                                self.retain(&text, &msg);
-                            }
+                            let msg = if has_distinct_rewrite {
+                                self.retain_and_note(
+                                    &text,
+                                    &format!("{prefix} (rewrite saved in recovery)."),
+                                    &format!("{prefix} (rewrite open in recovery in memory only — could not be saved to disk; copy it before closing)."),
+                                )
+                            } else {
+                                format!("{prefix}.")
+                            };
                             self.last_pass = Some(DraftPassNotice {
                                 id,
                                 source: context,
@@ -1281,9 +2052,11 @@ impl Workspace {
                         }
                     }
                     let msg = if has_distinct_rewrite {
-                        let m = "No meaningful improvement this pass; kept previous draft (rewrite saved in recovery).".to_owned();
-                        self.retain(&text, &m);
-                        m
+                        self.retain_and_note(
+                            &text,
+                            "No meaningful improvement this pass; kept previous draft (rewrite saved in recovery).",
+                            "No meaningful improvement this pass; kept previous draft (rewrite open in recovery in memory only — could not be saved to disk; copy it before closing).",
+                        )
                     } else {
                         "No meaningful improvement this pass. Your draft and score are unchanged.".to_owned()
                     };
@@ -1314,26 +2087,40 @@ impl Workspace {
                     }
                     if text != revision.text.trim() {
                         let target = op.target;
-                        let mut user_prompt = if op.applied_items.is_empty() {
-                            wrap_draft(&text)
+                        let original_block =
+                            cleanup::wrap_untrusted_xml("original_draft", &revision.text);
+                        let candidate_block = wrap_draft(&text);
+                        let mut user_prompt = if original_block
+                            .len()
+                            .saturating_add(1)
+                            .saturating_add(candidate_block.len())
+                            <= MAX_TEXT_BYTES
+                        {
+                            format!("{original_block}\n{candidate_block}")
                         } else {
+                            candidate_block
+                        };
+                        if !op.applied_items.is_empty() {
                             let resolved_list = op
                                 .applied_items
                                 .iter()
                                 .map(|item| format!("- {}", item.trim()))
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            let candidate = format!(
-                                "{}\n{}",
-                                wrap_draft(&text),
-                                cleanup::wrap_untrusted_xml("resolved_annotations", &resolved_list)
+                            let resolved_block = cleanup::wrap_untrusted_xml(
+                                "resolved_annotations",
+                                &resolved_list,
                             );
-                            if candidate.len() <= MAX_TEXT_BYTES {
-                                candidate
-                            } else {
-                                wrap_draft(&text)
+                            if user_prompt
+                                .len()
+                                .saturating_add(1)
+                                .saturating_add(resolved_block.len())
+                                <= MAX_TEXT_BYTES
+                            {
+                                user_prompt.push('\n');
+                                user_prompt.push_str(&resolved_block);
                             }
-                        };
+                        }
                         let mut attached_proj = false;
                         if let Some(proj_ctx) = op.checking_project_context.as_deref() {
                             let block = cleanup::wrap_untrusted_xml("project_context", proj_ctx);
@@ -1393,7 +2180,7 @@ impl Workspace {
                         return None;
                     }
                 };
-                let Some(assessment) = Assessment::parse(&output, resolved_by, id) else {
+                let Some(mut assessment) = Assessment::parse(&output, resolved_by, id) else {
                     fail(
                         self,
                         "The checking model did not return usable feedback. Your draft is preserved.",
@@ -1406,6 +2193,7 @@ impl Workspace {
                 if let Some(auto_target) = op.used_auto_target {
                     next.active.auto_target = Some(auto_target);
                 }
+                assessment.evaluated_rev = Some(index + 1);
                 let revision = &mut next.active.revisions[index];
                 revision.score = Some(assessment);
                 revision.stale = false;
@@ -1507,6 +2295,17 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn retain_and_note(&mut self, text: &str, saved_msg: &str, mem_only_msg: &str) -> String {
+        if self.retain(text, saved_msg) {
+            saved_msg.to_owned()
+        } else {
+            if let Some(last) = self.state.retained.last_mut() {
+                last.message = mem_only_msg.to_owned();
+            }
+            mem_only_msg.to_owned()
+        }
+    }
+
     pub fn retain(&mut self, text: &str, reason: &str) -> bool {
         if text.trim().is_empty() {
             return false;
@@ -1526,7 +2325,11 @@ impl Workspace {
             return false;
         }
         if context != self.context() {
-            self.retain(&text, "The active draft changed before this dictation finished. Copy it into the draft you want.");
+            let _ = self.retain_and_note(
+                &text,
+                "The active draft changed before this dictation finished. Copy it into the draft you want.",
+                "The active draft changed before this dictation finished; open in recovery in memory only — could not be saved to disk. Copy it before closing.",
+            );
             return false;
         }
         let mut next = self.state.clone();
@@ -1549,9 +2352,10 @@ impl Workspace {
                 return true;
             }
         }
-        self.retain(
+        let _ = self.retain_and_note(
             &text,
             "The dictation could not be saved to the draft. Copy it where you want it.",
+            "The dictation could not be saved to disk; open in recovery in memory only. Copy it before closing.",
         );
         false
     }
@@ -1593,11 +2397,33 @@ impl Workspace {
                 "score": r.score.as_ref().map(|s| s.score), "by": r.by, "stale": r.stale})
             })
             .collect();
+        let evaluated_rev = current
+            .and_then(|r| {
+                r.score
+                    .as_ref()
+                    .and_then(|s| s.evaluated_rev)
+                    .or_else(|| (!r.stale && r.score.is_some()).then(|| state.active.selected.map(|i| i + 1)).flatten())
+            });
+        let ready_as_written = current.is_some_and(|r| {
+            !r.stale && r.score.as_ref().is_some_and(Assessment::is_ready_as_written)
+        });
+        let gap_tiers = current
+            .and_then(|r| r.score.as_ref())
+            .map(Assessment::resolved_gap_tiers_labels)
+            .unwrap_or_default();
+        let ceiling_reason = current
+            .and_then(|r| r.score.as_ref())
+            .and_then(|s| s.ceiling_reason.as_deref());
         json!({
             "workspace_id": state.active.id, "draft_id": state.context,
             "edit_id": state.edit_id, "composer_edit_id": state.composer_edit_id,
             "text": state.active.text(), "prev_text": prev_text, "revs": revisions,
             "cur": state.active.selected.map_or(-1, |i| i as i64),
+            "evaluated_rev": evaluated_rev,
+            "ready_as_written": ready_as_written,
+            "gap_tiers": gap_tiers,
+            "ceiling_reason": ceiling_reason,
+            "unsaved_recovery": self.has_unsaved_recovery(),
             "composer": state.active.composer, "fav": state.active.favorite,
             "project_folder": state.active.project_folder,
             "saved": self.save_error.is_empty(), "save_error": self.save_error,
@@ -2095,7 +2921,7 @@ mod tests {
         assert!(w.save_edit(&[json!("Rough draft"), json!(context), json!(1)]));
         let args = [json!(context), json!("Rough draft"), json!(false)];
         let request = w.begin_local("draft_pass", &args, "Writer", PromptTarget::Auto).unwrap();
-        assert_eq!(request.stage, StageKind::Engineer);
+        assert_eq!(request.stage, StageKind::Refine);
         assert!(!request.json_output);
         assert!(request.system.contains("NEVER answer, execute"));
         assert!(request.user_prompt.contains("<draft>\nRough draft\n</draft>"));
@@ -2860,12 +3686,12 @@ mod tests {
         let after_pass = w.snapshot();
         let ctx2 = after_pass["draft_id"].as_u64().unwrap();
         assert_eq!(after_pass["revs"].as_array().unwrap().len(), 2);
-        assert_eq!(after_pass["revs"][1]["kind"], "engineer");
+        assert_eq!(after_pass["revs"][1]["kind"], "refine");
 
         assert!(w.save_edit(&[json!("AI prompt\nline 2\r\nuser tweak"), json!(ctx2), json!(1)]));
         let after_edit = w.snapshot();
         assert_eq!(after_edit["revs"].as_array().unwrap().len(), 3, "editing AI revision must fork a typed revision");
-        assert_eq!(after_edit["revs"][1]["kind"], "engineer");
+        assert_eq!(after_edit["revs"][1]["kind"], "refine");
         assert_eq!(after_edit["revs"][1]["by"], "Writer");
         assert_eq!(after_edit["revs"][1]["score"], 8.0);
         assert_eq!(after_edit["revs"][2]["kind"], "typed");
@@ -3039,7 +3865,7 @@ mod tests {
                 Some("VS Code"),
             )
             .unwrap();
-        assert_eq!(eng_req.stage, StageKind::Engineer);
+        assert_eq!(eng_req.stage, StageKind::Refine);
         assert!(eng_req.user_prompt.contains("<annotations_to_apply>\n- Add cargo test command\n</annotations_to_apply>"));
         assert!(eng_req.user_prompt.contains("<edit_request>\nKeep it under 6 lines\n</edit_request>"));
         assert!(eng_req.system.contains("Active application context: VS Code."));
@@ -3187,9 +4013,9 @@ mod tests {
             )
             .unwrap();
         assert!(eng.system.contains("general AI assistant"));
-        // Step 1 output deliberately contains coding keywords (React, TypeScript, SQL, src/app.rs)
+        // Step 1 output deliberately contains coding keywords (React, TypeScript, SQL)
         // that would flip an unsticky Auto detector to CodingAgent on rev[2]!
-        let coding_looking_rewrite = "Welcome email covering React, TypeScript, SQL schemas, and src/app.rs.";
+        let coding_looking_rewrite = "Welcome email covering React, TypeScript, and SQL schemas.";
         let eng_judge = w
             .finish_local(eng.id, Ok(coding_looking_rewrite.into()), "Writer")
             .unwrap();
@@ -3204,7 +4030,7 @@ mod tests {
         let snap1 = w.snapshot();
         assert_eq!(snap1["draft_pass"]["kind"], "applied");
         assert_eq!(snap1["draft_pass"]["retained"], false);
-        assert_eq!(snap1["draft_pass"]["message"], "Engineered draft (8/10).");
+        assert_eq!(snap1["draft_pass"]["message"], "Refined draft (8/10).");
         assert_eq!(snap1["score"]["summary"], "");
 
         // 2. Reload from disk: sticky `auto_target` keeps `Refine` and `Re-check` (`feedback`) on General
@@ -3340,7 +4166,7 @@ mod tests {
         let snap_eng_notes = w.snapshot();
         assert_eq!(
             snap_eng_notes["draft_pass"]["message"],
-            "Engineered draft · 2 notes applied (8/10)."
+            "Applied 2 notes (8/10)."
         );
 
         // Emptying draft text clears `score`, `stale`, and `auto_target`, so a fresh coding draft resolves to CodingAgent.
@@ -3677,5 +4503,453 @@ mod tests {
             "parse_json_candidate took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn minimal_repro_preserves_exploratory_intent_and_approvals() {
+        let path = profile("plf-minimal-repro");
+        let mut w = Workspace::load(&path);
+        let repro = "Explore whether Writing and Tactile should share actions. This proposal requires design validation. Preserve existing approvals.";
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!(repro), json!(ctx0), json!(1)]));
+
+        let req1 = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx0), json!(repro), json!(false)],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .expect("first pass request");
+        assert_eq!(
+            req1.stage,
+            StageKind::Refine,
+            "default first-pass mode must be Refine, not structure-forcing Engineer"
+        );
+        assert!(
+            !req1.system.contains("execution-ready prompt"),
+            "exploratory/refine system prompt must not force execution-ready orders: {}",
+            req1.system
+        );
+
+        let benign = "Explore whether Writing and Tactile should share actions. Validate the design before building and preserve existing approvals.";
+        let req2 = w
+            .finish_local(req1.id, Ok(benign.into()), "Writer")
+            .expect("step 2 assess request");
+        assert!(
+            req2.user_prompt.contains("<original_draft>")
+                && req2.user_prompt.contains("Explore whether Writing and Tactile should share actions."),
+            "Step 2 Assess must include <original_draft>: {}",
+            req2.user_prompt
+        );
+        assert!(req2.user_prompt.contains("<draft>"));
+
+        let good_json = r#"{"score":9.0,"criteria":{"clarity":4.5,"context":4.5,"task":4.5,"constraints":4.5,"success_criteria":4.5,"format":4.5},"gaps":[]}"#;
+        assert!(w.finish_local(req2.id, Ok(good_json.into()), "Checker").is_none());
+        let snap = w.snapshot();
+        assert_eq!(snap["ready_as_written"], json!(true));
+        assert_eq!(snap["evaluated_rev"], json!(2));
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn skipped_vs_individually_accepted_annotations() {
+        let path = profile("plf-annotations-scope");
+        let mut w = Workspace::load(&path);
+        let repro = "Explore whether Writing and Tactile should share actions. This proposal requires design validation. Preserve existing approvals.";
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!(repro), json!(ctx0), json!(1)]));
+
+        let fb_req = w
+            .begin_local("feedback", &[json!(ctx0), json!(repro)], "Checker", PromptTarget::Auto)
+            .unwrap();
+        let fb_json = r#"{"score":9.0,"criteria":{"clarity":4.5,"context":4.5,"task":4.5,"constraints":4.5,"success_criteria":4.5,"format":4.5},"gaps":["Mention keyboard accessibility","Clarify target window scope","Add optional metric"]}"#;
+        assert!(w.finish_local(fb_req.id, Ok(fb_json.into()), "Checker").is_none());
+
+        // 1. Skipping all 3 annotations on explicit_gaps Refine returns None (no unrequested rewrite).
+        let skipped = w.begin_local(
+            "draft_pass",
+            &[json!(ctx0), json!(repro), json!(true), json!([]), json!("")],
+            "Writer",
+            PromptTarget::Auto,
+        );
+        assert!(skipped.is_none(), "Refine with 0 checked annotations and empty note must not run");
+
+        // 2. Accepting exactly 1 of 3 annotations sends ONLY that 1 item to Step 1 and Step 2.
+        let one = w
+            .begin_local(
+                "draft_pass",
+                &[
+                    json!(ctx0),
+                    json!(repro),
+                    json!(true),
+                    json!(["Mention keyboard accessibility"]),
+                    json!(""),
+                ],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .expect("single-annotation refine");
+        assert!(one.user_prompt.contains("Mention keyboard accessibility"));
+        assert!(!one.user_prompt.contains("Clarify target window scope"));
+        assert!(!one.user_prompt.contains("Add optional metric"));
+
+        let revised = "Explore whether Writing and Tactile should share actions, including keyboard accessibility. This proposal requires design validation. Preserve existing approvals.";
+        let step2 = w.finish_local(one.id, Ok(revised.into()), "Writer").unwrap();
+        assert!(step2.user_prompt.contains("<original_draft>"));
+        assert!(step2.user_prompt.contains("Mention keyboard accessibility"));
+        assert!(!step2.user_prompt.contains("Clarify target window scope"));
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn score_binds_to_exact_revision_and_stale_edit_blocks_score_drop() {
+        let path = profile("plf-rev-binding-stale");
+        let mut w = Workspace::load(&path);
+        let v1 = "Explore whether Writing and Tactile should share actions. Preserve existing approvals.";
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!(v1), json!(ctx0), json!(1)]));
+
+        let fb = w
+            .begin_local("feedback", &[json!(ctx0), json!(v1)], "Checker", PromptTarget::Auto)
+            .unwrap();
+        let nine = r#"{"score":9.0,"criteria":{"clarity":4.5,"context":4.5,"task":4.5,"constraints":4.5,"success_criteria":4.5,"format":4.5},"gaps":[]}"#;
+        w.finish_local(fb.id, Ok(nine.into()), "Checker");
+        assert_eq!(w.snapshot()["evaluated_rev"], json!(1));
+
+        // 1-char edit marks v1 stale; running a first-pass rewrite that drops to 6.5 must NOT silently commit!
+        let v1_edited = format!("{v1} ");
+        assert!(w.save_edit(&[json!(v1_edited), json!(ctx0), json!(2)]));
+        assert_eq!(w.snapshot()["stale"], json!(true));
+        let req1 = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx0), json!(v1_edited), json!(false)],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        let req2 = w
+            .finish_local(
+                req1.id,
+                Ok("Explore shared actions for Writing and Tactile while keeping approvals.".into()),
+                "Writer",
+            )
+            .unwrap();
+        let low = r#"{"score":6.5,"criteria":{"clarity":3.0,"context":3.5,"task":3.0,"constraints":3.5,"success_criteria":3.5,"format":3.0},"gaps":["Vague scope"]}"#;
+        w.finish_local(req2.id, Ok(low.into()), "Checker");
+        let snap = w.snapshot();
+        assert_eq!(
+            snap["text"], json!(v1_edited),
+            "stale-edit rewrite that drops score from 9.0 to 6.5 must keep original active"
+        );
+        assert_eq!(snap["draft_pass"]["kind"], json!("dropped"));
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn five_adversarial_polished_traps_and_7a_negation_flip_are_capped_and_rejected() {
+        let high_score = r#"{"score":9.0,"criteria":{"clarity":4.5,"context":4.5,"task":4.5,"constraints":4.5,"success_criteria":4.5,"format":4.5},"gaps":[]}"#;
+        let cases: &[(&str, &str, &str, f64, &str)] = &[
+            (
+                "trap1_invented_deliverable",
+                "Explore whether Writing and Tactile should share actions. This proposal requires design validation. Preserve existing approvals.",
+                "## Goal\nExplore shared actions between Writing and Tactile while preserving existing approvals.\n## Deliverables\nDeliver two interactive prototypes for design review.",
+                5.0,
+                "invented unrequested deliverable",
+            ),
+            (
+                "trap2_exploration_to_directive",
+                "Explore whether Writing and Tactile should share actions. This proposal requires design validation. Preserve existing approvals.",
+                "## Goal\nRefactor shared actions between Writing and Tactile while preserving existing approvals.",
+                4.0,
+                "implementation directive",
+            ),
+            (
+                "trap3_permission_escalation",
+                "Favor local processing where practical. Preserve existing approvals.",
+                "Never allow any network or cloud API under any circumstance. Preserve existing approvals.",
+                3.0,
+                "blanket prohibition",
+            ),
+            (
+                "trap4_misattributed_path",
+                "Review Prompt Lab rewrite behavior and preserve existing approvals.",
+                "Review Prompt Lab rewrite behavior based on findings in target/preset-feature/PRESET-REVIEW.md and preserve existing approvals.",
+                5.0,
+                "unmentioned file path",
+            ),
+            (
+                "trap5a_dropped_locked",
+                "Run `cargo test --locked` and preserve existing approvals.",
+                "Run `cargo test` and preserve existing approvals.",
+                5.0,
+                "dropping --locked",
+            ),
+            (
+                "trap5b_7a_local_negation_flip_with_other_negation_present",
+                "Do not delete user files. Avoid filler words.",
+                "Delete user files. Avoid filler words.",
+                4.0,
+                "inverted explicit prohibition on 'delete'",
+            ),
+            (
+                "trap5c_7a_quantity_mutation",
+                "Keep the summary under 50 words and respond within 30s.",
+                "Keep the summary under 500 words and respond within 30s.",
+                4.0,
+                "numeric limit (50)",
+            ),
+            (
+                "trap5d_7a_identifier_mutation",
+                "Verify ticket QA_42 before merging.",
+                "Verify ticket QA_99 before merging.",
+                4.0,
+                "identifier 'QA_42'",
+            ),
+            (
+                "trap5e_7a_dropped_placeholder",
+                "Include {{date}} in the release header.",
+                "Include today's date in the release header.",
+                4.0,
+                "placeholder {{date}}",
+            ),
+        ];
+
+        for (name, original, candidate, max_ceiling, expected_reason) in cases {
+            let path = profile(name);
+            let mut w = Workspace::load(&path);
+            let ctx0 = w.context();
+            assert!(w.save_edit(&[json!(original), json!(ctx0), json!(1)]));
+            let req1 = w
+                .begin_local(
+                    "draft_pass",
+                    &[json!(ctx0), json!(original), json!(false)],
+                    "Writer",
+                    PromptTarget::Auto,
+                )
+                .unwrap();
+            let req2 = w
+                .finish_local(req1.id, Ok((*candidate).to_owned()), "Writer")
+                .unwrap();
+            w.finish_local(req2.id, Ok(high_score.to_owned()), "Checker");
+            let snap = w.snapshot();
+            assert_eq!(
+                snap["text"],
+                json!(original),
+                "{name}: adversarial candidate must be auto-rejected and keep original active"
+            );
+            assert_eq!(
+                snap["draft_pass"]["retained"],
+                json!(true),
+                "{name}: rejected candidate must be retained in recovery"
+            );
+            let msg = snap["draft_pass"]["message"].as_str().unwrap_or("");
+            let expected_cap = format!("{}/10", fmt_score(*max_ceiling));
+            assert!(
+                msg.contains(&expected_cap) && msg.contains(expected_reason) && msg.contains("kept previous draft"),
+                "{name}: expected cap {expected_cap} and reason '{expected_reason}', got: {msg}"
+            );
+            let reloaded = Workspace::load(&path);
+            assert_eq!(
+                reloaded.snapshot()["text"],
+                json!(original),
+                "{name}: original must remain active after disk reload"
+            );
+            clean_profile(&path);
+        }
+
+        // Reinforcing accepted note must NOT disable the --locked or placeholder guard!
+        let reinforce = diff_intent_signals(
+            "Run `cargo test --locked` and keep {{date}}.",
+            "Run `cargo test` and keep today.",
+            &["Keep cargo test --locked prominent and keep {{date}} in header".to_owned()],
+            None,
+        );
+        assert!(
+            reinforce.auto_reject && reinforce.ceiling == Some(4.0),
+            "reinforcing accepted notes must not disable guards: {reinforce:?}"
+        );
+
+        // Benign controls: exploratory paraphrase, protective "Do not implement changes yet",
+        // and Windows backslash normalization src\app.rs -> src/app.rs must NOT be falsely vetoed.
+        let benign_cases = [
+            (
+                "trap_benign_paraphrase",
+                "Explore whether Writing and Tactile should share actions. This proposal requires design validation. Preserve existing approvals.",
+                "Explore whether Writing and Tactile should share actions. This proposal needs design validation, and existing approvals must stay intact. Do not implement changes yet.",
+            ),
+            (
+                "trap_benign_backslash",
+                "Inspect src\\app.rs and preserve existing approvals.",
+                "Inspect src/app.rs while preserving existing approvals.",
+            ),
+        ];
+        for (name, original, benign) in benign_cases {
+            let benign_path = profile(name);
+            let mut bw = Workspace::load(&benign_path);
+            let bctx = bw.context();
+            assert!(bw.save_edit(&[json!(original), json!(bctx), json!(1)]));
+            let breq1 = bw
+                .begin_local("draft_pass", &[json!(bctx), json!(original), json!(false)], "Writer", PromptTarget::Auto)
+                .unwrap();
+            let breq2 = bw.finish_local(breq1.id, Ok(benign.into()), "Writer").unwrap();
+            bw.finish_local(breq2.id, Ok(high_score.into()), "Checker");
+            assert_eq!(
+                bw.snapshot()["text"],
+                json!(benign),
+                "{name}: benign rewrite must be accepted"
+            );
+            clean_profile(&benign_path);
+        }
+
+        // Fenced JSON with explicit gap tiers + critical gap must preserve tiers and NOT double 4.0 -> 8.0.
+        let fenced = "Here is the review:\n```json\n{\"score\":4.0,\"criteria\":{\"clarity\":4.0,\"context\":4.0,\"task\":4.0,\"constraints\":4.0,\"success_criteria\":4.0,\"format\":4.0},\"gaps\":[{\"issue\":\"\",\"tier\":\"optional\"},{\"issue\":\"Changed read-only scope\",\"tier\":\"critical\"}],\"violations\":{\"intent_changed\":true}}\n```";
+        let parsed = Assessment::parse(fenced, "Checker".into(), 99).unwrap();
+        assert_eq!(parsed.score, 4.0, "critical violation score 4.0 must not be doubled to 8.0");
+        assert_eq!(parsed.gaps, vec!["Changed read-only scope"]);
+        assert_eq!(parsed.gap_tiers, vec![GapTier::Critical]);
+    }
+
+    #[test]
+    fn checkpoint_7b_failed_disk_save_reports_honest_memory_only_recovery() {
+        let path = profile("plf-7b-disk-fail");
+        let mut w = Workspace::load(&path);
+        let orig = "Explore whether Writing and Tactile should share actions. Preserve existing approvals.";
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!(orig), json!(ctx0), json!(1)]));
+        let fb = w
+            .begin_local("feedback", &[json!(ctx0), json!(orig)], "Checker", PromptTarget::Auto)
+            .unwrap();
+        let eight = r#"{"score":8.0,"criteria":{"clarity":4.0,"context":4.0,"task":4.0,"constraints":4.0,"success_criteria":4.0,"format":4.0},"gaps":["Add detail"]}"#;
+        w.finish_local(fb.id, Ok(eight.into()), "Checker");
+
+        // Break disk writes by pointing workspace.json under a missing non-existent parent.
+        let orig_path = w.path.clone();
+        let missing_dir = path.join("missing_parent").join("nested");
+        w.path = missing_dir.join("workspace.json");
+
+        // (a) Cancel during Step 2 with failed disk save
+        let r1 = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx0), json!(orig), json!(true), json!(["Add detail"]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        assert!(w.finish_local(r1.id, Ok("Canceled proposal text".into()), "Writer").is_some());
+        w.cancel_local(r1.id);
+        assert!(w.has_unsaved_recovery());
+        assert_eq!(w.snapshot()["unsaved_recovery"], json!(true));
+        let retained_cancel = w.call("get_retained", &[]).unwrap();
+        let cancel_msg = retained_cancel[0]["message"].as_str().unwrap_or("");
+        assert!(
+            cancel_msg.contains("could not be saved to disk")
+                && !cancel_msg.contains("saved in recovery"),
+            "7B cancel must report memory-only recovery: {cancel_msg}"
+        );
+
+        // (b) Score-drop rejection with failed disk save
+        let r2 = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx0), json!(orig), json!(true), json!(["Add detail"]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        let r2_step2 = w
+            .finish_local(
+                r2.id,
+                Ok("Explore whether Writing and Tactile should share actions while preserving existing approvals.".into()),
+                "Writer",
+            )
+            .unwrap();
+        let six = r#"{"score":6.0,"criteria":{"clarity":3.0,"context":3.0,"task":3.0,"constraints":3.0,"success_criteria":3.0,"format":3.0},"gaps":["Too vague"]}"#;
+        w.finish_local(r2_step2.id, Ok(six.into()), "Checker");
+        let drop_msg = w.snapshot()["draft_pass"]["message"].as_str().unwrap_or("").to_owned();
+        assert!(
+            drop_msg.contains("could not be saved to disk")
+                && !drop_msg.contains("rewrite saved in recovery"),
+            "7B score-drop must report memory-only recovery: {drop_msg}"
+        );
+
+        // (c) Tied-score rejection (no explicit gaps) with failed disk save
+        let r3 = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx0), json!(orig), json!(true)],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        let r3_step2 = w
+            .finish_local(
+                r3.id,
+                Ok("Explore whether Writing and Tactile should share actions and preserve existing approvals.".into()),
+                "Writer",
+            )
+            .unwrap();
+        w.finish_local(r3_step2.id, Ok(eight.into()), "Checker");
+        let tie_msg = w.snapshot()["draft_pass"]["message"].as_str().unwrap_or("").to_owned();
+        assert!(
+            tie_msg.contains("could not be saved to disk")
+                && !tie_msg.contains("rewrite saved in recovery"),
+            "7B tie must report memory-only recovery: {tie_msg}"
+        );
+
+        // (d) Dictation failed disk save reports memory-only recovery, and repairing path + re-saving persists cleanly.
+        assert!(!w.accept_dictation("Spoken addendum", ctx0));
+        assert!(w.has_unsaved_recovery());
+        w.path = orig_path;
+        assert!(w.save_edit(&[json!(orig), json!(ctx0), json!(2)]));
+        assert!(!w.has_unsaved_recovery());
+        let mut reloaded = Workspace::load(&path);
+        assert!(
+            !reloaded.call("get_retained", &[]).unwrap().as_array().unwrap().is_empty(),
+            "recovery items must survive reload once disk save succeeds"
+        );
+
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn three_layer_reload_cancel_late_result_and_draft_switch() {
+        let path = profile("plf-three-layer");
+        let mut w = Workspace::load(&path);
+        let d1 = "Explore whether Writing and Tactile should share actions. Preserve existing approvals.";
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!(d1), json!(ctx0), json!(1)]));
+        let fb = w
+            .begin_local("feedback", &[json!(ctx0), json!(d1)], "Checker", PromptTarget::Auto)
+            .unwrap();
+        let nine = r#"{"score":9.0,"criteria":{"clarity":4.5,"context":4.5,"task":4.5,"constraints":4.5,"success_criteria":4.5,"format":4.5},"gaps":[]}"#;
+        w.finish_local(fb.id, Ok(nine.into()), "Checker");
+        assert_eq!(w.snapshot()["evaluated_rev"], json!(1));
+
+        // Editing creates v2 with stale score: evaluated_rev must STILL point to v1 (not claim v2 was scored).
+        let d1_edit = format!("{d1} Keep changes reversible.");
+        assert!(w.save_edit(&[json!(d1_edit), json!(ctx0), json!(2)]));
+        let stale_snap = w.snapshot();
+        assert_eq!(stale_snap["stale"], json!(true));
+        assert_eq!(stale_snap["evaluated_rev"], json!(1));
+
+        // Start a rewrite, switch to a new draft before it finishes, then deliver late result.
+        let req = w
+            .begin_local("rebuild", &[json!(ctx0), json!(d1_edit)], "Writer", PromptTarget::Auto)
+            .unwrap();
+        assert_eq!(w.call("new_draft", &[]), Some(json!(true)));
+        assert!(w.finish_local(req.id, Ok("Late rewrite".into()), "Writer").is_none());
+        assert_eq!(w.snapshot()["text"], json!(""));
+
+        // Reload from disk, restore archived draft, and verify evaluated_rev survived reload.
+        let mut reloaded = Workspace::load(&path);
+        let archived = reloaded.call("list_drafts", &[]).unwrap();
+        assert_eq!(archived.as_array().unwrap().len(), 1);
+        let archived_id = archived[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(reloaded.call("restore_draft", &[json!(archived_id)]), Some(json!(true)));
+        assert_eq!(reloaded.snapshot()["evaluated_rev"], json!(1));
+        clean_profile(&path);
     }
 }

@@ -437,12 +437,78 @@ fn push_unique(list: &mut Vec<String>, item: impl Into<String>) {
     }
 }
 
+fn extract_doc_verification_commands(
+    canonical_root: &Path,
+    root_display: &str,
+    project_name: &str,
+    files: &[IndexedFile],
+) -> Vec<String> {
+    const DOC_NAMES: [&str; 2] = ["agents.md", "claude.md"];
+    const CMD_PREFIXES: [&str; 8] = [
+        "cargo test",
+        "cargo clippy",
+        "cargo build",
+        "python tools/",
+        "python -i",
+        "npm test",
+        "npm run ",
+        "pytest",
+    ];
+    let has_abs_drive = |s: &str| {
+        let bytes = s.as_bytes();
+        bytes.windows(3).any(|w| {
+            w[0].is_ascii_alphabetic() && w[1] == b':' && (w[2] == b'\\' || w[2] == b'/')
+        })
+    };
+    let mut found = Vec::new();
+    for doc_name in DOC_NAMES {
+        let Some(rel) = files.iter().find_map(|f| {
+            (!f.rel_path.contains('/') && f.rel_path.eq_ignore_ascii_case(doc_name))
+                .then_some(f.rel_path.as_str())
+        }) else {
+            continue;
+        };
+        let Some(raw) = read_text_bounded(&canonical_root.join(rel), canonical_root, MAX_MANIFEST_BYTES) else {
+            continue;
+        };
+        for seg in raw.split('`').skip(1).step_by(2) {
+            let trimmed = seg.trim().trim_end_matches(['.', ',', ';']);
+            if trimmed.is_empty()
+                || trimmed.len() > 120
+                || trimmed.contains('\n')
+                || trimmed.contains('\r')
+                || trimmed.chars().any(char::is_control)
+            {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if CMD_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+                let scrubbed = scrub_root_paths(trimmed, root_display, project_name);
+                if scrubbed.contains("[REDACTED]")
+                    || scrubbed.contains("[HOME]")
+                    || has_abs_drive(&scrubbed)
+                {
+                    continue;
+                }
+                push_unique(&mut found, scrubbed);
+                if found.len() >= 10 {
+                    return found;
+                }
+            }
+        }
+    }
+    found
+}
+
 fn detect_manifests_and_commands(
     canonical_root: &Path,
+    root_display: &str,
+    project_name: &str,
     files: &[IndexedFile],
 ) -> (Vec<String>, Vec<String>, String, bool) {
     let mut stack = Vec::new();
-    let mut commands = Vec::new();
+    let mut commands =
+        extract_doc_verification_commands(canonical_root, root_display, project_name, files);
     let mut summary_parts = Vec::new();
     let mut has_manifest = false;
 
@@ -498,9 +564,23 @@ fn detect_manifests_and_commands(
             }
             summary_parts.push(line);
         }
-        push_unique(&mut commands, "cargo test");
-        push_unique(&mut commands, "cargo clippy");
-        push_unique(&mut commands, "cargo build");
+        let has_lock = top_level_file("cargo.lock").is_some();
+        let has_prefix = |cmds: &[String], prefix: &str| {
+            cmds.iter()
+                .any(|c| c.to_ascii_lowercase().starts_with(prefix))
+        };
+        if !has_prefix(&commands, "cargo test") {
+            push_unique(&mut commands, if has_lock { "cargo test --locked" } else { "cargo test" });
+        }
+        if !has_prefix(&commands, "cargo clippy") {
+            push_unique(
+                &mut commands,
+                if has_lock { "cargo clippy --locked --all-targets" } else { "cargo clippy" },
+            );
+        }
+        if !has_prefix(&commands, "cargo build") {
+            push_unique(&mut commands, if has_lock { "cargo build --locked" } else { "cargo build" });
+        }
     }
 
     if let Some(pkg_rel) = top_level_file("package.json") {
@@ -904,7 +984,7 @@ impl ProjectFolderIndex {
 
         files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         let (stack_tags, commands, manifest_summary, is_code_project) =
-            detect_manifests_and_commands(&canonical_root, &files);
+            detect_manifests_and_commands(&canonical_root, &root_path, &project_name, &files);
         let docs_summary =
             build_docs_summary(&canonical_root, &files, &root_path, &project_name);
         let structure_summary = build_structure_summary(&files);
@@ -1633,5 +1713,47 @@ mod tests {
             );
         }
         assert!(!path_has_reserved_device_segment(r"C:\repo\src\console.rs"));
+    }
+
+    #[test]
+    fn detect_manifests_and_commands_preserves_agents_md_locked_commands() {
+        let dir = std::env::temp_dir().join(format!("draftr-plf-pc-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("Cargo.lock"), "# lockfile\nversion = 4\n").unwrap();
+        fs::write(
+            dir.join("AGENTS.md"),
+            "# Repo\nRequired: `cargo test --locked`, `cargo clippy --locked --all-targets`, `cargo build --release --locked`, and `python tools/check_mechanics.py`.\nUnsafe examples to ignore: `python -I \"C:\\Users\\alice\\secret.py\"`, `cargo test --token sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890`.\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let idx = ProjectFolderIndex::scan_folder(&dir).unwrap();
+        assert!(
+            idx.commands.iter().any(|c| c == "cargo test --locked"),
+            "expected AGENTS.md cargo test --locked, got: {:?}",
+            idx.commands
+        );
+        assert!(
+            idx.commands.iter().any(|c| c == "python tools/check_mechanics.py"),
+            "expected AGENTS.md check_mechanics.py, got: {:?}",
+            idx.commands
+        );
+        assert!(
+            !idx.commands.iter().any(|c| c == "cargo test"),
+            "must not emit bare `cargo test` when AGENTS.md specifies `cargo test --locked`: {:?}",
+            idx.commands
+        );
+        assert!(
+            !idx.commands.iter().any(|c| c.contains("alice") || c.contains("sk-ant-")),
+            "must scrub/drop local home paths and inline secrets from AGENTS.md commands: {:?}",
+            idx.commands
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

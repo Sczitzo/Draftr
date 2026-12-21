@@ -789,6 +789,26 @@ mod tests {
         assert!(frame(Op::Finalize, &"x".repeat(MAX_TEXT_BYTES + 1)).is_none());
     }
 
+    fn should_retry_pipe_open(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(231)
+    }
+
+    #[test]
+    fn pipe_client_retry_fails_fast_on_permission_denied() {
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "not found yet");
+        let busy = std::io::Error::from_raw_os_error(231);
+        assert!(
+            !should_retry_pipe_open(&denied),
+            "D3: PermissionDenied under restricted tokens must fail fast instead of looping until PIPE_TIMEOUT"
+        );
+        assert!(should_retry_pipe_open(&missing));
+        assert!(
+            should_retry_pipe_open(&busy),
+            "D3: transient ERROR_PIPE_BUSY (231) before ConnectNamedPipe must still retry"
+        );
+    }
+
     #[test]
     fn named_pipe_round_trip_with_a_same_user_client() {
         use std::io::Read;
@@ -802,7 +822,7 @@ mod tests {
             let mut pipe = loop {
                 match OpenOptions::new().read(true).write(true).open(&client_name) {
                     Ok(pipe) => break pipe,
-                    Err(_) if Instant::now() < deadline => {
+                    Err(ref error) if should_retry_pipe_open(error) && Instant::now() < deadline => {
                         thread::sleep(Duration::from_millis(10));
                     }
                     Err(error) => panic!("could not open test pipe: {error}"),
