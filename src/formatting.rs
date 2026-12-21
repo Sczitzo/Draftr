@@ -7084,7 +7084,12 @@ fn try_apply_one_scratch_command(text: &str) -> Option<String> {
         // Extra guard for `delete that`: reject demonstrative objects like "delete that file",
         // questions like "Did Bob delete that?", and mid-clause prose like "clicks delete that, it breaks."
         if is_delete {
-            if after.as_str().contains('?') && !has_comma_sep && !has_period_sep {
+            // A pause in a negative request can sound like a full stop.
+            // Preserve explicit “Scratch that” after a completed sentence.
+            let before = text[..sep.start()].trim_end();
+            if after.as_str().contains('?') || prev_word_in_clause(before).is_some_and(|word| {
+                matches!(word.as_str(), "not" | "never" | "cannot") || word.ends_with("n't")
+            }) {
                 continue;
             }
             if !at_end && !after_has_punct {

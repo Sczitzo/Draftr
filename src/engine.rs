@@ -8520,6 +8520,53 @@ fn finish_cached_transcript(
     }
 }
 
+// A short ending heard alone can lose a word or become a deletion command.
+// Listen across one verified pause, keeping all words already recognized.
+fn short_pause_context(
+    samples: &[f32], cache: &LiveCache, tail: &str, silence_rms: f32,
+    transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
+) -> Option<String> {
+    let first = cache.committed.first()?;
+    let cut = first.sample_end;
+    if samples.len() > 6 * speech::SAMPLE_RATE || cache.committed.len() > 2
+        || !(SMART_PAUSE..samples.len()).contains(&cut)
+        || samples.len() - cut > 2 * speech::SAMPLE_RATE
+        || tail_has_speech(&samples[cut - SMART_PAUSE..cut], silence_rms, true)
+        || !tail_has_speech(&samples[cut..], silence_rms, true)
+    {
+        return None;
+    }
+    let prefix = first.raw.strip_suffix('.').unwrap_or(&first.raw);
+    if !prefix.ends_with(char::is_alphabetic) {
+        return None;
+    }
+    let ending = match cache.committed.get(1) {
+        Some(piece) if tail.is_empty() => piece.raw.as_str(),
+        Some(_) => return None,
+        None => tail,
+    };
+    let context = transcribe(samples).ok()?;
+    let context = context.trim();
+    // Only the join and terminal punctuation can change. Accept a missing
+    // "that" only if the original audio confirms it in non-command speech.
+    let rest = context.strip_prefix(prefix)?.strip_prefix(' ')?;
+    let words = rest.trim_end_matches(['.', '?']);
+    let previous = ending.trim_end_matches(['.', '?']);
+    let clipped = previous.eq_ignore_ascii_case("delete") && words.eq_ignore_ascii_case("delete that");
+    let missing = previous.is_empty() && words.chars().all(char::is_alphabetic);
+    if words.is_empty() || (!clipped && !missing && !words.eq_ignore_ascii_case(previous))
+        || (ending.ends_with('?') && !rest.ends_with('?'))
+        || crate::formatting::apply_spoken_commands(context).1
+        // Never disable a stand-alone correction by removing its sentence break.
+        // A confirmed "delete that?" question is protected as prose.
+        || (!(words.eq_ignore_ascii_case("delete that") && rest.ends_with('?'))
+            && crate::formatting::apply_spoken_commands(&format!("{} {ending}", first.raw)).1)
+    {
+        return None;
+    }
+    Some(context.to_owned())
+}
+
 fn resolve_incremental_transcript(
     samples: &[f32],
     cache: &LiveCache,
@@ -8565,7 +8612,7 @@ fn resolve_incremental_transcript(
                 &samples[cache.tail_end - PREVIEW_WIN..cache.tail_end], silence_rms, cache.smart,
             ));
 
-    if can_reuse
+    let reuse_tail = can_reuse
         && cache.tail_end >= cache.committed_upto
         && cache.tail_end <= samples.len()
         && clean_tail_boundary
@@ -8573,22 +8620,29 @@ fn resolve_incremental_transcript(
         // An empty preview cannot certify that the audio it covered was silent.
         && !(cache.smart && cache.tail_text.trim().is_empty()
             && tail_has_speech(&samples[cache.committed_upto..cache.tail_end], silence_rms, true))
-        && !tail_has_speech(&samples[cache.tail_end..], silence_rms, cache.smart)
-    {
-        return Ok(finish_cached_transcript(
-            samples, &cache.committed, &cache.inferred_periods, cache.tail_text.trim().to_owned(), cache.tail_end, speech_language, &mut transcribe,
-        ));
-    }
-
-    if can_reuse && cache.committed_upto > 0 {
-        let tail_slice = &samples[cache.committed_upto..];
-        let tail_raw = if tail_has_speech(tail_slice, silence_rms, cache.smart) {
-            transcribe(tail_slice)?.trim().to_string()
+        && !tail_has_speech(&samples[cache.tail_end..], silence_rms, cache.smart);
+    if reuse_tail || (can_reuse && cache.committed_upto > 0) {
+        let (tail_raw, end) = if reuse_tail {
+            (cache.tail_text.trim().to_owned(), cache.tail_end)
         } else {
-            String::new()
+            let tail = &samples[cache.committed_upto..];
+            let text = if tail_has_speech(tail, silence_rms, cache.smart) {
+                transcribe(tail)?.trim().to_string()
+            } else {
+                String::new()
+            };
+            (text, samples.len())
         };
+        if cache.smart && speech_language == "en" {
+            if let Some(raw) = short_pause_context(samples, cache, &tail_raw, silence_rms, &mut transcribe) {
+                return Ok(IncrementalTranscript {
+                    tail_raw: raw.clone(), raw, committed_count: 0, preclean_eligible: false,
+                    repaired_question_pause: false,
+                });
+            }
+        }
         return Ok(finish_cached_transcript(
-            samples, &cache.committed, &cache.inferred_periods, tail_raw, samples.len(), speech_language, &mut transcribe,
+            samples, &cache.committed, &cache.inferred_periods, tail_raw, end, speech_language, &mut transcribe,
         ));
     }
 
@@ -17587,6 +17641,90 @@ mod tests {
             drop(state);
             assert_eq!(core.settings().quiet_mode, !quiet_mode);
         }
+    }
+
+    #[test]
+    fn short_smart_ending_keeps_context_across_a_pause() {
+        let sr = speech::SAMPLE_RATE;
+        let mut audio = vec![0.1; 3 * sr];
+        audio[2 * sr - SMART_PAUSE..2 * sr].fill(0.);
+        for (first, tail, full) in [
+            ("Please make sure you do not.", "Delete", "Please make sure you do not delete that."),
+            ("Did the new intern.", "Delete that", "Did the new intern delete that?"),
+            ("Please send the file.", "Now.", "Please send the file now."),
+        ] {
+            let mut cache = LiveCache {
+                gen: 7, smart: true, committed_upto: 2 * sr,
+                committed: vec![CommittedPiece {
+                    sample_end: 2 * sr, raw: first.into(), cleaned: PieceClean::Pending,
+                }],
+                tail_end: audio.len(), tail_text: tail.into(), ..LiveCache::default()
+            };
+            for committed in [false, true] {
+                if committed {
+                    cache.committed.push(CommittedPiece {
+                        sample_end: audio.len(), raw: tail.into(), cleaned: PieceClean::Pending,
+                    });
+                    cache.committed_upto = audio.len();
+                    cache.tail_text.clear();
+                }
+                let resolve = |answer: &str| resolve_incremental_transcript(
+                    &audio, &cache, 7, "", "en", 0.004, true, |chunk| {
+                        assert_eq!(chunk.len(), audio.len());
+                        Ok(answer.into())
+                    }).unwrap();
+                let result = resolve(full);
+                assert_eq!(result.raw, full);
+                assert!(!result.preclean_eligible);
+                assert!(!crate::formatting::prepare_dictation(&result.raw, "").discarded);
+                assert!(matches!(smart_plain_outcome(&result.raw), PipelineOutcome::Deliver { .. }));
+                for conflicting in ["", "Please send the file.", "Please send the file tomorrow."] {
+                    assert_eq!(resolve(conflicting).raw, format!("{first} {tail}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_pause_recheck_cannot_drop_late_words_or_introduce_a_delete() {
+        let sr = speech::SAMPLE_RATE;
+        let mut audio = vec![0.1; 3 * sr];
+        audio[2 * sr - SMART_PAUSE..2 * sr].fill(0.);
+        for (first, preview, fresh, context) in [
+            ("Please send the file.", "Now", "Now please.", "Please send the file now."),
+            ("Please send the file.", "Now", "Now.", "Please send the file now. Scratch that."),
+            ("I told you.", "Scratch", "Scratch that.", "I told you scratch that."),
+            ("No, I can't.", "Scratch", "Scratch that.", "No, I can't scratch that."),
+            ("Pay $1.50.", "Now", "Now.", "Pay $1,50 now."),
+            ("Open a/b.", "Now", "Now.", "Open a-b now."),
+            ("Did you send it?", "I", "I did.", "Did you send it. I did."),
+            ("Did the new intern.", "Delete", "Delete that?", "Did the new intern. Delete that."),
+        ] {
+            let cache = LiveCache {
+                gen: 7, smart: true, committed_upto: 2 * sr,
+                committed: vec![CommittedPiece {
+                    sample_end: 2 * sr, raw: first.into(), cleaned: PieceClean::Pending,
+                }],
+                tail_end: 5 * sr / 2, tail_text: preview.into(), ..LiveCache::default()
+            };
+            let result = resolve_incremental_transcript(&audio, &cache, 7, "", "en", 0.004, true,
+                |chunk| Ok(if chunk.len() == sr { fresh } else { context }.into())).unwrap();
+            assert_eq!(result.raw, format!("{first} {fresh}"));
+        }
+    }
+
+    #[test]
+    fn recognized_period_does_not_authorize_deletion_after_a_negative_or_in_a_question() {
+        for text in [
+            "Please make sure you do not. Delete that.",
+            "You shouldn't. Delete that.",
+            "Did the new intern. Delete that?",
+        ] {
+            assert!(!crate::formatting::prepare_dictation(text, "").discarded, "{text}");
+            assert!(matches!(smart_plain_outcome(text), PipelineOutcome::Deliver { cleaned, .. }
+                if cleaned.is_empty()), "{text}");
+        }
+        assert!(matches!(smart_plain_outcome("Send the file. Delete that."), PipelineOutcome::Discarded));
     }
 
     #[test]
