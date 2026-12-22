@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 624" width="960" height="624" role="img" aria-labelledby="chart-title chart-desc">
-  <title id="chart-title">Draftr Benchmarks: Windows 11 Desktop PC vs. 8 GB Apple M2 MacBook Pro</title>
-  <desc id="chart-desc">Three-panel 3D bar comparison of Draftr on a Windows 11 desktop PC (Intel Core i5-14400F, 32 GB RAM, RTX 4060 in Cobalt Blue) versus an 8 GB Apple M2 MacBook Pro in CPU-only mode (Warm Amber) across Offline Speech Speed, AI Cleanup Wait Time, and Peak Memory Footprint.</desc>
+  <title id="chart-title">Draftr v1.27.3 Benchmarks: Windows 11 Desktop PC vs. 8 GB Apple M2 MacBook Pro</title>
+  <desc id="chart-desc">Three-panel 3D bar comparison of Draftr v1.27.3 on a Windows 11 desktop PC (Intel Core i5-14400F, 32 GB RAM, RTX 4060 in Cobalt Blue) versus an 8 GB Apple M2 MacBook Pro in CPU-only mode (Warm Amber): Cohere Transcribe 2.0 Nano reaches 21.1x real time at 1.26% WER and Parakeet 0.6B reaches 16.5x real time on Windows CPU (107-116x RT on Vulkan GPU), alongside Apple SpeechAnalyzer at 50.3x real time and Whisper Small.en at 12.9x real time on M2 CPU, plus AI cleanup wait times and RAM footprints.</desc>
   <defs>
     <!-- Outer Midnight Beacon machined board -->
     <linearGradient id="bg-chassis" x1="0" y1="0" x2="0" y2="1">
@@ -106,7 +106,7 @@
     <line x1="14" y1="1" x2="430" y2="1" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
   </g>
   <g transform="translate(24, 78)">
-    <text x="18" y="28" class="panel-title">Offline Speech Speed</text>
+    <text x="18" y="28" class="panel-title">Offline Speech Speed (CPU Baseline)</text>
     <text x="18" y="45" class="panel-sub">Times faster than real speech — longer bar is faster</text>
 
     <!-- Row 1: Apple SpeechAnalyzer (50.29 / 55 = 91.4% of 408 = 373) -->
@@ -120,25 +120,39 @@
         <rect x="1.5" y="8.5" width="371" height="9" rx="4.5" fill="url(#bar-mac)"/>
         <rect x="1.5" y="8.5" width="371" height="9" rx="4.5" fill="url(#bar-sheen)"/>
       </g>
-      <text x="0" y="32" class="meta">macOS Neural Engine · 8.8% errors on code terms · 14 MiB</text>
+      <text x="0" y="32" class="meta">macOS Neural Engine · 3.8% WER · 14 MiB helper</text>
     </g>
 
-    <!-- Row 2: Parakeet 0.6B (16.2 / 55 = 29.5% of 408 = 120) -->
+    <!-- Row 2: Cohere Transcribe 2.0 Nano (21.05 / 55 = 38.3% of 408 = 156) -->
     <g transform="translate(18, 110)">
       <rect x="0" y="-11" width="48" height="15" rx="4" fill="#3a86e2" fill-opacity="0.2" stroke="#6eb2fb" stroke-opacity="0.5" stroke-width="0.9"/>
       <text x="24" y="0" text-anchor="middle" class="tag-pc">WIN PC</text>
-      <text x="55" y="0" class="model">Parakeet 0.6B (bundled)</text>
-      <text x="408" y="0" text-anchor="end" class="val">16.2× <tspan class="unit">RT</tspan></text>
+      <text x="55" y="0" class="model">Cohere Transcribe 2.0 Nano</text>
+      <text x="408" y="0" text-anchor="end" class="val">21.1× <tspan class="unit">RT</tspan></text>
       <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
       <g filter="url(#shadow-bar)">
-        <rect x="1.5" y="8.5" width="120" height="9" rx="4.5" fill="url(#bar-pc)"/>
-        <rect x="1.5" y="8.5" width="120" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+        <rect x="1.5" y="8.5" width="156" height="9" rx="4.5" fill="url(#bar-pc)"/>
+        <rect x="1.5" y="8.5" width="156" height="9" rx="4.5" fill="url(#bar-sheen)"/>
       </g>
-      <text x="0" y="32" class="meta">8 CPU threads · 2.9% word errors · 483 MiB</text>
+      <text x="0" y="32" class="meta">8 CPU threads · 1.26% WER · 107× RT on RTX 4060 GPU</text>
     </g>
 
-    <!-- Row 3: Whisper Small.en (12.88 / 55 = 23.4% of 408 = 95) -->
+    <!-- Row 3: Parakeet 0.6B (16.47 / 55 = 29.9% of 408 = 122) -->
     <g transform="translate(18, 158)">
+      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#3a86e2" fill-opacity="0.2" stroke="#6eb2fb" stroke-opacity="0.5" stroke-width="0.9"/>
+      <text x="24" y="0" text-anchor="middle" class="tag-pc">WIN PC</text>
+      <text x="55" y="0" class="model">Parakeet 0.6B (bundled live)</text>
+      <text x="408" y="0" text-anchor="end" class="val">16.5× <tspan class="unit">RT</tspan></text>
+      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
+      <g filter="url(#shadow-bar)">
+        <rect x="1.5" y="8.5" width="122" height="9" rx="4.5" fill="url(#bar-pc)"/>
+        <rect x="1.5" y="8.5" width="122" height="9" rx="4.5" fill="url(#bar-sheen)"/>
+      </g>
+      <text x="0" y="32" class="meta">8 CPU threads · 2.09–3.77% WER · 116× RT on RTX 4060 GPU</text>
+    </g>
+
+    <!-- Row 4: Whisper Small.en (12.88 / 55 = 23.4% of 408 = 96) -->
+    <g transform="translate(18, 206)">
       <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
       <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
       <text x="55" y="0" class="model">Whisper Small.en · Best Mac pick</text>
@@ -148,21 +162,7 @@
         <rect x="1.5" y="8.5" width="96" height="9" rx="4.5" fill="url(#bar-mac)"/>
         <rect x="1.5" y="8.5" width="96" height="9" rx="4.5" fill="url(#bar-sheen)"/>
       </g>
-      <text x="0" y="32" class="meta">4 P-cores (GPU off) · 2.5% word errors · 417 MiB</text>
-    </g>
-
-    <!-- Row 4: Whisper Large v3 Turbo (3.78 / 55 = 6.9% of 408 = 28) -->
-    <g transform="translate(18, 206)">
-      <rect x="0" y="-11" width="48" height="15" rx="4" fill="#e5a637" fill-opacity="0.16" stroke="#e5a637" stroke-opacity="0.45" stroke-width="0.9"/>
-      <text x="24" y="0" text-anchor="middle" class="tag-mac">M2 MAC</text>
-      <text x="55" y="0" class="model">Whisper Large v3 Turbo</text>
-      <text x="408" y="0" text-anchor="end" class="val">3.8× <tspan class="unit">RT</tspan></text>
-      <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
-      <g filter="url(#shadow-bar)">
-        <rect x="1.5" y="8.5" width="28" height="9" rx="4.5" fill="url(#bar-mac)"/>
-        <rect x="1.5" y="8.5" width="28" height="9" rx="4.5" fill="url(#bar-sheen)"/>
-      </g>
-      <text x="0" y="32" class="meta">4 P-cores (GPU off) · 2.9% word errors · 808 MiB</text>
+      <text x="0" y="32" class="meta">4 P-cores (GPU off) · 2.51% WER · 417 MiB RSS</text>
     </g>
   </g>
 
@@ -239,7 +239,7 @@
   </g>
   <g transform="translate(24, 356)">
     <text x="18" y="27" class="panel-title">Peak Memory Footprint (RAM)</text>
-    <text x="252" y="27" class="panel-sub">Shorter bar = lighter alongside macOS &amp; browser on an 8 GB Mac</text>
+    <text x="252" y="27" class="panel-sub">Mac = Peak RSS · Win = CPU Private (Cohere worker: 27 MiB priv / 541 MiB RSS)</text>
 
     <!-- Max 3500 MiB across 510px bar track (x=280..790), value at x=894 -->
     <!-- Row 1: Apple SpeechAnalyzer (13.8 MiB -> min 12px) -->
@@ -272,7 +272,7 @@
     <g transform="translate(18, 120)">
       <rect x="0" y="-11" width="48" height="15" rx="4" fill="#3a86e2" fill-opacity="0.2" stroke="#6eb2fb" stroke-opacity="0.5" stroke-width="0.9"/>
       <text x="24" y="0" text-anchor="middle" class="tag-pc">WIN PC</text>
-      <text x="56" y="0" class="model">Parakeet 0.6B (speech, 0 VRAM)</text>
+      <text x="56" y="0" class="model">Parakeet 0.6B (app+worker priv.)</text>
       <rect x="262" y="-9" width="510" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
       <g filter="url(#shadow-bar)">
         <rect x="263.5" y="-7.5" width="70" height="9" rx="4.5" fill="url(#bar-pc)"/>
@@ -309,5 +309,5 @@
   </g>
 
   <!-- Bottom Footnote -->
-  <text x="28" y="603" class="footnote">Mac bars reflect worst-case CPU-only testing (GPU off, 4 Performance cores); normal Draftr.app on macOS also enables Apple Metal GPU acceleration.</text>
+  <text x="28" y="603" class="footnote">Speech bars show CPU baselines (RTX 4060 GPU: 107.3× RT Cohere / 116.5× RT Parakeet); Panel C: Mac Peak RSS vs Win CPU Private Commit (0 VRAM).</text>
 </svg>

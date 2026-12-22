@@ -1,6 +1,6 @@
-# Draftr
+# Draftr — Free Offline Voice Dictation, Bot-Free Meeting Notes & Local AI Memory for Windows and Mac
 
-Draftr is a free, open-source app for 64-bit Windows 10/11 and Apple Silicon macOS (14.2+). Hold a key to type with your voice, transcribe audio files, record bot-free meeting notes, and query your meetings, notes, and tasks straight from your AI agent via local MCP or CLI without copy-pasting. Speech recognition runs offline on your computer.
+Draftr is a free, MIT open-source, 100% pure-Rust desktop app (no Electron, WebView, Python, or Node.js) for 64-bit Windows 10/11 and Apple Silicon macOS (14.2+). Hold a key for offline voice dictation (voice-to-text / speech-to-text) in any app, transcribe audio files locally, record bot-free meeting notes, and query your meetings, notes, and tasks straight from your AI agent via local MCP or CLI without copy-pasting. Windows `v1.27.3` bundles offline `Parakeet 0.6B` for instant live streaming and adds 1-click **Cohere Transcribe 2.0 Nano** (`503 MiB`, `Apache-2.0`, 14 languages) scoring **1.26% WER** with sharp punctuation at **21× real time** on CPU (**107× real time** on Vulkan GPU).
 
 [![CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml/badge.svg)](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Sczitzo/draftr)](https://github.com/Sczitzo/draftr/releases/latest)
@@ -42,7 +42,7 @@ Watch how Draftr turns a spoken correction into clean text and helps you find an
 - [Why Draftr Is Useful in Daily Work](#why-draftr-is-useful-in-daily-work)
 - [Quickstart](#quickstart)
 - [Benchmarks](#benchmarks)
-- [Compare Alternatives](#compare-alternatives)
+- [Compare Offline Voice Dictation Alternatives (Wispr Flow, Superwhisper & Open-Source Peers)](#compare-alternatives)
 - [Query Meetings & Notes from Your AI Agent (CLI & MCP)](#query-meetings--notes-from-your-ai-agent-cli--mcp)
 - [Architecture & Repository Structure](#architecture--repository-structure)
 - [Feature Tour](#feature-tour)
@@ -60,7 +60,7 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 | --- | --- |
 | **Consult your AI about meetings & notes with zero copy-pasting** | Record a call and jot notes in **Live Notepad** or **Scratchpad**, then ask **Claude Desktop**, **Cursor**, **Antigravity**, **VS Code**, **Codex**, or **Claude Code** directly — *"What did we decide about onboarding pricing across calls, what did I write in my notes, and what tasks are still open?"* Works over local **MCP** (*Model Context Protocol*, `Draftr.exe mcp` / `draftr mcp`) or the bundled CLI (`draftr-cli.exe` / `draftr-cli`) even when the Draftr window is closed. |
 | **Take meeting notes without inviting a bot** | Captures your microphone and system audio locally (Windows WASAPI or macOS 14.2+ CoreAudio Process Tap) so no *"Notetaker Bot"* joins Zoom, Teams, or Meet. Pairs your own **Live Notepad** notes with grouped speaker turns and synced **Tasks**. |
-| **Speak messy first drafts, paste clean sentences in ~0.36–0.50 s** | Hold **Right Ctrl** (Windows) or **Right Option (`⌥`)** (macOS) in any app, pause or correct yourself mid-thought (*"text Jose at 3 PM — uh, actually, that's Sarah at 4 PM"*), and paste clean text in **363 ms** (plain CPU) to **502 ms** (Built-in local GPU AI on Windows) while keeping your previous clipboard intact. |
+| **Speak messy first drafts, paste clean sentences in ~0.36–0.50 s** | Hold **Right Ctrl** (Windows) or **Right Option (`⌥`)** (macOS) in any app, pause or correct yourself mid-thought (*"text Jose at 3 PM — uh, actually, that's Sarah at 4 PM"*), and paste clean text in **363 ms** (plain CPU) to **502 ms** (Built-in local GPU AI on Windows) — or switch in 1 click to **Cohere Transcribe 2.0 Nano** for **1.26% WER** and automatic sentence punctuation while keeping your previous clipboard intact. |
 | **Edit text anywhere & ground coding prompts in real files** | Highlight text in any Windows or macOS app and speak an edit (**Command Mode**), ask about the active window (**Ask Screen**, Windows), or attach a local `.gitignore`-safe repo in **Prompt Lab** (with secret scrubbing) to score and refine prompts against real code. |
 
 ---
@@ -71,7 +71,7 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 
 - **Windows runtime.** If Draftr fails to start with error `0xc0000135` or Windows reports a missing `MSVCP140.dll`, `VCRUNTIME140.dll` or `VCRUNTIME140_1.dll`, install [Microsoft’s Visual C++ v14 Redistributable for x64](https://aka.ms/vc14/vc_redist.x64.exe) and reopen Draftr. For an offline PC, save the installer before disconnecting. Draftr does not install this prerequisite or include it in app updates. [Microsoft’s download guide](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)
 
-- **CPU & RAM (offline English dictation):** 64-bit Windows 10 or 11 (x64) or **Apple Silicon macOS 14.2 Sonoma+** (`arm64` — M1/M2/M3/M4) and a microphone. On Windows, bundled English speech (`Parakeet 0.6B`) tries Vulkan automatically and falls back to CPU if the GPU is unavailable or fails. The speech worker can retain graphics memory while idle. Set `DRAFTR_SPEECH_GPU=0` before starting Draftr to use CPU recognition. On Apple Silicon Mac, Draftr runs native Metal-accelerated Whisper (or Apple SpeechAnalyzer on macOS 26+) and caps CPU fallback threads to Apple Performance cores for `8 GB+` unified-memory Macs. **8 GB+ system RAM** is recommended; latency on older 4-core Windows laptops has not been benchmarked. No dedicated GPU, account, API key, Python, or Node.js is required.
+- **CPU & RAM (offline English & multilingual dictation):** 64-bit Windows 10 or 11 (x64) or **Apple Silicon macOS 14.2 Sonoma+** (`arm64` — M1/M2/M3/M4) and a microphone. On Windows, bundled English speech (`Parakeet 0.6B`, `~718 MiB` GPU VRAM or `0 MB` VRAM / `350 MiB` Private Commit on CPU) and optional 1-click `Cohere Transcribe 2.0 Nano` (`503 MiB` `Apache-2.0` download, 14 languages, `~549 MiB` GPU VRAM or `0 MB` VRAM / `27 MiB` Private Commit / `541 MiB` RSS on CPU) try Vulkan GPU automatically and fall back to CPU if the GPU is unavailable or fails. Set `DRAFTR_SPEECH_GPU=0` before starting Draftr to force CPU-only recognition. On Apple Silicon Mac, Draftr runs native Metal-accelerated Whisper (or Apple SpeechAnalyzer on macOS 26+) and caps CPU fallback threads to Apple Performance cores for `8 GB+` unified-memory Macs. **8 GB+ system RAM** is recommended; latency on older 4-core Windows laptops has not been benchmarked. No dedicated GPU, account, API key, Python, or Node.js is required.
 - **Disk space:** On Windows, allow **2 GB free** on the same drive to download (`730 MB`) and extract (`821 MB`) the ZIP. On macOS, `Draftr-v1.24.1-macos-arm64.dmg` is **14.7 MB** plus whichever offline speech model you choose in **App Preferences → Shortcuts & Engines** (for example, `Whisper Small.en` ~190 MB or `Large v3 Turbo` ~574 MB). Leave extra room for recordings and any optional local AI models you download.
 - **Optional Built-in Local AI cleanup (GPU & automatic fallback):** Downloadable in one click inside **App Preferences → Shortcuts & Engines**, built-in `llama-server` runs on Vulkan GPUs (Windows) or Apple Metal GPUs (macOS) (`0 MB` startup VRAM; unloads back to `0 MB` after 3 minutes idle or when a fullscreen 3D game runs on Windows) with Apache-2.0 models including:
   - **Qwen 2.5 1.5B (`Q4_K_M`)** — `986 MB` disk, `~1.5 GB` VRAM *(fast default; fits 4 GB GPUs and 8 GB Apple Silicon Macs)*
@@ -165,6 +165,25 @@ A matching checksum confirms file integrity, not publisher identity. For network
 
 ## Benchmarks
 
+### Windows 11 speech model benchmark: Parakeet 0.6B vs. Cohere Transcribe 2.0 Nano (v1.27.3, December 22, 2026)
+
+Measured on **Windows 11** (`Intel Core i5-14400F` 6P+4E, `32 GB` RAM, `8 GB RTX 4060`) using Draftr `v1.27.3`'s isolated `--speech-worker` (`transcribe.cpp v0.6.0`) across the 6 synthetic 16 kHz WAV benchmark clips (**101.81 s** scored audio, **239** scored reference words; **5 warm runs** after 1 cold run per default configuration, **3 warm runs** for Dictionary vocabulary boosting; no LLM cleanup).
+
+| Speech model & size | Device | Warm ready | 101.81 s batch | Speed | 5.2 s quick reply | Word error rate | Trailing periods | Private RAM | Working Set RSS | GPU VRAM delta |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Cohere Transcribe 2.0 Nano (`Q8_0`, 503 MiB, 14 langs)** | **CPU (`8t`)** | **97.7 ms** | **4.84 s** | **21.05× RT** | **245.5 ms** | **1.26%** (`3/239`) | **4/4** | **27.0 MiB** | **540.6 MiB** | `0 MiB` |
+| **Parakeet Unified 0.6B (`Q8_0`, 698 MiB, bundled EN)** | **CPU (`8t`)** | 264.4 ms | 6.18 s | 16.47× RT | 304.2 ms | 3.77% (`9/239`) | 2/4 | 350.0 MiB | 1,057.5 MiB | `0 MiB` |
+| **Cohere Transcribe 2.0 Nano (`Q8_0`, 503 MiB, 14 langs)** | **Vulkan GPU** | **697.4 ms** | 0.95 s | 107.30× RT | **62.5 ms** | **1.26%** (`3/239`) | **4/4** | **846.7 MiB** | **104.0 MiB** | **549 MiB** |
+| **Parakeet Unified 0.6B (`Q8_0`, 698 MiB, bundled EN)** | **Vulkan GPU** | 803.3 ms | **0.87 s** | **116.46× RT** | 67.4 ms | 3.77% (`9/239`) | 2/4 | 958.0 MiB | 123.5 MiB | 718 MiB |
+| **Parakeet Unified 0.6B + Dictionary Vocab (`v0.6.0`)** | **Vulkan GPU** | 787.4 ms | 0.92 s | 111.10× RT | 65.2 ms | 2.09% (`5/239`) | 2/4 | 957.3 MiB | 125.0 MiB | 708 MiB |
+
+**Which offline speech model should I pick on Windows?**
+- **Pick Cohere Transcribe 2.0 Nano (`Q8_0`, 1-click download in App Preferences → Shortcuts & Engines)** for the lowest word error rate (**1.26% WER** zero-shot — nearly 3× fewer errors than unboosted Parakeet, getting `Cargo.toml`, `RTX 4060`, `SteelSeries GG`, and `4 pm` right automatically), **4/4** trailing sentence periods, **2.7× faster CPU load** (`97.7 ms`), **1.28× faster CPU throughput**, **23.5% less GPU VRAM** (`549 MiB` vs `718 MiB`), and **14 languages** (`Apache-2.0`). Note: Cohere Nano runs non-streaming (`speculative_tail: false`), committing `15–18 s` pause segments during long takes and decoding the active utterance on key release (`62.5 ms` GPU / `245.5 ms` CPU for a 5.2 s reply; `104.2 ms` GPU / `503.1 ms` CPU median across all 5 clips).
+- **Keep bundled Parakeet Unified English 0.6B** when you want zero extra downloads out of the box, live mid-sentence streaming words while holding the shortcut (`speculative_tail: true`, reducing post-release decode to `0 ms` when you pause `350 ms` before releasing), or `v0.6.0` Dictionary priority phrase boosting (`3.77% → 2.09% WER` on jargon).
+- **Download Parakeet Ultra 0.6B, Qwen3-ASR 1.7B, or Whisper** when you need `25–99+` languages (Parakeet Ultra covers 25 European languages; Qwen3-ASR 1.7B covers 30+ and auto-unloads VRAM when idle; Whisper covers 99+).
+
+*Method & memory notes:* On CPU, `transcribe.cpp v0.6.0` memory-maps `cohere-transcribe-2.0-nano-Q8_0.gguf` as file-backed shared pages (`27.0 MiB` Private Commit / `540.6 MiB` Working Set RSS vs `350.0 / 1,057.5 MiB` for Parakeet). On the very first launch after a GPU driver or runtime update, one-time Vulkan shader compilation adds multi-second overhead (while Draftr's CPU standby keeps dictation usable); once cached, warm GPU startup is `697.4 ms` (Cohere) / `803.3 ms` (Parakeet). These isolated worker tests measure speech recognition only on synthetic Windows TTS clips (see the human-mic and desktop stopwatch runs below for full paste latency). [Full v1.27.3 speech model report, 6-thread CPU data & checksums](tools/benchmark/v1.27.3-speech-models.md) · [Reproduce with `worker_bench.py`](tools/benchmark/README.md)
+
 ### Live microphone warm latency & local AI cleanup (v1.23.1, December 14, 2026)
 
 Measured on Windows 11 (Intel Core i5-14400F, 32 GB RAM, 8 GB RTX 4060) across **10 unique live spoken sentences** (5 Plain Dictation, 5 messy sentences with vocal fillers and spoken self-corrections, after 1 warm-up take per mode) with live preview on and zero screen recorders running during the timed session. Latency measures physical shortcut key release to pasted text confirmed in the target editor.
@@ -212,7 +231,7 @@ In a separate offline test, the speech engine processed **101.81 seconds of prep
 
 Measured on an **8 GB Apple M2 MacBook Pro** (4 Performance + 4 Efficiency cores) across **5 synthetic clips totaling 90.47 s** (`3` rounds for speech; `1` timed pass after warmup for local AI) with GPU offload intentionally disabled (`-ng` / `--n-gpu-layers 0`) to establish a worst-case CPU-only laptop baseline. Normal macOS `Draftr.app` builds also enable **Apple Metal GPU** acceleration for `draftr-whisper-worker` and Built-in `llama-server`.
 
-![3D benchmark comparison chart of Windows 11 Desktop PC in Cobalt Blue versus 8 GB Apple M2 MacBook Pro in Warm Amber across Offline Speech Speed, AI Cleanup Wait Time, and Peak Memory Footprint.](docs/images/readme/pc-vs-mac-benchmarks.svg)
+![Benchmark comparison chart of Windows 11 PC vs 8 GB Apple M2 MacBook Pro: Cohere Transcribe 2.0 Nano reaches 21.1x real time at 1.26 percent WER on Windows CPU and Parakeet 0.6B reaches 16.5x real time, alongside Apple SpeechAnalyzer at 50.3x real time and Whisper Small.en at 12.9x real time on M2 CPU, plus AI cleanup wait times and RAM footprints.](docs/images/readme/pc-vs-mac-benchmarks.svg)
 
 | Model & mode (Apple M2 8 GB, 4 P-core threads) | Speed | Accuracy / Quality | Peak RSS |
 | --- | ---: | --- | ---: |
@@ -227,9 +246,10 @@ Measured on an **8 GB Apple M2 MacBook Pro** (4 Performance + 4 Efficiency cores
 
 ---
 
-## Compare Alternatives
+<a id="compare-alternatives"></a>
+## Compare Offline Voice Dictation Alternatives (Wispr Flow, Superwhisper & Open-Source Peers)
 
-### 1. Directly tested desktop benchmark (November 30–December 1, 2026)
+### 1. Directly tested Windows desktop benchmark: Draftr vs. Wispr Flow & Superwhisper (November 30–December 1, 2026)
 
 These were separate runs on the same PC using the same five synthetic clips (three rounds each, with the same `350 ms` post-audio key hold used in the `v1.20.1` synthetic run above, where Draftr measured `34 ms` median; see the [v1.23.1 live-microphone results](#benchmarks) for natural human release latency). Wispr Flow and Superwhisper have not been retested since December 1, 2026.
 
@@ -250,7 +270,7 @@ Draftr offers free, open-source Windows dictation, local file transcription and 
 | --- | --- | --- | --- | --- |
 | **Platforms** | Windows 10/11 x64, macOS 14.2+ (Apple Silicon) | Windows, macOS, Linux | Windows, macOS, Linux | Windows 10/11 |
 | **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `28.8 MB` Windows exe, `14.7 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
-| **Offline speech engines** | Bundled Parakeet 0.6B (`transcribe.cpp v0.6.0`, `821 MB` extracted) + optional Parakeet Ultra / Cohere Nano / Qwen3-ASR 1.7B / Whisper (`99+` langs) & Apple SpeechAnalyzer (macOS 26+) | Local Parakeet & Whisper (downloaded on setup) | Local Whisper & Parakeet + Cloud BYOK | Local Whisper (`~150 MB`) + Deepgram / OpenAI BYOK |
+| **Offline speech engines** | Bundled Parakeet 0.6B (`transcribe.cpp v0.6.0`, `821 MB` extracted, `2.09–3.77%` WER) + 1-click Cohere Transcribe 2.0 Nano (`503 MiB`, `1.26%` WER, 14 langs), Parakeet Ultra, Qwen3-ASR 1.7B, Whisper (`99+` langs) & Apple SpeechAnalyzer (macOS 26+) | Local Parakeet & Whisper (downloaded on setup) | Local Whisper & Parakeet + Cloud BYOK | Local Whisper (`~150 MB`) + Deepgram / OpenAI BYOK |
 | **Local AI cleanup & rewrites** | Built-in `llama.cpp` (Vulkan/Metal + CPU fallback) + Ollama + Cloud BYOK + Command Mode & Prompt Lab | Focused on raw speech-to-text | Local & Cloud BYOK cleanup, assistant & translation | Ollama or Gemini / OpenAI cleanup |
 | **Bot-free meeting notes** | Local mic + system audio (WASAPI / CoreAudio Process Tap), Live Notepad, speaker grouping & Tasks | No | Call detection, dual audio & local/cloud diarization | Dual mic + system audio recorder & AI notes |
 | **CLI & MCP automation** | Bundled `draftr-cli` + local `draftr mcp` (read-only default) | Community CLI offshoots | Public API & MCP server | Focused on tray push-to-talk |
@@ -486,7 +506,7 @@ Choose from **8 WCAG AA-verified themes** (4 Dark + 4 Light Tactile 3D Studio th
 
 ## Limitations and Privacy
 
-- **Platforms & languages:** Prebuilt downloads cover **64-bit Windows 10/11 (x64)** (with bundled English `Parakeet 0.6B` on `transcribe.cpp v0.6.0` plus optional in-app downloads for **Parakeet Ultra 0.6B**, **Cohere Transcribe 2.0 Nano**, **Qwen3-ASR 1.7B**, and multilingual Whisper models) and **Apple Silicon macOS 14.2+ (`arm64`)** (`Draftr-v1.24.1-macos-arm64.dmg`, using downloadable Metal-accelerated Whisper models or Apple `SpeechAnalyzer` on macOS 26+). Download an optional multilingual model in **App Preferences → Voice & AI** for up to `99+` languages.
+- **Platforms & languages:** Prebuilt downloads cover **64-bit Windows 10/11 (x64)** (with bundled English `Parakeet 0.6B` on `transcribe.cpp v0.6.0` plus optional in-app downloads for **Cohere Transcribe 2.0 Nano**, **Parakeet Ultra 0.6B**, **Qwen3-ASR 1.7B**, and multilingual Whisper models) and **Apple Silicon macOS 14.2+ (`arm64`)** (`Draftr-v1.24.1-macos-arm64.dmg`, using downloadable Metal-accelerated Whisper models or Apple `SpeechAnalyzer` on macOS 26+). Download an optional multilingual model in **App Preferences → Shortcuts & Engines** for up to `99+` languages.
 - **macOS parity status:** Core dictation, native `NSPanel` Lantern, Menu Bar/Smart Dock, Command Mode, bot-free Meetings (mic + macOS 14.2+ CoreAudio Process Tap system audio), 7-format `AVAssetReader` file import, Built-in Metal `llama-server` / Ollama / Cloud BYOK, Writing/Prompt Lab/Tasks/Scratchpad/Insights, and local CLI/MCP all run natively on Apple Silicon macOS. **Currently Windows-only (coming to macOS next):** **Ask Screen** screenshot capture, **Media Auto-Pause** during dictation, **`draftr://` deep links**, `.wma` file decoding, and in-place binary self-updating (macOS performs a read-only GitHub Release check and opens the Releases page to download the latest `.dmg`).
 - **Speech accuracy:** Always double-check names, numbers, technical jargon, and punctuation around mid-sentence pauses.
 - **UIPI & permissions:** Windows blocks automated pasting into apps running as Administrator unless Draftr matches elevation; macOS requires **Microphone** and **Accessibility** permissions (plus **System Audio Recording** for Meetings). Blocked text stays safe in **Recovery**.

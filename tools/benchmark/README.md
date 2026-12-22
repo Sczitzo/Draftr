@@ -1,18 +1,28 @@
 # Windows dictation benchmarks
 
-See the [v1.20.1 measurements](v1.20.1.md) for the Windows download sizes, desktop dictation results and offline speech engine timings.
+- **[v1.27.3 speech model comparison (December 22, 2026)](v1.27.3-speech-models.md)** — Paired CPU (`6t`/`8t`) and RTX 4060 Vulkan GPU comparison of bundled **Parakeet Unified English 0.6B** vs. optional 1-click **Cohere Transcribe 2.0 Nano (`Q8_0`)** on `transcribe.cpp v0.6.0` (including Dictionary priority vocabulary boosting and simulated live-stop tail decode).
+- **[v1.20.1 virtual-mic & desktop measurements](v1.20.1.md)** — Windows download sizes, desktop stopwatch dictation results, clipboard restoration, and offline speech engine timings.
+- **[Apple M2 (8 GB) CPU-only benchmark](r03-macos-m2.md)** — Worst-case CPU-only laptop comparison on macOS.
 
-## Offline speech engine only
+## Offline speech engine only (`worker_bench.py`)
 
-Use a trusted Windows release extracted into a separate folder. With Python, Windows speech synthesis and FFmpeg available, run these commands from the repository root. Replace the example path with the folder containing `Draftr.exe`.
+Use a trusted Windows release extracted into a separate folder. With Python, Windows speech synthesis and FFmpeg available, run these commands from the repository root. Replace `C:\Bench\Draftr` with the folder containing `Draftr.exe`.
 
 ```powershell
+python -m unittest tools/benchmark/test_worker_bench.py
 python tools/benchmark/bench.py --self-test
 python tools/benchmark/bench.py --synthesize
-python tools/benchmark/worker_bench.py C:\Bench\Draftr
+
+# Bundled Parakeet Unified 0.6B (CPU 8 threads & Vulkan GPU)
+python tools/benchmark/worker_bench.py C:\Bench\Draftr --device cpu --threads 8 --live-stop
+python tools/benchmark/worker_bench.py C:\Bench\Draftr --device gpu --threads 6 --live-stop
+
+# Optional Cohere Transcribe 2.0 Nano Q8_0 (CPU 8 threads & Vulkan GPU)
+python tools/benchmark/worker_bench.py C:\Bench\Draftr --model "$env:APPDATA\Draftr\models\speech\cohere-transcribe-2.0-nano-Q8_0.gguf" --device cpu --threads 8 --live-stop
+python tools/benchmark/worker_bench.py C:\Bench\Draftr --model "$env:APPDATA\Draftr\models\speech\cohere-transcribe-2.0-nano-Q8_0.gguf" --device gpu --threads 6 --live-stop
 ```
 
-The last command starts five fresh speech workers and prints JSON with clip checksums, timings, texts and word edits. It uses the internal v1.20.1 speech protocol, eight CPU threads and temporary profiles. It needs no desktop focus, microphone or clipboard. Exit code 0 means all runs completed. A missing model, unreadable clip or worker failure stops the run with a nonzero exit code.
+`worker_bench.py` auto-detects `runtime/transcribe-0.6.0-cpu-vulkan` (falling back to `0.4.2`; pass `--protocol v042` when benchmarking older pre-`v1.27.3` binaries), records 1 initial cold worker run separately from 5 timed warm worker runs, and outputs JSON with clip checksums, timings, word edits, Private Commit RAM, Working Set RSS, GPU VRAM delta, and optional `--live-stop` key-release tail timings. It uses temporary profiles and needs no desktop focus, microphone, or clipboard. Exit code `0` means all runs completed.
 
 > **Important:** Always run commands with `python` (for example `python tools/benchmark/bench.py`). Do **not** use `py`, which hits a WindowsApps `Access is denied` error on this machine.
 
