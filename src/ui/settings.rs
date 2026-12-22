@@ -5397,10 +5397,45 @@ fn install_target_display_name(ms: &crate::ui::ModelStatusSnapshot) -> &str {
     } else if ms.install_kind == "cleanup" {
         models::find_cleanup_entry(&ms.install_target_id)
             .map_or(ms.install_target_id.as_str(), |e| e.name)
+    } else if ms.install_kind == "speech_runtime" {
+        "Speech Engine v0.6.0"
     } else {
         models::find_speech_entry(&ms.install_target_id)
             .map_or(ms.install_target_id.as_str(), |e| e.name)
     }
+}
+
+fn render_transcribe_upgrade_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    ms: &crate::ui::ModelStatusSnapshot,
+    state: &mut SettingsUiState,
+    actions: &mut Vec<UiAction>,
+    id: &str,
+) {
+    if !ms.transcribe_upgrade_available
+        || state.transcribe_upgrade_dismissed
+        || (ms.install_active && ms.install_kind == "speech_runtime")
+    {
+        return;
+    }
+    let cta = if ms.install_active || ms.benchmark_active {
+        ""
+    } else {
+        "Update Speech Engine"
+    };
+    ui.add_space(6.0);
+    widgets::info_banner_card(
+        ui,
+        p,
+        id,
+        "Speech engine v0.6.0 update available (17 MB)",
+        "Faster Vulkan dictation, custom Dictionary phrase boosting on Parakeet, and optional Cohere & Qwen3 engines. Keeps v0.4.2 fallback safe.",
+        cta,
+        || actions.push(UiAction::UpgradeTranscribeRuntime),
+        || state.transcribe_upgrade_dismissed = true,
+    );
+    ui.add_space(4.0);
 }
 
 fn compact_cancel_colors(p: &Palette) -> (Color32, Color32, Stroke) {
@@ -5789,6 +5824,14 @@ pub(crate) fn render_voice_ai(
                             state.voice_modal = 1;
                         }
                     },
+                );
+                render_transcribe_upgrade_banner(
+                    ui,
+                    p,
+                    ms,
+                    state,
+                    actions,
+                    "voice_ai_transcribe_upgrade",
                 );
                 render_install_progress_banner(ui, p, ms, actions, false);
                 let speech_bench_scope = ms.benchmark_target_kind == "speech";
@@ -6328,6 +6371,14 @@ fn render_voice_drilldown(
                                 .wrap(),
                             );
                             ui.add_space(8.0);
+                            render_transcribe_upgrade_banner(
+                                ui,
+                                p,
+                                ms,
+                                state,
+                                actions,
+                                "speech_modal_transcribe_upgrade",
+                            );
                             render_install_progress_banner(ui, p, ms, actions, false);
                             let speech_bench_scope = ms.benchmark_target_kind == "speech";
                             let speech_bench_title = benchmark_banner_title(ms);
@@ -6349,12 +6400,15 @@ fn render_voice_drilldown(
                                 if cfg!(target_os = "macos") && entry.id == PARAKEET_ID {
                                     continue;
                                 }
-                                let installed = match entry.id {
-                                    PARAKEET_ID => ms.parakeet_installed,
-                                    APPLE_SPEECH_ID | QWEN3_ASR_ID => {
+                                let installed = match entry.backend {
+                                    models::SpeechBackendKind::BuiltinParakeet => ms.parakeet_installed,
+                                    models::SpeechBackendKind::MacosNative
+                                    | models::SpeechBackendKind::TranscribeGguf => {
                                         ms.installed_speech_ids.contains(entry.id)
                                     }
-                                    _ => ms.installed_whisper_ids.contains(entry.id),
+                                    models::SpeechBackendKind::WhisperCpp => {
+                                        ms.installed_whisper_ids.contains(entry.id)
+                                    }
                                 };
                                 let active = ms.active_speech_id == entry.id;
                                 let installing_this = ms.install_active
@@ -6388,11 +6442,20 @@ fn render_voice_drilldown(
                                                     .strong()
                                                     .color(p.fg),
                                             );
-                                            let (badge_label, badge_color) = match entry.id {
-                                                PARAKEET_ID => ("Built-in", p.green),
-                                                APPLE_SPEECH_ID => ("Apple Neural Engine", p.green),
-                                                QWEN3_ASR_ID => ("Qwen3 Accelerate", p.accent),
-                                                _ => ("whisper.cpp", p.accent),
+                                            let (badge_label, badge_color) = match entry.backend {
+                                                models::SpeechBackendKind::BuiltinParakeet => {
+                                                    ("Built-in", p.green)
+                                                }
+                                                models::SpeechBackendKind::TranscribeGguf => {
+                                                    ("transcribe.cpp", p.accent)
+                                                }
+                                                models::SpeechBackendKind::MacosNative => match entry.id {
+                                                    APPLE_SPEECH_ID => ("Apple Neural Engine", p.green),
+                                                    _ => ("Qwen3 Accelerate", p.accent),
+                                                },
+                                                models::SpeechBackendKind::WhisperCpp => {
+                                                    ("whisper.cpp", p.accent)
+                                                }
                                             };
                                             widgets::badge(ui, p, badge_label, Some(badge_color));
                                             if is_top {
@@ -6481,6 +6544,32 @@ fn render_voice_drilldown(
                                                 ui.horizontal(|ui| {
                                                     render_active_tag(ui, p);
                                                 });
+                                            } else if entry.backend
+                                                == models::SpeechBackendKind::TranscribeGguf
+                                                && !ms.transcribe_v060_ready
+                                            {
+                                                if ms.transcribe_upgrade_available {
+                                                    if track_focus(widgets::secondary_btn(
+                                                        ui,
+                                                        p,
+                                                        "Update engine",
+                                                        !action_busy,
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        actions.push(UiAction::UpgradeTranscribeRuntime);
+                                                    }
+                                                } else {
+                                                    widgets::badge(
+                                                        ui,
+                                                        p,
+                                                        "Needs v0.6.0",
+                                                        Some(p.amber),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Your custom speech runtime folder is not v0.6.0 — clear or update transcribe_dir in settings.json.",
+                                                    );
+                                                }
                                             } else if track_focus(widgets::secondary_btn(
                                                 ui,
                                                 p,
@@ -6506,9 +6595,20 @@ fn render_voice_drilldown(
                                                 } else {
                                                     "Benchmark"
                                                 };
-                                                if track_focus(widgets::ghost_btn(ui, p, bench_lbl, !action_busy))
+                                                let bench_ready = !action_busy
+                                                    && (entry.backend
+                                                        != models::SpeechBackendKind::TranscribeGguf
+                                                        || ms.transcribe_v060_ready);
+                                                if track_focus(widgets::ghost_btn(ui, p, bench_lbl, bench_ready))
                                                     .on_hover_text(
-                                                        "Synthesizes offline speech clips and scores word accuracy & speed for this model",
+                                                        if entry.backend
+                                                            == models::SpeechBackendKind::TranscribeGguf
+                                                            && !ms.transcribe_v060_ready
+                                                        {
+                                                            "Update Speech Engine to v0.6.0 before benchmarking this model"
+                                                        } else {
+                                                            "Synthesizes offline speech clips and scores word accuracy & speed for this model"
+                                                        },
                                                     )
                                                     .clicked()
                                                 {
@@ -6561,7 +6661,7 @@ fn render_voice_drilldown(
                                 ui,
                                 p,
                                 "Speech language",
-                                Some("Used by multilingual Whisper models — English is fastest; Auto-detect runs twice as slow"),
+                                Some("Used by multilingual Whisper, Cohere, and Qwen3 models — English is fastest; Auto-detect runs slower"),
                                 |ui| {
                                     let normalized = crate::storage::normalize_speech_language(
                                         &view.settings.speech_language,
@@ -16723,5 +16823,117 @@ mod tests {
                 .any(|a| matches!(a, UiAction::SelectSpeechModel(id) if id == QWEN3_ASR_ID)),
             "Clicking Use on Qwen3-ASR must emit SelectSpeechModel({QWEN3_ASR_ID}), got {actions:?}"
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn transcribe_v060_upgrade_banner_and_new_catalog_cards_render_and_trigger_actions() {
+        use crate::models::{COHERE_NANO_ID, PARAKEET_ID, PARAKEET_ULTRA_ID, QWEN3_ASR_1_7B_ID};
+        use egui::{pos2, vec2, Event, Modifiers};
+
+        let (ctx, p) = init_modal_test_ctx();
+        let settings = Settings::default();
+        let model_status = ModelStatusSnapshot {
+            active_speech_id: PARAKEET_ID.into(),
+            parakeet_installed: true,
+            transcribe_v060_ready: false,
+            transcribe_upgrade_available: true,
+            ..Default::default()
+        };
+        let view = UiView {
+            model_status: &model_status,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+
+        let mut ui_state = SettingsUiState {
+            section: SettingsSection::VoiceAi,
+            voice_modal: 1,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+
+        // Compact 480x760 and Desk 900x1000 must both render the banner and new Apache-2.0 catalog entries.
+        for size in [vec2(480.0, 760.0), vec2(900.0, 1000.0)] {
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                actions.clear();
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                        });
+                    },
+                );
+            }
+            let mut texts = Vec::new();
+            out.shapes
+                .iter()
+                .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+            let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" | ");
+            assert!(
+                joined.contains("Speech engine v0.6.0 update available"),
+                "Upgrade banner missing at {size:?}: {joined}"
+            );
+            assert!(
+                joined.contains("Parakeet Ultra 0.6B"),
+                "Parakeet Ultra catalog card missing at {size:?}: {joined}"
+            );
+            assert!(
+                joined.contains("Cohere Transcribe 2.0 Nano"),
+                "Cohere catalog card missing at {size:?}: {joined}"
+            );
+            assert!(
+                joined.contains("Qwen3-ASR 1.7B"),
+                "Qwen3-ASR 1.7B catalog card missing at {size:?}: {joined}"
+            );
+            assert!(
+                texts.iter().any(|(t, _)| t == "transcribe.cpp"),
+                "transcribe.cpp badge missing at {size:?}"
+            );
+
+            // Clicking the banner CTA emits UpgradeTranscribeRuntime.
+            let cta_rect = texts
+                .iter()
+                .find(|(t, _)| t == "Update Speech Engine")
+                .map(|(_, r)| *r)
+                .expect("Update Speech Engine CTA button missing");
+            let click_pos = cta_rect.center();
+            for pressed in [true, false] {
+                actions.clear();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size)),
+                        events: vec![
+                            Event::PointerMoved(click_pos),
+                            Event::PointerButton {
+                                pos: click_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
+                        });
+                    },
+                );
+            }
+            assert!(
+                actions.iter().any(|a| matches!(a, UiAction::UpgradeTranscribeRuntime)),
+                "Clicking Update Speech Engine at {size:?} must emit UpgradeTranscribeRuntime, got {actions:?}"
+            );
+        }
+
+        // Verify all three catalog IDs are present and distinct.
+        assert_ne!(PARAKEET_ULTRA_ID, COHERE_NANO_ID);
+        assert_ne!(COHERE_NANO_ID, QWEN3_ASR_1_7B_ID);
+        assert_ne!(PARAKEET_ULTRA_ID, QWEN3_ASR_1_7B_ID);
     }
 }

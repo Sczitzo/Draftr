@@ -755,16 +755,137 @@ impl Settings {
 }
 
 pub const PARAKEET_REVISION: &str = "7e948f21b7bdbac698d3318db9d350f1096f3b6c";
+pub const CURRENT_TRANSCRIBE_DIR_NAME: &str = "transcribe-0.6.0-cpu-vulkan";
+pub const LEGACY_TRANSCRIBE_DIR_NAME: &str = "transcribe-0.4.2-cpu-vulkan";
+pub const TRANSCRIBE_V060_VERSION: &str = "0.6.0";
+pub const TRANSCRIBE_V060_HEADER_HASH: &str = "bbf5386cbd965136";
 
 /// Folder of the running program (where a packaged copy keeps its runtime and model).
 pub fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
 }
 
-/// The runtime packaged beside the program: `<exe>\runtime\transcribe-0.4.2-cpu-vulkan`.
-pub fn bundled_transcribe_dir() -> Option<PathBuf> {
-    let d = exe_dir()?.join("runtime").join("transcribe-0.4.2-cpu-vulkan");
-    d.join("transcribe.dll").is_file().then_some(d)
+/// Managed `%LOCALAPPDATA%\Draftr\runtimes\transcribe-0.6.0-cpu-vulkan` directory.
+pub fn managed_transcribe_runtime_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    base.join("Draftr").join("runtimes").join(CURRENT_TRANSCRIBE_DIR_NAME)
+}
+
+/// Returns `true` when `path` is empty (default) or one of Draftr's own default bundled or managed
+/// runtime folders (including `0.4.2` auto-persisted into older `settings.json` files), so it never
+/// shadows `0.6.0` or blocks the v0.6.0 upgrade prompt.
+pub fn is_legacy_or_default_transcribe_dir(path: &Path) -> bool {
+    let exe = exe_dir();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    is_legacy_or_default_transcribe_dir_in(path, exe.as_deref(), local.as_deref())
+}
+
+fn is_legacy_or_default_transcribe_dir_in(
+    path: &Path,
+    exe: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> bool {
+    let trimmed = path.to_string_lossy();
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let norm_path = Path::new(trimmed);
+    for name in [CURRENT_TRANSCRIBE_DIR_NAME, LEGACY_TRANSCRIBE_DIR_NAME] {
+        if let Some(e) = exe {
+            if same_path(norm_path, &e.join("runtime").join(name)) {
+                return true;
+            }
+        }
+        if let Some(l) = local_appdata {
+            if same_path(norm_path, &l.join("Draftr").join("runtimes").join(name)) {
+                return true;
+            }
+        }
+    }
+    // Also recognize older auto-persisted Draftr `runtimes\transcribe-0.4.2-cpu-vulkan` or
+    // `runtime\transcribe-0.4.2-cpu-vulkan` paths across moved/renamed portable installs.
+    if let (Some(leaf), Some(parent_name)) = (
+        norm_path.file_name().and_then(|n| n.to_str()),
+        norm_path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+    ) {
+        if (leaf.eq_ignore_ascii_case(LEGACY_TRANSCRIBE_DIR_NAME)
+            || leaf.eq_ignore_ascii_case(CURRENT_TRANSCRIBE_DIR_NAME))
+            && (parent_name.eq_ignore_ascii_case("runtimes")
+                || parent_name.eq_ignore_ascii_case("runtime"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads `(version, header_hash)` from `<dir>\contract.json` (`<= 4 KiB`) without spawning any DLL/process.
+pub fn read_transcribe_contract(dir: &Path) -> Option<(String, String)> {
+    let path = dir.join("contract.json");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let ver = val.get("version")?.as_str()?.trim().to_owned();
+    let hash = val.get("header_hash")?.as_str()?.trim().to_owned();
+    if ver.is_empty() || hash.is_empty() {
+        return None;
+    }
+    Some((ver, hash))
+}
+
+/// Returns `true` when `dir` holds a verified `transcribe.dll` v0.6.0 bundle.
+pub fn is_verified_v060_transcribe_dir(dir: &Path) -> bool {
+    dir.join("transcribe.dll").is_file()
+        && read_transcribe_contract(dir)
+            .is_some_and(|(v, h)| v == TRANSCRIBE_V060_VERSION && h == TRANSCRIBE_V060_HEADER_HASH)
+}
+
+/// Returns `true` when the active effective `transcribe.dll` runtime is verified v0.6.0.
+pub fn transcribe_v060_installed(settings: &Settings) -> bool {
+    let dir = effective_transcribe_dir(&settings.transcribe_dir);
+    is_verified_v060_transcribe_dir(&dir)
+}
+
+/// Pure helper for testing & resolving the active `transcribe.dll` directory.
+/// Honors genuine user custom overrides while preferring `0.6.0` over legacy auto-saved `0.4.2` defaults.
+pub fn resolve_effective_transcribe_dir(
+    configured: &str,
+    exe: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> PathBuf {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && !is_disallowed_network_or_device_path(trimmed) {
+        let c = PathBuf::from(trimmed);
+        let chosen = !is_legacy_or_default_transcribe_dir_in(&c, exe, local_appdata);
+        if chosen && c.join("transcribe.dll").is_file() {
+            return c;
+        }
+    }
+    let v060_candidates: [Option<PathBuf>; 2] = [
+        exe.map(|e| e.join("runtime").join(CURRENT_TRANSCRIBE_DIR_NAME)),
+        local_appdata.map(|l| l.join("Draftr").join("runtimes").join(CURRENT_TRANSCRIBE_DIR_NAME)),
+    ];
+    for cand in v060_candidates.into_iter().flatten() {
+        if is_verified_v060_transcribe_dir(&cand) {
+            return cand;
+        }
+    }
+    let legacy_candidates: [Option<PathBuf>; 2] = [
+        exe.map(|e| e.join("runtime").join(LEGACY_TRANSCRIBE_DIR_NAME)),
+        local_appdata.map(|l| l.join("Draftr").join("runtimes").join(LEGACY_TRANSCRIBE_DIR_NAME)),
+    ];
+    for cand in legacy_candidates.into_iter().flatten() {
+        if cand.join("transcribe.dll").is_file() {
+            return cand;
+        }
+    }
+    local_appdata
+        .map(|l| l.join("Draftr").join("runtimes").join(CURRENT_TRANSCRIBE_DIR_NAME))
+        .unwrap_or_else(managed_transcribe_runtime_dir)
 }
 
 /// The model packaged beside the program: `<exe>\models\parakeet-unified-en-0.6b-Q8_0.gguf`.
@@ -793,19 +914,12 @@ pub fn is_disallowed_network_or_device_path(raw: &str) -> bool {
     false
 }
 
-/// The runtime folder to use: a folder the person chose (with transcribe.dll), else the
-/// packaged copy, else the original app's install. A saved setting that just names the
-/// original's install (the old default) doesn't override the packaged copy.
+/// The runtime folder to use: a genuine custom folder the person chose (with transcribe.dll),
+/// else the newest available `0.6.0` copy (bundled or managed), else legacy `0.4.2` fallback.
 pub fn effective_transcribe_dir(configured: &str) -> PathBuf {
-    let trimmed = configured.trim();
-    if !trimmed.is_empty() && !is_disallowed_network_or_device_path(trimmed) {
-        let c = PathBuf::from(trimmed);
-        let chosen = !same_path(&c, &PathBuf::from(installed_transcribe_dir()));
-        if chosen && c.join("transcribe.dll").is_file() {
-            return c;
-        }
-    }
-    bundled_transcribe_dir().unwrap_or_else(|| PathBuf::from(installed_transcribe_dir()))
+    let exe = exe_dir();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    resolve_effective_transcribe_dir(configured, exe.as_deref(), local.as_deref())
 }
 
 /// The model file to use: one the person chose, else the packaged copy, else the cache.
@@ -827,12 +941,11 @@ fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 pub fn default_transcribe_dir() -> String {
-    bundled_transcribe_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(installed_transcribe_dir)
-}
-
-fn installed_transcribe_dir() -> String {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
-    base.join("Draftr").join("runtimes").join("transcribe-0.4.2-cpu-vulkan").to_string_lossy().into_owned()
+    let exe = exe_dir();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    resolve_effective_transcribe_dir("", exe.as_deref(), local.as_deref())
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn default_speech_model() -> String {
@@ -3577,5 +3690,93 @@ mod tests {
         drop(target_holder);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_transcribe_dir_prefers_v060_over_persisted_legacy_v042_default() {
+        let root = std::env::temp_dir().join(format!("draftr-transcribe-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("app");
+        let local_appdata = root.join("local");
+        let bundled_042 = exe_dir.join("runtime").join(LEGACY_TRANSCRIBE_DIR_NAME);
+        let managed_060 = local_appdata.join("Draftr").join("runtimes").join(CURRENT_TRANSCRIBE_DIR_NAME);
+        let custom_dir = root.join("custom-speech");
+        std::fs::create_dir_all(&bundled_042).unwrap();
+        std::fs::create_dir_all(&managed_060).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let valid_contract = format!(
+            r#"{{"version":"{}","header_hash":"{}"}}"#,
+            TRANSCRIBE_V060_VERSION, TRANSCRIBE_V060_HEADER_HASH
+        );
+        std::fs::write(bundled_042.join("transcribe.dll"), b"042").unwrap();
+        std::fs::write(managed_060.join("transcribe.dll"), b"060").unwrap();
+        // Without a valid contract.json, a corrupt/partial 0.6.0 folder falls back safely to 0.4.2.
+        assert_eq!(
+            resolve_effective_transcribe_dir("", Some(&exe_dir), Some(&local_appdata)),
+            bundled_042
+        );
+        std::fs::write(managed_060.join("contract.json"), &valid_contract).unwrap();
+        std::fs::write(custom_dir.join("transcribe.dll"), b"custom").unwrap();
+
+        // Persisted legacy bundled 0.4.2 path in settings.json must NOT shadow newly installed 0.6.0.
+        let resolved = resolve_effective_transcribe_dir(
+            &bundled_042.to_string_lossy(),
+            Some(&exe_dir),
+            Some(&local_appdata),
+        );
+        assert_eq!(resolved, managed_060);
+
+        // Genuine custom path with transcribe.dll IS still honored.
+        let custom_resolved = resolve_effective_transcribe_dir(
+            &custom_dir.to_string_lossy(),
+            Some(&exe_dir),
+            Some(&local_appdata),
+        );
+        assert_eq!(custom_resolved, custom_dir);
+
+        // Bundled 0.6.0 takes top priority over managed 0.6.0.
+        let bundled_060 = exe_dir.join("runtime").join(CURRENT_TRANSCRIBE_DIR_NAME);
+        std::fs::create_dir_all(&bundled_060).unwrap();
+        std::fs::write(bundled_060.join("transcribe.dll"), b"b060").unwrap();
+        std::fs::write(bundled_060.join("contract.json"), &valid_contract).unwrap();
+        let bundled_win = resolve_effective_transcribe_dir("", Some(&exe_dir), Some(&local_appdata));
+        assert_eq!(bundled_win, bundled_060);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_transcribe_dir_falls_back_to_v042_when_v060_absent() {
+        let root = std::env::temp_dir().join(format!("draftr-transcribe-fallback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("app");
+        let local_appdata = root.join("local");
+        let bundled_042 = exe_dir.join("runtime").join(LEGACY_TRANSCRIBE_DIR_NAME);
+        std::fs::create_dir_all(&bundled_042).unwrap();
+        std::fs::write(bundled_042.join("transcribe.dll"), b"042").unwrap();
+
+        let resolved = resolve_effective_transcribe_dir("", Some(&exe_dir), Some(&local_appdata));
+        assert_eq!(resolved, bundled_042);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_transcribe_contract_version_and_hash() {
+        let root = std::env::temp_dir().join(format!("draftr-contract-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(read_transcribe_contract(&root), None);
+
+        std::fs::write(
+            root.join("contract.json"),
+            r#"{"version":"0.6.0","header_hash":"bbf5386cbd965136","backends":["vulkan","cpu"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_transcribe_contract(&root),
+            Some(("0.6.0".to_owned(), "bbf5386cbd965136".to_owned()))
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

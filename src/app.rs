@@ -377,11 +377,29 @@ struct LabStageMetric {
     status: &'static str,
 }
 
+fn should_auto_sync_transcribe_runtime_after_update(
+    preview: bool,
+    after_update: bool,
+    normal_app_launch: bool,
+    is_windows: bool,
+    v060_ready: bool,
+    legacy_or_default_dir: bool,
+) -> bool {
+    !preview
+        && after_update
+        && normal_app_launch
+        && is_windows
+        && !v060_ready
+        && legacy_or_default_dir
+}
+
 struct CachedDiskModels {
     speech_dir: String,
     installed_whisper_ids: HashSet<String>,
     installed_speech_ids: HashSet<String>,
     parakeet_installed: bool,
+    transcribe_v060_ready: bool,
+    transcribe_upgrade_available: bool,
     saved_benchmarks: SavedBenchmarks,
     model_storage: models::ModelStorageSummary,
     was_busy: bool,
@@ -1562,6 +1580,21 @@ impl DraftrApp {
         if !preview && !show_mode_picker && opts.hardware_trial.is_none() && app.settings != app.saved
         {
             app.persist();
+        }
+        if should_auto_sync_transcribe_runtime_after_update(
+            preview,
+            opts.after_update,
+            opts.hardware_trial.is_none(),
+            cfg!(windows),
+            storage::transcribe_v060_installed(&app.settings),
+            storage::is_legacy_or_default_transcribe_dir(Path::new(&app.settings.transcribe_dir)),
+        ) {
+            let _ = app.runtime.installer.start(
+                "speech_runtime",
+                "transcribe-0.6.0",
+                app.settings.ollama_url.clone(),
+                false,
+            );
         }
         app
     }
@@ -3341,6 +3374,29 @@ impl DraftrApp {
         &self.cached_history_stats.as_ref().unwrap().1
     }
 
+    fn finish_transcribe_runtime_sync(&mut self, toast_on_complete: bool) {
+        if storage::is_legacy_or_default_transcribe_dir(Path::new(&self.settings.transcribe_dir)) {
+            self.settings.transcribe_dir.clear();
+            if !self.preview() {
+                self.persist();
+            }
+        }
+        self.cached_diagnostics_summary = None;
+        let can_reload_now = !self.preview()
+            && self.core.phase() == Phase::Idle
+            && !self.core.meeting_active()
+            && !self.core.file_import_active()
+            && !self.runtime.benchmarker.is_active();
+        if can_reload_now {
+            self.core.send(Cmd::ReloadEngine);
+            if toast_on_complete {
+                self.toast("Speech engine updated to v0.6.0.");
+            }
+        } else if toast_on_complete {
+            self.toast("Speech engine v0.6.0 ready — will activate once idle or on restart.");
+        }
+    }
+
     fn apply_model_install_completion(&mut self, install: &serde_json::Value) {
         let run_id = install["run_id"].as_u64().unwrap_or(0);
         if install["done"].as_bool() != Some(true) || run_id == 0 || run_id == self.last_cleanup_install_run_id {
@@ -3393,6 +3449,18 @@ impl DraftrApp {
                     }
                 }
             }
+            Some("speech_runtime") => {
+                if install["error"].as_str().unwrap_or("").is_empty() {
+                    self.finish_transcribe_runtime_sync(true);
+                }
+            }
+            Some("speech") => {
+                let no_err = install["error"].as_str().unwrap_or("").is_empty();
+                let id = install["id"].as_str().unwrap_or("");
+                if no_err && id.starts_with("transcribe:") {
+                    self.finish_transcribe_runtime_sync(false);
+                }
+            }
             _ => {}
         }
     }
@@ -3435,6 +3503,23 @@ impl DraftrApp {
                     installed_speech_ids.insert(models::QWEN3_ASR_ID.to_owned());
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            if !self.preview() {
+                for entry in models::installed_managed_transcribe_models(&models::speech_models_dir()) {
+                    installed_speech_ids.insert(entry.id.to_owned());
+                }
+            }
+            let (transcribe_v060_ready, transcribe_upgrade_available) =
+                if self.preview() || cfg!(target_os = "macos") {
+                    (true, false)
+                } else {
+                    let ready = storage::transcribe_v060_installed(&self.settings);
+                    let upgrade_avail = !ready
+                        && storage::is_legacy_or_default_transcribe_dir(Path::new(
+                            &self.settings.transcribe_dir,
+                        ));
+                    (ready, upgrade_avail)
+                };
             let model_storage = models::measure_local_model_storage(&self.settings, self.preview());
             if self
                 .cached_disk_models
@@ -3448,6 +3533,8 @@ impl DraftrApp {
                 installed_whisper_ids,
                 installed_speech_ids,
                 parakeet_installed: self.preview() || models::parakeet_installed(&self.settings),
+                transcribe_v060_ready,
+                transcribe_upgrade_available,
                 saved_benchmarks: models::load_benchmarks(self.preview()),
                 model_storage,
                 was_busy: any_busy,
@@ -3620,6 +3707,8 @@ impl DraftrApp {
         ModelStatusSnapshot {
             active_speech_id,
             parakeet_installed: disk.parakeet_installed,
+            transcribe_v060_ready: disk.transcribe_v060_ready,
+            transcribe_upgrade_available: disk.transcribe_upgrade_available,
             installed_whisper_ids: disk.installed_whisper_ids.clone(),
             installed_speech_ids: disk.installed_speech_ids.clone(),
             install_active: self.runtime.installer.is_active(),
@@ -6807,6 +6896,27 @@ impl DraftrApp {
                         self.invalidate_model_cache();
                         if res["ok"].as_bool() != Some(true) {
                             self.toast(res["message"].as_str().unwrap_or("Could not start install"));
+                        }
+                    }
+                }
+                UiAction::UpgradeTranscribeRuntime => {
+                    if self.core.phase() != Phase::Idle
+                        || self.core.speech_busy()
+                        || self.core.meeting_active()
+                        || self.core.file_import_active()
+                        || self.runtime.benchmarker.is_active()
+                    {
+                        self.toast("Stop the active dictation, meeting, audio import, or benchmark before updating the speech engine.");
+                    } else {
+                        let res = self.runtime.installer.start(
+                            "speech_runtime",
+                            "transcribe-0.6.0",
+                            self.settings.ollama_url.clone(),
+                            self.preview(),
+                        );
+                        self.invalidate_model_cache();
+                        if res["ok"].as_bool() != Some(true) {
+                            self.toast(res["message"].as_str().unwrap_or("Could not start speech engine update"));
                         }
                     }
                 }
@@ -33286,6 +33396,50 @@ mod close_policy_tests {
         );
         assert!(!app.dictionary_ui.dict_composer_open, "DictAddEntry must collapse composer on success");
 
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn transcribe_v060_post_update_auto_sync_and_completion_hook() {
+        use super::should_auto_sync_transcribe_runtime_after_update;
+        assert!(should_auto_sync_transcribe_runtime_after_update(
+            false, true, true, true, false, true
+        ));
+        // Must never trigger in preview, normal startup (not after_update), non-Windows, when already ready, or with custom dir.
+        assert!(!should_auto_sync_transcribe_runtime_after_update(
+            true, true, true, true, false, true
+        ));
+        assert!(!should_auto_sync_transcribe_runtime_after_update(
+            false, false, true, true, false, true
+        ));
+        assert!(!should_auto_sync_transcribe_runtime_after_update(
+            false, true, false, true, false, true
+        ));
+        assert!(!should_auto_sync_transcribe_runtime_after_update(
+            false, true, true, false, false, true
+        ));
+        assert!(!should_auto_sync_transcribe_runtime_after_update(
+            false, true, true, true, true, true
+        ));
+        assert!(!should_auto_sync_transcribe_runtime_after_update(
+            false, true, true, true, false, false
+        ));
+
+        // Completion clears persisted legacy v0.4.2 transcribe_dir so v0.6.0 takes over cleanly.
+        let profile = test_profile("transcribe-v060-completion");
+        let mut app = make_test_app_on_page(&profile, super::Page::Settings);
+        app.settings.transcribe_dir = r"C:\Users\test\AppData\Local\Draftr\runtimes\transcribe-0.4.2-cpu-vulkan".into();
+        app.apply_model_install_completion(&serde_json::json!({
+            "run_id": 99,
+            "kind": "speech_runtime",
+            "id": "transcribe-0.6.0",
+            "done": true,
+            "error": ""
+        }));
+        assert!(
+            app.settings.transcribe_dir.is_empty(),
+            "speech_runtime completion must clear legacy 0.4.2 transcribe_dir"
+        );
         remove_test_profile(&profile);
     }
 }

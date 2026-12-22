@@ -5,10 +5,10 @@ setlocal
 cd /d "%~dp0"
 
 set "OUT=dist\Draftr"
-set "RUNTIME=%LOCALAPPDATA%\Draftr\runtimes\transcribe-0.4.2-cpu-vulkan"
+set "RUNTIME=%LOCALAPPDATA%\Draftr\runtimes\transcribe-0.6.0-cpu-vulkan"
 if not exist "%RUNTIME%\transcribe.dll" (
-  if exist "%OUT%\runtime\transcribe-0.4.2-cpu-vulkan\transcribe.dll" (
-    set "RUNTIME=%CD%\%OUT%\runtime\transcribe-0.4.2-cpu-vulkan"
+  if exist "%OUT%\runtime\transcribe-0.6.0-cpu-vulkan\transcribe.dll" (
+    set "RUNTIME=%CD%\%OUT%\runtime\transcribe-0.6.0-cpu-vulkan"
   )
 )
 
@@ -21,9 +21,10 @@ if not exist "%MODEL%" (
 
 if not exist "%RUNTIME%\transcribe.dll" (
   echo Speech runtime not found at "%RUNTIME%".
-  echo Place transcribe-0.4.2-cpu-vulkan in %%LOCALAPPDATA%%\Draftr\runtimes\ or dist\Draftr\runtime\.
+  echo Place transcribe-0.6.0-cpu-vulkan in %%LOCALAPPDATA%%\Draftr\runtimes\ or dist\Draftr\runtime\.
   exit /b 1
 )
+powershell -NoProfile -Command "$p = Join-Path $env:RUNTIME 'contract.json'; if (-not (Test-Path $p)) { Write-Error 'Missing contract.json in speech runtime'; exit 1 }; $c = Get-Content -Raw $p | ConvertFrom-Json; if ($c.version -ne '0.6.0' -or $c.header_hash -ne 'bbf5386cbd965136') { Write-Error ('Unexpected transcribe.cpp contract: version=' + $c.version + ' header_hash=' + $c.header_hash); exit 1 }" || exit /b 1
 if not exist "%MODEL%" (
   echo Speech model not found at "%MODEL%".
   echo Download parakeet-unified-en-0.6b-Q8_0.gguf into dist\Draftr\models\ or HuggingFace cache.
@@ -38,12 +39,12 @@ cargo build --release --locked --target-dir target || exit /b 1
 
 set "STAGE=dist\_stage_Draftr"
 if exist "%STAGE%" rmdir /s /q "%STAGE%"
-mkdir "%STAGE%\runtime\transcribe-0.4.2-cpu-vulkan" "%STAGE%\models" || exit /b 1
+mkdir "%STAGE%\runtime\transcribe-0.6.0-cpu-vulkan" "%STAGE%\models" || exit /b 1
 copy /y "target\release\draftr.exe" "%STAGE%\Draftr.exe" >nul || exit /b 1
 copy /y "target\release\draftr-cli.exe" "%STAGE%\draftr-cli.exe" >nul || exit /b 1
 copy /y "target\release\draftr-live-input-setup.exe" "%STAGE%\draftr-live-input-setup.exe" >nul || exit /b 1
 copy /y "target\release\draftr_live_input_service.dll" "%STAGE%\draftr_live_input_service.dll" >nul || exit /b 1
-xcopy /e /i /q /y "%RUNTIME%" "%STAGE%\runtime\transcribe-0.4.2-cpu-vulkan" >nul || exit /b 1
+xcopy /e /i /q /y "%RUNTIME%" "%STAGE%\runtime\transcribe-0.6.0-cpu-vulkan" >nul || exit /b 1
 copy /y "%MODEL%" "%STAGE%\models\" >nul || exit /b 1
 copy /y NOTICE.md "%STAGE%\" >nul || exit /b 1
 copy /y LICENSE "%STAGE%\" >nul || exit /b 1
