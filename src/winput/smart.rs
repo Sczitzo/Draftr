@@ -15,7 +15,7 @@ pub(crate) enum Action<T> {
     Start(T, bool),
     Finish(u64, bool),
     Cancel(u64),
-    Menu,
+    Menu(Option<T>),
 }
 
 #[derive(Default)]
@@ -96,7 +96,7 @@ impl<T: Copy + Eq> Gesture<T> {
                 _ => None,
             };
         }
-        let (count, since) = match previous {
+        let (count, since, first_target) = match previous {
             Self::Holding(generation) => {
                 if down {
                     *self = Self::Holding(generation);
@@ -111,7 +111,7 @@ impl<T: Copy + Eq> Gesture<T> {
                 }
                 return None;
             }
-            Self::Ready if edge => (0, now),
+            Self::Ready if edge => (0, now, target),
             Self::Ready => return None,
             Self::Counting {
                 session: initial,
@@ -127,13 +127,13 @@ impl<T: Copy + Eq> Gesture<T> {
                     return None;
                 }
                 if pressed {
-                    (count, since)
+                    (count, since, first)
                 } else if count == 1
                     && matches!(session, Idle(_))
                     && edge
                     && now.duration_since(since) >= WINDOW
                 {
-                    (0, now)
+                    (0, now, target)
                 } else if now.duration_since(since) >= WINDOW {
                     if down {
                         *self = Self::WaitRelease;
@@ -144,11 +144,11 @@ impl<T: Copy + Eq> Gesture<T> {
                         _ => None,
                     };
                 } else if edge {
-                    (count, now)
+                    (count, now, first)
                 } else {
                     *self = Self::Counting {
                         session,
-                        target,
+                        target: first,
                         count,
                         pressed: false,
                         since,
@@ -160,17 +160,17 @@ impl<T: Copy + Eq> Gesture<T> {
         if down {
             if let Idle(generation) = session {
                 if count == 0 && now.duration_since(since) >= HOLD {
-                    *self = if target.is_some() {
+                    *self = if first_target.is_some() {
                         Self::Holding(generation + 1)
                     } else {
                         Self::WaitRelease
                     };
-                    return target.map(|t| Start(t, false));
+                    return first_target.map(|t| Start(t, false));
                 }
             }
             *self = Self::Counting {
                 session,
-                target,
+                target: first_target,
                 count,
                 pressed: true,
                 since,
@@ -178,12 +178,12 @@ impl<T: Copy + Eq> Gesture<T> {
             return None;
         }
         match (session, count + 1) {
-            (Idle(_), 3) => Some(Menu),
+            (Idle(_), 3) => Some(Menu(first_target)),
             (Recording(generation), 2) => Some(Finish(generation, true)),
             (_, count) => {
                 *self = Self::Counting {
                     session,
-                    target,
+                    target: first_target,
                     count,
                     pressed: false,
                     since: now,
@@ -375,7 +375,10 @@ mod tests {
         let mut m = Gesture::default();
         tap(&mut m, t, Idle(1), 1);
         tap(&mut m, t + ms(100), Idle(1), 1);
-        assert_eq!(tap(&mut m, t + ms(200), Idle(1), 1), Some(Menu));
+        assert_eq!(
+            tap(&mut m, t + ms(200), Idle(1), 1),
+            Some(Menu(Some(1)))
+        );
         assert_eq!(
             m.step(t + ms(500), Idle(1), Some(1), false, false, false),
             None
@@ -392,6 +395,15 @@ mod tests {
             m.step(t + ms(800), Recording(2), Some(1), false, false, false),
             Some(Finish(2, false))
         );
+    }
+
+    #[test]
+    fn triple_tap_preserves_first_tap_target_for_action_pill() {
+        let t = Instant::now();
+        let mut m = Gesture::default();
+        assert_eq!(tap(&mut m, t, Idle(4), 99), None);
+        assert_eq!(tap(&mut m, t + ms(90), Idle(4), 99), None);
+        assert_eq!(tap(&mut m, t + ms(180), Idle(4), 99), Some(Menu(Some(99))));
     }
 
     #[test]

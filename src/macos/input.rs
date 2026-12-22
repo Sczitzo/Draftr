@@ -932,19 +932,18 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
                         s.command_hotkey,
                         s.hotkey,
                         s.registered_hotkey.as_deref(),
-                        s.clean_hotkey.as_deref(),
+                        None,
                     );
                     let asst_hot = resolve_assistant_hotkey(
                         s.assistant_hotkey,
                         s.command_hotkey,
                         s.hotkey,
                         s.registered_hotkey.as_deref(),
-                        s.clean_hotkey.as_deref(),
+                        None,
                     );
                     let plain_bind =
                         resolve_mac_dictation_bind(s.registered_hotkey.as_deref(), Some(s.hotkey));
-                    let clean_bind =
-                        resolve_mac_dictation_bind(s.clean_hotkey.as_deref(), None);
+                    let clean_bind = None;
                     (plain_bind, clean_bind, cmd_hot, asst_hot, s.stacked_messages)
                 };
 
@@ -1172,6 +1171,7 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
                             target,
                             selected_text: None,
                             hands_free,
+                            smart: false,
                         },
                     );
                 }

@@ -47,13 +47,7 @@ pub fn hotkey_conflict_role(
     {
         return Some("Dictate & Paste");
     }
-    if editing_slot != HotkeySlot::CleanDictation {
-        if let Some(clean) = settings.clean_hotkey.as_deref() {
-            if normalized_hotkey_id(clean) == cand {
-                return Some("Dictate, Clean & Paste");
-            }
-        }
-    }
+    // Retired clean_hotkey is preserved in settings.json for downgrade safety but ignored at runtime.
     if editing_slot != HotkeySlot::CommandMode {
         if let Some(cmd) = settings.command_hotkey {
             if hotkey_id(cmd) == cand {
@@ -541,7 +535,7 @@ mod tests {
         };
         assert!(validate_assistant_hotkey_choice(Some(Hotkey::Pause), &with_cmd).is_err());
 
-        // clean_hotkey conflicts with primary, command, and assistant without overwriting.
+        // Retired clean_hotkey is safely ignored by conflict checks and never blocks primary/secondary slots.
         let with_clean = Settings {
             hotkey: Hotkey::RightCtrl,
             clean_hotkey: Some("ctrl+shift+f8".into()),
@@ -562,20 +556,22 @@ mod tests {
             Some("Screen Assistant")
         );
         assert_eq!(
-            hotkey_conflict_role("Ctrl+Shift+F8", &with_clean, HotkeySlot::CleanDictation),
-            None
-        );
-        assert_eq!(
             hotkey_conflict_role("ctrl+shift+f8", &with_clean, HotkeySlot::PlainDictation),
-            Some("Dictate, Clean & Paste")
+            None
         );
 
         let with_legacy_clean = Settings {
             clean_hotkey: Some("shift_r".into()),
             ..Default::default()
         };
-        assert!(validate_command_hotkey_choice(Some(Hotkey::RightShift), &with_legacy_clean).is_err());
-        assert!(validate_assistant_hotkey_choice(Some(Hotkey::RightShift), &with_legacy_clean).is_err());
+        assert_eq!(
+            validate_command_hotkey_choice(Some(Hotkey::RightShift), &with_legacy_clean).unwrap(),
+            Some(Hotkey::RightShift)
+        );
+        assert_eq!(
+            validate_assistant_hotkey_choice(Some(Hotkey::RightShift), &with_legacy_clean).unwrap(),
+            Some(Hotkey::RightShift)
+        );
         assert_eq!(
             validate_command_hotkey_choice(Some(Hotkey::Pause), &with_legacy_clean).unwrap(),
             Some(Hotkey::Pause)

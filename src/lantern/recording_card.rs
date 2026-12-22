@@ -133,6 +133,7 @@ impl RecordingCard {
 }
 
 impl State {
+    #[allow(dead_code)]
     pub fn reset_preview_position(&mut self) {
         if let Some(preview) = &mut self.recording_card {
             preview.motion = Avoidance::default();

@@ -2829,13 +2829,7 @@ fn render_general(
             render_screen_assistant_summary_card(ui, p, view, state);
         }
     }
-    // Keep the existing summary actions reachable at the minimum window height.
-    if cfg!(windows) {
-        ui.add_space(12.0);
-        widgets::frame_titled(ui, p, "Primary hotkey", None, false, |ui| {
-            smart_taps_row(ui, p, view, actions);
-        });
-    }
+    // Single-key gestures & pill preview already render inside `render_general_dictation_card`.
 }
 
 pub(crate) fn secondary_hotkey_conflict_label(
@@ -2882,30 +2876,407 @@ pub(crate) fn render_secondary_hotkey_combo(
     changed.then_some(current)
 }
 
-pub(crate) fn smart_taps_row(
+pub(crate) fn single_key_gestures_and_pill_preview(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    compact: bool,
+) {
+    let top = ui.cursor().min;
+    single_key_gestures_and_pill_preview_for_hotkey(ui, p, view.hotkey_display, compact);
+    view.tour_registry.track_rect(
+        "settings.smart_taps",
+        ui,
+        egui::Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().top())),
+    );
+}
+
+pub(crate) fn single_key_gestures_and_pill_preview_for_hotkey(
+    ui: &mut Ui,
+    p: &Palette,
+    hotkey_display: &str,
+    compact: bool,
+) {
+    let hk = if hotkey_display.is_empty() {
+        if cfg!(target_os = "macos") { "Right Option" } else { "Right Ctrl" }
+    } else {
+        hotkey_display
+    };
+    let tile_bg = p.bg;
+    let tile_border = p.line_soft();
+    let accent_fg = Palette::ensure_text_aa(p.accent, tile_bg, p.fg);
+    let body_fg = Palette::ensure_text_aa(p.fg, tile_bg, p.fg);
+    let muted_fg = Palette::ensure_text_aa(p.muted, tile_bg, body_fg);
+
+    // Visual Gesture Cheat-Sheet (replaces old Smart Taps toggle + dense prose).
+    // Uses explicit fixed-width rows (never `egui::Grid`) so first-frame layout never triggers
+    // `ctx.request_discard` and never drops restored keyboard focus.
+    let avail = ui.available_width().max(180.0);
+    let cols = if !compact && avail >= 420.0 { 4 } else { 2 };
+    let gap = if compact { 4.0_f32 } else { 6.0_f32 };
+    let tile_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(80.0);
+    let tile_h = if compact { 28.0_f32 } else { 42.0_f32 };
+    let tiles: [(&str, &str, bool); 4] = [
+        ("Hold / 2x", "Talk / Hands-free", true),
+        ("1x / 2x Rec", "AI Clean / Raw", false),
+        ("3x Press", "Lantern Action Pill", true),
+        ("Esc", "Discard take", false),
+    ];
+
+    for (row_idx, row) in tiles.chunks(cols).enumerate() {
+        if row_idx > 0 {
+            ui.add_space(gap);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (head, desc, highlight) in row {
+                let (rect, _) = ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, CornerRadius::same(7), tile_bg);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(7),
+                    Stroke::new(
+                        1.0_f32,
+                        if *highlight { p.accent.gamma_multiply(0.65) } else { tile_border },
+                    ),
+                    StrokeKind::Inside,
+                );
+                let pad_x = if compact { 7.0 } else { 9.0 };
+                if *head == "Esc" {
+                    let cy = rect.center().y;
+                    let key_rect = egui::Rect::from_min_size(
+                        pos2(rect.left() + pad_x, cy - 8.0),
+                        vec2(28.0, 16.0),
+                    );
+                    let skirt_fill = blend(p.bg, Color32::BLACK, if p.dark { 0.45 } else { 0.22 });
+                    let key_face = p.surface;
+                    painter.rect_filled(
+                        key_rect.translate(vec2(0.0, 1.5)),
+                        CornerRadius::same(4),
+                        skirt_fill,
+                    );
+                    painter.rect_filled(key_rect, CornerRadius::same(4), key_face);
+                    painter.rect_stroke(
+                        key_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0_f32, p.line),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        key_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Esc",
+                        FontId::proportional(10.0),
+                        Palette::ensure_text_aa(p.fg, key_face, p.fg),
+                    );
+                    painter.text(
+                        pos2(key_rect.right() + 6.0, cy),
+                        Align2::LEFT_CENTER,
+                        *desc,
+                        FontId::proportional(if compact { 10.5 } else { 11.5 }),
+                        muted_fg,
+                    );
+                } else {
+                    let head_y = rect.top() + if compact { 8.5 } else { 13.5 };
+                    let desc_y = rect.bottom() - if compact { 7.5 } else { 11.5 };
+                    painter.text(
+                        pos2(rect.left() + pad_x, head_y),
+                        Align2::LEFT_CENTER,
+                        *head,
+                        FontId::proportional(if compact { 10.0 } else { 11.5 }),
+                        if *highlight { accent_fg } else { body_fg },
+                    );
+                    painter.text(
+                        pos2(rect.left() + pad_x, desc_y),
+                        Align2::LEFT_CENTER,
+                        *desc,
+                        FontId::proportional(if compact { 10.0 } else { 11.0 }),
+                        muted_fg,
+                    );
+                }
+            }
+        });
+    }
+
+    ui.add_space(if compact { 4.0 } else { 6.0 });
+
+    // Sotto-inspired 1-row Live Pill State Preview (Idle · Listening · 3x Pill · Done)
+    let state_id = Id::new("draftr_live_pill_preview_state");
+    let mut pill_state = ui
+        .ctx()
+        .data(|d| d.get_temp::<u8>(state_id))
+        .unwrap_or(0);
+
+    let paint_pill_bar = |ui: &mut Ui, pill_w: f32, pill_h: f32, pill_state: u8, hk: &str| {
+        let (rect, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+        let painter = ui.painter();
+        let pill_fill = p.surface;
+        let pill_fg = Palette::ensure_text_aa(p.fg, pill_fill, p.fg);
+        let pill_accent = Palette::ensure_text_aa(p.accent, pill_fill, pill_fg);
+        let pill_r = CornerRadius::same((pill_h * 0.5).round() as u8);
+        painter.rect_filled(rect, pill_r, pill_fill);
+        painter.rect_stroke(
+            rect,
+            pill_r,
+            Stroke::new(1.2_f32, p.accent),
+            StrokeKind::Inside,
+        );
+        let cy = rect.center().y;
+        let pill_font = if compact { 10.0 } else { 11.5 };
+        match pill_state {
+            0 => {
+                painter.circle_filled(pos2(rect.left() + 11.0, cy), 3.0, p.accent);
+                painter.text(
+                    pos2(rect.left() + 20.0, cy),
+                    Align2::LEFT_CENTER,
+                    format!("Ready · {hk}"),
+                    FontId::proportional(pill_font),
+                    pill_fg,
+                );
+            }
+            1 => {
+                let bars = [4.0_f32, 7.5, 11.0, 7.5, 4.0];
+                for (i, h) in bars.iter().enumerate() {
+                    let bx = rect.left() + 10.0 + i as f32 * 3.5;
+                    painter.line_segment(
+                        [pos2(bx, cy - h * 0.5), pos2(bx, cy + h * 0.5)],
+                        Stroke::new(1.6_f32, if i == 2 { pill_fg } else { p.accent }),
+                    );
+                }
+                painter.text(
+                    pos2(rect.left() + 31.0, cy),
+                    Align2::LEFT_CENTER,
+                    if compact { "0:04 Listening" } else { "0:04  Listening (focus kept)" },
+                    FontId::monospace(pill_font),
+                    pill_accent,
+                );
+            }
+            2 => {
+                painter.circle_filled(pos2(rect.left() + 11.0, cy), 3.0, p.accent);
+                painter.text(
+                    pos2(rect.left() + 20.0, cy),
+                    Align2::LEFT_CENTER,
+                    if compact { "Polish · Reply · Ask" } else { "Polish · Concise · Reply · Ask · More" },
+                    FontId::proportional(if compact { 10.0 } else { 11.0 }),
+                    pill_fg,
+                );
+            }
+            _ => {
+                let cx = rect.left() + 11.0;
+                painter.line_segment([pos2(cx - 3.2, cy), pos2(cx - 0.6, cy + 2.8)], Stroke::new(1.6_f32, p.accent));
+                painter.line_segment([pos2(cx - 0.6, cy + 2.8), pos2(cx + 4.2, cy - 3.0)], Stroke::new(1.6_f32, p.accent));
+                painter.text(
+                    pos2(rect.left() + 21.0, cy),
+                    Align2::LEFT_CENTER,
+                    if compact { "Inserted" } else { "Inserted into active app" },
+                    FontId::proportional(pill_font),
+                    pill_fg,
+                );
+            }
+        }
+    };
+
+    Frame::default()
+        .fill(tile_bg)
+        .stroke(Stroke::new(1.0_f32, tile_border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(if compact { Margin::symmetric(6, 3) } else { Margin::symmetric(8, 6) })
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(140.0));
+            if compact {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for (idx, (short_lbl, full_lbl)) in [
+                        ("Idle", "Idle"),
+                        ("Live", "Listening"),
+                        ("3x", "3x Pill"),
+                        ("Done", "Done"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let active = pill_state == idx as u8;
+                        let fill = if active { p.accent } else { p.surface };
+                        let fg = if active {
+                            Palette::ensure_text_aa(p.accent_fg, fill, p.bg)
+                        } else {
+                            Palette::ensure_text_aa(p.fg, fill, p.fg)
+                        };
+                        let btn = egui::Button::new(RichText::new(*short_lbl).size(9.5).color(fg))
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, if active { p.accent } else { p.line }))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(0.0, 20.0));
+                        let resp = ui.add(btn);
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Preview {full_lbl} pill state"),
+                            )
+                        });
+                        if resp.clicked() {
+                            pill_state = idx as u8;
+                            ui.ctx().data_mut(|d| d.insert_temp(state_id, pill_state));
+                        }
+                    }
+                    let rem_w = ui.available_width().max(118.0);
+                    paint_pill_bar(ui, rem_w, 20.0, pill_state, hk);
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    ui.label(RichText::new("Pill preview:").size(11.5).strong().color(muted_fg));
+                    for (idx, lbl) in ["Idle", "Listening", "3x Pill", "Done"].iter().enumerate() {
+                        let active = pill_state == idx as u8;
+                        let fill = if active { p.accent } else { p.surface };
+                        let fg = if active {
+                            Palette::ensure_text_aa(p.accent_fg, fill, p.bg)
+                        } else {
+                            Palette::ensure_text_aa(p.fg, fill, p.fg)
+                        };
+                        let btn = egui::Button::new(RichText::new(*lbl).size(11.0).color(fg))
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, if active { p.accent } else { p.line }))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(vec2(0.0, 22.0));
+                        let resp = ui.add(btn);
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Preview {lbl} pill state"),
+                            )
+                        });
+                        if resp.clicked() {
+                            pill_state = idx as u8;
+                            ui.ctx().data_mut(|d| d.insert_temp(state_id, pill_state));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let pill_w = ui.available_width().min(290.0).max(170.0);
+                paint_pill_bar(ui, pill_w, 26.0, pill_state, hk);
+            }
+        });
+}
+
+pub(crate) fn render_advanced_direct_shortcuts(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
     actions: &mut Vec<UiAction>,
+    id_prefix: &str,
+    include_assistant: bool,
 ) {
-    if !cfg!(windows) {
+    if view.settings.dictation_only {
         return;
     }
-    ui.add_space(6.0);
-    let top = ui.cursor().min;
-    let mut enabled = view.settings.smart_taps;
-    if setting_toggle_row(
-        ui, p, "Smart taps",
-        Some("Recommended key: Right Ctrl. Hold to talk and release for cleaned text, or double tap for hands-free recording."),
-        &mut enabled,
-    ) {
-        actions.push(UiAction::SetSmartTaps(enabled));
+    let has_any_direct = view.settings.command_hotkey.is_some()
+        || (include_assistant && view.settings.assistant_hotkey.is_some());
+    let open_id = Id::new((id_prefix, "adv_direct_shortcuts_open"));
+    let mut is_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(open_id))
+        .unwrap_or(has_any_direct);
+    if has_any_direct && !ui.ctx().data(|d| d.get_temp::<bool>(open_id)).is_some() {
+        is_open = true;
     }
-    view.tour_registry.track_rect("settings.smart_taps", ui,
-        egui::Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
-    if enabled {
-        ui.label(RichText::new("Double tap to start. Wait for Listening before speaking. Triple tap when idle for the quick menu.").size(13.0).color(p.muted));
-        ui.label(RichText::new("Tap once for cleaned text or twice for plain text. Esc discards. This shortcut inserts text only when you finish.").size(13.0).color(p.fg));
+
+    if widgets::disclosure_btn(
+        ui,
+        p,
+        "Advanced direct shortcuts (optional)",
+        is_open,
+        12.0,
+        false,
+        p.muted,
+    )
+    .clicked()
+    {
+        is_open = !is_open;
+        ui.ctx().data_mut(|d| d.insert_temp(open_id, is_open));
+    }
+    if !is_open {
+        return;
+    }
+
+    ui.add_space(6.0);
+    setting_row(
+        ui,
+        p,
+        "Command Mode hotkey",
+        Some("Highlight text in any app, press this key, and speak an edit (also reachable via 3x press)."),
+        |ui| {
+            if let Some(next_hk) = render_secondary_hotkey_combo(
+                ui,
+                &format!("{id_prefix}_command_hotkey"),
+                view.settings.command_hotkey,
+                |hk| {
+                    secondary_hotkey_conflict_label(
+                        hk,
+                        view.settings,
+                        crate::settings_bridge::HotkeySlot::CommandMode,
+                    )
+                },
+            ) {
+                actions.push(UiAction::SetCommandHotkey(next_hk));
+            }
+        },
+    );
+    let ctrl_c_bound = view
+        .settings
+        .registered_hotkey
+        .as_deref()
+        .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"));
+    if ctrl_c_bound && view.settings.command_hotkey.is_some() {
+        ui.add_space(6.0);
+        let fill = blend(p.surface, p.amber, 0.14);
+        let txt = Palette::ensure_text_aa(p.amber, fill, p.fg);
+        Frame::default()
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, p.amber.gamma_multiply(0.6)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Command Mode is paused while Ctrl+C is assigned to a dictation hotkey.",
+                    )
+                    .size(12.0)
+                    .color(txt),
+                );
+            });
+    }
+
+    if include_assistant {
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            p,
+            "Screen Assistant hotkey",
+            Some("Captures once on press, answers out loud, leaves clipboard alone (also in 3x Action Pill)."),
+            |ui| {
+                if let Some(next_hk) = render_secondary_hotkey_combo(
+                    ui,
+                    &format!("{id_prefix}_assistant_hotkey"),
+                    view.settings.assistant_hotkey,
+                    |hk| {
+                        secondary_hotkey_conflict_label(
+                            hk,
+                            view.settings,
+                            crate::settings_bridge::HotkeySlot::ScreenAssistant,
+                        )
+                    },
+                ) {
+                    actions.push(UiAction::SetAssistantHotkey(next_hk));
+                }
+            },
+        );
     }
 }
 
@@ -2921,8 +3292,8 @@ fn render_general_dictation_card(
         setting_row(
             ui,
             p,
-            "Dictate & Paste hotkey",
-            Some(if cfg!(windows) && view.settings.smart_taps { "Double tap to start or hold to talk." } else { "Hold to talk or tap to lock hands-free. Local speech only — skips AI cleanup." }),
+            "Dictate & Quick Actions",
+            Some("One key for Hold to talk, 2x hands-free, 1x/2x finish, and 3x Lantern Action Pill."),
             |ui| {
                 let label = if view.hotkey_display.is_empty() {
                     "Right Ctrl"
@@ -2937,7 +3308,7 @@ fn render_general_dictation_card(
                     widgets::KeycapStyle::STANDARD,
                     Some(max_w),
                 )
-                .on_hover_text(format!("Click to change Dictate & Paste hotkey ({label})"));
+                .on_hover_text(format!("Click to change Dictate & Quick Actions key ({label})"));
                 if well_resp.clicked() {
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(Id::new("hotkey_modal_opener_id"), well_resp.id));
@@ -2946,105 +3317,20 @@ fn render_general_dictation_card(
             },
         );
 
-        ui.add_space(8.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
-        setting_row(
+        ui.add_space(6.0);
+        let compact_card = ui.available_width() < 460.0;
+        single_key_gestures_and_pill_preview(ui, p, view, compact_card);
+        view.tour_registry.track_rect(
+            "settings.dictation_keys",
             ui,
-            p,
-            "Dictate, Clean & Paste hotkey",
-            Some("Hold to talk or tap to lock hands-free. Always runs local AI cleanup."),
-            |ui| {
-                let clean_raw = view
-                    .settings
-                    .clean_hotkey
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let label = clean_raw.map_or_else(|| "Not set".to_owned(), winput::hotkey_label);
-                let tip = if clean_raw.is_some() {
-                    format!("Click to change Dictate, Clean & Paste hotkey ({label})")
-                } else {
-                    "Click to set Dictate, Clean & Paste hotkey".to_owned()
-                };
-                let max_w = ui.available_width().max(120.0);
-                let clean_well_resp = widgets::shortcut_well(
-                    ui,
-                    p,
-                    &label,
-                    widgets::KeycapStyle::STANDARD,
-                    Some(max_w),
-                )
-                .on_hover_text(tip);
-                if clean_well_resp.clicked() {
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(Id::new("hotkey_modal_opener_id"), clean_well_resp.id);
-                    });
-                    actions.push(UiAction::OpenCleanHotkeyPicker);
-                }
-            },
+            egui::Rect::from_min_max(keys_top, egui::pos2(ui.max_rect().right(), ui.cursor().top())),
         );
-        view.tour_registry.track_rect("settings.dictation_keys", ui,
-            egui::Rect::from_min_max(keys_top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
 
         if !view.settings.dictation_only {
             ui.add_space(8.0);
             widgets::hline_soft(ui, p);
-            ui.add_space(8.0);
-
-            setting_row(
-                ui,
-                p,
-                "Command Mode hotkey",
-                Some("Highlight text in any app, press this key, and speak an edit."),
-                |ui| {
-                    if let Some(next_hk) = render_secondary_hotkey_combo(
-                        ui,
-                        "settings_command_hotkey",
-                        view.settings.command_hotkey,
-                        |hk| {
-                            secondary_hotkey_conflict_label(
-                                hk,
-                                view.settings,
-                                crate::settings_bridge::HotkeySlot::CommandMode,
-                            )
-                        },
-                    ) {
-                        actions.push(UiAction::SetCommandHotkey(next_hk));
-                    }
-                },
-            );
-            let ctrl_c_bound = view
-                .settings
-                .registered_hotkey
-                .as_deref()
-                .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"))
-                || view
-                    .settings
-                    .clean_hotkey
-                    .as_deref()
-                    .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"));
-            if ctrl_c_bound && view.settings.command_hotkey.is_some() {
-                ui.add_space(6.0);
-                let fill = blend(p.surface, p.amber, 0.14);
-                let txt = Palette::ensure_text_aa(p.amber, fill, p.fg);
-                Frame::default()
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, p.amber.gamma_multiply(0.6)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(
-                                "Command Mode is paused while Ctrl+C is assigned to a dictation hotkey.",
-                            )
-                            .size(12.0)
-                            .color(txt),
-                        );
-                    });
-            }
+            ui.add_space(6.0);
+            render_advanced_direct_shortcuts(ui, p, view, actions, "settings", false);
         }
 
         ui.add_space(8.0);
@@ -14473,29 +14759,25 @@ mod tests {
             ctx.set_fonts(fonts);
             let p = theme.palette();
             crate::theme::apply(&ctx, &p, 1.0);
-            let settings = Settings { smart_taps: true, ..Settings::default() };
+            let settings = Settings::default();
             let view = crate::ui::make_test_view(Page::Settings, &settings);
-            let mut actions = Vec::new();
-            for key in [None, Some(Key::Tab), None, Some(Key::Space)] {
-                let events = key.map(|key| egui::Event::Key {
-                    key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
-                }).into_iter().collect();
-                let _ = ctx.run(egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
-                    events, ..Default::default()
-                }, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        smart_taps_row(ui, &p, &view, &mut actions);
-                        assert!(ui.min_rect().right() <= 480.0 && ui.min_rect().bottom() <= 760.0);
-                    });
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    single_key_gestures_and_pill_preview(ui, &p, &view, true);
+                    assert!(
+                        ui.min_rect().right() <= 480.0 && ui.min_rect().bottom() <= 760.0,
+                        "{theme:?}: single-key gesture card overflowed 480x760"
+                    );
                 });
-            }
-            assert!(matches!(actions.as_slice(), [UiAction::SetSmartTaps(false)]), "{theme:?}: {actions:?}");
+            });
         }
     }
 
     #[test]
-    fn general_dictation_renders_plain_and_clean_hotkeys_with_clear_and_conflict_labels() {
+    fn general_dictation_renders_single_key_ui_retires_clean_hotkey_and_collapses_advanced() {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let prop = fonts
@@ -14507,7 +14789,7 @@ mod tests {
             fonts.families.insert(FontFamily::Name(fam.into()), prop.clone());
         }
         ctx.set_fonts(fonts);
-        let p = ThemeId::CadSlate.palette();
+        let p = ThemeId::MidnightBeacon.palette();
         crate::theme::apply(&ctx, &p, 1.0);
 
         fn collect_t(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
@@ -14524,7 +14806,9 @@ mod tests {
         for dictation_only in [false, true] {
             let settings = Settings {
                 dictation_only,
-                clean_hotkey: None,
+                clean_hotkey: Some("ctrl+shift+f8".into()),
+                command_hotkey: None,
+                assistant_hotkey: None,
                 ..Settings::default()
             };
             let view = crate::ui::make_test_view(Page::Settings, &settings);
@@ -14546,150 +14830,41 @@ mod tests {
             out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut texts));
             let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
             assert!(
-                joined.contains("Dictate & Paste hotkey"),
-                "dictation_only={dictation_only}: missing Dictate & Paste hotkey"
+                joined.contains("Dictate & Quick Actions"),
+                "dictation_only={dictation_only}: missing Dictate & Quick Actions"
             );
             assert!(
-                !joined.contains("Dictation hotkey"),
-                "dictation_only={dictation_only}: old 'Dictation hotkey' label should be renamed"
+                !joined.contains("Dictate, Clean & Paste hotkey"),
+                "dictation_only={dictation_only}: retired Clean & Paste hotkey must not render"
             );
             assert!(
-                joined.contains("Dictate, Clean & Paste hotkey"),
-                "dictation_only={dictation_only}: missing Dictate, Clean & Paste hotkey"
+                joined.contains("Lantern Action Pill"),
+                "dictation_only={dictation_only}: missing 3x Lantern Action Pill gesture hint"
             );
-            let not_set_pos = texts
-                .iter()
-                .find(|(t, _)| t == "Not set")
-                .map(|(_, r)| r.center())
-                .expect("Not set well must render when clean_hotkey is None");
-            for pressed in [true, false] {
-                actions.clear();
-                let _ = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
-                        events: vec![
-                            Event::PointerMoved(not_set_pos),
-                            Event::PointerButton {
-                                pos: not_set_pos,
-                                button: egui::PointerButton::Primary,
-                                pressed,
-                                modifiers: Modifiers::NONE,
-                            },
-                        ],
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                render_general_dictation_card(ui, &p, &view, &mut SettingsUiState::default(), &mut actions);
-                            });
-                        });
-                    },
+            if !dictation_only {
+                assert!(
+                    joined.contains("Advanced direct shortcuts"),
+                    "optional direct shortcuts disclosure must render"
+                );
+                assert!(
+                    !joined.contains("Command Mode hotkey"),
+                    "Command Mode hotkey must stay collapsed by default when unassigned"
                 );
             }
-            assert!(
-                actions.iter().any(|a| matches!(a, UiAction::OpenCleanHotkeyPicker)),
-                "Clicking Not set must emit OpenCleanHotkeyPicker, got {actions:?}"
-            );
         }
 
-        // CleanDictation modal shows Clear shortcut when assigned and disables Apply when blocked.
-        let mut modal_state = HotkeyModalState {
-            open: true,
-            target: crate::settings_bridge::HotkeySlot::CleanDictation,
-            can_clear: true,
-            captured_value: "ctrl+shift+f8".into(),
-            captured_label: "Ctrl + Shift + F8".into(),
-            warning_level: "blocked".into(),
-            warning_message: "Already used as the Dictate & Paste hotkey.".into(),
-            ..Default::default()
-        };
-        let mut modal_actions = Vec::new();
-        let mut modal_out = egui::FullOutput::default();
-        for _ in 0..2 {
-            modal_actions.clear();
-            modal_out = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
-                    ..Default::default()
-                },
-                |ctx| render_hotkey_modal(ctx, &p, &mut modal_state, &mut modal_actions),
-            );
-        }
-        let mut m_texts = Vec::new();
-        modal_out.shapes.iter().for_each(|c| collect_t(&c.shape, &mut m_texts));
-        let clear_pos = m_texts
-            .iter()
-            .find(|(t, _)| t == "Clear shortcut")
-            .map(|(_, r)| r.center())
-            .expect("Clear shortcut button must render when CleanDictation is assigned");
-        let apply_pos = m_texts
-            .iter()
-            .find(|(t, _)| t == "Use hotkey")
-            .map(|(_, r)| r.center())
-            .expect("Use hotkey button must render");
-
-        for pos in [apply_pos] {
-            for pressed in [true, false] {
-                modal_actions.clear();
-                let _ = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
-                        events: vec![
-                            Event::PointerMoved(pos),
-                            Event::PointerButton {
-                                pos,
-                                button: egui::PointerButton::Primary,
-                                pressed,
-                                modifiers: Modifiers::NONE,
-                            },
-                        ],
-                        ..Default::default()
-                    },
-                    |ctx| render_hotkey_modal(ctx, &p, &mut modal_state, &mut modal_actions),
-                );
-            }
-            assert!(
-                modal_actions.iter().all(|a| !matches!(a, UiAction::HotkeyModalApply(_))),
-                "Blocked hotkey must disable Use hotkey apply button"
-            );
-        }
-        for pressed in [true, false] {
-            modal_actions.clear();
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 720.0))),
-                    events: vec![
-                        Event::PointerMoved(clear_pos),
-                        Event::PointerButton {
-                            pos: clear_pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ctx| render_hotkey_modal(ctx, &p, &mut modal_state, &mut modal_actions),
-            );
-        }
-        assert!(
-            modal_actions.iter().any(|a| matches!(a, UiAction::HotkeyModalClear)),
-            "Clicking Clear shortcut must emit HotkeyModalClear, got {modal_actions:?}"
-        );
-
-        // Command Mode and Screen Assistant conflict helper reports "clean dictation key" for clean_hotkey.
+        // Retired legacy clean_hotkey in settings.json must never block secondary hotkey pickers.
         let conflict_settings = Settings {
             clean_hotkey: Some("pause".into()),
             ..Settings::default()
         };
         assert_eq!(
             secondary_hotkey_conflict_label(Hotkey::Pause, &conflict_settings, crate::settings_bridge::HotkeySlot::CommandMode),
-            Some("clean dictation key")
+            None
         );
         assert_eq!(
             secondary_hotkey_conflict_label(Hotkey::Pause, &conflict_settings, crate::settings_bridge::HotkeySlot::ScreenAssistant),
-            Some("clean dictation key")
+            None
         );
     }
 

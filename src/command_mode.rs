@@ -268,6 +268,22 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
         .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
+/// Returns true when `class_name` belongs to a Windows terminal/console window where
+/// injecting synthetic `Ctrl+C` could send `SIGINT` and interrupt a running command.
+pub fn is_terminal_sigint_window_class(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    [
+        "CascadiaWindow",
+        "ConsoleWindowClass",
+        "mintty",
+        "VirtualConsoleClass",
+        "org.wezfurlong.wezterm",
+        "PuTTY",
+    ]
+    .iter()
+    .any(|cls| trimmed.eq_ignore_ascii_case(cls))
+}
+
 #[cfg(windows)]
 mod win_copy {
     use std::num::NonZeroU32;
@@ -279,7 +295,7 @@ mod win_copy {
         KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_C, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
         VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
     const COPY_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
     const COPY_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -408,6 +424,18 @@ mod win_copy {
         )? as HWND;
         if crate::winput::is_hwnd_uipi_blocked(expected_fg as isize) {
             return Err(super::CopySelectionError::ElevatedTarget);
+        }
+        let mut class_buf = [0u16; 64];
+        let class_len = unsafe {
+            GetClassNameW(expected_fg, class_buf.as_mut_ptr(), class_buf.len() as i32)
+        };
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if super::is_terminal_sigint_window_class(&class_name) {
+                return Err(super::CopySelectionError::Other(
+                    "Terminal window detected — copy text manually first so Ctrl+C does not interrupt a running command.".into(),
+                ));
+            }
         }
 
         if allow_modifier_wait && conflicting_modifiers_down() {
@@ -592,6 +620,30 @@ mod tests {
             CopySelectionError::ElevatedTarget.message(),
             CopySelectionError::PrivateSelection.message()
         );
+    }
+
+    #[test]
+    fn terminal_window_classes_block_synthetic_ctrl_c_sigint() {
+        for cls in [
+            "CascadiaWindow",
+            "cascadiawindow",
+            "ConsoleWindowClass",
+            "mintty",
+            "VirtualConsoleClass",
+            "org.wezfurlong.wezterm",
+            "PuTTY",
+        ] {
+            assert!(
+                is_terminal_sigint_window_class(cls),
+                "terminal class {cls} must block synthetic Ctrl+C"
+            );
+        }
+        for cls in ["Chrome_WidgetWin_1", "Notepad", "MozillaWindowClass", ""] {
+            assert!(
+                !is_terminal_sigint_window_class(cls),
+                "non-terminal class {cls} must allow synthetic Ctrl+C"
+            );
+        }
     }
 
     #[cfg(windows)]

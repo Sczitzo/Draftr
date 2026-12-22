@@ -3954,13 +3954,27 @@ fn paint_keycap_plan(
     style: KeycapStyle,
     plan: KeycapLayoutPlan,
 ) {
-    let cap_fill = if p.dark {
-        blend(p.bg, p.surface2, 0.55)
+    // Sotto-inspired 3D mechanical keycap: recessed 2px dark skirt + raised face + 1px top sheen.
+    let skirt_fill = if p.dark {
+        blend(p.bg, Color32::BLACK, 0.45)
+    } else {
+        blend(p.line, p.muted, 0.32)
+    };
+    let face_fill = if p.dark {
+        blend(p.surface, p.surface2, 0.68)
     } else {
         p.surface
     };
     let cap_stroke = Stroke::new(1.0_f32, p.line);
-    let lip_stroke = Stroke::new(1.5_f32, p.line_soft());
+    let top_sheen = Stroke::new(
+        1.0_f32,
+        if p.dark {
+            p.fg.gamma_multiply(0.20)
+        } else {
+            Color32::WHITE.gamma_multiply(0.70)
+        },
+    );
+    let text_color = Palette::ensure_text_aa(p.fg, face_fill, p.fg);
     let mut x = origin_left_center.x;
     let cy = origin_left_center.y;
 
@@ -3977,24 +3991,33 @@ fn paint_keycap_plan(
             }
             LaidOutKeySeg::Key { token, w } => {
                 let cap_rect = Rect::from_min_size(pos2(x, cy - style.cap_h * 0.5), vec2(w, style.cap_h));
-                painter.rect_filled(cap_rect, CornerRadius::same(style.radius), cap_fill);
+                painter.rect_filled(cap_rect, CornerRadius::same(style.radius), skirt_fill);
                 painter.rect_stroke(
                     cap_rect,
                     CornerRadius::same(style.radius),
                     cap_stroke,
                     StrokeKind::Inside,
                 );
-                let inset = (style.radius as f32 * 0.7).max(2.5);
-                if cap_rect.width() > inset * 2.0 + 2.0 {
+                let face_rect = Rect::from_min_max(
+                    pos2(cap_rect.left() + 1.0, cap_rect.top() + 1.0),
+                    pos2(
+                        (cap_rect.right() - 1.0).max(cap_rect.left() + 2.0),
+                        (cap_rect.bottom() - 2.4).max(cap_rect.top() + 4.0),
+                    ),
+                );
+                let face_radius = style.radius.saturating_sub(1);
+                painter.rect_filled(face_rect, CornerRadius::same(face_radius), face_fill);
+                let inset = (face_radius as f32 * 0.7).max(2.0);
+                if face_rect.width() > inset * 2.0 + 2.0 {
                     painter.line_segment(
                         [
-                            pos2(cap_rect.left() + inset, cap_rect.bottom() - 1.0),
-                            pos2(cap_rect.right() - inset, cap_rect.bottom() - 1.0),
+                            pos2(face_rect.left() + inset, face_rect.top() + 0.5),
+                            pos2(face_rect.right() - inset, face_rect.top() + 0.5),
                         ],
-                        lip_stroke,
+                        top_sheen,
                     );
                 }
-                paint_keycap_token(painter, cap_rect, &token, &plan.font, p.fg);
+                paint_keycap_token(painter, face_rect, &token, &plan.font, text_color);
                 x += w;
             }
         }
@@ -4003,6 +4026,21 @@ fn paint_keycap_plan(
         let gh = ell.size().y;
         painter.galley(pos2(x + plan.gap, cy - gh * 0.5), ell, p.muted);
     }
+}
+
+/// Paints individual 3D mechanical keycaps left-aligned at `origin_left_center`, returning painted width.
+pub fn paint_shortcut_keycaps_left(
+    painter: &egui::Painter,
+    origin_left_center: Pos2,
+    p: &Palette,
+    raw: &str,
+    style: KeycapStyle,
+    max_w: Option<f32>,
+) -> f32 {
+    let plan = layout_shortcut_keycaps(painter, p, raw, style, max_w);
+    let w = plan.size.x;
+    paint_keycap_plan(painter, origin_left_center, p, style, plan);
+    w
 }
 
 /// Paints individual rounded keycaps horizontally and vertically centered at `center`.

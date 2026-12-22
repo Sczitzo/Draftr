@@ -7,8 +7,13 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
+mod action_pill;
 mod recording_card;
 mod recovery_preview;
+pub use action_pill::{
+    draw_action_pill_in_ui, draw_action_pill_viewport, ActionPillAction, ActionPillState,
+    ACTION_PILL_HEIGHT, ACTION_PILL_WIDTH,
+};
 pub use recovery_preview::{CompactRecoveryAction, CompactRecoveryCard};
 pub use recording_card::{RECORDING_CARD_HEIGHT, RECORDING_CARD_WIDTH};
 
@@ -2041,6 +2046,7 @@ fn protected_window_with_avoidance(
                 RemovePropW(hwnd, property());
                 return None;
             }
+            delete_taskbar_tab_best_effort(hwnd);
             let _ = enable_transparent_compositing(hwnd);
         }
         let work = native_work_area(anchor)?;
@@ -2075,10 +2081,29 @@ fn protected_window_with_avoidance(
                 t, animated, pointer_down,
             )
         };
-        let max_x = (work.right - width).max(work.left);
-        let max_y = (work.bottom - height).max(work.top);
-        let x = (target_logical.x * scale).round().clamp(work.left as f32, max_x as f32) as i32;
-        let y = (target_logical.y * scale).round().clamp(work.top as f32, max_y as f32) as i32;
+        let edge_margin = (8.0 * scale).round() as i32;
+        let min_x = if work.right - work.left > width + edge_margin * 2 {
+            work.left + edge_margin
+        } else {
+            work.left
+        };
+        let max_x = if work.right - work.left > width + edge_margin * 2 {
+            (work.right - width - edge_margin).max(min_x)
+        } else {
+            (work.right - width).max(work.left)
+        };
+        let min_y = if work.bottom - work.top > height + edge_margin * 2 {
+            work.top + edge_margin
+        } else {
+            work.top
+        };
+        let max_y = if work.bottom - work.top > height + edge_margin * 2 {
+            (work.bottom - height - edge_margin).max(min_y)
+        } else {
+            (work.bottom - height).max(work.top)
+        };
+        let x = (target_logical.x * scale).round().clamp(min_x as f32, max_x as f32) as i32;
+        let y = (target_logical.y * scale).round().clamp(min_y as f32, max_y as f32) as i32;
         if initialized || IsWindowVisible(hwnd) == 0 || (card.left, card.top) != (x, y) {
             let mut flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW;
             if initialized {
@@ -2092,6 +2117,24 @@ fn protected_window_with_avoidance(
             p.x >= x && p.x < x + width && p.y >= y && p.y < y + height
         });
         Some((hwnd, hovered))
+    }
+}
+
+#[cfg(windows)]
+fn delete_taskbar_tab_best_effort(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::HWND as WinHwnd;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(list) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
+            if list.HrInit().is_ok() {
+                let _ = list.DeleteTab(WinHwnd(hwnd));
+            }
+        }
     }
 }
 

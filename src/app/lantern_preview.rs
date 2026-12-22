@@ -2,16 +2,28 @@ use super::{egui, lantern, ui, DraftrApp};
 
 pub(super) struct LanternPreview {
     visible: bool,
+    pill_state: lantern::ActionPillState,
+    feedback: String,
     recovery: Option<RecoveryPreview>,
 }
 impl Default for LanternPreview {
     fn default() -> Self {
-        Self { visible: true, recovery: None }
+        let mut pill_state = lantern::ActionPillState::default();
+        pill_state.open_for_target(None);
+        pill_state.target_label = "Brave".to_owned();
+        Self {
+            visible: true,
+            pill_state,
+            feedback: "Click any chip, voice orb, or Reply... below — zero focus steal.".to_owned(),
+            recovery: None,
+        }
     }
 }
 impl LanternPreview {
     pub(super) fn new(recovery: bool) -> Self {
-        Self { visible: true, recovery: recovery.then(RecoveryPreview::default) }
+        let mut p = Self::default();
+        p.recovery = recovery.then(RecoveryPreview::default);
+        p
     }
 }
 impl DraftrApp {
@@ -20,9 +32,12 @@ impl DraftrApp {
             self.render_recovery_preview(ctx);
             return;
         }
-        let preview = self.lantern_preview.as_mut().expect("Lantern preview mode");
         let palette = self.settings.theme.palette();
-        let mut settings_toggle = false;
+        let t = ctx.input(|i| i.time);
+        let animated = lantern::animations_enabled();
+        let mut inline_action = lantern::ActionPillAction::None;
+        let mut theme_changed = false;
+        let is_screenshot = self.screenshot.is_some();
 
         egui::CentralPanel::default()
             .frame(
@@ -31,83 +46,307 @@ impl DraftrApp {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui::widgets::brand_mark(ui, &palette, 24.0);
-                    ui::widgets::brand_wordmark(ui, &palette, 19.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let preview = self.lantern_preview.as_mut().expect("Lantern preview mode");
+                    ui.horizontal(|ui| {
+                        ui::widgets::brand_mark(ui, &palette, 24.0);
+                        ui::widgets::brand_wordmark(ui, &palette, 19.0);
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("v1.28.0 Option 1 · Isolated Preview")
+                                .size(12.0)
+                                .color(palette.accent),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Single-Key Capture + Candidate A (Lantern Voice & Action Pill)")
+                            .size(15.0)
+                            .strong()
+                            .color(palette.fg),
+                    );
+                    ui.label(
+                        egui::RichText::new("Isolated preview profile — live G:\\Apps\\Draftr and %APPDATA%\\Draftr are untouched.")
+                            .size(12.0)
+                            .color(palette.muted),
+                    );
+                    ui.add_space(8.0);
+
+                    // Top simulator & theme controls
+                    ui.horizontal_wrapped(|ui| {
+                        let old_theme = self.settings.theme;
+                        egui::ComboBox::from_id_salt("v1280_preview_theme")
+                            .selected_text(self.settings.theme.label())
+                            .show_ui(ui, |ui| {
+                                for theme in crate::theme::ThemeId::CURATED {
+                                    ui.selectable_value(&mut self.settings.theme, theme, theme.label());
+                                }
+                            });
+                        if old_theme != self.settings.theme {
+                            theme_changed = true;
+                        }
+                        let toggle_lbl = if preview.visible {
+                            "Hide floating Pill"
+                        } else {
+                            "Simulate 3x Right Ctrl"
+                        };
+                        if ui.button(toggle_lbl).clicked() {
+                            preview.visible = !preview.visible;
+                            if preview.visible {
+                                preview.pill_state.open_for_target(None);
+                                preview.pill_state.target_label = "Brave".to_owned();
+                                preview.feedback = "3x Right Ctrl opened Lantern Action Pill (Brave target kept).".into();
+                            }
+                        }
+                        let voice_lbl = if preview.pill_state.speaking_demo {
+                            "Stop Voice Demo"
+                        } else {
+                            "Test 5-Bar Voice"
+                        };
+                        if ui.button(voice_lbl).clicked() {
+                            preview.visible = true;
+                            preview.pill_state.reply_draft = None;
+                            preview.pill_state.speaking_demo = !preview.pill_state.speaking_demo;
+                            preview.feedback = if preview.pill_state.speaking_demo {
+                                "Holding Right Ctrl: 5-bar formant equalizer + 0:04 timer active.".into()
+                            } else {
+                                "Voice command stopped — ready.".into()
+                            };
+                        }
+                        if ui.button("Test Safe Reply Review").clicked() {
+                            preview.visible = true;
+                            preview.pill_state.open_reply_review(
+                                "Thanks Jessica! Friday is tight — let's aim for next Tuesday at 7pm.".into(),
+                                None,
+                            );
+                            preview.feedback = "Safe AI Reply Review opened inside Lantern (incoming email untouched).".into();
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Inline pure-Rust egui::Painter showcase of Candidate A (384x114)
+                    ui::widgets::frame_titled(
+                        ui,
+                        &palette,
+                        "Lantern Voice & Action Pill",
+                        Some("WS_EX_NOACTIVATE · 0% email covered"),
+                        false,
+                        |ui| {
+                            inline_action = lantern::draw_action_pill_in_ui(
+                                ui,
+                                &palette,
+                                &preview.pill_state,
+                                "Right Ctrl",
+                                self.settings.quiet_mode,
+                                t,
+                                if preview.pill_state.speaking_demo { 0.68 } else { 0.0 },
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(&preview.feedback)
+                                    .size(12.0)
+                                    .color(palette.accent),
+                            );
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    // Single-Key Capture & Gestures Card (live native widgets)
+                    ui::widgets::frame_titled(
+                        ui,
+                        &palette,
+                        "Home Options · Capture",
+                        Some("Clean & Paste key retired"),
+                        false,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Dictate & Quick Actions key")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(palette.fg),
+                                );
+                                ui.add_space(8.0);
+                                let _ = ui::widgets::shortcut_well(
+                                    ui,
+                                    &palette,
+                                    "Right Ctrl",
+                                    ui::widgets::KeycapStyle::STANDARD,
+                                    Some(150.0),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui::settings::single_key_gestures_and_pill_preview_for_hotkey(
+                                ui,
+                                &palette,
+                                "Right Ctrl",
+                                false,
+                            );
+                            ui.add_space(6.0);
+                            let mut dest = self.settings.destination;
+                            let sel_lbl = dest.label();
+                            let opts = [
+                                (crate::storage::Destination::LastApp, crate::storage::Destination::LastApp.label()),
+                                (crate::storage::Destination::Workspace, crate::storage::Destination::Workspace.label()),
+                            ];
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("After dictation").size(12.5).color(palette.fg));
+                                ui.add_space(8.0);
+                                if ui::widgets::styled_combo(
+                                    ui,
+                                    "preview_dest_combo",
+                                    &mut dest,
+                                    sel_lbl,
+                                    240.0,
+                                    &opts,
+                                ) {
+                                    self.settings.destination = dest;
+                                }
+                            });
+                        },
+                    );
                 });
-                ui.add_space(8.0);
-                ui.heading("Lantern comparison");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.settings.lantern_dodge, false, "Drag only");
-                    ui.selectable_value(&mut self.settings.lantern_dodge, true, "Classic dodge");
-                    let label = if preview.visible {
-                        "Reset position"
-                    } else {
-                        "Show Lantern"
-                    };
-                    if ui.button(label).clicked() {
-                        preview.visible = true;
-                        self.lantern.reset_preview_position();
-                    }
-                });
-                ui.add_space(8.0);
-                ui.label("Classic dodge moves the Lantern aside and then returns it.");
-                ui.label("Grab the grip to move it, or open the gear for settings.");
-                if self.lantern.card_settings_open() {
-                    settings_toggle = ui.button("Close Lantern settings").clicked();
-                } else if preview.visible {
-                    settings_toggle = ui.button("Open Lantern settings").clicked();
-                }
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Sample dictation").strong());
-                ui.label(lantern::SAMPLE_TEXT);
             });
 
+        if theme_changed {
+            crate::theme::apply(ctx, &self.settings.theme.palette(), 1.0);
+        }
+
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.lantern.card_settings_open() {
-                settings_toggle = true;
-            } else {
+            if let Some(preview) = self.lantern_preview.as_mut() {
                 preview.visible = false;
+                preview.feedback = "Esc dismissed floating Action Pill.".into();
             }
         }
-        if preview.visible {
-            let card = lantern::Card {
-                generation: 1,
-                recording: true,
-                recovery: false,
-                show_lab_action: false,
-                speaking: false,
-                caption: "Sample dictation",
-                text: lantern::SAMPLE_TEXT,
-                status: "Listening",
-            };
+
+        let mut viewport_action = lantern::ActionPillAction::None;
+        let show_floating = !is_screenshot
+            && self.lantern_preview.as_ref().is_some_and(|p| p.visible);
+        if show_floating {
+            let title = self.lantern.window_title();
+            let cur_palette = self.settings.theme.palette();
+            let quiet_mode = self.settings.quiet_mode;
+            let state_clone = self.lantern_preview.as_ref().unwrap().pill_state.clone();
             self.lantern.set_demo_mode(true);
             self.lantern
                 .set_high_contrast(self.settings.theme == crate::theme::ThemeId::HighContrast);
             self.lantern
-                .set_theme_palette(self.settings.theme.is_textured().then_some(palette));
-            let t = ctx.input(|i| i.time);
-            let animated = lantern::animations_enabled();
-            self.lantern.update(&card, t, 0.09, animated);
-            self.lantern
-                .use_regular_recording_design(&card, self.settings.lantern_dodge);
-            if settings_toggle {
-                self.lantern.toggle_card_settings();
-            }
-            match self
-                .lantern
-                .show_recording_viewport(ctx, &card, self.hwnd, t, animated)
-            {
-                lantern::Action::Cancel | lantern::Action::Finish => {
-                    preview.visible = false;
-                    self.lantern.clear();
-                    ctx.request_repaint();
-                }
-                lantern::Action::SetLanternDodge(value) => self.settings.lantern_dodge = value,
-                _ => {}
-            }
+                .set_theme_palette(self.settings.theme.is_textured().then_some(cur_palette));
+            viewport_action = ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("draftr-lantern"),
+                egui::ViewportBuilder::default()
+                    .with_title(&title)
+                    .with_inner_size(egui::vec2(lantern::ACTION_PILL_WIDTH, lantern::ACTION_PILL_HEIGHT))
+                    .with_decorations(false)
+                    .with_transparent(true)
+                    .with_always_on_top()
+                    .with_resizable(false)
+                    .with_taskbar(false)
+                    .with_active(false)
+                    .with_visible(false),
+                |ctx, class| {
+                    if class == egui::ViewportClass::Embedded {
+                        return lantern::ActionPillAction::None;
+                    }
+                    let _ak_focus_guard = ui::AccessKitFocusGuard::new(ctx);
+                    let pointer_down = ctx.input(|i| i.pointer.primary_down());
+                    if !self.lantern.show_without_focus(
+                        &title,
+                        self.hwnd,
+                        ctx.pixels_per_point(),
+                        false,
+                        true,
+                        t,
+                        animated,
+                        pointer_down,
+                    ) {
+                        return lantern::ActionPillAction::None;
+                    }
+                    ctx.request_repaint_after(self.lantern.repaint_delay(false));
+                    lantern::draw_action_pill_viewport(
+                        ctx,
+                        &cur_palette,
+                        &state_clone,
+                        "Right Ctrl",
+                        quiet_mode,
+                        t,
+                        if state_clone.speaking_demo { 0.68 } else { 0.0 },
+                    )
+                },
+            );
+            ctx.request_repaint_after(self.lantern.repaint_delay(false));
         } else {
             self.lantern.clear();
+        }
+
+        let effective_action = if inline_action != lantern::ActionPillAction::None {
+            inline_action
+        } else {
+            viewport_action
+        };
+        if effective_action != lantern::ActionPillAction::None {
+            if let Some(preview) = self.lantern_preview.as_mut() {
+                match effective_action {
+                    lantern::ActionPillAction::None => {}
+                    lantern::ActionPillAction::StartVoice => {
+                        preview.pill_state.speaking_demo = !preview.pill_state.speaking_demo;
+                        preview.feedback = if preview.pill_state.speaking_demo {
+                            "0 ms: Voice Command active (5-bar formant meter · Brave keeps focus).".into()
+                        } else {
+                            "Voice Command finished — ready.".into()
+                        };
+                    }
+                    lantern::ActionPillAction::Preset { label, review_only: true, .. } => {
+                        preview.pill_state.open_reply_review(
+                            "Thanks Jessica! Friday is tight — let's aim for next Tuesday at 7pm.".into(),
+                            None,
+                        );
+                        preview.feedback = format!("0 ms: {label} opened inline Safe Reply Review.");
+                    }
+                    lantern::ActionPillAction::Preset { label, .. } => {
+                        preview.feedback = format!("0 ms (MA_NOACTIVATE): Simulated {label} on highlighted text.");
+                    }
+                    lantern::ActionPillAction::AskScreen => {
+                        preview.feedback = "0 ms: Simulated Ask Screen launch (clipboard untouched).".into();
+                    }
+                    lantern::ActionPillAction::FlipPage(pg) => {
+                        preview.pill_state.page = pg;
+                        preview.feedback = format!("Flipped to Page {} inside steady 384×114 bounds.", pg + 1);
+                    }
+                    lantern::ActionPillAction::OpenPage(pg) => {
+                        preview.feedback = format!("0 ms: Would open Draftr -> {pg:?}.");
+                    }
+                    lantern::ActionPillAction::SendToLab => {
+                        preview.feedback = "0 ms: Would open Prompt Lab.".into();
+                    }
+                    lantern::ActionPillAction::ToggleQuiet => {
+                        self.settings.quiet_mode = !self.settings.quiet_mode;
+                        preview.feedback = if self.settings.quiet_mode {
+                            "Toggled Quiet Mode ON in place (zero focus steal).".into()
+                        } else {
+                            "Toggled Quiet Mode OFF in place.".into()
+                        };
+                    }
+                    lantern::ActionPillAction::CopyReplyDraft => {
+                        preview.pill_state.reply_draft = None;
+                        preview.feedback = "Simulated Copy Draft (system clipboard untouched in preview).".into();
+                    }
+                    lantern::ActionPillAction::InsertReplyDraft => {
+                        preview.pill_state.reply_draft = None;
+                        preview.feedback = "Simulated Insert at Cursor in Brave.".into();
+                    }
+                    lantern::ActionPillAction::CloseReplyReview => {
+                        preview.pill_state.reply_draft = None;
+                        preview.feedback = "Closed Safe Reply Review.".into();
+                    }
+                    lantern::ActionPillAction::Dismiss => {
+                        preview.visible = false;
+                        preview.feedback = "Dismissed floating Action Pill.".into();
+                    }
+                }
+            }
         }
         self.screenshot_step(ctx);
     }

@@ -352,7 +352,7 @@ fn main() -> eframe::Result<()> {
         opts.layout.unwrap_or(settings.layout)
     };
     let size = if opts.lantern_preview.is_some() {
-        [510.0, 350.0]
+        [620.0, 740.0]
     } else if opts.theme_preview.is_some() && layout != LayoutId::Compact {
         [1080.0, 760.0]
     } else if opts.demo_lantern {
@@ -375,7 +375,7 @@ fn main() -> eframe::Result<()> {
         layout.default_inner_size()
     };
     let min_size = if opts.lantern_preview.is_some() {
-        [400.0, 330.0]
+        [460.0, 500.0]
     } else if settings.dictation_only {
         [480.0, 560.0]
     } else {

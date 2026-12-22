@@ -522,16 +522,9 @@ fn render_shortcuts_reference(
     } else {
         view.hotkey_display.to_owned()
     };
-    let smart = cfg!(windows) && view.settings.smart_taps;
+    let smart = cfg!(windows);
     let hands_free_key = if smart { format!("Double tap {dictation_key}") } else { format!("Tap {dictation_key}") };
-    let clean_key = view
-        .settings
-        .clean_hotkey
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(crate::winput::hotkey_label)
-        .unwrap_or_else(|| "Optional (Settings -> General)".to_owned());
+    let action_pill_key = format!("Triple tap {dictation_key}");
     let cmd_key = view
         .settings
         .command_hotkey
@@ -545,17 +538,17 @@ fn render_shortcuts_reference(
         (
             dictation_key,
             "Push-to-Talk",
-            "Click a text box in another app. Hold to speak and release to finish.",
+            "Click a text box in another app. Hold to speak and release for AI-cleaned text.",
         ),
         (
             hands_free_key,
             "Hands-Free",
-            if smart { "Tap once for cleaned text or twice for plain. Esc discards. Triple tap when idle for the quick menu." } else { "Tap to start, then tap again to finish. Esc discards the recording." },
+            if smart { "Tap once for AI-cleaned text or twice for raw/plain text. Esc discards." } else { "Tap to start, then tap again to finish. Esc discards the recording." },
         ),
         (
-            clean_key,
-            "Dictate, Clean & Paste",
-            "Dictate and run AI cleanup in one step (bind in Settings -> General).",
+            action_pill_key,
+            "Lantern Action Pill",
+            "Opens the floating Action Pill without stealing focus — hold your key to speak an edit or click Polish, Concise, Bullets, Reply, or Ask Screen.",
         ),
         (
             "Mouse Back / Forward / Middle".into(),

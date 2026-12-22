@@ -817,6 +817,7 @@ pub struct DraftrApp {
     feature_options: ui::FeatureOptionsUiState,
     demo_score_tooltip: bool,
     lantern: lantern::State,
+    action_pill: lantern::ActionPillState,
     lantern_animation: bool,
     last_anim_check: Instant,
     last_frame_instant: Option<Instant>,
@@ -851,6 +852,9 @@ impl DraftrApp {
             settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
             settings.layout = LayoutId::Sidebar;
             settings.checklist_dismissed = true;
+        }
+        if opts.lantern_preview.is_some() && !opts.recovery_preview && opts.theme.is_none() {
+            settings.theme = ThemeId::MidnightBeacon;
         }
         if let Some(t) = opts.theme {
             settings.theme = t;
@@ -1504,6 +1508,7 @@ impl DraftrApp {
             feature_options: ui::FeatureOptionsUiState::default(),
             demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern_state,
+            action_pill: lantern::ActionPillState::default(),
             lantern_animation: lantern::animations_enabled(),
             last_anim_check: Instant::now(),
             last_frame_instant: None,
@@ -10676,15 +10681,27 @@ impl DraftrApp {
             }
             match ev {
                 #[cfg(windows)]
-                UiEvent::QuickMenu => {
-                    if self.settings.smart_taps && self.core.phase() == Phase::Idle && !self.preview() {
-                        if let Some(tray) = &self.runtime.tray {
-                            tray.show_quick_menu(self.hwnd);
+                UiEvent::QuickMenu(target) => {
+                    if self.core.phase() == Phase::Idle && !self.preview() {
+                        if self.action_pill.open && self.action_pill.reply_draft.is_none() {
+                            self.action_pill.close();
+                            self.core.set_quick_menu_target(false, None);
                         } else {
-                            winput::show_window(self.hwnd);
-                            self.switch_page(Page::Settings);
+                            self.action_pill.open_for_target(target);
+                            self.core.set_quick_menu_target(true, target);
                         }
                     }
+                }
+                #[cfg(windows)]
+                UiEvent::QuickMenuDismiss => {
+                    if self.action_pill.reply_draft.is_none() {
+                        self.action_pill.close();
+                    }
+                }
+                #[cfg(windows)]
+                UiEvent::QuickMenuReplyReady { draft, target } => {
+                    self.action_pill.open_reply_review(draft, target);
+                    self.core.set_quick_menu_target(false, None);
                 }
                 UiEvent::History(e) => {
                     if Self::is_tray_dictation(&e) {
@@ -17106,6 +17123,72 @@ impl DraftrApp {
             }
             return;
         }
+        if !self.preview() && self.action_pill.open && self.snap.phase == Phase::Idle && !recovery {
+            if esc_edge {
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+                self.lantern.clear();
+                return;
+            }
+            let t = ctx.input(|i| i.time);
+            let title = self.lantern.window_title();
+            let palette = self.settings.theme.palette();
+            let (hotkey_lbl, _) = self.hotkey_display_parts();
+            let anchor = self
+                .action_pill
+                .target
+                .map(winput::Target::window)
+                .unwrap_or(self.snap.anchor);
+            let animated = self.lantern_animation;
+            let quiet_mode = self.settings.quiet_mode;
+            let audio_level = self.core.level();
+            let pill_action = ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("draftr-lantern"),
+                egui::ViewportBuilder::default()
+                    .with_title(&title)
+                    .with_inner_size(egui::vec2(lantern::ACTION_PILL_WIDTH, lantern::ACTION_PILL_HEIGHT))
+                    .with_decorations(false)
+                    .with_transparent(true)
+                    .with_always_on_top()
+                    .with_resizable(false)
+                    .with_taskbar(false)
+                    .with_active(false)
+                    .with_visible(false),
+                |ctx, class| {
+                    if class == egui::ViewportClass::Embedded {
+                        return lantern::ActionPillAction::None;
+                    }
+                    let _ak_focus_guard = ui::AccessKitFocusGuard::new(ctx);
+                    let pointer_down = ctx.input(|i| i.pointer.primary_down());
+                    if !self.lantern.show_without_focus(
+                        &title,
+                        anchor,
+                        ctx.pixels_per_point(),
+                        false,
+                        true,
+                        t,
+                        animated,
+                        pointer_down,
+                    ) {
+                        return lantern::ActionPillAction::None;
+                    }
+                    ctx.request_repaint_after(self.lantern.repaint_delay(false));
+                    lantern::draw_action_pill_viewport(
+                        ctx,
+                        &palette,
+                        &self.action_pill,
+                        &hotkey_lbl,
+                        quiet_mode,
+                        t,
+                        audio_level,
+                    )
+                },
+            );
+            ctx.request_repaint_after(self.lantern.repaint_delay(false));
+            self.handle_action_pill_action(pill_action);
+            return;
+        }
         if self.preview()
             || !self.settings.floating_card
             || (self.snap.phase == Phase::Idle && !has_retained_outcome && !recovery)
@@ -17229,6 +17312,98 @@ impl DraftrApp {
             self.lantern.use_regular_recording_design(&card, self.settings.lantern_dodge);
             let action = self.lantern.show_recording_viewport(ctx, &card, anchor, t, animated);
             self.handle_lantern_action(action, generation, assistant_answer);
+        }
+    }
+
+    fn handle_action_pill_action(&mut self, action: lantern::ActionPillAction) {
+        use lantern::ActionPillAction;
+        match action {
+            ActionPillAction::None => {}
+            ActionPillAction::StartVoice => {
+                let target = self.action_pill.target;
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+                self.core.send(Cmd::StartCommand {
+                    target,
+                    selected_text: None,
+                    hands_free: true,
+                    smart: true,
+                });
+            }
+            ActionPillAction::Preset { label, instruction, review_only } => {
+                let target = self.action_pill.target;
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+                self.core.send(Cmd::RunPresetCommand {
+                    target,
+                    label: label.to_owned(),
+                    instruction: instruction.to_owned(),
+                    review_only,
+                });
+            }
+            ActionPillAction::AskScreen => {
+                let target = self.action_pill.target;
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+                self.core.send(Cmd::StartAssistant { target, hands_free: true });
+            }
+            ActionPillAction::FlipPage(pg) => {
+                self.action_pill.page = pg;
+            }
+            ActionPillAction::OpenPage(page) => {
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+                winput::show_window(self.hwnd);
+                self.switch_page(page);
+            }
+            ActionPillAction::SendToLab => {
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+                winput::show_window(self.hwnd);
+                self.switch_page(Page::Lab);
+            }
+            ActionPillAction::ToggleQuiet => {
+                self.settings.quiet_mode = !self.settings.quiet_mode;
+                self.persist();
+                let state_msg = if self.settings.quiet_mode { "Quiet mode on" } else { "Quiet mode off" };
+                self.action_pill.feedback = Some((state_msg.to_owned(), Instant::now()));
+            }
+            ActionPillAction::CopyReplyDraft => {
+                if let Some(draft) = self.action_pill.reply_draft.clone() {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(draft);
+                    }
+                    self.toast("Reply draft copied");
+                }
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+            }
+            ActionPillAction::InsertReplyDraft => {
+                if let Some(draft) = self.action_pill.reply_draft.clone() {
+                    let target = self.action_pill.target;
+                    self.core.send(Cmd::Deliver { text: draft, target });
+                }
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+            }
+            ActionPillAction::CloseReplyReview => {
+                self.action_pill.reply_draft = None;
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+            }
+            ActionPillAction::Dismiss => {
+                self.action_pill.close();
+                #[cfg(windows)]
+                self.core.set_quick_menu_target(false, None);
+            }
         }
     }
 
@@ -17475,6 +17650,7 @@ impl eframe::App for DraftrApp {
         let _ak_focus_guard = ui::AccessKitFocusGuard::new(ctx);
         if self.lantern_preview.is_some() {
             self.render_lantern_preview(ctx);
+            self.screenshot_step(ctx);
             return;
         }
         if self.demo_lantern {
@@ -19868,6 +20044,7 @@ mod close_policy_tests {
             feature_options: crate::ui::FeatureOptionsUiState::default(),
             demo_score_tooltip: false,
             lantern: crate::lantern::State::default(),
+            action_pill: crate::lantern::ActionPillState::default(),
             lantern_animation: false,
             last_anim_check: std::time::Instant::now(),
             last_frame_instant: None,
@@ -23037,8 +23214,8 @@ mod close_policy_tests {
         }).center();
         // Initial Shortcuts & Engines render puts Unified Global Hotkeys at top above Writing preferences.
         let initial_out = frame(&mut app, vec![]);
-        at(&initial_out, "Global Hotkeys (Conflict Map)");
-        at(&initial_out, "Dictate & Paste");
+        at(&initial_out, "Global Hotkeys");
+        at(&initial_out, "Dictate & Quick Actions");
 
         // Trigger Writing preferences reveal (e.g., --page style / Ctrl+9 / History link) and settle Align::TOP scroll.
         app.tour_registry.request_reveal("settings.writing_preferences");
@@ -25903,8 +26080,8 @@ mod close_policy_tests {
                     }
                     let expected = match step.target_id {
                         "settings.live_setup" => "Live dictation in text fields",
-                        "settings.smart_taps" => "Smart taps",
-                        "settings.dictation_keys" => "Dictate, Clean & Paste hotkey",
+                        "settings.smart_taps" => "Lantern Action Pill",
+                        "settings.dictation_keys" => "Dictate & Quick Actions",
                         "settings.lantern_dodge" => "Classic dodge",
                         "settings.floating_card" => "Floating card",
                         "settings.reply_delay" => "Hide reply after",

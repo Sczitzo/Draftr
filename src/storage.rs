@@ -471,12 +471,17 @@ impl Destination {
     }
 }
 
+const fn default_smart_taps() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub hotkey: Hotkey,
+    #[serde(default = "default_smart_taps")]
     pub smart_taps: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registered_hotkey: Option<String>,
@@ -865,7 +870,7 @@ impl Default for Settings {
             } else {
                 Hotkey::RightCtrl
             },
-            smart_taps: false,
+            smart_taps: true,
             registered_hotkey: None,
             clean_hotkey: None,
             command_hotkey: None,
@@ -2626,10 +2631,16 @@ mod tests {
     }
 
     #[test]
-    fn smart_taps_are_opt_in_and_round_trip() {
-        let legacy: Settings = serde_json::from_str("{}").unwrap();
+    fn smart_taps_default_on_and_legacy_clean_hotkey_round_trips_safely() {
+        let fresh: Settings = serde_json::from_str("{}").unwrap();
+        assert!(fresh.smart_taps, "single-key smart gestures must default on");
+        let legacy: Settings = serde_json::from_str(
+            r#"{"smart_taps":false,"clean_hotkey":"ctrl+shift+f8"}"#,
+        )
+        .unwrap();
         assert!(!legacy.smart_taps);
-        let enabled = Settings { smart_taps: true, ..legacy };
+        assert_eq!(legacy.clean_hotkey.as_deref(), Some("ctrl+shift+f8"));
+        let enabled = Settings { smart_taps: true, ..fresh };
         let saved = serde_json::to_string(&enabled).unwrap();
         assert!(serde_json::from_str::<Settings>(&saved).unwrap().smart_taps);
     }

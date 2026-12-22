@@ -300,6 +300,7 @@ impl Tray {
 
     /// Reuse native tray commands, including the clipboard recovery checks.
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub fn show_quick_menu(&self, hwnd: isize) {
         use tray_icon::menu::ContextMenu;
         if hwnd == 0 {

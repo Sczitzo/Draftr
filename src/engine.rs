@@ -125,7 +125,9 @@ pub enum Cmd {
     FinishSmart { generation: u64, plain: bool },
     CancelSmart { generation: u64 },
     /// Start Command Mode ("Highlight & Edit Anywhere") targeting the focused app.
-    StartCommand { target: Option<Target>, selected_text: Option<String>, hands_free: bool },
+    StartCommand { target: Option<Target>, selected_text: Option<String>, hands_free: bool, smart: bool },
+    /// Execute a one-click preset edit or safe reply draft on the target app's highlighted selection.
+    RunPresetCommand { target: Option<Target>, label: String, instruction: String, review_only: bool },
     /// Start Screen Assistant (captures screen once at start and answers a spoken question).
     StartAssistant { target: Option<Target>, hands_free: bool },
     MarkHandsFree,
@@ -172,7 +174,11 @@ pub enum RetainedKind {
 
 pub enum UiEvent {
     #[cfg(windows)]
-    QuickMenu,
+    QuickMenu(Option<Target>),
+    #[cfg(windows)]
+    QuickMenuDismiss,
+    #[cfg(windows)]
+    QuickMenuReplyReady { draft: String, target: Option<Target> },
     History(HistoryEntry),
     Retained { text: String, reason: String, kind: RetainedKind },
     HomeSandbox(String),
@@ -665,6 +671,10 @@ pub struct Core {
     controller_working: AtomicBool,
     #[cfg(windows)]
     pub controller_capture: Mutex<Option<crate::controller::Capture>>,
+    #[cfg(windows)]
+    quick_menu_open: AtomicBool,
+    #[cfg(windows)]
+    quick_menu_target: Mutex<Option<Target>>,
     tx: Sender<Cmd>,
     ui_tx: Sender<UiEvent>,
     ui_wake: Mutex<Option<UiWake>>,
@@ -800,6 +810,10 @@ impl Core {
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
+            #[cfg(windows)]
+            quick_menu_open: AtomicBool::new(false),
+            #[cfg(windows)]
+            quick_menu_target: Mutex::new(None),
             tx,
             ui_tx,
             ui_wake: Mutex::new(None),
@@ -1996,8 +2010,40 @@ impl Core {
     }
 
     #[cfg(windows)]
-    pub fn request_quick_menu(&self) {
-        self.emit(UiEvent::QuickMenu);
+    pub fn request_quick_menu(&self, target: Option<Target>) {
+        self.emit(UiEvent::QuickMenu(target));
+    }
+
+    #[cfg(windows)]
+    pub fn set_quick_menu_target(&self, open: bool, target: Option<Target>) {
+        *self.quick_menu_target.lock().unwrap_or_else(|e| e.into_inner()) =
+            if open { target } else { None };
+        self.quick_menu_open.store(open, Ordering::Release);
+    }
+
+    #[cfg(windows)]
+    pub fn is_quick_menu_open(&self) -> bool {
+        self.quick_menu_open.load(Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    pub fn close_quick_menu(&self) {
+        self.set_quick_menu_target(false, None);
+        self.emit(UiEvent::QuickMenuDismiss);
+    }
+
+    #[cfg(windows)]
+    pub fn take_quick_menu_voice_target(&self) -> Option<Option<Target>> {
+        if self.quick_menu_open.swap(false, Ordering::AcqRel) {
+            let saved = self
+                .quick_menu_target
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            Some(saved)
+        } else {
+            None
+        }
     }
 
     // A hint only: never select a result, stop the recorder or deliver on key-down.
@@ -4798,7 +4844,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     &mut recording_editor,
                 );
             }
-            Cmd::StartCommand { target, selected_text, hands_free } => {
+            Cmd::StartCommand { target, selected_text, hands_free, smart } => {
                 if core.settings.lock().unwrap().dictation_only {
                     continue;
                 }
@@ -4887,6 +4933,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.captured_in_app = false;
                             sh.captured_in_app_kind = InAppDictationKind::None;
                             sh.hands_free = hands_free;
+                            sh.smart_recording = smart;
                             sh.rec_gen += 1;
                             sh.live_text.clear();
                             sh.recording_mode = RecordingMode::Command;
@@ -4899,6 +4946,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             let (lock, cvar) = &core.live_cache;
                             *lock.lock().unwrap() = LiveCache {
                                 gen,
+                                smart,
                                 vocab: effective_vocab,
                                 speech_language: s.speech_language.clone(),
                                 quiet_mode: s.quiet_mode,
@@ -4929,6 +4977,165 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         core.set_status(message);
                         core.cue(Cue::Error);
                     }
+                }
+            }
+            Cmd::RunPresetCommand { target, label, instruction, review_only } => {
+                if core.settings.lock().unwrap().dictation_only {
+                    continue;
+                }
+                if core.phase() != Phase::Idle
+                    || core.capture_paused.load(Ordering::Acquire)
+                    || core.draft_delivery_pending.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                if core.benchmark_active.load(Ordering::Acquire)
+                    || core.meeting_transcribing()
+                    || core.file_import_active()
+                {
+                    core.set_status("Wait for the active audio task to finish before running a quick action.");
+                    core.set_outcome("Busy", 2.0);
+                    core.cue(Cue::Error);
+                    continue;
+                }
+                core.stop_tts();
+                let s = core.settings();
+                let clip_seq = crate::winput::clipboard_sequence();
+                let plan = match prepare_command_start(target, None, true, |hwnd, wait| {
+                    capture_command_selection(hwnd, wait, s.restore_clipboard)
+                }) {
+                    Ok(plan) => plan,
+                    Err(abort) => {
+                        core.set_status(abort.status);
+                        core.set_outcome(abort.outcome, 2.5);
+                        core.cue(Cue::Error);
+                        continue;
+                    }
+                };
+                let selected = plan.selected_text.unwrap_or_default();
+                if let Err(err) = crate::command_mode::validate_command_inputs(&selected, &instruction) {
+                    core.set_status(err.message().to_owned());
+                    core.set_outcome(err.short_outcome(), 2.5);
+                    core.cue(Cue::Error);
+                    continue;
+                }
+                {
+                    let mut sh = core.shared.lock().unwrap();
+                    sh.last_target = target;
+                    sh.recording_mode = RecordingMode::Command;
+                    sh.live_text = label.clone();
+                    sh.live_note = "Editing".into();
+                    sh.outcome = None;
+                }
+                core.set_phase(Phase::Working);
+                core.set_status(format!("{label}…"));
+                let cancel = Arc::new(AtomicBool::new(false));
+                if let Some(prev) = core
+                    .command_cancel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(Arc::clone(&cancel))
+                {
+                    prev.store(true, Ordering::Release);
+                }
+                let worker_core = core.clone();
+                let restore_warning = plan.restore_warning;
+                let spawn_res = std::thread::Builder::new()
+                    .name("command-preset".into())
+                    .spawn(move || {
+                        struct PresetWorkerGuard {
+                            core: Arc<Core>,
+                        }
+                        impl Drop for PresetWorkerGuard {
+                            fn drop(&mut self) {
+                                *self
+                                    .core
+                                    .command_cancel
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = None;
+                                std::sync::atomic::fence(Ordering::SeqCst);
+                                try_clear_working_phase(&self.core);
+                            }
+                        }
+                        let _guard = PresetWorkerGuard {
+                            core: worker_core.clone(),
+                        };
+                        let t0 = Instant::now();
+                        let effective_vocab = load_effective_vocab_for_core(&worker_core, &s.vocab);
+                        let replacement = match cleanup::run_command_mode(
+                            &s,
+                            &selected,
+                            &instruction,
+                            &effective_vocab,
+                            Some(&cancel),
+                        ) {
+                            Ok(text) => text,
+                            Err(e) => {
+                                if cancel.load(Ordering::Acquire) {
+                                    worker_core.set_status("Quick action canceled.");
+                                    worker_core.set_outcome("Canceled", 1.5);
+                                    worker_core.cue(Cue::Cancel);
+                                } else {
+                                    recording_failed(&worker_core, format!("{label} failed: {e}."));
+                                }
+                                return;
+                            }
+                        };
+                        if cancel.load(Ordering::Acquire) {
+                            worker_core.set_status("Quick action canceled.");
+                            worker_core.set_outcome("Canceled", 1.5);
+                            worker_core.cue(Cue::Cancel);
+                            return;
+                        }
+                        if review_only {
+                            worker_core.set_status("Reply draft ready — review in Lantern.");
+                            worker_core.set_outcome("Draft ready", 2.0);
+                            worker_core.cue(Cue::Copied);
+                            #[cfg(windows)]
+                            worker_core.emit(UiEvent::QuickMenuReplyReady {
+                                draft: replacement,
+                                target,
+                            });
+                            #[cfg(not(windows))]
+                            {
+                                let _ = replacement;
+                            }
+                            return;
+                        }
+                        let restore_clipboard = s.restore_clipboard;
+                        let copy = |text: &str| {
+                            !worker_core.preview
+                                && (restore_clipboard || !crate::winput::clipboard_recovery_pending())
+                                && crate::winput::copy_for_manual_paste(text, clip_seq, restore_clipboard)
+                        };
+                        let allow_ctrl_v = allow_ctrl_v_for_settings(&s);
+                        if let Some(outcome) = save_and_deliver_command(
+                            &worker_core,
+                            label.clone(),
+                            replacement,
+                            0.0,
+                            t0.elapsed().as_secs_f32(),
+                            target,
+                            |text, dest| crate::winput::deliver_dictation(text, dest, allow_ctrl_v, restore_clipboard),
+                            copy,
+                        ) {
+                            let warn_suffix = match &restore_warning {
+                                Some(warn) => format!(" {warn}"),
+                                None => String::new(),
+                            };
+                            worker_core.set_status(format!(
+                                "{label} — {outcome} in {:.1} s.{warn_suffix}",
+                                t0.elapsed().as_secs_f32()
+                            ));
+                        }
+                    });
+                if spawn_res.is_err() {
+                    *core
+                        .command_cancel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    recording_failed(&core, "Couldn't start quick action worker thread.".into());
+                    try_clear_working_phase(&core);
                 }
             }
             Cmd::StartAssistant { target, hands_free } => {
@@ -7066,8 +7273,8 @@ fn is_ctrl_v_binding(hotkey: Option<&str>) -> bool {
 }
 
 fn allow_ctrl_v_for_settings(s: &Settings) -> bool {
+    // Retired clean_hotkey is ignored at runtime; only primary dictation binding gates synthetic Ctrl+V.
     !is_ctrl_v_binding(s.registered_hotkey.as_deref())
-        && !is_ctrl_v_binding(s.clean_hotkey.as_deref())
 }
 
 fn build_queued_delivery_settings_flags(s: &Settings) -> (bool, bool) {
@@ -11246,6 +11453,10 @@ mod offline_flow {
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
+            #[cfg(windows)]
+            quick_menu_open: AtomicBool::new(false),
+            #[cfg(windows)]
+            quick_menu_target: Mutex::new(None),
             tx,
             ui_tx,
             ui_wake: Mutex::new(None),
@@ -14631,6 +14842,10 @@ mod tests {
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
+            #[cfg(windows)]
+            quick_menu_open: AtomicBool::new(false),
+            #[cfg(windows)]
+            quick_menu_target: Mutex::new(None),
             tx,
             ui_tx,
             ui_wake: Mutex::new(None),
@@ -15052,6 +15267,10 @@ mod tests {
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
+            #[cfg(windows)]
+            quick_menu_open: AtomicBool::new(false),
+            #[cfg(windows)]
+            quick_menu_target: Mutex::new(None),
             tx,
             ui_tx,
             ui_wake: Mutex::new(None),
@@ -15195,6 +15414,10 @@ mod tests {
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
+            #[cfg(windows)]
+            quick_menu_open: AtomicBool::new(false),
+            #[cfg(windows)]
+            quick_menu_target: Mutex::new(None),
             tx,
             ui_tx,
             ui_wake: Mutex::new(None),
@@ -16965,6 +17188,10 @@ mod tests {
             controller_working: AtomicBool::new(false),
             #[cfg(windows)]
             controller_capture: Mutex::new(None),
+            #[cfg(windows)]
+            quick_menu_open: AtomicBool::new(false),
+            #[cfg(windows)]
+            quick_menu_target: Mutex::new(None),
             tx,
             ui_tx,
             ui_wake: Mutex::new(None),
@@ -18945,7 +19172,7 @@ mod tests {
     }
 
     #[test]
-    fn allow_ctrl_v_checks_both_registered_and_clean_hotkey_and_preserves_restore_clipboard() {
+    fn allow_ctrl_v_checks_primary_hotkey_ignores_retired_clean_hotkey_and_preserves_restore_clipboard() {
         let paste_lc = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
         let paste_mixed = if cfg!(target_os = "macos") { "  Cmd+V  " } else { "  Ctrl+V  " };
         let paste_shift = if cfg!(target_os = "macos") { "cmd+shift+v" } else { "ctrl+shift+v" };
@@ -18958,18 +19185,19 @@ mod tests {
         s.registered_hotkey = Some(paste_lc.into());
         assert!(!allow_ctrl_v_for_settings(&s));
 
+        s.registered_hotkey = Some(paste_mixed.into());
+        assert!(!allow_ctrl_v_for_settings(&s));
+
+        // Legacy clean_hotkey is ignored at runtime and must never block synthetic paste.
         s.registered_hotkey = Some("ctrl+space".into());
         s.clean_hotkey = Some(paste_lc.into());
-        assert!(!allow_ctrl_v_for_settings(&s), "clean_hotkey == {paste_lc} must also disable synthetic paste");
+        assert!(allow_ctrl_v_for_settings(&s), "retired clean_hotkey must not block synthetic paste");
 
-        s.clean_hotkey = Some(paste_mixed.into());
-        assert!(!allow_ctrl_v_for_settings(&s), "case-variant clean_hotkey {paste_mixed} must also disable synthetic paste");
-
-        s.clean_hotkey = Some(paste_shift.into());
+        s.registered_hotkey = Some(paste_shift.into());
         assert!(allow_ctrl_v_for_settings(&s));
 
-        // Verify QueuedDelivery preserves both allow_ctrl_v=false (when clean_hotkey is paste) and restore_clipboard.
-        s.clean_hotkey = Some(paste_lc.into());
+        // Verify QueuedDelivery preserves both allow_ctrl_v=false (when primary is paste) and restore_clipboard.
+        s.registered_hotkey = Some(paste_lc.into());
         s.restore_clipboard = false;
         let q_false = build_queued_delivery_settings_flags(&s);
         assert_eq!(q_false, (false, false));
@@ -18977,6 +19205,23 @@ mod tests {
         s.restore_clipboard = true;
         let q_true = build_queued_delivery_settings_flags(&s);
         assert_eq!(q_true, (false, true));
+    }
+
+    #[test]
+    fn smart_command_recording_accepts_finish_smart_and_clears_flag() {
+        let (core, _rx) = Core::new(Settings::default(), true);
+        let gen = {
+            let mut st = core.shared.lock().unwrap();
+            st.phase = Phase::Recording;
+            st.recording_mode = RecordingMode::Command;
+            st.smart_recording = true;
+            st.rec_gen = 7;
+            st.rec_gen
+        };
+        assert_eq!(core.smart_generation(), Some(gen));
+        let mut st = core.shared.lock().unwrap();
+        assert!(select_finish(&mut st, &Cmd::FinishSmart { generation: gen, plain: false }));
+        assert!(!st.smart_recording);
     }
 
     #[test]

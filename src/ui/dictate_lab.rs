@@ -2119,6 +2119,7 @@ fn render_hotkey_keycap(ui: &mut Ui, p: &Palette, hotkey_text: &str, actions: &m
     }
 }
 
+#[allow(dead_code)]
 fn render_clean_hotkey_keycap(
     ui: &mut Ui,
     p: &Palette,
@@ -2407,15 +2408,6 @@ fn render_hero_details(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     render_hotkey_keycap(ui, p, hotkey_text, actions);
-                    if let Some(clean_raw) = view
-                        .settings
-                        .clean_hotkey
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        render_clean_hotkey_keycap(ui, p, clean_raw, actions);
-                    }
                     if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
                         actions.push(UiAction::CancelDictation);
                     }
@@ -2511,15 +2503,6 @@ fn render_hero_details(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             render_hotkey_keycap(ui, p, hotkey_text, actions);
-            if let Some(clean_raw) = view
-                .settings
-                .clean_hotkey
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                render_clean_hotkey_keycap(ui, p, clean_raw, actions);
-            }
             if recording && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
                 actions.push(UiAction::CancelDictation);
             }
@@ -2542,8 +2525,8 @@ fn render_hero_details(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new(if cfg!(windows) && view.settings.smart_taps {
-                        format!("Double tap {hotkey_text} and wait for Listening. Tap once for cleaned text or twice for plain. Esc discards. Hold to talk and release for cleaned text. Triple tap when idle for the quick menu.")
+                    RichText::new(if cfg!(windows) {
+                        format!("Hold {hotkey_text} to talk or double tap for hands-free listening. Tap once to finish with AI cleanup, twice for plain text, or Esc to discard. Triple tap when idle to open the Lantern Action Pill.")
                     } else { format!(
                         "Click in Notepad or another text box. Hold {hotkey_text} and release to finish, or tap {hotkey_text} to start and tap again to finish. Press Esc while recording to discard. Say \"scratch that\" to undo the last phrase, \"new paragraph\" for a paragraph break, or set up Voice Snippets in Dictionary to expand spoken shortcuts."
                     ) })

@@ -313,6 +313,28 @@ pub(crate) fn registered_keyboard_shortcut(value: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// Plain-English explanation for system-reserved keys that cannot be bound as dictation hotkeys.
+pub fn reserved_hotkey_reason(choice: &str) -> Option<&'static str> {
+    let norm = choice.trim().to_ascii_lowercase();
+    let key = norm.rsplit_once('+').map_or(norm.as_str(), |(_, k)| k);
+    match key {
+        "caps_lock" | "capslock" | "caps" => {
+            Some("Caps Lock toggles your keyboard — choose another key.")
+        }
+        "num_lock" | "numlock" => Some("Num Lock toggles your keypad — choose another key."),
+        "print_screen" | "printscreen" | "prtsc" | "snapshot" => {
+            Some("Print Screen opens Snipping Tool — choose another key.")
+        }
+        "win" | "lwin" | "rwin" | "super" | "meta" => {
+            Some("The Windows key opens the Start menu — choose another key.")
+        }
+        "menu" | "apps" | "context_menu" => {
+            Some("The Menu key opens context menus — choose another key.")
+        }
+        _ => None,
+    }
+}
+
 type Assessment = (&'static str, &'static str);
 
 fn usage_check(value: &str, parsed: Binding) -> Assessment {
@@ -682,7 +704,12 @@ mod imp {
         acknowledgement: Option<bool>,
     ) -> Assessment {
         use crate::settings_bridge::HotkeySlot;
-        let Some(parsed) = binding(choice) else { return INVALID };
+        let Some(parsed) = binding(choice) else {
+            if let Some(reason) = super::reserved_hotkey_reason(choice) {
+                return ("blocked", reason);
+            }
+            return INVALID;
+        };
         if matches!(slot, HotkeySlot::CommandMode | HotkeySlot::ScreenAssistant)
             && !matches!(parsed, Binding::Legacy(_))
         {
@@ -1525,6 +1552,7 @@ mod imp {
         }
     }
 
+    #[allow(dead_code)]
     fn resolve_clean_slot_config(
         settings: &storage::Settings,
         active: Option<Binding>,
@@ -1813,9 +1841,10 @@ mod imp {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(observe_shortcut), GetModuleHandleW(std::ptr::null()), 0)
                 });
                 // A saved chord that Windows rejects must not quietly fall back to a different key.
-                let (saved_plain, saved_clean) = {
+                // Retired clean_hotkey is ignored at runtime so single-key gestures own dictation.
+                let saved_plain = {
                     let s = core.settings.lock().unwrap();
-                    (s.registered_hotkey.clone(), s.clean_hotkey.clone())
+                    s.registered_hotkey.clone()
                 };
                 let mut next_id = 1;
                 let plain_registered = saved_plain
@@ -1826,17 +1855,8 @@ mod imp {
                     let id = alloc_hotkey_id(&mut next_id, None, None);
                     Registration::new(id, parsed).ok()
                 });
-                let clean_registered = saved_clean
-                    .as_deref()
-                    .and_then(binding)
-                    .filter(|choice| matches!(choice, Binding::Registered { .. }));
-                let mut clean_reg = clean_registered.and_then(|parsed| {
-                    let id = alloc_hotkey_id(&mut next_id, plain_reg.as_ref(), None);
-                    Registration::new(id, parsed).ok()
-                });
-                if (plain_registered.is_some() && plain_reg.is_none())
-                    || (clean_registered.is_some() && clean_reg.is_none())
-                {
+                let mut clean_reg: Option<Registration> = None;
+                if plain_registered.is_some() && plain_reg.is_none() {
                     core.set_shortcut_error("Windows could not start the saved shortcut. Open Settings to choose another.");
                 }
                 let mut smart = Gesture::default();
@@ -1881,24 +1901,14 @@ mod imp {
                     }
                     let (plain_cfg, clean_cfg, cmd_hot, asst_hot, stacked_messages, smart_taps) = {
                         let settings = core.settings.lock().unwrap();
-                        if settings.clean_hotkey.as_deref().is_none_or(|c| {
-                            crate::settings_bridge::hotkey_conflict_role(
-                                c,
-                                &settings,
-                                crate::settings_bridge::HotkeySlot::CleanDictation,
-                            )
-                            .is_some()
-                                || !matches!(binding(c), Some(Binding::Registered { .. }))
-                        }) {
-                            if let Some(old) = clean_reg.take() {
-                                let _ = old.release();
-                            }
+                        if let Some(old) = clean_reg.take() {
+                            let _ = old.release();
                         }
                         let cmd_hot = resolve_command_hotkey(
                             settings.effective_command_hotkey(),
                             settings.hotkey,
                             settings.registered_hotkey.as_deref(),
-                            settings.clean_hotkey.as_deref(),
+                            None,
                         )
                         .map(vk)
                         .unwrap_or(0);
@@ -1907,7 +1917,7 @@ mod imp {
                             settings.effective_command_hotkey(),
                             settings.hotkey,
                             settings.registered_hotkey.as_deref(),
-                            settings.clean_hotkey.as_deref(),
+                            None,
                         )
                         .map(vk)
                         .unwrap_or(0);
@@ -1915,11 +1925,8 @@ mod imp {
                             &settings,
                             plain_reg.as_ref().map(|r| r.binding),
                         );
-                        let clean_cfg = resolve_clean_slot_config(
-                            &settings,
-                            clean_reg.as_ref().map(|r| r.binding),
-                        );
-                        (plain_cfg, clean_cfg, cmd_hot, asst_hot, settings.stacked_messages, settings.smart_taps)
+                        let clean_cfg = DictationSlotConfig::default();
+                        (plain_cfg, clean_cfg, cmd_hot, asst_hot, settings.stacked_messages, true)
                     };
                     if smart_binding != Some((plain_cfg, smart_taps)) {
                         if let Some(generation) = smart.interrupt(&mut pending_smart) {
@@ -2154,6 +2161,9 @@ mod imp {
                     esc_was_down = esc_now;
 
                     let phase = core.phase();
+                    if phase == Phase::Idle && esc_edge && core.is_quick_menu_open() {
+                        core.close_quick_menu();
+                    }
                     if phase != Phase::Recording
                         && esc_edge
                         && (core.assistant_active() || core.tts_speaking())
@@ -2254,14 +2264,28 @@ mod imp {
                                     if let Session::Idle(previous) = session {
                                         pending_smart = hands_free.then_some(previous + 1);
                                     }
+                                    if !core.settings.lock().unwrap().dictation_only {
+                                        if let Some(saved_target) = core.take_quick_menu_voice_target() {
+                                            core.emit(crate::engine::UiEvent::QuickMenuDismiss);
+                                            core.send(Cmd::StartCommand {
+                                                target: saved_target.or(Some(target)),
+                                                selected_text: None,
+                                                hands_free,
+                                                smart: true,
+                                            });
+                                            continue;
+                                        }
+                                    }
                                     core.send(Cmd::StartSmart { target: Some(target), hands_free });
                                 }
                                 Some(Action::Finish(generation, plain)) => {
                                     core.send(Cmd::FinishSmart { generation, plain });
                                 }
                                 Some(Action::Cancel(generation)) => core.send(Cmd::CancelSmart { generation }),
-                                Some(Action::Menu) if phase == Phase::Idle => core.request_quick_menu(),
-                                Some(Action::Menu) => {}
+                                Some(Action::Menu(saved_target)) if phase == Phase::Idle => {
+                                    core.request_quick_menu(saved_target.or_else(capture_target));
+                                }
+                                Some(Action::Menu(_)) => {}
                                 None => {}
                             }
                         }
@@ -2332,6 +2356,7 @@ mod imp {
                                 target,
                                 selected_text: None,
                                 hands_free,
+                                smart: false,
                             },
                         );
                     }
@@ -4163,9 +4188,10 @@ mod tests {
         let (core, _) = crate::engine::Core::new(initial, true);
         core.capture_paused.store(true, Ordering::Release);
 
-        // PlainDictation rejects CleanDictation, CommandMode, and ScreenAssistant without overwriting.
+        // Retired clean_hotkey no longer blocks PlainDictation, while CommandMode and ScreenAssistant still do.
+        let (clean_level, _clean_msg) = check_hotkey_for_slot(&core, HotkeySlot::PlainDictation, "ctrl+shift+f8");
+        assert_ne!(clean_level, "blocked", "retired clean_hotkey must not block PlainDictation");
         for (choice, role_hint) in [
-            ("ctrl+shift+f8", "Dictate, Clean & Paste"),
             ("pause", "Command Mode"),
             ("scroll_lock", "Screen Assistant"),
         ] {
@@ -4213,17 +4239,15 @@ mod tests {
             assert_eq!(s.assistant_hotkey, Some(Hotkey::ScrollLock));
         }
 
-        // CommandMode & ScreenAssistant reject collisions with all other slots (including clean_hotkey)
-        // and accept free legacy keys without overwriting any other slot.
+        // CommandMode & ScreenAssistant reject collisions with active slots (PlainDictation / each other),
+        // ignore retired clean_hotkey, and accept free legacy keys without overwriting any other slot.
         assert_eq!(check_hotkey_for_slot(&core, HotkeySlot::CommandMode, "ctrl_r").0, "blocked");
         assert!(!save_hotkey_for_slot(&core, HotkeySlot::CommandMode, "ctrl_r", true));
         assert_eq!(check_hotkey_for_slot(&core, HotkeySlot::CommandMode, "scroll_lock").0, "blocked");
         assert!(!save_hotkey_for_slot(&core, HotkeySlot::CommandMode, "scroll_lock", true));
         assert!(save_hotkey_for_slot(&core, HotkeySlot::CleanDictation, "shift_r", false));
-        assert_eq!(check_hotkey_for_slot(&core, HotkeySlot::CommandMode, "shift_r").0, "blocked");
-        assert_eq!(check_hotkey_for_slot(&core, HotkeySlot::ScreenAssistant, "shift_r").0, "blocked");
-        assert!(!save_hotkey_for_slot(&core, HotkeySlot::CommandMode, "shift_r", true));
-        assert!(!save_hotkey_for_slot(&core, HotkeySlot::ScreenAssistant, "shift_r", true));
+        assert_eq!(check_hotkey_for_slot(&core, HotkeySlot::CommandMode, "shift_r").0, "clear");
+        assert_eq!(check_hotkey_for_slot(&core, HotkeySlot::ScreenAssistant, "shift_r").0, "clear");
         assert_eq!(check_hotkey_for_slot(&core, HotkeySlot::CommandMode, "alt_r").0, "clear");
         assert!(save_hotkey_for_slot(&core, HotkeySlot::CommandMode, "alt_r", false));
         {
@@ -4346,6 +4370,17 @@ mod tests {
             ),
             Some(Hotkey::Pause)
         );
+    }
+
+    #[test]
+    fn reserved_keys_return_plain_english_explanations() {
+        assert!(reserved_hotkey_reason("caps_lock").is_some_and(|m| m.contains("Caps Lock")));
+        assert!(reserved_hotkey_reason("num_lock").is_some_and(|m| m.contains("Num Lock")));
+        assert!(reserved_hotkey_reason("print_screen").is_some_and(|m| m.contains("Snipping Tool")));
+        assert!(reserved_hotkey_reason("lwin").is_some_and(|m| m.contains("Start menu")));
+        assert!(reserved_hotkey_reason("menu").is_some_and(|m| m.contains("context menus")));
+        assert_eq!(reserved_hotkey_reason("ctrl_r"), None);
+        assert_eq!(reserved_hotkey_reason("scroll_lock"), None);
     }
 
     #[cfg(windows)]
@@ -4776,7 +4811,7 @@ mod tests {
         let conflict_req = imp::Control {
             action: imp::ControlAction::Configure {
                 slot: HotkeySlot::PlainDictation,
-                choice: "ctrl+shift+f8".into(),
+                choice: "pause".into(),
                 acknowledge_warning: Some(true),
             },
             expires: Instant::now() + Duration::from_secs(2),
@@ -4785,7 +4820,7 @@ mod tests {
         let (res, stop) =
             imp::handle_control(&core, &conflict_req, &mut plain_reg, &mut clean_reg, &mut next_id);
         assert_eq!(res.0, "blocked");
-        assert!(res.1.contains("Dictate, Clean & Paste"));
+        assert!(res.1.contains("Command Mode"));
         assert!(!stop);
         assert_eq!(next_id, 1);
 

@@ -18,7 +18,6 @@ use crate::theme::{blend, LayoutId, Palette};
 use crate::ui::settings::{self, DEFAULT_MIC_LABEL};
 use crate::ui::widgets::{self, Icon};
 use crate::ui::{SettingsSection, SettingsUiState, UiAction, UiView};
-use crate::winput;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key,
     Layout, Margin, Modifiers, Order, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -967,8 +966,8 @@ fn render_window_options_body(
                         compact_control_row(
                             ui,
                             p,
-                            "Dictate key",
-                            Some(if cfg!(windows) && view.settings.smart_taps { "Double tap to start or hold to talk." } else { "Hold to talk or tap hands-free. Local speech only." }),
+                            "Dictate & Quick Actions",
+                            Some("Hold, 2x hands-free, or 3x Action Pill."),
                             152.0,
                             |ui| {
                                 let resp = widgets::shortcut_well(
@@ -978,7 +977,7 @@ fn render_window_options_body(
                                     widgets::KeycapStyle::STANDARD,
                                     Some(150.0),
                                 )
-                                .on_hover_text("Click to change Dictate & Paste hotkey");
+                                .on_hover_text("Click to change Dictate & Quick Actions key");
                                 if resp.clicked() {
                                     ui.ctx().data_mut(|d| {
                                         d.insert_temp(Id::new("hotkey_modal_opener_id"), resp.id);
@@ -988,64 +987,51 @@ fn render_window_options_body(
                             },
                         );
                         compact_divider(ui, p);
-                        settings::smart_taps_row(ui, p, view, actions);
-                        let clean_lbl = view
-                            .settings
-                            .clean_hotkey
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map_or_else(|| "Not set".to_owned(), winput::hotkey_label);
-                        compact_control_row(
-                            ui,
-                            p,
-                            "Clean & Paste key",
-                            Some("Hold or tap hands-free with automatic local AI cleanup."),
-                            152.0,
-                            |ui| {
-                                let resp = widgets::shortcut_well(
-                                    ui,
-                                    p,
-                                    &clean_lbl,
-                                    widgets::KeycapStyle::STANDARD,
-                                    Some(150.0),
-                                )
-                                .on_hover_text("Click to change Dictate, Clean & Paste hotkey");
-                                if resp.clicked() {
-                                    ui.ctx().data_mut(|d| {
-                                        d.insert_temp(Id::new("hotkey_modal_opener_id"), resp.id);
-                                    });
-                                    actions.push(UiAction::OpenCleanHotkeyPicker);
-                                }
-                            },
-                        );
+                        settings::single_key_gestures_and_pill_preview(ui, p, view, true);
                         if !view.settings.dictation_only {
                             compact_divider(ui, p);
-                            compact_control_row(
-                                ui,
-                                p,
-                                "After dictation",
-                                Some("Where completed text is delivered."),
-                                156.0,
-                                |ui| {
-                                    let mut dest = view.settings.destination;
-                                    let sel_lbl = dest.label();
-                                    let opts = [
-                                        (Destination::LastApp, Destination::LastApp.label()),
-                                        (Destination::Workspace, Destination::Workspace.label()),
-                                    ];
-                                    if widgets::styled_combo(
-                                        ui,
-                                        "home_opts_dest",
-                                        &mut dest,
-                                        sel_lbl,
-                                        154.0,
-                                        &opts,
-                                    ) {
-                                        actions.push(UiAction::SetDestination(dest));
-                                    }
-                                },
-                            );
+                            let mut dest = view.settings.destination;
+                            let sel_lbl = dest.label();
+                            let opts = [
+                                (Destination::LastApp, Destination::LastApp.label()),
+                                (Destination::Workspace, Destination::Workspace.label()),
+                            ];
+                            let avail_w = ui.available_width().max(180.0);
+                            if avail_w < 370.0 {
+                                ui.label(RichText::new("After dictation").size(12.0).strong().color(p.fg));
+                                ui.add_space(3.0);
+                                if widgets::styled_combo(
+                                    ui,
+                                    "home_opts_dest",
+                                    &mut dest,
+                                    sel_lbl,
+                                    avail_w.min(280.0),
+                                    &opts,
+                                ) {
+                                    actions.push(UiAction::SetDestination(dest));
+                                }
+                            } else {
+                                let combo_w = (avail_w * 0.58).clamp(204.0, 268.0);
+                                compact_control_row(
+                                    ui,
+                                    p,
+                                    "After dictation",
+                                    Some("Where completed text is delivered."),
+                                    combo_w + 4.0,
+                                    |ui| {
+                                        if widgets::styled_combo(
+                                            ui,
+                                            "home_opts_dest",
+                                            &mut dest,
+                                            sel_lbl,
+                                            combo_w,
+                                            &opts,
+                                        ) {
+                                            actions.push(UiAction::SetDestination(dest));
+                                        }
+                                    },
+                                );
+                            }
                         }
                     });
                     ui.add_space(5.0);
@@ -2874,16 +2860,16 @@ fn render_unified_hotkeys_card(
     widgets::frame_titled(
         ui,
         p,
-        "Global Hotkeys (Conflict Map)",
-        Some("4 slots"),
+        "Global Hotkeys",
+        Some("Single-key + optional"),
         false,
         |ui| {
             let keys_scope = ui.scope(|ui| {
                 settings::setting_row(
                     ui,
                     p,
-                    "Dictate & Paste",
-                    Some(if cfg!(windows) && view.settings.smart_taps { "Double tap to start or hold to talk." } else { "Hold to talk or tap to lock hands-free. Local speech only." }),
+                    "Dictate & Quick Actions",
+                    Some("One key for Hold to talk, 2x hands-free, 1x/2x finish, and 3x Lantern Action Pill."),
                     |ui| {
                         let lbl = if view.hotkey_display.is_empty() {
                             if cfg!(target_os = "macos") {
@@ -2911,40 +2897,7 @@ fn render_unified_hotkeys_card(
                     },
                 );
                 ui.add_space(8.0);
-                widgets::hline_soft(ui, p);
-                ui.add_space(8.0);
-
-                settings::smart_taps_row(ui, p, view, actions);
-                settings::setting_row(
-                    ui,
-                    p,
-                    "Dictate, Clean & Paste hotkey",
-                    Some("Hold or tap hands-free with automatic local AI cleanup."),
-                    |ui| {
-                        let clean_raw = view
-                            .settings
-                            .clean_hotkey
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let lbl = clean_raw
-                            .map_or_else(|| "Not set".to_owned(), winput::hotkey_label);
-                        let max_w = ui.available_width().max(120.0);
-                        let resp = widgets::shortcut_well(
-                            ui,
-                            p,
-                            &lbl,
-                            widgets::KeycapStyle::STANDARD,
-                            Some(max_w),
-                        );
-                        if resp.clicked() {
-                            ui.ctx().data_mut(|d| {
-                                d.insert_temp(Id::new("hotkey_modal_opener_id"), resp.id);
-                            });
-                            actions.push(UiAction::OpenCleanHotkeyPicker);
-                        }
-                    },
-                );
+                settings::single_key_gestures_and_pill_preview(ui, p, view, false);
             });
             view.tour_registry
                 .track("settings.dictation_keys", &keys_scope.response);
@@ -2952,87 +2905,8 @@ fn render_unified_hotkeys_card(
                 if !view.settings.dictation_only {
                     ui.add_space(8.0);
                     widgets::hline_soft(ui, p);
-                    ui.add_space(8.0);
-
-                    settings::setting_row(
-                        ui,
-                        p,
-                        "Command Mode",
-                        Some("Highlight text in any app and speak an edit."),
-                        |ui| {
-                            if let Some(next_hk) = settings::render_secondary_hotkey_combo(
-                                ui,
-                                "unified_command_hotkey",
-                                view.settings.command_hotkey,
-                                |hk| {
-                                    settings::secondary_hotkey_conflict_label(
-                                        hk,
-                                        view.settings,
-                                        crate::settings_bridge::HotkeySlot::CommandMode,
-                                    )
-                                },
-                            ) {
-                                actions.push(UiAction::SetCommandHotkey(next_hk));
-                            }
-                        },
-                    );
-                    let ctrl_c_bound = view
-                        .settings
-                        .registered_hotkey
-                        .as_deref()
-                        .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"))
-                        || view
-                            .settings
-                            .clean_hotkey
-                            .as_deref()
-                            .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"));
-                    if ctrl_c_bound && view.settings.command_hotkey.is_some() {
-                        ui.add_space(6.0);
-                        let fill = blend(p.surface, p.amber, 0.14);
-                        let txt = Palette::ensure_text_aa(p.amber, fill, p.fg);
-                        Frame::default()
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0_f32, p.amber.gamma_multiply(0.6)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(
-                                        "Command Mode is paused while Ctrl+C is assigned to a dictation hotkey.",
-                                    )
-                                    .size(12.0)
-                                    .color(txt),
-                                );
-                            });
-                    }
-
-                    ui.add_space(8.0);
-                    widgets::hline_soft(ui, p);
-                    ui.add_space(8.0);
-
-                    settings::setting_row(
-                        ui,
-                        p,
-                        "Screen Assistant",
-                        Some("Captures once on press, answers out loud, leaves clipboard alone."),
-                        |ui| {
-                            if let Some(next_hk) = settings::render_secondary_hotkey_combo(
-                                ui,
-                                "unified_assistant_hotkey",
-                                view.settings.assistant_hotkey,
-                                |hk| {
-                                    settings::secondary_hotkey_conflict_label(
-                                        hk,
-                                        view.settings,
-                                        crate::settings_bridge::HotkeySlot::ScreenAssistant,
-                                    )
-                                },
-                            ) {
-                                actions.push(UiAction::SetAssistantHotkey(next_hk));
-                            }
-                        },
-                    );
+                    ui.add_space(6.0);
+                    settings::render_advanced_direct_shortcuts(ui, p, view, actions, "unified", true);
                 }
 
                 ui.add_space(8.0);
