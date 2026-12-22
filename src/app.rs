@@ -10682,14 +10682,18 @@ impl DraftrApp {
             match ev {
                 #[cfg(windows)]
                 UiEvent::QuickMenu(target) => {
-                    if self.core.phase() == Phase::Idle && !self.preview() {
+                    if self.core.phase() == Phase::Idle
+                        && !self.preview()
+                        && !self.settings.dictation_only
+                    {
                         if self.action_pill.open && self.action_pill.reply_draft.is_none() {
-                            self.action_pill.close();
-                            self.core.set_quick_menu_target(false, None);
+                            self.close_action_pill();
                         } else {
                             self.action_pill.open_for_target(target);
                             self.core.set_quick_menu_target(true, target);
                         }
+                    } else {
+                        self.close_action_pill();
                     }
                 }
                 #[cfg(windows)]
@@ -17123,11 +17127,14 @@ impl DraftrApp {
             }
             return;
         }
+        if self.action_pill.open
+            && (self.snap.phase != Phase::Idle || recovery || self.settings.dictation_only)
+        {
+            self.close_action_pill();
+        }
         if !self.preview() && self.action_pill.open && self.snap.phase == Phase::Idle && !recovery {
             if esc_edge {
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
+                self.close_action_pill();
                 self.lantern.clear();
                 return;
             }
@@ -17315,15 +17322,19 @@ impl DraftrApp {
         }
     }
 
+    fn close_action_pill(&mut self) {
+        self.action_pill.close();
+        #[cfg(windows)]
+        self.core.set_quick_menu_target(false, None);
+    }
+
     fn handle_action_pill_action(&mut self, action: lantern::ActionPillAction) {
         use lantern::ActionPillAction;
         match action {
             ActionPillAction::None => {}
             ActionPillAction::StartVoice => {
                 let target = self.action_pill.target;
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
+                self.close_action_pill();
                 self.core.send(Cmd::StartCommand {
                     target,
                     selected_text: None,
@@ -17333,9 +17344,7 @@ impl DraftrApp {
             }
             ActionPillAction::Preset { label, instruction, review_only } => {
                 let target = self.action_pill.target;
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
+                self.close_action_pill();
                 self.core.send(Cmd::RunPresetCommand {
                     target,
                     label: label.to_owned(),
@@ -17345,25 +17354,19 @@ impl DraftrApp {
             }
             ActionPillAction::AskScreen => {
                 let target = self.action_pill.target;
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
+                self.close_action_pill();
                 self.core.send(Cmd::StartAssistant { target, hands_free: true });
             }
             ActionPillAction::FlipPage(pg) => {
                 self.action_pill.page = pg;
             }
             ActionPillAction::OpenPage(page) => {
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
+                self.close_action_pill();
                 winput::show_window(self.hwnd);
                 self.switch_page(page);
             }
             ActionPillAction::SendToLab => {
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
+                self.close_action_pill();
                 winput::show_window(self.hwnd);
                 self.switch_page(Page::Lab);
             }
@@ -17375,34 +17378,37 @@ impl DraftrApp {
             }
             ActionPillAction::CopyReplyDraft => {
                 if let Some(draft) = self.action_pill.reply_draft.clone() {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(draft);
+                    let copied = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(draft));
+                    match copied {
+                        Ok(()) => {
+                            self.toast("Reply draft copied");
+                            self.close_action_pill();
+                        }
+                        Err(_) => {
+                            self.toast("Could not copy draft — clipboard busy");
+                            self.action_pill.feedback = Some((
+                                "Clipboard busy — try Copy again".to_owned(),
+                                Instant::now(),
+                            ));
+                        }
                     }
-                    self.toast("Reply draft copied");
+                } else {
+                    self.close_action_pill();
                 }
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
             }
             ActionPillAction::InsertReplyDraft => {
                 if let Some(draft) = self.action_pill.reply_draft.clone() {
-                    let target = self.action_pill.target;
+                    // Because Action Pill uses WS_EX_NOACTIVATE, capture the CURRENT foreground
+                    // window/compose control at click time so opening a Reply box works seamlessly.
+                    let target = winput::capture_target()
+                        .filter(|t| !t.is_ours())
+                        .or(self.action_pill.target);
                     self.core.send(Cmd::Deliver { text: draft, target });
                 }
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
+                self.close_action_pill();
             }
-            ActionPillAction::CloseReplyReview => {
-                self.action_pill.reply_draft = None;
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
-            }
-            ActionPillAction::Dismiss => {
-                self.action_pill.close();
-                #[cfg(windows)]
-                self.core.set_quick_menu_target(false, None);
+            ActionPillAction::CloseReplyReview | ActionPillAction::Dismiss => {
+                self.close_action_pill();
             }
         }
     }
@@ -17650,7 +17656,6 @@ impl eframe::App for DraftrApp {
         let _ak_focus_guard = ui::AccessKitFocusGuard::new(ctx);
         if self.lantern_preview.is_some() {
             self.render_lantern_preview(ctx);
-            self.screenshot_step(ctx);
             return;
         }
         if self.demo_lantern {

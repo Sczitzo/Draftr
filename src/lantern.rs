@@ -2124,15 +2124,29 @@ fn protected_window_with_avoidance(
 fn delete_taskbar_tab_best_effort(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows::Win32::Foundation::HWND as WinHwnd;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if let Ok(list) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
-            if list.HrInit().is_ok() {
-                let _ = list.DeleteTab(WinHwnd(hwnd));
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com_guard = ComGuard(hr.is_ok());
+        // Drop `ITaskbarList` strictly before `ComGuard` runs `CoUninitialize`.
+        {
+            if let Ok(list) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
+                if list.HrInit().is_ok() {
+                    let _ = list.DeleteTab(WinHwnd(hwnd));
+                }
             }
         }
     }

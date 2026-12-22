@@ -1005,7 +1005,7 @@ fn render_home_utility_rail(
         LocalAiStripState::LoadedGpu { .. } | LocalAiStripState::LoadedCpu { .. } => true,
         LocalAiStripState::OllamaOfflineInstalled { .. } => !cloud_ready,
         LocalAiStripState::NotInstalled { .. } => {
-            (view.settings.cleanup || view.settings.clean_hotkey.is_some()) && !cloud_ready
+            view.settings.cleanup && !cloud_ready
         }
         LocalAiStripState::ReadyIdle { .. } | LocalAiStripState::OllamaReady { .. } => false,
     };
@@ -2148,31 +2148,7 @@ pub(crate) fn hero_ready_status(
     p: &Palette,
     view: &UiView<'_>,
 ) -> (&'static str, Color32, bool, Option<&'static str>) {
-    let has_clean_hotkey = view
-        .settings
-        .clean_hotkey
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
     if !view.settings.cleanup {
-        if has_clean_hotkey {
-            return match local_ai_strip_state(view) {
-                LocalAiStripState::LoadedGpu { .. }
-                | LocalAiStripState::LoadedCpu { .. }
-                | LocalAiStripState::ReadyIdle { .. }
-                | LocalAiStripState::OllamaReady { .. } => (
-                    "ready, speech + AI",
-                    p.green,
-                    false,
-                    Some("Dictate & Paste skips AI cleanup; Dictate, Clean & Paste runs local AI cleanup."),
-                ),
-                _ => (
-                    "ready, local speech",
-                    p.green,
-                    false,
-                    Some("Dictate, Clean & Paste needs a local AI model — set one up in Settings -> Voice & AI."),
-                ),
-            };
-        }
         return ("ready, local speech", p.green, false, None);
     }
     let (anthropic_ok, openai_ok, gemini_ok) = view.api_keys_present;

@@ -25,7 +25,6 @@ pub struct ActionPillState {
     pub target: Option<crate::winput::Target>,
     pub target_label: String,
     pub reply_draft: Option<String>,
-    pub loading_label: Option<String>,
     pub speaking_demo: bool,
     pub feedback: Option<(String, Instant)>,
 }
@@ -40,7 +39,6 @@ impl ActionPillState {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Active app".to_owned());
         self.reply_draft = None;
-        self.loading_label = None;
         self.speaking_demo = false;
     }
 
@@ -54,7 +52,6 @@ impl ActionPillState {
                 .unwrap_or_else(|| "Active app".to_owned());
         }
         self.reply_draft = Some(draft);
-        self.loading_label = None;
         self.speaking_demo = false;
     }
 
@@ -62,7 +59,6 @@ impl ActionPillState {
         self.open = false;
         self.page = 0;
         self.reply_draft = None;
-        self.loading_label = None;
         self.speaking_demo = false;
     }
 }
@@ -392,12 +388,14 @@ pub fn draw_action_pill_in_ui(
             Stroke::new(1.0_f32, colors.chip_border),
             StrokeKind::Inside,
         );
-        let preview_text: String = if draft.chars().count() > 54 {
-            format!("{}…", draft.chars().take(53).collect::<String>())
+        let collapsed: String = draft.split_whitespace().collect::<Vec<_>>().join(" ");
+        let preview_text: String = if collapsed.chars().count() > 54 {
+            format!("{}…", collapsed.chars().take(53).collect::<String>())
         } else {
-            draft.to_owned()
+            collapsed
         };
-        painter.text(
+        let draft_clip = painter.with_clip_rect(draft_rect.shrink2(vec2(6.0, 2.0)));
+        draft_clip.text(
             pos2(draft_rect.left() + 8.0, draft_rect.center().y),
             Align2::LEFT_CENTER,
             preview_text,
@@ -478,13 +476,15 @@ pub fn draw_action_pill_in_ui(
     );
     painter.rect_filled(badge_rect, CornerRadius::same(5), colors.badge_bg);
     painter.rect_stroke(badge_rect, CornerRadius::same(5), Stroke::new(1.0_f32, colors.border), StrokeKind::Inside);
-    painter.text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        target_text,
-        FontId::proportional(11.0),
-        colors.badge_fg,
-    );
+    painter
+        .with_clip_rect(badge_rect.shrink2(vec2(4.0, 1.0)))
+        .text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            target_text,
+            FontId::proportional(11.0),
+            colors.badge_fg,
+        );
 
     let voice_rect = Rect::from_min_max(row1.min, pos2(badge_rect.left() - 8.0, row1.bottom()));
     let voice_resp = ui.interact(voice_rect, ui.id().with("ap_voice"), Sense::click());
@@ -517,21 +517,6 @@ pub fn draw_action_pill_in_ui(
             pos2(text_x, sub_y),
             Align2::LEFT_CENTER,
             "Focus kept · Release to run",
-            FontId::proportional(11.5),
-            colors.muted,
-        );
-    } else if let Some(loading) = state.loading_label.as_deref() {
-        painter.text(
-            pos2(text_x, top_y),
-            Align2::LEFT_CENTER,
-            format!("{loading}…"),
-            FontId::proportional(12.5),
-            colors.accent_text_on_surface,
-        );
-        painter.text(
-            pos2(text_x, sub_y),
-            Align2::LEFT_CENTER,
-            "Zero focus steal · Esc cancels",
             FontId::proportional(11.5),
             colors.muted,
         );

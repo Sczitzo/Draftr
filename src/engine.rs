@@ -2011,6 +2011,9 @@ impl Core {
 
     #[cfg(windows)]
     pub fn request_quick_menu(&self, target: Option<Target>) {
+        if self.settings().dictation_only {
+            return;
+        }
         self.emit(UiEvent::QuickMenu(target));
     }
 
@@ -2089,6 +2092,10 @@ impl Core {
             sh.started = None;
         }
         drop(sh);
+        #[cfg(windows)]
+        if p == Phase::Recording && self.is_quick_menu_open() {
+            self.close_quick_menu();
+        }
         self.repaint();
     }
 
@@ -5000,7 +5007,15 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
                 core.stop_tts();
                 let s = core.settings();
-                let clip_seq = crate::winput::clipboard_sequence();
+                if s.registered_hotkey
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("ctrl+c"))
+                {
+                    core.set_status("Quick actions are paused while Ctrl+C is assigned as your dictation hotkey.");
+                    core.set_outcome("Ctrl+C conflict", 2.5);
+                    core.cue(Cue::Error);
+                    continue;
+                }
                 let plan = match prepare_command_start(target, None, true, |hwnd, wait| {
                     capture_command_selection(hwnd, wait, s.restore_clipboard)
                 }) {
@@ -5012,6 +5027,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         continue;
                     }
                 };
+                // Capture clipboard sequence AFTER Ctrl+C selection copy + restore completes so
+                // manual-paste fallback matches the post-capture sequence number.
+                let clip_seq = crate::winput::clipboard_sequence();
                 let selected = plan.selected_text.unwrap_or_default();
                 if let Err(err) = crate::command_mode::validate_command_inputs(&selected, &instruction) {
                     core.set_status(err.message().to_owned());
@@ -5088,8 +5106,13 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             return;
                         }
                         if review_only {
+                            {
+                                let mut sh = worker_core.shared.lock().unwrap();
+                                sh.outcome = None;
+                                sh.live_text.clear();
+                                sh.live_note.clear();
+                            }
                             worker_core.set_status("Reply draft ready — review in Lantern.");
-                            worker_core.set_outcome("Draft ready", 2.0);
                             worker_core.cue(Cue::Copied);
                             #[cfg(windows)]
                             worker_core.emit(UiEvent::QuickMenuReplyReady {

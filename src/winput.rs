@@ -2237,7 +2237,10 @@ mod imp {
                             let completed = timing.reconcile(&mut smart, session, unsafe { GetTickCount() });
                             FINISH_TIMING.set(timing);
                             let mut shortcut = false;
-                            if keyboard && (!completed || plain_trigger_down) {
+                            if keyboard
+                                && !crate::command_mode::is_injecting_copy()
+                                && (!completed || plain_trigger_down)
+                            {
                                 let keys = other_keys(plain_cfg.hot);
                                 if plain_edge {
                                     smart_before = keys;
@@ -2264,7 +2267,14 @@ mod imp {
                                     if let Session::Idle(previous) = session {
                                         pending_smart = hands_free.then_some(previous + 1);
                                     }
-                                    if !core.settings.lock().unwrap().dictation_only {
+                                    let (dict_only, ctrl_c_bound) = {
+                                        let s = core.settings.lock().unwrap();
+                                        (
+                                            s.dictation_only,
+                                            super::is_ctrl_c_hotkey(s.registered_hotkey.as_deref()),
+                                        )
+                                    };
+                                    if !dict_only && !ctrl_c_bound {
                                         if let Some(saved_target) = core.take_quick_menu_voice_target() {
                                             core.emit(crate::engine::UiEvent::QuickMenuDismiss);
                                             core.send(Cmd::StartCommand {
@@ -2275,6 +2285,8 @@ mod imp {
                                             });
                                             continue;
                                         }
+                                    } else if core.is_quick_menu_open() {
+                                        core.close_quick_menu();
                                     }
                                     core.send(Cmd::StartSmart { target: Some(target), hands_free });
                                 }

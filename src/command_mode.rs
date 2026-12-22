@@ -273,12 +273,15 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
 pub fn is_terminal_sigint_window_class(class_name: &str) -> bool {
     let trimmed = class_name.trim();
     [
+        "CASCADIA_HOSTING_WINDOW_CLASS",
         "CascadiaWindow",
         "ConsoleWindowClass",
         "mintty",
         "VirtualConsoleClass",
         "org.wezfurlong.wezterm",
         "PuTTY",
+        "Alacritty",
+        "Ghostty",
     ]
     .iter()
     .any(|cls| trimmed.eq_ignore_ascii_case(cls))
@@ -425,7 +428,7 @@ mod win_copy {
         if crate::winput::is_hwnd_uipi_blocked(expected_fg as isize) {
             return Err(super::CopySelectionError::ElevatedTarget);
         }
-        let mut class_buf = [0u16; 64];
+        let mut class_buf = [0u16; 256];
         let class_len = unsafe {
             GetClassNameW(expected_fg, class_buf.as_mut_ptr(), class_buf.len() as i32)
         };
@@ -816,6 +819,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn terminal_sigint_guard_matches_windows_terminal_and_common_consoles() {
+        for cls in [
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "CascadiaWindow",
+            "ConsoleWindowClass",
+            "mintty",
+            "VirtualConsoleClass",
+            "org.wezfurlong.wezterm",
+            "PuTTY",
+            "Alacritty",
+            "Ghostty",
+        ] {
+            assert!(is_terminal_sigint_window_class(cls), "expected terminal class: {cls}");
+        }
+        assert!(!is_terminal_sigint_window_class("Chrome_WidgetWin_1"));
+        assert!(!is_terminal_sigint_window_class("Notepad"));
     }
 
     #[test]

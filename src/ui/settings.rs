@@ -3024,10 +3024,11 @@ pub(crate) fn single_key_gestures_and_pill_preview_for_hotkey(
         );
         let cy = rect.center().y;
         let pill_font = if compact { 10.0 } else { 11.5 };
+        let clipped = painter.with_clip_rect(rect.shrink2(vec2(6.0, 1.0)));
         match pill_state {
             0 => {
-                painter.circle_filled(pos2(rect.left() + 11.0, cy), 3.0, p.accent);
-                painter.text(
+                clipped.circle_filled(pos2(rect.left() + 11.0, cy), 3.0, p.accent);
+                clipped.text(
                     pos2(rect.left() + 20.0, cy),
                     Align2::LEFT_CENTER,
                     format!("Ready · {hk}"),
@@ -3039,12 +3040,12 @@ pub(crate) fn single_key_gestures_and_pill_preview_for_hotkey(
                 let bars = [4.0_f32, 7.5, 11.0, 7.5, 4.0];
                 for (i, h) in bars.iter().enumerate() {
                     let bx = rect.left() + 10.0 + i as f32 * 3.5;
-                    painter.line_segment(
+                    clipped.line_segment(
                         [pos2(bx, cy - h * 0.5), pos2(bx, cy + h * 0.5)],
                         Stroke::new(1.6_f32, if i == 2 { pill_fg } else { p.accent }),
                     );
                 }
-                painter.text(
+                clipped.text(
                     pos2(rect.left() + 31.0, cy),
                     Align2::LEFT_CENTER,
                     if compact { "0:04 Listening" } else { "0:04  Listening (focus kept)" },
@@ -3053,8 +3054,8 @@ pub(crate) fn single_key_gestures_and_pill_preview_for_hotkey(
                 );
             }
             2 => {
-                painter.circle_filled(pos2(rect.left() + 11.0, cy), 3.0, p.accent);
-                painter.text(
+                clipped.circle_filled(pos2(rect.left() + 11.0, cy), 3.0, p.accent);
+                clipped.text(
                     pos2(rect.left() + 20.0, cy),
                     Align2::LEFT_CENTER,
                     if compact { "Polish · Reply · Ask" } else { "Polish · Concise · Reply · Ask · More" },
@@ -3064,9 +3065,9 @@ pub(crate) fn single_key_gestures_and_pill_preview_for_hotkey(
             }
             _ => {
                 let cx = rect.left() + 11.0;
-                painter.line_segment([pos2(cx - 3.2, cy), pos2(cx - 0.6, cy + 2.8)], Stroke::new(1.6_f32, p.accent));
-                painter.line_segment([pos2(cx - 0.6, cy + 2.8), pos2(cx + 4.2, cy - 3.0)], Stroke::new(1.6_f32, p.accent));
-                painter.text(
+                clipped.line_segment([pos2(cx - 3.2, cy), pos2(cx - 0.6, cy + 2.8)], Stroke::new(1.6_f32, p.accent));
+                clipped.line_segment([pos2(cx - 0.6, cy + 2.8), pos2(cx + 4.2, cy - 3.0)], Stroke::new(1.6_f32, p.accent));
+                clipped.text(
                     pos2(rect.left() + 21.0, cy),
                     Align2::LEFT_CENTER,
                     if compact { "Inserted" } else { "Inserted into active app" },
@@ -3180,9 +3181,6 @@ pub(crate) fn render_advanced_direct_shortcuts(
         .ctx()
         .data(|d| d.get_temp::<bool>(open_id))
         .unwrap_or(has_any_direct);
-    if has_any_direct && !ui.ctx().data(|d| d.get_temp::<bool>(open_id)).is_some() {
-        is_open = true;
-    }
 
     if widgets::disclosure_btn(
         ui,
@@ -9399,13 +9397,6 @@ pub(crate) fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiVi
         } else {
             view.hotkey_display
         };
-        let clean_key = view
-            .settings
-            .clean_hotkey
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(winput::hotkey_label);
         let cmd_key = view
             .settings
             .command_hotkey
@@ -9415,7 +9406,7 @@ pub(crate) fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiVi
             .assistant_hotkey
             .map_or("Off", Hotkey::label);
 
-        let mut rows: Vec<(String, &'static str)> = if view.settings.dictation_only {
+        let rows: Vec<(String, &'static str)> = if view.settings.dictation_only {
             vec![
                 (dictation_key.to_owned(), "Start or finish dictation"),
                 ("Esc".to_owned(), "Cancel active recording"),
@@ -9425,10 +9416,10 @@ pub(crate) fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiVi
             ]
         } else {
             vec![
-                (dictation_key.to_owned(), "Start or finish dictation"),
-                (cmd_key.to_owned(), "Command Mode (edit highlighted text)"),
-                (asst_key.to_owned(), "Screen Assistant (capture & ask once)"),
-                ("Esc".to_owned(), "Cancel active recording"),
+                (dictation_key.to_owned(), "Start, finish, or 3x Lantern Action Pill"),
+                (cmd_key.to_owned(), "Command Mode (optional direct shortcut)"),
+                (asst_key.to_owned(), "Screen Assistant (optional direct shortcut)"),
+                ("Esc".to_owned(), "Cancel active recording or dismiss pill"),
                 ("Ctrl+1 to Ctrl+5".to_owned(), "Dictate, Prompt Lab, Meetings, Scratchpad, My Tasks"),
                 ("Ctrl+6 / Ctrl+7".to_owned(), "Insights / Rewrite text"),
                 ("Ctrl+8 / Ctrl+9".to_owned(), "Dictionary & Snippets / Writing preferences"),
@@ -9438,9 +9429,6 @@ pub(crate) fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiVi
                 ("Ctrl+Shift+Enter".to_owned(), "Paste active Prompt Lab draft"),
             ]
         };
-        if let Some(clean_lbl) = clean_key {
-            rows.insert(1, (clean_lbl, "Dictate, Clean & Paste (local AI)"));
-        }
 
         for (idx, (key_lbl, desc)) in rows.iter().enumerate() {
             if idx > 0 {
@@ -9467,12 +9455,11 @@ pub(crate) fn render_codex_live_setup(
 
     let status = crate::live_editor::setup_status();
     ui.add_space(12.0);
-    let configured = [
-        view.settings.registered_hotkey.as_deref(),
-        view.settings.clean_hotkey.as_deref(),
-    ].into_iter().flatten().any(|key| {
-        crate::winput::registered_keyboard_shortcut(key).is_some()
-    });
+    let configured = view
+        .settings
+        .registered_hotkey
+        .as_deref()
+        .is_some_and(|key| crate::winput::registered_keyboard_shortcut(key).is_some());
     let idle = view.snap.phase == crate::engine::Phase::Idle && view.stacked_in_flight == 0;
     let setup = ui.scope(|ui| widgets::frame_titled(ui, p, "Live dictation in text fields", None, false, |ui| {
         match status {
