@@ -331,6 +331,9 @@ impl DraftrApp {
                     lantern::ActionPillAction::OpenPage(pg) => {
                         preview.feedback = format!("0 ms: Would open Draftr -> {pg:?}.");
                     }
+                    lantern::ActionPillAction::OpenSnippetLauncher => {
+                        preview.feedback = "0 ms: Would open floating Quick Snippet Launcher.".into();
+                    }
                     lantern::ActionPillAction::SendToLab => {
                         preview.feedback = "0 ms: Would open Prompt Lab.".into();
                     }

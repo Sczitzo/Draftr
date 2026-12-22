@@ -471,6 +471,13 @@ impl Target {
         self.window
     }
 
+    pub fn same_window_owner(self, other: Self) -> bool {
+        self.window != 0
+            && self.window == other.window
+            && self.pid == other.pid
+            && self.thread == other.thread
+    }
+
     pub fn is_ours(self) -> bool {
         self.pid == std::process::id()
     }
@@ -3308,6 +3315,110 @@ mod imp {
         let affinity = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
         unsafe { SetWindowDisplayAffinity(hwnd as HWND, affinity) != 0 }
     }
+
+    /// Returns `true` when `target` still refers to a live, visible, non-minimized external
+    /// top-level window owned by the original `(thread, pid)` (guarding against recycled HWNDs).
+    pub fn target_window_live_and_visible(target: Target) -> bool {
+        if target.is_ours() || target.window == 0 {
+            return false;
+        }
+        #[cfg(test)]
+        if target == Target::fixture() {
+            return true;
+        }
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        };
+        unsafe {
+            let h = target.window as HWND;
+            if IsWindow(h) == 0 || IsIconic(h) != 0 || IsWindowVisible(h) == 0 {
+                return false;
+            }
+            let mut pid = 0u32;
+            let tid = GetWindowThreadProcessId(h, &mut pid);
+            tid != 0 && tid == target.thread && pid == target.pid
+        }
+    }
+
+    /// Restores foreground focus to an external target window only when it is still live,
+    /// visible, non-minimized, and owned by the original `(thread, pid)`.
+    pub fn restore_target_focus(target: Target) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+        if !target_window_live_and_visible(target) {
+            return false;
+        }
+        unsafe { SetForegroundWindow(target.window as HWND) != 0 }
+    }
+
+    /// Configures a focusable top-level Draftr popup window (e.g. Quick Snippet Launcher):
+    /// keeps it off the taskbar (`WS_EX_TOOLWINDOW`), ensures `WS_EX_NOACTIVATE` is clear so
+    /// keyboard search works, applies Win11 native rounded corners (`DWMWCP_ROUND`), and syncs
+    /// screen-capture exclusion.
+    pub fn configure_focusable_popup_window(title: &str, exclude_from_capture: bool) -> Option<isize> {
+        use windows_sys::Win32::{
+            Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE},
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{
+                FindWindowW, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW,
+                GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            },
+        };
+        let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+            let mut owner = 0u32;
+            if hwnd.is_null()
+                || GetWindowThreadProcessId(hwnd, &mut owner) != GetCurrentThreadId()
+                || owner != std::process::id()
+            {
+                return None;
+            }
+            let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let desired = (old | (WS_EX_TOOLWINDOW as isize))
+                & !((WS_EX_APPWINDOW | WS_EX_NOACTIVATE) as isize);
+            if desired != old {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+            }
+            let round: u32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &round as *const u32 as *const std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = set_window_exclude_from_capture(hwnd as isize, exclude_from_capture);
+            Some(hwnd as isize)
+        }
+    }
+
+    pub fn activate_popup_window(hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SetForegroundWindow, ShowWindow, SW_SHOW,
+        };
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            if IsWindow(h) != 0 {
+                ShowWindow(h, SW_SHOW);
+                SetForegroundWindow(h);
+            }
+        }
+    }
+
+    pub fn hide_popup_window(hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, ShowWindow, SW_HIDE};
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            if IsWindow(h) != 0 {
+                ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -3455,6 +3566,22 @@ mod imp {
     pub fn set_window_exclude_from_capture(_hwnd: isize, _exclude: bool) -> bool {
         false
     }
+    #[allow(dead_code)]
+    pub fn target_window_live_and_visible(target: Target) -> bool {
+        !target.is_ours() && target.window != 0
+    }
+    #[allow(dead_code)]
+    pub fn restore_target_focus(_target: Target) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    pub fn configure_focusable_popup_window(_title: &str, _exclude_from_capture: bool) -> Option<isize> {
+        None
+    }
+    #[allow(dead_code)]
+    pub fn activate_popup_window(_hwnd: isize) {}
+    #[allow(dead_code)]
+    pub fn hide_popup_window(_hwnd: isize) {}
     pub(crate) fn show_quit_error(_hwnd: isize) {}
     #[allow(dead_code)]
     pub fn paste_rich_html_and_restore(
@@ -3610,6 +3737,22 @@ mod imp {
     pub fn set_window_exclude_from_capture(_hwnd: isize, _exclude: bool) -> bool {
         false
     }
+    #[allow(dead_code)]
+    pub fn target_window_live_and_visible(target: Target) -> bool {
+        !target.is_ours() && target.window != 0
+    }
+    #[allow(dead_code)]
+    pub fn restore_target_focus(_target: Target) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    pub fn configure_focusable_popup_window(_title: &str, _exclude_from_capture: bool) -> Option<isize> {
+        None
+    }
+    #[allow(dead_code)]
+    pub fn activate_popup_window(_hwnd: isize) {}
+    #[allow(dead_code)]
+    pub fn hide_popup_window(_hwnd: isize) {}
     pub(crate) fn show_quit_error(_hwnd: isize) {}
     #[allow(dead_code)]
     pub fn paste_rich_html_and_restore(

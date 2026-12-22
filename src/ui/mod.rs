@@ -524,6 +524,10 @@ pub enum DictionaryUndoRecord {
         snippet: crate::snippets::Snippet,
     },
     DismissedSuggestion(crate::dictionary::AutoLearnSuggestion),
+    DismissedPhraseSuggestion {
+        fingerprint: String,
+        label: String,
+    },
 }
 
 #[allow(dead_code)]
@@ -538,6 +542,10 @@ pub struct DictionaryUiState {
     pub right_input: String,
     pub case_sensitive: bool,
     pub only_starred: bool,
+    pub dict_composer_open: bool,
+    pub show_all_suggestions: bool,
+    pub cached_phrase_key: (usize, u64, usize, usize, usize),
+    pub cached_phrase_suggestions: Vec<crate::snippets::LocalPhraseSuggestion>,
     pub error: Option<String>,
     pub editing_entry_id: Option<u64>,
     pub edit_wrong_input: String,
@@ -1647,6 +1655,15 @@ pub enum UiAction {
         index: usize,
         enabled: bool,
     },
+    AcceptLocalPhraseSuggestion {
+        trigger: String,
+        expansion: String,
+    },
+    DismissLocalPhraseSuggestion {
+        fingerprint: String,
+        preview: String,
+    },
+    OpenSnippetLauncher,
 
     // Style & Writing Samples
     OpenStyleCategory(StyleCategory),

@@ -140,6 +140,7 @@ pub enum Cmd {
     ResummarizeMeeting { id: u64, reply: mpsc::SyncSender<Result<(), String>> },
     CancelMeeting,
     Deliver { text: String, target: Option<Target> },
+    DeliverSnippet { snippet: crate::snippets::Snippet, target: Option<Target> },
     ReloadEngine,
     SetSpeechLanguage(String),
     RefreshModels,
@@ -6342,6 +6343,181 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
                 core.set_phase(Phase::Idle);
                 core.draft_delivery_pending.store(false, Ordering::Release);
+            }
+            Cmd::DeliverSnippet { snippet, target } => {
+                if core.phase() != Phase::Idle {
+                    continue;
+                }
+                core.set_phase(Phase::Working);
+                let clipboard = if !core.preview
+                    && crate::snippets::template_uses_clipboard(&snippet.expansion)
+                {
+                    crate::winput::read_clipboard_text_safely()
+                } else {
+                    None
+                };
+                let snippet_ctx = crate::snippets::SnippetContext {
+                    clipboard,
+                    app_name: target.and_then(Target::app_name),
+                    now_local: None,
+                };
+                let (plain_text, rich_html) =
+                    crate::snippets::expand_single_snippet(&snippet, &snippet_ctx);
+                if plain_text.is_empty() {
+                    core.set_phase(Phase::Idle);
+                    continue;
+                }
+                let settings = core.settings();
+                let allow_ctrl_v = allow_ctrl_v_for_settings(&settings);
+                enum SnippetDisposition {
+                    Pasted,
+                    CopyFallback(String),
+                    KeepClipboardRetain(String),
+                    UncertainRetain(String),
+                }
+
+                let disposition = if let Some(expected) = target.filter(|t| !t.is_ours()) {
+                    // Allow Windows to finish hiding the Quick Snippet Launcher and returning focus.
+                    std::thread::sleep(Duration::from_millis(60));
+                    let wait_until = Instant::now() + Duration::from_millis(480);
+                    while Instant::now() < wait_until {
+                        if let Some(cur) = crate::winput::capture_target() {
+                            if cur == expected || (!cur.is_ours() && cur.same_window_owner(expected)) {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    let effective_target = crate::winput::capture_target()
+                        .filter(|cur| !cur.is_ours() && cur.same_window_owner(expected))
+                        .or(Some(expected));
+                    let res = if let Some(html) =
+                        rich_html.as_deref().filter(|h| allow_ctrl_v && !h.trim().is_empty())
+                    {
+                        crate::winput::paste_rich_html_and_restore(
+                            &plain_text,
+                            html,
+                            effective_target,
+                            allow_ctrl_v,
+                            settings.restore_clipboard,
+                        )
+                    } else {
+                        crate::winput::deliver_draft(
+                            &plain_text,
+                            effective_target,
+                            allow_ctrl_v,
+                            settings.restore_clipboard,
+                        )
+                    };
+                    match res {
+                        Ok(_) => SnippetDisposition::Pasted,
+                        Err(crate::winput::DeliveryError::NotSent(reason)) => {
+                            SnippetDisposition::CopyFallback(reason)
+                        }
+                        Err(crate::winput::DeliveryError::NotSentKeepClipboard(reason)) => {
+                            SnippetDisposition::KeepClipboardRetain(reason)
+                        }
+                        Err(crate::winput::DeliveryError::Uncertain(reason)) => {
+                            SnippetDisposition::UncertainRetain(reason)
+                        }
+                    }
+                } else {
+                    SnippetDisposition::CopyFallback(
+                        "No external app target — copied to clipboard.".to_owned(),
+                    )
+                };
+
+                match disposition {
+                    SnippetDisposition::Pasted => {
+                        core.set_status("Snippet pasted.");
+                    }
+                    SnippetDisposition::CopyFallback(fallback_reason) => {
+                        if !core.preview && !crate::winput::clipboard_recovery_pending() {
+                            let copied = arboard::Clipboard::new()
+                                .and_then(|mut cb| cb.set_text(plain_text.clone()));
+                            match copied {
+                                Ok(()) => {
+                                    core.set_outcome(
+                                        if cfg!(target_os = "macos") {
+                                            "Copied · Press \u{2318}V"
+                                        } else {
+                                            "Copied · Press Ctrl+V"
+                                        },
+                                        4.0,
+                                    );
+                                    core.set_status("Snippet copied — press Ctrl+V.");
+                                }
+                                Err(_) => {
+                                    core.emit(UiEvent::Retained {
+                                        text: plain_text,
+                                        reason: format!("Clipboard busy · {fallback_reason}"),
+                                        kind: RetainedKind::Draft,
+                                    });
+                                    core.set_status("Open Draftr to copy the snippet.");
+                                    core.cue(Cue::DeliveryMissed);
+                                }
+                            }
+                        } else {
+                            core.emit(UiEvent::Retained {
+                                text: plain_text,
+                                reason: fallback_reason,
+                                kind: RetainedKind::Draft,
+                            });
+                            core.set_status("Open Draftr to copy the snippet.");
+                            core.cue(Cue::DeliveryMissed);
+                        }
+                    }
+                    SnippetDisposition::KeepClipboardRetain(reason) => {
+                        core.emit(UiEvent::Retained {
+                            text: plain_text,
+                            reason: format!("Not sent · {reason}"),
+                            kind: RetainedKind::MissedDelivery,
+                        });
+                        core.set_outcome("Open Draftr to recover text", 15.0);
+                        core.set_status("Open Draftr to recover the snippet.");
+                        core.cue(Cue::DeliveryMissed);
+                    }
+                    SnippetDisposition::UncertainRetain(reason) => {
+                        core.emit(UiEvent::Retained {
+                            text: plain_text,
+                            reason: format!("Check original app first · {reason}"),
+                            kind: RetainedKind::MissedDelivery,
+                        });
+                        core.set_outcome("Check the original app first", 15.0);
+                        core.set_status("Check the original app first.");
+                        core.cue(Cue::DeliveryMissed);
+                    }
+                }
+
+                if !core.preview && !core.settings_read_only.load(Ordering::Acquire) {
+                    let s_path = storage::data_dir().join("settings.json");
+                    if let Ok(_write_lock) = crate::storage::DataWriteLock::acquire() {
+                        if let Ok(mut disk_settings) = storage::load_settings_from_strict(&s_path) {
+                            if let Some(sn) = disk_settings
+                                .snippets
+                                .iter_mut()
+                                .find(|sn| crate::snippets::triggers_equal(&sn.trigger, &snippet.trigger))
+                            {
+                                sn.use_count = sn.use_count.saturating_add(1);
+                                if let Ok(bytes) = serde_json::to_vec_pretty(&disk_settings) {
+                                    let _ = storage::atomic_write(&s_path, &bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut s = core.settings.lock().unwrap();
+                    if let Some(sn) = s
+                        .snippets
+                        .iter_mut()
+                        .find(|sn| crate::snippets::triggers_equal(&sn.trigger, &snippet.trigger))
+                    {
+                        sn.use_count = sn.use_count.saturating_add(1);
+                    }
+                }
+                core.emit(UiEvent::SnippetsUsed(vec![snippet.trigger]));
+                core.set_phase(Phase::Idle);
             }
             Cmd::ReloadEngine => {
                 let Some(claim) = core.begin_engine_reload() else {

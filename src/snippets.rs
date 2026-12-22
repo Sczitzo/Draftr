@@ -9,6 +9,9 @@ pub const MAX_SNIPPET_LEN: usize = 4000;
 pub const MAX_SNIPPET_CATEGORY_LEN: usize = 64;
 /// Maximum number of saved voice snippets allowed in `Settings.snippets`.
 pub const MAX_SNIPPETS: usize = 200;
+/// Maximum number of dismissed local phrase-suggestion fingerprints saved in `Settings`.
+#[allow(dead_code)]
+pub const MAX_DISMISSED_PHRASE_SUGGESTIONS: usize = 200;
 /// Maximum byte length of expanded plain text / HTML input before skipping `CF_HTML` generation.
 pub const MAX_HTML_INPUT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -1450,6 +1453,242 @@ pub fn expand_with_stats(
     }
 }
 
+/// Expands a single selected snippet directly (used by the Quick Snippet Launcher),
+/// preserving the exact dynamic variable expansion and segment-by-segment HTML escaping
+/// semantics used by spoken snippet expansion.
+#[allow(dead_code)]
+pub fn expand_single_snippet(snippet: &Snippet, ctx: &SnippetContext) -> (String, Option<String>) {
+    let plain = expand_template(&snippet.expansion, ctx);
+    let html = (snippet.format == SnippetFormat::RichHtml
+        && plain.len() <= MAX_HTML_INPUT_BYTES
+        && snippet.expansion.len() <= MAX_HTML_INPUT_BYTES)
+        .then(|| {
+            let mut h = String::with_capacity(plain.len() + 32);
+            render_rich_html_snippet(&snippet.expansion, Some(ctx), &mut h);
+            h
+        });
+    (plain, html)
+}
+
+/// A locally detected recurring spoken phrase suggested as a 0-cloud voice snippet.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPhraseSuggestion {
+    pub fingerprint: String,
+    pub phrase: String,
+    pub suggested_trigger: String,
+    pub count: u32,
+}
+
+fn normalize_phrase_key(phrase: &str) -> String {
+    let collapsed = phrase
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    collapsed
+        .trim_end_matches(['.', '!', '?', '…'])
+        .trim()
+        .to_owned()
+}
+
+/// Computes a deterministic 16-hex-char SHA-256 fingerprint of a normalized phrase so
+/// dismissed local phrase suggestions never persist raw spoken prose in `settings.json`.
+#[allow(dead_code)]
+pub fn phrase_suggestion_fingerprint(phrase: &str) -> String {
+    let key = normalize_phrase_key(phrase);
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let mut out = String::with_capacity(16);
+    for &b in digest.as_ref().iter().take(8) {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn phrase_looks_sensitive(phrase: &str) -> bool {
+    let lower = phrase.to_lowercase();
+    if lower.contains('@')
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("www.")
+    {
+        return true;
+    }
+    let mut total_digits = 0usize;
+    let mut run_digits = 0usize;
+    for c in phrase.chars() {
+        if c.is_ascii_digit() {
+            total_digits += 1;
+            run_digits += 1;
+            if total_digits >= 4 || run_digits >= 3 {
+                return true;
+            }
+        } else {
+            run_digits = 0;
+        }
+    }
+    for kw in ["password", "passcode", "api key", "apikey", "token", "secret", "ssn", "bearer "] {
+        if lower.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+fn derive_non_conflicting_trigger(
+    phrase: &str,
+    snippets: &[Snippet],
+    dict: &crate::dictionary::DictionaryStore,
+) -> Option<String> {
+    const LEADING_FILLERS: &[&str] = &[
+        "hey", "hi", "hello", "so", "well", "okay", "ok", "um", "uh", "please",
+    ];
+    let cleaned_words: Vec<String> = phrase
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let trimmed_start = cleaned_words
+        .iter()
+        .position(|w| !LEADING_FILLERS.contains(&w.as_str()))
+        .unwrap_or(0);
+    let core = &cleaned_words[trimmed_start..];
+    if core.is_empty() {
+        return None;
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    if core.len() >= 3 {
+        candidates.push(core[..3].join(" "));
+    }
+    if core.len() >= 2 {
+        candidates.push(core[..2].join(" "));
+    }
+    if core.len() >= 4 {
+        candidates.push(core[..4].join(" "));
+    }
+    if core.len() >= 2 {
+        candidates.push(format!("quick {} {}", core[0], core[1]));
+    } else {
+        candidates.push(format!("quick {}", core[0]));
+    }
+
+    let conflicts = |cand: &str| {
+        snippets.iter().any(|s| triggers_equal(&s.trigger, cand))
+            || dict.entries.iter().any(|e| {
+                triggers_equal(&e.right, cand)
+                    || (!e.wrong.trim().is_empty() && triggers_equal(&e.wrong, cand))
+            })
+    };
+
+    candidates
+        .into_iter()
+        .find(|cand| !conflicts(cand) && validate_snippet(cand, phrase).is_ok())
+}
+
+/// Scans up to the 250 most recent local dictation entries (`0` cloud calls, `0` telemetry)
+/// to surface up to 2 frequently repeated short phrases (`>= 3×`) as 1-click snippet ideas.
+#[allow(dead_code)]
+pub fn suggest_local_repeated_phrases(
+    history: &[crate::storage::HistoryEntry],
+    snippets: &[Snippet],
+    dict: &crate::dictionary::DictionaryStore,
+    dismissed_fingerprints: &[String],
+) -> Vec<LocalPhraseSuggestion> {
+    use std::collections::HashMap;
+
+    struct Acc {
+        count: u32,
+        last_unix: u64,
+        display: String,
+    }
+
+    let mut counts: HashMap<String, Acc> = HashMap::new();
+    for entry in history
+        .iter()
+        .rev()
+        .filter(|e| !e.is_non_dictation())
+        .take(250)
+    {
+        let raw = entry.cleaned.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let word_count = raw.split_whitespace().count();
+        let char_count = raw.chars().count();
+        if !(3..=18).contains(&word_count) || !(16..=180).contains(&char_count) {
+            continue;
+        }
+        if phrase_looks_sensitive(raw) {
+            continue;
+        }
+        let norm = normalize_phrase_key(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        counts
+            .entry(norm)
+            .and_modify(|a| {
+                a.count = a.count.saturating_add(1);
+                if entry.unix >= a.last_unix {
+                    a.last_unix = entry.unix;
+                    a.display = raw.to_owned();
+                }
+            })
+            .or_insert_with(|| Acc {
+                count: 1,
+                last_unix: entry.unix,
+                display: raw.to_owned(),
+            });
+    }
+
+    let mut candidates: Vec<(u32, u64, LocalPhraseSuggestion)> = Vec::new();
+    for (norm, acc) in counts {
+        if acc.count < 3 {
+            continue;
+        }
+        let fp = phrase_suggestion_fingerprint(&acc.display);
+        if dismissed_fingerprints.iter().any(|d| d == &fp) {
+            continue;
+        }
+        let already_saved = snippets.iter().any(|s| {
+            normalize_phrase_key(&s.expansion) == norm || triggers_equal(&s.trigger, &norm)
+        });
+        if already_saved {
+            continue;
+        }
+        let Some(suggested_trigger) = derive_non_conflicting_trigger(&acc.display, snippets, dict)
+        else {
+            continue;
+        };
+        candidates.push((
+            acc.count,
+            acc.last_unix,
+            LocalPhraseSuggestion {
+                fingerprint: fp,
+                phrase: acc.display,
+                suggested_trigger,
+                count: acc.count,
+            },
+        ));
+    }
+
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.phrase.cmp(&b.2.phrase))
+    });
+    candidates
+        .into_iter()
+        .take(2)
+        .map(|(_, _, s)| s)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2154,5 +2393,135 @@ mod tests {
         );
         assert_eq!(multi.text, "Send action item and Best, Cam.");
         assert_eq!(multi.matched_triggers, vec!["follow-up", "sig"]);
+    }
+
+    #[test]
+    fn local_repeated_phrase_suggestions_filter_pii_dismissed_and_conflicts() {
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use crate::storage::HistoryEntry;
+
+        let mk_entry = |cleaned: &str, unix: u64, kind: &str| HistoryEntry {
+            when: String::new(),
+            unix,
+            raw: cleaned.to_owned(),
+            cleaned: cleaned.to_owned(),
+            seconds: 1.5,
+            processing_secs: 0.2,
+            engine: "parakeet".into(),
+            outcome: "pasted".into(),
+            app_name: "Slack".into(),
+            app_icon: None,
+            kind: kind.to_owned(),
+            fixes: Default::default(),
+        };
+
+        let fp1 = phrase_suggestion_fingerprint("Thanks, looking into this now.");
+        let fp2 = phrase_suggestion_fingerprint("  thanks,   looking into this now! ");
+        assert_eq!(fp1, fp2, "fingerprint must normalize case, spacing, and trailing punct");
+        assert_eq!(fp1.len(), 16, "fingerprint must be 16 lowercase hex chars");
+        assert!(fp1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(!fp1.contains("thanks"));
+
+        let history = vec![
+            // Valid 4x repeated phrase
+            mk_entry("Thanks, looking into this now.", 10, ""),
+            mk_entry("Thanks, looking into this now.", 20, ""),
+            mk_entry("Thanks, looking into this now!", 30, ""),
+            mk_entry("Thanks, looking into this now.", 40, ""),
+            // Valid 3x repeated phrase
+            mk_entry("Sounds good, I will follow up shortly.", 15, ""),
+            mk_entry("Sounds good, I will follow up shortly.", 25, ""),
+            mk_entry("Sounds good, I will follow up shortly.", 35, ""),
+            // Only 2x (below threshold)
+            mk_entry("Let me check on that later.", 11, ""),
+            mk_entry("Let me check on that later.", 21, ""),
+            // Non-dictation entries must be ignored
+            mk_entry("Voice test repeated phrase here.", 12, "voice_test"),
+            mk_entry("Voice test repeated phrase here.", 22, "voice_test"),
+            mk_entry("Voice test repeated phrase here.", 32, "voice_test"),
+            // Privacy filters: email, URL, digits, secret keyword
+            mk_entry("Reach me at cam@example.com today.", 13, ""),
+            mk_entry("Reach me at cam@example.com today.", 23, ""),
+            mk_entry("Reach me at cam@example.com today.", 33, ""),
+            mk_entry("Open https://internal.example.com right now.", 14, ""),
+            mk_entry("Open https://internal.example.com right now.", 24, ""),
+            mk_entry("Open https://internal.example.com right now.", 34, ""),
+            mk_entry("My verification code is 482910 today.", 16, ""),
+            mk_entry("My verification code is 482910 today.", 26, ""),
+            mk_entry("My verification code is 482910 today.", 36, ""),
+            mk_entry("Reset the production api key soon.", 17, ""),
+            mk_entry("Reset the production api key soon.", 27, ""),
+            mk_entry("Reset the production api key soon.", 37, ""),
+        ];
+
+        let dict = DictionaryStore::default();
+        let res = suggest_local_repeated_phrases(&history, &[], &dict, &[]);
+        assert_eq!(res.len(), 2, "must cap at 2 top valid suggestions: {res:?}");
+        assert_eq!(res[0].phrase, "Thanks, looking into this now.");
+        assert_eq!(res[0].count, 4);
+        assert_eq!(res[1].phrase, "Sounds good, I will follow up shortly.");
+        assert_eq!(res[1].count, 3);
+        assert!(validate_snippet(&res[0].suggested_trigger, &res[0].phrase).is_ok());
+        assert!(validate_snippet(&res[1].suggested_trigger, &res[1].phrase).is_ok());
+
+        // Dismissed fingerprint hides the first suggestion.
+        let dismissed = vec![res[0].fingerprint.clone()];
+        let after_dismiss = suggest_local_repeated_phrases(&history, &[], &dict, &dismissed);
+        assert_eq!(after_dismiss.len(), 1);
+        assert_eq!(after_dismiss[0].phrase, "Sounds good, I will follow up shortly.");
+
+        // Already-saved snippet hides matching expansion.
+        let existing = vec![Snippet {
+            trigger: "quick ack".into(),
+            expansion: "Thanks, looking into this now.".into(),
+            ..Default::default()
+        }];
+        let after_saved = suggest_local_repeated_phrases(&history, &existing, &dict, &[]);
+        assert_eq!(after_saved.len(), 1);
+        assert_eq!(after_saved[0].phrase, "Sounds good, I will follow up shortly.");
+
+        // Dictionary collision on suggested trigger is avoided or skipped cleanly.
+        let mut dict_conflict = DictionaryStore::default();
+        dict_conflict
+            .add_entry("", &res[0].suggested_trigger, false, DictSource::Manual)
+            .unwrap();
+        let after_conflict = suggest_local_repeated_phrases(&history, &[], &dict_conflict, &[]);
+        for s in &after_conflict {
+            assert!(
+                !triggers_equal(&s.suggested_trigger, &res[0].suggested_trigger),
+                "suggested trigger must not collide with dictionary entry"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_single_snippet_escapes_rich_html_clipboard_variables() {
+        let rich = Snippet {
+            trigger: "status".into(),
+            expansion: "**App:** {{app}}\n- Clip: {{clipboard}}".into(),
+            format: SnippetFormat::RichHtml,
+            ..Default::default()
+        };
+        let ctx = SnippetContext {
+            clipboard: Some("<script>alert(1)</script>".into()),
+            app_name: Some("Outlook".into()),
+            now_local: None,
+        };
+        let (plain, html) = expand_single_snippet(&rich, &ctx);
+        assert_eq!(plain, "**App:** Outlook\n- Clip: <script>alert(1)</script>");
+        let html = html.expect("RichHtml snippet must emit HTML");
+        assert!(html.contains("<strong>App:</strong> Outlook"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
+
+        let plain_snip = Snippet {
+            trigger: "ack".into(),
+            expansion: "Thanks from {{app}}".into(),
+            format: SnippetFormat::Plain,
+            ..Default::default()
+        };
+        let (p2, h2) = expand_single_snippet(&plain_snip, &ctx);
+        assert_eq!(p2, "Thanks from Outlook");
+        assert!(h2.is_none());
     }
 }

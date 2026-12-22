@@ -17,6 +17,7 @@ pub enum TrayAction {
     Open,
     PromptLab,
     CopyLastDictation,
+    QuickSnippets,
     ReportProblem,
     ToggleMeeting,
     ToggleQuietMode,
@@ -121,6 +122,7 @@ fn build_menu_spec(
         entries.push(item("lab", "Prompt Lab", true));
     }
     entries.push(item("copy_last", "Copy last dictation", has_last_dictation));
+    entries.push(item("quick_snippets", "Quick Snippets…", true));
     entries.push(item(
         "report_problem",
         report_problem_menu_label(has_last_dictation),
@@ -245,6 +247,7 @@ impl Tray {
                     "open" => Some(TrayAction::Open),
                     "lab" => Some(TrayAction::PromptLab),
                     "copy_last" => Some(TrayAction::CopyLastDictation),
+                    "quick_snippets" => Some(TrayAction::QuickSnippets),
                     "report_problem" => Some(TrayAction::ReportProblem),
                     "toggle_meeting" => Some(TrayAction::ToggleMeeting),
                     "toggle_quiet" => Some(TrayAction::ToggleQuietMode),
@@ -312,7 +315,10 @@ impl Tray {
             false, false, self.dictation_only,
         ) {
             if let TrayMenuEntry::Item(item) = entry {
-                if matches!(item.id.as_deref(), Some("open" | "lab" | "copy_last" | "toggle_quiet" | "settings")) {
+                if matches!(
+                    item.id.as_deref(),
+                    Some("open" | "lab" | "copy_last" | "quick_snippets" | "toggle_quiet" | "settings")
+                ) {
                     let _ = menu.append(&make_muda_item(item));
                 }
             }
@@ -414,6 +420,7 @@ mod tests {
                 "open",
                 "lab",
                 "copy_last",
+                "quick_snippets",
                 "report_problem",
                 "toggle_meeting",
                 "toggle_quiet",
@@ -438,6 +445,7 @@ mod tests {
             vec![
                 "open",
                 "copy_last",
+                "quick_snippets",
                 "report_problem",
                 "toggle_quiet",
                 "unload_local_ai",

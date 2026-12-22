@@ -683,6 +683,9 @@ fn render_dictionary_undo_banner(
         DictionaryUndoRecord::DismissedSuggestion(s) => {
             format!("Dismissed suggestion “{}” → “{}”", s.wrong, s.right)
         }
+        DictionaryUndoRecord::DismissedPhraseSuggestion { label, .. } => {
+            format!("Dismissed phrase suggestion “{label}”")
+        }
     };
     widgets::tinted_action_banner(
         ui,
@@ -1010,28 +1013,35 @@ fn render_dictionary_tab(
     state: &mut DictionaryUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Auto-learned suggestions inbox (when non-empty)
+    // Slim Auto-learned suggestions strip (when non-empty)
     if !view.dictionary.suggestions.is_empty() {
+        let total_sug = view.dictionary.suggestions.len();
+        let visible_limit = if state.show_all_suggestions { total_sug } else { 2 };
         widgets::frame_titled_badge_help(
             ui,
             p,
             "Auto-learned suggestions",
-            &format!("{} pending", view.dictionary.suggestions.len()),
+            &format!("{total_sug} pending"),
             Some(p.accent),
-            Some("Draftr noticed these post-paste corrections. Accept any to make it a permanent local rule."),
+            Some("Draftr noticed these post-paste corrections. Accepted rules apply across all apps."),
             false,
             |ui| {
-                for (idx, s) in view.dictionary.suggestions.iter().enumerate() {
+                for (idx, s) in view.dictionary.suggestions.iter().take(visible_limit).enumerate() {
                     if idx > 0 {
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         widgets::hline_soft(ui, p);
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                     }
                     ui.push_id(("dict_sug", s.id), |ui| {
                         let avail_w = ui.available_width();
+                        let scope_lbl = if avail_w >= 520.0 {
+                            "Applies in all apps"
+                        } else {
+                            "All apps"
+                        };
                         let render_info = |ui: &mut Ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                                 ui.label(
                                     RichText::new(format!(
                                         "Heard '{}' → edited to '{}'",
@@ -1047,6 +1057,9 @@ fn render_dictionary_tab(
                                 if s.count > 1 {
                                     widgets::badge(ui, p, &format!("{}×", s.count), Some(p.amber));
                                 }
+                                widgets::badge(ui, p, scope_lbl, Some(p.blue)).on_hover_text(
+                                    "Accepted dictionary rules apply across all apps, not only where the edit was noticed.",
+                                );
                             });
                         };
                         let render_sug_actions = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
@@ -1078,175 +1091,287 @@ fn render_dictionary_tab(
                             });
                         } else {
                             render_info(ui);
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             render_sug_actions(ui, actions);
                         }
                     });
                 }
+                if total_sug > 2 {
+                    ui.add_space(4.0);
+                    let toggle_lbl = if state.show_all_suggestions {
+                        "Show fewer".to_owned()
+                    } else {
+                        format!("Show all {total_sug} pending")
+                    };
+                    if widgets::ghost_btn(ui, p, &toggle_lbl, true).clicked() {
+                        state.show_all_suggestions = !state.show_all_suggestions;
+                    }
+                }
             },
         );
-        ui.add_space(10.0);
+        ui.add_space(8.0);
     }
 
-    // + Add word or rule card (registered as TourRegistry anchor "dictionary.add")
-    let add_rect = widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
-        ui.label(
-            RichText::new("+ Add word or rule")
-                .size(13.5)
-                .strong()
-                .color(p.fg),
-        );
-        ui.add_space(8.0);
+    let has_entries = !view.dictionary.entries.is_empty();
+    let composer_open = !has_entries || state.dict_composer_open;
 
-        let narrow = ui.available_width() < 520.0;
-        let can_add = !state.right_input.trim().is_empty();
-        let mut submit = false;
-        let right_resp;
-        let wrong_resp;
-
-        if narrow {
-            ui.label(
-                RichText::new("Word / correct spelling")
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            right_resp = ui.add(
-                TextEdit::singleline(&mut state.right_input)
-                    .id(Id::new("draftr_dict_right_input"))
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Correct spelling (required, e.g. Draftr)"),
+    // List-First Search + Filter + Sort + "+ Add word" toolbar (when dictionary is populated)
+    if has_entries {
+        let avail_w = ui.available_width();
+        if avail_w >= 520.0 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let btn_w = if composer_open { 74.0 } else { 112.0 };
+                let search_w = (avail_w - btn_w - 8.0).max(160.0);
+                ui.allocate_ui_with_layout(
+                    vec2(search_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(search_w);
+                        ui.set_max_width(search_w);
+                        widgets::search_box(
+                            ui,
+                            p,
+                            &mut state.dict_search,
+                            "Search dictionary words or rules…",
+                            Some(DICT_SEARCH_ID),
+                            "Clear search",
+                            None,
+                        );
+                    },
+                );
+                if composer_open {
+                    if widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                        state.dict_composer_open = false;
+                        state.clear_dict_form();
+                    }
+                } else {
+                    let add_resp = widgets::primary_btn(ui, p, "+ Add word", true);
+                    view.tour_registry.track_rect("dictionary.add", ui, add_resp.rect);
+                    if add_resp.clicked() {
+                        state.dict_composer_open = true;
+                        state.focus_dict_wrong = true;
+                        state.error = None;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                ui.label(RichText::new("Sort:").size(12.0).color(p.muted));
+                for mode in DictionarySort::ALL {
+                    if filter_chip(ui, p, mode.label(), None, None, state.sort == mode).clicked() {
+                        state.sort = mode;
+                    }
+                }
+                if filter_chip(ui, p, "Starred", None, Some(p.amber), state.only_starred).clicked()
+                {
+                    state.only_starred = !state.only_starred;
+                }
+            });
+        } else {
+            widgets::search_box(
+                ui,
+                p,
+                &mut state.dict_search,
+                "Search dictionary words or rules…",
+                Some(DICT_SEARCH_ID),
+                "Clear search",
+                None,
             );
             ui.add_space(6.0);
-            ui.label(
-                RichText::new("Misheard as (optional)")
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            wrong_resp = ui.add(
-                TextEdit::singleline(&mut state.wrong_input)
-                    .id(Id::new("draftr_dict_wrong_input"))
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Leave blank for a vocabulary hint"),
-            );
-        } else {
-            let gap = 10.0_f32;
-            let half = ((ui.available_width() - gap) * 0.5).max(120.0);
-            let mut r_opt = None;
-            let mut w_opt = None;
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(vec2(half, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(half);
-                    ui.set_max_width(half);
-                    ui.label(
-                        RichText::new("Word / correct spelling")
-                            .size(12.0)
-                            .color(p.muted),
-                    );
-                    r_opt = Some(
-                        ui.add(
-                            TextEdit::singleline(&mut state.right_input)
-                                .id(Id::new("draftr_dict_right_input"))
-                                .desired_width(half)
-                                .hint_text("Correct spelling (required, e.g. Draftr)"),
-                        ),
-                    );
-                });
-                ui.add_space(gap);
-                ui.allocate_ui_with_layout(vec2(half, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(half);
-                    ui.set_max_width(half);
-                    ui.label(
-                        RichText::new("Misheard as (optional)")
-                            .size(12.0)
-                            .color(p.muted),
-                    );
-                    w_opt = Some(
-                        ui.add(
-                            TextEdit::singleline(&mut state.wrong_input)
-                                .id(Id::new("draftr_dict_wrong_input"))
-                                .desired_width(half)
-                                .hint_text("Leave blank for a vocabulary hint"),
-                        ),
-                    );
-                });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                if composer_open {
+                    if widgets::ghost_btn(ui, p, "Close", true).clicked() {
+                        state.dict_composer_open = false;
+                        state.clear_dict_form();
+                    }
+                } else {
+                    let add_resp = widgets::primary_btn(ui, p, "+ Add word", true);
+                    view.tour_registry.track_rect("dictionary.add", ui, add_resp.rect);
+                    if add_resp.clicked() {
+                        state.dict_composer_open = true;
+                        state.focus_dict_wrong = true;
+                        state.error = None;
+                    }
+                }
+                for mode in DictionarySort::ALL {
+                    if filter_chip(ui, p, mode.label(), None, None, state.sort == mode).clicked() {
+                        state.sort = mode;
+                    }
+                }
+                if filter_chip(ui, p, "Starred", None, Some(p.amber), state.only_starred).clicked()
+                {
+                    state.only_starred = !state.only_starred;
+                }
             });
-            right_resp = r_opt.unwrap();
-            wrong_resp = w_opt.unwrap();
         }
-
-        if state.focus_dict_wrong {
-            state.focus_dict_wrong = false;
-            right_resp.request_focus();
-        }
-        if right_resp.changed() || wrong_resp.changed() {
-            state.error = None;
-        }
-        if (right_resp.lost_focus() || wrong_resp.lost_focus())
-            && ui.input(|i| i.key_pressed(Key::Enter))
-        {
-            submit = true;
-        }
-
         ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            if widgets::pill_toggle_labeled(ui, p, &mut state.case_sensitive, "Match case")
-                .on_hover_text("Match exact capitalization")
-                .changed()
-            {
+    }
+
+    // + Add word or rule card (auto-open when empty, expandable via "+ Add word" when populated)
+    if composer_open {
+        let add_rect = widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
+            let hdr_w = ui.available_width();
+            ui.horizontal(|ui| {
+                let left_w = if has_entries {
+                    (hdr_w - 32.0).max(120.0)
+                } else {
+                    hdr_w
+                };
+                ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(left_w);
+                    ui.set_max_width(left_w);
+                    ui.label(
+                        RichText::new("+ Add word or rule")
+                            .size(13.5)
+                            .strong()
+                            .color(p.fg),
+                    );
+                });
+                if has_entries
+                    && close_icon_btn(ui, p, None, 24.0, "Close add word form").clicked()
+                {
+                    state.dict_composer_open = false;
+                    state.clear_dict_form();
+                }
+            });
+            ui.add_space(8.0);
+
+            let narrow = ui.available_width() < 520.0;
+            let can_add = !state.right_input.trim().is_empty();
+            let mut submit = false;
+            let right_resp;
+            let wrong_resp;
+
+            if narrow {
+                ui.label(
+                    RichText::new("Word / correct spelling")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                right_resp = ui.add(
+                    TextEdit::singleline(&mut state.right_input)
+                        .id(Id::new("draftr_dict_right_input"))
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Correct spelling (required, e.g. Draftr)"),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Misheard as (optional)")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                wrong_resp = ui.add(
+                    TextEdit::singleline(&mut state.wrong_input)
+                        .id(Id::new("draftr_dict_wrong_input"))
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Leave blank for a vocabulary hint"),
+                );
+            } else {
+                let gap = 10.0_f32;
+                let half = ((ui.available_width() - gap) * 0.5).max(120.0);
+                let mut r_opt = None;
+                let mut w_opt = None;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(vec2(half, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(half);
+                        ui.set_max_width(half);
+                        ui.label(
+                            RichText::new("Word / correct spelling")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                        r_opt = Some(
+                            ui.add(
+                                TextEdit::singleline(&mut state.right_input)
+                                    .id(Id::new("draftr_dict_right_input"))
+                                    .desired_width(half)
+                                    .hint_text("Correct spelling (required, e.g. Draftr)"),
+                            ),
+                        );
+                    });
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(vec2(half, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(half);
+                        ui.set_max_width(half);
+                        ui.label(
+                            RichText::new("Misheard as (optional)")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                        w_opt = Some(
+                            ui.add(
+                                TextEdit::singleline(&mut state.wrong_input)
+                                    .id(Id::new("draftr_dict_wrong_input"))
+                                    .desired_width(half)
+                                    .hint_text("Leave blank for a vocabulary hint"),
+                            ),
+                        );
+                    });
+                });
+                right_resp = r_opt.unwrap();
+                wrong_resp = w_opt.unwrap();
+            }
+
+            if state.focus_dict_wrong {
+                state.focus_dict_wrong = false;
+                right_resp.request_focus();
+            }
+            if right_resp.changed() || wrong_resp.changed() {
                 state.error = None;
             }
-            ui.label(RichText::new("Match case").size(12.5).color(p.muted))
-                .on_hover_text("Match exact capitalization");
-            if widgets::primary_btn(ui, p, "+ Add rule", can_add).clicked() {
+            if (right_resp.lost_focus() || wrong_resp.lost_focus())
+                && ui.input(|i| i.key_pressed(Key::Enter))
+            {
                 submit = true;
             }
-        });
 
-        if submit && can_add {
-            actions.push(UiAction::DictAddEntry {
-                wrong: state.wrong_input.clone(),
-                right: state.right_input.clone(),
-                case_sensitive: state.case_sensitive,
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if widgets::pill_toggle_labeled(ui, p, &mut state.case_sensitive, "Match case")
+                    .on_hover_text("Match exact capitalization")
+                    .changed()
+                {
+                    state.error = None;
+                }
+                ui.label(RichText::new("Match case").size(12.5).color(p.muted))
+                    .on_hover_text("Match exact capitalization");
+                if widgets::primary_btn(ui, p, "+ Add rule", can_add).clicked() {
+                    submit = true;
+                }
+                if has_entries && widgets::ghost_btn(ui, p, "Cancel", true).clicked() {
+                    state.dict_composer_open = false;
+                    state.clear_dict_form();
+                }
             });
-        }
 
-        if state.editing_entry_id.is_none() {
-            if let Some(err) = &state.error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).size(12.0).color(p.rec));
+            if submit && can_add {
+                actions.push(UiAction::DictAddEntry {
+                    wrong: state.wrong_input.clone(),
+                    right: state.right_input.clone(),
+                    case_sensitive: state.case_sensitive,
+                });
             }
-        }
-    });
-    view.tour_registry.track_rect("dictionary.add", ui, add_rect);
 
-    ui.add_space(10.0);
-
-    // Search + Filter + Sort toolbar (hidden when dictionary has 0 entries)
-    if !view.dictionary.entries.is_empty() {
-        widgets::search_box(
-            ui,
-            p,
-            &mut state.dict_search,
-            "Search dictionary words or rules…",
-            Some(DICT_SEARCH_ID),
-            "Clear search",
-            None,
-        );
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-            ui.label(RichText::new("Sort:").size(12.0).color(p.muted));
-            for mode in DictionarySort::ALL {
-                if filter_chip(ui, p, mode.label(), None, None, state.sort == mode).clicked() {
-                    state.sort = mode;
+            if state.editing_entry_id.is_none() {
+                if let Some(err) = &state.error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).size(12.0).color(p.rec));
                 }
             }
-            if filter_chip(ui, p, "Starred", None, Some(p.amber), state.only_starred).clicked() {
-                state.only_starred = !state.only_starred;
-            }
         });
-        ui.add_space(10.0);
+        view.tour_registry.track_rect("dictionary.add", ui, add_rect);
+        ui.add_space(8.0);
+    }
+
+    if !composer_open && state.editing_entry_id.is_none() {
+        if let Some(err) = &state.error {
+            render_inline_error(ui, p, err);
+            ui.add_space(8.0);
+        }
     }
 
     render_dictionary_undo_banner(ui, p, state, actions);
@@ -1458,7 +1583,7 @@ fn render_dictionary_tab(
                         }
                         match entry.source {
                             DictSource::AutoLearned => {
-                                widgets::badge(ui, p, "Auto-learned", Some(p.green));
+                                widgets::badge(ui, p, "Auto-learned · All apps", Some(p.green));
                             }
                             DictSource::VibeCode => {
                                 widgets::badge(ui, p, "Vibe Code", Some(p.accent));
@@ -1553,62 +1678,110 @@ fn render_snippets_tab(
     state: &mut DictionaryUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    let phrase_key = (
+        view.history.len(),
+        view.history.last().map_or(0, |h| h.unix),
+        view.settings.snippets.len(),
+        view.dictionary.entries.len(),
+        view.settings.dismissed_snippet_phrases.len(),
+    );
+    if state.cached_phrase_key != phrase_key {
+        state.cached_phrase_suggestions = crate::snippets::suggest_local_repeated_phrases(
+            view.history,
+            &view.settings.snippets,
+            view.dictionary,
+            &view.settings.dismissed_snippet_phrases,
+        );
+        state.cached_phrase_key = phrase_key;
+    }
+
     let editing_idx = state
         .editing_snippet_idx
         .filter(|&i| i < view.settings.snippets.len());
-    let composer_open =
-        view.settings.snippets.is_empty() || editing_idx.is_some() || state.snippet_composer_open;
+    let has_snippets = !view.settings.snippets.is_empty();
+    let composer_open = !has_snippets || editing_idx.is_some() || state.snippet_composer_open;
 
-    if !composer_open {
-        let collapsed_rect = widgets::elevated_card(ui, p, false, Margin::symmetric(14, 10), |ui| {
-            let avail_w = ui.available_width();
-            if avail_w >= 460.0 {
-                ui.horizontal(|ui| {
-                    let btn_w = 128.0_f32;
-                    let text_w = (avail_w - btn_w - 8.0).max(140.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(text_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(text_w);
-                            ui.set_max_width(text_w);
-                            ui.add(
-                                Label::new(
-                                    RichText::new("Expand spoken triggers into dynamic text or rich templates.")
-                                        .size(12.5)
-                                        .color(p.muted),
-                                )
-                                .wrap(),
-                            );
-                        },
-                    );
-                    ui.add_space(8.0);
-                    if widgets::primary_btn(ui, p, "+ New snippet", true).clicked() {
+    // List-First Top Toolbar (when snippets exist): Search + "+ New snippet" + "Quick launcher"
+    if has_snippets {
+        let avail_w = ui.available_width();
+        if avail_w >= 560.0 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let right_w = if composer_open { 126.0 } else { 256.0 };
+                let search_w = (avail_w - right_w - 8.0).max(160.0);
+                ui.allocate_ui_with_layout(
+                    vec2(search_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(search_w);
+                        ui.set_max_width(search_w);
+                        widgets::search_box(
+                            ui,
+                            p,
+                            &mut state.snippet_search,
+                            "Search snippets by trigger, category, or text…",
+                            Some(SNIPPET_SEARCH_ID),
+                            "Clear search",
+                            None,
+                        );
+                    },
+                );
+                if !composer_open {
+                    let add_resp = widgets::primary_btn(ui, p, "+ New snippet", true);
+                    view.tour_registry
+                        .track_rect("dictionary.add", ui, add_resp.rect);
+                    if add_resp.clicked() {
                         state.snippet_composer_open = true;
                         state.focus_snippet_trigger = true;
                         state.snippet_error = None;
                     }
-                });
-            } else {
-                ui.add(
-                    Label::new(
-                        RichText::new("Expand spoken triggers into dynamic text or rich templates.")
-                            .size(12.5)
-                            .color(p.muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(8.0);
-                if widgets::primary_btn(ui, p, "+ New snippet", true).clicked() {
-                    state.snippet_composer_open = true;
-                    state.focus_snippet_trigger = true;
-                    state.snippet_error = None;
                 }
-            }
-        });
-        view.tour_registry
-            .track_rect("dictionary.add", ui, collapsed_rect);
-    } else {
+                if widgets::secondary_btn(ui, p, "Quick launcher", true)
+                    .on_hover_text(
+                        "Open floating Quick Snippet Launcher (3× hotkey → More → Snippets, or in-app Ctrl+Shift+S)",
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenSnippetLauncher);
+                }
+            });
+        } else {
+            widgets::search_box(
+                ui,
+                p,
+                &mut state.snippet_search,
+                "Search snippets by trigger, category, or text…",
+                Some(SNIPPET_SEARCH_ID),
+                "Clear search",
+                None,
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                if !composer_open {
+                    let add_resp = widgets::primary_btn(ui, p, "+ New snippet", true);
+                    view.tour_registry
+                        .track_rect("dictionary.add", ui, add_resp.rect);
+                    if add_resp.clicked() {
+                        state.snippet_composer_open = true;
+                        state.focus_snippet_trigger = true;
+                        state.snippet_error = None;
+                    }
+                }
+                if widgets::secondary_btn(ui, p, "Quick launcher", true)
+                    .on_hover_text(
+                        "Open floating Quick Snippet Launcher (3× hotkey → More → Snippets, or in-app Ctrl+Shift+S)",
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenSnippetLauncher);
+                }
+            });
+        }
+        ui.add_space(8.0);
+    }
+
+    if composer_open {
         let form_title = if editing_idx.is_some() {
             "Edit voice snippet"
         } else {
@@ -1867,25 +2040,114 @@ fn render_snippets_tab(
             state.scroll_to_snippet_form = false;
             ui.scroll_to_rect(form_rect, Some(Align::TOP));
         }
-    }
-
-    ui.add_space(10.0);
-
-    render_dictionary_undo_banner(ui, p, state, actions);
-
-    // Searchable snippets list (hide search bar when snippets are empty)
-    if !view.settings.snippets.is_empty() {
-        widgets::search_box(
-            ui,
-            p,
-            &mut state.snippet_search,
-            "Search snippets by trigger, category, or text…",
-            Some(SNIPPET_SEARCH_ID),
-            "Clear search",
-            None,
-        );
         ui.add_space(8.0);
     }
+
+    // Local 0-cloud repeated-phrase snippet suggestions strip
+    if !state.cached_phrase_suggestions.is_empty() {
+        let suggestions = state.cached_phrase_suggestions.clone();
+        Frame::default()
+            .fill(blend(p.surface, p.accent, if p.dark { 0.08 } else { 0.05 }))
+            .stroke(Stroke::new(1.0_f32, blend(p.line, p.accent, 0.42)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (idx, sug) in suggestions.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(6.0);
+                        widgets::hline_soft(ui, p);
+                        ui.add_space(6.0);
+                    }
+                    ui.push_id(("local_phrase_sug", &sug.fingerprint), |ui| {
+                        let avail_w = ui.available_width();
+                        let render_meta = |ui: &mut Ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                widgets::badge(
+                                    ui,
+                                    p,
+                                    &format!("Spoken {}× locally", sug.count),
+                                    Some(p.amber),
+                                );
+                                widgets::badge(ui, p, "0 cloud", None);
+                                ui.label(
+                                    RichText::new(format!("Say “{}”", sug.suggested_trigger))
+                                        .size(12.0)
+                                        .color(p.muted),
+                                );
+                            });
+                            ui.add_space(3.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!(
+                                        "“{}”",
+                                        truncate_snippet_preview(&sug.phrase)
+                                    ))
+                                    .size(12.8)
+                                    .strong()
+                                    .color(p.fg),
+                                )
+                                .wrap(),
+                            );
+                        };
+                        let render_btns =
+                            |ui: &mut Ui, state: &mut DictionaryUiState, actions: &mut Vec<UiAction>| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                    if widgets::primary_btn(ui, p, "Save snippet", true).clicked() {
+                                        actions.push(UiAction::AcceptLocalPhraseSuggestion {
+                                            trigger: sug.suggested_trigger.clone(),
+                                            expansion: sug.phrase.clone(),
+                                        });
+                                    }
+                                    if widgets::secondary_btn(ui, p, "Customize", true).clicked() {
+                                        state.snippet_composer_open = true;
+                                        state.editing_snippet_idx = None;
+                                        state.snippet_trigger = sug.suggested_trigger.clone();
+                                        state.snippet_expansion = sug.phrase.clone();
+                                        state.snippet_category = "Replies".to_owned();
+                                        state.snippet_format = SnippetFormat::Plain;
+                                        state.snippet_error = None;
+                                        state.focus_snippet_trigger = true;
+                                        state.scroll_to_snippet_form = true;
+                                    }
+                                    if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                                        actions.push(UiAction::DismissLocalPhraseSuggestion {
+                                            fingerprint: sug.fingerprint.clone(),
+                                            preview: sug.phrase.clone(),
+                                        });
+                                    }
+                                });
+                            };
+                        if avail_w >= 580.0 {
+                            ui.horizontal_top(|ui| {
+                                let actions_w = 258.0_f32;
+                                let left_w = (avail_w - actions_w - 8.0).max(160.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(left_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(left_w);
+                                        ui.set_max_width(left_w);
+                                        render_meta(ui);
+                                    },
+                                );
+                                ui.add_space(8.0);
+                                render_btns(ui, state, actions);
+                            });
+                        } else {
+                            render_meta(ui);
+                            ui.add_space(6.0);
+                            render_btns(ui, state, actions);
+                        }
+                    });
+                }
+            });
+        ui.add_space(8.0);
+    }
+
+    render_dictionary_undo_banner(ui, p, state, actions);
 
     let filtered = filter_snippets(&view.settings.snippets, &state.snippet_search);
     widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
@@ -4964,5 +5226,281 @@ mod tests {
         let joined_on = texts_on.join("\n");
         assert!(joined_on.contains("Overrides matching App exceptions rules when AI cleanup is on."));
         assert!(joined_on.contains("Overridden by Auto-Apply recipe “Make Concise” when AI cleanup is on."));
+    }
+
+    #[test]
+    fn option_a_compact_480x760_keeps_saved_words_above_fold_with_pending_suggestion_and_5b_all_apps() {
+        use crate::dictionary::{AutoLearnSuggestion, DictSource, DictionaryStore};
+        use eframe::egui::{pos2, Event, Modifiers};
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    ));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "brand", "serif"] {
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::MidnightBeacon.palette();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let settings = Settings {
+            auto_learn_edits: true,
+            ..Default::default()
+        };
+        let mut dict_store = DictionaryStore::default();
+        dict_store.add_entry("draftor", "Draftr", false, DictSource::AutoLearned).unwrap();
+        dict_store.add_entry("", "PostgreSQL", false, DictSource::Manual).unwrap();
+        dict_store.add_entry("", "Qwen3-4B", false, DictSource::Manual).unwrap();
+        dict_store.suggestions.push(AutoLearnSuggestion {
+            id: 11,
+            wrong: "paraket".into(),
+            right: "Parakeet".into(),
+            app_name: "Slack".into(),
+            count: 2,
+            last_unix: 200,
+        });
+
+        let mut state = DictionaryUiState::default();
+        let run_frame = |state: &mut DictionaryUiState, events: Vec<Event>| {
+            tour_registry.begin_frame();
+            let mut actions = Vec::new();
+            let view = UiView {
+                time_secs: 1.0,
+                dictionary: &dict_store,
+                tour_registry: &tour_registry,
+                ..make_test_view(Page::Dictionary, &settings)
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_dictionary_and_snippets(ui, &p, &view, state, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| collect_texts(&c.shape, &mut texts));
+            (texts, actions)
+        };
+
+        let (texts, _) = run_frame(&mut state, vec![]);
+        let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            joined.contains("All apps") || joined.contains("Applies in all apps"),
+            "5B: Auto-Learn card must explicitly indicate global All apps scope, got:\n{joined}"
+        );
+        assert!(joined.contains("+ Add word"), "List-first toolbar must show + Add word button");
+        assert!(
+            !joined.contains("Word / correct spelling"),
+            "Populated dictionary must collapse add composer by default"
+        );
+        assert!(
+            tour_registry.rect_of("dictionary.add").is_some(),
+            "dictionary.add tour anchor must remain registered when collapsed"
+        );
+        let draftr_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Draftr")
+            .map(|(_, r)| *r)
+            .expect("First saved dictionary entry Draftr must render");
+        assert!(
+            draftr_rect.bottom() <= 740.0,
+            "At 480x760 Compact with 1 pending suggestion, saved word Draftr must stay above fold (bottom={})",
+            draftr_rect.bottom()
+        );
+
+        // Clicking + Add word opens the composer inline.
+        let add_pos = texts
+            .iter()
+            .find(|(t, _)| t == "+ Add word")
+            .unwrap()
+            .1
+            .center();
+        let _ = run_frame(
+            &mut state,
+            vec![
+                Event::PointerMoved(add_pos),
+                Event::PointerButton {
+                    pos: add_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut state,
+            vec![
+                Event::PointerMoved(add_pos),
+                Event::PointerButton {
+                    pos: add_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(state.dict_composer_open, "Clicking + Add word must open dict composer");
+        let (texts_open, _) = run_frame(&mut state, vec![]);
+        let joined_open: String = texts_open.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined_open.contains("Word / correct spelling"));
+        assert!(joined_open.contains("Cancel"));
+    }
+
+    #[test]
+    fn option_a_snippets_tab_renders_local_phrase_suggestion_strip_and_quick_launcher_button() {
+        use crate::snippets::Snippet;
+        use crate::storage::HistoryEntry;
+        use eframe::egui::{pos2, Event, Modifiers};
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    ));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "brand", "serif"] {
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::MidnightBeacon.palette();
+        let tour_registry = crate::tour::TourRegistry::new();
+        let settings = Settings {
+            snippets: vec![Snippet {
+                trigger: "follow-up reply".into(),
+                expansion: "Just following up on my earlier message.".into(),
+                category: "Replies".into(),
+                enabled: true,
+                standalone_only: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mk = |unix: u64| HistoryEntry {
+            when: String::new(),
+            unix,
+            raw: "Thanks, looking into this now.".into(),
+            cleaned: "Thanks, looking into this now.".into(),
+            seconds: 1.2,
+            processing_secs: 0.1,
+            engine: "parakeet".into(),
+            outcome: "pasted".into(),
+            app_name: "Slack".into(),
+            app_icon: None,
+            kind: String::new(),
+            fixes: Default::default(),
+        };
+        let history = vec![mk(10), mk(20), mk(30)];
+        let mut state = DictionaryUiState {
+            tab: DictionaryTab::Snippets,
+            ..Default::default()
+        };
+
+        let run_snip = |state: &mut DictionaryUiState, width: f32, events: Vec<Event>| {
+            tour_registry.begin_frame();
+            let mut actions = Vec::new();
+            let view = UiView {
+                time_secs: 1.0,
+                history: &history,
+                tour_registry: &tour_registry,
+                ..make_test_view(Page::Dictionary, &settings)
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_dictionary_and_snippets(ui, &p, &view, state, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| collect_texts(&c.shape, &mut texts));
+            (texts, actions)
+        };
+
+        for width in [900.0_f32, 480.0_f32] {
+            let (texts, _) = run_snip(&mut state, width, vec![]);
+            let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(joined.contains("Spoken 3× locally"), "Missing local phrase badge at width={width}");
+            assert!(joined.contains("0 cloud"), "Missing 0 cloud badge at width={width}");
+            assert!(joined.contains("Save snippet"), "Missing Save snippet CTA at width={width}");
+            assert!(joined.contains("Customize"), "Missing Customize CTA at width={width}");
+            assert!(joined.contains("Quick launcher"), "Missing Quick launcher CTA at width={width}");
+            assert!(joined.contains("+ New snippet"), "Missing + New snippet CTA at width={width}");
+            assert!(tour_registry.rect_of("dictionary.add").is_some());
+        }
+
+        let (texts, _) = run_snip(&mut state, 900.0, vec![]);
+        let ql_pos = texts.iter().find(|(t, _)| t == "Quick launcher").unwrap().1.center();
+        let _ = run_snip(
+            &mut state,
+            900.0,
+            vec![
+                Event::PointerMoved(ql_pos),
+                Event::PointerButton {
+                    pos: ql_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let (_, acts) = run_snip(
+            &mut state,
+            900.0,
+            vec![
+                Event::PointerMoved(ql_pos),
+                Event::PointerButton {
+                    pos: ql_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            acts.iter().any(|a| matches!(a, UiAction::OpenSnippetLauncher)),
+            "Clicking Quick launcher must emit OpenSnippetLauncher, got {acts:?}"
+        );
     }
 }

@@ -460,6 +460,7 @@ enum PCmd {
     Go(Page),
     GoInsightsTab(InsightsTab),
     GoDictionaryTab(ui::DictionaryTab),
+    OpenSnippetLauncher,
     SettingsSection(SettingsSection),
     JumpFeatureSetting {
         window: ui::FeatureWindow,
@@ -819,6 +820,7 @@ pub struct DraftrApp {
     demo_score_tooltip: bool,
     lantern: lantern::State,
     action_pill: lantern::ActionPillState,
+    snippet_launcher: lantern::SnippetLauncherState,
     lantern_animation: bool,
     last_anim_check: Instant,
     last_frame_instant: Option<Instant>,
@@ -1515,6 +1517,7 @@ impl DraftrApp {
             demo_score_tooltip: preview && opts.demo_score_tooltip,
             lantern: lantern_state,
             action_pill: lantern::ActionPillState::default(),
+            snippet_launcher: lantern::SnippetLauncherState::default(),
             lantern_animation: lantern::animations_enabled(),
             last_anim_check: Instant::now(),
             last_frame_instant: None,
@@ -2989,6 +2992,18 @@ impl DraftrApp {
             grouping: self.history_ui.grouping,
             ..Default::default()
         };
+        self.dictionary_ui.cached_phrase_key = Default::default();
+        self.dictionary_ui.cached_phrase_suggestions.clear();
+        if matches!(
+            self.dictionary_ui.last_removed,
+            Some(ui::DictionaryUndoRecord::DismissedPhraseSuggestion { .. })
+        ) {
+            self.dictionary_ui.last_removed = None;
+        }
+        if result.is_ok() && !self.settings.dismissed_snippet_phrases.is_empty() {
+            self.settings.dismissed_snippet_phrases.clear();
+            self.persist();
+        }
         self.invalidate_history_cache();
         self.invalidate_vocab_cache();
         self.refresh_insights_cache();
@@ -9554,6 +9569,8 @@ impl DraftrApp {
                     }) {
                         Ok(_) => {
                             self.dictionary_ui.clear_dict_form();
+                            self.dictionary_ui.dict_composer_open = false;
+                            self.dictionary_ui.cached_phrase_key = Default::default();
                             let right_lower = right.trim().to_lowercase();
                             self.settings
                                 .vocab_dismissed
@@ -9588,6 +9605,7 @@ impl DraftrApp {
                     }) {
                         Ok(()) => {
                             self.dictionary_ui.clear_dict_form();
+                            self.dictionary_ui.cached_phrase_key = Default::default();
                             let right_lower = right.trim().to_lowercase();
                             self.settings
                                 .vocab_dismissed
@@ -9804,6 +9822,16 @@ impl DraftrApp {
                                     Err(msg) => self.toast(msg),
                                 }
                             }
+                            ui::DictionaryUndoRecord::DismissedPhraseSuggestion {
+                                fingerprint,
+                                ..
+                            } => {
+                                self.settings
+                                    .dismissed_snippet_phrases
+                                    .retain(|fp| fp != &fingerprint);
+                                self.dictionary_ui.cached_phrase_key = Default::default();
+                                self.toast("Phrase suggestion restored");
+                            }
                         }
                     }
                 }
@@ -9867,6 +9895,7 @@ impl DraftrApp {
                                 snip.enabled = enabled;
                             }
                             self.insights_dirty = true;
+                            self.dictionary_ui.cached_phrase_key = Default::default();
                             self.dictionary_ui.clear_snippet_form();
                             self.dictionary_ui.snippet_composer_open = false;
                             self.toast("Snippet updated");
@@ -9880,6 +9909,84 @@ impl DraftrApp {
                         snip.enabled = enabled;
                         self.insights_dirty = true;
                     }
+                }
+                UiAction::AcceptLocalPhraseSuggestion { trigger, expansion } => {
+                    if let Some(conflict) =
+                        dict_conflict_for_snippet_trigger(&trigger, &self.dictionary.entries)
+                    {
+                        self.dictionary_ui.snippet_composer_open = true;
+                        self.dictionary_ui.editing_snippet_idx = None;
+                        self.dictionary_ui.snippet_trigger = trigger;
+                        self.dictionary_ui.snippet_expansion = expansion;
+                        self.dictionary_ui.snippet_format = crate::snippets::SnippetFormat::Plain;
+                        self.dictionary_ui.snippet_error = Some(conflict);
+                        self.dictionary_ui.focus_snippet_trigger = true;
+                        continue;
+                    }
+                    match crate::snippets::add_snippet(
+                        &mut self.settings.snippets,
+                        &trigger,
+                        &expansion,
+                        "Replies",
+                        crate::snippets::SnippetFormat::Plain,
+                    ) {
+                        Ok(()) => {
+                            if let Some(last) = self.settings.snippets.last_mut() {
+                                last.standalone_only = true;
+                            }
+                            let fp = crate::snippets::phrase_suggestion_fingerprint(&expansion);
+                            self.settings.dismissed_snippet_phrases.retain(|d| d != &fp);
+                            self.dictionary_ui.cached_phrase_key = Default::default();
+                            self.dictionary_ui.presets.invalidate_snippet();
+                            self.dictionary_ui.snippet_error = None;
+                            self.insights_dirty = true;
+                            self.checklist.mark_done("dict_or_snippet");
+                            self.checklist.sync_to_settings(&mut self.settings);
+                            self.toast("Saved local phrase as snippet");
+                        }
+                        Err(e) => {
+                            self.dictionary_ui.snippet_composer_open = true;
+                            self.dictionary_ui.editing_snippet_idx = None;
+                            self.dictionary_ui.snippet_trigger = trigger;
+                            self.dictionary_ui.snippet_expansion = expansion;
+                            self.dictionary_ui.snippet_error = Some(e);
+                            self.dictionary_ui.focus_snippet_trigger = true;
+                        }
+                    }
+                }
+                UiAction::DismissLocalPhraseSuggestion {
+                    fingerprint,
+                    preview,
+                } => {
+                    if !self
+                        .settings
+                        .dismissed_snippet_phrases
+                        .iter()
+                        .any(|d| d == &fingerprint)
+                    {
+                        if self.settings.dismissed_snippet_phrases.len()
+                            >= crate::snippets::MAX_DISMISSED_PHRASE_SUGGESTIONS
+                        {
+                            self.settings.dismissed_snippet_phrases.remove(0);
+                        }
+                        self.settings
+                            .dismissed_snippet_phrases
+                            .push(fingerprint.clone());
+                    }
+                    self.dictionary_ui.cached_phrase_key = Default::default();
+                    let short: String = if preview.chars().count() > 40 {
+                        format!("{}…", preview.chars().take(39).collect::<String>())
+                    } else {
+                        preview
+                    };
+                    self.dictionary_ui.last_removed =
+                        Some(ui::DictionaryUndoRecord::DismissedPhraseSuggestion {
+                            fingerprint,
+                            label: short,
+                        });
+                }
+                UiAction::OpenSnippetLauncher => {
+                    self.open_snippet_launcher(None, true);
                 }
 
                 // Style & Writing Samples
@@ -10706,6 +10813,7 @@ impl DraftrApp {
                         if self.action_pill.open && self.action_pill.reply_draft.is_none() {
                             self.close_action_pill();
                         } else {
+                            self.close_snippet_launcher(false);
                             self.action_pill.open_for_target(target);
                             self.core.set_quick_menu_target(true, target);
                         }
@@ -11313,7 +11421,10 @@ impl DraftrApp {
         let dict_overlay_open = self.page == Page::Dictionary
             && !popup_open
             && match self.dictionary_ui.tab {
-                ui::DictionaryTab::Dictionary => self.dictionary_ui.editing_entry_id.is_some(),
+                ui::DictionaryTab::Dictionary => {
+                    self.dictionary_ui.editing_entry_id.is_some()
+                        || self.dictionary_ui.dict_composer_open
+                }
                 ui::DictionaryTab::Snippets => {
                     self.dictionary_ui.editing_snippet_idx.is_some()
                         || self.dictionary_ui.snippet_composer_open
@@ -11679,6 +11790,24 @@ impl DraftrApp {
                 && !self.hotkey_modal.open
                 && i.consume_key(Modifiers::COMMAND, Key::Comma)
         });
+        let ctrl_shift_s = ctx.input_mut(|i| {
+            !any_text_input_focused
+                && !self.tour_state.active
+                && !self.mic_quiz.open
+                && !self.palette_open
+                && !feature_overlay_open
+                && !voice_modal_open
+                && !self.hotkey_modal.open
+                && self.snap.phase == Phase::Idle
+                && (i.consume_key(cmd_shift, Key::S) || i.consume_key(ctrl_shift, Key::S))
+        });
+        if ctrl_shift_s {
+            if self.snippet_launcher.open {
+                self.close_snippet_launcher(true);
+            } else {
+                self.open_snippet_launcher(None, true);
+            }
+        }
         if ctrl_comma {
             if let Some(win) = ui::FeatureWindow::from_page(self.page) {
                 if self.feature_options.open_window == Some(win) {
@@ -11807,11 +11936,16 @@ impl DraftrApp {
             } else if dict_overlay_open {
                 match self.dictionary_ui.tab {
                     ui::DictionaryTab::Dictionary => {
-                        self.dictionary_ui.editing_entry_id = None;
-                        self.dictionary_ui.edit_wrong_input.clear();
-                        self.dictionary_ui.edit_right_input.clear();
-                        self.dictionary_ui.edit_case_sensitive = false;
-                        self.dictionary_ui.error = None;
+                        if self.dictionary_ui.editing_entry_id.is_some() {
+                            self.dictionary_ui.editing_entry_id = None;
+                            self.dictionary_ui.edit_wrong_input.clear();
+                            self.dictionary_ui.edit_right_input.clear();
+                            self.dictionary_ui.edit_case_sensitive = false;
+                            self.dictionary_ui.error = None;
+                        } else {
+                            self.dictionary_ui.dict_composer_open = false;
+                            self.dictionary_ui.clear_dict_form();
+                        }
                     }
                     ui::DictionaryTab::Snippets => {
                         self.dictionary_ui.clear_snippet_form();
@@ -11963,6 +12097,9 @@ impl DraftrApp {
                 TrayAction::CopyLastDictation => self.copy_last_dictation(|text| {
                     arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok()
                 }),
+                TrayAction::QuickSnippets => {
+                    self.open_snippet_launcher(None, false);
+                }
                 TrayAction::ReportProblem => {
                     self.handle_actions(ctx, vec![UiAction::OpenProblemReportLatest]);
                 }
@@ -16179,6 +16316,7 @@ impl DraftrApp {
         }
         cmds.push(("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)));
         cmds.push(("Go", "Voice Snippets (Dictionary)".into(), PCmd::GoDictionaryTab(ui::DictionaryTab::Snippets)));
+        cmds.push(("Run", "Quick Snippet Launcher (Ctrl+Shift+S)".into(), PCmd::OpenSnippetLauncher));
         if !dict_only {
             cmds.push(("Go", "Writing preferences (samples, formatting, cleanup)".into(), PCmd::Go(Page::Style)));
         }
@@ -16551,6 +16689,9 @@ impl DraftrApp {
                 }
                 PCmd::GoDictionaryTab(tab) => {
                     self.handle_actions(ctx, vec![UiAction::GoDictionaryTab(tab)]);
+                }
+                PCmd::OpenSnippetLauncher => {
+                    self.open_snippet_launcher(None, true);
                 }
                 PCmd::SettingsSection(sec) => {
                     self.handle_actions(ctx, vec![UiAction::OpenSettingsSection(sec)]);
@@ -17421,6 +17562,15 @@ impl DraftrApp {
                 winput::show_window(self.hwnd);
                 self.switch_page(page);
             }
+            ActionPillAction::OpenSnippetLauncher => {
+                let target = self
+                    .action_pill
+                    .target
+                    .filter(|t| !t.is_ours())
+                    .or_else(|| winput::capture_target().filter(|t| !t.is_ours()));
+                self.close_action_pill();
+                self.open_snippet_launcher(target, false);
+            }
             ActionPillAction::SendToLab => {
                 self.close_action_pill();
                 winput::show_window(self.hwnd);
@@ -17465,6 +17615,158 @@ impl DraftrApp {
             }
             ActionPillAction::CloseReplyReview | ActionPillAction::Dismiss => {
                 self.close_action_pill();
+            }
+        }
+    }
+
+    fn open_snippet_launcher(
+        &mut self,
+        explicit_target: Option<winput::Target>,
+        opened_from_draftr: bool,
+    ) {
+        if self.snap.phase != Phase::Idle {
+            return;
+        }
+        if self.action_pill.open {
+            self.close_action_pill();
+        }
+        let target = explicit_target
+            .filter(|&t| winput::target_window_live_and_visible(t))
+            .or_else(|| {
+                let fg = winput::capture_target();
+                let last = self.core.shared.lock().unwrap().last_target;
+                resolve_paste_target(fg, last, self.launch_target)
+                    .filter(|&t| winput::target_window_live_and_visible(t))
+            });
+        self.snippet_launcher
+            .open_for_target(target, opened_from_draftr);
+    }
+
+    fn close_snippet_launcher(&mut self, restore_focus: bool) {
+        let hwnd = self.snippet_launcher.popup_hwnd;
+        let target = self.snippet_launcher.target;
+        let opened_from_draftr = self.snippet_launcher.opened_from_draftr;
+        self.snippet_launcher.close();
+        if hwnd != 0 {
+            winput::hide_popup_window(hwnd);
+        }
+        if restore_focus && !opened_from_draftr {
+            if let Some(t) = target.filter(|&t| winput::target_window_live_and_visible(t)) {
+                let _ = winput::restore_target_focus(t);
+            }
+        }
+    }
+
+    fn floating_snippet_launcher(&mut self, ctx: &egui::Context) {
+        if !self.snippet_launcher.open {
+            return;
+        }
+        if self.preview() || self.snap.phase != Phase::Idle {
+            self.close_snippet_launcher(false);
+            return;
+        }
+        let title = format!("Draftr - Quick Snippets ({})", std::process::id());
+        let eff_theme = self.settings.effective_theme();
+        let palette = eff_theme.palette();
+        let anchor = self
+            .snippet_launcher
+            .target
+            .map(winput::Target::window)
+            .unwrap_or(self.snap.anchor);
+        let work = lantern::work_area_rect(ctx, anchor);
+        let pos = pos2(
+            work.center().x - lantern::SNIPPET_LAUNCHER_WIDTH * 0.5,
+            work.top() + (work.height() - lantern::SNIPPET_LAUNCHER_HEIGHT).max(0.0) * 0.28,
+        );
+        let exclude = self.settings.exclude_from_capture;
+        let snippets = self.settings.snippets.clone();
+        let mut lost_focus_dismiss = false;
+        let action = ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("draftr-snippet-launcher"),
+            egui::ViewportBuilder::default()
+                .with_title(&title)
+                .with_inner_size(egui::vec2(
+                    lantern::SNIPPET_LAUNCHER_WIDTH,
+                    lantern::SNIPPET_LAUNCHER_HEIGHT,
+                ))
+                .with_position(pos)
+                .with_decorations(false)
+                .with_always_on_top()
+                .with_resizable(false)
+                .with_taskbar(false)
+                .with_active(true)
+                .with_visible(false),
+            |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    return lantern::SnippetLauncherAction::None;
+                }
+                let _ak_focus_guard = ui::AccessKitFocusGuard::new(ctx);
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    return lantern::SnippetLauncherAction::Dismiss;
+                }
+                if self.snippet_launcher.popup_hwnd == 0 {
+                    if let Some(hwnd) = winput::configure_focusable_popup_window(&title, exclude) {
+                        self.snippet_launcher.popup_hwnd = hwnd;
+                        self.snippet_launcher.applied_exclude = Some(exclude);
+                        winput::activate_popup_window(hwnd);
+                    }
+                } else if self.snippet_launcher.applied_exclude != Some(exclude) {
+                    let _ = winput::set_window_exclude_from_capture(
+                        self.snippet_launcher.popup_hwnd,
+                        exclude,
+                    );
+                    self.snippet_launcher.applied_exclude = Some(exclude);
+                }
+                match ctx.input(|i| i.viewport().focused) {
+                    Some(true) => self.snippet_launcher.had_focus = true,
+                    Some(false)
+                        if self.snippet_launcher.had_focus
+                            || self
+                                .snippet_launcher
+                                .opened_at
+                                .is_some_and(|at| at.elapsed() > Duration::from_millis(600)) =>
+                    {
+                        lost_focus_dismiss = true;
+                        return lantern::SnippetLauncherAction::Dismiss;
+                    }
+                    _ => {}
+                }
+                lantern::draw_snippet_launcher_viewport(
+                    ctx,
+                    &palette,
+                    &mut self.snippet_launcher,
+                    &snippets,
+                )
+            },
+        );
+        match action {
+            lantern::SnippetLauncherAction::None => {}
+            lantern::SnippetLauncherAction::PasteSnippet(idx) => {
+                let snippet = self.settings.snippets.get(idx).cloned();
+                let target = self
+                    .snippet_launcher
+                    .target
+                    .filter(|&t| winput::target_window_live_and_visible(t));
+                let main_was_fg = winput::window_visible(self.hwnd) && self.was_window_focused;
+                self.close_snippet_launcher(false);
+                if let Some(t) = target {
+                    let _ = winput::restore_target_focus(t);
+                    if main_was_fg {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                    }
+                }
+                if let Some(snippet) = snippet {
+                    self.core.send(Cmd::DeliverSnippet { snippet, target });
+                }
+            }
+            lantern::SnippetLauncherAction::OpenManageSnippets => {
+                self.close_snippet_launcher(false);
+                winput::show_window(self.hwnd);
+                self.dictionary_ui.tab = ui::DictionaryTab::Snippets;
+                self.switch_page(Page::Dictionary);
+            }
+            lantern::SnippetLauncherAction::Dismiss => {
+                self.close_snippet_launcher(!lost_focus_dismiss);
             }
         }
     }
@@ -18075,6 +18377,7 @@ impl eframe::App for DraftrApp {
             self.cancel_tone_comparison();
         }
         self.floating_card(ctx);
+        self.floating_snippet_launcher(ctx);
         self.apply_ready_update_step(ctx);
         self.persist();
 
@@ -20106,6 +20409,7 @@ mod close_policy_tests {
             demo_score_tooltip: false,
             lantern: crate::lantern::State::default(),
             action_pill: crate::lantern::ActionPillState::default(),
+            snippet_launcher: crate::lantern::SnippetLauncherState::default(),
             lantern_animation: false,
             last_anim_check: std::time::Instant::now(),
             last_frame_instant: None,
@@ -32886,6 +33190,101 @@ mod close_policy_tests {
             app.core.settings.lock().unwrap().auto_learn_edits,
             crate::winput::autolearn_observer_gen_is_current(fresh_gen),
         ));
+
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn option_a_and_c_phrase_dismiss_undo_clear_history_and_launcher_wiring() {
+        use crate::ui::UiAction;
+
+        let profile = test_profile("option-ac-integration");
+        let mut app = make_test_app_on_page(&profile, super::Page::Dictionary);
+        let ctx = eframe::egui::Context::default();
+
+        // 1. Accept local phrase suggestion creates a standalone snippet cleanly.
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::AcceptLocalPhraseSuggestion {
+                trigger: "looking into this".into(),
+                expansion: "Thanks, looking into this now.".into(),
+            }],
+        );
+        assert_eq!(app.settings.snippets.len(), 1);
+        assert_eq!(app.settings.snippets[0].trigger, "looking into this");
+        assert!(app.settings.snippets[0].standalone_only);
+
+        // 2. Dismiss local phrase suggestion stores 16-hex SHA-256 fingerprint (no raw prose) and supports Undo.
+        let fp = crate::snippets::phrase_suggestion_fingerprint("Sounds good, I will follow up shortly.");
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::DismissLocalPhraseSuggestion {
+                fingerprint: fp.clone(),
+                preview: "Sounds good, I will follow up shortly.".into(),
+            }],
+        );
+        assert_eq!(app.settings.dismissed_snippet_phrases, vec![fp.clone()]);
+        assert!(!app.settings.dismissed_snippet_phrases[0].contains("Sounds"));
+
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert!(
+            app.settings.dismissed_snippet_phrases.is_empty(),
+            "Undo must restore dismissed local phrase suggestion"
+        );
+
+        // 3. Three-Layer Reset: ClearHistory wipes dismissed_snippet_phrases, cached suggestions, and undo.
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::DismissLocalPhraseSuggestion {
+                fingerprint: fp.clone(),
+                preview: "Sounds good, I will follow up shortly.".into(),
+            }],
+        );
+        app.dictionary_ui.cached_phrase_suggestions.push(
+            crate::snippets::LocalPhraseSuggestion {
+                fingerprint: fp.clone(),
+                phrase: "Sounds good, I will follow up shortly.".into(),
+                suggested_trigger: "sounds good".into(),
+                count: 3,
+            },
+        );
+        app.clear_history_with(|| Ok(()), Vec::new);
+        assert!(app.settings.dismissed_snippet_phrases.is_empty());
+        assert!(app.dictionary_ui.cached_phrase_suggestions.is_empty());
+        assert!(app.dictionary_ui.last_removed.is_none());
+
+        // 4. ActionPill OpenSnippetLauncher closes Action Pill and opens SnippetLauncher preserving target.
+        let ext_target = crate::winput::Target::fixture();
+        app.action_pill.open_for_target(Some(ext_target));
+        app.handle_action_pill_action(crate::lantern::ActionPillAction::OpenSnippetLauncher);
+        assert!(!app.action_pill.open, "Action Pill must close when opening Quick Snippet Launcher");
+        assert!(app.snippet_launcher.open, "Quick Snippet Launcher must open");
+        assert_eq!(app.snippet_launcher.target, Some(ext_target));
+
+        // 5. Command Palette lists Quick Snippet Launcher in both Full Workspace and Dictation Only.
+        for dict_only in [false, true] {
+            app.settings.dictation_only = dict_only;
+            let cmds = app.build_palette_commands();
+            assert!(
+                cmds.iter().any(|(_, label, c)| {
+                    label.contains("Quick Snippet Launcher")
+                        && matches!(c, super::PCmd::OpenSnippetLauncher)
+                }),
+                "Missing Quick Snippet Launcher command in palette (dict_only={dict_only})"
+            );
+        }
+
+        // 6. DictAddEntry collapses dict_composer_open on success.
+        app.dictionary_ui.dict_composer_open = true;
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::DictAddEntry {
+                wrong: "draftor".into(),
+                right: "Draftr".into(),
+                case_sensitive: false,
+            }],
+        );
+        assert!(!app.dictionary_ui.dict_composer_open, "DictAddEntry must collapse composer on success");
 
         remove_test_profile(&profile);
     }

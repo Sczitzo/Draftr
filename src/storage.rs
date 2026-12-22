@@ -558,6 +558,9 @@ pub struct Settings {
     /// Suggested words the person dismissed (original: learned.json "dismissed").
     pub vocab_dismissed: Vec<String>,
     pub snippets: Vec<crate::snippets::Snippet>,
+    /// Privacy-safe SHA-256 fingerprints of dismissed local repeated-phrase snippet suggestions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_snippet_phrases: Vec<String>,
     pub auto_app_tone: bool,
     pub app_tone_rules: Vec<crate::app_tone::AppToneRule>,
 
@@ -937,6 +940,7 @@ impl Default for Settings {
             vocab: String::new(),
             vocab_dismissed: Vec::new(),
             snippets: Vec::new(),
+            dismissed_snippet_phrases: Vec::new(),
             auto_app_tone: true,
             app_tone_rules: Vec::new(),
             cloud_enabled: false,

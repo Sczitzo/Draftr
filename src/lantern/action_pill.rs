@@ -75,6 +75,7 @@ pub enum ActionPillAction {
     AskScreen,
     FlipPage(u8),
     OpenPage(Page),
+    OpenSnippetLauncher,
     SendToLab,
     ToggleQuiet,
     CopyReplyDraft,
@@ -634,7 +635,7 @@ pub fn draw_action_pill_in_ui(
                 },
                 ChipSpec::AskScreen => ActionPillAction::AskScreen,
                 ChipSpec::More => ActionPillAction::FlipPage(1),
-                ChipSpec::Snippets => ActionPillAction::OpenPage(Page::Dictionary),
+                ChipSpec::Snippets => ActionPillAction::OpenSnippetLauncher,
                 ChipSpec::Scratch => ActionPillAction::OpenPage(Page::Scratchpad),
                 ChipSpec::ToLab => ActionPillAction::SendToLab,
                 ChipSpec::Quiet => ActionPillAction::ToggleQuiet,
@@ -738,5 +739,53 @@ mod tests {
             let act = draw_action_pill_viewport(ctx, &pal, &state, "Right Ctrl", true, 0.5, 0.0);
             assert_eq!(act, ActionPillAction::None);
         });
+    }
+
+    #[test]
+    fn action_pill_page1_snippets_chip_emits_open_snippet_launcher() {
+        let ctx = egui::Context::default();
+        let pal = ThemeId::MidnightBeacon.palette();
+        let mut state = ActionPillState::default();
+        state.open_for_target(None);
+        state.page = 1;
+        // Row 2 chip 0 ("Snippets") is at the left side of the bottom row inside 384x114
+        let click_pos = pos2(36.0, 88.0);
+        let run = |events: Vec<egui::Event>| {
+            let mut got = ActionPillAction::None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        vec2(ACTION_PILL_WIDTH, ACTION_PILL_HEIGHT),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    got = draw_action_pill_viewport(ctx, &pal, &state, "Right Ctrl", false, 0.25, 0.0);
+                },
+            );
+            got
+        };
+        let _ = run(vec![]);
+        let _ = run(vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let act = run(vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(act, ActionPillAction::OpenSnippetLauncher);
     }
 }

@@ -10,9 +10,14 @@ use std::time::Duration;
 mod action_pill;
 mod recording_card;
 mod recovery_preview;
+mod snippet_launcher;
 pub use action_pill::{
     draw_action_pill_in_ui, draw_action_pill_viewport, ActionPillAction, ActionPillState,
     ACTION_PILL_HEIGHT, ACTION_PILL_WIDTH,
+};
+pub use snippet_launcher::{
+    draw_snippet_launcher_viewport, SnippetLauncherAction, SnippetLauncherState,
+    SNIPPET_LAUNCHER_HEIGHT, SNIPPET_LAUNCHER_WIDTH,
 };
 pub use recovery_preview::{CompactRecoveryAction, CompactRecoveryCard};
 pub use recording_card::{RECORDING_CARD_HEIGHT, RECORDING_CARD_WIDTH};
@@ -1853,6 +1858,18 @@ fn smooth_voice(energy: f32, recent: &[f32], elapsed: f32) -> f32 {
     } else {
         next
     }
+}
+
+pub fn work_area_rect(ctx: &egui::Context, _anchor: isize) -> egui::Rect {
+    #[cfg(windows)]
+    if let Some(rect) = native_work_area(_anchor) {
+        let scale = ctx.pixels_per_point().max(0.5);
+        return Rect::from_min_max(
+            pos2(rect.left as f32 / scale, rect.top as f32 / scale),
+            pos2(rect.right as f32 / scale, rect.bottom as f32 / scale),
+        );
+    }
+    Rect::from_min_size(Pos2::ZERO, work_area_size(ctx, _anchor))
 }
 
 pub fn work_area_size(ctx: &egui::Context, _anchor: isize) -> egui::Vec2 {
