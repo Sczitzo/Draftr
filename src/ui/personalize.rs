@@ -937,6 +937,11 @@ pub fn render_dictionary_and_snippets(
         });
     };
 
+    if state.presets.take_scroll_to_top(ui.ctx()) {
+        let top = egui::Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0));
+        ui.scroll_to_rect_animation(top, Some(Align::TOP), egui::style::ScrollAnimation::none());
+    }
+
     if compact {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
@@ -1415,7 +1420,6 @@ fn render_dictionary_tab(
                 ui.add_space(6.0);
             }
             ui.push_id(("dict_entry", entry.id), |ui| {
-                state.presets.mark(ui, p, Some(entry), None);
                 if state.editing_entry_id == Some(entry.id) {
                     let narrow_edit = ui.available_width() < 520.0;
                     let can_save = !state.edit_right_input.trim().is_empty();
@@ -1557,7 +1561,7 @@ fn render_dictionary_tab(
                 }
 
                 let avail_w = ui.available_width();
-                let render_entry_info = |ui: &mut Ui| {
+                let render_entry_info = |ui: &mut Ui, presets: &super::presets::State| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                         if entry.wrong.trim().is_empty() {
@@ -1590,6 +1594,7 @@ fn render_dictionary_tab(
                             }
                             DictSource::Manual => {}
                         }
+                        presets.mark(ui, p, Some(entry), None);
                         let hits_lbl = if entry.hits == 1 {
                             "1 hit".to_owned()
                         } else {
@@ -1655,14 +1660,14 @@ fn render_dictionary_tab(
                             |ui| {
                                 ui.set_width(left_w);
                                 ui.set_max_width(left_w);
-                                render_entry_info(ui);
+                                render_entry_info(ui, &state.presets);
                             },
                         );
                         ui.add_space(8.0);
                         render_entry_actions(ui, state, actions);
                     });
                 } else {
-                    render_entry_info(ui);
+                    render_entry_info(ui, &state.presets);
                     ui.add_space(6.0);
                     render_entry_actions(ui, state, actions);
                 }
@@ -2178,9 +2183,8 @@ fn render_snippets_tab(
                 ui.add_space(8.0);
             }
             ui.push_id(("rich_snippet_row", orig_idx), |ui| {
-                state.presets.mark(ui,p,None,Some(snip));
                 let avail_w = ui.available_width();
-                let render_snip_meta = |ui: &mut Ui| {
+                let render_snip_meta = |ui: &mut Ui, presets: &super::presets::State| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                         ui.label(
@@ -2197,6 +2201,7 @@ fn render_snippets_tab(
                         if !snip.category.trim().is_empty() {
                             widgets::badge(ui, p, snip.category.trim(), None);
                         }
+                        presets.mark(ui, p, None, Some(snip));
                         let uses_lbl = if snip.use_count == 1 {
                             "1 use".to_owned()
                         } else {
@@ -2264,14 +2269,14 @@ fn render_snippets_tab(
                             |ui| {
                                 ui.set_width(left_w);
                                 ui.set_max_width(left_w);
-                                render_snip_meta(ui);
+                                render_snip_meta(ui, &state.presets);
                             },
                         );
                         ui.add_space(8.0);
                         render_snip_actions(ui, state, actions);
                     });
                 } else {
-                    render_snip_meta(ui);
+                    render_snip_meta(ui, &state.presets);
                     ui.add_space(6.0);
                     render_snip_actions(ui, state, actions);
                 }
@@ -5502,5 +5507,278 @@ mod tests {
             acts.iter().any(|a| matches!(a, UiAction::OpenSnippetLauncher)),
             "Clicking Quick launcher must emit OpenSnippetLauncher, got {acts:?}"
         );
+    }
+
+    #[test]
+    fn preset_pack_add_keeps_header_and_undo_banner_above_fold_and_renders_from_presets_inline() {
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use eframe::egui::pos2;
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    ));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["semibold", "humanist", "brand", "serif"] {
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        let p = ThemeId::MidnightBeacon.palette();
+        let tour_registry = crate::tour::TourRegistry::new();
+
+        let mut settings = Settings::default();
+        settings.snippets.push(Snippet {
+            trigger: "follow-up reply".into(),
+            expansion: "Just following up on my earlier message.".into(),
+            enabled: true,
+            category: "Replies".into(),
+            preset_id: "S06".into(),
+            ..Default::default()
+        });
+
+        let mut dict_store = DictionaryStore::default();
+        for w in [
+            "Aardvark", "Albatross", "Anvil UI", "Bramble", "Cactus", "Canvas", "Chronicle",
+            "Compass", "Dandelion", "Docker", "Draftr", "EGM", "Eli5", "European", "Figma",
+            "Fortnite", "Gemini", "GitHub", "Horizon", "JavaScript", "Lantern", "Obsidian",
+            "TypeScript", "Vortex", "Zebra",
+        ] {
+            dict_store.add_entry("", w, false, DictSource::Manual).unwrap();
+        }
+
+        let run_frame = |state: &mut DictionaryUiState,
+                         dict_store: &DictionaryStore,
+                         width: f32,
+                         initial_scroll_y: Option<f32>,
+                         events: Vec<egui::Event>|
+         -> Vec<(String, egui::Rect)> {
+            let mut actions = Vec::new();
+            let view = UiView {
+                time_secs: 1.0,
+                dictionary: dict_store,
+                tour_registry: &tour_registry,
+                ..make_test_view(Page::Dictionary, &settings)
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut area = egui::ScrollArea::vertical().id_salt("dict_preset_test_scroll");
+                        if let Some(y) = initial_scroll_y {
+                            area = area.vertical_scroll_offset(y);
+                        }
+                        area.show(ui, |ui| {
+                            render_dictionary_and_snippets(ui, &p, &view, state, &mut actions);
+                        });
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| collect_texts(&c.shape, &mut texts));
+            texts
+        };
+
+        // Pre-scroll down so the header is off-screen before adding the preset pack, proving
+        // take_scroll_to_top() genuinely snaps back to the top header + Undo/Dismiss banner.
+        let mut state = DictionaryUiState {
+            tab: DictionaryTab::Dictionary,
+            sort: DictionarySort::Alpha,
+            ..Default::default()
+        };
+        let _ = run_frame(&mut state, &dict_store, 720.0, None, vec![]);
+        let pre_scrolled = run_frame(&mut state, &dict_store, 720.0, Some(420.0), vec![]);
+        assert!(
+            pre_scrolled
+                .iter()
+                .find(|(t, _)| t == "Dictionary & snippets")
+                .is_none_or(|(_, r)| r.top() < 0.0),
+            "Pre-scrolled setup must push header off-screen"
+        );
+
+        // Also seed a snippet preset undo banner to prove Dismiss clears only the active tab.
+        let mut snip_copy = settings.snippets.clone();
+        state
+            .presets
+            .change_snippet(
+                &mut snip_copy,
+                &dict_store,
+                crate::ui::presets::Change::Save {
+                    value: Snippet {
+                        trigger: "plain language prompt".into(),
+                        expansion: "Rewrite plainly.".into(),
+                        enabled: true,
+                        category: "Chat prompts".into(),
+                        preset_id: "S04".into(),
+                        ..Default::default()
+                    },
+                    expected: None,
+                },
+            )
+            .unwrap();
+
+        state
+            .presets
+            .change_words(
+                &mut dict_store,
+                &settings.snippets,
+                crate::ui::presets::Change::Words {
+                    pack: "D03".into(),
+                    terms: vec![
+                        "FastAPI".into(),
+                        "GitLab".into(),
+                        "Kubernetes".into(),
+                        "PostgreSQL".into(),
+                        "SQLite".into(),
+                        "VS Code".into(),
+                    ],
+                },
+            )
+            .unwrap();
+        state.presets.error("Simulated failed undo notice".into());
+
+        // Frame 1 schedules instant scroll-to-top; Frame 2 arrives at offset 0 & requests repaint;
+        // Frame 3 renders content_ui at offset 0 with the header and Undo/Dismiss banner in view.
+        let _ = run_frame(&mut state, &dict_store, 720.0, None, vec![]);
+        let _ = run_frame(&mut state, &dict_store, 720.0, None, vec![]);
+        let texts_frame2 = run_frame(&mut state, &dict_store, 720.0, None, vec![]);
+
+        let header = texts_frame2
+            .iter()
+            .find(|(t, _)| t == "Dictionary & snippets")
+            .expect("Dictionary & snippets header must remain visible");
+        assert!(
+            header.1.top() >= 0.0 && header.1.bottom() <= 140.0,
+            "Header scrolled off top after preset pack add: {:?}",
+            header.1
+        );
+        let added_msg = texts_frame2
+            .iter()
+            .find(|(t, _)| t == "Added 6 words")
+            .expect("Added 6 words banner must remain visible");
+        assert!(
+            added_msg.1.top() >= 0.0 && added_msg.1.bottom() <= 260.0,
+            "Added 6 words banner scrolled off top after preset pack add: {:?}",
+            added_msg.1
+        );
+        let undo_btn = texts_frame2
+            .iter()
+            .find(|(t, _)| t == "Undo")
+            .expect("Undo button must remain visible");
+        assert!(
+            undo_btn.1.top() >= 0.0 && undo_btn.1.bottom() <= 260.0,
+            "Undo button scrolled off top after preset pack add: {:?}",
+            undo_btn.1
+        );
+        let dismiss_btn = texts_frame2
+            .iter()
+            .find(|(t, _)| t == "Dismiss")
+            .expect("Dismiss button must render on preset undo banner");
+        assert!(
+            texts_frame2.iter().any(|(t, _)| t == "Simulated failed undo notice"),
+            "Failed-undo notice should render before Dismiss"
+        );
+
+        // Clicking Dismiss clears the active Dictionary banner + notice while keeping Snippets undo intact.
+        let dismiss_pos = dismiss_btn.1.center();
+        let _ = run_frame(
+            &mut state,
+            &dict_store,
+            720.0,
+            None,
+            vec![
+                egui::Event::PointerMoved(dismiss_pos),
+                egui::Event::PointerButton {
+                    pos: dismiss_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut state,
+            &dict_store,
+            720.0,
+            None,
+            vec![
+                egui::Event::PointerMoved(dismiss_pos),
+                egui::Event::PointerButton {
+                    pos: dismiss_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let after_dismiss = run_frame(&mut state, &dict_store, 720.0, None, vec![]);
+        assert!(
+            !after_dismiss.iter().any(|(t, _)| t == "Added 6 words"),
+            "Dismiss must clear Dictionary preset undo banner"
+        );
+        assert!(
+            !after_dismiss.iter().any(|(t, _)| t == "Simulated failed undo notice"),
+            "Dismiss must also clear orphaned preset error notice"
+        );
+
+        // Check both Desk (720px) and Compact (480px) widths for inline "From presets" badge on
+        // Dictionary rows and Snippets rows (and confirm Snippets undo banner survived Dictionary Dismiss).
+        for width in [720.0_f32, 480.0_f32] {
+            state.tab = DictionaryTab::Dictionary;
+            state.dict_search = "fast".into();
+            let dict_texts = run_frame(&mut state, &dict_store, width, None, vec![]);
+            let fastapi = dict_texts
+                .iter()
+                .find(|(t, _)| t == "FastAPI")
+                .expect("FastAPI row must render when filtered");
+            let dict_badge = dict_texts
+                .iter()
+                .find(|(t, _)| t == "From presets")
+                .expect("From presets badge must render on FastAPI row");
+            assert!(
+                (dict_badge.1.center().y - fastapi.1.center().y).abs() <= 6.0,
+                "From presets badge must sit inline with FastAPI at width={width}, got badge={:?} vs word={:?}",
+                dict_badge.1,
+                fastapi.1
+            );
+
+            state.tab = DictionaryTab::Snippets;
+            let snip_texts = run_frame(&mut state, &dict_store, width, None, vec![]);
+            assert!(
+                snip_texts.iter().any(|(t, _)| t == "Added Plain language"),
+                "Snippets preset undo banner must survive Dictionary Dismiss at width={width}"
+            );
+            let trig = snip_texts
+                .iter()
+                .find(|(t, _)| t == "follow-up reply")
+                .expect("Preset snippet trigger must render");
+            let snip_badge = snip_texts
+                .iter()
+                .find(|(t, _)| t == "From presets")
+                .expect("From presets badge must render on preset snippet row");
+            assert!(
+                (snip_badge.1.center().y - trig.1.center().y).abs() <= 6.0,
+                "From presets badge must sit inline with snippet trigger at width={width}, got badge={:?} vs trigger={:?}",
+                snip_badge.1,
+                trig.1
+            );
+        }
     }
 }

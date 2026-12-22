@@ -103,7 +103,7 @@ pub struct State {
     words: Option<WordUndo>,
     snippet: Option<(Snippet, Option<Snippet>)>,
     notice: Option<String>,
-    scroll: bool,
+    scroll_frames: u8,
 }
 impl State {
     pub fn preview(&mut self, dict: bool, query: &str) {
@@ -116,6 +116,14 @@ impl State {
     }
     pub fn is_open(&self) -> bool {
         self.popup.is_some()
+    }
+    pub fn take_scroll_to_top(&mut self, ctx: &Context) -> bool {
+        if self.scroll_frames == 0 {
+            return false;
+        }
+        self.scroll_frames -= 1;
+        ctx.request_repaint();
+        self.scroll_frames == 1
     }
     pub fn invalidate_words(&mut self) {
         self.words = None;
@@ -133,7 +141,7 @@ impl State {
     fn success(&mut self) {
         self.popup = None;
         self.notice = None;
-        self.scroll = true;
+        self.scroll_frames = 2;
     }
     pub fn change_words(
         &mut self,
@@ -1035,16 +1043,49 @@ pub fn show(
         })
     };
     if let Some(msg) = message {
-        ui.horizontal_wrapped(|ui| {
-            label(ui, &msg);
-            if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
-                actions.push(UiAction::Preset(if dict {
+        let mut clear_undo = false;
+        widgets::tinted_action_banner(
+            ui,
+            p,
+            p.accent,
+            CornerRadius::same(8),
+            Margin::symmetric(12, 8),
+            &msg,
+            true,
+            true,
+            |ui, rtl| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let undo_action = if dict {
                     Change::UndoWords
                 } else {
                     Change::UndoSnippet
-                }));
+                };
+                if rtl {
+                    if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                        clear_undo = true;
+                    }
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::Preset(undo_action));
+                    }
+                } else {
+                    if widgets::secondary_btn(ui, p, "Undo", true).clicked() {
+                        actions.push(UiAction::Preset(undo_action));
+                    }
+                    if widgets::ghost_btn(ui, p, "Dismiss", true).clicked() {
+                        clear_undo = true;
+                    }
+                }
+            },
+        );
+        if clear_undo {
+            if dict {
+                st.words = None;
+            } else {
+                st.snippet = None;
             }
-        });
+            st.notice = None;
+        }
+        ui.add_space(8.0);
     }
     if let Some(msg) = &st.notice {
         ui.colored_label(p.rec, msg);
@@ -1111,7 +1152,7 @@ pub fn show(
 }
 impl State {
     pub fn mark(
-        &mut self,
+        &self,
         ui: &mut Ui,
         p: &Palette,
         entry: Option<&DictionaryEntry>,
@@ -1130,11 +1171,7 @@ impl State {
             _ => false,
         };
         if persistent || is_recent {
-            let r = widgets::badge(ui, p, "From presets", Some(p.accent));
-            if is_recent && self.scroll {
-                r.scroll_to_me(Some(Align::Center));
-                self.scroll = false;
-            }
+            widgets::badge(ui, p, "From presets", Some(p.accent));
         }
     }
 }
