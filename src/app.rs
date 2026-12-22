@@ -12649,6 +12649,14 @@ impl DraftrApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let pad = f32::from(pad_x);
+                ui::widgets::paint_nav_backdrop(
+                    ui.painter(),
+                    egui::Rect::from_min_max(
+                        pos2(rect.left() - pad, rect.top()),
+                        pos2(rect.right() + pad, rect.bottom()),
+                    ),
+                    p,
+                );
                 ui.painter().line_segment(
                     [pos2(rect.left() - pad, rect.bottom()), pos2(rect.right() + pad, rect.bottom())],
                     Stroke::new(1.0_f32, p.line_soft()),
@@ -14325,6 +14333,14 @@ impl DraftrApp {
                     .show(ctx, |ui| {
                         let rect = ui.max_rect();
                         let pad = f32::from(nav.pad_x);
+                        ui::widgets::paint_nav_backdrop(
+                            ui.painter(),
+                            egui::Rect::from_min_max(
+                                pos2(rect.left() - pad, rect.top()),
+                                pos2(rect.right() + pad, rect.bottom()),
+                            ),
+                            p,
+                        );
                         ui.painter().line_segment(
                             [pos2(rect.left() - pad, rect.bottom()), pos2(rect.right() + pad, rect.bottom())],
                             Stroke::new(1.0_f32, p.line_soft()),
@@ -14544,6 +14560,14 @@ impl DraftrApp {
                     .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(pad_x, 12)))
                     .show(ctx, |ui| {
                         let rect = ui.max_rect();
+                        ui::widgets::paint_nav_backdrop(
+                            ui.painter(),
+                            egui::Rect::from_min_max(
+                                pos2(rect.left() - f32::from(pad_x), rect.top() - 12.0),
+                                pos2(rect.right() + f32::from(pad_x), rect.bottom() + 12.0),
+                            ),
+                            p,
+                        );
                         ui.painter().line_segment(
                             [
                                 pos2(rect.right() + f32::from(pad_x), rect.top() - 12.0),
@@ -14798,6 +14822,14 @@ impl DraftrApp {
                     .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(12, 0)))
                     .show(ctx, |ui| {
                         let rect = ui.max_rect();
+                        ui::widgets::paint_nav_backdrop(
+                            ui.painter(),
+                            egui::Rect::from_min_max(
+                                pos2(rect.left() - 12.0, rect.top()),
+                                pos2(rect.right() + 12.0, rect.bottom()),
+                            ),
+                            p,
+                        );
                         ui.painter().line_segment(
                             [pos2(rect.left() - 12.0, rect.bottom()), pos2(rect.right() + 12.0, rect.bottom())],
                             Stroke::new(1.0_f32, p.line_soft()),
@@ -17402,11 +17434,11 @@ impl DraftrApp {
             (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::MidnightBeacon, LayoutId::Sidebar, false, false, false),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::TitaniumBlack, LayoutId::Sidebar, false, false, false),
             (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::WalnutBrass, LayoutId::Desk, false, false, false),
-            (Page::Insights, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::CypressJade, LayoutId::Sidebar, false, false, false),
-            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::CeramicDaylight, LayoutId::Sidebar, false, false, false),
+            (Page::Insights, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ArcticFjord, LayoutId::Sidebar, false, false, false),
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::GildedLedger, LayoutId::Sidebar, false, false, false),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::CottonPress, LayoutId::Compact, false, false, false),
-            (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::AlabasterStone, LayoutId::Compact, false, false, false),
-            (Page::Tasks, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::SageMineral, LayoutId::Compact, false, false, false),
+            (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::RoseQuartz, LayoutId::Compact, false, false, false),
+            (Page::Tasks, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::KilnClay, LayoutId::Compact, false, false, false),
             // Dictation Only at standard width (Desk 920x720)
             (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
             (Page::Dictionary, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
@@ -31977,10 +32009,10 @@ mod close_policy_tests {
 
         // Picking any of the 8 color swatches clears High Contrast immediately.
         app.handle_actions(&ctx, vec![UiAction::SetHighContrast(true)]);
-        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::CeramicDaylight)]);
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::GildedLedger)]);
         assert!(!app.settings.is_high_contrast());
-        assert_eq!(app.settings.theme, ThemeId::CeramicDaylight);
-        assert_eq!(app.settings.effective_theme(), ThemeId::CeramicDaylight);
+        assert_eq!(app.settings.theme, ThemeId::GildedLedger);
+        assert_eq!(app.settings.effective_theme(), ThemeId::GildedLedger);
 
         // Command palette exposes High Contrast toggle alongside the 8 curated themes.
         let cmds = app.build_palette_commands();

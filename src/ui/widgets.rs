@@ -1082,18 +1082,24 @@ fn grain_mesh(ctx: &egui::Context, rect: Rect, dark: bool) -> Shape {
     Shape::mesh(mesh)
 }
 
-fn rounded_rect_grain_mesh(ctx: &egui::Context, rect: Rect, radius: f32, dark: bool) -> Shape {
+fn rounded_rect_texture_mesh(tex_id: egui::TextureId, rect: Rect, radius: f32, tile_size: f32) -> Shape {
     use std::f32::consts::{FRAC_PI_2, PI};
-    if !rect.is_positive() {
+    if !rect.is_positive() || !rect.is_finite() {
         return Shape::Noop;
     }
+    let tile = tile_size.max(8.0);
     let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
     if r <= 0.5 {
-        return grain_mesh(ctx, rect, dark);
+        let mut mesh = egui::Mesh::with_texture(tex_id);
+        let uv = Rect::from_min_max(
+            pos2(0.0, 0.0),
+            pos2((rect.width() / tile).max(0.1), (rect.height() / tile).max(0.1)),
+        );
+        mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+        return Shape::mesh(mesh);
     }
-    let tex = canvas_grain_texture(ctx, dark);
-    let mut mesh = egui::Mesh::with_texture(tex.id());
-    let uv_at = |pt: Pos2| pos2((pt.x - rect.left()) / 64.0, (pt.y - rect.top()) / 64.0);
+    let mut mesh = egui::Mesh::with_texture(tex_id);
+    let uv_at = |pt: Pos2| pos2((pt.x - rect.left()) / tile, (pt.y - rect.top()) / tile);
     let center = rect.center();
     mesh.vertices.push(egui::epaint::Vertex {
         pos: center,
@@ -1123,6 +1129,398 @@ fn rounded_rect_grain_mesh(ctx: &egui::Context, rect: Rect, radius: f32, dark: b
         mesh.indices.extend_from_slice(&[0, 1 + i, 1 + ((i + 1) % ring)]);
     }
     Shape::mesh(mesh)
+}
+
+fn rounded_rect_grain_mesh(ctx: &egui::Context, rect: Rect, radius: f32, dark: bool) -> Shape {
+    if !rect.is_positive() || !rect.is_finite() {
+        return Shape::Noop;
+    }
+    let tex = canvas_grain_texture(ctx, dark);
+    rounded_rect_texture_mesh(tex.id(), rect, radius, 64.0)
+}
+
+#[inline]
+fn splitmix_hash(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Cached seamless 256x256 procedural material & chiaroscuro ground texture for the 8 blind-tested
+/// studio themes. Keyed by `(bg, accent, material, dark)` and tiled on GPU at 0% per-frame CPU cost.
+fn tactile_canvas_texture(ctx: &egui::Context, p: &Palette) -> TextureHandle {
+    let key = Id::new((
+        "draftr_tactile_canvas_v3",
+        p.bg.to_array(),
+        p.accent.to_array(),
+        p.material as u8,
+        p.dark,
+    ));
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
+        return tex;
+    }
+    const N: usize = 256;
+    const TAU: f32 = std::f32::consts::TAU;
+    let base_r = f32::from(p.bg.r());
+    let base_g = f32::from(p.bg.g());
+    let base_b = f32::from(p.bg.b());
+    let acc_r = f32::from(p.accent.r());
+    let acc_g = f32::from(p.accent.g());
+    let acc_b = f32::from(p.accent.b());
+    // Blind A/B calibration: Rich (1.0x) on Dark themes, Bold Handcrafted (1.35x) on Light themes
+    let gain = if p.dark { 1.0_f32 } else { 1.35_f32 };
+    let fbm_tile = |u: f32, v: f32| -> f32 {
+        let a = (u * TAU).sin() * (v * TAU).cos();
+        let b = ((u * 2.0 + v) * TAU + 0.7).sin() * 0.50;
+        let c = ((u - v * 2.0) * TAU + 1.9).cos() * 0.38;
+        let d = ((u * 3.0 + v * 2.0) * TAU + 2.8).sin() * 0.22;
+        (a + b + c + d) * 0.24
+    };
+    let mut pixels = Vec::with_capacity(N * N);
+    for y in 0..N {
+        let v = y as f32 / N as f32;
+        let row_h = (splitmix_hash((y as u64).wrapping_mul(0x517cc1b727220a95)) & 0xff) as f32 / 255.0 - 0.5;
+        for x in 0..N {
+            let u = x as f32 / N as f32;
+            let h = splitmix_hash(((y as u64) << 16) | (x as u64) ^ ((p.material as u64) << 32));
+            let rnd = (h & 0xff) as f32 / 255.0 - 0.5;
+            let qx = fbm_tile(u, v);
+            let qy = fbm_tile(u + 0.37, v + 0.61);
+            let cloud = fbm_tile(u + 0.18 * qx, v + 0.18 * qy);
+
+            let (mut delta, mut tint) = match p.material {
+                crate::theme::MaterialTexture::CopperplateStipple => {
+                    // #1 Overall & #1 Light texture (1587.5 Elo): printmaker intaglio copperplate micro-stipple
+                    let dot = if x % 3 == 0 && y % 3 == 0 {
+                        if rnd > 0.0 { 8.5 } else { -8.5 }
+                    } else {
+                        0.0
+                    };
+                    let d = cloud * 8.0 + dot + rnd * 6.0;
+                    let t = (cloud + 0.20).clamp(0.0, 0.55) * 0.05;
+                    (d, t)
+                }
+                crate::theme::MaterialTexture::BrushedMetal => {
+                    // #1 Dark texture (1586.1 Elo, 14W-1L): fine broken horizontal CNC brushed anodized sheen
+                    let streak = ((u * 3.0 + row_h * 1.4) * TAU).sin() * 3.6 + row_h * 5.2;
+                    let d = cloud * 6.5 + streak + rnd * 4.4;
+                    let t = (cloud + 0.20).clamp(0.0, 0.50) * 0.04;
+                    (d, t)
+                }
+                crate::theme::MaterialTexture::WoodLeather => {
+                    // #2 Dark & Light texture (1584.4 Elo): organic roasted woodgrain & studio morocco leather
+                    let wave = ((v * 5.0 + cloud * 2.1 + (u * TAU).sin() * 0.25) * TAU).sin();
+                    let ring = (wave * 0.5 + 0.5).powf(1.55) - 0.45;
+                    let d = cloud * 8.5 + ring * 11.5 + rnd * 5.8;
+                    let t = (ring + 0.30).clamp(0.0, 0.65) * 0.065;
+                    (d, t)
+                }
+                crate::theme::MaterialTexture::VellumFiber | crate::theme::MaterialTexture::None => {
+                    // Archival stoneware / drafting vellum fibers & organic paper mottling
+                    let fib1 = if (x.wrapping_mul(3) + y) % 17 == 0 && (h & 3) == 0 { -7.5 } else { 0.0 };
+                    let fib2 = if (x + y.wrapping_mul(5)) % 21 == 0 && (h & 3) == 1 { 6.2 } else { 0.0 };
+                    let d = cloud * 9.0 + fib1 + fib2 + rnd * 5.8;
+                    let t = (cloud + 0.22).clamp(0.0, 0.50) * 0.042;
+                    (d, t)
+                }
+            };
+            delta *= gain;
+            tint *= gain.min(1.25);
+
+            let mut r = base_r + delta;
+            let mut g = base_g + delta;
+            let mut b = base_b + delta;
+            if tint > 0.001 {
+                r += (acc_r - r) * tint;
+                g += (acc_g - g) * tint;
+                b += (acc_b - b) * tint;
+            }
+            pixels.push(Color32::from_rgb(
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+            ));
+        }
+    }
+    let img = ColorImage { size: [N, N], pixels };
+    let opts = TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::Repeat,
+        mipmap_mode: None,
+    };
+    let tex = ctx.load_texture("tactile_canvas_v3", img, opts);
+    ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+    tex
+}
+
+fn tactile_canvas_mesh(ctx: &egui::Context, rect: Rect, p: &Palette) -> Shape {
+    if !rect.is_positive() || !rect.is_finite() {
+        return Shape::Noop;
+    }
+    let tex = tactile_canvas_texture(ctx, p);
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2((rect.width() / 256.0).max(0.25), (rect.height() / 256.0).max(0.25)),
+    );
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    Shape::mesh(mesh)
+}
+
+/// Cached seamless 128x128 semi-transparent tactile material surface overlay for cards, nav rails,
+/// and Lantern pills on the 8 blind-tested studio themes.
+fn tactile_card_grain_texture(ctx: &egui::Context, p: &Palette) -> TextureHandle {
+    let key = Id::new(("draftr_tactile_card_grain_v3", p.dark, p.material as u8));
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
+        return tex;
+    }
+    const N: usize = 128;
+    let mut pixels = Vec::with_capacity(N * N);
+    for y in 0..N {
+        let row_h = (splitmix_hash((y as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x42) & 0xff) as u8;
+        for x in 0..N {
+            let h = splitmix_hash(((y as u64) << 16) | (x as u64) ^ ((p.material as u64) << 33));
+            let v = (h & 0xff) as u8;
+            let bright = (h & 0x100) != 0;
+            let col = match p.material {
+                crate::theme::MaterialTexture::CopperplateStipple => {
+                    // Printmaker copperplate micro-stipple (crisp, zero banding)
+                    if x % 3 == 0 && y % 3 == 0 {
+                        if bright {
+                            let c = if p.dark { 10 + (v % 5) } else { 12 + (v % 6) };
+                            Color32::from_rgba_premultiplied(c, c, c, c.saturating_add(2))
+                        } else {
+                            Color32::from_rgba_premultiplied(2, 1, 0, if p.dark { 14 } else { 15 })
+                        }
+                    } else if bright {
+                        let c = if p.dark { 5 + (v % 4) } else { 7 + (v % 5) };
+                        Color32::from_rgba_premultiplied(c, c, c, c)
+                    } else {
+                        Color32::from_rgba_premultiplied(1, 1, 0, if p.dark { 7 + (v % 5) } else { 7 + (v % 6) })
+                    }
+                }
+                crate::theme::MaterialTexture::BrushedMetal => {
+                    // Fine broken horizontal CNC brushed anodized sheen (no harsh CRT scanlines)
+                    let brush = ((x as f32 * 0.049 + f32::from(row_h) * 0.07).sin() * 0.5 + 0.5) * 4.0;
+                    let micro = (v % 6) as f32 + brush;
+                    if bright {
+                        let c = (4.5 + micro * 0.72) as u8;
+                        Color32::from_rgba_premultiplied(c, c, c.saturating_add(1), c.saturating_add(3))
+                    } else {
+                        let a = if p.dark { (6.5 + micro * 0.85) as u8 } else { (6.0 + micro * 0.75) as u8 };
+                        Color32::from_rgba_premultiplied(1, 1, 1, a)
+                    }
+                }
+                crate::theme::MaterialTexture::WoodLeather => {
+                    // Organic walnut / pebbled morocco leather grain
+                    let wave = (y as f32 * 0.24 + (x as f32 * 0.049).sin() * 2.2).sin() * 0.5 + 0.5;
+                    let a = (7.5 + wave * 11.0) as u8;
+                    if bright {
+                        let c = 7 + (v % 5);
+                        Color32::from_rgba_premultiplied(c + 2, c, c.saturating_sub(1), c + 3)
+                    } else {
+                        Color32::from_rgba_premultiplied(3, 1, 0, a)
+                    }
+                }
+                crate::theme::MaterialTexture::VellumFiber | crate::theme::MaterialTexture::None => {
+                    // Fibrous stoneware / archival vellum deckle grain
+                    if (x.wrapping_mul(3) + y) % 17 == 0 && (h & 3) == 0 {
+                        Color32::from_rgba_premultiplied(5, 3, 2, 18)
+                    } else if (x + y.wrapping_mul(5)) % 21 == 0 && (h & 3) == 1 {
+                        Color32::from_rgba_premultiplied(14, 13, 12, 15)
+                    } else if bright {
+                        let c = 7 + (v % 6);
+                        Color32::from_rgba_premultiplied(c, c, c, c)
+                    } else {
+                        Color32::from_rgba_premultiplied(3, 2, 1, 7 + (v % 7))
+                    }
+                }
+            };
+            pixels.push(col);
+        }
+    }
+    let img = ColorImage { size: [N, N], pixels };
+    let opts = TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::Repeat,
+        mipmap_mode: None,
+    };
+    let tex = ctx.load_texture("tactile_card_grain_v3", img, opts);
+    ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+    tex
+}
+
+fn tactile_rounded_card_grain_mesh(
+    ctx: &egui::Context,
+    rect: Rect,
+    radius: f32,
+    p: &Palette,
+) -> Shape {
+    if !rect.is_positive() || !rect.is_finite() {
+        return Shape::Noop;
+    }
+    let tex = tactile_card_grain_texture(ctx, p);
+    rounded_rect_texture_mesh(tex.id(), rect, radius, 128.0)
+}
+
+/// On-brand Draftr architectural-acoustic studio emblem: sweeping `D` compass arc with outer
+/// degree ticks, axis crosshairs, and 3 vertical harmonic voice bars (matching `assets/draftr-icon.png`).
+fn push_draftr_studio_emblem(
+    shapes: &mut Vec<Shape>,
+    center: Pos2,
+    radius: f32,
+    minor_st: Stroke,
+    major_st: Stroke,
+) {
+    if radius < 8.0 {
+        return;
+    }
+    // Outer reference compass circle (whisper thin) + sweeping D compass arc (-95° .. +95°)
+    shapes.push(Shape::circle_stroke(center, radius * 1.18, minor_st));
+    let mut arc = Vec::with_capacity(25);
+    for i in 0..=24 {
+        let deg = -96.0_f32 + (i as f32 / 24.0) * 192.0;
+        let rad = deg.to_radians();
+        arc.push(pos2(center.x + rad.cos() * radius, center.y + rad.sin() * radius));
+    }
+    shapes.push(Shape::line(arc, major_st));
+    // Vertical D spine & subtle cardinal calibration ticks
+    shapes.push(Shape::line_segment(
+        [pos2(center.x - radius * 0.44, center.y - radius * 0.96), pos2(center.x - radius * 0.44, center.y + radius * 0.96)],
+        minor_st,
+    ));
+    for deg in [-90.0_f32, -45.0, 0.0, 45.0, 90.0, 180.0] {
+        let rad = deg.to_radians();
+        let p0 = pos2(center.x + rad.cos() * (radius * 1.12), center.y + rad.sin() * (radius * 1.12));
+        let p1 = pos2(center.x + rad.cos() * (radius * 1.28), center.y + rad.sin() * (radius * 1.28));
+        shapes.push(Shape::line_segment([p0, p1], minor_st));
+    }
+    // 3 harmonic voice bars inside the D arc (tall central voice bar + twin flanking bars)
+    for &(dx, hh, is_center) in &[
+        (-0.18_f32, 0.30_f32, false),
+        (0.06, 0.56, true),
+        (0.30, 0.30, false),
+    ] {
+        let bx = center.x + dx * radius;
+        let st = if is_center {
+            Stroke::new((major_st.width * 1.35).clamp(1.2, 2.4), major_st.color)
+        } else {
+            major_st
+        };
+        shapes.push(Shape::line_segment(
+            [pos2(bx, center.y - hh * radius), pos2(bx, center.y + hh * radius)],
+            st,
+        ));
+    }
+}
+
+/// Printer's / architectural registration target (`⊕` crosshair + ring).
+fn push_reg_target(shapes: &mut Vec<Shape>, center: Pos2, r: f32, st: Stroke) {
+    shapes.push(Shape::circle_stroke(center, r, st));
+    let arm = r * 1.65;
+    shapes.push(Shape::line_segment([pos2(center.x - arm, center.y), pos2(center.x + arm, center.y)], st));
+    shapes.push(Shape::line_segment([pos2(center.x, center.y - arm), pos2(center.x, center.y + arm)], st));
+}
+
+/// Tactile material texture, recessed inner edge shadow, and subtle on-brand Draftr ruler &
+/// compass emblem painted onto Sidebar / Desk / Compact navigation rails on Tactile 3D themes.
+pub fn paint_nav_backdrop(painter: &egui::Painter, rect: Rect, p: &Palette) {
+    if !p.tactile_3d || !rect.is_positive() || !rect.is_finite() {
+        return;
+    }
+    let mut shapes = Vec::new();
+    shapes.push(tactile_rounded_card_grain_mesh(painter.ctx(), rect, 0.0, p));
+
+    let is_vertical = rect.height() > rect.width() * 1.2;
+    let shadow_base = if p.dark { 58 } else { 20 };
+    if is_vertical {
+        for i in 0..3 {
+            let x = rect.right() - 1.0 - i as f32;
+            let a = (shadow_base / (i as u8 + 1)).max(4);
+            shapes.push(Shape::line_segment(
+                [pos2(x, rect.top()), pos2(x, rect.bottom())],
+                Stroke::new(1.0_f32, Color32::from_black_alpha(a)),
+            ));
+        }
+        if rect.height() >= 320.0 && rect.width() >= 130.0 {
+            let tick_col = blend(p.nav, p.accent, if p.dark { 0.22 } else { 0.18 });
+            let tick_minor = Stroke::new(0.8_f32, blend(p.nav, p.line, if p.dark { 0.22 } else { 0.20 }));
+            let tick_major = Stroke::new(1.0_f32, tick_col);
+            let mut y = rect.top() + 24.0;
+            let mut idx = 0usize;
+            while y < rect.bottom() - 20.0 {
+                let major = idx % 4 == 0;
+                let len = if major { 8.0 } else { 4.0 };
+                shapes.push(Shape::line_segment(
+                    [pos2(rect.left() + 2.0, y), pos2(rect.left() + 2.0 + len, y)],
+                    if major { tick_major } else { tick_minor },
+                ));
+                y += 24.0;
+                idx += 1;
+            }
+            let emb_minor = Stroke::new(0.9_f32, blend(p.nav, p.accent, if p.dark { 0.13 } else { 0.11 }));
+            let emb_major = Stroke::new(1.2_f32, blend(p.nav, p.accent, if p.dark { 0.20 } else { 0.16 }));
+            let emb_center = pos2(rect.center().x, rect.bottom() - 148.0);
+            push_draftr_studio_emblem(&mut shapes, emb_center, 34.0, emb_minor, emb_major);
+        }
+    } else {
+        for i in 0..3 {
+            let y = rect.bottom() - 1.0 - i as f32;
+            let a = (shadow_base / (i as u8 + 1)).max(4);
+            shapes.push(Shape::line_segment(
+                [pos2(rect.left(), y), pos2(rect.right(), y)],
+                Stroke::new(1.0_f32, Color32::from_black_alpha(a)),
+            ));
+        }
+    }
+    painter.with_clip_rect(rect).extend(shapes);
+}
+
+/// Subtle tactile material texture, 3D specular rim + bottom lip, and on-brand Draftr compass
+/// caliper craft inside the floating Lantern overlay pill for the 8 Tactile 3D Studio themes.
+pub fn paint_tactile_lantern_craft(painter: &egui::Painter, rect: Rect, p: &Palette) {
+    if !p.tactile_3d || !rect.is_positive() || !rect.is_finite() || rect.width() < 120.0 || rect.height() < 48.0 {
+        return;
+    }
+    let inner = rect.shrink(1.5);
+    let mut shapes = Vec::new();
+    shapes.push(tactile_rounded_card_grain_mesh(painter.ctx(), inner, 18.5, p));
+    // 3D top inner specular catch-light & bottom machined slab lip
+    let x0 = rect.left() + 20.0;
+    let x1 = rect.right() - 20.0;
+    if x1 > x0 {
+        shapes.push(Shape::line_segment(
+            [pos2(x0, rect.top() + 1.5), pos2(x1, rect.top() + 1.5)],
+            Stroke::new(1.0_f32, Color32::from_white_alpha(if p.dark { 42 } else { 225 })),
+        ));
+        shapes.push(Shape::line_segment(
+            [pos2(x0, rect.bottom() - 1.5), pos2(x1, rect.bottom() - 1.5)],
+            Stroke::new(1.0_f32, Color32::from_black_alpha(if p.dark { 86 } else { 26 })),
+        ));
+    }
+    // Subtle on-brand Draftr compass arcs & corner registration ticks strictly inside the pill bezel
+    let arc_col = blend(p.surface, p.accent, if p.dark { 0.20 } else { 0.16 });
+    let arc_st = Stroke::new(0.95_f32, arc_col);
+    let orig = pos2(rect.right() - 18.0, rect.top() + 14.0);
+    for &r in &[28.0_f32, 52.0, 78.0] {
+        shapes.push(Shape::circle_stroke(orig, r, arc_st));
+    }
+    let tick_st = Stroke::new(1.0_f32, blend(p.surface, p.accent, if p.dark { 0.30 } else { 0.24 }));
+    let ins = 9.0_f32;
+    let arm = 5.0_f32;
+    for (cx, cy, dx, dy) in [
+        (rect.left() + ins, rect.top() + ins, arm, arm),
+        (rect.right() - ins, rect.top() + ins, -arm, arm),
+        (rect.left() + ins, rect.bottom() - ins, arm, -arm),
+        (rect.right() - ins, rect.bottom() - ins, -arm, -arm),
+    ] {
+        shapes.push(Shape::line_segment([pos2(cx, cy), pos2(cx + dx, cy)], tick_st));
+        shapes.push(Shape::line_segment([pos2(cx, cy), pos2(cx, cy + dy)], tick_st));
+    }
+    painter.with_clip_rect(inner).extend(shapes);
 }
 
 /// Cached seamless 256x256 dark archival sketchbook dot-grid & subtle mineral-moss GPU texture
@@ -1285,10 +1683,22 @@ fn seigaiha_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, major: Co
     Shape::mesh(mesh)
 }
 
-/// Cached seamless 96x96 GPU dot-matrix tile for `CanvasMotif::HarmonicConstellation`.
-fn constellation_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, major: Color32) -> Shape {
+/// Cached seamless 96x96 GPU dot-matrix tile using translucent ink alpha so dots blend cleanly
+/// into textured paper/wood grounds instead of stamping opaque flat circles over the grain.
+fn constellation_tile_mesh(
+    ctx: &egui::Context,
+    rect: Rect,
+    base: Color32,
+    minor_alpha: u8,
+    major_alpha: u8,
+) -> Shape {
     const N: usize = 96;
-    let key = Id::new(("draftr_constellation_tile_v1", minor.to_array(), major.to_array()));
+    let key = Id::new((
+        "draftr_constellation_tile_v2",
+        base.to_array(),
+        minor_alpha,
+        major_alpha,
+    ));
     let tex = if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         tex
     } else {
@@ -1296,8 +1706,8 @@ fn constellation_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, majo
         for gy in (0..N).step_by(24) {
             for gx in (0..N).step_by(24) {
                 let is_node = gx == 0 && gy == 0;
-                let rad = if is_node { 1.7_f32 } else { 1.0_f32 };
-                let col = if is_node { major } else { minor };
+                let rad = if is_node { 1.35_f32 } else { 0.85_f32 };
+                let alpha = if is_node { major_alpha } else { minor_alpha };
                 let cx = gx as f32 + 12.0;
                 let cy = gy as f32 + 12.0;
                 for dy in -2..=2_i32 {
@@ -1308,10 +1718,10 @@ fn constellation_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, majo
                         let cov = (rad + 0.5 - dist).clamp(0.0, 1.0);
                         if cov > 0.02 {
                             pixels[py * N + px] = Color32::from_rgba_unmultiplied(
-                                col.r(),
-                                col.g(),
-                                col.b(),
-                                (cov * 255.0).round() as u8,
+                                base.r(),
+                                base.g(),
+                                base.b(),
+                                (cov * f32::from(alpha)).round() as u8,
                             );
                         }
                     }
@@ -1325,7 +1735,7 @@ fn constellation_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, majo
             wrap_mode: egui::TextureWrapMode::Repeat,
             mipmap_mode: None,
         };
-        let tex = ctx.load_texture("constellation_tile", img, opts);
+        let tex = ctx.load_texture("constellation_tile_v2", img, opts);
         ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
         tex
     };
@@ -1893,11 +2303,232 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
     }
     let minor_col = blend(p.bg, base, f32::from(minor_w) / 255.0);
     let major_col = blend(p.bg, base, f32::from(major_w) / 255.0);
-    let minor_st = Stroke::new(0.8_f32, minor_col);
-    let major_st = Stroke::new(1.05_f32, major_col);
+    let focal_col = blend(p.bg, base, (f32::from(major_w) * 1.42).min(72.0) / 255.0);
+    let minor_st = Stroke::new(if p.tactile_3d { 0.95_f32 } else { 0.8_f32 }, minor_col);
+    let major_st = Stroke::new(if p.tactile_3d { 1.25_f32 } else { 1.05_f32 }, major_col);
+    let focal_st = Stroke::new(1.35_f32, focal_col);
 
     match p.motif {
         crate::theme::CanvasMotif::None => return,
+        crate::theme::CanvasMotif::AcousticSchematic => {
+            // Kiln Clay: Vellum fiber paper + translucent 24px registration micro-dots + Draftr D-caliper protractor + VU dB ladder
+            let mut shapes = vec![
+                tactile_canvas_mesh(painter.ctx(), rect, p),
+                constellation_tile_mesh(painter.ctx(), rect, base, minor_w, major_w),
+            ];
+            let w = rect.width();
+            let h = rect.height();
+            let origin = pos2(rect.right() - w * 0.14, rect.top() + h * 0.14);
+            for &(r, is_major) in &[(68.0_f32, false), (128.0, true), (196.0, false), (272.0, true)] {
+                shapes.push(Shape::circle_stroke(origin, r, if is_major { major_st } else { minor_st }));
+            }
+            // 15° caliper vernier ticks along r = 128..138
+            for deg_i in 0..24 {
+                let rad = (deg_i as f32 * 15.0).to_radians();
+                let is_maj = deg_i % 3 == 0;
+                let r0 = 124.0_f32;
+                let r1 = if is_maj { 140.0 } else { 133.0 };
+                shapes.push(Shape::line_segment(
+                    [
+                        pos2(origin.x + rad.cos() * r0, origin.y + rad.sin() * r0),
+                        pos2(origin.x + rad.cos() * r1, origin.y + rad.sin() * r1),
+                    ],
+                    if is_maj { focal_st } else { minor_st },
+                ));
+            }
+            // 45° architectural caliper construction chords
+            for deg in [120.0_f32, 135.0, 150.0, 165.0] {
+                let rad = deg.to_radians();
+                let len = w.hypot(h) * 0.42;
+                shapes.push(Shape::line_segment(
+                    [origin, pos2(origin.x + rad.cos() * len, origin.y + rad.sin() * len)],
+                    minor_st,
+                ));
+            }
+            push_draftr_studio_emblem(&mut shapes, origin, 32.0, minor_st, focal_st);
+
+            // Right-margin vertical studio dB / VU calibration ladder
+            if w >= 160.0 && h >= 120.0 {
+                let rx = rect.right() - 10.0;
+                shapes.push(Shape::line_segment([pos2(rx, rect.top() + 18.0), pos2(rx, rect.bottom() - 18.0)], minor_st));
+                let mut y = rect.top() + 24.0;
+                let mut idx = 0usize;
+                while y < rect.bottom() - 20.0 {
+                    let is_maj = idx % 4 == 0;
+                    let len = if is_maj { 13.0 } else { 6.5 };
+                    shapes.push(Shape::line_segment(
+                        [pos2(rx - len, y), pos2(rx, y)],
+                        if is_maj { focal_st } else { minor_st },
+                    ));
+                    y += 16.0;
+                    idx += 1;
+                }
+            }
+            // Twin phase-locked studio oscilloscope standing-wave envelopes across lower third
+            let step = (w / 36.0).clamp(8.0, 22.0);
+            let amp = (h * 0.036).clamp(4.0, 24.0);
+            for &(y_frac, phase, is_maj) in &[(0.74_f32, 0.0_f32, true), (0.81, 1.35, false), (0.88, 2.5, true)] {
+                let base_y = rect.top() + h * y_frac;
+                let mut pts = Vec::new();
+                let mut x = rect.left();
+                loop {
+                    let u = ((x - rect.left()) / w.max(1.0)) * std::f32::consts::TAU;
+                    let env = (u * 0.5).sin().abs().max(0.35);
+                    let dy = (u * 2.0 + phase).sin() * amp * env + (u * 4.0 - phase).cos() * (amp * 0.28);
+                    pts.push(pos2(x, base_y + dy));
+                    if x >= rect.right() {
+                        break;
+                    }
+                    x = (x + step).min(rect.right());
+                }
+                shapes.push(Shape::line(pts, if is_maj { major_st } else { minor_st }));
+            }
+            if w >= 120.0 && h >= 80.0 {
+                for corner in [
+                    pos2(rect.left() + 16.0, rect.top() + 16.0),
+                    pos2(rect.left() + 16.0, rect.bottom() - 16.0),
+                ] {
+                    push_reg_target(&mut shapes, corner, 4.0, focal_st);
+                }
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
+        crate::theme::CanvasMotif::TopographicContours => {
+            // Titanium Black (#1 Dark pattern, 1573.9 Elo, 11W-2L): Pure multi-ridge sculpted topographic
+            // terrain elevation contours across the full desk + upper-right Draftr survey compass (zero Seigaiha).
+            let mut shapes = vec![tactile_canvas_mesh(painter.ctx(), rect, p)];
+            let w = rect.width();
+            let h = rect.height();
+            let step = (w / 36.0).clamp(8.0, 22.0);
+            let amp = (h * 0.042).clamp(5.0, 30.0);
+            for band in 0..9 {
+                let base_y = rect.top() + h * (0.08 + band as f32 * 0.105);
+                let phase = band as f32 * 0.74;
+                let mut pts = Vec::new();
+                let mut x = rect.left();
+                loop {
+                    let u = ((x - rect.left()) / w.max(1.0)) * std::f32::consts::TAU;
+                    let dy = (u * 1.1 + phase).sin() * amp
+                        + (u * 2.25 - phase * 0.55).cos() * (amp * 0.44)
+                        + (u * 3.6 + phase * 0.35).sin() * (amp * 0.18);
+                    pts.push(pos2(x, base_y + dy));
+                    if x >= rect.right() {
+                        break;
+                    }
+                    x = (x + step).min(rect.right());
+                }
+                let st = if band % 3 == 0 {
+                    focal_st
+                } else if band % 2 == 0 {
+                    major_st
+                } else {
+                    minor_st
+                };
+                shapes.push(Shape::line(pts, st));
+            }
+            if w >= 180.0 && h >= 120.0 {
+                let c = pos2(rect.right() - 62.0, rect.top() + 62.0);
+                shapes.push(Shape::circle_stroke(c, 46.0, major_st));
+                shapes.push(Shape::circle_stroke(c, 78.0, minor_st));
+                push_draftr_studio_emblem(&mut shapes, c, 28.0, minor_st, focal_st);
+                for corner in [
+                    pos2(rect.left() + 18.0, rect.top() + 18.0),
+                    pos2(rect.right() - 18.0, rect.bottom() - 18.0),
+                    pos2(rect.left() + 18.0, rect.bottom() - 18.0),
+                ] {
+                    push_reg_target(&mut shapes, corner, 4.0, focal_st);
+                }
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
+        crate::theme::CanvasMotif::IsometricDraft => {
+            // Arctic Fjord (#2 Dark pattern, 1562.6 Elo, 10W-2L): 30° isometric architectural axonometric
+            // drafting mesh + corner survey registration targets & Draftr compass emblem.
+            let mut shapes = vec![tactile_canvas_mesh(painter.ctx(), rect, p)];
+            let w = rect.width();
+            let h = rect.height();
+            let sp = 34.0_f32;
+            let inv_tan30 = 1.732_050_8_f32; // 1 / tan(30°) = sqrt(3)
+            let dx_span = h * inv_tan30;
+
+            let mut x = (rect.left() / sp).ceil() * sp;
+            let mut col_i = 0usize;
+            while x < rect.right() {
+                let st = if col_i.is_multiple_of(3) { major_st } else { minor_st };
+                shapes.push(Shape::line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], st));
+                x += sp;
+                col_i += 1;
+            }
+            let start_k = -(dx_span / sp).ceil() as i32 - 1;
+            let end_k = ((w + dx_span) / sp).ceil() as i32 + 1;
+            for k in start_k..=end_k {
+                let st = if k.rem_euclid(3) == 0 { major_st } else { minor_st };
+                let x0 = rect.left() + k as f32 * sp;
+                shapes.push(Shape::line_segment(
+                    [pos2(x0, rect.top()), pos2(x0 + dx_span, rect.bottom())],
+                    st,
+                ));
+                shapes.push(Shape::line_segment(
+                    [pos2(x0, rect.top()), pos2(x0 - dx_span, rect.bottom())],
+                    st,
+                ));
+            }
+            if w >= 180.0 && h >= 120.0 {
+                let c = pos2(rect.right() - 62.0, rect.top() + 62.0);
+                shapes.push(Shape::circle_stroke(c, 50.0, major_st));
+                push_draftr_studio_emblem(&mut shapes, c, 28.0, minor_st, focal_st);
+                for corner in [
+                    pos2(rect.left() + 18.0, rect.top() + 18.0),
+                    pos2(rect.right() - 18.0, rect.bottom() - 18.0),
+                    pos2(rect.left() + 18.0, rect.bottom() - 18.0),
+                ] {
+                    push_reg_target(&mut shapes, corner, 4.0, focal_st);
+                }
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
+        crate::theme::CanvasMotif::GoldenRatioPlate => {
+            // Walnut & Brass / Rose Quartz: Organic wood/leather grain + translucent micro-dots + Vitruvian Fibonacci spiral
+            let mut shapes = vec![
+                tactile_canvas_mesh(painter.ctx(), rect, p),
+                constellation_tile_mesh(painter.ctx(), rect, base, minor_w, major_w),
+            ];
+            let w = rect.width();
+            let h = rect.height();
+            let rule_col = blend(p.bg, p.accent, 0.24);
+            let mx = rect.left() + 18.0;
+            if w > 96.0 {
+                shapes.push(Shape::line_segment([pos2(mx, rect.top()), pos2(mx, rect.bottom())], Stroke::new(1.2_f32, rule_col)));
+                shapes.push(Shape::line_segment([pos2(mx + 4.0, rect.top()), pos2(mx + 4.0, rect.bottom())], minor_st));
+                let mut y = rect.top() + 36.0;
+                while y < rect.bottom() - 24.0 {
+                    shapes.push(Shape::line_segment([pos2(mx - 5.0, y), pos2(mx + 4.0, y)], major_st));
+                    y += 48.0;
+                }
+            }
+            // Engraved Vitruvian Fibonacci golden-ratio drafting plate in upper-right
+            let fib_scale = (w / 560.0).clamp(0.75, 1.45);
+            let fib_origin = pos2(rect.right() - 148.0 * fib_scale, rect.top() + 20.0);
+            push_fibonacci_spiral(&mut shapes, fib_origin, fib_scale, major_col, focal_col);
+            // Lower-left orthographic compass quadrant arcs & horizon drafting line
+            let qc = pos2(rect.left() + 28.0, rect.bottom() - 24.0);
+            for &(r, is_maj) in &[(76.0_f32, true), (136.0, false), (204.0, true)] {
+                shapes.push(Shape::circle_stroke(qc, r, if is_maj { major_st } else { minor_st }));
+            }
+            if w >= 220.0 && h >= 140.0 {
+                push_draftr_studio_emblem(&mut shapes, pos2(rect.left() + 62.0, rect.bottom() - 62.0), 26.0, minor_st, focal_st);
+                shapes.push(Shape::line_segment(
+                    [pos2(rect.left() + 22.0, rect.bottom() - 28.0), pos2(rect.right() - 18.0, rect.bottom() - 28.0)],
+                    minor_st,
+                ));
+                push_reg_target(&mut shapes, pos2(rect.right() - 18.0, rect.bottom() - 28.0), 4.5, focal_st);
+            }
+            painter.with_clip_rect(rect).extend(shapes);
+            return;
+        }
         crate::theme::CanvasMotif::LiquidLightShow => {
             let mut shapes = Vec::new();
             shapes.push(prism_liquid_light_mesh(painter.ctx(), rect));
@@ -2055,8 +2686,11 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
             return;
         }
         crate::theme::CanvasMotif::CymaticIsobars => {
-            // Calm multi-octave acoustic cymatic elevation contours (Rose Pine / Rose Dawn)
+            // Calm multi-octave acoustic cymatic elevation contours (Rose Pine / Rose Dawn + upgraded Chladni plate on Sage Mineral)
             let mut shapes = Vec::new();
+            if p.tactile_3d {
+                shapes.push(tactile_canvas_mesh(painter.ctx(), rect, p));
+            }
             let w = rect.width();
             let h = rect.height();
             let step = (w / 32.0).clamp(10.0, 24.0);
@@ -2078,7 +2712,39 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
                 }
                 shapes.push(Shape::line(pts, if band % 3 == 0 { major_st } else { minor_st }));
             }
-            if p.textured {
+            if p.tactile_3d && w >= 160.0 && h >= 120.0 {
+                // Chladni 6-petal standing-wave nodal rosette & resonance rings in upper-right
+                let rc = pos2(rect.right() - w * 0.14, rect.top() + h * 0.18);
+                for &(r_base, is_maj) in &[(64.0_f32, true), (112.0, false)] {
+                    let mut petal = Vec::with_capacity(73);
+                    for i in 0..=72 {
+                        let theta = (i as f32 / 72.0) * std::f32::consts::TAU;
+                        let r = r_base * (1.0 + 0.20 * (6.0 * theta).cos());
+                        petal.push(pos2(rc.x + theta.cos() * r, rc.y + theta.sin() * r));
+                    }
+                    shapes.push(Shape::line(petal, if is_maj { focal_st } else { major_st }));
+                }
+                for &r in &[88.0_f32, 152.0] {
+                    shapes.push(Shape::circle_stroke(rc, r, minor_st));
+                }
+                for deg_i in 0..6 {
+                    let rad = (deg_i as f32 * 30.0).to_radians();
+                    shapes.push(Shape::line_segment(
+                        [
+                            pos2(rc.x - rad.cos() * 140.0, rc.y - rad.sin() * 140.0),
+                            pos2(rc.x + rad.cos() * 140.0, rc.y + rad.sin() * 140.0),
+                        ],
+                        minor_st,
+                    ));
+                }
+                push_draftr_studio_emblem(&mut shapes, pos2(rect.left() + 56.0, rect.bottom() - 56.0), 28.0, minor_st, focal_st);
+                for corner in [
+                    pos2(rect.left() + 18.0, rect.top() + 18.0),
+                    pos2(rect.right() - 18.0, rect.bottom() - 18.0),
+                ] {
+                    push_reg_target(&mut shapes, corner, 4.0, focal_st);
+                }
+            } else if p.textured {
                 shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
             }
             painter.with_clip_rect(rect).extend(shapes);
@@ -2089,8 +2755,9 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
             let mut shapes = vec![constellation_tile_mesh(
                 painter.ctx(),
                 rect,
-                minor_col,
-                major_col,
+                base,
+                minor_w,
+                major_w,
             )];
             let orb_c = pos2(rect.right() - 28.0, rect.top() + 28.0);
             for &r in &[96.0_f32, 168.0, 260.0] {
@@ -2125,15 +2792,19 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
         }
         crate::theme::CanvasMotif::BeaconFresnel | crate::theme::CanvasMotif::WoodcutPress => {
             let mut shapes = Vec::new();
+            if p.tactile_3d {
+                shapes.push(tactile_canvas_mesh(painter.ctx(), rect, p));
+            }
             let w = rect.width();
             let h = rect.height();
             let step = (w / 28.0).clamp(10.0, 28.0);
-            let amp = (h * 0.032).clamp(3.0, 22.0);
+            let amp = (h * 0.034).clamp(3.5, 24.0);
             let bands: &[(f32, f32, f32, bool)] = &[
-                (0.56, 0.0, 1.0, false),
-                (0.69, 1.15, 0.88, true),
-                (0.80, 2.25, 0.78, false),
-                (0.90, 3.10, 0.65, true),
+                (0.50, 0.0, 1.05, false),
+                (0.61, 0.95, 0.96, true),
+                (0.72, 1.90, 0.88, false),
+                (0.82, 2.75, 0.78, true),
+                (0.91, 3.55, 0.65, false),
             ];
             for &(y_frac, phase, scale, is_major) in bands {
                 let base_y = rect.top() + h * y_frac;
@@ -2151,35 +2822,75 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
                 }
                 shapes.push(Shape::line(pts, if is_major { major_st } else { minor_st }));
             }
-            let origin = pos2(rect.right() - w * 0.14, rect.top() + h * 0.10);
-            let ray_len = w.hypot(h) * 0.45;
+            let origin = pos2(rect.right() - w * 0.13, rect.top() + h * 0.12);
+            let ray_len = w.hypot(h) * 0.56;
             if p.motif == crate::theme::CanvasMotif::BeaconFresnel {
-                for &r in &[64.0_f32, 128.0, 208.0, 304.0] {
-                    shapes.push(Shape::circle_stroke(origin, r, minor_st));
+                for &(r, is_maj) in &[
+                    (52.0_f32, true),
+                    (98.0, true),
+                    (154.0, false),
+                    (222.0, true),
+                    (304.0, false),
+                ] {
+                    shapes.push(Shape::circle_stroke(origin, r, if is_maj { major_st } else { minor_st }));
+                }
+                // 36-tick 10° engraved lighthouse compass bezel around r = 98..108
+                for deg_i in 0..36 {
+                    let rad = (deg_i as f32 * 10.0).to_radians();
+                    let is_maj = deg_i % 3 == 0;
+                    let r0 = 96.0_f32;
+                    let r1 = if is_maj { 110.0 } else { 103.0 };
+                    shapes.push(Shape::line_segment(
+                        [
+                            pos2(origin.x + rad.cos() * r0, origin.y + rad.sin() * r0),
+                            pos2(origin.x + rad.cos() * r1, origin.y + rad.sin() * r1),
+                        ],
+                        if is_maj { focal_st } else { minor_st },
+                    ));
+                }
+                for (i, deg) in [-172.0_f32, -156.0, -140.0, -124.0, -108.0, -92.0, -76.0].iter().enumerate() {
+                    let rad = deg.to_radians();
+                    let end = pos2(origin.x + rad.cos() * ray_len, origin.y - rad.sin() * ray_len);
+                    shapes.push(Shape::line_segment([origin, end], if i % 2 == 0 { major_st } else { minor_st }));
+                }
+                if w >= 240.0 && h >= 140.0 {
+                    push_draftr_studio_emblem(&mut shapes, pos2(rect.left() + 56.0, rect.bottom() - 56.0), 32.0, minor_st, focal_st);
+                }
+            } else {
+                // WoodcutPress: Engraved rosette medallion + 11 sunburst/soundwave rays + letterpress registration frame + vermilion rule
+                for &r in &[28.0_f32, 56.0, 96.0] {
+                    shapes.push(Shape::circle_stroke(origin, r, major_st));
+                }
+                for i in 0..11 {
+                    let deg = -176.0_f32 + i as f32 * 10.5;
+                    let rad = deg.to_radians();
+                    let end = pos2(origin.x + rad.cos() * ray_len, origin.y - rad.sin() * ray_len);
+                    shapes.push(Shape::line_segment([origin, end], if i % 2 == 0 { major_st } else { minor_st }));
+                }
+                if w >= 120.0 && h >= 80.0 {
+                    shapes.push(Shape::rect_stroke(
+                        rect.shrink(8.0),
+                        CornerRadius::same(2),
+                        major_st,
+                        StrokeKind::Inside,
+                    ));
+                    shapes.push(Shape::rect_stroke(
+                        rect.shrink(12.5),
+                        CornerRadius::same(2),
+                        minor_st,
+                        StrokeKind::Inside,
+                    ));
+                    if p.tactile_3d {
+                        let rule_col = blend(p.bg, p.accent, 0.24);
+                        shapes.push(Shape::line_segment(
+                            [pos2(rect.left() + 20.0, rect.top() + 14.0), pos2(rect.left() + 20.0, rect.bottom() - 14.0)],
+                            Stroke::new(1.1_f32, rule_col),
+                        ));
+                        push_draftr_studio_emblem(&mut shapes, pos2(rect.left() + 58.0, rect.bottom() - 56.0), 28.0, minor_st, focal_st);
+                    }
                 }
             }
-            for deg in [-162.0_f32, -140.0, -118.0, -96.0, -74.0] {
-                let rad = deg.to_radians();
-                let end = pos2(origin.x + rad.cos() * ray_len, origin.y - rad.sin() * ray_len);
-                shapes.push(Shape::line_segment([origin, end], minor_st));
-            }
-            if p.motif == crate::theme::CanvasMotif::WoodcutPress && w >= 120.0 && h >= 80.0 {
-                shapes.push(Shape::rect_stroke(
-                    rect.shrink(8.0),
-                    CornerRadius::same(2),
-                    major_st,
-                    StrokeKind::Inside,
-                ));
-                shapes.push(Shape::rect_stroke(
-                    rect.shrink(12.0),
-                    CornerRadius::same(2),
-                    minor_st,
-                    StrokeKind::Inside,
-                ));
-            }
             if w >= 72.0 && h >= 44.0 {
-                let tick_col = blend(p.bg, base, (f32::from(major_w) * 1.85).min(56.0) / 255.0);
-                let tick_st = Stroke::new(1.0_f32, tick_col);
                 let pad = 16.0_f32;
                 for corner in [
                     pos2(rect.left() + pad, rect.top() + pad),
@@ -2187,11 +2898,17 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
                     pos2(rect.left() + pad, rect.bottom() - pad),
                     pos2(rect.right() - pad, rect.bottom() - pad),
                 ] {
-                    shapes.push(Shape::line_segment([pos2(corner.x - 3.5, corner.y), pos2(corner.x + 3.5, corner.y)], tick_st));
-                    shapes.push(Shape::line_segment([pos2(corner.x, corner.y - 3.5), pos2(corner.x, corner.y + 3.5)], tick_st));
+                    if p.tactile_3d {
+                        push_reg_target(&mut shapes, corner, 4.0, focal_st);
+                    } else {
+                        let tick_col = blend(p.bg, base, (f32::from(major_w) * 1.85).min(56.0) / 255.0);
+                        let tick_st = Stroke::new(1.0_f32, tick_col);
+                        shapes.push(Shape::line_segment([pos2(corner.x - 3.5, corner.y), pos2(corner.x + 3.5, corner.y)], tick_st));
+                        shapes.push(Shape::line_segment([pos2(corner.x, corner.y - 3.5), pos2(corner.x, corner.y + 3.5)], tick_st));
+                    }
                 }
             }
-            if p.textured {
+            if p.textured && !p.tactile_3d {
                 shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
             }
             painter.with_clip_rect(rect).extend(shapes);
@@ -2200,9 +2917,12 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
         crate::theme::CanvasMotif::DraftingGrid => {}
     }
 
-    let minor = 28.0_f32;
-    let major = 112.0_f32;
+    let minor = if p.tactile_3d { 24.0_f32 } else { 28.0_f32 };
+    let major = minor * 4.0;
     let mut shapes = Vec::new();
+    if p.tactile_3d {
+        shapes.push(tactile_canvas_mesh(painter.ctx(), rect, p));
+    }
     let mut major_xs = Vec::new();
     let mut major_ys = Vec::new();
     let mut x = (rect.left() / minor).ceil() * minor;
@@ -2229,18 +2949,63 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
         ));
         y += minor;
     }
-    if p.textured {
-        let tick_col = blend(p.bg, base, (f32::from(major_w) * 1.9).min(56.0) / 255.0);
-        let tick_st = Stroke::new(1.0_f32, tick_col);
+    if p.tactile_3d {
+        // Master Architect's CAD Title-Block Sheet on Ceramic Daylight
+        let tick_st = focal_st;
         for &mx in &major_xs {
             for &my in &major_ys {
-                shapes.push(Shape::line_segment([pos2(mx - 4.0, my), pos2(mx + 4.0, my)], tick_st));
-                shapes.push(Shape::line_segment([pos2(mx, my - 4.0), pos2(mx, my + 4.0)], tick_st));
+                shapes.push(Shape::line_segment([pos2(mx - 4.5, my), pos2(mx + 4.5, my)], tick_st));
+                shapes.push(Shape::line_segment([pos2(mx, my - 4.5), pos2(mx, my + 4.5)], tick_st));
             }
         }
-        shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
+        let w = rect.width();
+        let h = rect.height();
+        if w >= 120.0 && h >= 80.0 {
+            let sheet = rect.shrink(7.0);
+            shapes.push(Shape::rect_stroke(sheet, CornerRadius::same(2), major_st, StrokeKind::Inside));
+            // Upper-right 45° architect compass construction arcs & diagonal bisector
+            let origin = pos2(sheet.right() - 12.0, sheet.top() + 12.0);
+            for &(r, is_maj) in &[(84.0_f32, true), (148.0, false), (220.0, true)] {
+                shapes.push(Shape::circle_stroke(origin, r, if is_maj { major_st } else { minor_st }));
+            }
+            let diag_len = 240.0_f32;
+            shapes.push(Shape::line_segment(
+                [origin, pos2(origin.x - diag_len * 0.707, origin.y + diag_len * 0.707)],
+                major_st,
+            ));
+            // Lower-right architectural title-block schematic + Draftr voice-compass emblem
+            if w >= 260.0 && h >= 160.0 {
+                let tb = Rect::from_min_max(
+                    pos2(sheet.right() - 168.0, sheet.bottom() - 64.0),
+                    pos2(sheet.right() - 6.0, sheet.bottom() - 6.0),
+                );
+                shapes.push(Shape::rect_stroke(tb, CornerRadius::ZERO, major_st, StrokeKind::Inside));
+                shapes.push(Shape::line_segment(
+                    [pos2(tb.left(), tb.top() + 20.0), pos2(tb.right(), tb.top() + 20.0)],
+                    minor_st,
+                ));
+                shapes.push(Shape::line_segment(
+                    [pos2(tb.left() + 58.0, tb.top()), pos2(tb.left() + 58.0, tb.bottom())],
+                    minor_st,
+                ));
+                push_draftr_studio_emblem(&mut shapes, pos2(tb.left() + 29.0, tb.center().y), 16.0, minor_st, focal_st);
+            }
+        }
+        painter.with_clip_rect(rect).extend(shapes);
+    } else {
+        if p.textured {
+            let tick_col = blend(p.bg, base, (f32::from(major_w) * 1.9).min(56.0) / 255.0);
+            let tick_st = Stroke::new(1.0_f32, tick_col);
+            for &mx in &major_xs {
+                for &my in &major_ys {
+                    shapes.push(Shape::line_segment([pos2(mx - 4.0, my), pos2(mx + 4.0, my)], tick_st));
+                    shapes.push(Shape::line_segment([pos2(mx, my - 4.0), pos2(mx, my + 4.0)], tick_st));
+                }
+            }
+            shapes.push(grain_mesh(painter.ctx(), rect, p.dark));
+        }
+        painter.extend(shapes);
     }
-    painter.extend(shapes);
 }
 
 pub fn hline(ui: &mut Ui, p: &Palette) {
@@ -2299,6 +3064,9 @@ fn card_shadow(p: &Palette, blur: u8, offset_y: i8) -> egui::epaint::Shadow {
 }
 
 pub(crate) fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -> [Shape; 2] {
+    if !rect.is_positive() || !rect.is_finite() {
+        return [Shape::Noop, Shape::Noop];
+    }
     let (key_col, ambient_col) = if p.dark {
         if p.tactile_3d {
             (Color32::from_black_alpha(116), Color32::from_black_alpha(152))
@@ -2306,10 +3074,10 @@ pub(crate) fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -
             (Color32::from_black_alpha(96), Color32::from_black_alpha(124))
         }
     } else if p.tactile_3d {
-        // Material-tinted studio shadows derived from each light theme's ink hue.
+        // Blind A/B Light preference: crisp architectural soft-lift shadow (never heavy/muddy on warm paper).
         (
-            Color32::from_rgba_unmultiplied(p.fg.r(), p.fg.g(), p.fg.b(), 28),
-            Color32::from_rgba_unmultiplied(p.fg.r(), p.fg.g(), p.fg.b(), 44),
+            Color32::from_rgba_unmultiplied(p.fg.r(), p.fg.g(), p.fg.b(), 14),
+            Color32::from_rgba_unmultiplied(p.fg.r(), p.fg.g(), p.fg.b(), 22),
         )
     } else {
         (
@@ -2319,13 +3087,13 @@ pub(crate) fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -
     };
     let key = egui::epaint::Shadow {
         offset: [0, if p.dark { 3 } else { 2 }],
-        blur: if p.dark { 8 } else { 6 },
+        blur: if p.dark { 8 } else { 5 },
         spread: 0,
         color: key_col,
     };
     let ambient = egui::epaint::Shadow {
-        offset: [0, if p.tactile_3d { if p.dark { 14 } else { 10 } } else { 12 }],
-        blur: if p.tactile_3d { if p.dark { 28 } else { 22 } } else { 26 },
+        offset: [0, if p.tactile_3d { if p.dark { 14 } else { 5 } } else { 12 }],
+        blur: if p.tactile_3d { if p.dark { 28 } else { 14 } } else { 26 },
         spread: 0,
         color: ambient_col,
     };
@@ -2335,10 +3103,10 @@ pub(crate) fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -
     ]
 }
 
-/// 3D directional machined bevel for Tactile 3D Studio cards: top inner specular catch-light
-/// (skipping any inline legend span on titled cards) plus a subtle darkened bottom slab lip.
+/// 3D directional machined bevel for Tactile 3D Studio cards: full Machined 3D on Dark themes
+/// (1618.1 Elo) and gentle Crisp Soft-Lift ivory rim on Light paper themes (1546.3 Elo).
 fn card_3d_bevel_shapes(p: &Palette, rect: Rect, skip_top_span: Option<(f32, f32)>) -> Vec<Shape> {
-    if !p.tactile_3d || rect.width() < 28.0 || rect.height() < 16.0 {
+    if !p.tactile_3d || !rect.is_positive() || !rect.is_finite() || rect.width() < 28.0 || rect.height() < 16.0 {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(4);
@@ -2348,7 +3116,7 @@ fn card_3d_bevel_shapes(p: &Palette, rect: Rect, skip_top_span: Option<(f32, f32
         return out;
     }
     let top_y = rect.top() + 1.5;
-    let top_col = Color32::from_white_alpha(if p.dark { 36 } else { 235 });
+    let top_col = Color32::from_white_alpha(if p.dark { 38 } else { 185 });
     let top_st = Stroke::new(1.0_f32, top_col);
     if let Some((skip_l, skip_r)) = skip_top_span {
         if skip_l > x0 + 2.0 {
@@ -2361,7 +3129,7 @@ fn card_3d_bevel_shapes(p: &Palette, rect: Rect, skip_top_span: Option<(f32, f32
         out.push(Shape::line_segment([pos2(x0, top_y), pos2(x1, top_y)], top_st));
     }
     let bot_y = rect.bottom() - 1.5;
-    let bot_col = Color32::from_black_alpha(if p.dark { 82 } else { 24 });
+    let bot_col = Color32::from_black_alpha(if p.dark { 84 } else { 10 });
     out.push(Shape::line_segment([pos2(x0, bot_y), pos2(x1, bot_y)], Stroke::new(1.0_f32, bot_col)));
     out
 }
@@ -2415,6 +3183,78 @@ fn drafting_grid_shapes(rect: Rect, p: &Palette) -> Vec<Shape> {
     shapes
 }
 
+/// On-brand Draftr Hero Console craft (#1 overall blind A/B trait, 1640.9 Elo / 33W-8L):
+/// internal 24px architectural micro-grid + right-bezel sweeping `D`-compass arcs on the primary
+/// Hero Recording Deck only, keeping ordinary secondary cards clean and uncluttered.
+fn tactile_card_craft_shapes(p: &Palette, rect: Rect, is_hero: bool) -> Vec<Shape> {
+    if !is_hero || !p.tactile_3d || !rect.is_positive() || !rect.is_finite() || rect.width() < 260.0 || rect.height() < 56.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(28);
+    let comp = p.card_composite_bg();
+    let tick_col = blend(comp, p.accent, if p.dark { 0.30 } else { 0.22 });
+    let tick_st = Stroke::new(1.0_f32, tick_col);
+    let ins = 6.5_f32;
+    let arm = 6.0_f32;
+    for (cx, cy, dx, dy) in [
+        (rect.left() + ins, rect.top() + ins, arm, arm),
+        (rect.right() - ins, rect.top() + ins, -arm, arm),
+        (rect.left() + ins, rect.bottom() - ins, arm, -arm),
+        (rect.right() - ins, rect.bottom() - ins, -arm, -arm),
+    ] {
+        out.push(Shape::line_segment([pos2(cx, cy), pos2(cx + dx, cy)], tick_st));
+        out.push(Shape::line_segment([pos2(cx, cy), pos2(cx, cy + dy)], tick_st));
+    }
+    // Whisper-subtle internal 24px architectural micro-grid + right-bezel D-compass arcs
+    let grid_col = blend(comp, p.accent, if p.dark { 0.07 } else { 0.055 });
+    let grid_st = Stroke::new(0.8_f32, grid_col);
+    let step = 24.0_f32;
+    let radius = 12.0_f32;
+    let mut x = rect.left() + step;
+    while x < rect.right() {
+        let edge_d = (x - rect.left()).min(rect.right() - x);
+        let trim = corner_chord_trim(edge_d, radius).max(3.0);
+        if rect.top() + trim < rect.bottom() - trim {
+            out.push(Shape::line_segment(
+                [pos2(x, rect.top() + trim), pos2(x, rect.bottom() - trim)],
+                grid_st,
+            ));
+        }
+        x += step;
+    }
+    let mut y = rect.top() + step;
+    while y < rect.bottom() {
+        let edge_d = (y - rect.top()).min(rect.bottom() - y);
+        let trim = corner_chord_trim(edge_d, radius).max(3.0);
+        if rect.left() + trim < rect.right() - trim {
+            out.push(Shape::line_segment(
+                [pos2(rect.left() + trim, y), pos2(rect.right() - trim, y)],
+                grid_st,
+            ));
+        }
+        y += step;
+    }
+    let arc_st = Stroke::new(1.05_f32, blend(comp, p.accent, if p.dark { 0.16 } else { 0.12 }));
+    let ac = pos2(rect.right() - 26.0, rect.center().y);
+    let max_r = (rect.height() * 0.44).clamp(18.0, 56.0);
+    for &frac in &[0.62_f32, 0.96] {
+        let r = max_r * frac;
+        let mut pts = Vec::with_capacity(19);
+        for i in 0..=18 {
+            let deg = 110.0_f32 + (i as f32 / 18.0) * 140.0;
+            let rad = deg.to_radians();
+            let pt = pos2(ac.x + rad.cos() * r, ac.y + rad.sin() * r);
+            if rect.shrink(4.0).contains(pt) {
+                pts.push(pt);
+            }
+        }
+        if pts.len() >= 2 {
+            out.push(Shape::line(pts, arc_st));
+        }
+    }
+    out
+}
+
 fn card_surface_base(
     ctx: &egui::Context,
     p: &Palette,
@@ -2425,11 +3265,16 @@ fn card_surface_base(
 ) -> Vec<Shape> {
     if p.textured {
         let [ambient_sh, key_sh] = dual_card_shadows(p, rect, CornerRadius::same(12));
+        let grain = if p.tactile_3d {
+            tactile_rounded_card_grain_mesh(ctx, rect.shrink(1.0), 11.0, p)
+        } else {
+            rounded_rect_grain_mesh(ctx, rect.shrink(1.0), 11.0, p.dark)
+        };
         vec![
             ambient_sh,
             key_sh,
             Shape::rect_filled(rect, CornerRadius::same(12), fill),
-            rounded_rect_grain_mesh(ctx, rect.shrink(1.0), 11.0, p.dark),
+            grain,
         ]
     } else {
         vec![
@@ -2474,6 +3319,7 @@ pub fn machined_bezel_frame(
         shapes.extend(drafting_grid_shapes(card_rect, p));
     }
     if p.tactile_3d {
+        shapes.extend(tactile_card_craft_shapes(p, card_rect, true));
         shapes.extend(card_3d_bevel_shapes(p, card_rect, None));
     } else if !p.textured {
         shapes.push(Shape::rect_stroke(
@@ -2524,6 +3370,7 @@ pub fn elevated_card(
     }
     shapes.extend(card_surface_base(ui.ctx(), p, rect, p.card_fill(), 14, 5));
     if p.tactile_3d {
+        shapes.extend(tactile_card_craft_shapes(p, rect, false));
         shapes.extend(card_3d_bevel_shapes(p, rect, None));
     } else if !p.textured {
         shapes.push(Shape::rect_stroke(
@@ -2686,10 +3533,10 @@ fn themed_btn(
         let r = resp.rect;
         if !resp.is_pointer_button_down_on() {
             let sh = egui::epaint::Shadow {
-                offset: [0, 2],
-                blur: 4,
+                offset: [0, if p.dark { 2 } else { 1 }],
+                blur: if p.dark { 4 } else { 3 },
                 spread: 0,
-                color: Color32::from_black_alpha(if p.dark { 82 } else { 28 }),
+                color: Color32::from_black_alpha(if p.dark { 82 } else { 14 }),
             };
             ui.painter().set(shadow_idx, Shape::from(sh.as_shape(r, CornerRadius::same(8))));
         }
@@ -3463,6 +4310,9 @@ fn frame_titled_ext_with_badges(
         over_ephemera = over;
     }
     shapes.extend(card_surface_base(ui.ctx(), p, rect, p.card_fill(), 10, 4));
+    if p.tactile_3d {
+        shapes.extend(tactile_card_craft_shapes(p, rect, false));
+    }
     shapes.push(Shape::rect_stroke(
         rect,
         CornerRadius::same(12),
@@ -3534,9 +4384,9 @@ fn frame_titled_ext_with_badges(
         .max(if help_tip.is_some() { 8.5 } else { 7.0 });
 
     if p.tactile_3d {
-        // Erase strictly the 1px top border inside the opaque card without punching into canvas motifs or shadow above.
+        // Erase strictly the 1px top border behind the inline legend using vellum composite bg.
         let seam_mask = Rect::from_min_size(pos2(mask_left, rect.top() - 0.5), vec2(mask_w, 2.0));
-        painter.rect_filled(seam_mask, CornerRadius::ZERO, p.surface);
+        painter.rect_filled(seam_mask, CornerRadius::ZERO, p.card_composite_bg());
     } else if p.grid.is_some() {
         // Erase only the 1px top border behind the inline title so the legacy semi-opaque grid stays intact.
         let seam_col = blend(p.bg, p.card_composite_bg(), 0.5);
@@ -4360,6 +5210,9 @@ pub fn paint_shader_jewel(
     hovered: bool,
     cur: &Palette,
 ) {
+    if !rect.is_positive() || !rect.is_finite() {
+        return;
+    }
     let tp = theme.palette();
     let radius = if rect.width() >= 42.0 { 9 } else { 7 };
     let cr = CornerRadius::same(radius);
@@ -4368,14 +5221,113 @@ pub fn paint_shader_jewel(
 
     clipped.rect_filled(rect, cr, tp.bg);
     if tp.tactile_3d {
+        // Render each Tactile 3D theme's real signature background design inside the swatch well
+        let motif_base = tp.grid.map_or(tp.accent, |(b, _, _)| b);
+        let m_col = blend(tp.bg, motif_base, 0.44);
+        let m_soft = blend(tp.bg, motif_base, 0.28);
+        let m_st = Stroke::new(0.95_f32, m_col);
+        let m_soft_st = Stroke::new(0.75_f32, m_soft);
+        match theme.motif() {
+            crate::theme::CanvasMotif::BeaconFresnel => {
+                let oc = pos2(rect.right() - 6.0, rect.top() + 6.0);
+                for &r in &[10.0_f32, 19.0, 30.0] {
+                    clipped.circle_stroke(oc, r, m_st);
+                }
+                for deg in [125.0_f32, 150.0, 172.0] {
+                    let rad = deg.to_radians();
+                    clipped.line_segment(
+                        [oc, pos2(oc.x + rad.cos() * rect.width(), oc.y + rad.sin() * rect.width())],
+                        m_soft_st,
+                    );
+                }
+            }
+            crate::theme::CanvasMotif::AcousticSchematic => {
+                let mut gx = rect.left() + 6.0;
+                while gx < rect.right() - 2.0 {
+                    let mut gy = rect.top() + 6.0;
+                    while gy < rect.bottom() - 2.0 {
+                        clipped.circle_filled(pos2(gx, gy), 0.75, m_col);
+                        gy += 8.0;
+                    }
+                    gx += 8.0;
+                }
+                clipped.circle_stroke(pos2(rect.right() - 4.0, rect.top() + 8.0), 18.0, m_st);
+            }
+            crate::theme::CanvasMotif::TopographicContours => {
+                for row in 0..4 {
+                    let y0 = rect.top() + 8.0 + row as f32 * 11.0;
+                    let mut pts = Vec::with_capacity(9);
+                    for i in 0..=8 {
+                        let t = i as f32 / 8.0;
+                        let x = rect.left() + t * rect.width();
+                        let dy = (t * std::f32::consts::TAU + row as f32 * 0.9).sin() * 3.2;
+                        pts.push(pos2(x, y0 + dy));
+                    }
+                    clipped.add(Shape::line(pts, m_st));
+                }
+            }
+            crate::theme::CanvasMotif::IsometricDraft => {
+                let sp = 11.0_f32;
+                let mut gx = rect.left() - rect.height();
+                while gx < rect.right() + rect.height() {
+                    clipped.line_segment([pos2(gx, rect.top()), pos2(gx + rect.height() * 1.4, rect.bottom())], m_soft_st);
+                    clipped.line_segment([pos2(gx, rect.top()), pos2(gx - rect.height() * 1.4, rect.bottom())], m_soft_st);
+                    gx += sp;
+                }
+                clipped.circle_stroke(pos2(rect.right() - 8.0, rect.top() + 8.0), 12.0, m_st);
+            }
+            crate::theme::CanvasMotif::DraftingGrid => {
+                let mut gx = rect.left() + 8.0;
+                while gx < rect.right() - 2.0 {
+                    clipped.line_segment([pos2(gx, rect.top()), pos2(gx, rect.bottom())], m_soft_st);
+                    gx += 10.0;
+                }
+                let mut gy = rect.top() + 8.0;
+                while gy < rect.bottom() - 2.0 {
+                    clipped.line_segment([pos2(rect.left(), gy), pos2(rect.right(), gy)], m_soft_st);
+                    gy += 10.0;
+                }
+                clipped.circle_stroke(pos2(rect.right() - 4.0, rect.top() + 4.0), 20.0, m_st);
+            }
+            crate::theme::CanvasMotif::WoodcutPress => {
+                if rect.width() > 8.0 && rect.height() > 8.0 {
+                    clipped.rect_stroke(rect.shrink(3.0), CornerRadius::same(5), m_st, StrokeKind::Inside);
+                }
+                let oc = pos2(rect.right() - 6.0, rect.top() + 6.0);
+                for deg in [112.0_f32, 134.0, 156.0, 174.0] {
+                    let rad = deg.to_radians();
+                    clipped.line_segment(
+                        [oc, pos2(oc.x + rad.cos() * rect.width(), oc.y + rad.sin() * rect.width())],
+                        m_soft_st,
+                    );
+                }
+            }
+            crate::theme::CanvasMotif::GoldenRatioPlate => {
+                let rx = rect.left() + 5.5;
+                clipped.line_segment([pos2(rx, rect.top()), pos2(rx, rect.bottom())], m_st);
+                clipped.line_segment([pos2(rx + 2.5, rect.top()), pos2(rx + 2.5, rect.bottom())], m_soft_st);
+                clipped.circle_stroke(pos2(rect.right() - 10.0, rect.top() + 10.0), 14.0, m_st);
+            }
+            _ => {
+                // CymaticIsobars Chladni rosette + waves
+                let rc = pos2(rect.right() - 8.0, rect.top() + 10.0);
+                let mut petal = Vec::with_capacity(25);
+                for i in 0..=24 {
+                    let th = (i as f32 / 24.0) * std::f32::consts::TAU;
+                    let r = 13.0 * (1.0 + 0.22 * (6.0 * th).cos());
+                    petal.push(pos2(rc.x + th.cos() * r, rc.y + th.sin() * r));
+                }
+                clipped.add(Shape::line(petal, m_st));
+            }
+        }
         // Subtle top inner recess shadow inside the swatch canvas well
         clipped.line_segment(
             [pos2(rect.left() + 5.0, rect.top() + 1.0), pos2(rect.right() - 5.0, rect.top() + 1.0)],
             Stroke::new(1.0_f32, Color32::from_black_alpha(if tp.dark { 72 } else { 20 })),
         );
     }
-    let inset_x = (rect.width() * 0.13).clamp(4.0, 7.5);
-    let inset_y = (rect.height() * 0.14).clamp(4.0, 7.0);
+    let inset_x = (rect.width() * 0.14).clamp(4.5, 8.5).min(rect.width() * 0.45);
+    let inset_y = (rect.height() * 0.15).clamp(4.5, 8.0).min(rect.height() * 0.45);
     let card = Rect::from_min_max(
         pos2(rect.left() + inset_x, rect.top() + inset_y),
         pos2(rect.right() - inset_x, rect.bottom() - inset_y),
@@ -4398,7 +5350,7 @@ pub fn paint_shader_jewel(
     clipped.rect(
         card,
         card_cr,
-        tp.surface,
+        if tp.tactile_3d { tp.card_fill() } else { tp.surface },
         Stroke::new(1.0_f32, tp.line_soft()),
         StrokeKind::Inside,
     );
@@ -7537,10 +8489,10 @@ mod tests {
 
     #[test]
     fn sculpted_themes_paint_contour_ridges_instead_of_orthogonal_grid() {
-        fn count_paths(shape: &egui::Shape) -> usize {
+        fn count_vector_art(shape: &egui::Shape) -> usize {
             match shape {
-                egui::Shape::Path(_) => 1,
-                egui::Shape::Vec(v) => v.iter().map(count_paths).sum(),
+                egui::Shape::Path(_) | egui::Shape::LineSegment { .. } | egui::Shape::Circle(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_vector_art).sum(),
                 _ => 0,
             }
         }
@@ -7570,32 +8522,74 @@ mod tests {
                     });
                 },
             );
-            if matches!(
-                p.motif,
-                crate::theme::CanvasMotif::BeaconFresnel
-                    | crate::theme::CanvasMotif::WoodcutPress
-                    | crate::theme::CanvasMotif::CymaticIsobars
-                    | crate::theme::CanvasMotif::LiquidLightShow
-            ) {
-                let path_count: usize = out.shapes.iter().map(|cs| count_paths(&cs.shape)).sum();
-                assert!(
-                    path_count >= 4,
-                    "{}: expected >= 4 generative contour/wave polylines, got {path_count}",
-                    theme.label()
-                );
-            } else if matches!(
-                p.motif,
-                crate::theme::CanvasMotif::SeigaihaWaves
-                    | crate::theme::CanvasMotif::HarmonicConstellation
-                    | crate::theme::CanvasMotif::InkyVellumDots
-            ) {
-                let mesh_count: usize = out.shapes.iter().map(|cs| count_meshes(&cs.shape)).sum();
-                assert!(
-                    mesh_count >= 2,
-                    "{}: expected cached GPU motif + grain tile meshes (>= 2), got {mesh_count}",
-                    theme.label()
-                );
-            }
+            let mesh_count: usize = out.shapes.iter().map(|cs| count_meshes(&cs.shape)).sum();
+            let vector_count: usize = out.shapes.iter().map(|cs| count_vector_art(&cs.shape)).sum();
+            assert!(
+                mesh_count >= 1,
+                "{}: expected cached GPU material/motif mesh (>= 1), got {mesh_count}",
+                theme.label()
+            );
+            assert!(
+                vector_count >= 12,
+                "{}: expected rich on-brand vector studio artwork (>= 12 shapes), got {vector_count}",
+                theme.label()
+            );
+
+            let craft_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 560.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let nav_r = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 520.0));
+                        paint_nav_backdrop(ui.painter(), nav_r, &p);
+                        paint_nav_backdrop(ui.painter(), Rect::NOTHING, &p);
+                        let lan_r = Rect::from_min_size(pos2(220.0, 20.0), vec2(320.0, 128.0));
+                        paint_tactile_lantern_craft(ui.painter(), lan_r, &p);
+                        paint_tactile_lantern_craft(ui.painter(), Rect::NOTHING, &p);
+                        let sw_r = Rect::from_min_size(pos2(220.0, 180.0), vec2(78.0, 54.0));
+                        paint_shader_jewel(ui.painter(), sw_r, theme, true, false, &p);
+                        paint_shader_jewel(ui.painter(), Rect::NOTHING, theme, false, false, &p);
+                        paint_shader_jewel(ui.painter(), Rect::EVERYTHING, theme, false, false, &p);
+                        paint_shader_jewel(
+                            ui.painter(),
+                            Rect::from_min_size(pos2(0.0, 0.0), vec2(4.0, 4.0)),
+                            theme,
+                            false,
+                            false,
+                            &p,
+                        );
+                    });
+                },
+            );
+            assert!(card_3d_bevel_shapes(&p, Rect::EVERYTHING, None).is_empty());
+            assert!(dual_card_shadows(&p, Rect::EVERYTHING, CornerRadius::same(8))
+                .iter()
+                .all(|s| matches!(s, Shape::Noop)));
+            let craft_meshes: usize = craft_out.shapes.iter().map(|cs| count_meshes(&cs.shape)).sum();
+            let craft_vecs: usize = craft_out.shapes.iter().map(|cs| count_vector_art(&cs.shape)).sum();
+            assert!(
+                craft_meshes >= 2,
+                "{}: expected GPU material grain on nav + lantern (>= 2), got {craft_meshes}",
+                theme.label()
+            );
+            assert!(
+                craft_vecs >= 12,
+                "{}: expected on-brand vector craft on nav + lantern + swatch (>= 12), got {craft_vecs}",
+                theme.label()
+            );
+            let sample_card = Rect::from_min_size(pos2(20.0, 20.0), vec2(420.0, 140.0));
+            assert!(
+                tactile_card_craft_shapes(&p, sample_card, false).is_empty(),
+                "{}: secondary cards must stay uncluttered (no corner caliper ticks)",
+                theme.label()
+            );
+            assert!(
+                tactile_card_craft_shapes(&p, sample_card, true).len() >= 12,
+                "{}: Hero Console must paint internal micro-grid & right-bezel D-compass arcs",
+                theme.label()
+            );
         }
     }
 

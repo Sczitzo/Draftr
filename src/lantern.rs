@@ -561,13 +561,14 @@ impl State {
             };
             let dent = if demo || card.recovery || !card.recording { None } else { self.avoid.active_dent(rect) };
             let contour = draw_card_surface(&painter, rect, dent, &pal);
-            if dent.is_none()
-                && !self.high_contrast
-                && self
-                    .theme_palette
-                    .is_some_and(|tp| tp.motif == crate::theme::CanvasMotif::LiquidLightShow)
-            {
-                crate::ui::widgets::paint_prism_lantern_accent(&painter, rect);
+            if dent.is_none() && !self.high_contrast {
+                if let Some(tp) = self.theme_palette {
+                    if tp.motif == crate::theme::CanvasMotif::LiquidLightShow {
+                        crate::ui::widgets::paint_prism_lantern_accent(&painter, rect);
+                    } else if tp.tactile_3d {
+                        crate::ui::widgets::paint_tactile_lantern_craft(&painter, rect, &tp);
+                    }
+                }
             }
 
             let header = if card.recording || self.polishing { HEADER } else { 0.0 };

@@ -247,6 +247,15 @@ impl State {
         let painter = ui.painter().clone();
         let dent = if demo { None } else { preview.motion.active_dent(rect) };
         super::draw_card_surface(&painter, rect, dent, &pal);
+        if dent.is_none() && !self.high_contrast {
+            if let Some(tp) = self.theme_palette {
+                if tp.motif == crate::theme::CanvasMotif::LiquidLightShow {
+                    crate::ui::widgets::paint_prism_lantern_accent(&painter, rect);
+                } else if tp.tactile_3d {
+                    crate::ui::widgets::paint_tactile_lantern_craft(&painter, rect, &tp);
+                }
+            }
+        }
         let rich_open = self.rich_gear && preview.settings_open;
         let header_h = if rich_open { RICH_SETTINGS_HEADER } else { HEADER };
         let header_center = rect.left_top() + vec2(rect.width() * 0.5, HEADER / 2.0);

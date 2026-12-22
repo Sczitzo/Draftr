@@ -474,9 +474,9 @@ Open **App Preferences → System & Connections** to copy one-click MCP configur
 
 ### Themes and layouts
 
-Choose from **8 WCAG AA-verified themes** (4 Dark + 4 Light Tactile 3D Studio themes: `Midnight beacon`, `Titanium black`, `Walnut & brass`, `Cypress & jade`, `Ceramic daylight`, `Cotton press`, `Alabaster stone`, and `Sage mineral`, plus a dedicated **High contrast mode** toggle under **Display & Privacy**; saved classic palettes remain supported) across 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **App Preferences → Look & Mode**.
+Choose from **8 WCAG AA-verified themes** (4 Dark + 4 Light Tactile 3D Studio themes: `Midnight beacon`, `Titanium black`, `Arctic fjord`, `Walnut & brass`, `Gilded ledger`, `Rose quartz`, `Cotton press`, and `Kiln clay`, plus a dedicated **High contrast mode** toggle under **Display & Privacy**; saved classic palettes remain supported) across 3 layouts (**Writer's desk**, **Sidebar**, and **Compact** `480×760`), or switch to **Dictation Only** mode in **App Preferences → Look & Mode**.
 
-![Animated showcase wiping smoothly across Midnight beacon, Titanium black, Walnut & brass, Cypress & jade, Ceramic daylight, Cotton press, Alabaster stone, and Sage mineral studio themes.](docs/images/readme/themes-showcase.gif)
+![Animated showcase wiping smoothly across Midnight beacon, Titanium black, Arctic fjord, Walnut & brass, Gilded ledger, Rose quartz, Cotton press, and Kiln clay studio themes.](docs/images/readme/themes-showcase.gif)
 
 ![Settings Appearance screen displaying all 8 curated Tactile 3D Studio color scheme jewels and the Writer's desk, Sidebar, and Compact layout selectors.](docs/images/readme/appearance.webp)
 

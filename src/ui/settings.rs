@@ -224,7 +224,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::Appearance,
         title: "Color scheme (8 Studio Themes)",
         location: "Appearance · Color scheme",
-        keywords: "appearance theme color scheme palette dark light tactile 3d studio shadow bevel shuffle shader jewel midnight beacon titanium black walnut & brass cypress & jade ceramic daylight cotton press alabaster stone sage mineral",
+        keywords: "appearance theme color scheme palette dark light tactile 3d studio shadow bevel shuffle shader jewel midnight beacon titanium black arctic fjord walnut & brass gilded ledger rose quartz cotton press kiln clay",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.theme",
@@ -15374,11 +15374,11 @@ mod tests {
         let col_labels: Vec<&str> = upd_col.nodes.iter().filter_map(|(_, n)| n.label()).collect();
         assert!(col_labels.contains(&"Show all 8 Shader Jewels"));
         assert!(
-            !col_labels.iter().any(|l| l.starts_with("Sage mineral")),
+            !col_labels.iter().any(|l| l.starts_with("Kiln clay")),
             "Collapsed Compact Deck must hide the 8 jewel drawer buttons"
         );
 
-        for q in ["midnight", "titanium", "walnut", "cypress", "ceramic", "cotton", "alabaster", "sage"] {
+        for q in ["midnight", "titanium", "arctic", "walnut", "gilded", "rose", "cotton", "kiln"] {
             let hits = search_settings_entries(q, false);
             assert!(
                 hits.iter().any(|e| e.section == SettingsSection::Appearance && e.target_key == "appearance.theme"),
