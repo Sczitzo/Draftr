@@ -377,6 +377,16 @@ struct LabStageMetric {
     status: &'static str,
 }
 
+fn can_reload_speech_runtime_now(
+    preview: bool,
+    phase: Phase,
+    meeting_active: bool,
+    file_import_active: bool,
+    benchmark_active: bool,
+) -> bool {
+    !preview && phase == Phase::Idle && !meeting_active && !file_import_active && !benchmark_active
+}
+
 fn should_auto_sync_transcribe_runtime_after_update(
     preview: bool,
     after_update: bool,
@@ -712,6 +722,7 @@ pub struct DraftrApp {
     cached_disk_models: Option<CachedDiskModels>,
     cached_model_status: Option<ModelStatusSnapshot>,
     last_cleanup_install_run_id: u64,
+    pending_speech_runtime_reload: bool,
     cached_api_keys: (bool, bool, bool),
     cached_elevenlabs_key: bool,
     assistant_reply: Option<crate::engine::AssistantReply>,
@@ -1396,6 +1407,7 @@ impl DraftrApp {
             cached_disk_models: None,
             cached_model_status: None,
             last_cleanup_install_run_id: 0,
+            pending_speech_runtime_reload: false,
             cached_api_keys,
             cached_elevenlabs_key,
             assistant_reply: None,
@@ -3382,19 +3394,47 @@ impl DraftrApp {
             }
         }
         self.cached_diagnostics_summary = None;
-        let can_reload_now = !self.preview()
-            && self.core.phase() == Phase::Idle
-            && !self.core.meeting_active()
-            && !self.core.file_import_active()
-            && !self.runtime.benchmarker.is_active();
+        let can_reload_now = can_reload_speech_runtime_now(
+            self.preview(),
+            self.core.phase(),
+            self.core.meeting_active(),
+            self.core.file_import_active(),
+            self.runtime.benchmarker.is_active(),
+        );
         if can_reload_now {
+            self.pending_speech_runtime_reload = false;
             self.core.send(Cmd::ReloadEngine);
             if toast_on_complete {
                 self.toast("Speech engine updated to v0.6.0.");
             }
-        } else if toast_on_complete {
-            self.toast("Speech engine v0.6.0 ready — will activate once idle or on restart.");
+        } else {
+            if !self.preview() {
+                self.pending_speech_runtime_reload = true;
+            }
+            if toast_on_complete {
+                self.toast("Speech engine v0.6.0 ready — will activate once idle or on restart.");
+            }
         }
+    }
+
+    fn drain_pending_speech_runtime_reload(&mut self) -> bool {
+        if !self.pending_speech_runtime_reload {
+            return false;
+        }
+        let idle = can_reload_speech_runtime_now(
+            self.preview(),
+            self.core.phase(),
+            self.core.meeting_active(),
+            self.core.file_import_active(),
+            self.runtime.benchmarker.is_active(),
+        );
+        if !idle {
+            return false;
+        }
+        self.pending_speech_runtime_reload = false;
+        self.core.send(Cmd::ReloadEngine);
+        self.toast("Speech engine updated to v0.6.0.");
+        true
     }
 
     fn apply_model_install_completion(&mut self, install: &serde_json::Value) {
@@ -17757,13 +17797,15 @@ impl DraftrApp {
         let target = self.snippet_launcher.target;
         let opened_from_draftr = self.snippet_launcher.opened_from_draftr;
         self.snippet_launcher.close();
-        if hwnd != 0 {
-            winput::hide_popup_window(hwnd);
-        }
+        // Restore target focus BEFORE hiding the foreground popup so Draftr keeps
+        // Win32 foreground permission during SetForegroundWindow.
         if restore_focus && !opened_from_draftr {
             if let Some(t) = target.filter(|&t| winput::target_window_live_and_visible(t)) {
                 let _ = winput::restore_target_focus(t);
             }
+        }
+        if hwnd != 0 {
+            winput::hide_popup_window(hwnd);
         }
     }
 
@@ -17857,13 +17899,16 @@ impl DraftrApp {
                     .snippet_launcher
                     .target
                     .filter(|&t| winput::target_window_live_and_visible(t));
-                let main_was_fg = winput::window_visible(self.hwnd) && self.was_window_focused;
-                self.close_snippet_launcher(false);
+                let should_minimize_main =
+                    self.snippet_launcher.opened_from_draftr && winput::window_visible(self.hwnd);
+                // Restore target focus BEFORE hiding the foreground popup so Windows grants
+                // SetForegroundWindow permission cleanly instead of dropping focus lock.
                 if let Some(t) = target {
                     let _ = winput::restore_target_focus(t);
-                    if main_was_fg {
-                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                    }
+                }
+                self.close_snippet_launcher(false);
+                if target.is_some() && should_minimize_main {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 }
                 if let Some(snippet) = snippet {
                     self.core.send(Cmd::DeliverSnippet { snippet, target });
@@ -18173,6 +18218,7 @@ impl eframe::App for DraftrApp {
             self.pending_start_hidden = false;
             winput::hide_window(self.hwnd);
         }
+        let _ = self.drain_pending_speech_runtime_reload();
 
         self.tour_registry.begin_frame();
         let tone_comparison_was_visible = self.tone_comparison_visible();
@@ -20390,6 +20436,7 @@ mod close_policy_tests {
             cached_disk_models: None,
             cached_model_status: None,
             last_cleanup_install_run_id: 0,
+            pending_speech_runtime_reload: false,
             cached_api_keys: (false, false, false),
             cached_elevenlabs_key: false,
             assistant_reply: None,
@@ -26598,6 +26645,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.voice_recognition", "dictionary.add"]);
+        let v1272 = crate::tour::release_tour_steps("1.27.2").unwrap();
+        assert_eq!(v1272.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.theme_deck", "settings.updates"]);
         let v1271 = crate::tour::release_tour_steps("1.27.1").unwrap();
         assert_eq!(v1271.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -26798,7 +26848,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.updates")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "dictionary.add")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -27023,6 +27073,13 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.voice_recognition");
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Dictionary);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "dictionary.add");
+        let v1272 = app.tour_state.start_release_tour("1.27.2").unwrap();
+        app.apply_tour_nav(v1272);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.theme_deck");
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
@@ -33440,6 +33497,18 @@ mod close_policy_tests {
             app.settings.transcribe_dir.is_empty(),
             "speech_runtime completion must clear legacy 0.4.2 transcribe_dir"
         );
+        // Deferred reload respects preview mode and only activates once completely idle.
+        app.pending_speech_runtime_reload = true;
+        assert!(
+            !app.drain_pending_speech_runtime_reload(),
+            "deferred speech runtime reload must stay gated in preview mode"
+        );
+        assert!(super::can_reload_speech_runtime_now(false, super::Phase::Idle, false, false, false));
+        assert!(!super::can_reload_speech_runtime_now(true, super::Phase::Idle, false, false, false));
+        assert!(!super::can_reload_speech_runtime_now(false, super::Phase::Recording, false, false, false));
+        assert!(!super::can_reload_speech_runtime_now(false, super::Phase::Idle, true, false, false));
+        assert!(!super::can_reload_speech_runtime_now(false, super::Phase::Idle, false, true, false));
+        assert!(!super::can_reload_speech_runtime_now(false, super::Phase::Idle, false, false, true));
         remove_test_profile(&profile);
     }
 }

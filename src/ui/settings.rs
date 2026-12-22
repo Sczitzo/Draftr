@@ -5430,7 +5430,7 @@ fn render_transcribe_upgrade_banner(
         p,
         id,
         "Speech engine v0.6.0 update available (17 MB)",
-        "Faster Vulkan dictation, custom Dictionary phrase boosting on Parakeet, and optional Cohere & Qwen3 engines. Keeps v0.4.2 fallback safe.",
+        "Faster Vulkan dictation, custom Dictionary phrase boosting on Parakeet, and optional Parakeet Ultra, Cohere & Qwen3 engines. Keeps v0.4.2 fallback safe.",
         cta,
         || actions.push(UiAction::UpgradeTranscribeRuntime),
         || state.transcribe_upgrade_dismissed = true,
@@ -5806,25 +5806,34 @@ pub(crate) fn render_voice_ai(
                 } else {
                     "Turns your voice into text for dictation, Command Mode, and Meetings."
                 };
-                grouped_pref_row(
-                    ui,
-                    p,
-                    "Voice recognition",
-                    Some(&speech_sub),
-                    Some(speech_help),
-                    p.muted,
-                    |ui| {
-                        let btn = widgets::secondary_btn(ui, p, "Change", true);
-                        ui.ctx().data_mut(|d| {
-                            d.insert_temp(Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID), btn.id);
-                        });
-                        if btn.clicked() {
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
-                            state.voice_modal = 1;
-                        }
-                    },
-                );
+                let voice_row_scope = ui.scope(|ui| {
+                    grouped_pref_row(
+                        ui,
+                        p,
+                        "Voice recognition",
+                        Some(&speech_sub),
+                        Some(speech_help),
+                        p.muted,
+                        |ui| {
+                            let btn = widgets::secondary_btn(ui, p, "Change", true);
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(Id::new(crate::ui::VOICE_REC_CHANGE_BTN_ID), btn.id);
+                            });
+                            if btn.clicked() {
+                                ui.ctx()
+                                    .data_mut(|d| d.insert_temp(Id::new("voice_modal_opener_id"), btn.id));
+                                state.voice_modal = 1;
+                            }
+                        },
+                    );
+                });
+                if view.tour_registry.requested_reveal() == Some("settings.voice_recognition")
+                    && ui.clip_rect().contains_rect(voice_row_scope.response.rect)
+                {
+                    view.tour_registry.clear_reveal();
+                }
+                view.tour_registry
+                    .track("settings.voice_recognition", &voice_row_scope.response);
                 render_transcribe_upgrade_banner(
                     ui,
                     p,
@@ -6638,6 +6647,20 @@ fn render_voice_drilldown(
                                                 "Manual setup",
                                                 Some(p.muted),
                                             );
+                                        } else if entry.backend
+                                            == models::SpeechBackendKind::TranscribeGguf
+                                            && !ms.transcribe_v060_ready
+                                            && !ms.transcribe_upgrade_available
+                                        {
+                                            widgets::badge(
+                                                ui,
+                                                p,
+                                                "Needs v0.6.0",
+                                                Some(p.amber),
+                                            )
+                                            .on_hover_text(
+                                                "Your custom speech runtime folder is not v0.6.0 — clear or update transcribe_dir in settings.json.",
+                                            );
                                         } else if track_focus(widgets::secondary_btn(
                                             ui,
                                             p,
@@ -6661,7 +6684,7 @@ fn render_voice_drilldown(
                                 ui,
                                 p,
                                 "Speech language",
-                                Some("Used by multilingual Whisper, Cohere, and Qwen3 models — English is fastest; Auto-detect runs slower"),
+                                Some("Used by multilingual Whisper, Parakeet Ultra, Cohere, and Qwen3 models — English is fastest; Auto-detect runs slower"),
                                 |ui| {
                                     let normalized = crate::storage::normalize_speech_language(
                                         &view.settings.speech_language,

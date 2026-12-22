@@ -54,7 +54,7 @@ impl DraftrApp {
                         ui::widgets::brand_wordmark(ui, &palette, 19.0);
                         ui.add_space(8.0);
                         ui.label(
-                            egui::RichText::new("v1.27.2 · Isolated Preview")
+                            egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"), " · Isolated Preview"))
                                 .size(12.0)
                                 .color(palette.accent),
                         );

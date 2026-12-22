@@ -81,6 +81,21 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.27.3",
+        date: "December 2026",
+        summary: "Speech engine v0.6.0 with auto-sync, Dictionary boosting, 3 optional speech models, list-first Dictionary & Snippets, and Quick Snippet Launcher.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Speech engine v0.6.0 & optional local models",
+                detail: "Upgrades the bundled Windows speech runtime to transcribe.cpp v0.6.0 with automatic post-update sync, priority Dictionary vocabulary boosting, GPU-to-CPU failover, and three optional in-app downloads in Settings → Voice & AI: Parakeet Ultra 0.6B (25 languages), Cohere Transcribe 2.0 Nano (14 languages), and Qwen3-ASR 1.7B (30+ languages, auto-unloads when idle).",
+            },
+            ReleaseHighlight {
+                title: "List-first Dictionary & Snippets + Quick Snippet Launcher",
+                detail: "Redesigns Dictionary & Snippets into a fast list-first workbench with inline Preset pack Undo, local repeated-phrase snippet suggestions, and a focus-restoring Quick Snippet Launcher accessible from the Lantern Action Pill, tray, and Command Palette.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.27.2",
         date: "December 2026",
         summary: "8 Tactile 3D Studio themes (4 Dark + 4 Light) with GPU-cached textures, studio backdrop art, and a dedicated High Contrast switch.",
@@ -948,13 +963,23 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.27.3", 0) => HighlightSpotlight {
+            visual: HighlightVisual::AppUpdates,
+            cta_label: "Open Voice & AI",
+            target: HighlightTarget::Feature("settings.voice_recognition"),
+        },
+        ("1.27.3", 1) => HighlightSpotlight {
+            visual: HighlightVisual::VocabTriage,
+            cta_label: "Open Dictionary & Snippets",
+            target: HighlightTarget::Feature("dictionary.add"),
+        },
         ("1.27.2", 0) => HighlightSpotlight {
             visual: HighlightVisual::SettingsShaderJewels,
             cta_label: "Show themes",

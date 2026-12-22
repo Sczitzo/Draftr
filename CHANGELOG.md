@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.27.3] - 2026-12-22
+
+### Windows
+
+- Upgrade the bundled Windows speech runtime to **`transcribe.cpp v0.6.0`** (`contract.json` SHA/ABI verification with safe `v0.4.2` fallback), adding custom Dictionary priority vocabulary boosting (up to 64 terms on `v0.6.0`), language filtering, runaway-repetition tail trimming, and targeted GPU-to-CPU failover.
+- Add safe post-update runtime auto-sync (`--after-update`) plus a 1-click **Update Speech Engine** banner in **App Preferences → Voice & AI**, automatically upgrading existing installs from `v0.4.2` to `v0.6.0` (verified by pinned SHA-256 and `contract.json`, activating immediately when idle or deferred cleanly until idle/restart).
+- Add three optional on-demand local `transcribe.cpp` speech model downloads in **App Preferences → Voice & AI → Change** (all SHA-256 pinned): **Parakeet Ultra 0.6B (Q8_0)** (25 European languages, `CC-BY-4.0`), **Cohere Transcribe 2.0 Nano (Q8_0)** (14 languages, `Apache-2.0`), and **Qwen3-ASR 1.7B (Q5_K_M)** (30+ languages, `Apache-2.0`, auto-unloads from GPU when idle).
+- Redesign **Dictionary & Snippets** into a fast list-first workbench with collapsed add drawers, inline Preset pack **Add N words** / top-pinned **Undo** banner, inline `"From presets"` badges, and private local repeated-phrase snippet suggestions (SHA-256 fingerprinted dismissals cleared with `Clear history`).
+- Add a focus-restoring **Quick Snippet Launcher** accessible from the Lantern Action Pill, system tray, and Command Palette (restoring Win32 target focus before hiding the popup and delivering snippets cleanly into the active app).
+
 ## [1.27.2] - 2026-12-21
 
 ### Windows
