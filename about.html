@@ -17,12 +17,13 @@
   <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="Draftr offline voice dictation and meeting notes for Windows and macOS">
+  <meta property="og:image:alt" content="Draftr v1.27.3 offline voice dictation and meeting notes for Windows and macOS">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="About Cam (@Sczitzo) | The Creator Behind Draftr">
   <meta name="twitter:description" content="Meet Cam (@Sczitzo), creator of Draftr, making fast, private, offline voice computing accessible on Windows and Mac.">
   <meta name="twitter:image" content="https://sczitzo.github.io/Draftr/og-card.png">
+  <meta name="twitter:image:alt" content="Draftr v1.27.3 offline voice dictation and meeting notes for Windows and macOS">
 
   <script type="application/ld+json">
   {
@@ -30,7 +31,7 @@
     "@type": "ProfilePage",
     "name": "About Cam (@Sczitzo) - Creator of Draftr",
     "url": "https://sczitzo.github.io/Draftr/about.html",
-    "dateModified": "2026-12-19",
+    "dateModified": "2026-12-22",
     "mainEntity": {
       "@type": "Person",
       "name": "Cam",
@@ -42,6 +43,26 @@
         "https://github.com/Sczitzo/Draftr"
       ]
     }
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Draftr",
+        "item": "https://sczitzo.github.io/Draftr/"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "About",
+        "item": "https://sczitzo.github.io/Draftr/about.html"
+      }
+    ]
   }
   </script>
 
@@ -104,7 +125,7 @@
             <span class="stat-caption">Pure-Rust native Win + Mac UI</span>
           </div>
           <div class="stat-item">
-            <span class="stat-num">1,173</span>
+            <span class="stat-num">1,456</span>
             <span class="stat-caption">Automated Rust tests passing</span>
           </div>
           <div class="stat-item">
@@ -132,14 +153,14 @@
 
           <div class="hero-actions">
             <a href="./#credit-and-voluntary-support" class="btn-secondary">Credit and voluntary support</a>
-            <a href="faq.html" class="btn-secondary">Read the 25-question FAQ</a>
+            <a href="faq.html" class="btn-secondary">Read the 26-question FAQ</a>
           </div>
         </div>
 
         <ul class="prompt-list" aria-label="Core engineering principles">
           <li>
-            <strong>Bundled offline CPU speech</strong>
-            English speech recognition runs locally out of the box with no account or dedicated GPU required.
+            <strong>Bundled offline speech (GPU + CPU fallback)</strong>
+            English speech recognition runs locally out of the box with automatic Vulkan GPU acceleration and zero-VRAM CPU fallback — no account or dedicated GPU required.
           </li>
           <li>
             <strong>Automatic 0 MB idle GPU unloading</strong>

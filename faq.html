@@ -23,6 +23,7 @@
   <meta name="twitter:title" content="Draftr FAQ: Windows &amp; macOS Requirements, Offline Speech, SmartScreen, Gatekeeper, MCP and Comparisons">
   <meta name="twitter:description" content="Verified answers for Draftr v1.27.3 on Windows 10/11 and v1.24.1 for Apple Silicon macOS (14.2+): offline speech, local AI, SmartScreen &amp; Gatekeeper, CLI/MCP, and comparisons.">
   <meta name="twitter:image" content="https://sczitzo.github.io/Draftr/og-card.png">
+  <meta name="twitter:image:alt" content="Draftr v1.27.3 offline voice dictation and meeting notes for Windows and Mac">
 
   <script type="application/ld+json">
   {
@@ -30,13 +31,13 @@
     "@type": "WebPage",
     "name": "Draftr Frequently Asked Questions (FAQ)",
     "url": "https://sczitzo.github.io/Draftr/faq.html",
-    "dateModified": "2026-12-19",
+    "dateModified": "2026-12-22",
     "inLanguage": "en",
     "description": "Verified answers for Draftr v1.27.3 on 64-bit Windows 10/11 and v1.24.1 for Apple Silicon macOS (14.2+), covering hardware requirements, GPU fallback, SmartScreen & Gatekeeper, offline speech, bot-free meeting notes, CLI/MCP, privacy, and comparisons.",
     "mainEntity": {
       "@type": "SoftwareApplication",
       "name": "Draftr",
-      "description": "Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, local MCP/CLI automation, Ask Screen (Windows), and Prompt Lab for 64-bit Windows 10/11 and v1.24.1 for Apple Silicon macOS (14.2+).",
+      "description": "Free, MIT open-source offline voice dictation, audio file transcription, bot-free meeting notes, local MCP/CLI automation, Ask Screen (Windows), and Prompt Lab for 64-bit Windows 10/11 (v1.27.3) and Apple Silicon macOS 14.2+ (v1.24.1).",
       "url": "https://sczitzo.github.io/Draftr/",
       "codeRepository": "https://github.com/Sczitzo/Draftr",
       "softwareVersion": "1.27.3",
@@ -58,6 +59,26 @@
         "url": "https://sczitzo.github.io/Draftr/about.html"
       }
     }
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Draftr",
+        "item": "https://sczitzo.github.io/Draftr/"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "FAQ",
+        "item": "https://sczitzo.github.io/Draftr/faq.html"
+      }
+    ]
   }
   </script>
 
@@ -89,7 +110,7 @@
       <div class="container stack-md">
         <h1 id="page-title">Frequently asked questions</h1>
         <p class="lead">Verified answers for Draftr v1.27.3 on 64-bit Windows 10/11 and v1.24.1 for Apple Silicon macOS (14.2+).</p>
-        <p class="hero-note">Updated December 19, 2026 by <a href="about.html">Cam (@Sczitzo)</a>. Covers Windows and macOS specs, SmartScreen &amp; Gatekeeper, offline speech, bot-free meetings, local MCP and CLI tools, and comparisons.</p>
+        <p class="hero-note">Updated December 22, 2026 by <a href="about.html">Cam (@Sczitzo)</a>. Covers Windows and macOS specs, speech model benchmarks, SmartScreen &amp; Gatekeeper, offline speech, bot-free meetings, local MCP and CLI tools, and comparisons.</p>
 
         <div class="faq-controls">
           <nav class="jump-links" aria-label="FAQ sections">
@@ -121,8 +142,8 @@
               </span>
             </summary>
             <div class="faq-answer">
-              <p><strong>Draftr is a free, MIT-licensed desktop app for 64-bit Windows 10/11 and v1.24.1 for Apple Silicon macOS (14.2+) for offline voice typing, local audio file transcription, bot-free meeting notes, and local MCP/CLI agent access.</strong></p>
-              <p>Its pure-Rust native interface runs offline with bundled English speech (<code>Parakeet 0.6B</code> on CPU) on Windows and Metal-accelerated Whisper or Apple <code>SpeechAnalyzer</code> (macOS 26+) on Apple Silicon Mac — with no account, subscription, dedicated GPU, Python, or Node.js. Optional local AI cleanup, Prompt Lab, Rewrite text, Command Mode, and Ask Screen (Windows) are available when you add a local model or your own cloud API key.</p>
+              <p><strong>Draftr is a free, MIT-licensed desktop app for 64-bit Windows 10/11 (v1.27.3) and Apple Silicon macOS 14.2+ (v1.24.1) for offline voice typing, local audio file transcription, bot-free meeting notes, and local MCP/CLI agent access.</strong></p>
+              <p>Its pure-Rust native interface runs offline with bundled English speech (<code>Parakeet 0.6B</code> on <code>transcribe.cpp v0.6.0</code> with automatic Vulkan GPU and CPU fallback) on Windows and Metal-accelerated Whisper or Apple <code>SpeechAnalyzer</code> (macOS 26+) on Apple Silicon Mac — with no account, subscription, dedicated GPU, Python, or Node.js. Optional local AI cleanup, Prompt Lab, Rewrite text, Command Mode, and Ask Screen (Windows) are available when you add a local model or your own cloud API key.</p>
                           <p class="faq-permalink"><a class="anchor-link" href="#what-is-draftr" aria-label="Link to What is Draftr">Permalink to this answer</a></p>
             </div>
           </details>
@@ -137,7 +158,7 @@
             <div class="faq-answer">
               <p><strong>Windows requires 64-bit Windows 10/11 (x64) with 2 GB free disk space; macOS requires an Apple Silicon Mac (M1/M2/M3/M4) running macOS 14.2 Sonoma or newer (8 GB+ unified memory supported).</strong></p>
               <ul>
-                <li><strong>Windows CPU and memory (English speech):</strong> Bundled <code>Parakeet 0.6B</code> runs on CPU across up to 8 threads with <strong>0 MB GPU VRAM</strong> and <strong>458.1 to 485.9 MiB</strong> measured private memory across the desktop app and isolated speech worker. <strong>8 GB+ system RAM</strong> is recommended; latency on older 4-core Windows laptops has not been benchmarked.</li>
+                <li><strong>Windows speech memory (Vulkan GPU + CPU fallback):</strong> Bundled <code>Parakeet 0.6B</code> uses Vulkan GPU automatically (<strong>718 MiB</strong> VRAM on RTX 4060; optional <code>Cohere Transcribe 2.0 Nano</code> uses <strong>549 MiB</strong>) and falls back automatically to CPU across up to 8 threads — or set <code>DRAFTR_SPEECH_GPU=0</code> for CPU-only mode (<strong>0 MB GPU VRAM</strong> and <strong>458.1 to 485.9 MiB</strong> measured private memory across the desktop app and isolated speech worker). <strong>8 GB+ system RAM</strong> is recommended; latency on older 4-core Windows laptops has not been benchmarked.</li>
                 <li><strong>Windows disk space:</strong> Allow <strong>2 GB free</strong> on the same drive to keep the <code>730 MB</code> ZIP and extract all <code>25 files</code> (<code>821.4 MB</code> extracted: <code>731.4 MB</code> English speech model, <code>28.8 MB</code> <code>Draftr.exe</code>, <code>3.9 MB</code> <code>draftr-cli.exe</code>, and <code>57.4 MB</code> runtime/docs).</li>
                 <li><strong>macOS Apple Silicon (14.2+):</strong> <code>Draftr-v1.24.1-macos-arm64.dmg</code> is <strong>14.7 MB</strong> plus your chosen Whisper model in <strong>App Preferences, Shortcuts &amp; Engines</strong> (for example, <code>Whisper Small.en</code> ~190 MB or <code>Large v3 Turbo</code> ~574 MB; or Apple <code>SpeechAnalyzer</code> on macOS 26+). Runs on 8 GB+ Apple Silicon Macs with P-core thread caps and a single-instance lock protecting unified memory.</li>
                 <li><strong>Building from source:</strong> Rust MSVC toolchain + Windows 10/11 SDK on Windows; Rust <code>aarch64-apple-darwin</code> + Xcode Command Line Tools + CMake on macOS.</li>
@@ -212,8 +233,8 @@
               </span>
             </summary>
             <div class="faq-answer">
-              <p><strong>English works offline out of the box with bundled <code>Parakeet 0.6B</code>, and 99+ additional languages are supported via optional in-app Whisper downloads.</strong></p>
-              <p>Open <strong>App Preferences, Shortcuts &amp; Engines</strong> to download a multilingual Whisper model (such as <code>Whisper Large v3 Turbo Q5_0</code>, <code>574 MB</code>) before going offline. Multilingual Whisper models run on CPU and are slower than the bundled English Parakeet engine.</p>
+              <p><strong>English works offline out of the box with bundled <code>Parakeet 0.6B</code>, and 14 to 99+ languages are supported via 1-click downloads in App Preferences, Shortcuts &amp; Engines.</strong></p>
+              <p>On Windows <code>v1.27.3</code>, you can download <strong>Cohere Transcribe 2.0 Nano</strong> (<code>503 MiB</code>, 14 languages, <code>1.26%</code> WER), <strong>Parakeet Ultra 0.6B</strong> (<code>706 MiB</code>, 25 European languages), <strong>Qwen3-ASR 1.7B</strong> (<code>1,447 MiB</code>, 30+ languages, auto-unloads when idle), or multilingual Whisper models (such as <code>Whisper Large v3 Turbo Q5_0</code>, <code>548 MiB</code>, 99+ languages on CPU) before going offline.</p>
                           <p class="faq-permalink"><a class="anchor-link" href="#languages" aria-label="Link to supported languages">Permalink to this answer</a></p>
             </div>
           </details>
@@ -330,6 +351,88 @@
         <section class="faq-category" id="performance" aria-labelledby="cat-performance">
           <h2 id="cat-performance">Performance and comparisons</h2>
 
+          <details class="faq-item" id="speech-models-comparison" open>
+            <summary>
+              <span class="summary-label">How does Cohere Transcribe 2.0 Nano compare to bundled Parakeet 0.6B in Draftr v1.27.3?</span>
+              <span class="summary-actions">
+                <svg class="faq-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </span>
+            </summary>
+            <div class="faq-answer">
+              <p><strong>In paired Windows 11 benchmarks on Draftr v1.27.3 (December 22, 2026), optional 1-click Cohere Transcribe 2.0 Nano (<code>Q8_0</code>, 503 MiB, Apache-2.0, 14 languages) achieved <span class="benchmark-value">1.26% WER</span> (3/239 edits) with 4/4 sentence periods, <span class="benchmark-value">21.05x real time</span> on 8-thread CPU (97.7 ms ready), and <span class="benchmark-value">549 MiB</span> GPU VRAM (62.5 ms on a 5.2 s reply), while bundled Parakeet Unified 0.6B offers zero-download live mid-sentence streaming and <code>v0.6.0</code> Dictionary phrase boosting (3.77% base / 2.09% boosted WER).</strong></p>
+              <div class="table-scroll">
+                <table class="compare-table">
+                  <thead>
+                    <tr>
+                      <th>Model (transcribe.cpp v0.6.0)</th>
+                      <th>Device</th>
+                      <th>Warm ready</th>
+                      <th>Speed</th>
+                      <th>5.2 s reply</th>
+                      <th>WER</th>
+                      <th>CPU RSS</th>
+                      <th>GPU VRAM</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Cohere Transcribe 2.0 Nano</strong> (503 MiB, 14 langs)</td>
+                      <td>CPU (8t)</td>
+                      <td class="num"><span class="benchmark-value">97.7 ms</span></td>
+                      <td class="num"><span class="benchmark-value">21.05x RT</span></td>
+                      <td class="num"><span class="benchmark-value">245.5 ms</span></td>
+                      <td class="num"><span class="benchmark-value">1.26%</span></td>
+                      <td class="num"><span class="benchmark-value">540.6 MiB</span></td>
+                      <td class="num">0 MiB</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Parakeet Unified 0.6B</strong> (698 MiB, bundled EN)</td>
+                      <td>CPU (8t)</td>
+                      <td class="num">264.4 ms</td>
+                      <td class="num">16.47x RT</td>
+                      <td class="num">304.2 ms</td>
+                      <td class="num">3.77%</td>
+                      <td class="num">1,057.5 MiB</td>
+                      <td class="num">0 MiB</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Cohere Transcribe 2.0 Nano</strong> (503 MiB, 14 langs)</td>
+                      <td>RTX 4060 GPU</td>
+                      <td class="num"><span class="benchmark-value">697.4 ms</span></td>
+                      <td class="num">107.30x RT</td>
+                      <td class="num"><span class="benchmark-value">62.5 ms</span></td>
+                      <td class="num"><span class="benchmark-value">1.26%</span></td>
+                      <td class="num"><span class="benchmark-value">104.0 MiB</span></td>
+                      <td class="num"><span class="benchmark-value">549 MiB</span></td>
+                    </tr>
+                    <tr>
+                      <td><strong>Parakeet Unified 0.6B</strong> (698 MiB, bundled EN)</td>
+                      <td>RTX 4060 GPU</td>
+                      <td class="num">803.3 ms</td>
+                      <td class="num"><span class="benchmark-value">116.46x RT</span></td>
+                      <td class="num">67.4 ms</td>
+                      <td class="num">3.77%</td>
+                      <td class="num">123.5 MiB</td>
+                      <td class="num">718 MiB</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Parakeet Unified 0.6B + Dictionary Vocab</strong> (v0.6.0)</td>
+                      <td>RTX 4060 GPU</td>
+                      <td class="num">787.4 ms</td>
+                      <td class="num">111.10x RT</td>
+                      <td class="num">65.2 ms</td>
+                      <td class="num"><span class="benchmark-value">2.09%</span></td>
+                      <td class="num">125.0 MiB</td>
+                      <td class="num">708 MiB</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p><strong>Trade-off:</strong> Parakeet 0.6B runs with <code>speculative_tail: true</code> (showing live provisional words while holding the shortcut). Cohere Nano runs non-streaming (committing 15–18 s pause chunks during long speech and decoding the active utterance on key release in ~63 ms on GPU or ~246 ms on CPU for a 5.2 s reply). Switch models anytime in <strong>App Preferences, Shortcuts &amp; Engines</strong>. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.27.3-speech-models.md">Full v1.27.3 benchmark report</a>.</p>
+              <p class="faq-permalink"><a class="anchor-link" href="#speech-models-comparison" aria-label="Link to speech models comparison">Permalink to this answer</a></p>
+            </div>
+          </details>
+
           <details class="faq-item" id="cold-vs-warm-latency">
             <summary>
               <span class="summary-label">How fast is Draftr on cold start vs. warm dictation?</span>
@@ -443,7 +546,7 @@
                     </tr>
                     <tr>
                       <td><strong>Offline speech</strong></td>
-                      <td>Bundled Parakeet 0.6B CPU (<code>821 MB</code> extracted) plus optional Whisper (<code>99+</code> langs)</td>
+                      <td>Bundled Parakeet 0.6B (<code>transcribe.cpp v0.6.0</code>, Vulkan GPU + CPU fallback, <code>821 MB</code> extracted, 2.09–3.77% WER) + 1-click Cohere Transcribe 2.0 Nano (<code>503 MiB</code>, 1.26% WER, 14 langs), Parakeet Ultra, Qwen3-ASR 1.7B, and Whisper (<code>99+</code> langs)</td>
                       <td>Local Parakeet and Whisper (downloaded on setup)</td>
                       <td>Local Whisper and Parakeet plus Cloud BYOK</td>
                       <td>Local Whisper (<code>~150 MB</code>) plus Deepgram / OpenAI BYOK</td>
@@ -493,7 +596,7 @@
             </summary>
             <div class="faq-answer">
               <p><strong>Yes. Bundled English dictation, local audio file transcription, Scratchpad, Tasks, and bot-free meeting recording all run 100% offline.</strong></p>
-              <p>Internet access is only needed if you choose to download optional multilingual Whisper models, download a Built-in Local AI model once, use opt-in cloud API providers, submit a voluntary note via <strong>Help &amp; Tour, Leave a comment</strong>, or check GitHub Releases for app updates (which can be disabled in <strong>App Preferences, System &amp; Connections</strong>).</p>
+              <p>Internet access is only needed if you choose to download optional speech models (Cohere Transcribe 2.0 Nano, Parakeet Ultra 0.6B, Qwen3-ASR 1.7B, or multilingual Whisper), download a Built-in Local AI model once, use opt-in cloud API providers, submit a voluntary note via <strong>Help &amp; Tour, Leave a comment</strong>, or check GitHub Releases for app updates (which can be disabled in <strong>App Preferences, System &amp; Connections</strong>).</p>
                           <p class="faq-permalink"><a class="anchor-link" href="#offline-support" aria-label="Link to offline usage">Permalink to this answer</a></p>
             </div>
           </details>
@@ -573,7 +676,7 @@
               <ul>
                 <li><strong>All 10 built-in MCP tools:</strong> <code>list_meetings</code> (searches titles, summaries, transcripts, <code>my_notes</code>, and action items), <code>get_meeting</code> (returns <code>summary</code>, <code>my_notes</code>, <code>action_items</code>, and optional <code>[MM:SS]</code> speaker transcript), <code>ask_meetings</code> (grounded answers across meetings with <code>[MM:SS]</code> citations), <code>scratchpad</code> (list, read, or add notes), <code>search_dictations</code>, <code>get_last_dictation</code>, <code>list_tasks</code>, <code>manage_task</code> (add or toggle tasks), <code>get_insights</code>, and <code>manage_personalization</code> (dictionary, snippets, and transforms using local AI with deterministic Tier-0 fallback).</li>
                 <li><strong>One-click setup for AI clients:</strong> Open <strong>App Preferences, System &amp; Connections</strong> and click <strong>Copy Claude Desktop</strong>, <strong>Copy Cursor</strong>, <strong>Copy Antigravity</strong>, or <strong>Copy VS Code</strong> (Draftr fills in your extracted portable folder path automatically on your PC), or run <code>.\draftr-cli.exe mcp-config claude</code>.</li>
-                <li><strong>Timing, GPU safety, and read-only default:</strong> Meetings appear to your AI agent as soon as you finish and save the call (<code>meetings.json</code>). <code>draftr-cli.exe</code> runs in instant offline keyword and Tier-0 mode, and <code>Draftr.exe mcp</code> never spawns a second Built-in GPU model while the running app or tray reserves VRAM (using local Ollama if running, or instant <code>0 MB</code> offline excerpts). Both default to read-only access; enable <strong>Allow MCP write tools</strong> in <strong>App Preferences, System &amp; Connections</strong> (or pass <code>--allow-writes</code> in the CLI) to allow adding notes or toggling tasks. Zero remote mic, screen-capture, or delete-all tools exist.</li>
+                <li><strong>Timing, GPU safety, and read-only default:</strong> Meetings appear to your AI agent as soon as you finish and save the call (<code>meetings.json</code>). <code>draftr-cli.exe</code> runs in instant offline keyword and Tier-0 mode, and <code>Draftr.exe mcp</code> never spawns a second Built-in GPU model while the running app or tray reserves VRAM (using local Ollama if running, or instant <code>0 MB</code> offline excerpts). Both default to read-only access; enable <strong>Allow MCP/CLI writes</strong> in <strong>App Preferences, System &amp; Connections</strong> (or pass <code>--allow-writes</code> in the CLI) to allow adding notes or toggling tasks. Zero remote mic, screen-capture, or delete-all tools exist.</li>
                 <li><strong>Audio files:</strong> <code>draftr-cli.exe</code> intentionally omits audio and GUI libraries for speed; to transcribe WAV, MP3, M4A, FLAC, or MP4 files, use <strong>Home, Audio file</strong> in the desktop app.</li>
               </ul>
               <pre class="code-block"><code>.\draftr-cli.exe --json meetings list
