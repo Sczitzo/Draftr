@@ -1020,6 +1020,7 @@ pub struct SettingsUiState {
     pub api_key_status: Option<(String, bool)>,
     pub custom_ollama_model_input: String,
     pub custom_ollama_model_error: Option<String>,
+    pub transcribe_upgrade_dismissed: bool,
 }
 
 impl SettingsUiState {
@@ -1053,6 +1054,8 @@ impl ToneComparisonUiState {
 pub struct ModelStatusSnapshot {
     pub active_speech_id: String,
     pub parakeet_installed: bool,
+    pub transcribe_v060_ready: bool,
+    pub transcribe_upgrade_available: bool,
     pub installed_whisper_ids: HashSet<String>,
     pub installed_speech_ids: HashSet<String>,
     pub install_active: bool,
@@ -1737,6 +1740,7 @@ pub enum UiAction {
     SetLocalModel(String),
     RefreshModels,
     InstallSpeechModel(String),
+    UpgradeTranscribeRuntime,
     InstallCleanupModel(String),
     SelectSpeechModel(String),
     CancelModelInstall,

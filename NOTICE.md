@@ -1,9 +1,14 @@
 Draftr is licensed under the MIT License, Copyright (c) 2026 Sczitzo (https://github.com/Sczitzo/draftr).
 The full terms appear in LICENSE.
 
-A packaged copy (package.bat) also carries transcribe.dll 0.4.2 with its ggml libraries
-(their licences are in runtime\transcribe-0.4.2-cpu-vulkan\licenses) and the Parakeet
-Unified 0.6B Q8_0 model file; their own licences apply to them.
+A packaged copy (package.bat) also carries `transcribe.dll` v0.6.0 from handy-computer/transcribe.cpp
+(https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0, MIT License; its ggml libraries
+and licenses are in `runtime\transcribe-0.6.0-cpu-vulkan\licenses`, with backward-compatible `0.4.2`
+fallback) and the Parakeet Unified 0.6B Q8_0 model file; their own licenses apply to them.
+
+Optional on-demand `transcribe.cpp` speech GGUF model catalog on Windows (downloaded only if requested by the user into `%APPDATA%\Draftr\models\speech\`):
+- cohere-transcribe-2.0-nano-Q8_0.gguf (https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf, revision `e964315c3683c5c767418452ccce0819f455ac11`, upstream `CohereLabs/cohere-transcribe-2.0-nano`, Apache-2.0 License)
+- Qwen3-ASR-1.7B-Q5_K_M.gguf (https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf, revision `0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f`, upstream `Qwen/Qwen3-ASR-1.7B`, Apache-2.0 License)
 
 Third-party Rust TLS & WebSocket transport:
 - tungstenite v0.30.0 (https://github.com/snapview/tungstenite-rs, MIT OR Apache-2.0 License)

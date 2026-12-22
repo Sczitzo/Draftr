@@ -1447,7 +1447,19 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
                 file.to_owned()
             }
         }
-        storage::SpeechChoice::Transcribe => "Parakeet Unified English 0.6B".into(),
+        storage::SpeechChoice::Transcribe => {
+            let file = Path::new(settings.speech_model.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if file.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf") {
+                "Cohere Transcribe 2.0 Nano (Q8_0)".into()
+            } else if file.eq_ignore_ascii_case("Qwen3-ASR-1.7B-Q5_K_M.gguf") {
+                "Qwen3-ASR 1.7B (Q5_K_M)".into()
+            } else {
+                "Parakeet Unified English 0.6B".into()
+            }
+        }
         storage::SpeechChoice::AppleSpeech => "Apple SpeechAnalyzer".into(),
         storage::SpeechChoice::Qwen3Asr => "Qwen3-ASR 0.6B".into(),
         storage::SpeechChoice::Auto => {
@@ -1462,7 +1474,17 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             } else if cfg!(target_os = "macos") {
                 "Apple SpeechAnalyzer".into()
             } else {
-                "Parakeet Unified English 0.6B".into()
+                let file = Path::new(settings.speech_model.trim())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if file.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf") {
+                    "Cohere Transcribe 2.0 Nano (Q8_0)".into()
+                } else if file.eq_ignore_ascii_case("Qwen3-ASR-1.7B-Q5_K_M.gguf") {
+                    "Qwen3-ASR 1.7B (Q5_K_M)".into()
+                } else {
+                    "Parakeet Unified English 0.6B".into()
+                }
             }
         }
     };
@@ -1477,7 +1499,18 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
         }
     };
     let parakeet_file = if is_live_data_dir {
-        Some(storage::effective_speech_model(&settings.speech_model))
+        let leaf = Path::new(settings.speech_model.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let is_managed_gguf = leaf.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf")
+            || leaf.eq_ignore_ascii_case("Qwen3-ASR-1.7B-Q5_K_M.gguf");
+        let model = if is_managed_gguf {
+            storage::effective_speech_model("")
+        } else {
+            storage::effective_speech_model(&settings.speech_model)
+        };
+        Some(model)
     } else {
         None
     };
@@ -1496,12 +1529,22 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
     );
     if is_live_data_dir {
         let transcribe_dir = storage::effective_transcribe_dir(&settings.transcribe_dir);
-        if transcribe_dir != whisper_rt && transcribe_dir != llama_rt {
-            let mut extra_rt = 0u64;
-            if let Ok(entries) = std::fs::read_dir(&transcribe_dir) {
+        let managed_transcribe_dir = storage::managed_transcribe_runtime_dir();
+        let mut extra_rt = 0u64;
+        for candidate in [&transcribe_dir, &managed_transcribe_dir] {
+            if candidate == &whisper_rt || candidate == &llama_rt {
+                continue;
+            }
+            if std::ptr::eq(candidate, &managed_transcribe_dir)
+                && managed_transcribe_dir == transcribe_dir
+            {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(candidate) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                     if name == "transcribe.dll"
+                        || name == "contract.json"
                         || (name.starts_with("ggml") && name.ends_with(".dll"))
                     {
                         if let Ok(meta) = entry.metadata() {
@@ -1512,6 +1555,8 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
                     }
                 }
             }
+        }
+        if extra_rt > 0 {
             model_storage.runtime_bytes = model_storage.runtime_bytes.saturating_add(extra_rt);
             model_storage.total_bytes = model_storage
                 .speech_bytes

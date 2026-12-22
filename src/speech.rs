@@ -1,7 +1,7 @@
 //! Speech-to-text. Two engines:
-//! 1. The same native runtime the original uses: transcribe.dll 0.4.2 with the
-//!    Parakeet Unified 0.6B Q8_0 model, loaded directly (no Python in between).
-//! 2. A whisper.cpp command-line program, if the person points us at one.
+//! 1. The bundled native runtime: transcribe.dll (v0.6.0, with v0.4.2 fallback) supporting
+//!    Parakeet Unified 0.6B, Cohere Transcribe 2.0 Nano, and Qwen3-ASR 1.7B GGUF models directly.
+//! 2. A whisper.cpp server or command-line program, if the person points us at one.
 
 use crate::storage::{Settings, SpeechChoice};
 use std::collections::VecDeque;
@@ -43,7 +43,7 @@ pub enum Speech {
 impl Speech {
     pub fn label(&self) -> String {
         match self {
-            Speech::Dll(_) => "Parakeet 0.6B".into(),
+            Speech::Dll(e) => e.profile.label.clone(),
             Speech::WhisperServer(srv) => format!(
                 "whisper.cpp · {}",
                 srv.model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -82,19 +82,11 @@ impl Speech {
 
     /// Whether `live_preview` should also run speculative mid-sentence tail transcription.
     pub fn supports_speculative_tail(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            matches!(
-                self,
-                Speech::Dll(_)
-                    | Speech::WhisperServer(_)
-                    | Speech::PipeWorker(_)
-                    | Speech::AppleSpeech(_)
-            )
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            matches!(self, Speech::Dll(_))
+        match self {
+            Speech::Dll(e) => e.profile.speculative_tail,
+            #[cfg(target_os = "macos")]
+            Speech::WhisperServer(_) | Speech::PipeWorker(_) | Speech::AppleSpeech(_) => true,
+            _ => false,
         }
     }
 
@@ -116,7 +108,7 @@ impl Speech {
     pub fn set_language(&mut self, language: &str) {
         let normalized = crate::storage::normalize_speech_language(language);
         match self {
-            Speech::Dll(_) => {}
+            Speech::Dll(e) => e.language = normalized,
             Speech::WhisperServer(srv) => srv.language = normalized,
             Speech::Cli { language: lang, .. } => *lang = normalized,
             #[cfg(target_os = "macos")]
@@ -125,6 +117,23 @@ impl Speech {
             Speech::AppleSpeech(e) => e.set_language(&normalized),
             #[cfg(target_os = "macos")]
             Speech::Qwen3Asr(e) => e.set_language(&normalized),
+        }
+    }
+
+    /// Unloads a heavy GPU speech worker (e.g., Qwen3-ASR 1.7B) when idle past `idle_limit`.
+    /// Returns `true` if a loaded worker was actually torn down.
+    pub fn unload_idle_gpu(&mut self, idle_limit: Duration) -> bool {
+        match self {
+            Speech::Dll(e) => e.unload_idle_gpu(idle_limit),
+            _ => false,
+        }
+    }
+
+    /// Immediately unloads a heavy GPU speech worker (e.g., Qwen3-ASR 1.7B) to free VRAM.
+    pub fn unload_heavy_gpu_now(&mut self) -> bool {
+        match self {
+            Speech::Dll(e) => e.unload_heavy_gpu_now(),
+            _ => false,
         }
     }
 
@@ -162,7 +171,7 @@ impl Speech {
                     if rms(chunk) < 1e-4 {
                         continue;
                     }
-                    let t = e.run(chunk, finishing)?;
+                    let t = e.run(chunk, vocab, finishing)?;
                     if !t.is_empty() {
                         parts.push(t);
                     }
@@ -518,10 +527,18 @@ pub fn probe(s: &Settings) -> Result<String, String> {
             if !dir.join("transcribe.dll").is_file() {
                 return Err("transcribe.dll wasn't found".into());
             }
-            if !crate::storage::effective_speech_model(&s.speech_model).is_file() {
+            let model = crate::storage::effective_speech_model(&s.speech_model);
+            if !model.is_file() {
                 return Err("the Parakeet model file wasn't found".into());
             }
-            Ok("Parakeet 0.6B".into())
+            let profile = dll_model_profile(&model);
+            if profile.requires_v060 && !crate::storage::is_verified_v060_transcribe_dir(&dir) {
+                return Err(format!(
+                    "Speech engine v0.6.0 is required for {} — click Update Speech Engine in Settings → Voice & AI.",
+                    profile.label
+                ));
+            }
+            Ok(profile.label)
         };
         let cli_ok = || -> Result<String, String> {
             if is_safe_custom_whisper_exe(&s.whisper_cli)
@@ -643,10 +660,11 @@ pub fn load(s: &Settings) -> Result<Speech, String> {
     #[cfg(not(target_os = "macos"))]
     {
         let dll = || {
-            DllEngine::load(
+            DllEngine::load_with_language(
                 &crate::storage::effective_transcribe_dir(&s.transcribe_dir),
                 &crate::storage::effective_speech_model(&s.speech_model),
                 s.speech_threads.clamp(1, 32),
+                &s.speech_language,
             )
                 .map(Speech::Dll)
         };
@@ -704,21 +722,36 @@ pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech
         }
     }
     if speech_id == crate::models::PARAKEET_ID {
-        return DllEngine::load(
+        let model = if crate::models::is_managed_transcribe_gguf_path(&settings.speech_model) {
+            crate::storage::effective_speech_model("")
+        } else {
+            crate::storage::effective_speech_model(&settings.speech_model)
+        };
+        return DllEngine::load_with_language(
             &crate::storage::effective_transcribe_dir(&settings.transcribe_dir),
-            &crate::storage::effective_speech_model(&settings.speech_model),
+            &model,
             settings.speech_threads.clamp(1, 32),
+            &settings.speech_language,
         )
         .map(Speech::Dll);
     }
     let Some(entry) = crate::models::find_speech_entry(speech_id) else {
         return Err(format!("Unknown speech model: {speech_id}"));
     };
-    let Some(model) = crate::models::managed_whisper_model_path(entry) else {
+    let Some(model) = crate::models::managed_speech_model_path(entry) else {
         return Err(format!("{} has no managed model file.", entry.name));
     };
     if !model.is_file() {
         return Err(format!("{} is not installed.", entry.name));
+    }
+    if entry.backend == crate::models::SpeechBackendKind::TranscribeGguf {
+        return DllEngine::load_with_language(
+            &crate::storage::effective_transcribe_dir(&settings.transcribe_dir),
+            &model,
+            settings.speech_threads.clamp(1, 32),
+            &settings.speech_language,
+        )
+        .map(Speech::Dll);
     }
     #[cfg(target_os = "macos")]
     if let Some(worker_exe) = crate::models::find_whisper_pipe_worker() {
@@ -746,6 +779,7 @@ struct ModelParams {
     backend: i32,
     device: *mut c_void,
     no_mmap: bool,
+    metadata_only: bool,
 }
 
 #[repr(C)]
@@ -756,35 +790,217 @@ struct SessionParams {
     n_ctx: i32,
 }
 
+#[repr(C)]
+struct RunParamsV060 {
+    struct_size: u64,
+    task: u32,
+    timestamps: u32,
+    pnc: u32,
+    itn: u32,
+    diarize: u32,
+    language: *const c_char,
+    target_language: *const c_char,
+    keep_special_tags: bool,
+    family: *const c_void,
+    spec_k_drafts: i32,
+    vocabulary: *const *const c_char,
+    n_vocabulary: i32,
+    prompt: *const c_char,
+    prefix: *const c_char,
+    transcript_style: u32,
+}
+
 type FnVersion = unsafe extern "C" fn() -> *const c_char;
 type FnInitBackends = unsafe extern "C" fn(*const c_char) -> i32;
+type FnAbiStructSize = unsafe extern "C" fn(u32) -> usize;
 type FnModelParamsInit = unsafe extern "C" fn(*mut ModelParams);
 type FnSessionParamsInit = unsafe extern "C" fn(*mut SessionParams);
+type FnRunParamsInitV060 = unsafe extern "C" fn(*mut RunParamsV060);
 type FnModelLoad = unsafe extern "C" fn(*const c_char, *const ModelParams, *mut *mut c_void) -> i32;
+type FnModelSupports = unsafe extern "C" fn(*const c_void, u32) -> bool;
+type FnModelArch = unsafe extern "C" fn(*const c_void) -> *const c_char;
 type FnSessionInit = unsafe extern "C" fn(*mut c_void, *const SessionParams, *mut *mut c_void) -> i32;
 type FnRun = unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut c_void) -> i32;
 type FnText = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type FnFree = unsafe extern "C" fn(*mut c_void);
 type FnStatus = unsafe extern "C" fn(i32) -> *const c_char;
 
-// Decompiled from transcribe.dll 0.4.2 (sha256 bfe89e1a…):
-// - transcribe_model_load_params_init @0x180014a60 writes struct_size 0x20 (32 bytes);
-//   the loader @0x180012fc0 refuses sizes below 0x18 (status 14) and backends >= 7.
-// - transcribe_session_params_init @0x180014ce0 writes struct_size 0x18 (24 bytes).
-// - transcribe_run @0x18001bfe0 -> @0x1800161b0 returns 1 when any sample is NaN or
-//   infinite (check @0x180018840), so samples are cleaned first.
-// - transcribe_full_text @0x18001b670 returns "" (never NULL) when there's no result.
-// - transcribe_status_string @0x180014bb0 names the 22 status codes (0..=0x15).
+// Verified against transcribe.cpp v0.6.0 `bindings/rust/sys/src/transcribe_sys.rs` and
+// decompiled transcribe.dll 0.4.2 (sha256 bfe89e1a…):
+// - ModelParams: 32 bytes (0x20), align 8 (0.4.2 and 0.6.0 compatible).
+// - SessionParams: 24 bytes (0x18), align 8 (0.4.2 and 0.6.0 compatible).
+// - RunParamsV060: 112 bytes (0x70), align 8 (0.6.0 only; verified via transcribe_abi_struct_size).
+// - transcribe_run refuses NaN/infinite samples (status 1), so samples are sanitized first.
 const DLL_MODEL_PARAMS_SIZE: u64 = 0x20;
 const DLL_SESSION_PARAMS_SIZE: u64 = 0x18;
+const DLL_RUN_PARAMS_V060_SIZE: u64 = 112;
+const TRANSCRIBE_ABI_MODEL_PARAMS: u32 = 0;
+const TRANSCRIBE_ABI_SESSION_PARAMS: u32 = 1;
+const TRANSCRIBE_ABI_RUN_PARAMS: u32 = 2;
+const TRANSCRIBE_FEAT_VOCABULARY: u32 = 7;
+const TRANSCRIBE_STATUS_INVALID_ARG: i32 = 1;
+const TRANSCRIBE_STATUS_OOM: i32 = 7;
+const TRANSCRIBE_STATUS_BACKEND: i32 = 8;
+const TRANSCRIBE_STATUS_OUTPUT_TRUNCATED: i32 = 18;
+const TRANSCRIBE_STATUS_OUTPUT_REPETITION: i32 = 19;
+const TRANSCRIBE_STATUS_INPUT_TOO_SHORT: i32 = 21;
+const GPU_BACKEND_ERR_PREFIX: &str = "[gpu-backend] ";
+const MAX_PRIORITY_VOCAB_TERMS: usize = 64;
 
 const MAX_FRAME_STR_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_SAMPLES: usize = SAMPLE_RATE * 120;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DllModelProfile {
+    label: String,
+    speculative_tail: bool,
+    idle_unload_gpu: bool,
+    requires_v060: bool,
+}
+
+fn dll_model_profile(model: &Path) -> DllModelProfile {
+    let name = model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.contains("cohere-transcribe-2.0-nano") || name.contains("cohere-transcribe") {
+        DllModelProfile {
+            label: "Cohere Transcribe 2.0 Nano".into(),
+            speculative_tail: false,
+            idle_unload_gpu: false,
+            requires_v060: true,
+        }
+    } else if name.contains("qwen3-asr-1.7b") {
+        DllModelProfile {
+            label: "Qwen3-ASR 1.7B".into(),
+            speculative_tail: false,
+            idle_unload_gpu: true,
+            requires_v060: true,
+        }
+    } else if name.contains("qwen3-asr") {
+        DllModelProfile {
+            label: "Qwen3-ASR".into(),
+            speculative_tail: false,
+            idle_unload_gpu: true,
+            requires_v060: true,
+        }
+    } else if name.contains("parakeet") || name.is_empty() {
+        DllModelProfile {
+            label: "Parakeet 0.6B".into(),
+            speculative_tail: true,
+            idle_unload_gpu: false,
+            requires_v060: false,
+        }
+    } else {
+        let label = model
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Parakeet 0.6B")
+            .to_owned();
+        DllModelProfile {
+            label,
+            speculative_tail: false,
+            idle_unload_gpu: false,
+            requires_v060: false,
+        }
+    }
+}
+
+fn parse_priority_vocab_cstrings(vocab: &str) -> Vec<CString> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in vocab.split([',', ';', '\n', '\r']) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 || trimmed.as_bytes().contains(&0) {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Ok(c) = CString::new(trimmed) {
+            out.push(c);
+            if out.len() >= MAX_PRIORITY_VOCAB_TERMS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn filter_transcribe_language_for_arch<'a>(arch: &str, lang: &'a str) -> Option<&'a str> {
+    let code = lang.trim();
+    if code.is_empty() || code.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let arch_lc = arch.to_ascii_lowercase();
+    if arch_lc.contains("parakeet") {
+        return code.eq_ignore_ascii_case("en").then_some(code);
+    }
+    if arch_lc.contains("cohere") {
+        const COHERE_V2_LANGS: &[&str] = &[
+            "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
+        ];
+        return COHERE_V2_LANGS
+            .iter()
+            .any(|supported| supported.eq_ignore_ascii_case(code))
+            .then_some(code);
+    }
+    let valid_iso = (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphabetic());
+    valid_iso.then_some(code)
+}
+
+fn trim_runaway_tail_repetition(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 4 {
+        return text.trim().to_owned();
+    }
+    let norm: Vec<String> = words
+        .iter()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .collect();
+    for phrase_len in 1..=6usize {
+        if words.len() < phrase_len * 4 {
+            continue;
+        }
+        let tail_start = words.len() - phrase_len;
+        let pat = &norm[tail_start..];
+        if pat.iter().all(|s| s.is_empty()) {
+            continue;
+        }
+        let mut reps = 1usize;
+        let mut pos = tail_start;
+        while pos >= phrase_len && &norm[pos - phrase_len..pos] == pat {
+            pos -= phrase_len;
+            reps += 1;
+        }
+        if reps >= 4 {
+            let keep_end = pos + phrase_len;
+            return words[..keep_end].join(" ");
+        }
+    }
+    text.trim().to_owned()
+}
+
+fn is_gpu_backend_error_msg(msg: &str) -> bool {
+    msg.starts_with(GPU_BACKEND_ERR_PREFIX)
+}
+
 /// Local `transcribe.dll` speech engine, isolated in a headless worker process on Windows
 /// so OpenGL driver hooks (`nvoglv64.dll` `mimalloc`) never attach to `ggml-cpu` threads.
 pub struct DllEngine {
-    backend: DllBackend,
+    dir: PathBuf,
+    model: PathBuf,
+    threads: i32,
+    language: String,
+    profile: DllModelProfile,
+    last_used: Instant,
+    backend: Option<DllBackend>,
 }
 
 enum DllBackend {
@@ -883,7 +1099,30 @@ fn load_speech_worker<T>(gpu: bool, mut start: impl FnMut(bool) -> Result<T, Str
 }
 
 impl DllEngine {
+    fn spawn_backend(dir: &Path, model: &Path, threads: i32) -> Result<DllBackend, String> {
+        #[cfg(all(windows, not(test)))]
+        {
+            let threads = parakeet_threads(threads);
+            load_speech_worker(speech_gpu_requested(), |gpu| WorkerEngine::spawn(dir, model, threads, gpu))
+                .map(DllBackend::Worker)
+        }
+        #[cfg(any(not(windows), test))]
+        {
+            InProcessEngine::load(dir, model, threads, false).map(DllBackend::InProcess)
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn load(dir: &Path, model: &Path, threads: i32) -> Result<Self, String> {
+        Self::load_with_language(dir, model, threads, "en")
+    }
+
+    pub fn load_with_language(
+        dir: &Path,
+        model: &Path,
+        threads: i32,
+        language: &str,
+    ) -> Result<Self, String> {
         let dll = dir.join("transcribe.dll");
         if !dll.is_file() {
             return Err(format!("transcribe.dll wasn't found in {}", dir.display()));
@@ -891,35 +1130,72 @@ impl DllEngine {
         if !model.is_file() {
             return Err(format!("the speech model wasn't found at {}", model.display()));
         }
-        #[cfg(all(windows, not(test)))]
-        {
-            let threads = parakeet_threads(threads);
-            load_speech_worker(speech_gpu_requested(), |gpu| WorkerEngine::spawn(dir, model, threads, gpu))
-                .map(|w| Self { backend: DllBackend::Worker(w) })
-        }
-        #[cfg(any(not(windows), test))]
-        {
-            InProcessEngine::load(dir, model, threads, false)
-                .map(|e| Self { backend: DllBackend::InProcess(e) })
-        }
+        let profile = dll_model_profile(model);
+        let backend = Self::spawn_backend(dir, model, threads)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            model: model.to_path_buf(),
+            threads,
+            language: crate::storage::normalize_speech_language(language),
+            profile,
+            last_used: Instant::now(),
+            backend: Some(backend),
+        })
     }
 
-    fn run(&mut self, chunk: &[f32], _finishing: bool) -> Result<String, String> {
-        match &mut self.backend {
+    fn unload_idle_gpu(&mut self, idle_limit: Duration) -> bool {
+        if !self.profile.idle_unload_gpu || idle_limit.is_zero() || self.backend.is_none() {
+            return false;
+        }
+        if self.last_used.elapsed() < idle_limit {
+            return false;
+        }
+        self.backend = None;
+        crate::diagnostics::record_event(
+            "speech-worker",
+            &format!("Unloaded idle {} worker to free VRAM", self.profile.label),
+        );
+        true
+    }
+
+    fn unload_heavy_gpu_now(&mut self) -> bool {
+        if !self.profile.idle_unload_gpu || self.backend.is_none() {
+            return false;
+        }
+        self.backend = None;
+        crate::diagnostics::record_event(
+            "speech-worker",
+            &format!("Unloaded {} worker on VRAM free request", self.profile.label),
+        );
+        true
+    }
+
+    fn run(&mut self, chunk: &[f32], vocab: &str, _finishing: bool) -> Result<String, String> {
+        if self.backend.is_none() {
+            self.backend = Some(Self::spawn_backend(&self.dir, &self.model, self.threads)?);
+        }
+        self.last_used = Instant::now();
+        let res = match self.backend.as_mut().expect("backend initialized") {
             #[cfg(any(not(windows), test))]
             DllBackend::InProcess(e) => {
                 let clean: Vec<_> = chunk.iter().map(|&s| finite_sample(s)).collect();
-                e.run_finite(&clean)
+                e.run_finite(&clean, vocab, &self.language)
             }
             #[cfg(windows)]
-            DllBackend::Worker(w) => w.run(chunk, _finishing),
-        }
+            DllBackend::Worker(w) => w.run(chunk, vocab, &self.language, _finishing),
+        };
+        self.last_used = Instant::now();
+        res.map_err(|e| e.strip_prefix(GPU_BACKEND_ERR_PREFIX).unwrap_or(&e).to_owned())
     }
 }
 
 struct InProcessEngine {
     model: *mut c_void,
     session: *mut c_void,
+    is_v060: bool,
+    supports_vocabulary: bool,
+    model_arch: String,
+    run_params_init_v060: Option<FnRunParamsInitV060>,
     run: FnRun,
     text: FnText,
     status: Option<FnStatus>,
@@ -933,15 +1209,16 @@ unsafe impl Send for InProcessEngine {}
 
 impl InProcessEngine {
     fn load(dir: &Path, model: &Path, threads: i32, gpu: bool) -> Result<Self, String> {
-        let dll = dir.join("transcribe.dll");
+        let abs_dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let dll = abs_dir.join("transcribe.dll");
         if !dll.is_file() {
-            return Err(format!("transcribe.dll wasn't found in {}", dir.display()));
+            return Err(format!("transcribe.dll wasn't found in {}", abs_dir.display()));
         }
         if !model.is_file() {
             return Err(format!("the speech model wasn't found at {}", model.display()));
         }
         #[cfg(windows)]
-        set_dll_dir(dir);
+        set_dll_dir(&abs_dir);
         unsafe {
             let lib = libloading::Library::new(&dll).map_err(|e| format!("couldn't load transcribe.dll: {e}"))?;
             macro_rules! sym {
@@ -974,10 +1251,47 @@ impl InProcessEngine {
 
             let v = version();
             let vs = if v.is_null() { String::new() } else { CStr::from_ptr(v).to_string_lossy().into_owned() };
-            if vs != "0.4.2" {
-                return Err(format!("transcribe.dll is version {vs:?}; version 0.4.2 is needed"));
+            let is_v060 = match vs.as_str() {
+                "0.6.0" => true,
+                "0.4.2" => false,
+                _ => {
+                    return Err(format!(
+                        "transcribe.dll is version {vs:?}; version 0.6.0 or 0.4.2 is needed"
+                    ));
+                }
+            };
+            let profile = dll_model_profile(model);
+            if !is_v060 && profile.requires_v060 {
+                return Err(format!(
+                    "Speech engine v0.6.0 is required for {} — click Update Speech Engine in Settings → Voice & AI.",
+                    profile.label
+                ));
             }
-            let cdir = CString::new(dir.to_string_lossy().as_bytes()).map_err(|_| "bad runtime folder name")?;
+            let run_params_init_v060 = if is_v060 {
+                let abi_size: FnAbiStructSize = sym!(FnAbiStructSize, b"transcribe_abi_struct_size\0");
+                let mp_sz = abi_size(TRANSCRIBE_ABI_MODEL_PARAMS);
+                let sp_sz = abi_size(TRANSCRIBE_ABI_SESSION_PARAMS);
+                let rp_sz = abi_size(TRANSCRIBE_ABI_RUN_PARAMS);
+                if mp_sz != std::mem::size_of::<ModelParams>()
+                    || sp_sz != std::mem::size_of::<SessionParams>()
+                    || rp_sz != std::mem::size_of::<RunParamsV060>()
+                {
+                    return Err(format!(
+                        "transcribe.dll ABI struct sizes ({mp_sz}/{sp_sz}/{rp_sz}) don't match this app"
+                    ));
+                }
+                Some(sym!(FnRunParamsInitV060, b"transcribe_run_params_init\0"))
+            } else {
+                None
+            };
+            let model_supports: Option<FnModelSupports> = is_v060
+                .then(|| lib.get::<FnModelSupports>(b"transcribe_model_supports\0").ok().map(|s| *s))
+                .flatten();
+            let model_arch_fn: Option<FnModelArch> = is_v060
+                .then(|| lib.get::<FnModelArch>(b"transcribe_model_arch\0").ok().map(|s| *s))
+                .flatten();
+
+            let cdir = CString::new(abs_dir.to_string_lossy().as_bytes()).map_err(|_| "bad runtime folder name")?;
             if init(cdir.as_ptr()) != 0 {
                 return Err("the speech runtime couldn't start its backend".into());
             }
@@ -992,7 +1306,7 @@ impl InProcessEngine {
             {
                 return Err("transcribe.dll uses settings this app doesn't understand".into());
             }
-            mp.backend = if gpu { 3 } else { 1 }; // transcribe 0.4.2 Vulkan / CPU
+            mp.backend = if gpu { 3 } else { 1 }; // Vulkan / CPU
             type ModelBackend = unsafe extern "C" fn(*const c_void) -> *const std::ffi::c_char;
             let backend = if gpu {
                 Some(sym!(ModelBackend, b"transcribe_model_backend\0"))
@@ -1013,30 +1327,111 @@ impl InProcessEngine {
                     return Err("Vulkan speech acceleration unavailable".into());
                 }
             }
+            let supports_vocabulary = model_supports.is_some_and(|f| f(m, TRANSCRIBE_FEAT_VOCABULARY));
+            let model_arch = model_arch_fn
+                .and_then(|f| {
+                    let p = f(m);
+                    (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
+                })
+                .unwrap_or_default();
             let mut s: *mut c_void = std::ptr::null_mut();
             let rc = session_init(m, &sp, &mut s);
             if rc != 0 || s.is_null() {
                 model_free(m);
                 return Err(format!("the speech session couldn't start: {}", why(rc)));
             }
-            Ok(InProcessEngine { model: m, session: s, run, text, status, session_free, model_free, _lib: lib })
+            Ok(InProcessEngine {
+                model: m,
+                session: s,
+                is_v060,
+                supports_vocabulary,
+                model_arch,
+                run_params_init_v060,
+                run,
+                text,
+                status,
+                session_free,
+                model_free,
+                _lib: lib,
+            })
         }
     }
 
     // The worker validates samples as it decodes the request. Don't allocate
     // and copy the full recording a second time immediately before inference.
-    fn run_finite(&mut self, clean: &[f32]) -> Result<String, String> {
+    fn run_finite(&mut self, clean: &[f32], vocab: &str, language: &str) -> Result<String, String> {
+        if clean.is_empty() {
+            return Ok(String::new());
+        }
         unsafe {
-            // Use the library's per-run defaults. CPU threads are set when the session opens.
-            let rc = (self.run)(self.session, clean.as_ptr(), clean.len() as i32, std::ptr::null_mut());
+            let rc = if self.is_v060 {
+                if let Some(rp_init) = self.run_params_init_v060 {
+                    let mut rp: RunParamsV060 = std::mem::zeroed();
+                    rp_init(&mut rp);
+                    if rp.struct_size != DLL_RUN_PARAMS_V060_SIZE {
+                        return Err("transcribe.dll run settings size mismatch".into());
+                    }
+                    let vocab_cstrings = if self.supports_vocabulary {
+                        parse_priority_vocab_cstrings(vocab)
+                    } else {
+                        Vec::new()
+                    };
+                    let vocab_ptrs: Vec<*const c_char> =
+                        vocab_cstrings.iter().map(|c| c.as_ptr()).collect();
+                    if !vocab_ptrs.is_empty() {
+                        rp.vocabulary = vocab_ptrs.as_ptr();
+                        rp.n_vocabulary = vocab_ptrs.len() as i32;
+                    }
+                    let lang_cstr = filter_transcribe_language_for_arch(&self.model_arch, language)
+                        .and_then(|code| CString::new(code).ok());
+                    if let Some(ref c) = lang_cstr {
+                        rp.language = c.as_ptr();
+                    }
+                    let rc = (self.run)(
+                        self.session,
+                        clean.as_ptr(),
+                        clean.len() as i32,
+                        std::ptr::from_mut(&mut rp).cast(),
+                    );
+                    drop(lang_cstr);
+                    drop(vocab_ptrs);
+                    drop(vocab_cstrings);
+                    rc
+                } else {
+                    (self.run)(self.session, clean.as_ptr(), clean.len() as i32, std::ptr::null_mut())
+                }
+            } else {
+                // 0.4.2 uses the library's per-run defaults; CPU threads are set at session init.
+                (self.run)(self.session, clean.as_ptr(), clean.len() as i32, std::ptr::null_mut())
+            };
+            if rc == TRANSCRIBE_STATUS_INPUT_TOO_SHORT
+                || (rc == TRANSCRIBE_STATUS_INVALID_ARG && clean.len() < 320)
+            {
+                return Ok(String::new());
+            }
+            if rc == TRANSCRIBE_STATUS_OUTPUT_TRUNCATED || rc == TRANSCRIBE_STATUS_OUTPUT_REPETITION {
+                let p = (self.text)(self.session);
+                if p.is_null() {
+                    return Ok(String::new());
+                }
+                let raw = CStr::from_ptr(p).to_string_lossy();
+                return Ok(trim_runaway_tail_repetition(raw.trim()));
+            }
             if rc != 0 {
                 let msg = match self.status {
                     Some(f) => {
                         let p = f(rc);
-                        if p.is_null() { format!("status {rc}") } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+                        if p.is_null() {
+                            format!("status {rc}")
+                        } else {
+                            format!("{} (status {rc})", CStr::from_ptr(p).to_string_lossy())
+                        }
                     }
                     None => format!("status {rc}"),
                 };
+                if rc == TRANSCRIBE_STATUS_OOM || rc == TRANSCRIBE_STATUS_BACKEND {
+                    return Err(format!("{GPU_BACKEND_ERR_PREFIX}speech recognition failed: {msg}"));
+                }
                 return Err(format!("speech recognition failed: {msg}"));
             }
             let p = (self.text)(self.session);
@@ -1136,7 +1531,14 @@ fn finite_sample(sample: f32) -> f32 {
     if sample.is_finite() { sample } else { 0.0 }
 }
 
-fn write_run_req(w: &mut impl Write, samples: &[f32]) -> io::Result<()> {
+#[derive(Debug, PartialEq)]
+struct RunRequest {
+    samples: Vec<f32>,
+    vocab: String,
+    language: String,
+}
+
+fn write_run_req(w: &mut impl Write, samples: &[f32], vocab: &str, language: &str) -> io::Result<()> {
     if samples.len() > MAX_CHUNK_SAMPLES {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "speech chunk exceeds limit"));
     }
@@ -1148,14 +1550,16 @@ fn write_run_req(w: &mut impl Write, samples: &[f32]) -> io::Result<()> {
     for (word, &sample) in payload[1..].iter_mut().zip(samples) {
         *word = finite_sample(sample).to_le_bytes();
     }
-    w.write_all(payload.as_flattened())
+    w.write_all(payload.as_flattened())?;
+    write_str_frame(w, clamp_utf8(vocab, MAX_FRAME_STR_BYTES))?;
+    write_str_frame(w, clamp_utf8(language, 64))
 }
 
 fn write_shutdown_req(w: &mut impl Write) -> io::Result<()> {
     w.write_all(&0u32.to_le_bytes())
 }
 
-fn read_run_req(r: &mut impl Read) -> io::Result<Option<Vec<f32>>> {
+fn read_run_req(r: &mut impl Read) -> io::Result<Option<RunRequest>> {
     let mut hdr = [0u8; 4];
     match r.read(&mut hdr[..1])? {
         0 => return Ok(None),
@@ -1172,7 +1576,9 @@ fn read_run_req(r: &mut impl Read) -> io::Result<Option<Vec<f32>>> {
     let mut bytes = vec![[0u8; 4]; count];
     r.read_exact(bytes.as_flattened_mut())?;
     let samples = bytes.iter().map(|&b| finite_sample(f32::from_le_bytes(b))).collect();
-    Ok(Some(samples))
+    let vocab = read_str_frame(r)?;
+    let language = read_str_frame(r)?;
+    Ok(Some(RunRequest { samples, vocab, language }))
 }
 
 #[cfg(windows)]
@@ -1290,7 +1696,7 @@ fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
         // immediate dictations so the first real utterance after standby reap stays on GPU.
         if gpu {
             let warmup = vec![0.0_f32; 3 * SAMPLE_RATE];
-            e.run_finite(&warmup)?;
+            e.run_finite(&warmup, "", "")?;
         }
         Ok(e)
     });
@@ -1303,18 +1709,23 @@ fn run_worker_loop(inp: &mut impl Read, out: &mut impl Write) -> i32 {
             e
         }
         Err(msg) => {
-            let _ = write_status_reply(out, Err(&msg));
+            let reply_msg = if gpu && !is_gpu_backend_error_msg(&msg) {
+                format!("{GPU_BACKEND_ERR_PREFIX}{msg}")
+            } else {
+                msg
+            };
+            let _ = write_status_reply(out, Err(&reply_msg));
             let _ = out.flush();
             return 1;
         }
     };
     loop {
         match read_run_req(inp) {
-            Ok(Some(samples)) => {
+            Ok(Some(req)) => {
                 let guard = gpu.then(|| {
-                    gpu_deadline(Duration::from_secs(10 + (samples.len() / SAMPLE_RATE) as u64))
+                    gpu_deadline(Duration::from_secs(10 + (req.samples.len() / SAMPLE_RATE) as u64))
                 });
-                let res = engine.run_finite(&samples);
+                let res = engine.run_finite(&req.samples, &req.vocab, &req.language);
                 drop(guard);
                 let wire = match &res {
                     Ok(t) => write_status_reply(out, Ok(t)),
@@ -1403,9 +1814,17 @@ fn format_exit_status(status: Option<std::process::ExitStatus>) -> String {
 type WorkerReply = io::Result<Result<String, String>>;
 
 #[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PendingReply {
+    None,
+    Init,
+    Chunk,
+}
+
+#[cfg(windows)]
 struct WorkerReplies {
     rx: std::sync::mpsc::Receiver<WorkerReply>,
-    pending: bool,
+    pending: PendingReply,
 }
 
 #[cfg(windows)]
@@ -1434,7 +1853,7 @@ impl WorkerReplies {
             }
             if !sent || failed { break; }
         })?;
-        Ok(Self { rx, pending: false })
+        Ok(Self { rx, pending: PendingReply::None })
     }
 
     fn wait(&self) -> WorkerReply {
@@ -1451,14 +1870,20 @@ impl WorkerReplies {
     }
 
     fn exchange(
-        &mut self, stdin: &mut impl Write, chunk: &[f32], budget: Option<Duration>,
+        &mut self,
+        stdin: &mut impl Write,
+        chunk: &[f32],
+        vocab: &str,
+        language: &str,
+        budget: Option<Duration>,
         mut cpu: impl FnMut() -> Result<String, String>,
     ) -> WorkerReply {
         // No request IDs. Drain the startup ack or exactly one obsolete reply before sending again.
         let mut budget = budget;
         // A blank fallback cannot supersede valid speech still on the GPU.
         let mut fallback = || cpu().ok().filter(|text| !text.trim().is_empty());
-        if self.pending {
+        if self.pending != PendingReply::None {
+            let was_init = self.pending == PendingReply::Init;
             let previous = match self.poll(Duration::ZERO)? {
                 Some(reply) => reply,
                 None => {
@@ -1467,15 +1892,21 @@ impl WorkerReplies {
                     self.wait()?
                 }
             };
-            self.pending = false;
-            if previous.is_err() { return Ok(previous); }
+            self.pending = PendingReply::None;
+            if let Err(err_msg) = previous {
+                if was_init || is_gpu_backend_error_msg(&err_msg) {
+                    return Ok(Err(err_msg));
+                }
+                // Non-fatal error from an already-superseded timed-out chunk; discard it
+                // so the current chunk still runs normally on the healthy GPU worker.
+            }
         }
-        write_run_req(stdin, chunk)?;
+        write_run_req(stdin, chunk, vocab, language)?;
         stdin.flush()?;
         if let Some(limit) = budget {
             if let Some(reply) = self.poll(limit)? { return Ok(reply); }
             if let Some(text) = fallback() {
-                self.pending = true;
+                self.pending = PendingReply::Chunk;
                 return Ok(Ok(text));
             }
         }
@@ -1749,7 +2180,7 @@ impl WorkerEngine {
                             if let Some(extra) = standby.arm(cpu) {
                                 reap_standby_async(extra);
                             }
-                            replies.pending = true;
+                            replies.pending = PendingReply::Init;
                             return Ok(replies);
                         }
                         replies.wait()
@@ -1795,7 +2226,13 @@ impl WorkerEngine {
         })
     }
 
-    fn try_exchange(&mut self, chunk: &[f32], finishing: bool) -> io::Result<Result<String, String>> {
+    fn try_exchange(
+        &mut self,
+        chunk: &[f32],
+        vocab: &str,
+        language: &str,
+        finishing: bool,
+    ) -> io::Result<Result<String, String>> {
         let stdin = self
             .stdin
             .as_mut()
@@ -1812,11 +2249,11 @@ impl WorkerEngine {
         let model = &self.model;
         let threads = self.threads;
         let standby = &self.standby;
-        let result = self.replies.exchange(stdin, chunk, budget, || {
+        let result = self.replies.exchange(stdin, chunk, vocab, language, budget, || {
             missed_budget = true;
             let (out, reap) = standby.with_or_init(
                 || Self::spawn_with_exe(exe, dir, model, threads, false),
-                |cpu| cpu.run(chunk, false),
+                |cpu| cpu.run(chunk, vocab, language, false),
             );
             if let Some(cpu) = reap {
                 reap_standby_async(cpu);
@@ -1838,18 +2275,24 @@ impl WorkerEngine {
         result
     }
 
-    fn run(&mut self, chunk: &[f32], finishing: bool) -> Result<String, String> {
+    fn run(
+        &mut self,
+        chunk: &[f32],
+        vocab: &str,
+        language: &str,
+        finishing: bool,
+    ) -> Result<String, String> {
         if chunk.is_empty() {
             return Ok(String::new());
         }
-        match self.try_exchange(chunk, finishing) {
-            Ok(Err(_)) if self.gpu => {
+        match self.try_exchange(chunk, vocab, language, finishing) {
+            Ok(Err(ref msg)) if self.gpu && is_gpu_backend_error_msg(msg) => {
                 self.shutdown_child();
                 *self = match self.standby.take() {
                     Some(cpu) => cpu,
                     None => Self::spawn_with_exe(&self.exe, &self.dir, &self.model, self.threads, false)?,
                 };
-                self.run(chunk, false)
+                self.run(chunk, vocab, language, false)
             }
             Ok(res) => res,
             Err(err)
@@ -1866,10 +2309,10 @@ impl WorkerEngine {
                 // A retained standby may also have exited. Let it perform its one normal restart.
                 if let Some(cpu) = self.standby.take() {
                     *self = cpu;
-                    return self.run(chunk, false);
+                    return self.run(chunk, vocab, language, false);
                 }
                 let mut fresh = Self::spawn_with_exe(&self.exe, &self.dir, &self.model, self.threads, false)?;
-                let retry = fresh.try_exchange(chunk, false);
+                let retry = fresh.try_exchange(chunk, vocab, language, false);
                 match retry {
                     Ok(res) => {
                         *self = fresh;
@@ -2936,7 +3379,7 @@ mod tests {
             })),
         )
         .unwrap();
-        replies.pending = true;
+        replies.pending = PendingReply::Init;
 
         assert_eq!(reaped_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some("cpu-startup"));
         assert!(!standby.is_armed());
@@ -2944,12 +3387,12 @@ mod tests {
         // Because `tx.send(init_ack)` ran before `on_init`, `poll(ZERO)` drains the init ack
         // immediately and never invokes the CPU fallback closure.
         let reply = replies
-            .exchange(&mut wire, &[0.1], Some(Duration::from_secs(1)), || {
+            .exchange(&mut wire, &[0.1], "", "en", Some(Duration::from_secs(1)), || {
                 panic!("CPU fallback must not run after init ack was queued")
             })
             .unwrap();
         assert_eq!(reply, Ok("first gpu words".into()));
-        assert!(!replies.pending);
+        assert_eq!(replies.pending, PendingReply::None);
     }
 
     #[cfg(windows)]
@@ -2986,41 +3429,41 @@ mod tests {
     #[test]
     fn cold_gpu_never_queues_audio_or_reuses_a_late_transcript() {
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
-        let mut replies = WorkerReplies { rx, pending: false };
+        let mut replies = WorkerReplies { rx, pending: PendingReply::None };
         let mut wire = Vec::new();
         let budget = Some(Duration::ZERO);
         let cpu = || Ok("early words".to_owned());
         for sample in [0.1, 0.2] {
-            assert_eq!(replies.exchange(&mut wire, &[sample], budget, cpu).unwrap(), cpu());
+            assert_eq!(replies.exchange(&mut wire, &[sample], "", "en", budget, cpu).unwrap(), cpu());
         }
         tx.send(Ok(Ok("late words".to_owned()))).unwrap();
         tx.send(Ok(Ok("new words".to_owned()))).unwrap();
-        assert_eq!(replies.exchange(&mut wire, &[0.3], budget, cpu).unwrap(), Ok("new words".into()));
+        assert_eq!(replies.exchange(&mut wire, &[0.3], "", "en", budget, cpu).unwrap(), Ok("new words".into()));
         let mut sent = Cursor::new(wire);
-        assert_eq!(read_run_req(&mut sent).unwrap().unwrap(), [0.1]);
-        assert_eq!(read_run_req(&mut sent).unwrap().unwrap(), [0.3]);
+        assert_eq!(read_run_req(&mut sent).unwrap().unwrap().samples, [0.1]);
+        assert_eq!(read_run_req(&mut sent).unwrap().unwrap().samples, [0.3]);
         assert_eq!(sent.position(), sent.get_ref().len() as u64);
-        assert_eq!(replies.exchange(&mut Vec::new(), &[0.4], budget, cpu).unwrap(), cpu());
+        assert_eq!(replies.exchange(&mut Vec::new(), &[0.4], "", "en", budget, cpu).unwrap(), cpu());
         drop(tx);
-        let failure = replies.exchange(&mut Vec::new(), &[0.5], budget, cpu).unwrap_err();
+        let failure = replies.exchange(&mut Vec::new(), &[0.5], "", "en", budget, cpu).unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[cfg(windows)]
     #[test]
     fn cpu_failure_keeps_the_current_gpu_reply_without_resending() {
-        for pending in [false, true] {
+        for pending in [PendingReply::None, PendingReply::Chunk] {
             let (tx, rx) = std::sync::mpsc::sync_channel(2);
             let mut replies = WorkerReplies { rx, pending };
             let mut wire = Vec::new();
-            let reply = replies.exchange(&mut wire, &[0.1], Some(Duration::ZERO), || {
-                if pending { tx.send(Ok(Ok("previous".into()))).unwrap(); }
+            let reply = replies.exchange(&mut wire, &[0.1], "", "en", Some(Duration::ZERO), || {
+                if pending != PendingReply::None { tx.send(Ok(Ok("previous".into()))).unwrap(); }
                 tx.send(Ok(Ok("current".into()))).unwrap();
                 Err("CPU unavailable".into())
             });
             assert_eq!(reply.unwrap(), Ok("current".into()));
             let mut sent = Cursor::new(wire);
-            assert_eq!(read_run_req(&mut sent).unwrap().unwrap(), [0.1]);
+            assert_eq!(read_run_req(&mut sent).unwrap().unwrap().samples, [0.1]);
             assert_eq!(sent.position(), sent.get_ref().len() as u64);
         }
     }
@@ -3028,19 +3471,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn blank_cpu_reply_cannot_replace_the_final_words() {
-        for pending in [false, true] {
+        for pending in [PendingReply::None, PendingReply::Chunk] {
             let (tx, rx) = std::sync::mpsc::sync_channel(2);
             let mut replies = WorkerReplies { rx, pending };
             let mut wire = Vec::new();
-            let reply = replies.exchange(&mut wire, &[0.2], Some(Duration::ZERO), || {
-                if pending { tx.send(Ok(Ok("obsolete words".into()))).unwrap(); }
+            let reply = replies.exchange(&mut wire, &[0.2], "", "en", Some(Duration::ZERO), || {
+                if pending != PendingReply::None { tx.send(Ok(Ok("obsolete words".into()))).unwrap(); }
                 tx.send(Ok(Ok("do not send".into()))).unwrap();
                 Ok("  ".into())
             });
             assert_eq!(reply.unwrap(), Ok("do not send".into()));
-            assert!(!replies.pending);
+            assert_eq!(replies.pending, PendingReply::None);
             let mut sent = Cursor::new(wire);
-            assert_eq!(read_run_req(&mut sent).unwrap().unwrap(), [0.2]);
+            assert_eq!(read_run_req(&mut sent).unwrap().unwrap().samples, [0.2]);
             assert_eq!(sent.position(), sent.get_ref().len() as u64);
         }
     }
@@ -3049,13 +3492,24 @@ mod tests {
     #[test]
     fn late_gpu_setup_failure_does_not_send_audio_to_an_unready_worker() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let mut replies = WorkerReplies { rx, pending: true };
+        let mut replies = WorkerReplies { rx, pending: PendingReply::Init };
         let mut wire = Vec::new();
         tx.send(Ok(Err("GPU unavailable".into()))).unwrap();
-        let result = replies.exchange(&mut wire, &[0.1], Some(Duration::ZERO), || unreachable!());
+        let result = replies.exchange(&mut wire, &[0.1], "", "en", Some(Duration::ZERO), || unreachable!());
         assert_eq!(result.unwrap(), Err("GPU unavailable".into()));
         assert!(wire.is_empty());
-        assert!(!replies.pending);
+        assert_eq!(replies.pending, PendingReply::None);
+
+        // Non-fatal error from an obsolete timed-out chunk is discarded so the current chunk still runs.
+        let (tx2, rx2) = std::sync::mpsc::sync_channel(2);
+        let mut replies2 = WorkerReplies { rx: rx2, pending: PendingReply::Chunk };
+        let mut wire2 = Vec::new();
+        tx2.send(Ok(Err("speech recognition failed: invalid argument (status 1)".into()))).unwrap();
+        tx2.send(Ok(Ok("fresh transcript".into()))).unwrap();
+        let result2 = replies2.exchange(&mut wire2, &[0.25], "", "en", Some(Duration::from_secs(1)), || unreachable!());
+        assert_eq!(result2.unwrap(), Ok("fresh transcript".into()));
+        assert!(!wire2.is_empty());
+        assert_eq!(replies2.pending, PendingReply::None);
     }
 
     #[cfg(windows)]
@@ -3206,12 +3660,12 @@ mod tests {
     #[test]
     fn worker_run_framing_sanitizes_non_finite_and_handles_shutdown() {
         let mut stream = Vec::new();
-        write_run_req(&mut stream, &[0.25, f32::NAN, f32::INFINITY, -0.5]).unwrap();
+        write_run_req(&mut stream, &[0.25, f32::NAN, f32::INFINITY, -0.5], "", "en").unwrap();
         write_shutdown_req(&mut stream).unwrap();
 
         let mut cur = Cursor::new(&stream);
         let got = read_run_req(&mut cur).unwrap().expect("expected audio chunk");
-        assert_eq!(got, vec![0.25, 0.0, 0.0, -0.5]);
+        assert_eq!(got.samples, vec![0.25, 0.0, 0.0, -0.5]);
         assert_eq!(read_run_req(&mut cur).unwrap(), None);
         assert_eq!(read_run_req(&mut Cursor::new(Vec::<u8>::new())).unwrap(), None);
     }
@@ -3222,9 +3676,11 @@ mod tests {
         for v in [f32::NEG_INFINITY, -0.0, f32::NAN, -0.75] {
             wire.extend_from_slice(&v.to_le_bytes());
         }
-        let samples = read_run_req(&mut Cursor::new(&wire)).unwrap().unwrap();
-        assert_eq!(samples, [0.0, -0.0, 0.0, -0.75]);
-        assert!(samples[1].is_sign_negative());
+        write_str_frame(&mut wire, "").unwrap();
+        write_str_frame(&mut wire, "").unwrap();
+        let req = read_run_req(&mut Cursor::new(&wire)).unwrap().unwrap();
+        assert_eq!(req.samples, [0.0, -0.0, 0.0, -0.75]);
+        assert!(req.samples[1].is_sign_negative());
         wire.pop();
         assert_eq!(read_run_req(&mut Cursor::new(wire)).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
@@ -3658,7 +4114,7 @@ mod tests {
 
         let sample = crate::tts::synthesize_sapi_wav_16k("Testing automatic standby cleanup on Vulkan.")
             .expect("SAPI synthesis");
-        let run_res = worker.run(&sample, true);
+        let run_res = worker.run(&sample, "", "en", true);
         let text = run_res.expect("GPU run after standby reap failed");
         assert!(worker.gpu, "worker must remain on GPU after standby reap");
         assert!(
@@ -3719,5 +4175,207 @@ mod tests {
         assert!(out1.to_ascii_lowercase().contains("whisper"), "unexpected short: {out1}");
         assert!(out2.to_ascii_lowercase().contains("accurate"), "unexpected long: {out2}");
         assert!(d1 <= 6.5, "short clip too slow: {d1:.2}s");
+    }
+
+    #[test]
+    fn v060_ffi_struct_layouts_match_bindgen() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<ModelParams>(), 32);
+        assert_eq!(align_of::<ModelParams>(), 8);
+        assert_eq!(size_of::<SessionParams>(), 24);
+        assert_eq!(align_of::<SessionParams>(), 8);
+        assert_eq!(size_of::<RunParamsV060>(), 112);
+        assert_eq!(align_of::<RunParamsV060>(), 8);
+        assert_eq!(offset_of!(RunParamsV060, language), 32);
+        assert_eq!(offset_of!(RunParamsV060, vocabulary), 72);
+        assert_eq!(offset_of!(RunParamsV060, n_vocabulary), 80);
+        assert_eq!(offset_of!(RunParamsV060, prompt), 88);
+        assert_eq!(offset_of!(RunParamsV060, prefix), 96);
+        assert_eq!(offset_of!(RunParamsV060, transcript_style), 104);
+    }
+
+    #[test]
+    fn speech_worker_run_frame_roundtrips_samples_vocab_and_language() {
+        let mut wire = Vec::new();
+        write_run_req(&mut wire, &[0.5, -0.25], "Draftr, kubectl, café", "en").unwrap();
+        write_shutdown_req(&mut wire).unwrap();
+
+        let mut cur = Cursor::new(&wire);
+        let req = read_run_req(&mut cur).unwrap().expect("expected run request");
+        assert_eq!(req.samples, vec![0.5, -0.25]);
+        assert_eq!(req.vocab, "Draftr, kubectl, café");
+        assert_eq!(req.language, "en");
+        assert!(read_run_req(&mut cur).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_priority_vocab_cstrings_filters_nuls_and_caps_count() {
+        let mut raw = String::from("kubectl, Draftr, kubectl, bad\0word, ");
+        for i in 0..80 {
+            raw.push_str(&format!("term{i}, "));
+        }
+        let terms = parse_priority_vocab_cstrings(&raw);
+        assert_eq!(terms.len(), 64);
+        assert_eq!(terms[0].to_str().unwrap(), "kubectl");
+        assert_eq!(terms[1].to_str().unwrap(), "Draftr");
+        assert!(terms.iter().all(|t| !t.as_bytes().contains(&0)));
+    }
+
+    #[test]
+    fn cohere_language_filter_and_repetition_trimmer() {
+        assert_eq!(filter_transcribe_language_for_arch("parakeet", "en"), Some("en"));
+        assert_eq!(filter_transcribe_language_for_arch("parakeet", "es"), None);
+        assert_eq!(filter_transcribe_language_for_arch("cohere_v2", "ja"), Some("ja"));
+        assert_eq!(filter_transcribe_language_for_arch("cohere_v2", "hi"), None);
+        assert_eq!(filter_transcribe_language_for_arch("cohere_v2", "auto"), None);
+        assert_eq!(filter_transcribe_language_for_arch("qwen3_asr", "hi"), Some("hi"));
+        assert_eq!(filter_transcribe_language_for_arch("qwen3_asr", "auto"), None);
+
+        // Pathological repetition tail collapses cleanly.
+        let looped = "We finished the build. thank you thank you thank you thank you thank you thank you";
+        assert_eq!(trim_runaway_tail_repetition(looped), "We finished the build. thank you");
+        // Normal repeated words stay untouched.
+        assert_eq!(trim_runaway_tail_repetition("zero zero one"), "zero zero one");
+        assert_eq!(trim_runaway_tail_repetition("very very good"), "very very good");
+    }
+
+    #[test]
+    fn non_gpu_transcribe_errors_do_not_trigger_gpu_worker_suicide() {
+        assert!(is_gpu_backend_error_msg("[gpu-backend] speech recognition failed: OOM (status 7)"));
+        assert!(!is_gpu_backend_error_msg("speech recognition failed: unsupported language (status 10)"));
+        assert!(!is_gpu_backend_error_msg("speech recognition failed: invalid argument (status 1)"));
+    }
+
+    #[test]
+    fn dll_model_profile_sets_labels_speculative_and_idle_unload() {
+        let p_prof = dll_model_profile(Path::new("models/parakeet-unified-en-0.6b-Q8_0.gguf"));
+        assert_eq!(p_prof.label, "Parakeet 0.6B");
+        assert!(p_prof.speculative_tail);
+        assert!(!p_prof.idle_unload_gpu);
+
+        let c_prof = dll_model_profile(Path::new("models/cohere-transcribe-2.0-nano-Q8_0.gguf"));
+        assert_eq!(c_prof.label, "Cohere Transcribe 2.0 Nano");
+        assert!(!c_prof.speculative_tail);
+        assert!(!c_prof.idle_unload_gpu);
+
+        let q_prof = dll_model_profile(Path::new("models/Qwen3-ASR-1.7B-Q5_K_M.gguf"));
+        assert_eq!(q_prof.label, "Qwen3-ASR 1.7B");
+        assert!(!q_prof.speculative_tail);
+        assert!(q_prof.idle_unload_gpu);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "live dual-ABI v0.6.0 + v0.4.2 Vulkan/CPU speech worker smoke test"]
+    fn transcribe_v060_and_v042_dual_abi_live_smoke() {
+        let exe = std::env::var_os("DRAFTR_LIVE_SMOKE_EXE")
+            .map(PathBuf::from)
+            .expect("set DRAFTR_LIVE_SMOKE_EXE to built draftr.exe");
+        assert!(exe.is_file(), "missing exe: {}", exe.display());
+
+        let v060_dir = std::env::var_os("DRAFTR_LIVE_SMOKE_V060_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap()
+                    .join(r"dist\Draftr\runtime\transcribe-0.6.0-cpu-vulkan")
+            });
+        assert!(
+            crate::storage::is_verified_v060_transcribe_dir(&v060_dir),
+            "v0.6.0 runtime missing or contract mismatch at {}",
+            v060_dir.display()
+        );
+
+        let v042_dir = std::env::var_os("DRAFTR_LIVE_SMOKE_V042_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let local = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join("Draftr")
+                    .join("runtimes")
+                    .join("transcribe-0.4.2-cpu-vulkan");
+                if local.join("transcribe.dll").is_file() {
+                    local
+                } else {
+                    PathBuf::from(r"G:\Apps\Listen\dist\Draftr\runtime\transcribe-0.4.2-cpu-vulkan")
+                }
+            });
+        assert!(
+            v042_dir.join("transcribe.dll").is_file(),
+            "v0.4.2 runtime missing at {}",
+            v042_dir.display()
+        );
+
+        let model = std::env::var_os("DRAFTR_LIVE_SMOKE_MODEL")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let hf = std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join(".cache")
+                    .join("huggingface")
+                    .join("hub")
+                    .join("models--handy-computer--parakeet-unified-en-0.6b-gguf")
+                    .join("snapshots")
+                    .join("7e948f21b7bdbac698d3318db9d350f1096f3b6c")
+                    .join("parakeet-unified-en-0.6b-Q8_0.gguf");
+                if hf.is_file() {
+                    hf
+                } else {
+                    PathBuf::from(r"G:\Apps\Listen\dist\Draftr\models\parakeet-unified-en-0.6b-Q8_0.gguf")
+                }
+            });
+        assert!(model.is_file(), "Parakeet model missing at {}", model.display());
+
+        let clip1 = crate::tts::synthesize_sapi_wav_16k(
+            "Testing speech engine version zero point six on Vulkan.",
+        )
+        .expect("SAPI clip1");
+        let clip2 = crate::tts::synthesize_sapi_wav_16k(
+            "Testing custom dictionary vocabulary support inside Draftr.",
+        )
+        .expect("SAPI clip2");
+
+        // 1. Live v0.6.0 worker: two alternating requests (without vocab, then with priority vocab).
+        let mut w060 = WorkerEngine::spawn_with_exe(&exe, &v060_dir, &model, 6, true)
+            .expect("spawn v0.6.0 WorkerEngine");
+        let t1 = Instant::now();
+        let out1 = w060.run(&clip1, "", "en", true).expect("v0.6.0 run 1 (no vocab)");
+        let d1 = t1.elapsed().as_millis();
+        let t2 = Instant::now();
+        let out2 = w060
+            .run(&clip2, "Draftr, kubectl", "en", true)
+            .expect("v0.6.0 run 2 (with vocab)");
+        let d2 = t2.elapsed().as_millis();
+        eprintln!(
+            "v0.6.0 smoke: gpu={} run1={}ms ({out1:?}) run2={}ms ({out2:?})",
+            w060.gpu, d1, d2
+        );
+        assert!(!out1.trim().is_empty(), "v0.6.0 run 1 returned empty transcript");
+        assert!(!out2.trim().is_empty(), "v0.6.0 run 2 returned empty transcript");
+        assert!(
+            out1.to_ascii_lowercase().contains("testing")
+                || out1.to_ascii_lowercase().contains("speech"),
+            "unexpected v0.6.0 run 1 text: {out1:?}"
+        );
+        assert!(
+            out2.to_ascii_lowercase().contains("dictionary")
+                || out2.to_ascii_lowercase().contains("vocabulary"),
+            "unexpected v0.6.0 run 2 text: {out2:?}"
+        );
+        drop(w060);
+
+        // 2. Live v0.4.2 fallback worker: safely ignores priority vocab and transcribes cleanly.
+        let mut w042 = WorkerEngine::spawn_with_exe(&exe, &v042_dir, &model, 6, true)
+            .expect("spawn v0.4.2 fallback WorkerEngine");
+        let t3 = Instant::now();
+        let out3 = w042
+            .run(&clip1, "Draftr, kubectl", "en", true)
+            .expect("v0.4.2 fallback run");
+        let d3 = t3.elapsed().as_millis();
+        eprintln!("v0.4.2 fallback smoke: gpu={} run={}ms ({out3:?})", w042.gpu, d3);
+        assert!(!out3.trim().is_empty(), "v0.4.2 fallback returned empty transcript");
+        drop(w042);
     }
 }

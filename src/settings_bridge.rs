@@ -171,6 +171,31 @@ fn update(core: &Core, change: impl Fn(&mut Settings) -> bool) -> bool {
     true
 }
 
+use std::path::Path;
+
+pub(crate) fn apply_transcribe_speech_selection(
+    s: &mut Settings,
+    id: &str,
+    managed_path: Option<&Path>,
+) -> bool {
+    if id == PARAKEET {
+        s.speech_engine = SpeechChoice::Transcribe;
+        if models::is_managed_transcribe_gguf_path(&s.speech_model) {
+            s.speech_model.clear();
+        }
+        return true;
+    }
+    if id.starts_with("transcribe:") {
+        let Some(path) = managed_path else {
+            return false;
+        };
+        s.speech_engine = SpeechChoice::Transcribe;
+        s.speech_model = path.to_string_lossy().into_owned();
+        return true;
+    }
+    false
+}
+
 fn is_valid_speech_model(settings: &Settings, preview: bool, id: &str) -> bool {
     if preview {
         return id == PARAKEET;
@@ -178,9 +203,21 @@ fn is_valid_speech_model(settings: &Settings, preview: bool, id: &str) -> bool {
     if id == PARAKEET {
         let probe_parakeet = Settings {
             speech_engine: SpeechChoice::Transcribe,
+            speech_model: if models::is_managed_transcribe_gguf_path(&settings.speech_model) {
+                String::new()
+            } else {
+                settings.speech_model.clone()
+            },
             ..settings.clone()
         };
         return speech::probe(&probe_parakeet).is_ok();
+    }
+    #[cfg(not(target_os = "macos"))]
+    if id.starts_with("transcribe:") {
+        return storage::transcribe_v060_installed(settings)
+            && models::installed_managed_transcribe_models(&models::speech_models_dir())
+                .into_iter()
+                .any(|entry| entry.id == id);
     }
     #[cfg(target_os = "macos")]
     {
@@ -220,9 +257,29 @@ pub fn set_speech_model(core: &Core, id: &str) -> bool {
         return false;
     }
     let saved = update(core, |s| match id {
-        PARAKEET => {
-            s.speech_engine = SpeechChoice::Transcribe;
-            true
+        PARAKEET => apply_transcribe_speech_selection(s, PARAKEET, None),
+        id if id.starts_with("transcribe:") => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = (s, id);
+                false
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let Some(entry) = models::find_speech_entry(id) else {
+                    return false;
+                };
+                if entry.backend != models::SpeechBackendKind::TranscribeGguf {
+                    return false;
+                }
+                let Some(model_path) = models::managed_speech_model_path(entry) else {
+                    return false;
+                };
+                if !model_path.is_file() || !storage::transcribe_v060_installed(s) {
+                    return false;
+                }
+                apply_transcribe_speech_selection(s, id, Some(&model_path))
+            }
         }
         id if id == models::APPLE_SPEECH_ID => {
             #[cfg(target_os = "macos")]
@@ -659,5 +716,31 @@ mod tests {
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.assistant_live_model, "gemini-custom-live-exp");
         assert_eq!(back.assistant_live_voice, "voice_ext_42");
+    }
+
+    #[test]
+    fn selecting_parakeet_clears_managed_transcribe_gguf_path_but_preserves_custom_parakeet() {
+        let mut s = Settings::default();
+        let cohere_path = Path::new(r"C:\Users\test\AppData\Roaming\Draftr\models\speech\cohere-transcribe-2.0-nano-Q8_0.gguf");
+        assert!(apply_transcribe_speech_selection(&mut s, models::COHERE_NANO_ID, Some(cohere_path)));
+        assert_eq!(s.speech_engine, SpeechChoice::Transcribe);
+        assert_eq!(s.speech_model, cohere_path.to_string_lossy());
+
+        // Switching back to Parakeet clears the managed Cohere GGUF path.
+        assert!(apply_transcribe_speech_selection(&mut s, PARAKEET, None));
+        assert_eq!(s.speech_engine, SpeechChoice::Transcribe);
+        assert!(s.speech_model.is_empty());
+
+        // Switching to Qwen3-ASR 1.7B and back to Parakeet also restores default Parakeet.
+        let qwen_path = Path::new(r"C:\Users\test\AppData\Roaming\Draftr\models\speech\Qwen3-ASR-1.7B-Q5_K_M.gguf");
+        assert!(apply_transcribe_speech_selection(&mut s, models::QWEN3_ASR_1_7B_ID, Some(qwen_path)));
+        assert_eq!(s.speech_model, qwen_path.to_string_lossy());
+        assert!(apply_transcribe_speech_selection(&mut s, PARAKEET, None));
+        assert!(s.speech_model.is_empty());
+
+        // A user's custom non-catalog Parakeet file path is preserved when selecting Parakeet.
+        s.speech_model = r"D:\custom\my-parakeet.gguf".into();
+        assert!(apply_transcribe_speech_selection(&mut s, PARAKEET, None));
+        assert_eq!(s.speech_model, r"D:\custom\my-parakeet.gguf");
     }
 }

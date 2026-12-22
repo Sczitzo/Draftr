@@ -16,12 +16,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PARAKEET_ID: &str = "parakeet-unified-en-0.6b";
+pub const COHERE_NANO_ID: &str = "transcribe:cohere-transcribe-2.0-nano";
+pub const QWEN3_ASR_1_7B_ID: &str = "transcribe:qwen3-asr-1.7b";
 pub const APPLE_SPEECH_ID: &str = "apple-speech-analyzer";
 pub const QWEN3_ASR_ID: &str = "qwen3-asr-0.6b";
+pub const TRANSCRIBE_CPP_PINNED_TAG: &str = "v0.6.0";
+pub const TRANSCRIBE_CPP_WIN_X64_URL: &str = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz";
+pub const TRANSCRIBE_CPP_WIN_X64_SHA256: &str =
+    "d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f";
 const WHISPER_FALLBACK_TAG: &str = "b5907";
 const WHISPER_CPP_WIN_X64_SHA256: &str =
     "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b";
-const WHISPER_MODEL_HF_REV: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
 const WHISPER_ASSET_NAME: &str = "whisper-bin-x64.zip";
 const MAX_RUNTIME_ZIP_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RUNTIME_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
@@ -30,14 +35,25 @@ const MAX_LLAMA_RUNTIME_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LLAMA_RUNTIME_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_LLAMA_ARCHIVE_ENTRIES: usize = 256;
 const MAX_LOCAL_LLM_MODEL_BYTES: u64 = 6_000_000_000;
-const MAX_SPEECH_MODEL_BYTES: u64 = 1500 * 1024 * 1024;
+const MAX_SPEECH_MODEL_BYTES: u64 = 2500 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 6;
 const OLLAMA_PULL_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum SpeechBackendKind {
+    BuiltinParakeet,
+    TranscribeGguf,
+    WhisperCpp,
+    MacosNative,
+}
 
 #[derive(Clone, Copy)]
 pub struct SpeechCatalogEntry {
     pub id: &'static str,
+    pub backend: SpeechBackendKind,
     pub filename: &'static str,
+    pub download_url: &'static str,
     pub sha256: &'static str,
     pub name: &'static str,
     pub tag: &'static str,
@@ -59,18 +75,48 @@ pub struct CleanupCatalogEntry {
 pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     SpeechCatalogEntry {
         id: PARAKEET_ID,
+        backend: SpeechBackendKind::BuiltinParakeet,
         filename: "",
+        download_url: "",
         sha256: "",
         name: "Parakeet Unified English 0.6B",
         tag: "Built-in · Fastest English",
         size_mb: 640,
         ram_note: "GPU memory use varies",
-        note: "English only. Automatic GPU selection with CPU fallback.",
+        note: "English only. Automatic GPU selection with CPU fallback and custom Dictionary boosting (v0.6.0).",
+    },
+    #[cfg(not(target_os = "macos"))]
+    SpeechCatalogEntry {
+        id: COHERE_NANO_ID,
+        backend: SpeechBackendKind::TranscribeGguf,
+        filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        download_url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf",
+        sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+        name: "Cohere Transcribe 2.0 Nano (Q8_0)",
+        tag: "Sharp punctuation · 14 languages",
+        size_mb: 503,
+        ram_note: "~0.6 GB VRAM · GPU/CPU",
+        note: "Compact 14-language transcribe.cpp engine with clean punctuation and capitalization.",
+    },
+    #[cfg(not(target_os = "macos"))]
+    SpeechCatalogEntry {
+        id: QWEN3_ASR_1_7B_ID,
+        backend: SpeechBackendKind::TranscribeGguf,
+        filename: "Qwen3-ASR-1.7B-Q5_K_M.gguf",
+        download_url: "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f/Qwen3-ASR-1.7B-Q5_K_M.gguf",
+        sha256: "034c557fe92ff8fcd9a9c041cbdaad347be0a86a58d3a348f63cf3f0180879d0",
+        name: "Qwen3-ASR 1.7B (Q5_K_M)",
+        tag: "Heavy accuracy · 30+ languages",
+        size_mb: 1447,
+        ram_note: "~1.7 GB VRAM · auto-unloads when idle",
+        note: "Higher accuracy for accents and noisy audio. Auto-unloads from GPU when idle.",
     },
     #[cfg(target_os = "macos")]
     SpeechCatalogEntry {
         id: APPLE_SPEECH_ID,
+        backend: SpeechBackendKind::MacosNative,
         filename: "",
+        download_url: "",
         sha256: "",
         name: "Apple SpeechAnalyzer",
         tag: "Built-in macOS · Neural Engine",
@@ -81,7 +127,9 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     #[cfg(target_os = "macos")]
     SpeechCatalogEntry {
         id: QWEN3_ASR_ID,
+        backend: SpeechBackendKind::MacosNative,
         filename: "",
+        download_url: "",
         sha256: "",
         name: "Qwen3-ASR 0.6B",
         tag: "Best jargon · Multilingual",
@@ -91,7 +139,9 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     },
     SpeechCatalogEntry {
         id: "whisper:ggml-large-v3-turbo-q5_0.bin",
+        backend: SpeechBackendKind::WhisperCpp,
         filename: "ggml-large-v3-turbo-q5_0.bin",
+        download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin",
         sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
         name: "Whisper Large v3 Turbo (Q5_0)",
         tag: "Best accuracy · Multilingual",
@@ -101,7 +151,9 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     },
     SpeechCatalogEntry {
         id: "whisper:ggml-medium.en-q5_0.bin",
+        backend: SpeechBackendKind::WhisperCpp,
         filename: "ggml-medium.en-q5_0.bin",
+        download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-medium.en-q5_0.bin",
         sha256: "76733e26ad8fe1c7a5bf7531a9d41917b2adc0f20f2e4f5531688a8c6cd88eb0",
         name: "Whisper Medium English (Q5_0)",
         tag: "Balanced · English",
@@ -111,7 +163,9 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     },
     SpeechCatalogEntry {
         id: "whisper:ggml-small.en-q5_1.bin",
+        backend: SpeechBackendKind::WhisperCpp,
         filename: "ggml-small.en-q5_1.bin",
+        download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.en-q5_1.bin",
         sha256: "bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30",
         name: "Whisper Small English (Q5_1)",
         tag: "Fast · Light",
@@ -294,11 +348,15 @@ pub fn find_whisper_server_for_cli(cli_exe: &Path) -> Option<PathBuf> {
     server.is_file().then_some(server)
 }
 
-pub fn managed_whisper_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> {
+pub fn managed_speech_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> {
     if entry.filename.is_empty() {
         return None;
     }
     Some(speech_models_dir().join(entry.filename))
+}
+
+pub fn managed_whisper_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> {
+    managed_speech_model_path(entry)
 }
 
 fn is_installed_whisper_file(path: &Path) -> bool {
@@ -306,13 +364,72 @@ fn is_installed_whisper_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.len() >= 1_000_000)
 }
 
+fn is_installed_transcribe_gguf_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 1_000_000 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+pub fn is_managed_transcribe_gguf_path(raw: &str) -> bool {
+    let file = Path::new(raw.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if file.is_empty() {
+        return false;
+    }
+    SPEECH_CATALOG.iter().any(|entry| {
+        entry.backend == SpeechBackendKind::TranscribeGguf
+            && !entry.filename.is_empty()
+            && entry.filename.eq_ignore_ascii_case(file)
+    })
+}
+
 pub fn installed_managed_whisper_models(dir: &Path) -> Vec<&'static SpeechCatalogEntry> {
     SPEECH_CATALOG
         .iter()
         .filter(|entry| {
-            !entry.filename.is_empty() && is_installed_whisper_file(&dir.join(entry.filename))
+            entry.backend == SpeechBackendKind::WhisperCpp
+                && !entry.filename.is_empty()
+                && is_installed_whisper_file(&dir.join(entry.filename))
         })
         .collect()
+}
+
+pub fn installed_managed_transcribe_models(dir: &Path) -> Vec<&'static SpeechCatalogEntry> {
+    SPEECH_CATALOG
+        .iter()
+        .filter(|entry| {
+            entry.backend == SpeechBackendKind::TranscribeGguf
+                && !entry.filename.is_empty()
+                && is_installed_transcribe_gguf_file(&dir.join(entry.filename))
+        })
+        .collect()
+}
+
+fn resolve_transcribe_catalog_id(speech_model: &str) -> String {
+    let file = Path::new(speech_model.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !file.is_empty() {
+        if let Some(entry) = SPEECH_CATALOG.iter().find(|e| {
+            e.backend == SpeechBackendKind::TranscribeGguf
+                && !e.filename.is_empty()
+                && e.filename.eq_ignore_ascii_case(file)
+        }) {
+            return entry.id.to_owned();
+        }
+    }
+    PARAKEET_ID.into()
 }
 
 fn resolve_whisper_catalog_id(whisper_model: &str) -> String {
@@ -320,10 +437,11 @@ fn resolve_whisper_catalog_id(whisper_model: &str) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    if let Some(entry) = SPEECH_CATALOG
-        .iter()
-        .find(|e| !e.filename.is_empty() && e.filename.eq_ignore_ascii_case(file))
-    {
+    if let Some(entry) = SPEECH_CATALOG.iter().find(|e| {
+        e.backend == SpeechBackendKind::WhisperCpp
+            && !e.filename.is_empty()
+            && e.filename.eq_ignore_ascii_case(file)
+    }) {
         return entry.id.to_owned();
     }
     "whisper-cpp".into()
@@ -338,7 +456,7 @@ fn resolve_active_speech_id(
     qwen3_ok: bool,
 ) -> String {
     match settings.speech_engine {
-        SpeechChoice::Transcribe => PARAKEET_ID.into(),
+        SpeechChoice::Transcribe => resolve_transcribe_catalog_id(&settings.speech_model),
         SpeechChoice::WhisperCli => resolve_whisper_catalog_id(&settings.whisper_model),
         SpeechChoice::AppleSpeech => APPLE_SPEECH_ID.into(),
         SpeechChoice::Qwen3Asr => QWEN3_ASR_ID.into(),
@@ -360,14 +478,17 @@ fn resolve_active_speech_id(
             } else if !parakeet_ok && !settings.whisper_model.is_empty() {
                 resolve_whisper_catalog_id(&settings.whisper_model)
             } else {
-                PARAKEET_ID.into()
+                resolve_transcribe_catalog_id(&settings.speech_model)
             }
         }
     }
 }
 
 pub fn active_speech_id(settings: &Settings) -> String {
-    let parakeet_ok = parakeet_installed(settings);
+    let parakeet_ok = parakeet_installed(settings)
+        || (is_managed_transcribe_gguf_path(&settings.speech_model)
+            && Path::new(settings.speech_model.trim()).is_file()
+            && storage::transcribe_v060_installed(settings));
     #[cfg(target_os = "macos")]
     let (is_macos, apple_ok, whisper_id, qwen3_ok) = {
         let whisper_id = if find_whisper_cli(settings).is_some() {
@@ -418,8 +539,12 @@ pub fn qwen3_asr_installed() -> bool {
 
 pub fn parakeet_installed(settings: &Settings) -> bool {
     let dir = storage::effective_transcribe_dir(&settings.transcribe_dir);
-    dir.join("transcribe.dll").is_file()
-        && storage::effective_speech_model(&settings.speech_model).is_file()
+    let model = if is_managed_transcribe_gguf_path(&settings.speech_model) {
+        storage::effective_speech_model("")
+    } else {
+        storage::effective_speech_model(&settings.speech_model)
+    };
+    dir.join("transcribe.dll").is_file() && model.is_file()
 }
 
 pub use crate::insights::{measure_local_model_storage_in_dirs, ModelStorageSummary};
@@ -489,7 +614,11 @@ pub fn measure_local_model_storage(settings: &Settings, preview: bool) -> ModelS
     }
 
     let speech_dir = speech_models_dir();
-    let parakeet_file = storage::effective_speech_model(&settings.speech_model);
+    let parakeet_file = if is_managed_transcribe_gguf_path(&settings.speech_model) {
+        storage::effective_speech_model("")
+    } else {
+        storage::effective_speech_model(&settings.speech_model)
+    };
     let mut speech_paths: Vec<&Path> = vec![speech_dir.as_path()];
     if parakeet_file.is_file() {
         speech_paths.push(parakeet_file.as_path());
@@ -500,14 +629,22 @@ pub fn measure_local_model_storage(settings: &Settings, preview: bool) -> ModelS
     let llama_rt = local_llm::runtime_dir();
 
     // Also include transcribe.dll / ggml*.dll if present in effective_transcribe_dir
-    // without walking unrelated executable/workspace folders.
+    // and managed transcribe-0.6.0 runtime dir without walking unrelated folders.
     let transcribe_dir = storage::effective_transcribe_dir(&settings.transcribe_dir);
+    let managed_transcribe_dir = storage::managed_transcribe_runtime_dir();
     let mut extra_runtime_bytes: u64 = 0;
-    if transcribe_dir != whisper_rt && transcribe_dir != llama_rt {
-        if let Ok(entries) = std::fs::read_dir(&transcribe_dir) {
+    for candidate in [&transcribe_dir, &managed_transcribe_dir] {
+        if candidate == &whisper_rt || candidate == &llama_rt {
+            continue;
+        }
+        if std::ptr::eq(candidate, &managed_transcribe_dir) && managed_transcribe_dir == transcribe_dir {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(candidate) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                 if name == "transcribe.dll"
+                    || name == "contract.json"
                     || (name.starts_with("ggml") && name.ends_with(".dll"))
                 {
                     extra_runtime_bytes = extra_runtime_bytes
@@ -633,6 +770,12 @@ impl InstallManager {
                     return json!({"ok": false, "message": "Unknown built-in local AI model."})
                 }
             },
+            "speech_runtime" => {
+                if !cfg!(windows) {
+                    return json!({"ok": false, "message": "Speech engine runtime updates are Windows-only."});
+                }
+                ("transcribe-0.6.0".to_owned(), format!("Speech Engine {TRANSCRIBE_CPP_PINNED_TAG}"))
+            }
             _ => return json!({"ok": false, "message": "Unknown model type."}),
         };
 
@@ -667,6 +810,7 @@ impl InstallManager {
                 let result = match kind_owned.as_str() {
                     "cleanup" => mgr.run_ollama_pull(&ollama_url, &id_owned),
                     "local_llm" => mgr.run_local_llm_install(&id_owned),
+                    "speech_runtime" => mgr.run_transcribe_runtime_install(),
                     _ => mgr.run_speech_install(&id_owned),
                 };
                 let mut st = lock_unpoisoned(&mgr.state);
@@ -772,6 +916,15 @@ impl InstallManager {
         Ok(format!("Installed {}. Built-in local AI is ready.", entry.name))
     }
 
+    fn run_transcribe_runtime_install(&self) -> Result<String, String> {
+        install_transcribe_runtime(Some(&self.cancel), |status, dl, total| {
+            self.update_progress(status, dl, total);
+        })?;
+        Ok(format!(
+            "Updated speech engine to {TRANSCRIBE_CPP_PINNED_TAG}."
+        ))
+    }
+
     fn run_speech_install(&self, id: &str) -> Result<String, String> {
         if cfg!(target_os = "macos") && id == PARAKEET_ID {
             return Err("Parakeet is Windows-only. Choose a macOS speech engine in Settings.".into());
@@ -780,6 +933,36 @@ impl InstallManager {
             return Err("This native macOS speech helper must be built or bundled cleanly inside Draftr.app.".into());
         }
         let entry = find_speech_entry(id).ok_or_else(|| "Unknown speech model.".to_string())?;
+        if entry.backend == SpeechBackendKind::TranscribeGguf {
+            if !cfg!(windows) {
+                return Err("This speech model requires the Windows transcribe.cpp engine.".into());
+            }
+            if !storage::transcribe_v060_installed(&Settings::default()) {
+                install_transcribe_runtime(Some(&self.cancel), |status, dl, total| {
+                    self.update_progress(status, dl, total);
+                })?;
+            }
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("Download canceled.".into());
+            }
+            let models_dir = speech_models_dir();
+            std::fs::create_dir_all(&models_dir)
+                .map_err(|e| format!("Could not create models folder: {e}"))?;
+            sweep_stale_artifacts(&models_dir);
+            let dest = models_dir.join(entry.filename);
+            self.download_https_file(
+                entry.download_url,
+                &dest,
+                &format!("Downloading {}…", entry.name),
+                MAX_SPEECH_MODEL_BYTES,
+                Some(entry.sha256),
+            )?;
+            if !is_installed_transcribe_gguf_file(&dest) {
+                let _ = std::fs::remove_file(&dest);
+                return Err("Downloaded GGUF speech model file was incomplete or invalid.".into());
+            }
+            return Ok(format!("Installed {}. Click Use to switch to it.", entry.name));
+        }
         let runtime_dir = whisper_runtime_dir();
         if let Some(parent) = runtime_dir.parent() {
             sweep_stale_artifacts(parent);
@@ -806,12 +989,8 @@ impl InstallManager {
             .map_err(|e| format!("Could not create models folder: {e}"))?;
         sweep_stale_artifacts(&models_dir);
         let dest = models_dir.join(entry.filename);
-        let url = format!(
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/{WHISPER_MODEL_HF_REV}/{}",
-            entry.filename
-        );
         self.download_https_file(
-            &url,
+            entry.download_url,
             &dest,
             &format!("Downloading {}…", entry.name),
             MAX_SPEECH_MODEL_BYTES,
@@ -856,7 +1035,7 @@ impl InstallManager {
             .map_err(|e| format!("Could not inspect runtime archive: {e}"))?;
         validate_tar_verbose_listing(&listing)?;
 
-        let staging = runtime_dir.with_extension(format!("staging-{}", std::process::id()));
+        let staging = staging_dir_for(runtime_dir);
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging)
             .map_err(|e| format!("Could not create staging folder: {e}"))?;
@@ -1142,11 +1321,27 @@ fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn sibling_dir_with_suffix(target: &Path, suffix: &str) -> PathBuf {
+    let base = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "runtime".to_owned());
+    target.with_file_name(format!("{base}.{suffix}"))
+}
+
+fn staging_dir_for(target: &Path) -> PathBuf {
+    sibling_dir_with_suffix(target, &format!("staging-{}", std::process::id()))
+}
+
+fn backup_dir_for(target: &Path) -> PathBuf {
+    sibling_dir_with_suffix(target, &format!("old-{}", std::process::id()))
+}
+
 /// Atomically swap `staging` into `target` using move-before-delete on Windows so an
 /// open/locked file inside `target` fails cleanly without partially deleting the existing tree.
 fn atomic_swap_dir(staging: &Path, target: &Path) -> Result<(), String> {
     if target.exists() {
-        let backup = target.with_extension(format!("old-{}", std::process::id()));
+        let backup = backup_dir_for(target);
         let _ = std::fs::remove_dir_all(&backup);
         std::fs::rename(target, &backup).map_err(|e| {
             format!("Existing runtime directory is busy and could not be moved aside: {e}")
@@ -1161,6 +1356,127 @@ fn atomic_swap_dir(staging: &Path, target: &Path) -> Result<(), String> {
             .map_err(|e| format!("Could not finish installing runtime: {e}"))?;
     }
     Ok(())
+}
+
+fn prepare_extracted_transcribe_bundle(staging: &Path) -> Result<PathBuf, String> {
+    let candidate = if staging.join("transcribe.dll").is_file() {
+        Some(staging.to_path_buf())
+    } else {
+        std::fs::read_dir(staging)
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.is_dir() && p.join("transcribe.dll").is_file())
+            })
+    };
+    let Some(root) = candidate else {
+        return Err("Speech runtime archive did not contain transcribe.dll.".into());
+    };
+    if !storage::is_verified_v060_transcribe_dir(&root) {
+        return Err(
+            "Speech runtime archive failed contract.json version/ABI hash verification.".into(),
+        );
+    }
+    Ok(root)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extract_transcribe_runtime_archive(
+    archive_path: &Path,
+    runtime_dir: &Path,
+    on_progress: &mut impl FnMut(&str, u64, u64),
+) -> Result<PathBuf, String> {
+    on_progress("Inspecting speech engine archive…", 0, 0);
+    let listing = run_system_tar(&["-tvf", &archive_path.to_string_lossy()])
+        .map_err(|e| format!("Could not inspect speech engine archive: {e}"))?;
+    validate_tar_verbose_listing(&listing)?;
+
+    let staging = staging_dir_for(runtime_dir);
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("Could not create speech engine staging folder: {e}"))?;
+    on_progress("Extracting speech engine v0.6.0…", 0, 0);
+    let extracted = run_system_tar(&[
+        "-xf",
+        &archive_path.to_string_lossy(),
+        "-C",
+        &staging.to_string_lossy(),
+    ]);
+    if let Err(err) = extracted {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("Could not extract speech engine runtime: {err}"));
+    }
+    if let Err(err) = verify_extracted_tree(&staging, MAX_RUNTIME_UNCOMPRESSED_BYTES) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    let bundle_root = match prepare_extracted_transcribe_bundle(&staging) {
+        Ok(root) => root,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+    };
+    if let Err(err) = atomic_swap_dir(&bundle_root, runtime_dir) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if bundle_root != staging {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    Ok(runtime_dir.to_path_buf())
+}
+
+/// Downloads the pinned MIT `handy-computer/transcribe.cpp` v0.6.0 Windows CPU+Vulkan archive,
+/// verifies its SHA-256 digest and `contract.json` ABI hash, and atomically installs it into
+/// `%LOCALAPPDATA%\Draftr\runtimes\transcribe-0.6.0-cpu-vulkan\`.
+pub fn install_transcribe_runtime(
+    cancel: Option<&AtomicBool>,
+    mut on_progress: impl FnMut(&str, u64, u64),
+) -> Result<PathBuf, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Download canceled.".into());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &mut on_progress;
+        return Err("transcribe.cpp runtime updates are Windows-only.".into());
+    }
+    #[cfg(windows)]
+    {
+        if !is_safe_release_tag(TRANSCRIBE_CPP_PINNED_TAG) {
+            return Err("Invalid transcribe.cpp release tag.".into());
+        }
+        let runtime_dir = storage::managed_transcribe_runtime_dir();
+        let parent = runtime_dir
+            .parent()
+            .ok_or_else(|| "Invalid speech runtime directory.".to_string())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create runtime folder: {e}"))?;
+        sweep_stale_artifacts(parent);
+
+        let archive_path = parent.join(format!("transcribe-runtime-{}.tar.gz", std::process::id()));
+        let label = format!("Downloading Speech Engine {TRANSCRIBE_CPP_PINNED_TAG}…");
+        let download_res = download_https_file_to(
+            TRANSCRIBE_CPP_WIN_X64_URL,
+            &archive_path,
+            &label,
+            MAX_RUNTIME_ZIP_BYTES,
+            "part",
+            Some(TRANSCRIBE_CPP_WIN_X64_SHA256),
+            cancel,
+            |s, dl, tot| on_progress(s, dl, tot),
+        );
+        if let Err(err) = download_res {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(err);
+        }
+        let extract_res = extract_transcribe_runtime_archive(&archive_path, &runtime_dir, &mut on_progress);
+        let _ = std::fs::remove_file(&archive_path);
+        extract_res
+    }
 }
 
 fn extract_llama_runtime_zip(
@@ -1299,14 +1615,32 @@ pub fn install_local_llm_model(
     Ok(dest)
 }
 
+fn is_current_pid_artifact(name: &str, pid: u32) -> bool {
+    let suffix_dash = format!("-{pid}");
+    let suffix_zip = format!("-{pid}.zip");
+    let suffix_targz = format!("-{pid}.tar.gz");
+    let suffix_part = format!(".{pid}.part");
+    let suffix_partial = format!(".{pid}.partial");
+    name.ends_with(&suffix_dash)
+        || name.ends_with(&suffix_zip)
+        || name.ends_with(&suffix_targz)
+        || name.ends_with(&suffix_part)
+        || name.ends_with(&suffix_partial)
+}
+
 fn sweep_stale_artifacts(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let pid = std::process::id();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if is_current_pid_artifact(&name, pid) {
+            continue;
+        }
         if name.ends_with(".partial")
             || name.ends_with(".part")
             || (name.starts_with("whisper-runtime-") && name.ends_with(".zip"))
             || (name.starts_with("llama-runtime-") && name.ends_with(".zip"))
+            || (name.starts_with("transcribe-runtime-") && name.ends_with(".tar.gz"))
         {
             let _ = std::fs::remove_file(entry.path());
         } else if (name.contains(".staging-") || name.contains(".old-")) && entry.path().is_dir() {
@@ -2823,10 +3157,13 @@ impl BenchmarkManager {
         } else {
             0.0
         };
-        let backend = match speech_id {
-            PARAKEET_ID => "parakeet",
-            APPLE_SPEECH_ID => "apple-speech",
-            QWEN3_ASR_ID => "qwen3-asr",
+        let backend = match find_speech_entry(speech_id).map(|e| e.backend) {
+            Some(SpeechBackendKind::BuiltinParakeet) => "parakeet",
+            Some(SpeechBackendKind::TranscribeGguf) => "transcribe",
+            Some(SpeechBackendKind::MacosNative) => match speech_id {
+                APPLE_SPEECH_ID => "apple-speech",
+                _ => "qwen3-asr",
+            },
             _ => "whisper",
         };
         let summary_note = if failed_cases > 0 {
@@ -2887,11 +3224,20 @@ pub fn catalog_snapshot(
     let mut speech_items: Vec<Value> = SPEECH_CATALOG
         .iter()
         .map(|entry| {
-            let installed = match entry.id {
-                PARAKEET_ID => parakeet_ok,
-                APPLE_SPEECH_ID => apple_ok,
-                QWEN3_ASR_ID => qwen3_ok,
-                _ => has_whisper_cli && is_installed_whisper_file(&models_dir.join(entry.filename)),
+            let installed = match entry.backend {
+                SpeechBackendKind::BuiltinParakeet => parakeet_ok,
+                SpeechBackendKind::MacosNative => match entry.id {
+                    APPLE_SPEECH_ID => apple_ok,
+                    QWEN3_ASR_ID => qwen3_ok,
+                    _ => false,
+                },
+                SpeechBackendKind::TranscribeGguf => {
+                    storage::transcribe_v060_installed(settings)
+                        && is_installed_transcribe_gguf_file(&models_dir.join(entry.filename))
+                }
+                SpeechBackendKind::WhisperCpp => {
+                    has_whisper_cli && is_installed_whisper_file(&models_dir.join(entry.filename))
+                }
             };
             json!({
                 "id": entry.id,
@@ -3557,12 +3903,19 @@ mod tests {
 
     #[test]
     fn f12_s2_catalog_pins_sha256_ollama_split_timeout_and_corrupt_benchmarks_quarantine() {
-        // 1. Pinned Whisper runtime & all catalog models carry 64-hex SHA-256 + immutable commit URLs.
+        // 1. Pinned Whisper + transcribe.cpp runtimes & all catalog models carry 64-hex SHA-256 + immutable commit URLs.
         assert_eq!(WHISPER_CPP_WIN_X64_SHA256.len(), 64);
         assert!(WHISPER_CPP_WIN_X64_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(TRANSCRIBE_CPP_WIN_X64_SHA256.len(), 64);
+        assert!(TRANSCRIBE_CPP_WIN_X64_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
         for entry in SPEECH_CATALOG.iter().filter(|e| !e.filename.is_empty()) {
             assert_eq!(entry.sha256.len(), 64, "missing sha256 on {}", entry.id);
             assert!(entry.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(
+                !entry.download_url.is_empty() && !entry.download_url.contains("/resolve/main/"),
+                "floating /resolve/main/ URL must be pinned: {}",
+                entry.download_url
+            );
         }
         for entry in local_llm::LOCAL_LLM_CATALOG {
             assert_eq!(entry.sha256.len(), 64, "missing sha256 on {}", entry.id);
@@ -3651,6 +4004,144 @@ mod tests {
             assert!(!crate::speech::is_safe_custom_whisper_exe(&bad_s.whisper_cli));
             assert_eq!(find_whisper_cli(&bad_s), default_whisper);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dotted_dir_sibling_paths_preserve_full_version_name() {
+        let target = Path::new(r"C:\Users\test\AppData\Local\Draftr\runtimes\transcribe-0.6.0-cpu-vulkan");
+        let pid = std::process::id();
+        assert_eq!(
+            staging_dir_for(target).file_name().unwrap().to_str().unwrap(),
+            format!("transcribe-0.6.0-cpu-vulkan.staging-{pid}")
+        );
+        assert_eq!(
+            backup_dir_for(target).file_name().unwrap().to_str().unwrap(),
+            format!("transcribe-0.6.0-cpu-vulkan.old-{pid}")
+        );
+    }
+
+    #[test]
+    fn sweep_stale_artifacts_preserves_current_pid_and_removes_stale_transcribe_archives() {
+        let pid = std::process::id();
+        let other_pid = pid.wrapping_add(777_777).max(1);
+        let dir = std::env::temp_dir().join(format!("draftr-sweep-pid-test-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let own_staging = dir.join(format!("transcribe-0.6.0-cpu-vulkan.staging-{pid}"));
+        let own_old = dir.join(format!("transcribe-0.6.0-cpu-vulkan.old-{pid}"));
+        let own_tar = dir.join(format!("transcribe-runtime-{pid}.tar.gz"));
+        let stale_staging = dir.join(format!("transcribe-0.6.0-cpu-vulkan.staging-{other_pid}"));
+        let stale_old = dir.join(format!("transcribe-0.6.0-cpu-vulkan.old-{other_pid}"));
+        let stale_tar = dir.join(format!("transcribe-runtime-{other_pid}.tar.gz"));
+
+        std::fs::create_dir_all(&own_staging).unwrap();
+        std::fs::create_dir_all(&own_old).unwrap();
+        std::fs::write(&own_tar, b"own").unwrap();
+        std::fs::create_dir_all(&stale_staging).unwrap();
+        std::fs::create_dir_all(&stale_old).unwrap();
+        std::fs::write(&stale_tar, b"stale").unwrap();
+
+        sweep_stale_artifacts(&dir);
+
+        assert!(own_staging.is_dir(), "own staging dir must not be swept");
+        assert!(own_old.is_dir(), "own backup dir must not be swept");
+        assert!(own_tar.is_file(), "own runtime archive must not be swept");
+        assert!(!stale_staging.exists(), "stale staging dir must be swept");
+        assert!(!stale_old.exists(), "stale backup dir must be swept");
+        assert!(!stale_tar.exists(), "stale transcribe archive must be swept");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_extracted_transcribe_bundle_flattens_nested_dir_and_validates_contract() {
+        let base = std::env::temp_dir().join(format!("draftr-transcribe-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Nested valid archive layout matches official v0.6.0 tar.gz.
+        let good = base.join("good");
+        let nested = good.join("transcribe-native-windows-x86_64-cpu-vulkan");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("transcribe.dll"), b"MZ").unwrap();
+        std::fs::write(
+            nested.join("contract.json"),
+            format!(
+                r#"{{"version":"0.6.0","header_hash":"{}","backends":["vulkan","cpu"]}}"#,
+                storage::TRANSCRIBE_V060_HEADER_HASH
+            ),
+        )
+        .unwrap();
+        let resolved = prepare_extracted_transcribe_bundle(&good).expect("nested v0.6.0 bundle should validate");
+        assert_eq!(resolved, nested);
+
+        // Mismatched header_hash must fail.
+        let bad_hash = base.join("bad-hash");
+        std::fs::create_dir_all(&bad_hash).unwrap();
+        std::fs::write(bad_hash.join("transcribe.dll"), b"MZ").unwrap();
+        std::fs::write(
+            bad_hash.join("contract.json"),
+            r#"{"version":"0.6.0","header_hash":"deadbeef00000000"}"#,
+        )
+        .unwrap();
+        assert!(prepare_extracted_transcribe_bundle(&bad_hash).is_err());
+
+        // Missing transcribe.dll must fail.
+        let no_dll = base.join("no-dll");
+        std::fs::create_dir_all(&no_dll).unwrap();
+        std::fs::write(
+            no_dll.join("contract.json"),
+            format!(r#"{{"version":"0.6.0","header_hash":"{}"}}"#, storage::TRANSCRIBE_V060_HEADER_HASH),
+        )
+        .unwrap();
+        assert!(prepare_extracted_transcribe_bundle(&no_dll).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transcribe_gguf_catalog_entries_pin_sha256_and_resolve_active_id() {
+        assert_eq!(TRANSCRIBE_CPP_WIN_X64_SHA256.len(), 64);
+        assert!(TRANSCRIBE_CPP_WIN_X64_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let cohere = find_speech_entry(COHERE_NANO_ID).expect("Cohere Nano entry missing");
+        let qwen = find_speech_entry(QWEN3_ASR_1_7B_ID).expect("Qwen3-ASR 1.7B entry missing");
+        for entry in [cohere, qwen] {
+            assert_eq!(entry.backend, SpeechBackendKind::TranscribeGguf);
+            assert_eq!(entry.sha256.len(), 64);
+            assert!(entry.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(entry.download_url.starts_with("https://huggingface.co/"));
+            assert!(!entry.download_url.contains("/resolve/main/"));
+            assert!(is_allowed_download_url(entry.download_url));
+        }
+
+        // Active speech ID reflects selected TranscribeGguf model in both Transcribe and Auto modes.
+        let mut s = Settings::default();
+        s.speech_engine = SpeechChoice::Transcribe;
+        s.speech_model = format!(r"C:\models\speech\{}", cohere.filename);
+        assert_eq!(resolve_active_speech_id(&s, false, true, false, None, false), COHERE_NANO_ID);
+        s.speech_engine = SpeechChoice::Auto;
+        assert_eq!(resolve_active_speech_id(&s, false, true, false, None, false), COHERE_NANO_ID);
+        s.speech_model = format!(r"C:\models\speech\{}", qwen.filename);
+        assert_eq!(resolve_active_speech_id(&s, false, true, false, None, false), QWEN3_ASR_1_7B_ID);
+        s.speech_model.clear();
+        assert_eq!(resolve_active_speech_id(&s, false, true, false, None, false), PARAKEET_ID);
+
+        // Whisper and TranscribeGguf directory scans stay cleanly separated.
+        let dir = std::env::temp_dir().join(format!("draftr-gguf-scan-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fake_gguf = vec![0u8; 1_000_005];
+        fake_gguf[..4].copy_from_slice(b"GGUF");
+        std::fs::write(dir.join(cohere.filename), &fake_gguf).unwrap();
+        std::fs::write(dir.join("ggml-small.en-q5_1.bin"), vec![0u8; 1_000_005]).unwrap();
+        let ggufs = installed_managed_transcribe_models(&dir);
+        assert_eq!(ggufs.len(), 1);
+        assert_eq!(ggufs[0].id, COHERE_NANO_ID);
+        let whispers = installed_managed_whisper_models(&dir);
+        assert_eq!(whispers.len(), 1);
+        assert_eq!(whispers[0].id, "whisper:ggml-small.en-q5_1.bin");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

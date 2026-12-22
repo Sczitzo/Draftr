@@ -872,6 +872,44 @@ impl Core {
         }
     }
 
+    pub fn maybe_unload_idle_heavy_speech(&self) {
+        if self.preview
+            || self.phase() != Phase::Idle
+            || self.meeting_active()
+            || self.meeting_transcribing()
+            || self.file_import_active()
+            || self.engine_loading()
+        {
+            return;
+        }
+        let idle_secs = self.settings().local_ai_idle_unload_secs;
+        if idle_secs == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.engine.try_lock() {
+            if let Some(ref mut speech) = *g {
+                speech.unload_idle_gpu(Duration::from_secs(idle_secs));
+            }
+        }
+    }
+
+    pub fn unload_heavy_speech_now(&self) {
+        if self.preview
+            || self.phase() != Phase::Idle
+            || self.meeting_active()
+            || self.meeting_transcribing()
+            || self.file_import_active()
+            || self.engine_loading()
+        {
+            return;
+        }
+        if let Ok(mut g) = self.engine.try_lock() {
+            if let Some(ref mut speech) = *g {
+                speech.unload_heavy_gpu_now();
+            }
+        }
+    }
+
     pub fn stop_tts(&self) {
         self.tts.stop();
         self.live.stop_playback();
@@ -4806,7 +4844,15 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
     let mut active_command: Option<ActiveCommand> = None;
     let mut active_assistant: Option<ActiveAssistant> = None;
 
-    for cmd in rx {
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(cmd) => cmd,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                core.maybe_unload_idle_heavy_speech();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match cmd {
             Cmd::Start { target, hands_free } => {
                 handle_dictation_start(
@@ -6401,6 +6447,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
             }
             Cmd::UnloadLocalAi => {
                 crate::local_llm::supervisor().request_unload();
+                core.unload_heavy_speech_now();
                 core.set_status("Local AI unloaded (0 MB VRAM).");
                 core.repaint();
             }
