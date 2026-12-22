@@ -32,7 +32,8 @@ impl DraftrApp {
             self.render_recovery_preview(ctx);
             return;
         }
-        let palette = self.settings.theme.palette();
+        let mut eff_theme = self.settings.effective_theme();
+        let palette = eff_theme.palette();
         let t = ctx.input(|i| i.time);
         let animated = lantern::animations_enabled();
         let mut inline_action = lantern::ActionPillAction::None;
@@ -53,7 +54,7 @@ impl DraftrApp {
                         ui::widgets::brand_wordmark(ui, &palette, 19.0);
                         ui.add_space(8.0);
                         ui.label(
-                            egui::RichText::new("v1.28.0 Option 1 · Isolated Preview")
+                            egui::RichText::new("v1.27.2 · Isolated Preview")
                                 .size(12.0)
                                 .color(palette.accent),
                         );
@@ -74,15 +75,26 @@ impl DraftrApp {
 
                     // Top simulator & theme controls
                     ui.horizontal_wrapped(|ui| {
-                        let old_theme = self.settings.theme;
+                        let old_theme = eff_theme;
                         egui::ComboBox::from_id_salt("v1280_preview_theme")
-                            .selected_text(self.settings.theme.label())
+                            .selected_text(eff_theme.label())
                             .show_ui(ui, |ui| {
                                 for theme in crate::theme::ThemeId::CURATED {
-                                    ui.selectable_value(&mut self.settings.theme, theme, theme.label());
+                                    ui.selectable_value(&mut eff_theme, theme, theme.label());
                                 }
+                                ui.selectable_value(
+                                    &mut eff_theme,
+                                    crate::theme::ThemeId::HighContrast,
+                                    crate::theme::ThemeId::HighContrast.label(),
+                                );
                             });
-                        if old_theme != self.settings.theme {
+                        if old_theme != eff_theme {
+                            if eff_theme == crate::theme::ThemeId::HighContrast {
+                                self.settings.high_contrast = true;
+                            } else {
+                                self.settings.high_contrast = false;
+                                self.settings.theme = eff_theme;
+                            }
                             theme_changed = true;
                         }
                         let toggle_lbl = if preview.visible {
@@ -211,7 +223,7 @@ impl DraftrApp {
             });
 
         if theme_changed {
-            crate::theme::apply(ctx, &self.settings.theme.palette(), 1.0);
+            crate::theme::apply(ctx, &self.settings.effective_theme().palette(), 1.0);
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -226,14 +238,15 @@ impl DraftrApp {
             && self.lantern_preview.as_ref().is_some_and(|p| p.visible);
         if show_floating {
             let title = self.lantern.window_title();
-            let cur_palette = self.settings.theme.palette();
+            let cur_theme = self.settings.effective_theme();
+            let cur_palette = cur_theme.palette();
             let quiet_mode = self.settings.quiet_mode;
             let state_clone = self.lantern_preview.as_ref().unwrap().pill_state.clone();
             self.lantern.set_demo_mode(true);
             self.lantern
-                .set_high_contrast(self.settings.theme == crate::theme::ThemeId::HighContrast);
+                .set_high_contrast(self.settings.is_high_contrast());
             self.lantern
-                .set_theme_palette(self.settings.theme.is_textured().then_some(cur_palette));
+                .set_theme_palette(cur_theme.is_textured().then_some(cur_palette));
             viewport_action = ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("draftr-lantern"),
                 egui::ViewportBuilder::default()
@@ -459,7 +472,8 @@ impl RecoveryPreview {
 impl DraftrApp {
     fn render_recovery_preview(&mut self, ctx: &egui::Context) {
         let preview = self.lantern_preview.as_mut().unwrap().recovery.as_mut().unwrap();
-        let palette = self.settings.theme.palette();
+        let mut eff_theme = self.settings.effective_theme();
+        let palette = eff_theme.palette();
         let mut reset = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(palette.bg).inner_margin(egui::Margin::same(16))).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -482,14 +496,20 @@ impl DraftrApp {
                 reset |= ui.selectable_value(&mut preview.scenario, 2, "Three missed pastes").changed();
             });
             ui.add_space(6.0);
-            let old_theme = self.settings.theme;
-            egui::ComboBox::from_id_salt("recovery-preview-theme").selected_text(self.settings.theme.label()).show_ui(ui, |ui| {
+            let old_theme = eff_theme;
+            egui::ComboBox::from_id_salt("recovery-preview-theme").selected_text(eff_theme.label()).show_ui(ui, |ui| {
                 for theme in crate::theme::ThemeId::ALL {
-                    ui.selectable_value(&mut self.settings.theme, theme, theme.label());
+                    ui.selectable_value(&mut eff_theme, theme, theme.label());
                 }
             });
-            if old_theme != self.settings.theme {
-                crate::theme::apply(ctx, &self.settings.theme.palette(), 1.0);
+            if old_theme != eff_theme {
+                if eff_theme == crate::theme::ThemeId::HighContrast {
+                    self.settings.high_contrast = true;
+                } else {
+                    self.settings.high_contrast = false;
+                    self.settings.theme = eff_theme;
+                }
+                crate::theme::apply(ctx, &eff_theme.palette(), 1.0);
             }
             ui.add_space(12.0);
             ui.label(egui::RichText::new(&preview.feedback).color(palette.fg));
@@ -526,9 +546,10 @@ impl DraftrApp {
             total: preview.items.len(), expanded: preview.expanded, more: preview.more,
             pending: preview.pending, copied: preview.copied,
         };
+        let final_theme = self.settings.effective_theme();
         self.lantern.set_demo_mode(true);
-        self.lantern.set_high_contrast(self.settings.theme == crate::theme::ThemeId::HighContrast);
-        self.lantern.set_theme_palette(self.settings.theme.is_textured().then(|| self.settings.theme.palette()));
+        self.lantern.set_high_contrast(self.settings.is_high_contrast());
+        self.lantern.set_theme_palette(final_theme.is_textured().then(|| final_theme.palette()));
         self.lantern.update(&lantern::Card {
             generation: preview.generation, recording: false, recovery: true, show_lab_action: true,
             speaking: false, caption: "", text: &preview.items[0].text, status: "Paste not confirmed",

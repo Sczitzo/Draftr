@@ -222,9 +222,9 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
-        title: "Color scheme (10 Signature Jewels)",
+        title: "Color scheme (8 Studio Themes)",
         location: "Appearance · Color scheme",
-        keywords: "appearance theme color scheme palette dark light textured grain sculpted contour shuffle shader jewel atelier obsidian midnight beacon kanagawa wave rose pine mocha velvet catppuccin prism trip psychedelic liquid light flexoki paper woodcut parchment rose dawn high contrast",
+        keywords: "appearance theme color scheme palette dark light tactile 3d studio shadow bevel shuffle shader jewel midnight beacon titanium black arctic fjord walnut & brass gilded ledger rose quartz cotton press kiln clay",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.theme",
@@ -242,7 +242,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::Appearance,
         title: "Display, zoom & privacy",
         location: "Appearance · Display & Privacy",
-        keywords: "zoom text size screen share exclude capture sidebar collapsed",
+        keywords: "zoom text size high contrast accessibility aaa screen share exclude capture sidebar collapsed",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: "appearance.privacy",
@@ -551,7 +551,7 @@ fn settings_section_summary(sec: SettingsSection, view: &UiView<'_>, state: &Set
             };
             format!("{speech_val} · {cleanup_val}")
         }
-        SettingsSection::Appearance => view.settings.theme.label().to_owned(),
+        SettingsSection::Appearance => view.settings.effective_theme().label().to_owned(),
         SettingsSection::PromptLab => view.settings.prompt_engine.label().to_owned(),
         SettingsSection::System => format!("v{}", crate::updater::CURRENT_VERSION),
         SettingsSection::Integrations => {
@@ -1402,7 +1402,7 @@ fn render_setup_strip(
         ai_summary = resolve_active_ai_summary(view);
         ai_summary.strip_label.as_str()
     };
-    let theme_val = view.settings.theme.label();
+    let theme_val = view.settings.effective_theme().label();
 
     let chips: [(&str, &str, SettingsSection); 4] = [
         ("Hotkey", hotkey_val, SettingsSection::General),
@@ -7666,7 +7666,6 @@ fn filtered_themes(filter: crate::ui::ThemeFilter) -> Vec<ThemeId> {
                 crate::ui::ThemeFilter::All => true,
                 crate::ui::ThemeFilter::Dark => is_dark,
                 crate::ui::ThemeFilter::Light => !is_dark,
-                crate::ui::ThemeFilter::Textured => t.is_textured(),
             }
         })
         .collect()
@@ -7678,7 +7677,6 @@ fn theme_filter_button_label(flt: crate::ui::ThemeFilter) -> String {
         crate::ui::ThemeFilter::All => format!("All themes ({n})"),
         crate::ui::ThemeFilter::Dark => format!("Dark themes ({n})"),
         crate::ui::ThemeFilter::Light => format!("Light themes ({n})"),
-        crate::ui::ThemeFilter::Textured => format!("Textured themes ({n})"),
     }
 }
 
@@ -7688,7 +7686,6 @@ fn theme_filter_pool_label(flt: crate::ui::ThemeFilter) -> String {
         crate::ui::ThemeFilter::All => format!("{n} themes"),
         crate::ui::ThemeFilter::Dark => format!("{n} dark"),
         crate::ui::ThemeFilter::Light => format!("{n} light"),
-        crate::ui::ThemeFilter::Textured => format!("{n} textured"),
     }
 }
 
@@ -7714,16 +7711,21 @@ pub(crate) fn render_appearance(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    // Color scheme card (Curated 10 Signature Shader Jewels)
+    // Color scheme card (Curated 8 Tactile 3D Studio Themes: 4 Dark + 4 Light)
     let all_themes = ThemeId::CURATED;
     let total = all_themes.len();
-    let cur_pos = all_themes.iter().position(|&t| t == view.settings.theme);
+    let eff_theme = view.settings.effective_theme();
+    let cur_pos = all_themes.iter().position(|&t| t == eff_theme);
     let cur_idx = cur_pos.unwrap_or(0);
     let pool = filtered_themes(state.theme_filter);
-    let pool_idx = pool.iter().position(|&t| t == view.settings.theme);
-    let theme_badge = match cur_pos {
-        Some(i) => format!("{} · {}/{}", view.settings.theme.label(), i + 1, total),
-        None => format!("{} · Legacy", view.settings.theme.label()),
+    let pool_idx = pool.iter().position(|&t| t == eff_theme);
+    let theme_badge = if view.settings.is_high_contrast() {
+        "High contrast · Accessibility".to_owned()
+    } else {
+        match cur_pos {
+            Some(i) => format!("{} · {}/{}", eff_theme.label(), i + 1, total),
+            None => format!("{} · Legacy", eff_theme.label()),
+        }
     };
     let theme_sc = ui.scope(|ui| {
         widgets::frame_titled_help(
@@ -7731,17 +7733,16 @@ pub(crate) fn render_appearance(
             p,
             "Color scheme",
             Some(&theme_badge),
-            Some("Theme swatches preview each palette's canvas, card surface, and accent tone live."),
+            Some("4 Dark and 4 Light tactile 3D studio themes. High contrast lives under Display & Privacy."),
             false,
             |ui| {
-                // Filter symbol row: All (HalfCircle) / Dark (Moon) / Light (Sun) / Textured (Sparkle)
+                // Filter symbol row: All (HalfCircle) / Dark (Moon) / Light (Sun)
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (flt, icon) in [
                         (crate::ui::ThemeFilter::All, widgets::Icon::HalfCircle),
                         (crate::ui::ThemeFilter::Dark, widgets::Icon::Moon),
                         (crate::ui::ThemeFilter::Light, widgets::Icon::Sun),
-                        (crate::ui::ThemeFilter::Textured, widgets::Icon::Sparkle),
                     ] {
                         let label = theme_filter_button_label(flt);
                         let sel = state.theme_filter == flt;
@@ -7757,9 +7758,9 @@ pub(crate) fn render_appearance(
                 ui.add_space(8.0);
 
                 // Slim Active Compact Deck bar
-                let cur_pal = view.settings.theme.palette();
+                let cur_pal = eff_theme.palette();
                 let mode_tag = if cur_pal.dark { "Dark" } else { "Light" };
-                let meta_line = format!("{mode_tag} · {}", view.settings.theme.subtitle());
+                let meta_line = format!("{mode_tag} · {}", eff_theme.subtitle());
 
                 Frame::default()
                     .fill(p.bg)
@@ -7772,7 +7773,7 @@ pub(crate) fn render_appearance(
                         let btns_w = 4.0 * 30.0 + 3.0 * 6.0;
                         let stack_deck_actions = inner_w < 260.0;
                         let mut toggle_deck_expanded = false;
-                        let deck_expanded = state.theme_deck_expanded;
+                        let deck_expanded = !state.theme_deck_collapsed;
                         let mut render_deck_actions = |ui: &mut Ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if widgets::icon_action_btn(
@@ -7852,13 +7853,13 @@ pub(crate) fn render_appearance(
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
                                     true,
-                                    format!("{} · Toggle all Shader Jewels", view.settings.theme.label()),
+                                    format!("{} · Toggle all Shader Jewels", eff_theme.label()),
                                 )
                             });
                             widgets::paint_shader_jewel(
                                 ui.painter(),
                                 j_rect,
-                                view.settings.theme,
+                                eff_theme,
                                 true,
                                 j_resp.hovered(),
                                 p,
@@ -7873,10 +7874,10 @@ pub(crate) fn render_appearance(
                             }
                             if j_resp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("{} · Toggle all Shader Jewels", view.settings.theme.label()))
+                                .on_hover_text(format!("{} · Toggle all Shader Jewels", eff_theme.label()))
                                 .clicked()
                             {
-                                state.theme_deck_expanded = !state.theme_deck_expanded;
+                                state.theme_deck_collapsed = !state.theme_deck_collapsed;
                             }
 
                             let info_w = if stack_deck_actions {
@@ -7891,7 +7892,7 @@ pub(crate) fn render_appearance(
                                     ui.add_space(3.0);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(view.settings.theme.label())
+                                            RichText::new(eff_theme.label())
                                                 .size(13.5)
                                                 .strong()
                                                 .color(p.fg),
@@ -7918,26 +7919,27 @@ pub(crate) fn render_appearance(
                             });
                         }
                         if toggle_deck_expanded {
-                            state.theme_deck_expanded = !state.theme_deck_expanded;
+                            state.theme_deck_collapsed = !state.theme_deck_collapsed;
                         }
                     });
 
-                // Expandable responsive pure-icon Shader Jewel drawer
-                if state.theme_deck_expanded {
+                // 4×2 3D Shader Jewel gallery (expanded by default: 4 Dark on Row 1, 4 Light on Row 2)
+                if !state.theme_deck_collapsed {
                     ui.add_space(10.0);
                     let avail = ui.available_width();
-                    let gap = 6.0_f32;
-                    let cols = ((avail + gap) / (38.0 + gap)).floor().clamp(3.0, 6.0) as usize;
-                    let tile_size = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
+                    let gap = 8.0_f32;
+                    let cols = if avail >= 210.0 { 4 } else { 2 };
+                    let tile_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
                         .floor()
-                        .clamp(38.0, 56.0);
+                        .clamp(44.0, 96.0);
+                    let tile_h = (tile_w * 0.68).clamp(40.0, 62.0);
                     for row in pool.chunks(cols) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for &theme in row {
-                                let selected = theme == view.settings.theme;
+                                let selected = theme == eff_theme;
                                 let (rect, resp) =
-                                    ui.allocate_exact_size(vec2(tile_size, tile_size), Sense::click());
+                                    ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::click());
                                 let mode = if theme.palette().dark { "Dark" } else { "Light" };
                                 resp.widget_info(|| {
                                     egui::WidgetInfo::labeled(
@@ -8081,6 +8083,21 @@ pub(crate) fn render_appearance(
         );
         if let Some(preview) = state.zoom_draft {
             render_zoom_preview_strip(ui, p, preview, applied_zoom);
+        }
+
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        let mut high_contrast = view.settings.is_high_contrast();
+        if setting_toggle_row(
+            ui,
+            p,
+            "High contrast mode",
+            Some("Maximum WCAG AAA pure-black contrast across Draftr and the floating Lantern while remembering your chosen theme."),
+            &mut high_contrast,
+        ) {
+            actions.push(UiAction::SetHighContrast(high_contrast));
         }
 
         ui.add_space(8.0);
@@ -15434,16 +15451,13 @@ mod tests {
     }
 
     #[test]
-    fn appearance_compact_deck_filters_shuffles_expands_6x3_jewels_and_meets_wcag() {
-        assert_eq!(filtered_themes(crate::ui::ThemeFilter::All).len(), 10);
-        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Dark).len(), 7);
-        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Light).len(), 3);
-        let textured_pool = filtered_themes(crate::ui::ThemeFilter::Textured);
-        assert_eq!(textured_pool.len(), 9);
-        assert_eq!(textured_pool.iter().filter(|t| t.palette().dark).count(), 6);
-        assert_eq!(textured_pool.iter().filter(|t| !t.palette().dark).count(), 3);
-        assert_eq!(theme_filter_button_label(crate::ui::ThemeFilter::All), "All themes (10)");
-        assert_eq!(theme_filter_pool_label(crate::ui::ThemeFilter::Textured), "9 textured");
+    fn appearance_compact_deck_filters_shuffles_expands_8_studio_jewels_and_meets_wcag() {
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::All).len(), 8);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Dark).len(), 4);
+        assert_eq!(filtered_themes(crate::ui::ThemeFilter::Light).len(), 4);
+        assert_eq!(theme_filter_button_label(crate::ui::ThemeFilter::All), "All themes (8)");
+        assert_eq!(theme_filter_pool_label(crate::ui::ThemeFilter::Dark), "4 dark");
+        assert_eq!(theme_filter_pool_label(crate::ui::ThemeFilter::Light), "4 light");
 
         let dark_pool = filtered_themes(crate::ui::ThemeFilter::Dark);
         let picked = next_shuffled_theme(dark_pool[0], &dark_pool, 0);
@@ -15462,44 +15476,7 @@ mod tests {
             ..Default::default()
         };
         let mut actions = Vec::new();
-        let out_collapsed = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    render_appearance(ui, &p, &view, &mut state, &mut actions);
-                });
-            },
-        );
-        let upd = out_collapsed.platform_output.accesskit_update.expect("accesskit update");
-        let btn_labels: Vec<&str> = upd
-            .nodes
-            .iter()
-            .filter_map(|(_, n)| n.label())
-            .collect();
-        for expected in [
-            "All themes (10)",
-            "Dark themes (7)",
-            "Light themes (3)",
-            "Textured themes (9)",
-            "Previous color scheme",
-            "Next color scheme",
-            "Shuffle color scheme",
-            "Show all 10 Shader Jewels",
-        ] {
-            assert!(
-                btn_labels.contains(&expected),
-                "Missing symbol button accessible label {expected:?}; got {btn_labels:?}"
-            );
-        }
-        assert!(
-            !btn_labels.iter().any(|l| l.starts_with("Rose dawn")),
-            "Collapsed Compact Deck must not render all 10 jewel buttons yet"
-        );
-
-        state.theme_deck_expanded = true;
+        // Expanded by default: all 8 Shader Jewels (4 Dark + 4 Light) and High Contrast toggle are immediately exposed.
         let out_expanded = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
@@ -15512,6 +15489,26 @@ mod tests {
             },
         );
         let upd_exp = out_expanded.platform_output.accesskit_update.expect("accesskit update");
+        let btn_labels: Vec<&str> = upd_exp
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label())
+            .collect();
+        for expected in [
+            "All themes (8)",
+            "Dark themes (4)",
+            "Light themes (4)",
+            "Previous color scheme",
+            "Next color scheme",
+            "Shuffle color scheme",
+            "Hide all 8 Shader Jewels",
+            "High contrast mode",
+        ] {
+            assert!(
+                btn_labels.contains(&expected),
+                "Missing symbol button or toggle accessible label {expected:?}; got {btn_labels:?}"
+            );
+        }
         let jewel_count = ThemeId::CURATED
             .iter()
             .filter(|th| {
@@ -15521,15 +15518,40 @@ mod tests {
                     .any(|(_, n)| n.label().is_some_and(|l| l.starts_with(th.label())))
             })
             .count();
-        assert_eq!(jewel_count, 10, "Expanded Compact Deck must expose all 10 curated Shader Jewels");
+        assert_eq!(jewel_count, 8, "Default Appearance deck must expose all 8 curated Shader Jewels");
 
-        for q in ["textured", "kanagawa", "rose", "mocha", "prism", "psychedelic", "flexoki", "woodcut", "beacon"] {
+        state.theme_deck_collapsed = true;
+        let out_collapsed = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_appearance(ui, &p, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let upd_col = out_collapsed.platform_output.accesskit_update.expect("accesskit update");
+        let col_labels: Vec<&str> = upd_col.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+        assert!(col_labels.contains(&"Show all 8 Shader Jewels"));
+        assert!(
+            !col_labels.iter().any(|l| l.starts_with("Kiln clay")),
+            "Collapsed Compact Deck must hide the 8 jewel drawer buttons"
+        );
+
+        for q in ["midnight", "titanium", "arctic", "walnut", "gilded", "rose", "cotton", "kiln"] {
             let hits = search_settings_entries(q, false);
             assert!(
                 hits.iter().any(|e| e.section == SettingsSection::Appearance && e.target_key == "appearance.theme"),
                 "Expected Settings Search hit for {q:?} in Appearance; got {hits:?}"
             );
         }
+        let hc_hits = search_settings_entries("high contrast", false);
+        assert!(
+            hc_hits.iter().any(|e| e.section == SettingsSection::Appearance && e.target_key == "appearance.privacy"),
+            "Expected Settings Search hit for 'high contrast' in Display & Privacy; got {hc_hits:?}"
+        );
 
         for theme in ThemeId::ALL {
             let tp = theme.palette();

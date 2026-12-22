@@ -16,8 +16,12 @@ mod theme {
     pub struct ThemeId(pub Cow<'static, str>);
 
     impl ThemeId {
-        #[allow(non_upper_case_globals)]
+        #[allow(non_upper_case_globals, dead_code)]
         pub const AtelierObsidian: Self = Self(Cow::Borrowed("AtelierObsidian"));
+        #[allow(non_upper_case_globals)]
+        pub const MidnightBeacon: Self = Self(Cow::Borrowed("MidnightBeacon"));
+        #[allow(non_upper_case_globals)]
+        pub const HighContrast: Self = Self(Cow::Borrowed("HighContrast"));
     }
 
     /// Lossless transparent wrapper preserving any `LayoutId` string saved in `settings.json`.

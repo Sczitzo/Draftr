@@ -81,6 +81,21 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.27.2",
+        date: "December 2026",
+        summary: "8 Tactile 3D Studio themes (4 Dark + 4 Light) with GPU-cached textures, studio backdrop art, and a dedicated High Contrast switch.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "8 Tactile 3D Studio themes (4 Dark + 4 Light)",
+                detail: "Pick from Midnight beacon, Titanium black, Arctic fjord, and Walnut & brass in Dark mode or Gilded ledger, Rose quartz, Cotton press, and Kiln clay in Light mode, with cached procedural textures, subtle studio backdrop art, and WCAG AA & Lantern AAA contrast.",
+            },
+            ReleaseHighlight {
+                title: "Dedicated High Contrast mode & ~33 MB updates",
+                detail: "High Contrast now has its own 1-click Accessibility switch in App Preferences → Look & Mode (keeping all previously saved themes compatible), alongside v1.27.1 single-key dictation gestures and fast ~33 MB signed in-app updates.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.27.1",
         date: "December 2026",
         summary: "Single-key dictation and finish gestures out of the box, plus a triple-press Lantern Voice & Action Pill with Safe Reply Review.",
@@ -933,13 +948,23 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.27.2", 0) => HighlightSpotlight {
+            visual: HighlightVisual::SettingsShaderJewels,
+            cta_label: "Show themes",
+            target: HighlightTarget::Feature("settings.theme_deck"),
+        },
+        ("1.27.2", 1) => HighlightSpotlight {
+            visual: HighlightVisual::AppUpdates,
+            cta_label: "Show updates",
+            target: HighlightTarget::Feature("settings.updates"),
+        },
         ("1.27.1", 0) => HighlightSpotlight {
             visual: HighlightVisual::DictationKeys,
             cta_label: "Show single-key setup",

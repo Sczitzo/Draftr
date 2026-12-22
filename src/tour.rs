@@ -405,6 +405,27 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_27_2_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1272-themes",
+        target_id: "settings.theme_deck",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "Explore 8 Tactile 3D Studio themes",
+        body: "Switch between 4 Dark and 4 Light studio finishes in Look & Mode, or turn on the dedicated High Contrast accessibility switch right below.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1272-updates",
+        target_id: "settings.updates",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Updates keep your local model",
+        body: "Check for updates here. Normal in-app updates download only the signed executables (~33 MB) and reuse your installed English speech model.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_27_1_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1271-single-key",
@@ -782,6 +803,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.27.2" => Some(RELEASE_1_27_2_TOUR_STEPS),
         "1.27.1" => Some(RELEASE_1_27_1_TOUR_STEPS),
         "1.27.0" => Some(RELEASE_1_27_0_TOUR_STEPS),
         "1.26.1" => Some(RELEASE_1_26_1_TOUR_STEPS),

@@ -467,6 +467,7 @@ enum PCmd {
         highlight: &'static str,
     },
     Theme(ThemeId),
+    ToggleHighContrast,
     Layout(LayoutId),
     ToggleSidebar,
     ToggleCleanup,
@@ -840,31 +841,35 @@ impl DraftrApp {
         install_fonts(&cc.egui_ctx);
         let preview = opts.is_preview();
         if opts.screenshot.is_some() {
-            settings.theme = ThemeId::AtelierObsidian;
+            settings.theme = ThemeId::MidnightBeacon;
+            settings.high_contrast = false;
             settings.layout = LayoutId::Sidebar;
             settings.checklist_dismissed = true;
         }
         if opts.theme_preview.is_some() {
-            if settings.lantern_style != crate::lantern_style::LanternStyle::LiquidPrism {
-                settings.pre_prism_lantern_style = Some(settings.lantern_style);
-            }
-            settings.theme = ThemeId::PrismTrip;
-            settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
+            settings.high_contrast = false;
+            settings.theme = ThemeId::MidnightBeacon;
             settings.layout = LayoutId::Sidebar;
             settings.checklist_dismissed = true;
         }
         if opts.lantern_preview.is_some() && !opts.recovery_preview && opts.theme.is_none() {
+            settings.high_contrast = false;
             settings.theme = ThemeId::MidnightBeacon;
         }
         if let Some(t) = opts.theme {
-            settings.theme = t;
-            if t == ThemeId::PrismTrip && opts.lantern_style.is_none() {
-                if settings.lantern_style != crate::lantern_style::LanternStyle::LiquidPrism {
-                    settings.pre_prism_lantern_style = Some(settings.lantern_style);
+            if t == ThemeId::HighContrast {
+                settings.high_contrast = true;
+            } else {
+                settings.high_contrast = false;
+                settings.theme = t;
+                if t == ThemeId::PrismTrip && opts.lantern_style.is_none() {
+                    if settings.lantern_style != crate::lantern_style::LanternStyle::LiquidPrism {
+                        settings.pre_prism_lantern_style = Some(settings.lantern_style);
+                    }
+                    settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
+                } else if t != ThemeId::PrismTrip {
+                    settings.pre_prism_lantern_style = None;
                 }
-                settings.lantern_style = crate::lantern_style::LanternStyle::LiquidPrism;
-            } else if t != ThemeId::PrismTrip {
-                settings.pre_prism_lantern_style = None;
             }
         }
         if let Some(ls) = opts.lantern_style {
@@ -919,7 +924,8 @@ impl DraftrApp {
         if !preview {
             winput::spawn_hotkey_thread(core.clone());
         }
-        theme::apply(&cc.egui_ctx, &settings.theme.palette(), settings.zoom);
+        let eff_theme = settings.effective_theme();
+        theme::apply(&cc.egui_ctx, &eff_theme.palette(), settings.zoom);
 
         let hwnd: isize = {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -976,7 +982,7 @@ impl DraftrApp {
             None
         } else {
             let ctx = cc.egui_ctx.clone();
-            match crate::tray::Tray::new(&favorites, crate::mark::theme_accent(settings.theme), move || {
+            match crate::tray::Tray::new(&favorites, crate::mark::theme_accent(eff_theme), move || {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }) {
                 Ok(t) => Some(t),
@@ -994,7 +1000,7 @@ impl DraftrApp {
                 profile.join("theme-icons"),
                 !preview && opts.hardware_trial.is_none(),
             );
-            icon.apply(crate::mark::theme_accent(settings.theme));
+            icon.apply(crate::mark::theme_accent(eff_theme));
             icon
         });
 
@@ -1018,8 +1024,8 @@ impl DraftrApp {
                 HistoryEntry {
                     when,
                     unix,
-                    raw: "Let's meet at 3 PM to review the native Rust UI across all 10 signature themes.".into(),
-                    cleaned: "Let's meet at 3 PM to review the native Rust UI across all 10 signature themes.".into(),
+                    raw: "Let's meet at 3 PM to review the native Rust UI across all 8 tactile studio themes.".into(),
+                    cleaned: "Let's meet at 3 PM to review the native Rust UI across all 8 tactile studio themes.".into(),
                     seconds: 3.8,
                     processing_secs: 0.3,
                     engine: "Parakeet".into(),
@@ -1335,7 +1341,7 @@ impl DraftrApp {
             rx,
             runtime: DraftrRuntime::new(workspace, updater, tray),
             saved: saved_baseline,
-            applied: Some((settings.theme, settings.zoom.to_bits())),
+            applied: Some((eff_theme, settings.zoom.to_bits())),
             last_layout: layout,
             last_min_size_key: None,
             settings,
@@ -3494,7 +3500,7 @@ impl DraftrApp {
             arch: std::env::consts::ARCH.to_owned(),
             speech_engine: engine_lbl,
             formatting_mode: formatting_lbl,
-            theme_label: self.settings.theme.label().to_owned(),
+            theme_label: self.settings.effective_theme().label().to_owned(),
             layout_label: self.settings.layout.label().to_owned(),
             data_dir_redacted: data_lbl,
             last_lab_summary: lab_line,
@@ -6921,28 +6927,39 @@ impl DraftrApp {
                 }
                 UiAction::SetTheme(t) => {
                     let prev_theme = self.settings.theme;
-                    self.settings.theme = t;
-                    if t == ThemeId::PrismTrip && prev_theme != ThemeId::PrismTrip {
-                        if self.settings.lantern_style
-                            != crate::lantern_style::LanternStyle::LiquidPrism
+                    if t == ThemeId::HighContrast {
+                        self.settings.high_contrast = true;
+                    } else {
+                        self.settings.high_contrast = false;
+                        self.settings.theme = t;
+                        if t == ThemeId::PrismTrip && prev_theme != ThemeId::PrismTrip {
+                            if self.settings.lantern_style
+                                != crate::lantern_style::LanternStyle::LiquidPrism
+                            {
+                                self.settings.pre_prism_lantern_style =
+                                    Some(self.settings.lantern_style);
+                                self.settings.lantern_style =
+                                    crate::lantern_style::LanternStyle::LiquidPrism;
+                                self.lantern.set_style(self.settings.lantern_style);
+                            }
+                        } else if t != ThemeId::PrismTrip
+                            && prev_theme == ThemeId::PrismTrip
+                            && self.settings.lantern_style
+                                == crate::lantern_style::LanternStyle::LiquidPrism
                         {
-                            self.settings.pre_prism_lantern_style =
-                                Some(self.settings.lantern_style);
-                            self.settings.lantern_style =
-                                crate::lantern_style::LanternStyle::LiquidPrism;
-                            self.lantern.set_style(self.settings.lantern_style);
+                            if let Some(restored) = self.settings.pre_prism_lantern_style.take() {
+                                self.settings.lantern_style = restored;
+                                self.lantern.set_style(restored);
+                            }
+                        } else if t != ThemeId::PrismTrip {
+                            self.settings.pre_prism_lantern_style = None;
                         }
-                    } else if t != ThemeId::PrismTrip
-                        && prev_theme == ThemeId::PrismTrip
-                        && self.settings.lantern_style
-                            == crate::lantern_style::LanternStyle::LiquidPrism
-                    {
-                        if let Some(restored) = self.settings.pre_prism_lantern_style.take() {
-                            self.settings.lantern_style = restored;
-                            self.lantern.set_style(restored);
-                        }
-                    } else if t != ThemeId::PrismTrip {
-                        self.settings.pre_prism_lantern_style = None;
+                    }
+                }
+                UiAction::SetHighContrast(on) => {
+                    self.settings.high_contrast = on;
+                    if !on && self.settings.theme == ThemeId::HighContrast {
+                        self.settings.theme = ThemeId::CURATED[0];
                     }
                 }
                 UiAction::SetLayout(l) => self.settings.layout = l,
@@ -11061,17 +11078,18 @@ impl DraftrApp {
     }
 
     fn apply_settings(&mut self, ctx: &egui::Context) {
-        let key = (self.settings.theme, self.settings.zoom.to_bits());
+        let eff_theme = self.settings.effective_theme();
+        let key = (eff_theme, self.settings.zoom.to_bits());
         if self.applied != Some(key) {
-            theme::apply(ctx, &self.settings.theme.palette(), self.settings.zoom);
-            if self.applied.map(|(theme, _)| theme) != Some(self.settings.theme) {
+            theme::apply(ctx, &eff_theme.palette(), self.settings.zoom);
+            if self.applied.map(|(theme, _)| theme) != Some(eff_theme) {
                 ctx.send_viewport_cmd_to(
                     egui::ViewportId::ROOT,
-                    ViewportCommand::Icon(Some(crate::mark::window_icon(self.settings.theme))),
+                    ViewportCommand::Icon(Some(crate::mark::window_icon(eff_theme))),
                 );
                 #[cfg(windows)]
                 if let Some(icon) = self.windows_icon.as_mut() {
-                    icon.apply(crate::mark::theme_accent(self.settings.theme));
+                    icon.apply(crate::mark::theme_accent(eff_theme));
                 }
             }
             self.applied = Some(key);
@@ -12038,7 +12056,7 @@ impl DraftrApp {
         if let Some(t) = self.runtime.tray.as_mut() {
             t.sync(
                 state,
-                crate::mark::theme_accent(self.settings.theme),
+                crate::mark::theme_accent(self.settings.effective_theme()),
                 &status,
                 &self.favorites,
                 self.last_unsaved_dictation
@@ -12653,6 +12671,14 @@ impl DraftrApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let pad = f32::from(pad_x);
+                ui::widgets::paint_nav_backdrop(
+                    ui.painter(),
+                    egui::Rect::from_min_max(
+                        pos2(rect.left() - pad, rect.top()),
+                        pos2(rect.right() + pad, rect.bottom()),
+                    ),
+                    p,
+                );
                 ui.painter().line_segment(
                     [pos2(rect.left() - pad, rect.bottom()), pos2(rect.right() + pad, rect.bottom())],
                     Stroke::new(1.0_f32, p.line_soft()),
@@ -13628,19 +13654,13 @@ impl DraftrApp {
                 painter.text(
                     pos2(flt_r.right(), flt_r.center().y),
                     Align2::RIGHT_CENTER,
-                    "24 Shader Jewels",
+                    "8 Tactile 3D Themes",
                     FontId::new(10.5, semibold),
                     p.muted,
                 );
 
-                // Bottom: interactive Shader Jewel preview row
-                let themes = [
-                    crate::theme::ThemeId::ClassicBlueprint,
-                    crate::theme::ThemeId::Obsidian,
-                    crate::theme::ThemeId::WarmCharcoal,
-                    crate::theme::ThemeId::BlueprintPaper,
-                    crate::theme::ThemeId::Paper,
-                ];
+                // Bottom: interactive Shader Jewel preview row (our 8 curated Tactile 3D Studio themes)
+                let themes = crate::theme::ThemeId::CURATED;
                 let active_jewel = ((anim_t * themes.len() as f32) as usize) % themes.len();
                 let jewel_top = flt_r.bottom() + 10.0;
                 let jewel_s = ((inner.bottom() - jewel_top).min(38.0)).max(24.0);
@@ -14329,6 +14349,14 @@ impl DraftrApp {
                     .show(ctx, |ui| {
                         let rect = ui.max_rect();
                         let pad = f32::from(nav.pad_x);
+                        ui::widgets::paint_nav_backdrop(
+                            ui.painter(),
+                            egui::Rect::from_min_max(
+                                pos2(rect.left() - pad, rect.top()),
+                                pos2(rect.right() + pad, rect.bottom()),
+                            ),
+                            p,
+                        );
                         ui.painter().line_segment(
                             [pos2(rect.left() - pad, rect.bottom()), pos2(rect.right() + pad, rect.bottom())],
                             Stroke::new(1.0_f32, p.line_soft()),
@@ -14548,6 +14576,14 @@ impl DraftrApp {
                     .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(pad_x, 12)))
                     .show(ctx, |ui| {
                         let rect = ui.max_rect();
+                        ui::widgets::paint_nav_backdrop(
+                            ui.painter(),
+                            egui::Rect::from_min_max(
+                                pos2(rect.left() - f32::from(pad_x), rect.top() - 12.0),
+                                pos2(rect.right() + f32::from(pad_x), rect.bottom() + 12.0),
+                            ),
+                            p,
+                        );
                         ui.painter().line_segment(
                             [
                                 pos2(rect.right() + f32::from(pad_x), rect.top() - 12.0),
@@ -14802,6 +14838,14 @@ impl DraftrApp {
                     .frame(Frame::default().fill(p.nav).inner_margin(Margin::symmetric(12, 0)))
                     .show(ctx, |ui| {
                         let rect = ui.max_rect();
+                        ui::widgets::paint_nav_backdrop(
+                            ui.painter(),
+                            egui::Rect::from_min_max(
+                                pos2(rect.left() - 12.0, rect.top()),
+                                pos2(rect.right() + 12.0, rect.bottom()),
+                            ),
+                            p,
+                        );
                         ui.painter().line_segment(
                             [pos2(rect.left() - 12.0, rect.bottom()), pos2(rect.right() + 12.0, rect.bottom())],
                             Stroke::new(1.0_f32, p.line_soft()),
@@ -16351,6 +16395,15 @@ impl DraftrApp {
         for t in ThemeId::CURATED {
             cmds.push(("Theme", t.label().into(), PCmd::Theme(t)));
         }
+        cmds.push((
+            "Accessibility",
+            if self.settings.is_high_contrast() {
+                "Turn off High contrast mode".into()
+            } else {
+                "Turn on High contrast mode".into()
+            },
+            PCmd::ToggleHighContrast,
+        ));
         if !dict_only {
             for l in LayoutId::ALL {
                 cmds.push(("Layout", l.label().into(), PCmd::Layout(l)));
@@ -16518,6 +16571,10 @@ impl DraftrApp {
                 }
                 PCmd::Theme(t) => {
                     self.handle_actions(ctx, vec![UiAction::SetTheme(t)]);
+                }
+                PCmd::ToggleHighContrast => {
+                    let next = !self.settings.is_high_contrast();
+                    self.handle_actions(ctx, vec![UiAction::SetHighContrast(next)]);
                 }
                 PCmd::Layout(l) => self.settings.layout = l,
                 PCmd::ToggleSidebar => self.toggle_sidebar(ctx),
@@ -17038,12 +17095,11 @@ impl DraftrApp {
             || ctx.input(|i| i.key_pressed(egui::Key::Escape));
         self.prev_esc_down = raw_esc;
 
-        self.lantern.set_high_contrast(
-            self.settings.theme == crate::theme::ThemeId::HighContrast,
-        );
+        let eff_theme = self.settings.effective_theme();
+        self.lantern.set_high_contrast(self.settings.is_high_contrast());
         self.lantern.set_style(self.settings.lantern_style);
         self.lantern.set_theme_palette(
-            self.settings.theme.is_textured().then(|| self.settings.theme.palette()),
+            eff_theme.is_textured().then(|| eff_theme.palette()),
         );
 
         let recording = self.snap.phase == Phase::Recording;
@@ -17140,7 +17196,7 @@ impl DraftrApp {
             }
             let t = ctx.input(|i| i.time);
             let title = self.lantern.window_title();
-            let palette = self.settings.theme.palette();
+            let palette = eff_theme.palette();
             let (hotkey_lbl, _) = self.hotkey_display_parts();
             let anchor = self
                 .action_pill
@@ -17550,16 +17606,15 @@ impl DraftrApp {
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::PromptLab, ThemeId::Sage, LayoutId::Sidebar, false, false, false),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Integrations, ThemeId::Obsidian, LayoutId::Sidebar, false, false, false),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::System, ThemeId::HighContrast, LayoutId::Compact, false, false, false),
-            // All remaining curated v1.23+ signature GPU-motif themes across Desk, Sidebar & Compact 480x760
+            // All 8 curated Tactile 3D Studio themes across Desk, Sidebar & Compact 480x760
             (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::MidnightBeacon, LayoutId::Sidebar, false, false, false),
-            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::KanagawaWave, LayoutId::Sidebar, false, false, false),
-            (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::RosePine, LayoutId::Desk, false, false, false),
-            (Page::Insights, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::MochaVelvet, LayoutId::Sidebar, false, false, false),
-            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::PrismTrip, LayoutId::Sidebar, false, false, false),
-            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::PrismTrip, LayoutId::Compact, false, false, false),
-            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::FlexokiPaper, LayoutId::Compact, false, false, false),
-            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::WoodcutParchment, LayoutId::Desk, false, false, false),
-            (Page::Tasks, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::RoseDawn, LayoutId::Compact, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::TitaniumBlack, LayoutId::Sidebar, false, false, false),
+            (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::WalnutBrass, LayoutId::Desk, false, false, false),
+            (Page::Insights, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ArcticFjord, LayoutId::Sidebar, false, false, false),
+            (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::GildedLedger, LayoutId::Sidebar, false, false, false),
+            (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::CottonPress, LayoutId::Compact, false, false, false),
+            (Page::Lab, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::RoseQuartz, LayoutId::Compact, false, false, false),
+            (Page::Tasks, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::KilnClay, LayoutId::Compact, false, false, false),
             // Dictation Only at standard width (Desk 920x720)
             (Page::Dictate, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
             (Page::Dictionary, ui::DictionaryTab::Dictionary, SettingsSection::General, ThemeId::ClassicBlueprint, LayoutId::Desk, false, false, true),
@@ -17584,6 +17639,7 @@ impl DraftrApp {
             self.settings_ui.section = sec;
             self.settings_ui.style_ui.fine_tune_open = pg == Page::Style;
             self.settings.theme = th;
+            self.settings.high_contrast = th == ThemeId::HighContrast;
             self.settings.layout = lay;
             self.settings.sidebar_collapsed = collapsed;
             self.settings.dictation_only = dict_only;
@@ -17679,12 +17735,11 @@ impl eframe::App for DraftrApp {
                 speaking: false,
             };
             let t = f64::from(self.frames.min(120)) / 25.0;
-            self.lantern.set_high_contrast(
-                self.settings.theme == crate::theme::ThemeId::HighContrast,
-            );
+            let eff_theme = self.settings.effective_theme();
+            self.lantern.set_high_contrast(self.settings.is_high_contrast());
             self.lantern.set_style(self.settings.lantern_style);
             self.lantern.set_theme_palette(
-                self.settings.theme.is_textured().then(|| self.settings.theme.palette()),
+                eff_theme.is_textured().then(|| eff_theme.palette()),
             );
             self.lantern.set_polishing(
                 demo_polishing,
@@ -17867,7 +17922,8 @@ impl eframe::App for DraftrApp {
         }
 
         if self.theme_preview_active {
-            let p = self.settings.theme.palette();
+            let eff_theme = self.settings.effective_theme();
+            let p = eff_theme.palette();
             egui::TopBottomPanel::top("midnight_gold_preview_strip")
                 .frame(
                     egui::Frame::new()
@@ -17879,13 +17935,13 @@ impl eframe::App for DraftrApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         ui.label(
-                            egui::RichText::new("Signature preview (isolated sandbox):")
+                            egui::RichText::new("Studio preview (isolated sandbox):")
                                 .size(12.0)
                                 .strong()
                                 .color(p.muted),
                         );
                         for theme in ThemeId::CURATED {
-                            let active = self.settings.theme == theme;
+                            let active = eff_theme == theme;
                             if ui.selectable_label(active, theme.label()).clicked() {
                                 self.handle_actions(ctx, vec![UiAction::SetTheme(theme)]);
                             }
@@ -17906,7 +17962,7 @@ impl eframe::App for DraftrApp {
                     });
                 });
         }
-        let p = self.settings.theme.palette();
+        let p = self.settings.effective_theme().palette();
         self.render_scratchpad_transform_confirmation(ctx, &p);
         self.settings_ui.models_refreshing = self.models_refreshing;
         let mut actions = self.render_shell(ctx, &p);
@@ -18071,7 +18127,7 @@ impl eframe::App for DraftrApp {
         if self.demo_lantern {
             [0.0; 4]
         } else {
-            self.settings.theme.palette().bg.to_normalized_gamma_f32()
+            self.settings.effective_theme().palette().bg.to_normalized_gamma_f32()
         }
     }
 
@@ -19596,7 +19652,7 @@ fn apply_screenshot_settings_preset(
     if su.section == SettingsSection::Appearance
         || section_arg.is_some_and(|s| s.trim().eq_ignore_ascii_case("appearance"))
     {
-        su.theme_deck_expanded = true;
+        su.theme_deck_collapsed = false;
     }
     if section_arg.is_some_and(|s| s.trim().eq_ignore_ascii_case("integrations")) {
         su.search_scroll_to_key = Some("integrations.mcp".to_owned());
@@ -26128,6 +26184,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.theme_deck", "settings.updates"]);
+        let v1271 = crate::tour::release_tour_steps("1.27.1").unwrap();
+        assert_eq!(v1271.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             [if cfg!(windows) { "settings.smart_taps" } else { "settings.dictation_keys" }, "home.options"]);
         let v1270 = crate::tour::release_tour_steps("1.27.0").unwrap();
         assert_eq!(v1270.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -26325,7 +26384,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "home.options")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.updates")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -26550,6 +26609,13 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.theme_deck");
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.updates");
+        let v1271 = app.tour_state.start_release_tour("1.27.1").unwrap();
+        app.apply_tour_nav(v1271);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, crate::release_notes::PRIMARY_SHORTCUT_TARGET);
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
@@ -32040,7 +32106,7 @@ mod close_policy_tests {
         app.settings.lantern_style = LanternStyle::Fourier;
         let ctx = egui::Context::default();
 
-        // Command palette lists strictly the 10 curated signature themes.
+        // Command palette lists strictly the 8 curated studio themes.
         let theme_cmds: Vec<_> = app
             .build_palette_commands()
             .into_iter()
@@ -32097,6 +32163,56 @@ mod close_policy_tests {
             after_leave.pre_prism_lantern_style.is_none(),
             "pre_prism_lantern_style must clear on disk after restoring prior Lantern style"
         );
+
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn high_contrast_accessibility_toggle_preserves_selected_theme_and_clears_on_swatch_pick() {
+        use super::Page;
+        use crate::theme::ThemeId;
+        use crate::ui::UiAction;
+        use eframe::egui;
+
+        let path = test_profile("high-contrast-toggle");
+        let mut app = make_test_app_on_page(&path, Page::Settings);
+        let ctx = egui::Context::default();
+
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::WalnutBrass)]);
+        assert_eq!(app.settings.theme, ThemeId::WalnutBrass);
+        assert_eq!(app.settings.effective_theme(), ThemeId::WalnutBrass);
+        assert!(!app.settings.is_high_contrast());
+
+        // Enabling High Contrast overrides effective_theme while remembering WalnutBrass.
+        app.handle_actions(&ctx, vec![UiAction::SetHighContrast(true)]);
+        assert!(app.settings.is_high_contrast());
+        assert_eq!(app.settings.theme, ThemeId::WalnutBrass);
+        assert_eq!(app.settings.effective_theme(), ThemeId::HighContrast);
+
+        // Disabling High Contrast restores WalnutBrass.
+        app.handle_actions(&ctx, vec![UiAction::SetHighContrast(false)]);
+        assert!(!app.settings.is_high_contrast());
+        assert_eq!(app.settings.effective_theme(), ThemeId::WalnutBrass);
+
+        // Legacy saved HighContrast theme falls back to MidnightBeacon when High Contrast is disabled.
+        app.settings.theme = ThemeId::HighContrast;
+        app.settings.high_contrast = false;
+        assert!(app.settings.is_high_contrast());
+        app.handle_actions(&ctx, vec![UiAction::SetHighContrast(false)]);
+        assert!(!app.settings.is_high_contrast());
+        assert_eq!(app.settings.theme, ThemeId::MidnightBeacon);
+        assert_eq!(app.settings.effective_theme(), ThemeId::MidnightBeacon);
+
+        // Picking any of the 8 color swatches clears High Contrast immediately.
+        app.handle_actions(&ctx, vec![UiAction::SetHighContrast(true)]);
+        app.handle_actions(&ctx, vec![UiAction::SetTheme(ThemeId::GildedLedger)]);
+        assert!(!app.settings.is_high_contrast());
+        assert_eq!(app.settings.theme, ThemeId::GildedLedger);
+        assert_eq!(app.settings.effective_theme(), ThemeId::GildedLedger);
+
+        // Command palette exposes High Contrast toggle alongside the 8 curated themes.
+        let cmds = app.build_palette_commands();
+        assert!(cmds.iter().any(|(_, label, _)| label.contains("High contrast")));
 
         remove_test_profile(&path);
     }

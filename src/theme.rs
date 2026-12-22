@@ -4,18 +4,34 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, Text
 use serde::{Deserialize, Serialize};
 
 /// Distinct generative canvas craft motif painted behind elevated machined cards.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum CanvasMotif {
     #[default]
     None,
     DraftingGrid,
     BeaconFresnel,
+    AcousticSchematic,
+    TopographicContours,
+    IsometricDraft,
+    GoldenRatioPlate,
     SeigaihaWaves,
     CymaticIsobars,
     HarmonicConstellation,
     InkyVellumDots,
     WoodcutPress,
     LiquidLightShow,
+}
+
+/// Physical surface material texture decoupled from `CanvasMotif` so each of the 8 blind-tested
+/// studio themes pairs its winning palette, material grain, and architectural/acoustic artwork.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum MaterialTexture {
+    #[default]
+    None,
+    CopperplateStipple,
+    BrushedMetal,
+    WoodLeather,
+    VellumFiber,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -53,26 +69,43 @@ pub enum ThemeId {
     PrismTrip,
     FlexokiPaper,
     RoseDawn,
+    TitaniumBlack,
+    WalnutBrass,
+    #[serde(alias = "CypressJade")]
+    ArcticFjord,
+    #[serde(alias = "CeramicDaylight")]
+    GildedLedger,
+    CottonPress,
+    #[serde(alias = "AlabasterStone")]
+    RoseQuartz,
+    #[serde(alias = "SageMineral")]
+    KilnClay,
 }
 
 impl ThemeId {
-    /// Clean, zero-bloat 10-theme Signature Shelf displayed in Settings → Appearance.
-    pub const CURATED: [ThemeId; 10] = [
-        ThemeId::AtelierObsidian,
+    /// Clean, zero-bloat 8-theme Tactile 3D Studio shelf (4 Dark + 4 Light) calibrated from 140
+    /// blind A/B preference matchups. High contrast lives in its own Accessibility switch.
+    pub const CURATED: [ThemeId; 8] = [
         ThemeId::MidnightBeacon,
-        ThemeId::KanagawaWave,
-        ThemeId::RosePine,
-        ThemeId::MochaVelvet,
-        ThemeId::PrismTrip,
-        ThemeId::FlexokiPaper,
-        ThemeId::WoodcutParchment,
-        ThemeId::RoseDawn,
-        ThemeId::HighContrast,
+        ThemeId::TitaniumBlack,
+        ThemeId::ArcticFjord,
+        ThemeId::WalnutBrass,
+        ThemeId::GildedLedger,
+        ThemeId::RoseQuartz,
+        ThemeId::CottonPress,
+        ThemeId::KilnClay,
     ];
 
-    pub const ALL: [ThemeId; 32] = [
-        ThemeId::AtelierObsidian,
+    pub const ALL: [ThemeId; 39] = [
         ThemeId::MidnightBeacon,
+        ThemeId::TitaniumBlack,
+        ThemeId::ArcticFjord,
+        ThemeId::WalnutBrass,
+        ThemeId::GildedLedger,
+        ThemeId::RoseQuartz,
+        ThemeId::CottonPress,
+        ThemeId::KilnClay,
+        ThemeId::AtelierObsidian,
         ThemeId::KanagawaWave,
         ThemeId::RosePine,
         ThemeId::MochaVelvet,
@@ -139,13 +172,27 @@ impl ThemeId {
             ThemeId::PrismTrip => "Prism trip",
             ThemeId::FlexokiPaper => "Flexoki paper",
             ThemeId::RoseDawn => "Rose dawn",
+            ThemeId::TitaniumBlack => "Titanium black",
+            ThemeId::WalnutBrass => "Walnut & brass",
+            ThemeId::ArcticFjord => "Arctic fjord",
+            ThemeId::GildedLedger => "Gilded ledger",
+            ThemeId::CottonPress => "Cotton press",
+            ThemeId::RoseQuartz => "Rose quartz",
+            ThemeId::KilnClay => "Kiln clay",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
+            ThemeId::MidnightBeacon => "Prussian slate & burnished gold · copperplate stipple & Fresnel compass",
+            ThemeId::TitaniumBlack => "Brushed Space Black titanium & studio cobalt · topographic terrain contours",
+            ThemeId::ArcticFjord => "Abyssal fjord slate & glacial cyan · 30° isometric axonometric mesh",
+            ThemeId::WalnutBrass => "Roasted walnut leather & brushed copper · Vitruvian golden-ratio plate",
+            ThemeId::GildedLedger => "Ledger cream & antique bronze · copperplate stipple & woodcut press",
+            ThemeId::RoseQuartz => "Blush archival paper & mulberry lacquer · morocco grain & golden-ratio plate",
+            ThemeId::CottonPress => "300gsm calendered rag & vermilion ink · Fresnel optical compass",
+            ThemeId::KilnClay => "Bisque stoneware paper & kiln terracotta · Draftr caliper & dB schematic",
             ThemeId::AtelierObsidian => "Warm obsidian charcoal · drafting grid",
-            ThemeId::MidnightBeacon => "Prussian navy & gold · Fresnel beacon",
             ThemeId::KanagawaWave => "Hokusai sumi-ink & bronze · Seigaiha waves",
             ThemeId::RosePine => "Twilight velvet & rose-gold · cymatic isobars",
             ThemeId::MochaVelvet => "Soothing pastel mocha · harmonic dot-matrix",
@@ -192,19 +239,30 @@ impl ThemeId {
             ThemeId::PrismTrip => "prism-trip",
             ThemeId::FlexokiPaper => "flexoki-paper",
             ThemeId::RoseDawn => "rose-dawn",
+            ThemeId::TitaniumBlack => "titanium-black",
+            ThemeId::WalnutBrass => "walnut-brass",
+            ThemeId::ArcticFjord => "arctic-fjord",
+            ThemeId::GildedLedger => "gilded-ledger",
+            ThemeId::CottonPress => "cotton-press",
+            ThemeId::RoseQuartz => "rose-quartz",
+            ThemeId::KilnClay => "kiln-clay",
         }
     }
 
     /// Signature generative backdrop motif for this theme.
     pub const fn motif(self) -> CanvasMotif {
         match self {
-            ThemeId::MidnightBeacon => CanvasMotif::BeaconFresnel,
+            ThemeId::MidnightBeacon | ThemeId::CottonPress => CanvasMotif::BeaconFresnel,
+            ThemeId::TitaniumBlack => CanvasMotif::TopographicContours,
+            ThemeId::ArcticFjord => CanvasMotif::IsometricDraft,
+            ThemeId::WalnutBrass | ThemeId::RoseQuartz => CanvasMotif::GoldenRatioPlate,
+            ThemeId::GildedLedger | ThemeId::WoodcutParchment => CanvasMotif::WoodcutPress,
+            ThemeId::KilnClay => CanvasMotif::AcousticSchematic,
             ThemeId::KanagawaWave => CanvasMotif::SeigaihaWaves,
             ThemeId::RosePine | ThemeId::RoseDawn => CanvasMotif::CymaticIsobars,
             ThemeId::MochaVelvet => CanvasMotif::HarmonicConstellation,
             ThemeId::PrismTrip => CanvasMotif::LiquidLightShow,
             ThemeId::FlexokiPaper => CanvasMotif::InkyVellumDots,
-            ThemeId::WoodcutParchment => CanvasMotif::WoodcutPress,
             ThemeId::AtelierObsidian
             | ThemeId::AtelierCobalt
             | ThemeId::AtelierSpruce
@@ -221,9 +279,37 @@ impl ThemeId {
         }
     }
 
+    /// Physical surface material texture for the 8 blind-calibrated studio themes.
+    pub const fn material(self) -> MaterialTexture {
+        match self {
+            ThemeId::MidnightBeacon | ThemeId::GildedLedger => MaterialTexture::CopperplateStipple,
+            ThemeId::TitaniumBlack | ThemeId::ArcticFjord | ThemeId::CottonPress => {
+                MaterialTexture::BrushedMetal
+            }
+            ThemeId::WalnutBrass | ThemeId::RoseQuartz => MaterialTexture::WoodLeather,
+            ThemeId::KilnClay => MaterialTexture::VellumFiber,
+            _ => MaterialTexture::None,
+        }
+    }
+
     /// True for signature motif themes that paint custom contour/wave/liquid-light canvas art.
     pub const fn is_sculpted(self) -> bool {
         !matches!(self.motif(), CanvasMotif::None | CanvasMotif::DraftingGrid)
+    }
+
+    /// True for the 8 curated Tactile 3D Studio themes calibrated from blind A/B testing.
+    pub const fn is_tactile_3d(self) -> bool {
+        matches!(
+            self,
+            ThemeId::MidnightBeacon
+                | ThemeId::TitaniumBlack
+                | ThemeId::ArcticFjord
+                | ThemeId::WalnutBrass
+                | ThemeId::GildedLedger
+                | ThemeId::RoseQuartz
+                | ThemeId::CottonPress
+                | ThemeId::KilnClay
+        )
     }
 
     /// True for Textured Studio themes that add tactile procedural micro-grain, signature motifs,
@@ -245,6 +331,13 @@ impl ThemeId {
                 | ThemeId::PrismTrip
                 | ThemeId::FlexokiPaper
                 | ThemeId::RoseDawn
+                | ThemeId::TitaniumBlack
+                | ThemeId::ArcticFjord
+                | ThemeId::WalnutBrass
+                | ThemeId::GildedLedger
+                | ThemeId::RoseQuartz
+                | ThemeId::CottonPress
+                | ThemeId::KilnClay
         )
     }
 
@@ -265,7 +358,16 @@ impl ThemeId {
             ThemeId::ArchivalVellum => Some((hex(0x155475), 9, 20)),
             ThemeId::LinenPress => Some((hex(0x9a3a1e), 8, 18)),
             ThemeId::LimestoneStudio => Some((hex(0x145d63), 8, 18)),
-            ThemeId::MidnightBeacon => Some((hex(0xe6aa42), 12, 26)),
+            // Dark 4: Balanced Studio prominence (1610.2 Elo, 27W-4L in blind A/B testing)
+            ThemeId::MidnightBeacon => Some((hex(0xe8ad45), 24, 50)),
+            ThemeId::TitaniumBlack => Some((hex(0x58a6ff), 24, 50)),
+            ThemeId::ArcticFjord => Some((hex(0x5ce1e6), 22, 46)),
+            ThemeId::WalnutBrass => Some((hex(0xe69b56), 24, 50)),
+            // Light 4: Subtle Watermark prominence (1545.2 Elo, 12W-6L in blind A/B testing)
+            ThemeId::GildedLedger => Some((hex(0x6e440c), 14, 30)),
+            ThemeId::RoseQuartz => Some((hex(0x7c1d43), 13, 28)),
+            ThemeId::CottonPress => Some((hex(0x844734), 14, 30)),
+            ThemeId::KilnClay => Some((hex(0x883314), 13, 28)),
             ThemeId::WoodcutParchment => Some((hex(0x756450), 13, 28)),
             ThemeId::KanagawaWave => Some((hex(0xe6c384), 11, 24)),
             ThemeId::RosePine => Some((hex(0xebbcba), 11, 24)),
@@ -295,7 +397,9 @@ impl ThemeId {
     pub fn palette(self) -> Palette {
         let grid = self.grid_style();
         let textured = self.is_textured();
+        let tactile_3d = self.is_tactile_3d();
         let motif = self.motif();
+        let material = self.material();
         match self {
             ThemeId::ClassicBlueprint => Palette {
                 dark: true,
@@ -315,7 +419,9 @@ impl ThemeId {
                 blue: hex(0x74b9ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::BlueprintPaper => Palette {
                 dark: false,
@@ -335,7 +441,9 @@ impl ThemeId {
                 blue: hex(0x1d5cd6),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::CadSlate => Palette {
                 dark: true,
@@ -355,7 +463,9 @@ impl ThemeId {
                 blue: hex(0x60b5ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::CadPaper => Palette {
                 dark: false,
@@ -375,7 +485,9 @@ impl ThemeId {
                 blue: hex(0x0369a1),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::GraphiteDesk => Palette {
                 dark: true,
@@ -395,7 +507,9 @@ impl ThemeId {
                 blue: hex(0x6ea8fe),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::VellumGraph => Palette {
                 dark: false,
@@ -415,7 +529,9 @@ impl ThemeId {
                 blue: hex(0x1d5e96),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             // Values taken from the original app.css (:root) — see MECHANICS.md.
             ThemeId::WarmCharcoal => Palette {
@@ -436,7 +552,9 @@ impl ThemeId {
                 blue: hex(0x5b8cff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Paper => Palette {
                 dark: false,
@@ -456,7 +574,9 @@ impl ThemeId {
                 blue: hex(0x3a6ee8),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Midnight => Palette {
                 dark: true,
@@ -476,7 +596,9 @@ impl ThemeId {
                 blue: hex(0x5b8cff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Sage => Palette {
                 dark: true,
@@ -496,7 +618,9 @@ impl ThemeId {
                 blue: hex(0x6aa0ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::HighContrast => Palette {
                 dark: true,
@@ -516,7 +640,9 @@ impl ThemeId {
                 blue: hex(0x5b8cff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Espresso => Palette {
                 dark: true,
@@ -536,7 +662,9 @@ impl ThemeId {
                 blue: hex(0x7aa8ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Nordic => Palette {
                 dark: true,
@@ -556,7 +684,9 @@ impl ThemeId {
                 blue: hex(0x78b0ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Plum => Palette {
                 dark: true,
@@ -576,7 +706,9 @@ impl ThemeId {
                 blue: hex(0x86b3ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Ocean => Palette {
                 dark: true,
@@ -596,7 +728,9 @@ impl ThemeId {
                 blue: hex(0x73b6ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Obsidian => Palette {
                 dark: true,
@@ -616,7 +750,9 @@ impl ThemeId {
                 blue: hex(0x6ea4ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Mist => Palette {
                 dark: false,
@@ -636,7 +772,9 @@ impl ThemeId {
                 blue: hex(0x2557c2),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::Blossom => Palette {
                 dark: false,
@@ -656,7 +794,9 @@ impl ThemeId {
                 blue: hex(0x325ec4),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::AtelierObsidian => Palette {
                 dark: true,
@@ -676,7 +816,9 @@ impl ThemeId {
                 blue: hex(0x6ea8fe),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::AtelierCobalt => Palette {
                 dark: true,
@@ -696,7 +838,9 @@ impl ThemeId {
                 blue: hex(0x74b9ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::AtelierSpruce => Palette {
                 dark: true,
@@ -716,7 +860,9 @@ impl ThemeId {
                 blue: hex(0x6db2ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::ArchivalVellum => Palette {
                 dark: false,
@@ -736,7 +882,9 @@ impl ThemeId {
                 blue: hex(0x1a568d),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::LinenPress => Palette {
                 dark: false,
@@ -756,7 +904,9 @@ impl ThemeId {
                 blue: hex(0x1b568c),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::LimestoneStudio => Palette {
                 dark: false,
@@ -776,19 +926,21 @@ impl ThemeId {
                 blue: hex(0x19548a),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::MidnightBeacon => Palette {
                 dark: true,
-                bg: hex(0x0b1524),
-                surface: hex(0x112036),
-                surface2: hex(0x192e4d),
-                nav: hex(0x070e18),
-                line: hex(0x5e7ca6),
-                fg: hex(0xf4eedf),
-                muted: hex(0xc2cfdf),
-                faint: hex(0xa2b5cc),
-                accent: hex(0xe6aa42),
+                bg: hex(0x0a1320),
+                surface: hex(0x111f35),
+                surface2: hex(0x192d4b),
+                nav: hex(0x060c15),
+                line: hex(0x5f7ea8),
+                fg: hex(0xf5efe2),
+                muted: hex(0xc3d0e0),
+                faint: hex(0xa3b6cd),
+                accent: hex(0xe8ad45),
                 accent_fg: hex(0x160f03),
                 rec: hex(0xff858d),
                 amber: hex(0xf4b649),
@@ -796,7 +948,9 @@ impl ThemeId {
                 blue: hex(0x6eb3ff),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::WoodcutParchment => Palette {
                 dark: false,
@@ -816,7 +970,9 @@ impl ThemeId {
                 blue: hex(0x1b548a),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::KanagawaWave => Palette {
                 dark: true,
@@ -836,7 +992,9 @@ impl ThemeId {
                 blue: hex(0x7fb4ca),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::RosePine => Palette {
                 dark: true,
@@ -856,7 +1014,9 @@ impl ThemeId {
                 blue: hex(0x9ccfd8),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::MochaVelvet => Palette {
                 dark: true,
@@ -876,7 +1036,9 @@ impl ThemeId {
                 blue: hex(0x89b4fa),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::PrismTrip => Palette {
                 dark: true,
@@ -896,7 +1058,9 @@ impl ThemeId {
                 blue: hex(0x7ab8eb),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::FlexokiPaper => Palette {
                 dark: false,
@@ -916,7 +1080,9 @@ impl ThemeId {
                 blue: hex(0x1a569c),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
             },
             ThemeId::RoseDawn => Palette {
                 dark: false,
@@ -936,7 +1102,163 @@ impl ThemeId {
                 blue: hex(0x235b78),
                 grid,
                 textured,
+                tactile_3d,
                 motif,
+                material,
+            },
+            ThemeId::TitaniumBlack => Palette {
+                dark: true,
+                bg: hex(0x0d0f13),
+                surface: hex(0x151921),
+                surface2: hex(0x1f2530),
+                nav: hex(0x080a0d),
+                line: hex(0x687387),
+                fg: hex(0xf4f6fa),
+                muted: hex(0xbcc5d4),
+                faint: hex(0x9aa6ba),
+                accent: hex(0x58a6ff),
+                accent_fg: hex(0x051326),
+                rec: hex(0xff8088),
+                amber: hex(0xf5b449),
+                green: hex(0x4ee089),
+                blue: hex(0x70b5ff),
+                grid,
+                textured,
+                tactile_3d,
+                motif,
+                material,
+            },
+            ThemeId::WalnutBrass => Palette {
+                dark: true,
+                bg: hex(0x14100e),
+                surface: hex(0x1e1815),
+                surface2: hex(0x2b221d),
+                nav: hex(0x0c0908),
+                line: hex(0x826f63),
+                fg: hex(0xf7efe6),
+                muted: hex(0xcfc0b4),
+                faint: hex(0xafa093),
+                accent: hex(0xe69b56),
+                accent_fg: hex(0x1a0f05),
+                rec: hex(0xff8580),
+                amber: hex(0xf4b64d),
+                green: hex(0x5ce08e),
+                blue: hex(0x7ab0ff),
+                grid,
+                textured,
+                tactile_3d,
+                motif,
+                material,
+            },
+            ThemeId::ArcticFjord => Palette {
+                dark: true,
+                bg: hex(0x09151b),
+                surface: hex(0x10222b),
+                surface2: hex(0x183340),
+                nav: hex(0x050d11),
+                line: hex(0x5c889c),
+                fg: hex(0xeef7fa),
+                muted: hex(0xb4cdd6),
+                faint: hex(0x96b5c2),
+                accent: hex(0x5ce1e6),
+                accent_fg: hex(0x041a1c),
+                rec: hex(0xff828c),
+                amber: hex(0xf5b64c),
+                green: hex(0x52e290),
+                blue: hex(0x6eb8ff),
+                grid,
+                textured,
+                tactile_3d,
+                motif,
+                material,
+            },
+            ThemeId::GildedLedger => Palette {
+                dark: false,
+                bg: hex(0xf3ecdc),
+                surface: hex(0xfffcf4),
+                surface2: hex(0xe6dcc5),
+                nav: hex(0xeae1cc),
+                line: hex(0x736854),
+                fg: hex(0x1d1810),
+                muted: hex(0x4d4232),
+                faint: hex(0x5e513e),
+                accent: hex(0x6e440c),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb32631),
+                amber: hex(0x864c00),
+                green: hex(0x166b41),
+                blue: hex(0x1a548c),
+                grid,
+                textured,
+                tactile_3d,
+                motif,
+                material,
+            },
+            ThemeId::CottonPress => Palette {
+                dark: false,
+                bg: hex(0xf1ebe0),
+                surface: hex(0xfcf9f2),
+                surface2: hex(0xe4dccd),
+                nav: hex(0xe7dfd1),
+                line: hex(0x746759),
+                fg: hex(0x1a1512),
+                muted: hex(0x4b3f36),
+                faint: hex(0x5d4f45),
+                accent: hex(0x942c15),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb32631),
+                amber: hex(0x8c4e00),
+                green: hex(0x166d42),
+                blue: hex(0x1a568e),
+                grid,
+                textured,
+                tactile_3d,
+                motif,
+                material,
+            },
+            ThemeId::RoseQuartz => Palette {
+                dark: false,
+                bg: hex(0xf5ecee),
+                surface: hex(0xfffafb),
+                surface2: hex(0xe9dce0),
+                nav: hex(0xede0e4),
+                line: hex(0x78646c),
+                fg: hex(0x21151a),
+                muted: hex(0x523b45),
+                faint: hex(0x634955),
+                accent: hex(0x7c1d43),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb0223d),
+                amber: hex(0x8a4d00),
+                green: hex(0x166b42),
+                blue: hex(0x1c538a),
+                grid,
+                textured,
+                tactile_3d,
+                motif,
+                material,
+            },
+            ThemeId::KilnClay => Palette {
+                dark: false,
+                bg: hex(0xefe6dd),
+                surface: hex(0xfcf8f4),
+                surface2: hex(0xe2d5c9),
+                nav: hex(0xe6dace),
+                line: hex(0x74655a),
+                fg: hex(0x1d1612),
+                muted: hex(0x4f4037),
+                faint: hex(0x5f4e44),
+                accent: hex(0x883314),
+                accent_fg: hex(0xffffff),
+                rec: hex(0xb02633),
+                amber: hex(0x874b00),
+                green: hex(0x166b41),
+                blue: hex(0x1a548a),
+                grid,
+                textured,
+                tactile_3d,
+                motif,
+                material,
             },
         }
     }
@@ -1033,7 +1355,9 @@ pub struct Palette {
     pub blue: Color32,
     pub grid: Option<(Color32, u8, u8)>,
     pub textured: bool,
+    pub tactile_3d: bool,
     pub motif: CanvasMotif,
+    pub material: MaterialTexture,
 }
 
 impl Palette {
@@ -1048,10 +1372,14 @@ impl Palette {
         blend(self.bg, self.line, 0.25)
     }
 
-    /// Semi-opaque card surface fill when canvas blueprint grids are active so background grid
-    /// lines faintly bleed through cards; opaque `self.surface` on legacy solid-canvas themes.
+    /// Blind-calibrated card layering on the 8 Tactile 3D Studio themes:
+    /// 84% smoked glass (`214/255`) on Dark themes (1619.4 Elo) and 92% frosted vellum (`235/255`)
+    /// on Light themes (1547.9 Elo), preserving >= 14:1 AAA body text contrast.
     pub fn card_fill(&self) -> Color32 {
-        if self.grid.is_some() {
+        if self.tactile_3d {
+            let a = if self.dark { 214 } else { 235 };
+            Color32::from_rgba_unmultiplied(self.surface.r(), self.surface.g(), self.surface.b(), a)
+        } else if self.grid.is_some() {
             let a = if self.dark { 206 } else { 212 };
             Color32::from_rgba_unmultiplied(self.surface.r(), self.surface.g(), self.surface.b(), a)
         } else {
@@ -1059,9 +1387,17 @@ impl Palette {
         }
     }
 
-    /// Slightly lighter semi-opaque hero deck fill so blueprint grid & motifs breathe cleanly.
+    /// Hero recording deck fill matching Dark smoked glass (`210/255`) and Light frosted vellum (`232/255`).
     pub fn hero_fill(&self) -> Color32 {
-        if self.grid.is_some() {
+        if self.tactile_3d {
+            let base = if self.dark {
+                blend(self.surface, Color32::WHITE, 0.025)
+            } else {
+                self.surface
+            };
+            let a = if self.dark { 210 } else { 232 };
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
+        } else if self.grid.is_some() {
             let a = if self.dark { 194 } else { 204 };
             Color32::from_rgba_unmultiplied(self.surface.r(), self.surface.g(), self.surface.b(), a)
         } else {
@@ -1069,9 +1405,12 @@ impl Palette {
         }
     }
 
-    /// Effective opaque background behind text inside semi-opaque cards (sRGB-blended with `self.bg`).
+    /// Effective opaque background behind text inside cards, matching alpha compositing over `self.bg`.
     pub fn card_composite_bg(&self) -> Color32 {
-        if self.grid.is_some() {
+        if self.tactile_3d {
+            let t = if self.dark { 214.0 / 255.0 } else { 235.0 / 255.0 };
+            blend(self.bg, self.surface, t)
+        } else if self.grid.is_some() {
             let t = if self.dark { 206.0 / 255.0 } else { 212.0 / 255.0 };
             blend(self.bg, self.surface, t)
         } else {
@@ -1492,8 +1831,8 @@ mod tests {
 
     #[test]
     fn all_themes_meet_wcag_aa_contrast() {
-        assert_eq!(ThemeId::ALL.len(), 32);
-        assert_eq!(ThemeId::CURATED.len(), 10);
+        assert_eq!(ThemeId::ALL.len(), 39);
+        assert_eq!(ThemeId::CURATED.len(), 8);
 
         for theme in ThemeId::ALL {
             assert_eq!(ThemeId::from_key(theme.key()), Some(theme));
@@ -1839,6 +2178,13 @@ mod tests {
                     | ThemeId::PrismTrip
                     | ThemeId::FlexokiPaper
                     | ThemeId::RoseDawn
+                    | ThemeId::TitaniumBlack
+                    | ThemeId::ArcticFjord
+                    | ThemeId::WalnutBrass
+                    | ThemeId::GildedLedger
+                    | ThemeId::RoseQuartz
+                    | ThemeId::CottonPress
+                    | ThemeId::KilnClay
             ) {
                 for (label, color) in [
                     ("accent", p.accent),
@@ -1900,30 +2246,79 @@ mod tests {
     }
 
     #[test]
-    fn textured_studio_themes_partition_into_three_dark_and_three_light() {
-        assert_eq!(ThemeId::ALL[0], ThemeId::AtelierObsidian);
-        assert_eq!(crate::storage::Settings::default().theme, ThemeId::AtelierObsidian);
+    fn tactile_3d_studio_themes_partition_into_four_dark_and_four_light() {
+        assert_eq!(ThemeId::ALL[0], ThemeId::MidnightBeacon);
+        assert_eq!(crate::storage::Settings::default().theme, ThemeId::MidnightBeacon);
+        assert!(!crate::storage::Settings::default().high_contrast);
         let legacy: crate::storage::Settings =
             serde_json::from_str(r#"{"theme":"ClassicBlueprint"}"#).unwrap();
         assert_eq!(legacy.theme, ThemeId::ClassicBlueprint);
+        assert!(!legacy.is_high_contrast());
+        let legacy_hc: crate::storage::Settings =
+            serde_json::from_str(r#"{"theme":"HighContrast"}"#).unwrap();
+        assert!(legacy_hc.is_high_contrast());
+        assert_eq!(legacy_hc.effective_theme(), ThemeId::HighContrast);
         let textured: Vec<ThemeId> = ThemeId::ALL
             .into_iter()
             .filter(|t| t.is_textured())
             .collect();
-        assert_eq!(textured.len(), 14);
-        assert_eq!(textured.iter().filter(|t| t.palette().dark).count(), 8);
-        assert_eq!(textured.iter().filter(|t| !t.palette().dark).count(), 6);
-        let sculpted: Vec<ThemeId> = ThemeId::ALL
+        assert_eq!(textured.len(), 21);
+        assert_eq!(textured.iter().filter(|t| t.palette().dark).count(), 11);
+        assert_eq!(textured.iter().filter(|t| !t.palette().dark).count(), 10);
+        let tactile: Vec<ThemeId> = ThemeId::ALL
             .into_iter()
-            .filter(|t| t.is_sculpted())
+            .filter(|t| t.is_tactile_3d())
             .collect();
-        assert_eq!(sculpted.len(), 8);
-        assert_eq!(sculpted.iter().filter(|t| t.palette().dark).count(), 5);
-        assert_eq!(sculpted.iter().filter(|t| !t.palette().dark).count(), 3);
+        assert_eq!(tactile.len(), 8);
+        assert_eq!(tactile.iter().filter(|t| t.palette().dark).count(), 4);
+        assert_eq!(tactile.iter().filter(|t| !t.palette().dark).count(), 4);
         for t in ThemeId::ALL {
             let p = t.palette();
             assert_eq!(p.textured, t.is_textured());
+            assert_eq!(p.tactile_3d, t.is_tactile_3d());
             assert_eq!(p.motif, t.motif());
+            if t.is_tactile_3d() {
+                let expected_card_a = if p.dark { 214 } else { 235 };
+                let expected_hero_a = if p.dark { 210 } else { 232 };
+                assert_eq!(
+                    p.card_fill().a(),
+                    expected_card_a,
+                    "{}: tactile 3D cards must use blind-tested alpha {expected_card_a}",
+                    t.label()
+                );
+                assert_eq!(
+                    p.hero_fill().a(),
+                    expected_hero_a,
+                    "{}: tactile 3D hero must use blind-tested alpha {expected_hero_a}",
+                    t.label()
+                );
+                assert_eq!(
+                    p.card_composite_bg(),
+                    blend(p.bg, p.surface, f32::from(expected_card_a) / 255.0),
+                    "{}: vellum composite must match blended card alpha",
+                    t.label()
+                );
+                assert_ne!(
+                    p.material,
+                    MaterialTexture::None,
+                    "{}: tactile 3D theme must specify a MaterialTexture",
+                    t.label()
+                );
+                let (_, minor_w, major_w) = t.grid_style().expect("tactile 3D grid_style");
+                if p.dark {
+                    assert!(
+                        minor_w >= 22 && major_w >= 46,
+                        "{}: dark balanced studio pigment weights ({minor_w}, {major_w}) out of range",
+                        t.label()
+                    );
+                } else {
+                    assert!(
+                        (12..=16).contains(&minor_w) && (26..=32).contains(&major_w),
+                        "{}: light subtle watermark pigment weights ({minor_w}, {major_w}) out of range",
+                        t.label()
+                    );
+                }
+            }
             if t.is_textured() {
                 assert!(t.grid_style().is_some(), "{}: textured theme must define drafting grid", t.label());
                 let json = serde_json::to_string(&t).unwrap();
@@ -1937,37 +2332,51 @@ mod tests {
     }
 
     #[test]
-    fn curated_shelf_has_10_themes_and_all_new_palettes_pass_wcag_aa() {
-        assert_eq!(ThemeId::CURATED.len(), 10);
-        assert_eq!(ThemeId::CURATED.iter().filter(|t| t.palette().dark).count(), 7);
-        assert_eq!(ThemeId::CURATED.iter().filter(|t| !t.palette().dark).count(), 3);
-        for (key, expected, dark, motif) in [
-            ("midnight-beacon", ThemeId::MidnightBeacon, true, CanvasMotif::BeaconFresnel),
-            ("kanagawa-wave", ThemeId::KanagawaWave, true, CanvasMotif::SeigaihaWaves),
-            ("rose-pine", ThemeId::RosePine, true, CanvasMotif::CymaticIsobars),
-            ("mocha-velvet", ThemeId::MochaVelvet, true, CanvasMotif::HarmonicConstellation),
-            ("prism-trip", ThemeId::PrismTrip, true, CanvasMotif::LiquidLightShow),
-            ("flexoki-paper", ThemeId::FlexokiPaper, false, CanvasMotif::InkyVellumDots),
-            ("woodcut-parchment", ThemeId::WoodcutParchment, false, CanvasMotif::WoodcutPress),
-            ("rose-dawn", ThemeId::RoseDawn, false, CanvasMotif::CymaticIsobars),
+    fn curated_shelf_has_8_tactile_3d_themes_4_dark_4_light_and_all_pass_wcag_aa() {
+        assert_eq!(ThemeId::CURATED.len(), 8);
+        assert_eq!(ThemeId::CURATED.iter().filter(|t| t.palette().dark).count(), 4);
+        assert_eq!(ThemeId::CURATED.iter().filter(|t| !t.palette().dark).count(), 4);
+        assert!(!ThemeId::CURATED.contains(&ThemeId::HighContrast));
+        for (key, expected, dark, motif, material) in [
+            ("midnight-beacon", ThemeId::MidnightBeacon, true, CanvasMotif::BeaconFresnel, MaterialTexture::CopperplateStipple),
+            ("titanium-black", ThemeId::TitaniumBlack, true, CanvasMotif::TopographicContours, MaterialTexture::BrushedMetal),
+            ("arctic-fjord", ThemeId::ArcticFjord, true, CanvasMotif::IsometricDraft, MaterialTexture::BrushedMetal),
+            ("walnut-brass", ThemeId::WalnutBrass, true, CanvasMotif::GoldenRatioPlate, MaterialTexture::WoodLeather),
+            ("gilded-ledger", ThemeId::GildedLedger, false, CanvasMotif::WoodcutPress, MaterialTexture::CopperplateStipple),
+            ("rose-quartz", ThemeId::RoseQuartz, false, CanvasMotif::GoldenRatioPlate, MaterialTexture::WoodLeather),
+            ("cotton-press", ThemeId::CottonPress, false, CanvasMotif::BeaconFresnel, MaterialTexture::BrushedMetal),
+            ("kiln-clay", ThemeId::KilnClay, false, CanvasMotif::AcousticSchematic, MaterialTexture::VellumFiber),
         ] {
             assert_eq!(ThemeId::from_key(key), Some(expected));
             assert_eq!(ThemeId::from_key(expected.label()), Some(expected));
             assert!(expected.is_textured());
-            assert!(expected.is_sculpted());
+            assert!(expected.is_tactile_3d());
             assert_eq!(expected.palette().dark, dark);
             assert_eq!(expected.palette().motif, motif);
+            assert_eq!(expected.palette().material, material);
             assert!(!expected.subtitle().is_empty());
         }
-        // Legacy GildedHarbor alias migrates cleanly to WoodcutParchment.
+        // Legacy saved themes & aliases still deserialize losslessly.
+        for (raw, mapped) in [
+            (r#""CypressJade""#, ThemeId::ArcticFjord),
+            (r#""CeramicDaylight""#, ThemeId::GildedLedger),
+            (r#""AlabasterStone""#, ThemeId::RoseQuartz),
+            (r#""SageMineral""#, ThemeId::KilnClay),
+        ] {
+            assert_eq!(serde_json::from_str::<ThemeId>(raw).unwrap(), mapped);
+        }
+        // Legacy saved themes & GildedHarbor alias still deserialize losslessly.
         assert_eq!(
             serde_json::from_str::<ThemeId>(r#""GildedHarbor""#).unwrap(),
             ThemeId::WoodcutParchment
         );
         assert_eq!(ThemeId::from_key("gilded-harbor"), Some(ThemeId::WoodcutParchment));
-        assert!(!ThemeId::AtelierObsidian.is_sculpted());
-        // Legacy saved theme next() lands on CURATED[0] (AtelierObsidian) instead of skipping it.
-        assert_eq!(ThemeId::ClassicBlueprint.next(), ThemeId::AtelierObsidian);
-        assert_eq!(ThemeId::AtelierObsidian.next(), ThemeId::MidnightBeacon);
+        assert_eq!(
+            serde_json::from_str::<ThemeId>(r#""AtelierObsidian""#).unwrap(),
+            ThemeId::AtelierObsidian
+        );
+        // Legacy saved theme next() lands on CURATED[0] (MidnightBeacon) instead of skipping it.
+        assert_eq!(ThemeId::ClassicBlueprint.next(), ThemeId::MidnightBeacon);
+        assert_eq!(ThemeId::MidnightBeacon.next(), ThemeId::TitaniumBlack);
     }
 }

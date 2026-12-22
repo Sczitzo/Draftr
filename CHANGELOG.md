@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.27.2] - 2026-12-21
+
+### Windows
+
+- Replace the curated 10-theme shelf with **8 blind-calibrated Tactile 3D Studio themes** (4 Dark: `Midnight beacon`, `Titanium black`, `Arctic fjord`, `Walnut & brass`; 4 Light: `Gilded ledger`, `Rose quartz`, `Cotton press`, `Kiln clay`) featuring GPU-cached `256×256` material textures (`CopperplateStipple`, `BrushedMetal`, `WoodLeather`, `VellumFiber`), distinct full-canvas studio backdrop motifs, `84%` smoked-glass Dark cards with Machined 3D bevels, `92%` frosted-vellum Light cards with crisp soft-lift shadows, Hero Console & Lantern craft accents with uncluttered secondary cards, and verified WCAG AA & Lantern AAA contrast.
+- Move **`High contrast`** into its own dedicated 1-click Accessibility switch under **App Preferences → Look & Mode** (`Settings.high_contrast` / `effective_theme()`) while preserving full backward compatibility for all previously saved themes and serde aliases.
+
 ## [1.27.1] - 2026-12-21
 
 ### Windows
