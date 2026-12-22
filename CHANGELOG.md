@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.27.1] - 2026-12-21
+
+### Windows
+
+- Make single-key dictation gestures default out of the box on one customizable key (`Right Ctrl` by default): hold to talk, double-tap for hands-free, tap once to clean up or twice for raw text, press `Esc` to discard, and triple-press while idle to open quick actions.
+- Retire the redundant Clean & Paste shortcut row (safely preserving and ignoring any legacy `clean_hotkey` in `settings.json`), replace the dense Smart Taps text with a visual gesture cheat-sheet and 1-row live Pill state preview, fix the truncated `"After dictation"` dropdown, and tuck optional direct shortcuts behind a disclosure toggle.
+- Replace the triple-press system tray popup with a native pure-Rust `384×114` non-focus-stealing (`WS_EX_NOACTIVATE`) **Lantern Voice & Action Pill** featuring 3D mechanical keycaps, a 5-bar vocal formant voice orb, Page 0/1 quick-action chips (`Polish`, `Concise`, `Bullets`, `Reply...`, `Ask`, `More >` / `Snippets`, `Scratch`, `To Lab`, `Quiet`, `Meetings`), non-destructive **Safe Reply Review** (preview, copy, or insert into your current compose field without overwriting incoming messages), taskbar-tab suppression (`ITaskbarList::DeleteTab`), and an `8 px` work-area margin clamp.
+- Guard Command Mode and Action Pill synthetic `Ctrl+C` selection copy against Windows Terminal (`CASCADIA_HOSTING_WINDOW_CLASS`) and console windows so running commands never receive accidental `SIGINT`, prevent synthetic `Ctrl+C` from aborting Hold-to-speak voice edits, and pair `CoInitializeEx` with RAII `CoUninitialize`.
+
 ## [1.27.0] - 2026-12-21
 
 ### Windows

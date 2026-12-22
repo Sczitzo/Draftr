@@ -26128,6 +26128,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            [if cfg!(windows) { "settings.smart_taps" } else { "settings.dictation_keys" }, "home.options"]);
+        let v1270 = crate::tour::release_tour_steps("1.27.0").unwrap();
+        assert_eq!(v1270.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             [if cfg!(windows) { "settings.smart_taps" } else { "settings.dictation_keys" }, "settings.updates", "home.options", "lab.engineer"]);
         let v1261 = crate::tour::release_tour_steps("1.26.1").unwrap();
         assert_eq!(v1261.iter().map(|s| s.target_id).collect::<Vec<_>>(), ["home.options"]);
@@ -26322,7 +26325,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "lab.engineer")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "home.options")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -26549,6 +26552,12 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, crate::release_notes::PRIMARY_SHORTCUT_TARGET);
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Dictate);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "home.options");
+        let v1270 = app.tour_state.start_release_tour("1.27.0").unwrap();
+        app.apply_tour_nav(v1270);
+        assert_eq!(app.page, super::Page::Settings);
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.updates");

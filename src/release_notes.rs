@@ -81,6 +81,21 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
+        version: "1.27.1",
+        date: "December 2026",
+        summary: "Single-key dictation and finish gestures out of the box, plus a triple-press Lantern Voice & Action Pill with Safe Reply Review.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "One key for dictation & finish gestures",
+                detail: "Hold to talk, double-tap for hands-free, tap once to clean up or twice for raw words, and press Esc to discard on one customizable key (Right Ctrl by default), with a visual gesture sheet and live Pill preview.",
+            },
+            ReleaseHighlight {
+                title: "Triple-press Lantern Voice & Action Pill",
+                detail: "Triple-press your dictation key while idle to open a non-focus-stealing floating pill for Polish, Concise, Bullets, non-destructive Safe Reply Review, Ask Screen, and voice edits, with Windows Terminal Ctrl+C protection.",
+            },
+        ],
+    },
+    ReleaseEntry {
         version: "1.27.0",
         date: "December 2026",
         summary: "Faster cold-start dictation with CPU-standby release, Prompt Lab intent fidelity, Dictionary & Snippets Presets, and safer saves and updates.",
@@ -918,13 +933,23 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.27.1", 0) => HighlightSpotlight {
+            visual: HighlightVisual::DictationKeys,
+            cta_label: "Show single-key setup",
+            target: HighlightTarget::Feature(PRIMARY_SHORTCUT_TARGET),
+        },
+        ("1.27.1", 1) => HighlightSpotlight {
+            visual: HighlightVisual::CompactLantern,
+            cta_label: "Open Capture options",
+            target: HighlightTarget::Feature("home.options"),
+        },
         ("1.27.0", 2) | ("1.26.1", 0) => HighlightSpotlight {
             visual: HighlightVisual::PasteRecovery,
             cta_label: "Open Lantern options",

@@ -405,6 +405,21 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_27_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1271-single-key",
+        title: "One key for every dictation gesture",
+        body: "Hold to talk or double-tap for hands-free on Right Ctrl (or your chosen key). Tap once while recording for cleaned text, twice for raw words, or press Esc to discard.",
+        ..RELEASE_1_26_0_TOUR_STEPS[0]
+    },
+    TourStep {
+        id: "v1271-action-pill",
+        title: "Triple-press for the Lantern Action Pill",
+        body: "Triple-press while idle to open quick actions without stealing focus from your active editor. Use Reply... to preview and copy or insert a draft safely, or hold your hotkey to speak an edit.",
+        ..RELEASE_1_26_1_TOUR_STEPS[0]
+    },
+];
+
 const RELEASE_1_27_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1270-dictation",
@@ -767,6 +782,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.27.1" => Some(RELEASE_1_27_1_TOUR_STEPS),
         "1.27.0" => Some(RELEASE_1_27_0_TOUR_STEPS),
         "1.26.1" => Some(RELEASE_1_26_1_TOUR_STEPS),
         "1.26.0" => Some(RELEASE_1_26_0_TOUR_STEPS),

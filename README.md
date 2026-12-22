@@ -8,13 +8,13 @@ Draftr is a free, open-source app for 64-bit Windows 10/11 and Apple Silicon mac
 [![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6.svg)](#windows-download)
 [![macOS](https://img.shields.io/badge/macOS-14.2%2B%20Apple%20Silicon-111111.svg)](#macos-download-apple-silicon)
 
-**[Download for Windows](https://github.com/Sczitzo/Draftr/releases/download/v1.27.0/Draftr-v1.27.0-windows-x64.zip)** · **[Download for Mac v1.24.1](https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg)** · [Windows release notes and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0)
+**[Download for Windows](https://github.com/Sczitzo/Draftr/releases/download/v1.27.1/Draftr-v1.27.1-windows-x64.zip)** · **[Download for Mac v1.24.1](https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg)** · [Windows release notes and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.1)
 
 **Windows 10/11 x64:** 730 MB portable ZIP, with offline English speech included. **Mac:** 14.7 MB DMG for Apple Silicon on macOS 14.2+, with speech model setup after launch.
 
-**New in Windows v1.27.0:** Start dictating sooner while Vulkan GPU speech warms up (the CPU standby closes automatically once GPU is ready), refine prompts in **Prompt Lab** with source-aware scoring that preserves exploratory intent and permissions, browse the new offline **Dictionary & Snippets Presets** library (with persistent badges, per-tab Undo, and standalone PII safety defaults), protect newer clipboard copies before pasting, and keep Meetings, Scratchpad, Tasks, privacy settings, and companion updates safe across interruptions. Missed-paste recovery and clipboard resolution remain directly in the Lantern.
+**New in Windows v1.27.1:** Single-key dictation gestures now work out of the box on one customizable key (**Right Ctrl** by default): hold to talk, double-tap for hands-free, tap once to clean up or twice for raw words, press **Esc** to discard, and **triple-press while idle** to open the non-focus-stealing **Lantern Voice & Action Pill** (`Polish`, `Concise`, `Bullets`, non-destructive **Safe Reply Review**, `Ask`, and voice edits — with Windows Terminal `Ctrl+C` protection).
 
-**Added in Windows v1.26.0** • Enable **Smart taps** in App Preferences to choose how dictation ends. Double-tap your primary key to start, then tap once for cleaned text or twice to keep spoken corrections. Text appears when you finish. Triple-tap while idle to open the quick menu. For example, “Monday, sorry, Tuesday” becomes “Tuesday” with one tap. Two taps keep both days.
+**Added in Windows v1.27.0:** Start dictating sooner while Vulkan GPU speech warms up (the CPU standby closes automatically once GPU is ready), refine prompts in **Prompt Lab** with source-aware scoring that preserves exploratory intent and permissions, browse the offline **Dictionary & Snippets Presets** library, protect newer clipboard copies before pasting, and keep Meetings, Scratchpad, Tasks, privacy settings, and companion updates safe across interruptions. Missed-paste recovery and clipboard resolution remain directly in the Lantern.
 
 You can also review an assistant’s proposed task changes across several meetings in one place. [See how meeting approvals work](#query-meetings--notes-from-your-ai-agent-cli--mcp).
 
@@ -81,15 +81,15 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 > **Platform note:** Draftr is a native pure-Rust desktop application (`eframe` + Win32/WASAPI on Windows; `eframe` + AppKit/CoreAudio/Metal on Apple Silicon macOS), so it runs directly on Windows or macOS rather than inside Linux browser sandboxes such as GitHub Codespaces or Gitpod.
 
 <details>
-<summary>Verify your Windows v1.27.0 or Mac v1.24.1 download before opening it</summary>
+<summary>Verify your Windows v1.27.1 or Mac v1.24.1 download before opening it</summary>
 
 Run the command for your platform in the folder where you saved the download. If verification fails, stop and leave the file unopened.
 
 **Windows PowerShell**
 
 ```powershell
-$zip = ".\Draftr-v1.27.0-windows-x64.zip"
-if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "8999D56910A5582144115A346B8476006A6AB169455E65BE1E709D6BDED798D7") { throw "SHA-256 mismatch" }
+$zip = ".\Draftr-v1.27.1-windows-x64.zip"
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "E5FA9A59FA0E859D26ABF646529C076F6D5555BC457E3817DEF6FFD72364949B") { throw "SHA-256 mismatch" }
 ```
 
 **macOS Terminal**
@@ -102,19 +102,19 @@ echo "2818eb0427fff628234da23870c955d24c25fdb6d1eada6714b1a94c0bd31a3e  Draftr-v
 
 ### Windows download
 
-Download the Windows ZIP from [v1.27.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it.
+Download the Windows ZIP from [v1.27.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.1). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it.
 
-- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~32.8 MB) verify SHA-256 and Ed25519 signatures before replacing binaries.
+- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.1) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~32.6 MB) verify SHA-256 and Ed25519 signatures before replacing binaries.
 
-| Inside the v1.27.0 Windows ZIP | Extracted size |
+| Inside the v1.27.1 Windows ZIP | Extracted size |
 | --- | ---: |
 | English speech model | 731.4 MB |
-| Desktop app (`Draftr.exe`) | 28.9 MB |
+| Desktop app (`Draftr.exe`) | 28.7 MB |
 | Command-line app (`draftr-cli.exe`) | 3.9 MB |
-| Speech runtime, setup files and documentation | 56.7 MB |
-| **Total for all 25 files** | **820.9 MB** |
+| Speech runtime, setup files and documentation | 56.8 MB |
+| **Total for all 25 files** | **820.8 MB** |
 
-The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~32.8 MB) and reuse your local English speech model. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0)
+The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~32.6 MB) and reuse your local English speech model. [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.1)
 
 #### Portable lifecycle, system tray & shortcuts
 
@@ -133,12 +133,12 @@ Download [`Draftr-v1.24.1-macos-arm64.dmg`](https://github.com/Sczitzo/Draftr/re
 <details>
 <summary>Advanced: verify your download manually</summary>
 
-Run the matching command in the folder containing your download. Compare the output with the SHA-256 for that exact filename on the [Mac v1.24.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) or [Windows v1.27.0 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.0). If it does not match, stop. These commands only read the file; they do not install or launch anything.
+Run the matching command in the folder containing your download. Compare the output with the SHA-256 for that exact filename on the [Mac v1.24.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) or [Windows v1.27.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.27.1). If it does not match, stop. These commands only read the file; they do not install or launch anything.
 
 **Windows (PowerShell)**
 
 ```powershell
-Get-FileHash .\Draftr-v1.27.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Draftr-v1.27.1-windows-x64.zip -Algorithm SHA256
 ```
 
 **Mac (Terminal)**
@@ -244,10 +244,10 @@ Draftr offers free, open-source Windows dictation, local file transcription and 
 
 ### 2. Open-source peer capability comparison (published repository specs, December 2026)
 
-| Capability | **Draftr (`v1.27.0`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
+| Capability | **Draftr (`v1.27.1`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
 | --- | --- | --- | --- | --- |
 | **Platforms** | Windows 10/11 x64, macOS 14.2+ (Apple Silicon) | Windows, macOS, Linux | Windows, macOS, Linux | Windows 10/11 |
-| **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `28.9 MB` Windows exe, `14.7 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
+| **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `28.7 MB` Windows exe, `14.7 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
 | **Offline speech engines** | Bundled Parakeet 0.6B CPU on Windows (`821 MB` extracted) + Metal/CPU Whisper (`99+` langs) & Apple SpeechAnalyzer (macOS 26+) | Local Parakeet & Whisper (downloaded on setup) | Local Whisper & Parakeet + Cloud BYOK | Local Whisper (`~150 MB`) + Deepgram / OpenAI BYOK |
 | **Local AI cleanup & rewrites** | Built-in `llama.cpp` (Vulkan/Metal + CPU fallback) + Ollama + Cloud BYOK + Command Mode & Prompt Lab | Focused on raw speech-to-text | Local & Cloud BYOK cleanup, assistant & translation | Ollama or Gemini / OpenAI cleanup |
 | **Bot-free meeting notes** | Local mic + system audio (WASAPI / CoreAudio Process Tap), Live Notepad, speaker grouping & Tasks | No | Call detection, dual audio & local/cloud diarization | Dual mic + system audio recorder & AI notes |
@@ -335,7 +335,7 @@ draftr/
 ├── scripts/            # macOS arm64 packaging & local signing scripts (build-mac.sh, setup-mac-cert.sh)
 ├── examples/           # 3 self-contained PowerShell CLI & MCP automation examples
 ├── tools/              # Mechanics parity checker, macOS native helpers (tools/macos/), & benchmarks
-├── docs/images/readme/ # v1.27.0 screenshots and earlier animated GIFs
+├── docs/images/readme/ # v1.27.1 screenshots and earlier animated GIFs
 ├── assets/             # App icons and bundled Sora-SemiBold brand font
 └── .github/            # Windows + macOS CI workflow, PR template, and bug/feature issue forms
 ```
@@ -346,7 +346,7 @@ draftr/
 
 [Voice typing & Lantern](#voice-typing--lantern) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Rewrite text](#rewrite-text) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization & Workspace](#personalization-and-workspace) · [CLI & MCP Integrations](#cli--mcp-integrations) · [Themes & Layouts](#themes-and-layouts)
 
-The feature tour includes screenshots from Draftr `v1.27.0` in the **Midnight beacon** theme with sample data. The earlier animated overview GIF, `v1.18.0` MP3 transcription captures, and Apollo 11 Meetings replay retain their original recorded themes.
+The feature tour includes screenshots from Draftr `v1.27.1` in the **Midnight beacon** theme with sample data. The earlier animated overview GIF, `v1.18.0` MP3 transcription captures, and Apollo 11 Meetings replay retain their original recorded themes.
 
 ### Voice typing & Lantern
 
@@ -365,7 +365,7 @@ The compact **Lantern** stays where you put it during recording. Drag the six do
 ![Draftr Home screen recording live provisional dictation in Midnight beacon with the Listening status card and Recording transcript provisional preview.](docs/images/readme/dictation.webp)
 
 <p align="center">
-  <img src="docs/images/readme/lantern.png" alt="Draftr v1.27.0 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="280" />
+  <img src="docs/images/readme/lantern.png" alt="Draftr v1.27.1 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="280" />
 </p>
 
 ### File transcription
