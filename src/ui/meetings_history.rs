@@ -6632,8 +6632,8 @@ mod tests {
 
     #[test]
     fn meetings_list_incomplete_badge_history_partial_tint_and_contextual_a11y_labels() {
-        // 1. All 32 themes pass WCAG AA contrast for amber Incomplete badge and amber notice strip.
-        assert_eq!(crate::theme::ThemeId::ALL.len(), 32);
+        // 1. All 39 themes pass WCAG AA contrast for amber Incomplete badge and amber notice strip.
+        assert_eq!(crate::theme::ThemeId::ALL.len(), 39);
         for theme in crate::theme::ThemeId::ALL {
             let p = theme.palette();
             let (badge_fg, badge_fill, _) = widgets::badge_colors(&p, Some(p.amber), false);

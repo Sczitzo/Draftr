@@ -351,18 +351,19 @@ fn main() -> eframe::Result<()> {
     } else {
         opts.layout.unwrap_or(settings.layout)
     };
+    let saved_effective_theme = settings.effective_theme();
     let size = if opts.lantern_preview.is_some() {
         [510.0, 350.0]
     } else if opts.theme_preview.is_some() && layout != LayoutId::Compact {
         [1080.0, 760.0]
     } else if opts.demo_lantern {
         if opts.demo_polishing {
-            if opts.theme.unwrap_or(settings.theme).is_textured() {
+            if opts.theme.unwrap_or(saved_effective_theme).is_textured() {
                 [lantern::WIDTH + 64.0, 276.0]
             } else {
                 [lantern::WIDTH, 236.0]
             }
-        } else if opts.theme.unwrap_or(settings.theme).is_textured() {
+        } else if opts.theme.unwrap_or(saved_effective_theme).is_textured() {
             [lantern::RECORDING_CARD_WIDTH + 64.0, lantern::RECORDING_CARD_HEIGHT + 64.0]
         } else {
             [lantern::RECORDING_CARD_WIDTH, lantern::RECORDING_CARD_HEIGHT]
@@ -384,9 +385,9 @@ fn main() -> eframe::Result<()> {
 
     let effective_theme = opts.theme.unwrap_or_else(|| {
         if opts.theme_preview.is_some() {
-            ThemeId::PrismTrip
+            ThemeId::MidnightBeacon
         } else {
-            settings.theme
+            saved_effective_theme
         }
     });
     let mut viewport = egui::ViewportBuilder::default()

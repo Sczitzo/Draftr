@@ -21,7 +21,8 @@ impl DraftrApp {
             return;
         }
         let preview = self.lantern_preview.as_mut().expect("Lantern preview mode");
-        let palette = self.settings.theme.palette();
+        let eff_theme = self.settings.effective_theme();
+        let palette = eff_theme.palette();
         let mut settings_toggle = false;
 
         egui::CentralPanel::default()
@@ -83,9 +84,9 @@ impl DraftrApp {
             };
             self.lantern.set_demo_mode(true);
             self.lantern
-                .set_high_contrast(self.settings.theme == crate::theme::ThemeId::HighContrast);
+                .set_high_contrast(self.settings.is_high_contrast());
             self.lantern
-                .set_theme_palette(self.settings.theme.is_textured().then_some(palette));
+                .set_theme_palette(eff_theme.is_textured().then_some(palette));
             let t = ctx.input(|i| i.time);
             let animated = lantern::animations_enabled();
             self.lantern.update(&card, t, 0.09, animated);
@@ -220,7 +221,8 @@ impl RecoveryPreview {
 impl DraftrApp {
     fn render_recovery_preview(&mut self, ctx: &egui::Context) {
         let preview = self.lantern_preview.as_mut().unwrap().recovery.as_mut().unwrap();
-        let palette = self.settings.theme.palette();
+        let mut eff_theme = self.settings.effective_theme();
+        let palette = eff_theme.palette();
         let mut reset = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(palette.bg).inner_margin(egui::Margin::same(16))).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -243,14 +245,20 @@ impl DraftrApp {
                 reset |= ui.selectable_value(&mut preview.scenario, 2, "Three missed pastes").changed();
             });
             ui.add_space(6.0);
-            let old_theme = self.settings.theme;
-            egui::ComboBox::from_id_salt("recovery-preview-theme").selected_text(self.settings.theme.label()).show_ui(ui, |ui| {
+            let old_theme = eff_theme;
+            egui::ComboBox::from_id_salt("recovery-preview-theme").selected_text(eff_theme.label()).show_ui(ui, |ui| {
                 for theme in crate::theme::ThemeId::ALL {
-                    ui.selectable_value(&mut self.settings.theme, theme, theme.label());
+                    ui.selectable_value(&mut eff_theme, theme, theme.label());
                 }
             });
-            if old_theme != self.settings.theme {
-                crate::theme::apply(ctx, &self.settings.theme.palette(), 1.0);
+            if old_theme != eff_theme {
+                if eff_theme == crate::theme::ThemeId::HighContrast {
+                    self.settings.high_contrast = true;
+                } else {
+                    self.settings.high_contrast = false;
+                    self.settings.theme = eff_theme;
+                }
+                crate::theme::apply(ctx, &eff_theme.palette(), 1.0);
             }
             ui.add_space(12.0);
             ui.label(egui::RichText::new(&preview.feedback).color(palette.fg));
@@ -287,9 +295,10 @@ impl DraftrApp {
             total: preview.items.len(), expanded: preview.expanded, more: preview.more,
             pending: preview.pending, copied: preview.copied,
         };
+        let final_theme = self.settings.effective_theme();
         self.lantern.set_demo_mode(true);
-        self.lantern.set_high_contrast(self.settings.theme == crate::theme::ThemeId::HighContrast);
-        self.lantern.set_theme_palette(self.settings.theme.is_textured().then(|| self.settings.theme.palette()));
+        self.lantern.set_high_contrast(self.settings.is_high_contrast());
+        self.lantern.set_theme_palette(final_theme.is_textured().then(|| final_theme.palette()));
         self.lantern.update(&lantern::Card {
             generation: preview.generation, recording: false, recovery: true, show_lab_action: true,
             speaking: false, caption: "", text: &preview.items[0].text, status: "Paste not confirmed",

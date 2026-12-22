@@ -928,7 +928,6 @@ pub enum ThemeFilter {
     All,
     Dark,
     Light,
-    Textured,
 }
 
 #[allow(dead_code)]
@@ -1009,7 +1008,7 @@ pub struct SettingsUiState {
     pub compact_nav_open: bool,
     pub compact_search_open: bool,
     pub theme_filter: ThemeFilter,
-    pub theme_deck_expanded: bool,
+    pub theme_deck_collapsed: bool,
     pub search_highlight_key: Option<String>,
     pub search_highlight_until: f64,
     pub search_scroll_to_key: Option<String>,
@@ -1756,6 +1755,7 @@ pub enum UiAction {
     DeleteAppToneRule(usize),
     DeleteSnippet(usize),
     SetTheme(ThemeId),
+    SetHighContrast(bool),
     SetLayout(LayoutId),
     SetZoom(f32),
     SetLanternStyle(crate::lantern_style::LanternStyle),

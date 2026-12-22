@@ -571,6 +571,8 @@ pub struct Settings {
     pub learn: bool,
 
     pub theme: ThemeId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub high_contrast: bool,
     pub layout: LayoutId,
     pub zoom: f32,
 
@@ -641,6 +643,24 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// True when the High Contrast Accessibility override is active (either via the dedicated
+    /// `high_contrast` toggle or a legacy saved `"theme": "HighContrast"` setting).
+    #[allow(dead_code)]
+    pub fn is_high_contrast(&self) -> bool {
+        self.high_contrast || self.theme == ThemeId::HighContrast
+    }
+
+    /// Active theme taking the Accessibility High Contrast override into account while
+    /// keeping the user's underlying 1-of-8 theme preserved in `self.theme`.
+    #[allow(dead_code, clippy::clone_on_copy)] // draftr-cli's ThemeId shim is Clone (Cow), not Copy
+    pub fn effective_theme(&self) -> ThemeId {
+        if self.is_high_contrast() {
+            ThemeId::HighContrast
+        } else {
+            self.theme.clone()
+        }
+    }
+
     /// Clone settings with any optional per-window Rewrite AI model override applied.
     pub fn with_rewrite_ai_override(&self) -> Self {
         let mut s = self.clone();
@@ -925,7 +945,8 @@ impl Default for Settings {
             prompt_target: PromptTarget::Auto,
             auto_check_updates: true,
             learn: true,
-            theme: ThemeId::AtelierObsidian,
+            theme: ThemeId::MidnightBeacon,
+            high_contrast: false,
             layout: LayoutId::Sidebar,
             zoom: 1.0,
             sidebar_collapsed: false,

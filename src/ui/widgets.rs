@@ -1341,29 +1341,15 @@ fn constellation_tile_mesh(ctx: &egui::Context, rect: Rect, minor: Color32, majo
 /// Cached seamless 40x40 GPU micro-dot tile for `CanvasMotif::InkyVellumDots`.
 fn vellum_dots_tile_mesh(ctx: &egui::Context, rect: Rect, dot_col: Color32) -> Shape {
     const N: usize = 40;
-    let key = Id::new(("draftr_vellum_dots_tile_v1", dot_col.to_array()));
+    let key = Id::new(("draftr_vellum_dots_tile_v2", dot_col.to_array()));
     let tex = if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         tex
     } else {
         let mut pixels = vec![Color32::TRANSPARENT; N * N];
-        for &cy in &[10_i32, 30] {
-            for &cx in &[10_i32, 30] {
-                for dy in -2..=2_i32 {
-                    for dx in -2..=2_i32 {
-                        let px = (cx + dx) as usize;
-                        let py = (cy + dy) as usize;
-                        let dist = (dx as f32).hypot(dy as f32);
-                        let cov = (1.35 - dist).clamp(0.0, 1.0);
-                        if cov > 0.02 {
-                            pixels[py * N + px] = Color32::from_rgba_unmultiplied(
-                                dot_col.r(),
-                                dot_col.g(),
-                                dot_col.b(),
-                                (cov * 255.0).round() as u8,
-                            );
-                        }
-                    }
-                }
+        let speck = Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 48);
+        for &cy in &[10_usize, 30] {
+            for &cx in &[10_usize, 30] {
+                pixels[cy * N + cx] = speck;
             }
         }
         let img = ColorImage { size: [N, N], pixels };
@@ -1373,7 +1359,7 @@ fn vellum_dots_tile_mesh(ctx: &egui::Context, rect: Rect, dot_col: Color32) -> S
             wrap_mode: egui::TextureWrapMode::Repeat,
             mipmap_mode: None,
         };
-        let tex = ctx.load_texture("vellum_dots_tile", img, opts);
+        let tex = ctx.load_texture("vellum_dots_tile_v2", img, opts);
         ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
         tex
     };
@@ -2118,7 +2104,7 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
         }
         crate::theme::CanvasMotif::InkyVellumDots => {
             // Steph Ango / Flexoki inspired fountain-pen micro-dot GPU tile + left architect margin rule
-            let mut shapes = vec![vellum_dots_tile_mesh(painter.ctx(), rect, major_col)];
+            let mut shapes = vec![vellum_dots_tile_mesh(painter.ctx(), rect, base)];
             let rule_col = blend(p.bg, p.rec, 0.14);
             let mx = rect.left() + 22.0;
             if rect.width() > 96.0 {
@@ -2313,30 +2299,71 @@ fn card_shadow(p: &Palette, blur: u8, offset_y: i8) -> egui::epaint::Shadow {
 }
 
 pub(crate) fn dual_card_shadows(p: &Palette, rect: Rect, radius: CornerRadius) -> [Shape; 2] {
-    let key = egui::epaint::Shadow {
-        offset: [0, 3],
-        blur: 8,
-        spread: 0,
-        color: if p.dark {
-            Color32::from_black_alpha(96)
+    let (key_col, ambient_col) = if p.dark {
+        if p.tactile_3d {
+            (Color32::from_black_alpha(116), Color32::from_black_alpha(152))
         } else {
-            Color32::from_rgba_unmultiplied(36, 26, 14, 30)
-        },
+            (Color32::from_black_alpha(96), Color32::from_black_alpha(124))
+        }
+    } else if p.tactile_3d {
+        // Material-tinted studio shadows derived from each light theme's ink hue.
+        (
+            Color32::from_rgba_unmultiplied(p.fg.r(), p.fg.g(), p.fg.b(), 28),
+            Color32::from_rgba_unmultiplied(p.fg.r(), p.fg.g(), p.fg.b(), 44),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(36, 26, 14, 30),
+            Color32::from_rgba_unmultiplied(36, 26, 14, 42),
+        )
+    };
+    let key = egui::epaint::Shadow {
+        offset: [0, if p.dark { 3 } else { 2 }],
+        blur: if p.dark { 8 } else { 6 },
+        spread: 0,
+        color: key_col,
     };
     let ambient = egui::epaint::Shadow {
-        offset: [0, 12],
-        blur: 26,
+        offset: [0, if p.tactile_3d { if p.dark { 14 } else { 10 } } else { 12 }],
+        blur: if p.tactile_3d { if p.dark { 28 } else { 22 } } else { 26 },
         spread: 0,
-        color: if p.dark {
-            Color32::from_black_alpha(124)
-        } else {
-            Color32::from_rgba_unmultiplied(36, 26, 14, 42)
-        },
+        color: ambient_col,
     };
     [
         Shape::from(ambient.as_shape(rect, radius)),
         Shape::from(key.as_shape(rect, radius)),
     ]
+}
+
+/// 3D directional machined bevel for Tactile 3D Studio cards: top inner specular catch-light
+/// (skipping any inline legend span on titled cards) plus a subtle darkened bottom slab lip.
+fn card_3d_bevel_shapes(p: &Palette, rect: Rect, skip_top_span: Option<(f32, f32)>) -> Vec<Shape> {
+    if !p.tactile_3d || rect.width() < 28.0 || rect.height() < 16.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(4);
+    let x0 = rect.left() + 11.0;
+    let x1 = rect.right() - 11.0;
+    if x1 <= x0 {
+        return out;
+    }
+    let top_y = rect.top() + 1.5;
+    let top_col = Color32::from_white_alpha(if p.dark { 36 } else { 235 });
+    let top_st = Stroke::new(1.0_f32, top_col);
+    if let Some((skip_l, skip_r)) = skip_top_span {
+        if skip_l > x0 + 2.0 {
+            out.push(Shape::line_segment([pos2(x0, top_y), pos2(skip_l.min(x1), top_y)], top_st));
+        }
+        if x1 > skip_r + 2.0 {
+            out.push(Shape::line_segment([pos2(skip_r.max(x0), top_y), pos2(x1, top_y)], top_st));
+        }
+    } else {
+        out.push(Shape::line_segment([pos2(x0, top_y), pos2(x1, top_y)], top_st));
+    }
+    let bot_y = rect.bottom() - 1.5;
+    let bot_col = Color32::from_black_alpha(if p.dark { 82 } else { 24 });
+    out.push(Shape::line_segment([pos2(x0, bot_y), pos2(x1, bot_y)], Stroke::new(1.0_f32, bot_col)));
+    out
 }
 
 fn corner_chord_trim(dist_from_edge: f32, radius: f32) -> f32 {
@@ -2446,7 +2473,9 @@ pub fn machined_bezel_frame(
     if p.grid.is_none() && grid_bg {
         shapes.extend(drafting_grid_shapes(card_rect, p));
     }
-    if !p.textured {
+    if p.tactile_3d {
+        shapes.extend(card_3d_bevel_shapes(p, card_rect, None));
+    } else if !p.textured {
         shapes.push(Shape::rect_stroke(
             card_rect.shrink(1.0),
             CornerRadius::same(11),
@@ -2494,7 +2523,9 @@ pub fn elevated_card(
         over_ephemera = over;
     }
     shapes.extend(card_surface_base(ui.ctx(), p, rect, p.card_fill(), 14, 5));
-    if !p.textured {
+    if p.tactile_3d {
+        shapes.extend(card_3d_bevel_shapes(p, rect, None));
+    } else if !p.textured {
         shapes.push(Shape::rect_stroke(
             rect.shrink(1.0),
             CornerRadius::same(11),
@@ -2529,7 +2560,16 @@ pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool)
     } else {
         p.line
     };
-    painter.circle(c, outer_r, p.bg, Stroke::new(2.0_f32, ring_col));
+    let moat_fill = if p.tactile_3d { p.nav } else { p.bg };
+    if p.tactile_3d {
+        // Subtle outer ambient ground shadow + recessed bezel well
+        painter.circle_filled(
+            c + vec2(0.0, 2.0),
+            outer_r,
+            Color32::from_black_alpha(if p.dark { 84 } else { 24 }),
+        );
+    }
+    painter.circle(c, outer_r, moat_fill, Stroke::new(2.0_f32, ring_col));
 
     let core_fill = if !enabled {
         p.surface2
@@ -2545,8 +2585,29 @@ pub fn puck_record_btn(ui: &mut Ui, p: &Palette, recording: bool, enabled: bool)
     } else {
         p.accent_fg
     };
-    let core_r = if resp.is_pointer_button_down_on() && enabled { 18.0 } else { 19.0 };
+    let pressed = resp.is_pointer_button_down_on() && enabled;
+    let core_r = if pressed { 18.0 } else { 19.0 };
+    if p.tactile_3d && enabled && !pressed {
+        painter.circle_filled(
+            c + vec2(0.0, 2.0),
+            core_r,
+            Color32::from_black_alpha(if p.dark { 96 } else { 42 }),
+        );
+    }
     painter.circle_filled(c, core_r, core_fill);
+    if p.tactile_3d && enabled {
+        // Upper hemisphere specular catch-light arc on the hardware record puck
+        let arc_pts: Vec<Pos2> = (0..=10)
+            .map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 - 0.72 + (i as f32 / 10.0) * 1.44;
+                pos2(c.x + a.cos() * (core_r - 1.5), c.y + a.sin() * (core_r - 1.5))
+            })
+            .collect();
+        painter.add(Shape::line(
+            arc_pts,
+            Stroke::new(1.2_f32, Color32::from_white_alpha(if p.dark { 78 } else { 115 })),
+        ));
+    }
 
     if recording {
         let stop_sq = Rect::from_center_size(c, vec2(12.0, 12.0));
@@ -2592,24 +2653,64 @@ pub fn add_disabled_btn(ui: &mut Ui, btn: egui::Button<'_>) -> Response {
     resp
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnDepth {
+    Primary,
+    Raised,
+    Flat,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn themed_btn(
     ui: &mut Ui,
+    p: &Palette,
     text: RichText,
     fill: Color32,
     stroke: Stroke,
     min_h: f32,
     enabled: bool,
+    depth: BtnDepth,
 ) -> Response {
+    let shadow_idx = ui.painter().add(Shape::Noop);
     let b = egui::Button::new(text)
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(8))
         .min_size(vec2(0.0, min_h));
-    if enabled {
+    let resp = if enabled {
         ui.add(b)
     } else {
         add_disabled_btn(ui, b)
+    };
+    if p.tactile_3d && enabled && depth != BtnDepth::Flat && resp.rect.width() >= 18.0 {
+        let r = resp.rect;
+        if !resp.is_pointer_button_down_on() {
+            let sh = egui::epaint::Shadow {
+                offset: [0, 2],
+                blur: 4,
+                spread: 0,
+                color: Color32::from_black_alpha(if p.dark { 82 } else { 28 }),
+            };
+            ui.painter().set(shadow_idx, Shape::from(sh.as_shape(r, CornerRadius::same(8))));
+        }
+        let spec_alpha = match (depth, p.dark) {
+            (BtnDepth::Primary, _) => 76,
+            (BtnDepth::Raised, true) => 36,
+            (BtnDepth::Raised, false) => 205,
+            (BtnDepth::Flat, _) => 0,
+        };
+        if spec_alpha > 0 {
+            ui.painter().line_segment(
+                [pos2(r.left() + 7.0, r.top() + 1.0), pos2(r.right() - 7.0, r.top() + 1.0)],
+                Stroke::new(1.0_f32, Color32::from_white_alpha(spec_alpha)),
+            );
+            ui.painter().line_segment(
+                [pos2(r.left() + 7.0, r.bottom() - 1.0), pos2(r.right() - 7.0, r.bottom() - 1.0)],
+                Stroke::new(1.0_f32, Color32::from_black_alpha(if p.dark { 62 } else { 22 })),
+            );
+        }
     }
+    resp
 }
 
 pub fn primary_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
@@ -2618,7 +2719,16 @@ pub fn primary_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Respo
     } else {
         (p.disabled_btn_fg(), p.disabled_btn_fill(), Stroke::new(1.0_f32, p.line_soft()))
     };
-    themed_btn(ui, RichText::new(text).size(13.5).strong().color(fg), fill, stroke, 34.0, enabled)
+    themed_btn(
+        ui,
+        p,
+        RichText::new(text).size(13.5).strong().color(fg),
+        fill,
+        stroke,
+        34.0,
+        enabled,
+        BtnDepth::Primary,
+    )
 }
 
 pub fn secondary_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
@@ -2627,12 +2737,30 @@ pub fn secondary_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Res
     } else {
         (p.disabled_btn_fg(), p.disabled_btn_fill(), Stroke::new(1.0_f32, p.line_soft()))
     };
-    themed_btn(ui, RichText::new(text).size(13.0).color(fg), fill, stroke, 32.0, enabled)
+    themed_btn(
+        ui,
+        p,
+        RichText::new(text).size(13.0).color(fg),
+        fill,
+        stroke,
+        32.0,
+        enabled,
+        BtnDepth::Raised,
+    )
 }
 
 pub fn ghost_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
     let fg = if enabled { p.muted } else { p.disabled_btn_fg() };
-    themed_btn(ui, RichText::new(text).size(13.0).color(fg), Color32::TRANSPARENT, Stroke::NONE, 32.0, enabled)
+    themed_btn(
+        ui,
+        p,
+        RichText::new(text).size(13.0).color(fg),
+        Color32::TRANSPARENT,
+        Stroke::NONE,
+        32.0,
+        enabled,
+        BtnDepth::Flat,
+    )
 }
 
 pub fn danger_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
@@ -2642,7 +2770,16 @@ pub fn danger_btn(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Respon
     } else {
         (p.disabled_btn_fg(), p.disabled_btn_fill(), Stroke::new(1.0_f32, p.line_soft()))
     };
-    themed_btn(ui, RichText::new(text).size(13.0).color(fg), fill, stroke, 32.0, enabled)
+    themed_btn(
+        ui,
+        p,
+        RichText::new(text).size(13.0).color(fg),
+        fill,
+        stroke,
+        32.0,
+        enabled,
+        BtnDepth::Raised,
+    )
 }
 
 pub(crate) fn icon_action_btn_colors(
@@ -2702,7 +2839,20 @@ pub fn icon_toggle_btn(
     let hovered = resp.hovered();
     let (fg, fill, stroke) = icon_toggle_btn_colors(p, selected, hovered);
     let painter = ui.painter();
+    if p.tactile_3d && !resp.is_pointer_button_down_on() {
+        painter.rect_filled(
+            rect.translate(vec2(0.0, 1.5)),
+            CornerRadius::same(7),
+            Color32::from_black_alpha(if p.dark { 72 } else { 24 }),
+        );
+    }
     painter.rect_filled(rect, CornerRadius::same(7), fill);
+    if p.tactile_3d && rect.width() >= 14.0 {
+        painter.line_segment(
+            [pos2(rect.left() + 5.0, rect.top() + 1.5), pos2(rect.right() - 5.0, rect.top() + 1.5)],
+            Stroke::new(1.0_f32, Color32::from_white_alpha(if p.dark { 34 } else { 195 })),
+        );
+    }
     painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
     if resp.has_focus() {
         painter.rect_stroke(
@@ -2731,7 +2881,20 @@ pub fn icon_action_btn(
     let hovered = enabled && resp.hovered();
     let (fg, fill, stroke) = icon_action_btn_colors(p, hovered, enabled);
     let painter = ui.painter();
+    if p.tactile_3d && enabled && !resp.is_pointer_button_down_on() {
+        painter.rect_filled(
+            rect.translate(vec2(0.0, 1.5)),
+            CornerRadius::same(7),
+            Color32::from_black_alpha(if p.dark { 72 } else { 24 }),
+        );
+    }
     painter.rect_filled(rect, CornerRadius::same(7), fill);
+    if p.tactile_3d && enabled && rect.width() >= 14.0 {
+        painter.line_segment(
+            [pos2(rect.left() + 5.0, rect.top() + 1.5), pos2(rect.right() - 5.0, rect.top() + 1.5)],
+            Stroke::new(1.0_f32, Color32::from_white_alpha(if p.dark { 34 } else { 195 })),
+        );
+    }
     painter.rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
     if enabled && resp.has_focus() {
         painter.rect_stroke(
@@ -3008,6 +3171,13 @@ pub fn clickable_dropdown_chip(
     let icon_col = if hovered { p.accent } else { p.muted };
     let chev_col = if hovered { p.fg } else { p.muted };
     let painter = ui.painter();
+    if p.tactile_3d && !resp.is_pointer_button_down_on() {
+        painter.rect_filled(
+            rect.translate(vec2(0.0, 1.0)),
+            CornerRadius::same(99),
+            Color32::from_black_alpha(if p.dark { 64 } else { 20 }),
+        );
+    }
     painter.rect(
         rect,
         CornerRadius::same(99),
@@ -3015,6 +3185,12 @@ pub fn clickable_dropdown_chip(
         Stroke::new(1.0_f32, stroke_col),
         StrokeKind::Inside,
     );
+    if p.tactile_3d && rect.width() >= 24.0 {
+        painter.line_segment(
+            [pos2(rect.left() + 10.0, rect.top() + 1.0), pos2(rect.right() - 10.0, rect.top() + 1.0)],
+            Stroke::new(1.0_f32, Color32::from_white_alpha(if p.dark { 30 } else { 180 })),
+        );
+    }
     let icon_rect = Rect::from_center_size(
         pos2(rect.left() + pad_l + icon_sz * 0.5, rect.center().y),
         vec2(icon_sz, icon_sz),
@@ -3357,17 +3533,26 @@ fn frame_titled_ext_with_badges(
         .max(min_half_h)
         .max(if help_tip.is_some() { 8.5 } else { 7.0 });
 
-    if p.grid.is_some() {
-        // Erase only the 1px top border behind the inline title so the background grid stays intact.
+    if p.tactile_3d {
+        // Erase strictly the 1px top border inside the opaque card without punching into canvas motifs or shadow above.
+        let seam_mask = Rect::from_min_size(pos2(mask_left, rect.top() - 0.5), vec2(mask_w, 2.0));
+        painter.rect_filled(seam_mask, CornerRadius::ZERO, p.surface);
+    } else if p.grid.is_some() {
+        // Erase only the 1px top border behind the inline title so the legacy semi-opaque grid stays intact.
         let seam_col = blend(p.bg, p.card_composite_bg(), 0.5);
         let seam_mask = Rect::from_min_size(pos2(mask_left, rect.top() - 0.75), vec2(mask_w, 2.5));
         painter.rect_filled(seam_mask, CornerRadius::ZERO, seam_col);
     } else {
-        // Two-tone mask: top half matches page bg, bottom half matches card surface.
+        // Two-tone mask: top half matches page bg, bottom half matches opaque card surface.
         let top_mask = Rect::from_min_size(pos2(mask_left, rect.top() - half_h), vec2(mask_w, half_h));
         let bot_mask = Rect::from_min_size(pos2(mask_left, rect.top()), vec2(mask_w, half_h));
         painter.rect_filled(top_mask, CornerRadius::ZERO, p.bg);
         painter.rect_filled(bot_mask, CornerRadius::ZERO, p.surface);
+    }
+    if p.tactile_3d {
+        for sh in card_3d_bevel_shapes(p, rect, Some((mask_left, mask_right))) {
+            painter.add(sh);
+        }
     }
 
     // Paint leading ornament on the border line
@@ -4182,9 +4367,34 @@ pub fn paint_shader_jewel(
     let s = rect.width().min(rect.height());
 
     clipped.rect_filled(rect, cr, tp.bg);
-    let inset = (s * 0.14).clamp(4.0, 6.5);
-    let card = rect.shrink(inset);
-    let card_cr = CornerRadius::same(if s >= 42.0 { 5 } else { 4 });
+    if tp.tactile_3d {
+        // Subtle top inner recess shadow inside the swatch canvas well
+        clipped.line_segment(
+            [pos2(rect.left() + 5.0, rect.top() + 1.0), pos2(rect.right() - 5.0, rect.top() + 1.0)],
+            Stroke::new(1.0_f32, Color32::from_black_alpha(if tp.dark { 72 } else { 20 })),
+        );
+    }
+    let inset_x = (rect.width() * 0.13).clamp(4.0, 7.5);
+    let inset_y = (rect.height() * 0.14).clamp(4.0, 7.0);
+    let card = Rect::from_min_max(
+        pos2(rect.left() + inset_x, rect.top() + inset_y),
+        pos2(rect.right() - inset_x, rect.bottom() - inset_y),
+    );
+    let card_cr = CornerRadius::same(if s >= 42.0 { 6 } else { 4 });
+    if tp.tactile_3d {
+        // Miniature 3D drop shadow under the elevated studio card
+        let mini_sh = egui::epaint::Shadow {
+            offset: [0, 2],
+            blur: 5,
+            spread: 0,
+            color: if tp.dark {
+                Color32::from_black_alpha(128)
+            } else {
+                Color32::from_rgba_unmultiplied(tp.fg.r(), tp.fg.g(), tp.fg.b(), 36)
+            },
+        };
+        clipped.add(Shape::from(mini_sh.as_shape(card, card_cr)));
+    }
     clipped.rect(
         card,
         card_cr,
@@ -4192,20 +4402,43 @@ pub fn paint_shader_jewel(
         Stroke::new(1.0_f32, tp.line_soft()),
         StrokeKind::Inside,
     );
-    let pad_x = (card.width() * 0.16).clamp(3.5, 5.5);
-    let pad_y = (card.height() * 0.20).clamp(4.0, 6.0);
-    let pill_h = (card.height() * 0.16).clamp(3.2, 4.5);
+    if tp.tactile_3d && card.width() >= 18.0 {
+        clipped.line_segment(
+            [pos2(card.left() + 4.0, card.top() + 1.0), pos2(card.right() - 4.0, card.top() + 1.0)],
+            Stroke::new(1.0_f32, Color32::from_white_alpha(if tp.dark { 42 } else { 235 })),
+        );
+        clipped.line_segment(
+            [pos2(card.left() + 4.0, card.bottom() - 1.0), pos2(card.right() - 4.0, card.bottom() - 1.0)],
+            Stroke::new(1.0_f32, Color32::from_black_alpha(if tp.dark { 76 } else { 24 })),
+        );
+    }
+    let pad_x = (card.width() * 0.14).clamp(3.5, 6.5);
+    let pad_y = (card.height() * 0.18).clamp(4.0, 6.5);
+    let pill_h = (card.height() * 0.18).clamp(3.6, 5.5);
     let pill = Rect::from_min_size(
         pos2(card.left() + pad_x, card.top() + pad_y),
-        vec2((card.width() - pad_x * 2.0) * 0.58, pill_h),
+        vec2((card.width() - pad_x * 2.0) * 0.56, pill_h),
     );
+    if tp.tactile_3d {
+        clipped.rect_filled(
+            pill.translate(vec2(0.0, 1.0)),
+            CornerRadius::same(2),
+            Color32::from_black_alpha(if tp.dark { 82 } else { 32 }),
+        );
+    }
     clipped.rect_filled(pill, CornerRadius::same(2), tp.accent);
-    let line_h = (card.height() * 0.095).clamp(2.0, 2.6);
+    if tp.tactile_3d && pill.width() >= 8.0 {
+        clipped.line_segment(
+            [pos2(pill.left() + 2.0, pill.top() + 0.8), pos2(pill.right() - 2.0, pill.top() + 0.8)],
+            Stroke::new(0.9_f32, Color32::from_white_alpha(86)),
+        );
+    }
+    let line_h = (card.height() * 0.095).clamp(2.0, 2.8);
     let line = Rect::from_min_size(
-        pos2(card.left() + pad_x, pill.bottom() + (card.height() * 0.14).clamp(2.5, 4.0)),
-        vec2((card.width() - pad_x * 2.0) * 0.86, line_h),
+        pos2(card.left() + pad_x, pill.bottom() + (card.height() * 0.14).clamp(2.5, 4.5)),
+        vec2((card.width() - pad_x * 2.0) * 0.82, line_h),
     );
-    clipped.rect_filled(line, CornerRadius::same(1), tp.muted.gamma_multiply(0.50));
+    clipped.rect_filled(line, CornerRadius::same(1), tp.muted.gamma_multiply(0.55));
     if theme.motif() == crate::theme::CanvasMotif::LiquidLightShow {
         // Miniature tilted sticky-note tab + coral mushroom cap dot + golden spiral line for Prism Trip
         let tab = Rect::from_min_size(
@@ -4764,6 +4997,13 @@ pub fn segmented(
             Stroke::new(1.0_f32, track_stroke),
             StrokeKind::Inside,
         );
+        if p.tactile_3d && rect.width() >= 20.0 {
+            // Sunken 3D milled recess shadow along top inside edge of track
+            painter.line_segment(
+                [pos2(rect.left() + 6.0, rect.top() + 1.0), pos2(rect.right() - 6.0, rect.top() + 1.0)],
+                Stroke::new(1.0_f32, Color32::from_black_alpha(if p.dark { 82 } else { 26 })),
+            );
+        }
 
         for (idx, &label) in labels.iter().enumerate() {
             let seg_rect = Rect::from_min_max(
@@ -4788,6 +5028,13 @@ pub fn segmented(
                 } else {
                     Stroke::new(1.0_f32, track_stroke)
                 };
+                if p.tactile_3d && enabled {
+                    painter.rect_filled(
+                        inner_rect.translate(vec2(0.0, 1.0)),
+                        CornerRadius::same(5),
+                        Color32::from_black_alpha(if p.dark { 88 } else { 28 }),
+                    );
+                }
                 painter.rect(
                     inner_rect,
                     CornerRadius::same(5),
@@ -4795,6 +5042,15 @@ pub fn segmented(
                     stroke,
                     StrokeKind::Inside,
                 );
+                if p.tactile_3d && enabled && inner_rect.width() >= 14.0 {
+                    painter.line_segment(
+                        [
+                            pos2(inner_rect.left() + 4.0, inner_rect.top() + 1.0),
+                            pos2(inner_rect.right() - 4.0, inner_rect.top() + 1.0),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_white_alpha(if p.dark { 40 } else { 210 })),
+                    );
+                }
             } else if is_hovered {
                 painter.rect_filled(
                     seg_rect.shrink(2.0),
