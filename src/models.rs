@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PARAKEET_ID: &str = "parakeet-unified-en-0.6b";
+pub const PARAKEET_ULTRA_ID: &str = "transcribe:parakeet-ultra-0.6b";
 pub const COHERE_NANO_ID: &str = "transcribe:cohere-transcribe-2.0-nano";
 pub const QWEN3_ASR_1_7B_ID: &str = "transcribe:qwen3-asr-1.7b";
 pub const APPLE_SPEECH_ID: &str = "apple-speech-analyzer";
@@ -84,6 +85,19 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         size_mb: 640,
         ram_note: "GPU memory use varies",
         note: "English only. Automatic GPU selection with CPU fallback and custom Dictionary boosting (v0.6.0).",
+    },
+    #[cfg(not(target_os = "macos"))]
+    SpeechCatalogEntry {
+        id: PARAKEET_ULTRA_ID,
+        backend: SpeechBackendKind::TranscribeGguf,
+        filename: "parakeet-ultra-Q8_0.gguf",
+        download_url: "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q8_0.gguf",
+        sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
+        name: "Parakeet Ultra 0.6B (Q8_0)",
+        tag: "Higher accuracy · 25 European languages",
+        size_mb: 706,
+        ram_note: "~0.8 GB VRAM · GPU/CPU",
+        note: "Non-streaming Parakeet Ultra (CC-BY-4.0) with stronger accuracy and 25 European languages.",
     },
     #[cfg(not(target_os = "macos"))]
     SpeechCatalogEntry {
@@ -4105,9 +4119,10 @@ mod tests {
         assert_eq!(TRANSCRIBE_CPP_WIN_X64_SHA256.len(), 64);
         assert!(TRANSCRIBE_CPP_WIN_X64_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
 
+        let ultra = find_speech_entry(PARAKEET_ULTRA_ID).expect("Parakeet Ultra entry missing");
         let cohere = find_speech_entry(COHERE_NANO_ID).expect("Cohere Nano entry missing");
         let qwen = find_speech_entry(QWEN3_ASR_1_7B_ID).expect("Qwen3-ASR 1.7B entry missing");
-        for entry in [cohere, qwen] {
+        for entry in [ultra, cohere, qwen] {
             assert_eq!(entry.backend, SpeechBackendKind::TranscribeGguf);
             assert_eq!(entry.sha256.len(), 64);
             assert!(entry.sha256.chars().all(|c| c.is_ascii_hexdigit()));
@@ -4118,6 +4133,11 @@ mod tests {
 
         // Active speech ID reflects selected TranscribeGguf model in both Transcribe and Auto modes.
         let mut s = Settings::default();
+        s.speech_engine = SpeechChoice::Transcribe;
+        s.speech_model = format!(r"C:\models\speech\{}", ultra.filename);
+        assert_eq!(resolve_active_speech_id(&s, false, true, false, None, false), PARAKEET_ULTRA_ID);
+        s.speech_engine = SpeechChoice::Auto;
+        assert_eq!(resolve_active_speech_id(&s, false, true, false, None, false), PARAKEET_ULTRA_ID);
         s.speech_engine = SpeechChoice::Transcribe;
         s.speech_model = format!(r"C:\models\speech\{}", cohere.filename);
         assert_eq!(resolve_active_speech_id(&s, false, true, false, None, false), COHERE_NANO_ID);

@@ -16828,7 +16828,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn transcribe_v060_upgrade_banner_and_new_catalog_cards_render_and_trigger_actions() {
-        use crate::models::{COHERE_NANO_ID, PARAKEET_ID, QWEN3_ASR_1_7B_ID};
+        use crate::models::{COHERE_NANO_ID, PARAKEET_ID, PARAKEET_ULTRA_ID, QWEN3_ASR_1_7B_ID};
         use egui::{pos2, vec2, Event, Modifiers};
 
         let (ctx, p) = init_modal_test_ctx();
@@ -16879,6 +16879,10 @@ mod tests {
                 "Upgrade banner missing at {size:?}: {joined}"
             );
             assert!(
+                joined.contains("Parakeet Ultra 0.6B"),
+                "Parakeet Ultra catalog card missing at {size:?}: {joined}"
+            );
+            assert!(
                 joined.contains("Cohere Transcribe 2.0 Nano"),
                 "Cohere catalog card missing at {size:?}: {joined}"
             );
@@ -16927,7 +16931,9 @@ mod tests {
             );
         }
 
-        // Verify both catalog IDs are present and distinct.
+        // Verify all three catalog IDs are present and distinct.
+        assert_ne!(PARAKEET_ULTRA_ID, COHERE_NANO_ID);
         assert_ne!(COHERE_NANO_ID, QWEN3_ASR_1_7B_ID);
+        assert_ne!(PARAKEET_ULTRA_ID, QWEN3_ASR_1_7B_ID);
     }
 }

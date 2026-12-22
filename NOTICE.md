@@ -7,6 +7,7 @@ and licenses are in `runtime\transcribe-0.6.0-cpu-vulkan\licenses`, with backwar
 fallback) and the Parakeet Unified 0.6B Q8_0 model file; their own licenses apply to them.
 
 Optional on-demand `transcribe.cpp` speech GGUF model catalog on Windows (downloaded only if requested by the user into `%APPDATA%\Draftr\models\speech\`):
+- parakeet-ultra-Q8_0.gguf (https://huggingface.co/handy-computer/parakeet-ultra-gguf, revision `a1539be1b849ea7463b88343e5277b373d0c4ea9`, converted to GGUF and Q8_0-quantized without retraining by handy-computer from upstream `moondream/parakeet-ultra` commit `73175eb`, CC-BY-4.0 License — https://creativecommons.org/licenses/by/4.0/)
 - cohere-transcribe-2.0-nano-Q8_0.gguf (https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf, revision `e964315c3683c5c767418452ccce0819f455ac11`, upstream `CohereLabs/cohere-transcribe-2.0-nano`, Apache-2.0 License)
 - Qwen3-ASR-1.7B-Q5_K_M.gguf (https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf, revision `0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f`, upstream `Qwen/Qwen3-ASR-1.7B`, Apache-2.0 License)
 

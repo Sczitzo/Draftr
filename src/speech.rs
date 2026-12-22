@@ -1,6 +1,6 @@
 //! Speech-to-text. Two engines:
 //! 1. The bundled native runtime: transcribe.dll (v0.6.0, with v0.4.2 fallback) supporting
-//!    Parakeet Unified 0.6B, Cohere Transcribe 2.0 Nano, and Qwen3-ASR 1.7B GGUF models directly.
+//!    Parakeet Unified 0.6B, Parakeet Ultra 0.6B, Cohere Transcribe 2.0 Nano, and Qwen3-ASR 1.7B GGUF models directly.
 //! 2. A whisper.cpp server or command-line program, if the person points us at one.
 
 use crate::storage::{Settings, SpeechChoice};
@@ -885,6 +885,13 @@ fn dll_model_profile(model: &Path) -> DllModelProfile {
             idle_unload_gpu: true,
             requires_v060: true,
         }
+    } else if name.contains("parakeet-ultra") {
+        DllModelProfile {
+            label: "Parakeet Ultra 0.6B".into(),
+            speculative_tail: false,
+            idle_unload_gpu: false,
+            requires_v060: true,
+        }
     } else if name.contains("parakeet") || name.is_empty() {
         DllModelProfile {
             label: "Parakeet 0.6B".into(),
@@ -930,10 +937,24 @@ fn parse_priority_vocab_cstrings(vocab: &str) -> Vec<CString> {
     out
 }
 
-fn filter_transcribe_language_for_arch<'a>(arch: &str, lang: &'a str) -> Option<&'a str> {
+fn filter_transcribe_language_for_model<'a>(
+    arch: &str,
+    is_parakeet_ultra: bool,
+    lang: &'a str,
+) -> Option<&'a str> {
     let code = lang.trim();
     if code.is_empty() || code.eq_ignore_ascii_case("auto") {
         return None;
+    }
+    if is_parakeet_ultra {
+        const PARAKEET_ULTRA_LANGS: &[&str] = &[
+            "en", "de", "fr", "es", "it", "pt", "ru", "uk", "hr", "sl", "lv", "lt", "et", "fi",
+            "sv", "da", "nl", "pl", "cs", "sk", "hu", "ro", "bg", "el", "mt",
+        ];
+        return PARAKEET_ULTRA_LANGS
+            .iter()
+            .any(|supported| supported.eq_ignore_ascii_case(code))
+            .then_some(code);
     }
     let arch_lc = arch.to_ascii_lowercase();
     if arch_lc.contains("parakeet") {
@@ -1194,6 +1215,7 @@ struct InProcessEngine {
     session: *mut c_void,
     is_v060: bool,
     supports_vocabulary: bool,
+    is_parakeet_ultra: bool,
     model_arch: String,
     run_params_init_v060: Option<FnRunParamsInitV060>,
     run: FnRun,
@@ -1334,6 +1356,10 @@ impl InProcessEngine {
                     (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
                 })
                 .unwrap_or_default();
+            let is_parakeet_ultra = model
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("parakeet-ultra"));
             let mut s: *mut c_void = std::ptr::null_mut();
             let rc = session_init(m, &sp, &mut s);
             if rc != 0 || s.is_null() {
@@ -1345,6 +1371,7 @@ impl InProcessEngine {
                 session: s,
                 is_v060,
                 supports_vocabulary,
+                is_parakeet_ultra,
                 model_arch,
                 run_params_init_v060,
                 run,
@@ -1382,8 +1409,12 @@ impl InProcessEngine {
                         rp.vocabulary = vocab_ptrs.as_ptr();
                         rp.n_vocabulary = vocab_ptrs.len() as i32;
                     }
-                    let lang_cstr = filter_transcribe_language_for_arch(&self.model_arch, language)
-                        .and_then(|code| CString::new(code).ok());
+                    let lang_cstr = filter_transcribe_language_for_model(
+                        &self.model_arch,
+                        self.is_parakeet_ultra,
+                        language,
+                    )
+                    .and_then(|code| CString::new(code).ok());
                     if let Some(ref c) = lang_cstr {
                         rp.language = c.as_ptr();
                     }
@@ -4223,13 +4254,18 @@ mod tests {
 
     #[test]
     fn cohere_language_filter_and_repetition_trimmer() {
-        assert_eq!(filter_transcribe_language_for_arch("parakeet", "en"), Some("en"));
-        assert_eq!(filter_transcribe_language_for_arch("parakeet", "es"), None);
-        assert_eq!(filter_transcribe_language_for_arch("cohere_v2", "ja"), Some("ja"));
-        assert_eq!(filter_transcribe_language_for_arch("cohere_v2", "hi"), None);
-        assert_eq!(filter_transcribe_language_for_arch("cohere_v2", "auto"), None);
-        assert_eq!(filter_transcribe_language_for_arch("qwen3_asr", "hi"), Some("hi"));
-        assert_eq!(filter_transcribe_language_for_arch("qwen3_asr", "auto"), None);
+        assert_eq!(filter_transcribe_language_for_model("parakeet", false, "en"), Some("en"));
+        assert_eq!(filter_transcribe_language_for_model("parakeet", false, "es"), None);
+        assert_eq!(filter_transcribe_language_for_model("parakeet", true, "en"), Some("en"));
+        assert_eq!(filter_transcribe_language_for_model("parakeet", true, "de"), Some("de"));
+        assert_eq!(filter_transcribe_language_for_model("parakeet", true, "mt"), Some("mt"));
+        assert_eq!(filter_transcribe_language_for_model("parakeet", true, "ja"), None);
+        assert_eq!(filter_transcribe_language_for_model("parakeet", true, "auto"), None);
+        assert_eq!(filter_transcribe_language_for_model("cohere_v2", false, "ja"), Some("ja"));
+        assert_eq!(filter_transcribe_language_for_model("cohere_v2", false, "hi"), None);
+        assert_eq!(filter_transcribe_language_for_model("cohere_v2", false, "auto"), None);
+        assert_eq!(filter_transcribe_language_for_model("qwen3_asr", false, "hi"), Some("hi"));
+        assert_eq!(filter_transcribe_language_for_model("qwen3_asr", false, "auto"), None);
 
         // Pathological repetition tail collapses cleanly.
         let looped = "We finished the build. thank you thank you thank you thank you thank you thank you";
@@ -4252,16 +4288,25 @@ mod tests {
         assert_eq!(p_prof.label, "Parakeet 0.6B");
         assert!(p_prof.speculative_tail);
         assert!(!p_prof.idle_unload_gpu);
+        assert!(!p_prof.requires_v060);
+
+        let u_prof = dll_model_profile(Path::new("models/parakeet-ultra-Q8_0.gguf"));
+        assert_eq!(u_prof.label, "Parakeet Ultra 0.6B");
+        assert!(!u_prof.speculative_tail);
+        assert!(!u_prof.idle_unload_gpu);
+        assert!(u_prof.requires_v060);
 
         let c_prof = dll_model_profile(Path::new("models/cohere-transcribe-2.0-nano-Q8_0.gguf"));
         assert_eq!(c_prof.label, "Cohere Transcribe 2.0 Nano");
         assert!(!c_prof.speculative_tail);
         assert!(!c_prof.idle_unload_gpu);
+        assert!(c_prof.requires_v060);
 
         let q_prof = dll_model_profile(Path::new("models/Qwen3-ASR-1.7B-Q5_K_M.gguf"));
         assert_eq!(q_prof.label, "Qwen3-ASR 1.7B");
         assert!(!q_prof.speculative_tail);
         assert!(q_prof.idle_unload_gpu);
+        assert!(q_prof.requires_v060);
     }
 
     #[cfg(windows)]

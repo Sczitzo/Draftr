@@ -1452,7 +1452,9 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if file.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf") {
+            if file.eq_ignore_ascii_case("parakeet-ultra-Q8_0.gguf") {
+                "Parakeet Ultra 0.6B (Q8_0)".into()
+            } else if file.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf") {
                 "Cohere Transcribe 2.0 Nano (Q8_0)".into()
             } else if file.eq_ignore_ascii_case("Qwen3-ASR-1.7B-Q5_K_M.gguf") {
                 "Qwen3-ASR 1.7B (Q5_K_M)".into()
@@ -1478,7 +1480,9 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
-                if file.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf") {
+                if file.eq_ignore_ascii_case("parakeet-ultra-Q8_0.gguf") {
+                    "Parakeet Ultra 0.6B (Q8_0)".into()
+                } else if file.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf") {
                     "Cohere Transcribe 2.0 Nano (Q8_0)".into()
                 } else if file.eq_ignore_ascii_case("Qwen3-ASR-1.7B-Q5_K_M.gguf") {
                     "Qwen3-ASR 1.7B (Q5_K_M)".into()
@@ -1503,7 +1507,8 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        let is_managed_gguf = leaf.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf")
+        let is_managed_gguf = leaf.eq_ignore_ascii_case("parakeet-ultra-Q8_0.gguf")
+            || leaf.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf")
             || leaf.eq_ignore_ascii_case("Qwen3-ASR-1.7B-Q5_K_M.gguf");
         let model = if is_managed_gguf {
             storage::effective_speech_model("")
