@@ -2307,6 +2307,10 @@ mod tests {
         mgr2.cancel_turn();
         mgr2.shutdown();
 
+        // A turn canceled before it connects leaves the server waiting for a caller.
+        for _ in 0..2 {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        }
         let _ = server.join();
         assert_eq!(
             video_count.load(Ordering::SeqCst),

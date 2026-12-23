@@ -25,6 +25,8 @@ const WARM_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_CLOUD_RETRIES: usize = 2;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a waiting job looks for Cancel, or for the user starting to dictate.
+const CANCEL_CHECK: Duration = Duration::from_millis(50);
 
 // Wording taken from the original (dictate.py PROMPT_BASE / PROMPT_STYLE, MIT, © Sczitzo);
 // one sentence added because this rebuild wraps the transcript in tags.
@@ -1338,6 +1340,35 @@ fn ollama_chat_with_options(
     )
 }
 
+/// Send a local AI request without making Cancel wait: the AI can stay silent for minutes while it
+/// reads a long prompt. A canceled request ends at the first word that comes back.
+fn send_unless_cancelled(
+    request: ureq::Request,
+    body: Value,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Result<ureq::Response, ureq::Error>, String> {
+    let Some(cancel) = cancel else { return Ok(request.send_json(body)) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("local-ai-request".into())
+        .spawn(move || {
+            let _ = tx.send(request.send_json(body));
+        })
+        .map_err(|e| format!("Could not start the local AI request: {e}"))?;
+    loop {
+        match rx.recv_timeout(CANCEL_CHECK) {
+            Ok(response) => return Ok(response),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::Acquire) => {
+                return Err("Request canceled.".into());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("The local AI request stopped unexpectedly.".into());
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ollama_chat_at_base_url(
     url: &str,
@@ -1384,7 +1415,7 @@ fn ollama_chat_at_base_url(
             include_think_false,
         );
         let chat_url = format!("{url}/api/chat");
-        let resp = if let Some(idle_timeout) = stream_idle_timeout {
+        if let Some(idle_timeout) = stream_idle_timeout {
             // Avoid `.timeout(remaining)` on streaming requests: ureq 2.12.1 overwrites the
             // socket read timeout with the full deadline, defeating the idle limit.
             let scoped;
@@ -1395,11 +1426,10 @@ fn ollama_chat_at_base_url(
             } else {
                 agent
             };
-            stream_agent.post(&chat_url).send_json(body)
+            send_unless_cancelled(stream_agent.post(&chat_url), body, cancel)
         } else {
-            agent.post(&chat_url).timeout(remaining).send_json(body)
-        };
-        Ok(resp)
+            Ok(agent.post(&chat_url).timeout(remaining).send_json(body))
+        }
     };
 
     let resp = match send_chat(true)? {
@@ -1802,10 +1832,7 @@ fn local_openai_compat_stream_with(
     } else {
         local_streaming_agent()
     };
-    let resp = agent
-        .post(&url)
-        .set("Authorization", &auth)
-        .send_json(payload)
+    let resp = send_unless_cancelled(agent.post(&url).set("Authorization", &auth), payload, cancel)?
         .map_err(|e| {
             if is_cancelled(cancel) {
                 "Request canceled.".into()
@@ -1814,8 +1841,10 @@ fn local_openai_compat_stream_with(
             }
         })?;
     let mut reader = BufReader::new(resp.into_reader());
-    read_openai_compat_sse_stream(&mut reader, deadline, cancel, on_chunk)
-        .map_err(|e| scrub_secret(&e, api_key))
+    read_openai_compat_sse_stream(&mut reader, deadline, cancel, on_chunk).map_err(|e| {
+        // Every local AI reports a missed deadline in the same words, which callers look for.
+        if e == STREAM_TIMED_OUT { "the model took too long".into() } else { scrub_secret(&e, api_key) }
+    })
 }
 
 /// Resolution result for unified local AI routing: Built-in `llama-server.exe` → Ollama →
@@ -1954,12 +1983,21 @@ pub fn resolve_local_endpoint_for_settings(
     s: &Settings,
     override_ollama_model: Option<&str>,
 ) -> ResolvedLocalEndpoint {
+    resolve_local_endpoint_unless_cancelled(s, override_ollama_model, None)
+}
+
+/// The same, but `cancel` also stops the built-in AI from loading its model.
+pub(crate) fn resolve_local_endpoint_unless_cancelled(
+    s: &Settings,
+    override_ollama_model: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> ResolvedLocalEndpoint {
     resolve_local_endpoint_for_settings_with(
         s,
         override_ollama_model,
         |model_id, idle_secs| {
             let target_id = resolve_strict_builtin_target(model_id)?;
-            crate::local_llm::supervisor().ensure_ready(target_id, idle_secs)
+            crate::local_llm::supervisor().ensure_ready_cancelable(target_id, idle_secs, cancel)
         },
         |ollama_url, ollama_model| resolve_local_endpoint(
             false,
@@ -4023,6 +4061,8 @@ fn cloud_error(provider: PromptProvider, error: ureq::Error) -> String {
     }
 }
 
+const STREAM_TIMED_OUT: &str = "Request timed out before finishing.";
+
 fn read_sse_events<R: BufRead>(
     reader: &mut R,
     deadline: Instant,
@@ -4061,7 +4101,7 @@ fn read_sse_events<R: BufRead>(
             return Err("Request canceled.".into());
         }
         if Instant::now() >= deadline {
-            return Err("Request timed out before finishing.".into());
+            return Err(STREAM_TIMED_OUT.into());
         }
         match reader.read_line(&mut line) {
             Ok(0) => {
@@ -4090,7 +4130,7 @@ fn read_sse_events<R: BufRead>(
                     return Err("Request canceled.".into());
                 }
                 if Instant::now() >= deadline {
-                    return Err("Request timed out before finishing.".into());
+                    return Err(STREAM_TIMED_OUT.into());
                 }
                 continue;
             }
@@ -4729,7 +4769,6 @@ const MEETING_MAX_REDUCE_DEPTH: usize = 3;
 const MEETING_CHUNK_MIN_CHARS: usize = 2_500;
 /// A slow PC may need minutes for one part. The user sees that it is running and can cancel.
 pub(crate) const MEETING_STEP_TIMEOUT: Duration = Duration::from_secs(300);
-const DICTATION_CHECK: Duration = Duration::from_millis(50);
 const MEETING_SUMMARY_CANCELED: &str = "Summarization canceled.";
 
 /// Run one request of a long job, but let dictation go first: the local AI answers one request
@@ -4742,7 +4781,7 @@ pub(crate) fn run_between_dictations<T, E>(
 ) -> Result<T, E> {
     loop {
         while dictating() && !cancel.load(Ordering::Acquire) {
-            std::thread::sleep(DICTATION_CHECK);
+            std::thread::sleep(CANCEL_CHECK);
         }
         if cancel.load(Ordering::Acquire) {
             return Err(canceled);
@@ -4757,7 +4796,7 @@ pub(crate) fn run_between_dictations<T, E>(
                         stop.store(true, Ordering::Release);
                         return gave_way;
                     }
-                    std::thread::sleep(DICTATION_CHECK);
+                    std::thread::sleep(CANCEL_CHECK);
                 }
                 false
             });
@@ -5275,13 +5314,14 @@ pub fn summarize_meeting_with_template_cancellable_with_token<F: Fn() -> bool>(
             crate::meeting_qa::find_template(id, &custom)
         });
     // Dictation may switch the built-in AI to another model, so it is looked up again for each step.
-    let uses_builtin = match &resolve_local_endpoint_for_settings(s, None) {
-        ResolvedLocalEndpoint::BuiltIn(_) => true,
-        ResolvedLocalEndpoint::Ollama { .. } => false,
-        ResolvedLocalEndpoint::DeterministicFallback { .. } => {
-            crate::engine::uses_builtin_local_ai(s)
+    let uses_builtin = run_between_dictations(cancel, dictating, MEETING_SUMMARY_CANCELED.to_owned(), |stop| {
+        match resolve_local_endpoint_unless_cancelled(s, None, Some(stop)) {
+            ResolvedLocalEndpoint::BuiltIn(_) => Ok(true),
+            ResolvedLocalEndpoint::Ollama { .. } => Ok(false),
+            ResolvedLocalEndpoint::DeterministicFallback { reason } if stop.load(Ordering::Acquire) => Err(reason),
+            ResolvedLocalEndpoint::DeterministicFallback { .. } => Ok(crate::engine::uses_builtin_local_ai(s)),
         }
-    };
+    })?;
     summarize_meeting_with_template_runner_for_backend(
         transcript,
         template.as_ref(),
@@ -5291,7 +5331,7 @@ pub fn summarize_meeting_with_template_cancellable_with_token<F: Fn() -> bool>(
         |system, prompt, json_output| {
             run_between_dictations(cancel, dictating, MEETING_SUMMARY_CANCELED.into(), |stop| {
                 run_resolved_local_chat(
-                    &resolve_local_endpoint_for_settings(s, None),
+                    &resolve_local_endpoint_unless_cancelled(s, None, Some(stop)),
                     system,
                     prompt,
                     MEETING_STEP_TIMEOUT,
@@ -7227,6 +7267,74 @@ mod local_tests {
         });
         assert!(running.is_err());
         assert_eq!(tries, 1);
+    }
+
+    /// A local AI that takes the request, answers with `reply`, and then says nothing more.
+    fn stalling_local_ai(reply: &'static [u8]) -> std::net::SocketAddr {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut request = [0u8; 4096];
+                    let n = stream.read(&mut request).unwrap_or(0);
+                    if request[..n].starts_with(b"POST /api/chat") || request[..n].starts_with(b"POST /v1/") {
+                        let _ = stream.write_all(reply);
+                    } else {
+                        let body = r#"{"models":[{"name":"m:latest","model":"m:latest"}],"capabilities":["completion"]}"#;
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(4));
+                });
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn a_step_that_runs_out_of_time_is_tried_with_less_text() {
+        let addr = stalling_local_ai(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+              data: {\"choices\":[{\"finish_reason\":null,\"delta\":{}}],\"prompt_progress\":{\"n\":1}}\n\n",
+        );
+        let limit = Duration::from_millis(300);
+        let error = local_openai_compat_stream_with(
+            &format!("http://{addr}"), "key", "m", false, "System", "Prompt",
+            limit, 64, None, limit, None, None,
+        )
+        .unwrap_err();
+        assert!(may_work_with_less(&error), "{error}");
+    }
+
+    #[test]
+    fn canceling_does_not_wait_for_an_ai_that_is_still_reading() {
+        let addr = stalling_local_ai(b"");
+        let patient = Duration::from_secs(60);
+        for ollama in [false, true] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let later = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                later.store(true, Ordering::Release);
+            });
+            let started = Instant::now();
+            let url = format!("http://{addr}");
+            let error = if ollama {
+                ollama_chat_at_base_url(
+                    &url, "m", "System", "Prompt", patient, true, None, 64, Some(patient), Some(&cancel), None,
+                )
+            } else {
+                local_openai_compat_stream_with(
+                    &url, "key", "m", false, "System", "Prompt", patient, 64, None, patient, Some(&cancel), None,
+                )
+            }
+            .unwrap_err();
+            assert_eq!(error, "Request canceled.", "Ollama: {ollama}");
+            assert!(started.elapsed() < Duration::from_secs(2), "Ollama: {ollama}, {:?}", started.elapsed());
+        }
     }
 
     #[test]

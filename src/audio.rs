@@ -1309,28 +1309,55 @@ type LoopbackStream = cpal::Stream;
 struct MeetingSource<S> {
     stream: Option<S>,
     label: String,
+    opened: Instant,
+    /// Open, but no audio has come from it.
+    silent: bool,
+    /// The new Windows default that could not be opened, so the old device is still recorded.
+    refused: Option<String>,
 }
 
 impl<S> MeetingSource<S> {
+    fn new(stream: S, label: String) -> Self {
+        Self { stream: Some(stream), label, opened: Instant::now(), silent: false, refused: None }
+    }
+
+    /// Whether nothing has been heard for longer than `limit`, as when a device stops without an error.
+    fn went_quiet(&mut self, last_audio: Option<Instant>, limit: Duration) -> bool {
+        // One that stayed silent may only be slow to start, so opening it again waits longer.
+        let limit = if self.silent { limit * 3 } else { limit };
+        let heard = last_audio.is_some_and(|at| at >= self.opened);
+        let quiet = last_audio.map_or(self.opened, |at| at.max(self.opened)).elapsed() > limit;
+        if heard {
+            self.silent = false;
+        } else if quiet {
+            self.silent = true;
+        }
+        quiet
+    }
+
     /// Keep recording when a device changes or disappears. `wanted` is the current Windows default,
-    /// or `None` when the user picked the device. Returns whether there is something new to say.
+    /// or `None` when the user picked the device.
     fn follow(
         &mut self,
         lost: bool,
         wanted: Option<&str>,
         open: impl FnOnce() -> Result<(S, String), String>,
-    ) -> bool {
-        if self.stream.is_some() && !lost && wanted.is_none_or(|name| name == self.label) {
-            return false;
+    ) {
+        let moved = wanted.filter(|name| *name != self.label);
+        if self.stream.is_some() && !lost && moved.is_none() {
+            self.refused = None;
+            return;
         }
         match open() {
             Ok((stream, label)) => {
                 self.stream = Some(stream);
                 self.label = label;
-                true
+                self.opened = Instant::now();
+                self.refused = None;
             }
+            Err(_) if lost => self.stream = None,
             // A device that still works is better than none.
-            Err(_) => lost && self.stream.take().is_some(),
+            Err(_) => self.refused = moved.map(ToOwned::to_owned),
         }
     }
 }
@@ -1339,14 +1366,17 @@ struct ActiveMeeting {
     /// The microphone picked in Settings. Empty means the Windows default.
     mic_name: String,
     mic: MeetingSource<cpal::Stream>,
-    mic_opened: Instant,
     loopback: Option<MeetingSource<LoopbackStream>>,
+    /// What the user was last told about the devices.
+    told: MeetingDeviceNotice,
 }
 
 /// How often a running meeting checks that it still records the right devices.
 const MEETING_DEVICE_CHECK: Duration = Duration::from_secs(2);
 /// A working microphone sends audio all the time, even when the room is silent.
 const MEETING_MIC_LOST_AFTER: Duration = Duration::from_secs(4);
+/// A speaker sends nothing while nobody talks, so a quiet one is only opened again, to be sure.
+const MEETING_SPEAKER_REOPEN_AFTER: Duration = Duration::from_secs(30);
 
 fn follow_meeting_devices(
     active: &mut ActiveMeeting,
@@ -1355,51 +1385,72 @@ fn follow_meeting_devices(
     mic_muted: &Arc<AtomicBool>,
 ) -> Option<MeetingDeviceNotice> {
     let host = cpal::default_host();
-    let last_mic = mix.lock().unwrap().last_mic_push.map_or(active.mic_opened, |t| t.max(active.mic_opened));
-    let mic_lost = levels.take_lost(false) || last_mic.elapsed() > MEETING_MIC_LOST_AFTER;
+    let (last_mic, last_speaker) = {
+        let mix = mix.lock().unwrap();
+        (mix.last_mic_push, mix.last_loop_push)
+    };
+    let mic_quiet = active.mic.went_quiet(last_mic, MEETING_MIC_LOST_AFTER);
     let default_mic = active
         .mic_name
         .is_empty()
         .then(|| host.default_input_device().and_then(|d| d.name().ok()))
         .flatten();
-    let mut changed = active.mic.follow(mic_lost, default_mic.as_deref(), || {
+    active.mic.follow(levels.take_lost(false) || mic_quiet, default_mic.as_deref(), || {
         open_meeting_mic(&host, &active.mic_name, mix.clone(), levels.clone(), mic_muted.clone())
     });
-    if changed {
-        active.mic_opened = Instant::now();
-    }
-    if let Some(loopback) = &mut active.loopback {
-        let lost = levels.take_lost(true);
+    if let Some(speaker) = &mut active.loopback {
         let default_speaker = host.default_output_device().and_then(|d| d.name().ok());
         // The Mac recorder listens to every output, so only Windows follows the default speaker.
+        let unsure = cfg!(windows)
+            && (default_speaker.is_none() || speaker.went_quiet(last_speaker, MEETING_SPEAKER_REOPEN_AFTER));
         let wanted = default_speaker.as_deref().filter(|_| cfg!(windows));
-        changed |= loopback
-            .follow(lost, wanted, || open_loopback_stream(&host, mix.clone(), levels.clone()));
+        speaker.follow(levels.take_lost(true) || unsure, wanted, || {
+            open_loopback_stream(&host, mix.clone(), levels.clone())
+        });
     }
-    if !changed {
-        return None;
-    }
-    let mic_down = active.mic.stream.is_none();
-    let speaker_down = active.loopback.as_ref().is_some_and(|l| l.stream.is_none());
-    Some(MeetingDeviceNotice {
-        lost: mic_down || speaker_down,
-        text: match (mic_down, speaker_down) {
-            (true, true) => "Not recording: the microphone and speaker are disconnected. Reconnect one to continue.".into(),
-            (true, false) => "Microphone disconnected, so your voice is not being recorded. Reconnect it to continue.".into(),
-            (false, true) => "Speaker disconnected, so other people are not being recorded. Reconnect it to continue.".into(),
-            (false, false) => meeting_status_text(
-                &active.mic.label,
-                active.loopback.as_ref().map(|l| l.label.as_str()),
-            ),
-        },
+    let now = meeting_device_state(&active.mic, active.loopback.as_ref());
+    (now != active.told).then(|| {
+        active.told = now.clone();
+        now
     })
+}
+
+fn meeting_device_state<M, L>(mic: &MeetingSource<M>, speaker: Option<&MeetingSource<L>>) -> MeetingDeviceNotice {
+    let mic_down = mic.stream.is_none();
+    let speaker_down = speaker.is_some_and(|s| s.stream.is_none());
+    let mut problems: Vec<String> = Vec::new();
+    if mic_down && speaker_down {
+        problems.push("Not recording: the microphone and speaker are disconnected. Reconnect one to continue.".into());
+    } else {
+        if mic_down {
+            problems.push("Microphone disconnected, so your voice is not being recorded. Reconnect it to continue.".into());
+        } else if mic.silent {
+            problems.push("Your microphone is sending no sound, so your voice is not being recorded. Check that it is switched on.".into());
+        } else if let Some(new) = &mic.refused {
+            problems.push(format!("Could not switch to the microphone {new}. Still recording {}.", mic.label));
+        }
+        if speaker_down {
+            problems.push("Speaker disconnected, so other people are not being recorded. Reconnect it to continue.".into());
+        } else if let Some((s, new)) = speaker.and_then(|s| Some((s, s.refused.as_ref()?))) {
+            problems.push(format!(
+                "Could not switch to the speaker {new}, so other people may not be recorded. Still recording {}.",
+                s.label,
+            ));
+        }
+    }
+    if problems.is_empty() {
+        let text = meeting_status_text(&mic.label, speaker.map(|s| s.label.as_str()));
+        MeetingDeviceNotice { text, lost: false }
+    } else {
+        MeetingDeviceNotice { text: problems.join(" "), lost: true }
+    }
 }
 
 /// Something about the recorded devices changed while a meeting was running.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeetingDeviceNotice {
     pub text: String,
-    /// A device is gone and could not be replaced.
+    /// Someone may not be recorded until the user does something.
     pub lost: bool,
 }
 
@@ -1514,9 +1565,21 @@ impl MeetingRecorder {
 
     /// Stop both capture streams and return any remaining undrained synchronized tracks.
     pub fn stop_tracks(&self) -> MeetingTracksChunk {
+        self.stop_tracks_within(Duration::from_secs(5))
+    }
+
+    fn stop_tracks_within(&self, limit: Duration) -> MeetingTracksChunk {
         let (t, r) = mpsc::channel();
         let _ = self.tx.send(MeetingCmd::Stop(t));
-        r.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
+        r.recv_timeout(limit).unwrap_or_else(|_| {
+            // The recorder is still busy opening a device. The audio is here, so take it.
+            let tail = self.mix.lock().unwrap().finish_tracks();
+            if tail.mic.is_empty() && tail.system.is_empty() {
+                // Unless the recorder took it a moment ago.
+                return r.recv_timeout(Duration::from_millis(200)).unwrap_or(tail);
+            }
+            tail
+        })
     }
 
     /// Stop both capture streams and discard any buffered audio.
@@ -1679,18 +1742,10 @@ fn open_meeting_streams(
         loopback_label: loopback_label.clone(),
         loopback_warning,
     };
-    Ok((
-        ActiveMeeting {
-            mic_name: mic_name.to_owned(),
-            mic: MeetingSource { stream: Some(mic_stream), label: mic_label },
-            mic_opened: Instant::now(),
-            loopback: loopback_stream.map(|stream| MeetingSource {
-                stream: Some(stream),
-                label: loopback_label.unwrap_or_default(),
-            }),
-        },
-        info,
-    ))
+    let mic = MeetingSource::new(mic_stream, mic_label);
+    let loopback = loopback_stream.map(|stream| MeetingSource::new(stream, loopback_label.unwrap_or_default()));
+    let told = meeting_device_state(&mic, loopback.as_ref());
+    Ok((ActiveMeeting { mic_name: mic_name.to_owned(), mic, loopback, told }, info))
 }
 
 #[cfg(windows)]
@@ -3265,25 +3320,72 @@ mod tests {
 
     #[test]
     fn a_meeting_moves_to_the_new_device_and_keeps_trying_a_lost_one() {
-        let mut source = MeetingSource { stream: Some(1), label: "Speakers".into() };
+        let mic = MeetingSource::new(0, "Mic".into());
+        let mut speaker = MeetingSource::new(1, "Speakers".into());
+        let state = |speaker: &MeetingSource<i32>| meeting_device_state(&mic, Some(speaker));
         // Nothing changed: the device is not opened again.
-        assert!(!source.follow(false, Some("Speakers"), || panic!("reopened a working device")));
-        assert!(!source.follow(false, None, || panic!("reopened a working device")));
+        speaker.follow(false, Some("Speakers"), || panic!("reopened a working device"));
+        speaker.follow(false, None, || panic!("reopened a working device"));
+        let fine = state(&speaker);
+        assert!(!fine.lost);
 
         // Headphones become the Windows default halfway through the call.
-        assert!(source.follow(false, Some("Headphones"), || Ok((2, "Headphones".into()))));
-        assert_eq!((source.stream, source.label.as_str()), (Some(2), "Headphones"));
+        speaker.follow(false, Some("Headphones"), || Ok((2, "Headphones".into())));
+        assert_eq!((speaker.stream, speaker.label.as_str()), (Some(2), "Headphones"));
+        assert_ne!(state(&speaker), fine);
 
-        // A new default that cannot be opened never costs the one that still works.
-        assert!(!source.follow(false, Some("Broken"), || Err("no".into())));
-        assert_eq!((source.stream, source.label.as_str()), (Some(2), "Headphones"));
+        // A new default that cannot be opened never costs the one that still works, but the user must know.
+        speaker.follow(false, Some("Broken"), || Err("no".into()));
+        assert_eq!((speaker.stream, speaker.label.as_str()), (Some(2), "Headphones"));
+        assert!(state(&speaker).lost && state(&speaker).text.contains("Broken"), "{:?}", state(&speaker));
+        speaker.follow(false, Some("Headphones"), || panic!("reopened a working device"));
+        assert!(!state(&speaker).lost);
 
-        // Unplugged: said once, then tried again until it is back.
-        assert!(source.follow(true, Some("Headphones"), || Err("gone".into())));
-        assert_eq!(source.stream, None);
-        assert!(!source.follow(false, None, || Err("gone".into())));
-        assert!(source.follow(false, None, || Ok((3, "Headphones".into()))));
-        assert_eq!(source.stream, Some(3));
+        // Unplugged: tried again until it is back.
+        speaker.follow(true, Some("Headphones"), || Err("gone".into()));
+        assert_eq!(speaker.stream, None);
+        speaker.follow(false, None, || Err("gone".into()));
+        assert!(state(&speaker).lost);
+        speaker.follow(false, None, || Ok((3, "Headphones".into())));
+        assert_eq!(speaker.stream, Some(3));
+        assert!(!state(&speaker).lost);
+    }
+
+    #[test]
+    fn a_microphone_that_sends_nothing_is_reported_until_it_does() {
+        let limit = Duration::from_millis(40);
+        let mut mic = MeetingSource::new(1, "Mic".into());
+        let told = |mic: &MeetingSource<i32>| meeting_device_state(mic, None::<&MeetingSource<i32>>);
+        let fine = told(&mic);
+        assert!(!mic.went_quiet(None, limit), "a microphone needs a moment to start");
+        std::thread::sleep(limit * 2);
+
+        // Opening it again changes nothing, so the user keeps seeing the problem.
+        for stream in 2..4 {
+            assert!(mic.went_quiet(None, limit));
+            mic.follow(true, None, || Ok((stream, "Mic".into())));
+            assert!(!mic.went_quiet(None, limit));
+            assert!(told(&mic).lost && told(&mic).text.contains("no sound"), "{:?}", told(&mic));
+            std::thread::sleep(limit * 4);
+        }
+        assert!(!mic.went_quiet(Some(Instant::now()), limit));
+        assert_eq!(told(&mic), fine);
+
+        // One that worked and then stopped is opened again before anyone is alarmed.
+        let last_audio = Some(Instant::now());
+        std::thread::sleep(limit * 2);
+        assert!(mic.went_quiet(last_audio, limit));
+        mic.follow(true, None, || Ok((9, "Mic".into())));
+        assert_eq!(told(&mic), fine);
+    }
+
+    #[test]
+    fn stopping_keeps_the_last_words_when_the_recorder_is_busy_with_a_device() {
+        let (tx, _busy) = mpsc::channel();
+        let mix = Arc::new(Mutex::new(MeetingMixBuffer::new(MEETING_MAX_SAMPLES_16K)));
+        mix.lock().unwrap().push_mic(&[0.25; 8_000]);
+        let rec = MeetingRecorder { tx, mix, notice: Arc::default() };
+        assert_eq!(rec.stop_tracks_within(Duration::from_millis(20)).mic, vec![0.25; 8_000]);
     }
 
     #[test]

@@ -359,7 +359,10 @@ pub struct MeetingSnapshot {
 #[derive(Default)]
 pub struct MeetingState {
     pub active: bool,
+    /// The meeting has ended and is still being finished: transcribed, then summarized.
     pub transcribing: bool,
+    /// Only the summary is left, so the speech model is free again.
+    summarizing: bool,
     pub started: Option<Instant>,
     pub elapsed_secs: u64,
     pub loopback_active: bool,
@@ -979,8 +982,16 @@ impl Core {
         m.active || m.transcribing
     }
 
+    /// A finished meeting still needs the speech model. Its summary does not.
     pub fn meeting_transcribing(&self) -> bool {
-        self.meeting.lock().unwrap().transcribing
+        let m = self.meeting.lock().unwrap();
+        m.transcribing && !m.summarizing
+    }
+
+    /// A meeting is being recorded or transcribed right now.
+    fn meeting_needs_audio(&self) -> bool {
+        let m = self.meeting.lock().unwrap();
+        m.active || (m.transcribing && !m.summarizing)
     }
 
     pub fn meeting_recording_only(&self) -> bool {
@@ -4235,6 +4246,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
         if m.gen != my_gen {
             return;
         }
+        m.summarizing = true;
         m.status = "Summarizing meeting…".into();
     }
     core.repaint();
@@ -4660,9 +4672,9 @@ fn handle_dictation_start(
             let app_name = target.and_then(Target::app_name);
             let (preclean_tone, preclean_vocab, preclean_exclusions, preclean_dict_entries, run_preclean_chunks) =
                 if !core.preview {
-                    let (dict_store, _) = {
+                    let dict_store = {
                         let _io = core.dictionary_io.lock().unwrap();
-                        crate::dictionary::load()
+                        crate::dictionary::load_read_only()
                     };
                     let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
                     let exclusions = case_sensitive_vocab_exclusions(&dict_store.entries);
@@ -4742,7 +4754,7 @@ fn handle_dictation_start(
             core.set_phase(Phase::Recording);
             core.set_status(format!("Listening on {label}."));
             core.cue(Cue::Start);
-            if s.auto_pause_media && !core.meeting_active() {
+            if s.auto_pause_media && !core.meeting_needs_audio() {
                 core.media_duck.pause(gen);
             }
             if !core.preview {
@@ -5027,7 +5039,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         core.set_phase(Phase::Recording);
                         core.set_status(start_status);
                         core.cue(Cue::Start);
-                        if s.auto_pause_media && !core.meeting_active() {
+                        if s.auto_pause_media && !core.meeting_needs_audio() {
                             core.media_duck.pause(gen);
                         }
                         if !core.preview {
@@ -5240,7 +5252,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.cue(Cue::Error);
                     continue;
                 }
-                if core.meeting_active() {
+                if core.meeting_needs_audio() {
                     core.set_status("Stop the active meeting recording before using Screen Assistant.");
                     core.set_outcome("Meeting recording active", 2.5);
                     core.cue(Cue::Error);
@@ -5339,7 +5351,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 match recorder.start_with_options(&s.microphone, s.quiet_mode) {
                     Ok(label) => {
                         if core.file_import_active()
-                            || core.meeting_active()
+                            || core.meeting_needs_audio()
                             || core.benchmark_active.load(Ordering::Acquire)
                             || core.engine_loading()
                         {
@@ -6097,6 +6109,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let elapsed_wall = m.started.map_or(0, |t| t.elapsed().as_secs());
                         m.active = false;
                         m.transcribing = true;
+                        m.summarizing = false;
                         m.elapsed_secs = elapsed_wall;
                         m.status = "Transcribing remaining audio…".into();
                         m.saving_recording = true;
@@ -6250,6 +6263,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             m.gen = m.gen.wrapping_add(1);
                             let my_gen = m.gen;
                             m.transcribing = true;
+                            m.summarizing = true;
                             m.work_cancel = Some(work_cancel.clone());
                             m.status = "Re-summarizing meeting…".into();
                             Ok((my_gen, transcript, incomplete, orig_ts, template_id, my_notes, work_cancel))
@@ -15836,6 +15850,40 @@ mod tests {
                 assert_eq!(snap.notes.unwrap()[0].my_notes, "Typed decision");
             }
         }
+    }
+
+    #[test]
+    fn the_user_can_dictate_while_a_finished_meeting_is_summarized() {
+        let core = recording_test_core();
+        let mut summarized = false;
+        finalize_meeting_tracks_with(
+            &core, 2, 42, "2026-12-20".into(), None, String::new(), false, 30,
+            MeetingDrainOutput::default(),
+            &[0.1; 16_000], &[],
+            |_, _, _, _| {
+                assert!(core.meeting_transcribing(), "the speech model is still needed for the meeting");
+                MeetingChunkResult { parts: vec!["We agreed on Friday.".into()], ..Default::default() }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            || None,
+            || {},
+            |_| {
+                summarized = true;
+                assert!(!core.meeting_transcribing(), "dictation was refused for the whole summary");
+                assert!(core.meeting_active(), "a second meeting must still wait");
+                Ok(("T".into(), "S".into(), Vec::new()))
+            },
+            false,
+        );
+        assert!(summarized && !core.meeting_active());
+    }
+
+    #[test]
+    fn dictating_never_moves_a_damaged_dictionary_aside() {
+        // Only the app itself may set the file aside, because only it can say so and save the words again.
+        let loads = concat!("dictionary::", "load()");
+        assert!(!include_str!("engine.rs").contains(loads), "use load_read_only");
     }
 
     #[test]

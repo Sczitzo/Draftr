@@ -528,7 +528,7 @@ impl MeetingSkills {
                     |prompt| {
                         let canceled = SkillStop::GiveUp("Canceled.".into());
                         cleanup::run_between_dictations(&cancel, &*dictating, canceled, |stop| {
-                            let ai = match cleanup::resolve_local_endpoint_for_settings(&settings, None) {
+                            let ai = match cleanup::resolve_local_endpoint_unless_cancelled(&settings, None, Some(stop)) {
                                 cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => {
                                     return Err(SkillStop::GiveUp(no_local_ai_message(&reason)));
                                 }
