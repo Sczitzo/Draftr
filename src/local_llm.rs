@@ -1831,7 +1831,14 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .creation_flags(0x0800_0000);
-        let child = cmd.spawn().expect("spawn cmd");
+        let mut child = cmd.spawn().expect("spawn cmd");
+        // How long Windows needs to run `cmd` says nothing about the wait that is measured here.
+        for _ in 0..1000 {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let started = Instant::now();
         let cancel = AtomicBool::new(false);

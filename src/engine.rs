@@ -19386,7 +19386,7 @@ mod tests {
             None,
             |input, _style_block, _vocab| {
                 let input_owned = input.to_owned();
-                run_bounded_cleanup(Duration::from_millis(400), cancel_for_work, move |c| {
+                run_bounded_cleanup(Duration::from_millis(400), cancel_for_work, move |_cancel| {
                     cleanup::run_resolved_local_chat(
                         &ep,
                         "System",
@@ -19395,7 +19395,8 @@ mod tests {
                         256,
                         None,
                         false,
-                        Some(&c),
+                        // Without the cancel flag it does not hang up, so the late answer does arrive.
+                        None,
                         None,
                     )
                 })
