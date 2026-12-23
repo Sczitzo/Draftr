@@ -7880,6 +7880,7 @@ pub(crate) fn render_appearance(
 ) {
     let style_sc = ui.scope(|ui| super::style_picker::render(ui, p, view.settings, actions));
     maybe_highlight_search_target(ui, p, state, "appearance.style", style_sc.response.rect);
+    view.tour_registry.track("settings.look", &style_sc.response);
     ui.add_space(12.0);
 
     // Color scheme card (Curated 8 Tactile 3D Studio Themes: 4 Dark + 4 Light)

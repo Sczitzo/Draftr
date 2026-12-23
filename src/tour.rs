@@ -405,23 +405,32 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
-const RELEASE_1_27_4_TOUR_STEPS: &[TourStep] = &[
+const RELEASE_1_28_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
-        id: "v1274-sends-last",
+        id: "v1280-styles",
+        target_id: "settings.look",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "Pick a style",
+        body: "Command deck and The Line look, move and sound different. Original is one click away.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1280-meetings",
+        target_id: "meetings.record",
+        page: Page::Meetings,
+        settings_section: None,
+        title: "Record a long call without babysitting it",
+        body: "You can switch headphones or speakers while you record. Summaries and action items read the whole transcript, and dictation works while they are written.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1280-sends-last",
         target_id: "settings.assistant_engine",
         page: Page::Settings,
         settings_section: Some(SettingsSection::General),
         title: "Choose who answers Ask Screen",
         body: "Gemini Live gets the picture and your voice only after you finish asking. Press Esc before then and nothing is sent. The local model keeps pictures on this PC.",
-        sample_action: None,
-    },
-    TourStep {
-        id: "v1274-close-bar",
-        target_id: "settings.reply_delay",
-        page: Page::Settings,
-        settings_section: Some(SettingsSection::General),
-        title: "Close the floating bar, keep the answer",
-        body: "This timer closes only the floating bar. The answer stays in Draftr until you dismiss it, and an answer that stopped early says it is incomplete.",
         sample_action: None,
     },
 ];
@@ -845,7 +854,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
-        "1.27.4" => Some(RELEASE_1_27_4_TOUR_STEPS),
+        "1.28.0" => Some(RELEASE_1_28_0_TOUR_STEPS),
         "1.27.3" => Some(RELEASE_1_27_3_TOUR_STEPS),
         "1.27.2" => Some(RELEASE_1_27_2_TOUR_STEPS),
         "1.27.1" => Some(RELEASE_1_27_1_TOUR_STEPS),

@@ -35,7 +35,8 @@ pub enum HighlightVisual {
     UnifiedTasksDueAndUndo,
     InsightsAndPrivateAskScreen,
     AskScreenSendsLast,
-    AskScreenCutOff,
+    ThreeStyles,
+    WholeMeeting,
 }
 
 #[allow(dead_code)]
@@ -83,17 +84,21 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
     ReleaseEntry {
-        version: "1.27.4",
+        version: "1.28.0",
         date: "December 2026",
-        summary: "Ask Screen sends only when you finish, keeps other windows out of the picture, and says when an answer was cut off.",
+        summary: "Two new styles you can switch on, meeting notes that read the whole call, and Ask Screen that sends only when you finish.",
         highlights: &[
             ReleaseHighlight {
-                title: "Ask Screen sends only when you finish",
-                detail: "Gemini Live now gets the picture and your voice only after you finish asking. Press Esc before then and nothing is sent. If you switch AI services while asking, or another window would end up in the picture, Draftr stops and tells you why.",
+                title: "Two new styles: Command deck and The Line",
+                detail: "Each one has its own floating bar, sounds, day and night colors, and a Home that shows your week at a glance. Every feature works in all three styles. Original is still the default, and you can switch back at any time in App Preferences → Look & Mode → Style.",
             },
             ReleaseHighlight {
-                title: "Cut-off answers say so",
-                detail: "An answer that stops early is marked incomplete, and answers you dismiss stay closed. Hide reply after is now called Close floating bar after, because the answer stays in Draftr until you dismiss it.",
+                title: "Meeting notes read the whole call",
+                detail: "Summaries, action items and follow-ups now use the full transcript of a long meeting. Recording follows you when you switch headphones or speakers and warns you if the sound stops, and you can keep dictating while a summary is written.",
+            },
+            ReleaseHighlight {
+                title: "Ask Screen sends only when you finish",
+                detail: "Gemini Live gets the picture and your voice only after you finish asking. Press Esc before then and nothing is sent. Draftr stops if another window would end up in the picture, and an answer that was cut off now says so.",
             },
         ],
     },
@@ -980,22 +985,27 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.27.4" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
-        ("1.27.4", 0) => HighlightSpotlight {
+        ("1.28.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::ThreeStyles,
+            cta_label: "Choose a style",
+            target: HighlightTarget::Feature("settings.look"),
+        },
+        ("1.28.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::WholeMeeting,
+            cta_label: "Open Meetings",
+            target: HighlightTarget::Feature("meetings.record"),
+        },
+        ("1.28.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::AskScreenSendsLast,
             cta_label: "Show assistant engine",
             target: HighlightTarget::Feature("settings.assistant_engine"),
-        },
-        ("1.27.4", 1) => HighlightSpotlight {
-            visual: HighlightVisual::AskScreenCutOff,
-            cta_label: "Show the timer",
-            target: HighlightTarget::Feature("settings.reply_delay"),
         },
         ("1.27.3", 0) => HighlightSpotlight {
             visual: HighlightVisual::AppUpdates,

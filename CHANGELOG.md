@@ -6,9 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [1.27.4] - 2026-12-23
+## [1.28.0] - 2026-12-23
 
 ### Windows
+
+**Styles**
+
+- Add two new styles, **Command deck** and **The Line**, in **App Preferences → Look & Mode → Style**. **Original** stays the default and is unchanged. Each new style has its own character, floating bar, recorded sounds, and day and night colors, and every feature works in all three.
+- In the two new styles, **Home** shows your week, your last words, and quick switches, including one that turns sounds on or off.
+
+**Ask Screen**
 
 - Ask Screen with Gemini Live sends the picture and your voice only after you finish asking. Pressing **Esc** before then sends nothing. Longer questions can take longer to answer, because everything is sent at the end, so they also get more time before Draftr gives up.
 - If you change the AI service, its model, or cloud permission while asking, nothing is sent and Draftr says why.
@@ -17,6 +24,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Answers that stop early are marked incomplete on the card, the Lantern, Copy, and Prompt Lab. Dismissed or canceled answers no longer come back.
 - Opening Settings while Ask Screen is listening or thinking no longer loses the answer.
 - **Hide reply after** is now **Close floating bar after**. The timer closes only the floating bar, and the answer stays in Draftr until you dismiss it. The AI service now appears above it.
+
+**Meetings**
+
+- Summaries, action items, follow-up emails and the other meeting skills read the whole transcript. Before, the skills saw only about the first 8 minutes of a call. A long meeting is read in parts, with progress shown.
+- A recording continues when you change headphones, speakers or microphone during a call, and Draftr tells you when something can no longer be recorded.
+- Dictation, Command Mode and Ask Screen work while the summary of a finished meeting is being written.
+- Google Meet tabs titled "Meet - …" are recognized as calls.
+- Audio imports keep the part that could be read from damaged or unfinished recordings, marked as partial.
+
+**Dictation and text**
+
+- Spoken numbers, prices, ranges and times are no longer added together or changed by mistake, and sentences such as "I'll delete that" no longer erase what you said.
+- Saved names keep their spelling when they own something ("Draftr's"), and **Formal** style keeps questions in order.
+- Shortcuts sent by key remappers and macro tools record again.
+
+**AI services**
+
+- OpenAI switched off `gpt-5` and `gpt-5-mini` on 2026-12-11. Draftr now uses `gpt-6.1-terra` and replaces those two in saved settings. You can also pick GPT-6 Luna or GPT-6.2 Sol.
+- Canceling a local AI request stops it right away, and messages about a slow or missing AI name the real cause.
+- Claude scoring works with the newer Claude models, and a new API key is used right away instead of after a restart.
+- Connections to Claude, OpenAI, Gemini, ElevenLabs and feedback now prefer a key exchange designed to resist future quantum computers (`X25519MLKEM768`) and use the classic one with services that don't support it. If your network blocks these connections, set `DRAFTR_CLASSIC_ENCRYPTION=1`. Updates and model downloads are unchanged.
+
+**Saved work and the app window**
+
+- A damaged or briefly locked dictionary, style, favorites or recipe file no longer leads to your saved entries being replaced by an empty list. Draftr sets a damaged file aside and tells you.
+- Prompt Lab keeps drafts that could not be saved, and Undo keeps working in the Dictionary after a save fails.
+- Read-aloud plays to the end without clicks between parts.
+- Closing Draftr to the tray while it is maximized keeps it hidden.
+- Folder names with accents no longer crash path checks, and more GitLab keys are hidden in problem reports.
 
 ## [1.27.3] - 2026-12-22
 

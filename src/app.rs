@@ -13557,6 +13557,7 @@ impl DraftrApp {
         visual: crate::release_notes::HighlightVisual,
         anim_t: f32,
         version: &str,
+        settings: &Settings,
     ) {
         use crate::release_notes::HighlightVisual;
         use eframe::egui::{pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Rect, Stroke, StrokeKind};
@@ -14544,21 +14545,34 @@ impl DraftrApp {
                     painter.text(chip_r.center(), Align2::CENTER_CENTER, chip, FontId::new(11.0, semibold.clone()), fg);
                 }
             }
-            HighlightVisual::AskScreenCutOff => {
-                let card = Rect::from_center_size(inner.center(), vec2(inner.width().min(330.0), inner.height().min(104.0)));
+            HighlightVisual::ThreeStyles => ui::style_picker::three_up(&painter, p, inner, settings),
+            HighlightVisual::WholeMeeting => {
+                // A long call read in parts, first to last, while recording survives a new headset.
+                let card = Rect::from_center_size(inner.center(), vec2(inner.width().min(390.0), inner.height()));
                 painter.rect_filled(card, CornerRadius::same(8), p.surface);
                 painter.rect_stroke(card, CornerRadius::same(8), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
-                painter.text(pos2(card.left() + 14.0, card.top() + 17.0), Align2::LEFT_CENTER, "Answer", FontId::new(12.0, semibold.clone()), p.fg);
+                let left = card.left() + 14.0;
                 let full = card.width() - 28.0;
-                for (i, share) in [1.0_f32, 0.46].into_iter().enumerate() {
-                    let bar = Rect::from_min_size(pos2(card.left() + 14.0, card.top() + 32.0 + i as f32 * 14.0), vec2(full * share, 7.0));
-                    painter.rect_filled(bar, CornerRadius::same(3), p.surface2);
+                painter.text(pos2(left, card.top() + 17.0), Align2::LEFT_CENTER, "90-minute call", FontId::new(12.0, semibold.clone()), p.fg);
+                painter.text(pos2(card.right() - 14.0, card.top() + 17.0), Align2::RIGHT_CENTER, "Whole transcript", FontId::proportional(11.0), p.muted);
+                const PARTS: usize = 6;
+                let gap = 4.0;
+                let part_w = (full - gap * (PARTS as f32 - 1.0)) / PARTS as f32;
+                let read = ((anim_t * 1.35).min(1.0) * PARTS as f32).ceil() as usize;
+                for i in 0..PARTS {
+                    let r = Rect::from_min_size(pos2(left + i as f32 * (part_w + gap), card.top() + 34.0), vec2(part_w, 26.0));
+                    let done = i < read;
+                    painter.rect_filled(r, CornerRadius::same(5), if done { p.accent } else { p.surface2 });
+                    if done {
+                        let tick = Rect::from_center_size(r.center(), vec2(13.0, 13.0));
+                        ui::widgets::draw_icon(&painter, tick, ui::widgets::Icon::Check, p.accent_fg);
+                    }
                 }
-                let (fg, fill, stroke) = ui::widgets::badge_colors(p, Some(p.amber), false);
-                let note = Rect::from_min_size(pos2(card.left() + 14.0, card.bottom() - 34.0), vec2(full, 22.0));
+                let (fg, fill, stroke) = ui::widgets::badge_colors(p, Some(p.green), false);
+                let note = Rect::from_min_size(pos2(left, card.bottom() - 36.0), vec2(full, 24.0));
                 painter.rect_filled(note, CornerRadius::same(6), fill);
                 painter.rect_stroke(note, CornerRadius::same(6), stroke, StrokeKind::Inside);
-                painter.text(note.center(), Align2::CENTER_CENTER, "Stopped early. This answer is incomplete.", FontId::new(11.0, semibold), fg);
+                painter.text(note.center(), Align2::CENTER_CENTER, "New headphones connected. Still recording.", FontId::new(11.0, semibold), fg);
             }
             HighlightVisual::InsightsAndPrivateAskScreen => {
                 // Left: Paginated History (Day / App) card; Right: Active-window Ask Screen + Esc cancel
@@ -14754,7 +14768,7 @@ impl DraftrApp {
                                 ctx.request_repaint_after(Duration::from_millis(33));
                                 ((ctx.input(|i| i.time) as f32) % 3.2) / 3.2
                             } else {0.55};
-                            Self::paint_whats_new_visual(ui,canvas,p,visual,t,entry.version);
+                            Self::paint_whats_new_visual(ui,canvas,p,visual,t,entry.version,&self.settings);
                         }
                         ui.add_space(8.0);
                         ui.add(egui::Label::new(RichText::new(item.title).strong().size(19.0).color(p.fg)).wrap());
@@ -27217,6 +27231,7 @@ mod close_policy_tests {
                         "settings.calls" => "Call Auto-Detect",
                         "settings.updates" => "Check for updates",
                         "settings.update_library" => "Update library",
+                        "settings.look" => "Style",
                         "settings.theme_deck" => "Color scheme",
                         "settings.local_ai" => "AI model",
                         "scratchpad.dictate" => "+ New note",
@@ -27251,7 +27266,7 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
-            ["settings.assistant_engine", "settings.reply_delay"]);
+            ["settings.look", "meetings.record", "settings.assistant_engine"]);
         let v1273 = crate::tour::release_tour_steps("1.27.3").unwrap();
         assert_eq!(v1273.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.voice_recognition", "dictionary.add"]);
@@ -27457,7 +27472,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.reply_delay")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.assistant_engine")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -27683,10 +27698,13 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.assistant_engine");
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.look");
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.page, super::Page::Meetings);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "meetings.record");
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
         assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.reply_delay");
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.assistant_engine");
         let v1273 = app.tour_state.start_release_tour("1.27.3").unwrap();
         app.apply_tour_nav(v1273);
         assert_eq!(app.page, super::Page::Settings);

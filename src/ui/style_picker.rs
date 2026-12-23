@@ -123,6 +123,22 @@ fn card(
     }
 }
 
+/// The three styles side by side with their names, for the What's New card.
+pub(crate) fn three_up(painter: &Painter, p: &Palette, area: Rect, settings: &Settings) {
+    let gap = 10.0;
+    let n = Look::ALL.len() as f32;
+    let w = ((area.width() - gap * (n - 1.0)) / n).min(150.0);
+    let mut x = area.center().x - (w * n + gap * (n - 1.0)) / 2.0;
+    for look in Look::ALL {
+        let r = Rect::from_min_size(pos2(x, area.top()), vec2(w, area.height() - 22.0));
+        miniature(painter, r, settings, look);
+        painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, p.line), StrokeKind::Outside);
+        let name = FontId::new(12.0, FontFamily::Name("semibold".into()));
+        painter.text(pos2(r.center().x, area.bottom()), Align2::CENTER_BOTTOM, look.label(), name, p.fg);
+        x += w + gap;
+    }
+}
+
 /// A tiny window in the look's own colors.
 fn miniature(painter: &Painter, r: Rect, settings: &Settings, look: Look) {
     let night = match look {
