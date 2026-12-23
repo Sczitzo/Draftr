@@ -1122,12 +1122,25 @@ impl State {
     }
 
     fn retain(&mut self, text: &str, message: &str) {
-        let id = self.next_id();
-        self.retained.push(Retained {
-            id,
-            text: text.to_owned(),
-            message: message.to_owned(),
-        });
+        // One oversized item would fail `validate` on the next start and lock every draft.
+        let mut rest = text;
+        loop {
+            let mut end = rest.len().min(MAX_TEXT_BYTES);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            let (part, tail) = rest.split_at(end);
+            let id = self.next_id();
+            self.retained.push(Retained {
+                id,
+                text: part.to_owned(),
+                message: message.to_owned(),
+            });
+            rest = tail;
+            if rest.is_empty() {
+                break;
+            }
+        }
         if self.retained.len() > MAX_RETAINED_ITEMS {
             let excess = self.retained.len() - MAX_RETAINED_ITEMS;
             self.retained.drain(0..excess);
@@ -4409,6 +4422,26 @@ mod tests {
         w.cancel_local(req_both.id);
 
         clean_profile(&path);
+    }
+
+    #[test]
+    fn keeping_very_long_text_never_locks_the_whole_draft_store() {
+        let path = profile("retain-oversized");
+        let mut w = Workspace::load(&path);
+        let ctx = w.context();
+        assert!(w.save_edit(&[json!("My draft"), json!(ctx), json!(1)]));
+        let long = "é".repeat(MAX_TEXT_BYTES / 2 + 10);
+        assert!(w.retain(&long, "Too long for one draft."));
+
+        let mut reopened = Workspace::load(&path);
+        assert!(!reopened.is_read_only(), "one long kept text must not lock every draft");
+        assert_eq!(reopened.state.active.text(), "My draft");
+        let rows = reopened.call("get_retained", &[]).unwrap();
+        let mut parts: Vec<_> = rows.as_array().unwrap().clone();
+        parts.sort_by_key(|r| r["id"].as_u64());
+        let joined: String = parts.iter().filter_map(|r| r["text"].as_str()).collect();
+        assert!(joined == long, "every character must still be there");
+        let _ = fs::remove_dir_all(&path);
     }
 
     #[test]
