@@ -19693,11 +19693,20 @@ pub(crate) fn reconcile_startup_stores_at_with_mode(
     settings_read_only: bool,
 ) -> SetupChecklist {
     if !dictionary.migrated_vocab {
-        let was_migrated = dictionary.migrated_vocab;
-        let added = crate::dictionary::migrate_from_vocab_csv(dictionary, &settings.vocab);
-        if added > 0 || !was_migrated {
-            let _io = dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(_write_lock) = storage::DataWriteLock::acquire() {
+        let _io = dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+        let write_lock = storage::DataWriteLock::acquire();
+        // An unreadable file also loads as an empty, unmigrated dictionary. Read it
+        // again before saving, and never write over one that is still unreadable.
+        let mut can_save = write_lock.is_ok();
+        if dict_path.try_exists().unwrap_or(true) {
+            match crate::dictionary::load_from_strict(dict_path) {
+                Ok(on_disk) => *dictionary = on_disk,
+                Err(_) => can_save = false,
+            }
+        }
+        if !dictionary.migrated_vocab {
+            crate::dictionary::migrate_from_vocab_csv(dictionary, &settings.vocab);
+            if can_save {
                 let _ = crate::dictionary::save_to(dict_path, dictionary);
             }
         }
@@ -28716,6 +28725,38 @@ mod close_policy_tests {
 
         let _ = std::fs::remove_file(path.join("dictionary.json"));
         let _ = std::fs::remove_file(path.join("settings.json"));
+        remove_test_profile(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dictionary_locked_at_startup_is_never_replaced_by_an_empty_one() {
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let path = test_profile("startup-locked-dictionary");
+        let io_lock = std::sync::Mutex::new(());
+        let dict_path = path.join("dictionary.json");
+        let settings_path = path.join("settings.json");
+        let mut saved = DictionaryStore { migrated_vocab: true, ..Default::default() };
+        saved.add_entry("teh", "the", false, DictSource::Manual).unwrap();
+        crate::dictionary::save_to(&dict_path, &saved).unwrap();
+        let before = std::fs::read(&dict_path).unwrap();
+
+        // Another program (backup, antivirus) holds the file just while Draftr reads it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&dict_path).unwrap();
+        let (mut dictionary, warning) = crate::dictionary::load_from(&dict_path);
+        assert!(dictionary.entries.is_empty() && warning.is_some());
+        drop(held);
+
+        let mut settings = Settings { vocab: "Draftr".into(), ..Default::default() };
+        super::reconcile_startup_stores_at(&mut dictionary, &mut settings, &io_lock, &dict_path, &settings_path);
+        assert_eq!(std::fs::read(&dict_path).unwrap(), before, "the saved dictionary was overwritten");
+        assert_eq!(dictionary.entries.len(), 1, "the readable dictionary should be back in use");
+        assert_eq!(dictionary.entries[0].right, "the");
+        for name in ["dictionary.json", "settings.json"] {
+            let _ = std::fs::remove_file(path.join(name));
+        }
         remove_test_profile(&path);
     }
 

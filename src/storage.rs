@@ -2657,11 +2657,32 @@ fn load_favorites_from(path: &Path) -> (Vec<Favorite>, Option<String>) {
 }
 
 pub fn load_favorites_with_warning() -> (Vec<Favorite>, Option<String>) {
-    load_favorites_from(&data_dir().join("favorites.json"))
+    load_favorites_guarded(&data_dir().join("favorites.json"))
 }
 
 pub fn save_favorites(f: &[Favorite]) -> std::io::Result<()> {
-    save_favorites_to(&data_dir().join("favorites.json"), f)
+    save_favorites_guarded(&data_dir().join("favorites.json"), f)
+}
+
+// Set when favorites.json exists but could not be read, so the empty list shown
+// in its place is never saved over the real one.
+static FAVORITES_READ_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn load_favorites_guarded(path: &Path) -> (Vec<Favorite>, Option<String>) {
+    let (favorites, warning, read_only) =
+        load_json_with_quarantine_ex(path, "favorites", parse_favorites_json, Vec::new);
+    FAVORITES_READ_ONLY.store(read_only, Ordering::Release);
+    (favorites, warning)
+}
+
+fn save_favorites_guarded(path: &Path, f: &[Favorite]) -> std::io::Result<()> {
+    if FAVORITES_READ_ONLY.load(Ordering::Acquire) {
+        return Err(std::io::Error::other(
+            "your saved favorites could not be read when Draftr started, so they were left unchanged. Restart Draftr and try again",
+        ));
+    }
+    save_favorites_to(path, f)
 }
 
 fn save_favorites_to(path: &Path, f: &[Favorite]) -> std::io::Result<()> {
@@ -2920,6 +2941,37 @@ mod tests {
         assert_eq!(legacy_loaded.len(), 1);
         assert_eq!(legacy_loaded[0].name, "Standup");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn favorites_locked_at_startup_are_never_overwritten_by_an_empty_list() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("draftr-locked-fav-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("favorites.json");
+        let favorite = |name: &str| Favorite { name: name.into(), text: "Text".into(), ..Default::default() };
+        save_favorites_to(&file, &[favorite("Standup"), favorite("Review")]).unwrap();
+        let before = std::fs::read(&file).unwrap();
+
+        // Another program (backup, antivirus) holds the file while Draftr starts.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let (mut favorites, warning) = load_favorites_guarded(&file);
+        assert!(favorites.is_empty() && warning.is_some());
+        drop(held);
+
+        favorites.push(favorite("New"));
+        assert!(save_favorites_guarded(&file, &favorites).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        // A readable file lifts the guard.
+        let (mut favorites, warning) = load_favorites_guarded(&file);
+        assert!(favorites.len() == 2 && warning.is_none());
+        favorites.push(favorite("New"));
+        save_favorites_guarded(&file, &favorites).unwrap();
+        assert_eq!(load_favorites_from(&file).0.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

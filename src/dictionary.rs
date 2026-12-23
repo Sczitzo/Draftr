@@ -419,6 +419,9 @@ pub fn load_from_strict(path: &Path) -> Result<DictionaryStore, String> {
         }
         Err(e) => return Err(format!("Could not read dictionary: {e}")),
     };
+    if raw.trim().is_empty() {
+        return Ok(DictionaryStore::default());
+    }
     let mut store = serde_json::from_str::<DictionaryStore>(&raw)
         .map_err(|e| format!("Could not parse dictionary.json: {e}"))?;
     let max_existing = store
@@ -1339,6 +1342,10 @@ mod tests {
         let missing = load_from_strict(&path).expect("missing file should default");
         assert!(missing.entries.is_empty());
         assert_eq!(missing.next_id, 1);
+
+        // An empty file is a fresh dictionary, as it is for every other Draftr store.
+        std::fs::write(&path, "\n").unwrap();
+        assert!(load_from_strict(&path).expect("empty file should default").entries.is_empty());
 
         // Stale next_id is normalized in memory without touching disk.
         let raw_valid = serde_json::json!({
