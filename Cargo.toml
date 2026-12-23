@@ -38,7 +38,8 @@ base64 = "0.22"
 tray-icon = { version = "=0.27.0", default-features = false }
 raw-window-handle = "0.6"
 ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
+webpki-roots = "1"
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
 [build-dependencies]

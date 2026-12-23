@@ -1045,6 +1045,7 @@ pub(crate) fn submit_user_feedback_to_url(
 
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
+        .tls_config(crate::cloud_tls::config())
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(10))
         .timeout(Duration::from_secs(12));
@@ -1521,6 +1522,7 @@ pub(crate) fn submit_problem_report_to_url(
 
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
+        .tls_config(crate::cloud_tls::config())
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(10))
         .timeout(Duration::from_secs(12));

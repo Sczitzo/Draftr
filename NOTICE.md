@@ -14,6 +14,9 @@ Optional on-demand `transcribe.cpp` speech GGUF model catalog on Windows (downlo
 Third-party Rust TLS & WebSocket transport:
 - tungstenite v0.30.0 (https://github.com/snapview/tungstenite-rs, MIT OR Apache-2.0 License)
 - rustls v0.23.46 (https://github.com/rustls/rustls, Apache-2.0 OR ISC OR MIT License)
+- ring v0.17.14 (https://github.com/briansmith/ring, Apache-2.0 AND ISC License)
+- aws-lc-rs v1.20.0 and aws-lc-sys v0.48.0 (https://github.com/aws/aws-lc-rs, Apache-2.0, ISC, MIT and BSD-3-Clause Licenses), quantum-safe key exchange for cloud AI connections
+- webpki-roots v1.0.12 (https://github.com/rustls/webpki-roots, CDLA-Permissive-2.0 License), Mozilla's list of trusted certificate authorities
 
 Windows tray icon:
 - tray-icon v0.27.0 (https://github.com/tauri-apps/tray-icon/tree/tray-icon-v0.27.0, MIT OR Apache-2.0 License)

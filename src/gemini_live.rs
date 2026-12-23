@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::io::{ErrorKind, Read as _};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{ClientRequestBuilder, Message, WebSocket};
@@ -90,14 +90,6 @@ fn push_capped_str(buf: &mut String, delta: &str, max_bytes: usize) {
     if end > 0 {
         buf.push_str(&delta[..end]);
     }
-}
-
-static RUSTLS_INIT: Once = Once::new();
-
-fn ensure_rustls_provider() {
-    RUSTLS_INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
 }
 
 /// Validate a custom Gemini Live model ID (empty string means use `DEFAULT_GEMINI_LIVE_MODEL`).
@@ -304,6 +296,7 @@ fn voices_http_agent() -> &'static ureq::Agent {
             .timeout_read(Duration::from_secs(10))
             .timeout(Duration::from_secs(15))
             .try_proxy_from_env(true)
+            .tls_config(crate::cloud_tls::config())
             .build()
     })
 }
@@ -1078,7 +1071,6 @@ fn connect_and_setup(
     system_instruction: &str,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
-    ensure_rustls_provider();
     let uri: tungstenite::http::Uri = ws_url
         .parse()
         .map_err(|_| "Invalid Gemini Live endpoint URL.".to_owned())?;
@@ -1121,7 +1113,8 @@ fn connect_and_setup(
 
     let req = ClientRequestBuilder::new(uri).with_header("x-goog-api-key", api_key);
     let handshake = if is_wss {
-        tungstenite::client_tls_with_config(req, tcp, None, None)
+        let tls = tungstenite::Connector::Rustls(crate::cloud_tls::config());
+        tungstenite::client_tls_with_config(req, tcp, None, Some(tls))
     } else {
         tungstenite::client(req, MaybeTlsStream::Plain(tcp))
     };
@@ -1761,6 +1754,18 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn gemini_connections_offer_a_quantum_safe_key() {
+        use crate::cloud_tls::test_support::offers_quantum_safe_key;
+        assert!(offers_quantum_safe_key(|addr| {
+            let url = format!("wss://{addr}/live");
+            assert!(connect_and_setup(&url, "key", "model", "voice", "system", &Arc::new(AtomicBool::new(false))).is_err());
+        }), "live voice");
+        assert!(offers_quantum_safe_key(|addr| {
+            assert!(voices_http_agent().get(&format!("https://{addr}/")).call().is_err());
+        }), "voice list");
+    }
 
     #[test]
     fn validate_live_model_guards_against_invalid_paths() {

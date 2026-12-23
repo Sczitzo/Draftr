@@ -8,6 +8,7 @@ mod audio;
 mod automation;
 mod call_detect;
 mod cleanup;
+mod cloud_tls;
 mod command_mode;
 mod controller;
 mod dashboard_state;

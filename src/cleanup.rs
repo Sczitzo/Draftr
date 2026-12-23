@@ -923,6 +923,7 @@ fn cloud_agent() -> &'static ureq::Agent {
             .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .try_proxy_from_env(true)
+            .tls_config(crate::cloud_tls::config())
             .build()
     })
 }
@@ -933,6 +934,7 @@ fn build_cloud_streaming_agent(read_timeout: Duration) -> ureq::Agent {
         .timeout_connect(Duration::from_secs(10).min(read_timeout))
         .timeout_read(read_timeout)
         .try_proxy_from_env(true)
+        .tls_config(crate::cloud_tls::config())
         .build()
 }
 
@@ -6904,6 +6906,18 @@ mod local_tests {
             ".hidden",
         ] {
             assert!(gemini_endpoint_url(bad, false).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn cloud_ai_requests_offer_a_quantum_safe_key() {
+        use crate::cloud_tls::test_support::offers_quantum_safe_key;
+        let short = build_cloud_streaming_agent(Duration::from_secs(5));
+        for (name, agent) in [("answers", cloud_agent()), ("streams", cloud_streaming_agent()), ("short streams", &short)] {
+            assert!(
+                offers_quantum_safe_key(|addr| assert!(agent.get(&format!("https://{addr}/")).call().is_err())),
+                "{name}"
+            );
         }
     }
 
