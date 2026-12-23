@@ -7,6 +7,7 @@
 //! floating Lantern pill, system tray close-to-tray lifecycle, and local screenshot/UI checks.
 
 mod companion;
+pub(crate) use companion::{room_tabs, RoomTab};
 #[cfg(test)]
 mod look_home_tests;
 #[cfg(test)]
@@ -15,6 +16,8 @@ mod look_write_tests;
 mod look_lab_tests;
 #[cfg(test)]
 mod look_meet_tests;
+#[cfg(test)]
+mod look_keep_tests;
 mod lantern_preview;
 mod updates;
 
@@ -4321,6 +4324,7 @@ impl DraftrApp {
             }
             self.scratchpad_ui.selected_note_id = Some(note_id);
             self.scratchpad_ui.compact_editor_open = true;
+            self.scratchpad_ui.part = ui::NotesPart::Notes;
             self.sync_selected_scratchpad_editor();
         }
         self.switch_page(Page::Scratchpad);
@@ -9562,6 +9566,7 @@ impl DraftrApp {
                     self.history_ui.day_filter = day;
                     self.history_ui.category_filter = category;
                     self.history_ui.fixes_only = fixes_only;
+                    self.history_ui.app_filter = None;
                     self.history_ui.filter = query.unwrap_or_default();
                     self.history_ui.drill_query = !self.history_ui.filter.trim().is_empty();
                     self.history_ui.display_limit = 0;
@@ -11887,6 +11892,7 @@ impl DraftrApp {
             && (self.scratchpad_ui.renaming_folder_id.is_some()
                 || self.scratchpad_ui.show_folder_creator
                 || self.scratchpad_ui.show_versions
+                || self.scratchpad_ui.part != ui::NotesPart::Notes
                 || scratchpad_compact_esc
                 || !self.scratchpad_ui.filter.is_empty());
         let tasks_esc_active = full_ws
@@ -12141,6 +12147,8 @@ impl DraftrApp {
                 Page::Scratchpad => {
                     if !self.scratchpad_ready_for_action() { return; }
                     self.scratchpad_ui.compact_editor_open = false;
+                    self.scratchpad_ui.part = ui::NotesPart::Notes;
+                    self.scratchpad_ui.hide_list = false;
                     self.scratchpad_ui.focus_search_requested = true;
                     Some(egui::Id::new(crate::ui::SCRATCHPAD_SEARCH_ID))
                 }
@@ -12388,6 +12396,9 @@ impl DraftrApp {
                     self.scratchpad_ui.error = None;
                 } else if self.scratchpad_ui.show_versions {
                     self.scratchpad_ui.show_versions = false;
+                } else if self.scratchpad_ui.part != ui::NotesPart::Notes {
+                    self.scratchpad_ui.part = ui::NotesPart::Notes;
+                    self.scratchpad_ui.error = None;
                 } else if scratchpad_compact_esc {
                     if !self.scratchpad_ready_for_action() { return; }
                     self.scratchpad_ui.compact_editor_open = false;
@@ -16840,10 +16851,10 @@ impl DraftrApp {
             let named = |title: &str, plain: &str| if self.settings.new_pages() { format!("{title} · {plain}") } else { plain.to_owned() };
             cmds.push(("Go", named("Make a prompt clearer", "Prompt Lab"), PCmd::Go(Page::Lab)));
             cmds.push(("Go", named("Remember the whole call", "Meetings"), PCmd::Go(Page::Meetings)));
-            cmds.push(("Go", "Scratchpad".into(), PCmd::Go(Page::Scratchpad)));
-            cmds.push(("Go", "Tasks".into(), PCmd::Go(Page::Tasks)));
+            cmds.push(("Go", named("Your notes", "Scratchpad"), PCmd::Go(Page::Scratchpad)));
+            cmds.push(("Go", named("Things to do", "Tasks"), PCmd::Go(Page::Tasks)));
             cmds.push(("Go", "Insights".into(), PCmd::Go(Page::Insights)));
-            cmds.push(("Go", "History (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::History)));
+            cmds.push(("Go", named("Everything you've said", "History (Insights)"), PCmd::GoInsightsTab(InsightsTab::History)));
             cmds.push(("Go", "Voice Profile (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::VoiceProfile)));
             cmds.push(("Go", named("Say it better", "Rewrite text (Transforms)"), PCmd::Go(Page::Transforms)));
         }

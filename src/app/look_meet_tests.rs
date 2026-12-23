@@ -578,7 +578,7 @@ fn classic_and_original_keep_their_meetings_page() {
 }
 
 /// Every action the page Original draws can send. The new page has to be able to send it too.
-fn actions_in(code: &str) -> std::collections::BTreeSet<&str> {
+pub(super) fn actions_in(code: &str) -> std::collections::BTreeSet<&str> {
     code.split("UiAction::").skip(1).map(|t| t.split(|c: char| !c.is_alphanumeric()).next().unwrap()).filter(|t| !t.is_empty()).collect()
 }
 

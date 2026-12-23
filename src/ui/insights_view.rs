@@ -77,6 +77,9 @@ pub fn render_insights(
     history_ui: &mut HistoryUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    if view.settings.new_pages() && insights_ui.tab == InsightsTab::History {
+        return crate::ui::meetings_history::render_history(ui, p, view, history_ui, actions);
+    }
     let avail_w = ui.available_width();
     let compact = avail_w < COMPACT_BREAKPOINT;
 

@@ -786,10 +786,9 @@ fn room_icon(room: Room) -> ui::widgets::Icon {
     }
 }
 
-type RoomTab = (&'static str, bool, Option<&'static str>, UiAction);
+pub(crate) type RoomTab = (&'static str, bool, Option<&'static str>, UiAction);
 
-
-fn room_tabs(page: Page, insights: InsightsTab, words: ui::DictionaryTab) -> Vec<RoomTab> {
+pub(crate) fn room_tabs(page: Page, insights: InsightsTab, words: ui::DictionaryTab) -> Vec<RoomTab> {
     use ui::DictionaryTab::{Dictionary, Snippets};
     match Room::of(page, insights) {
         Some(Room::Keep) => vec![

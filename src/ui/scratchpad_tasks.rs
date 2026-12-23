@@ -1,5 +1,7 @@
 //! Pure-Rust native egui renderers for the Scratchpad and My Tasks workspace screens.
 
+mod page;
+
 use crate::engine::Phase;
 use crate::scratchpad::{
     extract_checklist_lines, Folder, FolderScope, ScratchNote, ScratchpadStore,
@@ -118,6 +120,9 @@ pub fn render_scratchpad(
     state: &mut ScratchpadUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    if view.settings.new_pages() {
+        return page::notes(ui, p, view, state, actions);
+    }
     let avail_w = ui.available_width();
     let wide = avail_w >= 600.0;
     state.compact_layout_active = !wide;
@@ -1149,6 +1154,9 @@ pub fn render_tasks(
     state: &mut TasksUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    if view.settings.new_pages() {
+        return page::tasks(ui, p, view, state, actions);
+    }
     let counts = task_filter_counts(view.unified_tasks);
     let completed_manual = view.tasks_store.tasks.iter().filter(|t| t.done).count();
     let today_ymd = crate::storage::local_today_ymd();

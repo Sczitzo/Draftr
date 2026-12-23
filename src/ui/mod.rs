@@ -386,9 +386,23 @@ pub struct ScratchpadDirtyEdit {
     pub validation_failed: bool,
 }
 
+/// Which part of the new Notes page shows. Original has these in drawers and menus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotesPart {
+    #[default]
+    Notes,
+    Folders,
+    Versions,
+    More,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct ScratchpadUiState {
+    pub part: NotesPart,
+    pub hide_list: bool,
+    /// Where the folder being made or changed on the new page will show.
+    pub folder_scope: crate::scratchpad::FolderScope,
     pub selected_note_id: Option<u64>,
     pub selected_folder_id: Option<String>,
     pub filter: String,
@@ -424,6 +438,8 @@ pub struct TasksUiState {
     pub edit_session: u64,
     pub edit_text: String,
     pub edit_due: String,
+    /// Picked in the new page's form. Original changes it on the row.
+    pub edit_priority: TaskPriority,
     pub last_undo: Option<TasksUndoRecord>,
     pub focus_search_requested: bool,
     pub focus_edit_requested: bool,
@@ -914,6 +930,8 @@ pub struct HistoryUiState {
     pub day_filter: Option<String>,
     pub category_filter: Option<crate::insights::AppCategory>,
     pub fixes_only: bool,
+    /// Only on the new page.
+    pub app_filter: Option<String>,
     pub drill_query: bool,
     pub cached_icon_map: std::sync::Arc<std::collections::HashMap<String, String>>,
     pub cached_icon_sig: (usize, u64, usize),
@@ -931,6 +949,7 @@ impl HistoryUiState {
         self.day_filter = None;
         self.category_filter = None;
         self.fixes_only = false;
+        self.app_filter = None;
         if self.drill_query {
             self.filter.clear();
             self.drill_query = false;

@@ -20,6 +20,10 @@ pub(crate) const GAP: f32 = 8.0;
 pub(crate) const SYMBOL: f32 = 34.0;
 /// How tall a button is.
 pub(crate) const TALL: f32 = 38.0;
+/// Room for a list beside the open thing.
+pub(crate) const WIDE: f32 = 640.0;
+pub(crate) const LIST: f32 = 196.0;
+const SEAM: f32 = 22.0;
 const PAD: f32 = 14.0;
 const ROUND: CornerRadius = CornerRadius::same(10);
 
@@ -81,14 +85,20 @@ pub(crate) fn row_width(ui: &Ui, labels: &[&str]) -> f32 {
     words + GAP * labels.len().saturating_sub(1) as f32
 }
 
+/// What a button, a dropdown or a text box is filled with. In a box it takes the page's color, so
+/// it still stands out.
+fn quiet(ui: &Ui, p: &Palette) -> Color32 {
+    if ui.visuals().panel_fill == p.surface { p.bg } else { p.surface }
+}
+
 fn draw_button(ui: &mut Ui, p: &Palette, label: &str, fill: Color32, ink: Color32, enabled: bool) -> Response {
     let room = (ui.max_rect().width() - PAD * 2.0).min(280.0);
     let text = button_text(ui, label, ink, room);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x.ceil() + PAD * 2.0, TALL), sense);
-    ui.painter().rect_filled(rect, ROUND, if enabled && resp.hovered() && fill == p.surface { p.surface2 } else { fill });
+    ui.painter().rect_filled(rect, ROUND, if enabled && resp.hovered() && fill == quiet(ui, p) { p.surface2 } else { fill });
     ui.painter().galley(rect.center() - text.size() * 0.5, text, ink);
-    if enabled && resp.hovered() && fill != p.surface {
+    if enabled && resp.hovered() && fill != quiet(ui, p) {
         ui.painter().rect_stroke(rect, ROUND, Stroke::new(1.5_f32, p.fg), StrokeKind::Inside);
     }
     ring(ui, p, rect, &resp);
@@ -98,9 +108,9 @@ fn draw_button(ui: &mut Ui, p: &Palette, label: &str, fill: Color32, ink: Color3
 /// A button. `name` is what a screen reader says, `tip` shows when you point at it.
 pub(crate) fn named_button(ui: &mut Ui, p: &Palette, label: &str, name: &str, kind: Kind, enabled: bool, tip: &str) -> Response {
     let (fill, ink) = match kind {
-        _ if !enabled => (p.surface, p.muted),
+        _ if !enabled => (quiet(ui, p), p.muted),
         Kind::Main => (p.accent, p.accent_fg),
-        Kind::Plain => (p.surface, p.fg),
+        Kind::Plain => (quiet(ui, p), p.fg),
     };
     let resp = draw_button(ui, p, label, fill, ink, enabled);
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, name));
@@ -190,7 +200,7 @@ pub(crate) fn head(ui: &mut Ui, p: &Palette, title: &str, plain: &str, buttons: 
 
 /// One of a few to pick from. The one in use is filled.
 pub(crate) fn choice(ui: &mut Ui, p: &Palette, label: &str, on: bool, tip: &str) -> Response {
-    let (fill, ink) = if on { (p.fg, p.bg) } else { (p.surface, p.fg) };
+    let (fill, ink) = if on { (p.fg, p.bg) } else { (quiet(ui, p), p.fg) };
     let resp = draw_button(ui, p, label, fill, ink, true).on_hover_text(tip);
     resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), on, label));
     resp
@@ -207,6 +217,136 @@ pub(crate) fn write_tabs(ui: &mut Ui, p: &Palette, view: &UiView<'_>, page: Page
         }
     });
     view.tour_registry.track("writing.tabs", &row.response);
+}
+
+/// The parts of a room, side by side. Only in windows where the strip above the page has no tabs.
+pub(crate) fn room_tabs(ui: &mut Ui, p: &Palette, view: &UiView<'_>, tabs: Vec<crate::app::RoomTab>, actions: &mut Vec<UiAction>) {
+    if crate::look::has_room_tabs(view.settings) {
+        return;
+    }
+    buttons(ui, |ui| {
+        for (name, on, _, action) in tabs {
+            if choice(ui, p, name, on, name).clicked() && !on {
+                actions.push(action);
+            }
+        }
+    });
+    ui.add_space(14.0);
+}
+
+/// A page, or a part of one, that scrolls by itself.
+pub(crate) fn scroll(ui: &mut Ui, id: impl std::hash::Hash, add: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+        // Room for the scroll bar, so it never covers a button.
+        ui.set_max_width(ui.available_width() - 14.0);
+        ui.set_width(ui.available_width());
+        add(ui);
+        ui.add_space(18.0);
+    });
+}
+
+pub(crate) fn scroll_rows(ui: &mut Ui, id: impl std::hash::Hash, add: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, add);
+}
+
+pub(crate) fn column(ui: &mut Ui, w: f32, h: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(w);
+        ui.set_max_width(w);
+        add(ui);
+    });
+}
+
+/// A slim list with the open thing beside it. `side` draws the list when it is told `true`.
+pub(crate) fn list_beside(ui: &mut Ui, p: &Palette, hide: bool, mut side: impl FnMut(&mut Ui, bool)) {
+    let (w, h) = (ui.available_width(), ui.available_height());
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if !hide {
+            column(ui, LIST, h, |ui| side(ui, true));
+            let x = ui.cursor().left() + SEAM * 0.5;
+            ui.painter().vline(x, ui.max_rect().top()..=ui.max_rect().top() + h, Stroke::new(1.0_f32, p.line_soft()));
+            ui.add_space(SEAM);
+        }
+        column(ui, if hide { w } else { w - LIST - SEAM }, h, |ui| side(ui, false));
+    });
+}
+
+/// A row of buttons that goes on to the next line when it has to.
+pub(crate) fn buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        ui.set_row_height(TALL);
+        add(ui)
+    })
+}
+
+pub(crate) fn boxed(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(12.0);
+    egui::Frame::default().fill(p.surface).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+        ui.visuals_mut().panel_fill = p.surface;
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+}
+
+/// Words to read, in the size of the page. You can select and copy them.
+pub(crate) fn text(ui: &mut Ui, p: &Palette, words: &str) {
+    ui.add(egui::Label::new(RichText::new(words).size(15.5).line_height(Some(23.0)).color(p.fg)).wrap().selectable(true));
+}
+
+pub(crate) fn plural(n: usize, one: &str) -> String {
+    format!("{} {one}{}", crate::formatting::format_grouped_u64(n as u64), if n == 1 { "" } else { "s" })
+}
+
+/// A folder in a dropdown, with its color.
+pub(crate) fn dotted(ui: &mut Ui, dot: Color32, on: bool, name: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 4.0, dot);
+        ui.selectable_label(on, name).clicked()
+    })
+    .inner
+}
+
+/// The colors a folder can have.
+pub(crate) fn colors(ui: &mut Ui, p: &Palette, color: &mut u8) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for slot in 0..crate::scratchpad::FOLDER_COLOR_SLOTS {
+            let on = *color == slot;
+            let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+            ui.painter().circle_filled(r.center(), 7.0, p.folder_dot(slot));
+            if on || resp.has_focus() {
+                ui.painter().circle_stroke(r.center(), 11.0, Stroke::new(if resp.has_focus() { 2.5_f32 } else { 1.5 }, p.fg));
+            }
+            resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, on, format!("Color {}", slot + 1)));
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                *color = slot;
+            }
+        }
+    });
+}
+
+/// The name of the open thing, large. Click it and type. A long name goes on to a second line, so
+/// Enter is done with it instead of adding one.
+pub(crate) fn title_box(ui: &mut Ui, p: &Palette, id: Id, text: &mut String, name: &str, hint: &str) -> Response {
+    let hint = RichText::new(hint).font(semibold(24.0)).color(p.muted);
+    let edit = TextEdit::multiline(text).id(id).font(semibold(24.0)).text_color(p.fg).desired_rows(1).return_key(None);
+    let resp = ui.add(edit.hint_text(hint).frame(false).margin(Margin::symmetric(0, 4)).desired_width(f32::INFINITY));
+    if resp.changed() && text.contains(['\n', '\r']) {
+        *text = text.replace(['\n', '\r'], " ");
+    }
+    name_it(ui, id, name);
+    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        resp.surrender_focus();
+    }
+    if resp.has_focus() || resp.hovered() {
+        let line = if resp.has_focus() { Stroke::new(2.0_f32, p.accent) } else { Stroke::new(1.0_f32, p.muted) };
+        ui.painter().hline(resp.rect.x_range(), resp.rect.bottom(), line);
+    }
+    resp
 }
 
 /// The large text box. It grows with your words up to `most`, then scrolls inside, so the buttons
@@ -235,7 +375,7 @@ pub(crate) fn field(ui: &mut Ui, p: &Palette, id: Id, text: &mut String, name: &
         let edit = TextEdit::singleline(text).id(id).font(FontId::proportional(15.0)).desired_width(width - 24.0);
         // As tall as the buttons beside it, whatever the style's letters are.
         let edit = edit.min_size(vec2(0.0, TALL)).vertical_align(Align::Center);
-        ui.add(edit.margin(Margin::symmetric(12, 9)).background_color(p.surface).hint_text(RichText::new(hint).size(15.0).color(p.muted)))
+        ui.add(edit.margin(Margin::symmetric(12, 9)).background_color(quiet(ui, p)).hint_text(RichText::new(hint).size(15.0).color(p.muted)))
     });
     name_it(ui, resp.id, name);
     resp
@@ -245,7 +385,7 @@ pub(crate) fn field(ui: &mut Ui, p: &Palette, id: Id, text: &mut String, name: &
 pub(crate) fn lines(ui: &mut Ui, p: &Palette, id: Id, text: &mut String, name: &str, hint: &str, rows: usize) -> Response {
     let resp = framed(ui, |ui| {
         let edit = TextEdit::multiline(text).id(id).font(FontId::proportional(15.0)).desired_width(f32::INFINITY).desired_rows(rows);
-        ui.add(edit.margin(Margin::symmetric(12, 10)).background_color(p.surface).hint_text(RichText::new(hint).size(15.0).color(p.muted)))
+        ui.add(edit.margin(Margin::symmetric(12, 10)).background_color(quiet(ui, p)).hint_text(RichText::new(hint).size(15.0).color(p.muted)))
     });
     name_it(ui, resp.id, name);
     resp
@@ -382,6 +522,27 @@ pub(crate) fn reading(ui: &mut Ui, p: &Palette, salt: &str, text: &str, size: f3
     }).response
 }
 
+/// What went wrong, in plain words.
+pub(crate) fn wrong(ui: &mut Ui, p: &Palette, says: &str) {
+    let ink = Palette::ensure_text_aa(p.rec, p.bg, p.fg);
+    ui.add(egui::Label::new(RichText::new(says).font(semibold(14.0)).color(ink)).wrap());
+}
+
+/// The large text box for plain writing.
+pub(crate) fn writing_pad(ui: &mut Ui, p: &Palette, id: Id, text: &mut String, name: &str, hint: &str) -> Response {
+    let most = pad_room(ui, ui.clip_rect().height());
+    let style = BoxStyle::large(most, hint.to_owned());
+    let mut resp = None;
+    pad(ui, p, id, most, |ui| {
+        let mut layouter = |ui: &Ui, text: &str, width: f32| style.layout(ui, text, width, p.fg);
+        let edit = TextEdit::multiline(text).id(id).desired_width(f32::INFINITY).desired_rows(style.rows).margin(style.margin);
+        let edit = edit.frame(false).font(FontId::proportional(style.size)).layouter(&mut layouter);
+        resp = Some(ui.add(edit.hint_text(RichText::new(&style.hint).size(style.size).color(p.muted))));
+    });
+    name_it(ui, id, name);
+    resp.expect("the pad draws its text")
+}
+
 /// Says what was just removed. `Some(true)` puts it back, `Some(false)` hides the bar.
 pub(crate) fn undo_bar(ui: &mut Ui, p: &Palette, said: &str) -> Option<bool> {
     said_bar(ui, p, said, "Undo")
@@ -391,6 +552,7 @@ pub(crate) fn undo_bar(ui: &mut Ui, p: &Palette, said: &str) -> Option<bool> {
 pub(crate) fn said_bar(ui: &mut Ui, p: &Palette, said: &str, does: &str) -> Option<bool> {
     let mut pick = None;
     egui::Frame::default().fill(p.surface).corner_radius(CornerRadius::same(12)).inner_margin(Margin { left: 16, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
+        ui.visuals_mut().panel_fill = p.surface;
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, 4.0);
@@ -426,8 +588,9 @@ pub(crate) fn pick(ui: &mut Ui, p: &Palette, id: impl std::hash::Hash, name: &st
         .scope(|ui| {
             ui.spacing_mut().interact_size.y = TALL;
             ui.spacing_mut().button_padding = vec2(PAD, 8.0);
+            let fill = quiet(ui, p);
             let w = &mut ui.visuals_mut().widgets;
-            for (state, fill) in [(&mut w.inactive, p.surface), (&mut w.hovered, p.surface2), (&mut w.active, p.surface2), (&mut w.open, p.surface2)] {
+            for (state, fill) in [(&mut w.inactive, fill), (&mut w.hovered, p.surface2), (&mut w.active, p.surface2), (&mut w.open, p.surface2)] {
                 (state.weak_bg_fill, state.bg_fill, state.bg_stroke) = (fill, fill, Stroke::NONE);
                 (state.corner_radius, state.expansion, state.fg_stroke.color) = (ROUND, 0.0, p.fg);
             }

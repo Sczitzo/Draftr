@@ -6,17 +6,13 @@
 use super::*;
 use crate::ui::{
     feature_options,
-    look_pages::{self as look, Kind, GAP},
+    look_pages::{self as look, boxed, buttons, dotted, plural, scroll, text, Kind, GAP},
     FeatureWindow, MeetPart,
 };
 use eframe::egui::{Key, Shape, WidgetInfo, WidgetType};
 
 const TITLE: &str = "Remember the whole call";
 const PLAIN: &str = "Meetings";
-/// Room for the list beside an open call.
-const WIDE: f32 = 640.0;
-const LIST: f32 = 196.0;
-const SEAM: f32 = 22.0;
 
 pub(super) fn render(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState, actions: &mut Vec<UiAction>) {
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -33,33 +29,24 @@ pub(super) fn render(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut Me
         (MeetPart::Make, Some(open)) => return scroll(ui, "look-meet-make", |ui| make(ui, p, view, state, open, actions)),
         _ => state.part = MeetPart::Calls,
     }
-    if ui.available_width() >= WIDE {
+    if ui.available_width() >= look::WIDE {
         top(ui, p, view, state, is_live, actions);
         news(ui, p, state, actions);
         if state.notes.is_empty() {
             no_calls_yet(ui, p, view);
             return;
         }
-        let (w, h) = (ui.available_width(), ui.available_height());
-        let list_w = if state.hide_list { 0.0 } else { LIST + SEAM };
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            if !state.hide_list {
-                column(ui, LIST, h, |ui| {
-                    find(ui, p, view, state, shown.len(), actions);
-                    scroll_rows(ui, |ui| rows(ui, p, view, state, &shown, is_live));
-                });
-                let x = ui.cursor().left() + SEAM * 0.5;
-                ui.painter().vline(x, ui.max_rect().top()..=ui.max_rect().top() + h, Stroke::new(1.0_f32, p.line_soft()));
-                ui.add_space(SEAM);
+        look::list_beside(ui, p, state.hide_list, |ui, list| {
+            if list {
+                find(ui, p, view, state, shown.len(), actions);
+                look::scroll_rows(ui, "look-meet-list", |ui| rows(ui, p, view, state, &shown, is_live));
+                return;
             }
-            column(ui, w - list_w, h, |ui| {
-                // Each call starts at its own top.
-                let id = open.map(|i| state.notes[i].id);
-                scroll(ui, ("look-meet-call", id), |ui| match open {
-                    Some(open) => call(ui, p, view, state, open, true, actions),
-                    None => no_match(ui, p, view, state),
-                });
+            // Each call starts at its own top.
+            let id = open.map(|i| state.notes[i].id);
+            scroll(ui, ("look-meet-call", id), |ui| match open {
+                Some(open) => call(ui, p, view, state, open, true, actions),
+                None => no_match(ui, p, view, state),
             });
         });
         return;
@@ -97,48 +84,6 @@ pub(super) fn render(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut Me
     }
 }
 
-fn scroll(ui: &mut Ui, id: impl std::hash::Hash, add: impl FnOnce(&mut Ui)) {
-    ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
-        // Room for the scroll bar, so it never covers a button.
-        ui.set_max_width(ui.available_width() - 14.0);
-        ui.set_width(ui.available_width());
-        add(ui);
-        ui.add_space(18.0);
-    });
-}
-
-fn scroll_rows(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    ScrollArea::vertical().id_salt("look-meet-list").auto_shrink([false, false]).show(ui, add);
-}
-
-fn column(ui: &mut Ui, w: f32, h: f32, add: impl FnOnce(&mut Ui)) {
-    ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::Min), |ui| {
-        ui.set_width(w);
-        ui.set_max_width(w);
-        add(ui);
-    });
-}
-
-fn buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-        ui.set_row_height(look::TALL);
-        add(ui)
-    })
-}
-
-fn boxed(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
-    ui.add_space(12.0);
-    Frame::default().fill(p.surface).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        add(ui);
-    });
-}
-
-fn text(ui: &mut Ui, p: &Palette, words: &str) {
-    ui.add(Label::new(RichText::new(words).size(15.5).line_height(Some(23.0)).color(p.fg)).wrap().selectable(true));
-}
-
 fn name_of(note: &MeetingNote) -> &str {
     let name = note.title.trim();
     if name.is_empty() { "Untitled call" } else { name }
@@ -146,10 +91,6 @@ fn name_of(note: &MeetingNote) -> &str {
 
 fn how_long(secs: u64) -> String {
     if secs < 60 { format!("{secs} s") } else { format!("{} min", (secs + 30) / 60) }
-}
-
-fn plural(n: usize, one: &str) -> String {
-    format!("{} {one}{}", format_count(n), if n == 1 { "" } else { "s" })
 }
 
 // ---- Start ----
@@ -351,17 +292,6 @@ fn folders_shown(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut Meetin
     });
 }
 
-/// A folder in a dropdown, with its color.
-fn dotted(ui: &mut Ui, dot: Color32, on: bool, name: &str) -> bool {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
-        ui.painter().circle_filled(r.center(), 4.0, dot);
-        ui.selectable_label(on, name).clicked()
-    })
-    .inner
-}
-
 fn new_folder(ui: &mut Ui, p: &Palette, open: Id, scope: FolderScope, actions: &mut Vec<UiAction>) {
     let (name_id, color_id) = (open.with("name"), open.with("color"));
     let mut name = ui.ctx().data(|d| d.get_temp::<String>(name_id)).unwrap_or_default();
@@ -372,20 +302,7 @@ fn new_folder(ui: &mut Ui, p: &Palette, open: Id, scope: FolderScope, actions: &
     let typed = look::field(ui, p, name_id.with("box"), &mut name, "Folder name", "Folder name", room);
     let enter = typed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for slot in 0..5_u8 {
-            let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-            ui.painter().circle_filled(r.center(), 7.0, p.folder_dot(slot));
-            if color == slot || resp.has_focus() {
-                ui.painter().circle_stroke(r.center(), 11.0, Stroke::new(if resp.has_focus() { 2.5_f32 } else { 1.5 }, p.fg));
-            }
-            resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, color == slot, format!("Color {}", slot + 1)));
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                color = slot;
-            }
-        }
-    });
+    look::colors(ui, p, &mut color);
     ui.add_space(6.0);
     let ready = !name.trim().is_empty();
     buttons(ui, |ui| {
@@ -408,7 +325,7 @@ fn new_folder(ui: &mut Ui, p: &Palette, open: Id, scope: FolderScope, actions: &
 fn rows(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState, shown: &[usize], is_live: bool) {
     let folders = view.folders.folders_for_scope(FolderScope::Meetings);
     // Beside an open call the list shows which one it is.
-    let beside = ui.available_width() <= LIST;
+    let beside = ui.available_width() <= look::LIST;
     let mut picked = None;
     for &i in shown {
         let note = &state.notes[i];
@@ -532,21 +449,10 @@ fn title(ui: &mut Ui, p: &Palette, state: &mut MeetingUiState, at: usize, action
     let renaming = state.renaming_title_id == Some(id);
     let mut name = if renaming { state.rename_title_buf.clone() } else { state.notes[at].title.clone() };
     let box_id = Id::new(("meeting_rename_title", id));
-    let hint = RichText::new("Name this call").font(look::semibold(24.0)).color(p.muted);
-    // A long name goes on to a second line. Enter saves it instead of adding one.
-    let edit = TextEdit::multiline(&mut name).id(box_id).font(look::semibold(24.0)).text_color(p.fg).desired_rows(1).return_key(None);
-    let resp = ui.add(edit.hint_text(hint).frame(false).margin(Margin::symmetric(0, 4)).desired_width(f32::INFINITY));
-    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-        resp.surrender_focus();
-    }
-    look::name_it(ui, box_id, "Call name");
+    let resp = look::title_box(ui, p, box_id, &mut name, "Call name", "Name this call").on_hover_text("Click to rename");
     if resp.changed() {
         state.renaming_title_id = Some(id);
-        state.rename_title_buf = name.replace(['\n', '\r'], " ");
-    }
-    if resp.has_focus() || resp.hovered() {
-        let line = if resp.has_focus() { Stroke::new(2.0_f32, p.accent) } else { Stroke::new(1.0_f32, p.muted) };
-        ui.painter().hline(resp.rect.x_range(), resp.rect.bottom(), line);
+        state.rename_title_buf = name;
     }
     // Saved on Enter, on a click elsewhere, and when the box is simply gone.
     if !ui.memory(|m| m.has_focus(box_id)) && state.renaming_title_id == Some(id) {
@@ -557,7 +463,6 @@ fn title(ui: &mut Ui, p: &Palette, state: &mut MeetingUiState, at: usize, action
             actions.push(UiAction::MeetingRenameTitle { note_id: id, title: name });
         }
     }
-    resp.on_hover_text("Click to rename");
 }
 
 fn about(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState, at: usize, actions: &mut Vec<UiAction>) {
@@ -1142,8 +1047,8 @@ fn live(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState,
         let half = (w - 20.0) * 0.5;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 20.0;
-            column(ui, half, tall, |ui| heard(ui, p, state, tall));
-            column(ui, half, tall, |ui| your_notes(ui, p, state, tall, actions));
+            look::column(ui, half, tall, |ui| heard(ui, p, state, tall));
+            look::column(ui, half, tall, |ui| your_notes(ui, p, state, tall, actions));
         });
     } else {
         your_notes(ui, p, state, tall, actions);

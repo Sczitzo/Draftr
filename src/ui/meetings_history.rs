@@ -18,6 +18,7 @@ use eframe::egui::{
 use std::time::Duration;
 
 mod page;
+mod said;
 
 const HISTORY_PAGE_SIZE: usize = 100;
 const LONG_ENTRY_CHAR_LIMIT: usize = 420;
@@ -2979,6 +2980,60 @@ fn render_meeting_skill_result_card(
     }
 }
 
+/// Your dictations newest first, less what the filters hide, each with its place in the store.
+fn matched_history<'a>(history: &'a [HistoryEntry], state: &HistoryUiState, app: Option<&str>) -> Vec<(usize, &'a HistoryEntry)> {
+    let query = state.filter.trim().to_lowercase();
+    history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, entry)| {
+            let exclude_non_dict =
+                state.day_filter.is_some() || state.category_filter.is_some() || state.fixes_only;
+            (!exclude_non_dict || !entry.is_non_dictation())
+                && entry_matches_query_lowered(entry, &query)
+                && state.day_filter.as_deref().is_none_or(|d| {
+                    crate::insights::entry_local_date(entry)
+                        .as_deref()
+                        .map_or_else(|| entry.when.starts_with(d), |ld| ld == d)
+                })
+                && state
+                    .category_filter
+                    .is_none_or(|cat| crate::insights::classify_app(&entry.app_name) == cat)
+                && (!state.fixes_only || crate::insights::entry_has_quality_fix(entry))
+                && app.is_none_or(|app| entry.app_name.trim().eq_ignore_ascii_case(app))
+        })
+        .collect()
+}
+
+/// Scrolls to a day or an app, opened and with enough of it loaded.
+fn jump_to(ui: &Ui, state: &mut HistoryUiState, key: &str, start: usize, count: usize) {
+    state.display_limit = state.display_limit.max(start + count.min(HISTORY_PAGE_SIZE));
+    state.collapsed_groups.remove(key);
+    state.selected_group = Some(key.to_owned());
+    state.jump_target = Some(key.to_owned());
+    state.jump_frames = 2;
+    ui.ctx().request_repaint();
+}
+
+/// The picture of every app you talked in, kept until your history or the pictures change.
+fn history_icons(view: &UiView<'_>, state: &mut HistoryUiState) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+    let stored_icons = crate::storage::cached_app_icons();
+    let icon_sig = (
+        view.history.len(),
+        view.history.last().map_or(0, |e| e.unix),
+        crate::storage::app_icons_revision() as usize,
+    );
+    if state.cached_icon_sig != icon_sig {
+        let built = widgets::build_app_icon_map(view.history, &stored_icons);
+        let owned: std::collections::HashMap<String, String> =
+            built.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
+        state.cached_icon_map = std::sync::Arc::new(owned);
+        state.cached_icon_sig = icon_sig;
+    }
+    std::sync::Arc::clone(&state.cached_icon_map)
+}
+
 /// Render the History & 4-week stats screen with an interactive Jump-to timeline rail.
 pub fn render_history(
     ui: &mut Ui,
@@ -2987,6 +3042,9 @@ pub fn render_history(
     state: &mut HistoryUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    if view.settings.new_pages() {
+        return said::render(ui, p, view, state, actions);
+    }
     // Top compact KPI summary strip inside machined bezel frame
     render_kpi_strip(ui, p, view);
 
@@ -3062,29 +3120,7 @@ pub fn render_history(
         }
     }
 
-    // Filter history entries newest-first across ALL stored entries, preserving original index
-    let query = state.filter.trim().to_lowercase();
-    let matched: Vec<(usize, &HistoryEntry)> = view
-        .history
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, entry)| {
-            let exclude_non_dict =
-                state.day_filter.is_some() || state.category_filter.is_some() || state.fixes_only;
-            (!exclude_non_dict || !entry.is_non_dictation())
-                && entry_matches_query_lowered(entry, &query)
-                && state.day_filter.as_deref().is_none_or(|d| {
-                    crate::insights::entry_local_date(entry)
-                        .as_deref()
-                        .map_or_else(|| entry.when.starts_with(d), |ld| ld == d)
-                })
-                && state
-                    .category_filter
-                    .is_none_or(|cat| crate::insights::classify_app(&entry.app_name) == cat)
-                && (!state.fixes_only || crate::insights::entry_has_quality_fix(entry))
-        })
-        .collect();
+    let matched = matched_history(view.history, state, None);
     let total_matches = matched.len();
 
     ui.add_space(12.0);
@@ -3140,20 +3176,7 @@ pub fn render_history(
     } else {
         // Group ALL matched entries first so the Jump-to timeline covers every single day/app.
         // Cache the app-icon lookup map across frames until history or stored icons change.
-        let stored_icons = crate::storage::cached_app_icons();
-        let icon_sig = (
-            view.history.len(),
-            view.history.last().map_or(0, |e| e.unix),
-            crate::storage::app_icons_revision() as usize,
-        );
-        if state.cached_icon_sig != icon_sig {
-            let built = widgets::build_app_icon_map(view.history, &stored_icons);
-            let owned: std::collections::HashMap<String, String> =
-                built.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
-            state.cached_icon_map = std::sync::Arc::new(owned);
-            state.cached_icon_sig = icon_sig;
-        }
-        let icon_map = std::sync::Arc::clone(&state.cached_icon_map);
+        let icon_map = history_icons(view, state);
         let groups = group_entries(&matched, state.grouping);
         let mut group_starts: Vec<usize> = Vec::with_capacity(groups.len());
         let mut running = 0usize;
@@ -3380,15 +3403,7 @@ fn render_jump_rail(
                             })
                             .clicked()
                         {
-                            let needed = group_starts[idx] + entries.len().min(HISTORY_PAGE_SIZE);
-                            if needed > state.display_limit {
-                                state.display_limit = needed;
-                            }
-                            state.collapsed_groups.remove(key_str);
-                            state.selected_group = Some(key.clone());
-                            state.jump_target = Some(key.clone());
-                            state.jump_frames = 2;
-                            ui.ctx().request_repaint();
+                            jump_to(ui, state, key, group_starts[idx], entries.len());
                         }
                         ui.add_space(2.0);
                     }
@@ -3430,15 +3445,7 @@ fn render_compact_jump_bar(
                     };
                     let selected = state.selected_group.as_deref() == Some(key_str);
                     if ui.selectable_label(selected, lbl).clicked() {
-                        let needed = group_starts[idx] + entries.len().min(HISTORY_PAGE_SIZE);
-                        if needed > state.display_limit {
-                            state.display_limit = needed;
-                        }
-                        state.collapsed_groups.remove(key_str);
-                        state.selected_group = Some(key.clone());
-                        state.jump_target = Some(key.clone());
-                        state.jump_frames = 2;
-                        ui.ctx().request_repaint();
+                        jump_to(ui, state, key, group_starts[idx], entries.len());
                     }
                 }
             },
