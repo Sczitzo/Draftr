@@ -10948,7 +10948,7 @@ mod tests {
                 collect(&c.shape, &mut texts);
             }
             let joined = texts.join("\n");
-            assert!(joined.contains("live microphone audio"));
+            assert!(joined.contains("your voice only when you finish"), "{joined}");
             assert!(joined.contains("Gemini Live (Instant voice)"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Live voice"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Live model"), "w={w} h={h} got:\n{joined}");

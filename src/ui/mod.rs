@@ -1895,7 +1895,7 @@ pub enum UiAction {
 
 pub(crate) fn assistant_capture_disclosure(live: bool) -> &'static str {
     if live {
-        "Sends the image and live microphone audio. Charges may apply."
+        "Sends the picture and your voice only when you finish. Charges may apply."
     } else {
         "Sends the image and question text. Charges may apply."
     }

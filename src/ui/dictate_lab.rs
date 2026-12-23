@@ -10231,7 +10231,7 @@ mod tests {
         let cloud_view = UiView { settings: &cloud, ..view };
         let notice = screen_capture_notice(&cloud_view);
         assert!(notice.contains("Full monitor - Gemini Live") && notice.contains("Charges may apply"));
-        assert!(notice.contains("live microphone audio"));
+        assert!(notice.contains("your voice only when you finish"));
         assert!(!notice.contains("ElevenLabs"));
         let mut external = cloud.clone();
         external.assistant_speak_reply = true;

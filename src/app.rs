@@ -18369,7 +18369,7 @@ impl eframe::App for DraftrApp {
         }
         if let Some(note) = self.core.tts.take_note() {
             if let Some(reply) = self.assistant_reply.as_mut() {
-                reply.tts_note = Some(note.clone());
+                reply.tts_note = crate::engine::join_notes(reply.tts_note.take(), Some(note.clone()));
             }
             self.toast(note);
         }
@@ -23675,6 +23675,19 @@ mod close_policy_tests {
         app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply(asking, "New", false)));
         app.drain_events();
         assert_eq!(shown_answer(&app), Some("New"));
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn ask_screen_answer_stays_away_after_dictation_only_is_turned_on() {
+        let path = test_profile("ask-dictation-only");
+        let mut app = make_test_app(&path);
+        let turn = app.core.assistant_turn();
+        app.assistant_reply = Some(ask_screen_reply(turn, "Partial", true));
+        app.set_dictation_only(true);
+        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply(turn, "Final", false)));
+        app.drain_events();
+        assert_eq!(shown_answer(&app), None, "an answer appeared in Dictation-only mode");
         remove_test_profile(&path);
     }
 

@@ -3149,6 +3149,8 @@ fn assistant_failure_outcome(detail: &str) -> &'static str {
         "Assistant API key missing"
     } else if detail.contains("exceeded") {
         "Screen image too large"
+    } else if detail.contains(crate::screen_capture::COVERED_WINDOW_ERROR) {
+        "Another window is on top"
     } else {
         "Windows capture failed"
     }
@@ -3190,11 +3192,56 @@ fn preflight_screen_assistant(
     Ok(())
 }
 
+/// Where a question goes: service, Live mode, model and address. `None` once paid cloud AI is off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AssistantService {
+    provider: crate::storage::PromptProvider,
+    live_model: Option<String>,
+    model: String,
+    local_url: Option<String>,
+}
+
+fn assistant_service(s: &Settings) -> Option<AssistantService> {
+    use crate::storage::PromptProvider;
+    let provider = s.assistant_provider;
+    if provider != PromptProvider::Local && !s.cloud_enabled {
+        return None;
+    }
+    let local_model = if s.assistant_local_model.trim().is_empty() {
+        &s.local_model
+    } else {
+        &s.assistant_local_model
+    };
+    Some(AssistantService {
+        provider,
+        live_model: (provider == PromptProvider::Gemini && s.assistant_live_mode)
+            .then(|| crate::gemini_live::effective_live_model(&s.assistant_live_model).to_owned()),
+        model: provider.model_for_settings(local_model, s).to_owned(),
+        local_url: (provider == PromptProvider::Local).then(|| s.ollama_url.clone()),
+    })
+}
+
 struct ActiveAssistant {
     turn: u64,
+    service: Option<AssistantService>,
     screenshot: crate::screen_capture::CapturedScreen,
     app_name: Option<String>,
     live_active: bool,
+}
+
+pub(crate) fn join_notes(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    }
+}
+
+fn live_fallback_note(reason: &str) -> String {
+    format!("Gemini Live stopped working, so Draftr asked standard Gemini instead. That may be charged separately. ({reason})")
+}
+
+fn live_unanswered_message(reason: &str) -> String {
+    format!("{reason} Gemini already had your question, so Draftr didn't send it again. Ask again to retry. That may be charged separately.")
 }
 
 const COMMAND_OWN_WINDOW_STATUS: &str =
@@ -5419,8 +5466,6 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 voice,
                                 voice_hint: s.assistant_live_voice_hint.clone(),
                                 screenshot: screenshot.clone(),
-                                tap: recorder.tap(),
-                                silence_rms: crate::audio::silence_rms(s.quiet_mode),
                                 on_progress,
                                 on_repaint,
                             }) {
@@ -5430,6 +5475,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         }
                         active_assistant = Some(ActiveAssistant {
                             turn,
+                            service: assistant_service(&s),
                             screenshot,
                             app_name,
                             live_active,
@@ -5445,7 +5491,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.live_text.clear();
                             sh.recording_mode = RecordingMode::Assistant;
                             sh.live_note = if live_active {
-                                "Screen Assistant Live".into()
+                                "Sends when you finish".into()
                             } else {
                                 "Screen Assistant".into()
                             };
@@ -5471,7 +5517,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         if s.auto_pause_media {
                             core.media_duck.pause(gen);
                         }
-                        if !core.preview && !live_active {
+                        // Words shown while asking come from this PC, also for Gemini Live.
+                        if !core.preview {
                             let (c, tap) = (core.clone(), recorder.tap());
                             let quiet = s.quiet_mode;
                             let _ = std::thread::Builder::new()
@@ -9886,6 +9933,7 @@ fn process_assistant(
 
     let ActiveAssistant {
         turn,
+        service,
         screenshot,
         app_name,
         live_active,
@@ -9900,6 +9948,32 @@ fn process_assistant(
         return;
     }
 
+    let s = core.settings();
+    let service_changed = service != assistant_service(&s);
+    if service_changed || turn != core.assistant_turn() {
+        if live_active {
+            core.live.cancel_turn();
+        }
+        if service_changed {
+            let error = "The AI service changed while you were asking. Nothing was sent.";
+            core.emit(UiEvent::AssistantReply(AssistantReply {
+                turn: core.assistant_turn(),
+                app_name,
+                scope_label: screenshot.scope_label,
+                provider_label: s.assistant_provider.label().to_owned(),
+                error: Some(error.into()),
+                ..AssistantReply::default()
+            }));
+            core.set_status(error);
+            core.set_outcome("AI service changed", 2.5);
+            core.cue(Cue::Error);
+        } else {
+            core.set_status("Screen Assistant canceled. Nothing was sent.");
+            core.set_outcome("Canceled", 1.5);
+        }
+        return;
+    }
+
     if samples.is_empty() && held > Duration::from_millis(500) {
         if live_active {
             core.live.cancel_turn();
@@ -9907,7 +9981,6 @@ fn process_assistant(
         recording_failed(core, "No audio arrived from the microphone.".into());
         return;
     }
-    let s = core.settings();
     let silence_rms = audio::silence_rms(quiet_mode);
     let secs = samples.len() as f32 / speech::SAMPLE_RATE as f32;
     if secs < 0.25 || speech::peak_window_rms(&samples) < silence_rms {
@@ -9952,8 +10025,28 @@ fn process_assistant(
                 core.set_outcome("Screen Assistant", f32::from(s.assistant_lantern_seconds.clamp(1, 5)));
                 return;
             }
+            crate::gemini_live::LiveTurnResult::Unanswered { question, reason }
+                if !cancel.load(Ordering::Acquire) =>
+            {
+                let error = live_unanswered_message(&reason);
+                core.emit(UiEvent::AssistantReply(AssistantReply {
+                    turn,
+                    question,
+                    answer: String::new(),
+                    app_name,
+                    scope_label,
+                    provider_label: "Gemini Live".into(),
+                    tts_note: None,
+                    error: Some(error.clone()),
+                    streaming: false,
+                    incomplete: false,
+                }));
+                recording_failed(core, format!("Screen Assistant failed: {error}"));
+                return;
+            }
             crate::gemini_live::LiveTurnResult::Canceled
-            | crate::gemini_live::LiveTurnResult::Ok { .. } => {
+            | crate::gemini_live::LiveTurnResult::Ok { .. }
+            | crate::gemini_live::LiveTurnResult::Unanswered { .. } => {
                 core.set_status("Screen Assistant canceled.");
                 core.set_outcome("Canceled", 1.5);
                 return;
@@ -9973,10 +10066,11 @@ fn process_assistant(
                 process_assistant_streaming(
                     core,
                     turn,
+                    &s,
                     samples,
                     screenshot,
                     app_name,
-                    Some(format!("Used streaming fallback ({reason})")),
+                    Some(live_fallback_note(&reason)),
                     cancel,
                 );
                 return;
@@ -9984,12 +10078,15 @@ fn process_assistant(
         }
     }
 
-    process_assistant_streaming(core, turn, samples, screenshot, app_name, None, cancel);
+    process_assistant_streaming(core, turn, &s, samples, screenshot, app_name, None, cancel);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_assistant_streaming(
     core: &Arc<Core>,
     turn: u64,
+    // The settings checked on release, so a later change can't send the picture somewhere else.
+    s: &Settings,
     samples: Vec<f32>,
     screenshot: crate::screen_capture::CapturedScreen,
     app_name: Option<String>,
@@ -9997,7 +10094,6 @@ fn process_assistant_streaming(
     cancel: Arc<AtomicBool>,
 ) {
     let scope_label = screenshot.scope_label.clone();
-    let s = core.settings();
     let effective_vocab = load_effective_vocab_for_core(core, &s.vocab);
 
     core.set_status("Recognising your question…");
@@ -10091,7 +10187,7 @@ fn process_assistant_streaming(
     };
 
     let result = cleanup::ask_screen_assistant_streaming(
-        &s,
+        s,
         &screenshot.image_bytes,
         screenshot.mime_type,
         &question,
@@ -10117,7 +10213,7 @@ fn process_assistant_streaming(
             if let Some(tts) = tts_stream.take() {
                 tts.finish();
             }
-            let tts_note = core.tts.take_note().or(fallback_note);
+            let tts_note = join_notes(fallback_note, core.tts.take_note());
             core.emit(UiEvent::AssistantReply(AssistantReply {
                 turn,
                 question,
@@ -19695,6 +19791,130 @@ mod tests {
         assert!(!core.assistant_active());
         assert_eq!(core.phase(), Phase::Idle);
         assert!(core.can_reload_engine());
+    }
+
+    /// Asks one Ask Screen question through a stand-in Gemini Live server, with `change` applied
+    /// while the key is still held. Returns the last answer card and what the server received.
+    fn ask_live_question(
+        start: Settings,
+        change: impl FnOnce(&Core),
+        on_message: impl Fn(&'static str, &mut tungstenite::WebSocket<std::net::TcpStream>) -> bool
+            + Send
+            + 'static,
+    ) -> (Arc<Core>, Option<AssistantReply>, Vec<&'static str>) {
+        use crate::gemini_live::tests::{live_turn, recording_server};
+        let (url, received, server) = recording_server(on_message);
+        let (mut core, events) = Core::new(start.clone(), true);
+        Arc::get_mut(&mut core).unwrap().live = crate::gemini_live::LiveManager::with_url(url, true);
+        let turn = core.assistant_turn();
+        core.live.start_turn(live_turn()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        change(&core);
+        process_assistant(
+            &core,
+            audio::Recording { samples: vec![0.3; 16_000], quiet_mode: false },
+            Duration::from_secs(1),
+            ActiveAssistant {
+                turn,
+                service: assistant_service(&start),
+                screenshot: live_turn().screenshot,
+                app_name: Some("Notepad".into()),
+                live_active: true,
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        core.live.shutdown();
+        let _ = server.join();
+        let reply = events
+            .try_iter()
+            .filter_map(|e| match e {
+                UiEvent::AssistantReply(r) => Some(r),
+                _ => None,
+            })
+            .last();
+        let received = received.lock().unwrap().clone();
+        (core, reply, received)
+    }
+
+    fn live_settings() -> Settings {
+        Settings {
+            sounds: false,
+            cloud_enabled: true,
+            assistant_provider: crate::storage::PromptProvider::Gemini,
+            assistant_live_mode: true,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn ask_screen_never_repeats_a_question_gemini_already_had() {
+        let (core, reply, received) = ask_live_question(live_settings(), |_| {}, |kind, _| kind != "end");
+        assert_eq!(received.last(), Some(&"end"));
+        let reply = reply.expect("an error card");
+        let error = reply.error.expect("the card explains what happened");
+        assert!(error.contains("didn't send it again") && error.contains("charged separately"), "{error}");
+        assert_eq!(reply.turn, core.assistant_turn());
+        // Standard Gemini would need the speech engine first, which this Core doesn't have.
+        assert!(!core.shared.lock().unwrap().recording_error.contains("speech engine"));
+    }
+
+    #[test]
+    fn ask_screen_sends_nothing_after_the_ai_service_changes() {
+        type Change = fn(&mut Settings);
+        let changes: [(&str, Change); 6] = [
+            ("another cloud service", |s| s.assistant_provider = crate::storage::PromptProvider::Anthropic),
+            ("a local model", |s| s.assistant_provider = crate::storage::PromptProvider::Local),
+            ("standard Gemini", |s| s.assistant_live_mode = false),
+            ("another Live model", |s| s.assistant_live_model = "gemini-3.8-live".into()),
+            ("another standard model", |s| s.gemini_model = "another-model".into()),
+            ("cloud AI off", |s| s.cloud_enabled = false),
+        ];
+        for (name, change) in changes {
+            let (core, reply, received) =
+                ask_live_question(live_settings(), |core| change(&mut core.settings.lock().unwrap()), |_, _| true);
+            assert!(received.is_empty(), "{name}: sent {received:?}");
+            let reply = reply.unwrap_or_else(|| panic!("{name}: no card"));
+            assert_eq!(
+                reply.error.as_deref(),
+                Some("The AI service changed while you were asking. Nothing was sent."),
+                "{name}"
+            );
+            assert_eq!(reply.turn, core.assistant_turn(), "{name}: the card would be ignored");
+        }
+
+        // Switching away and back also stops the question, because it retired this one.
+        let (_, _, received) = ask_live_question(live_settings(), |core| core.cancel_assistant_stream(), |_, _| true);
+        assert!(received.is_empty(), "sent {received:?}");
+
+        // Settings that don't decide where the picture goes must not get in the way.
+        let (_, reply, received) = ask_live_question(
+            live_settings(),
+            |core| core.settings.lock().unwrap().assistant_lantern_seconds = 5,
+            |kind, _| kind != "end",
+        );
+        assert_eq!(received.last(), Some(&"end"));
+        assert!(!reply.unwrap().error.unwrap().contains("service changed"));
+    }
+
+    #[test]
+    fn ask_screen_card_keeps_the_takeover_note_when_the_voice_also_has_one() {
+        let note = live_fallback_note("Gemini Live closed unexpectedly.");
+        assert!(note.contains("standard Gemini") && note.contains("charged separately"), "{note}");
+        let both = join_notes(Some(note.clone()), Some("Spoke with Windows voice.".into())).unwrap();
+        assert!(both.starts_with(&note) && both.ends_with("Spoke with Windows voice."), "{both}");
+        assert_eq!(join_notes(None, Some("b".into())).as_deref(), Some("b"));
+        assert_eq!(join_notes(Some("a".into()), None).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn ask_screen_local_service_ignores_the_cloud_switch() {
+        let mut s = Settings { assistant_provider: crate::storage::PromptProvider::Local, ..Settings::default() };
+        s.cloud_enabled = false;
+        let start = assistant_service(&s);
+        s.cloud_enabled = true;
+        assert_eq!(start, assistant_service(&s));
+        s.assistant_local_model = "another-vision-model".into();
+        assert_ne!(start, assistant_service(&s));
     }
 
     #[test]

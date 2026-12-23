@@ -1,10 +1,9 @@
 //! Pure-Rust on-demand Gemini Live API WebSocket client (`BidiGenerateContent`).
 //!
-//! Connects strictly on Screen Assistant hotkey press, streams captured JPEG + live 16 kHz PCM
-//! microphone audio while held, plays Gemini's native 24 kHz voice immediately upon release, stays
+//! Connects strictly on Screen Assistant hotkey press, but sends nothing about the question until it
+//! is released: then one JPEG and the recorded 16 kHz PCM. Plays Gemini's native 24 kHz voice, stays
 //! warm for 15 s for instant follow-up turns on the same socket, and closes cleanly ($0 idle cost).
 
-use crate::audio::LiveTap;
 use crate::screen_capture::CapturedScreen;
 use crate::tts::StreamingPcmPlayer;
 use base64::Engine as _;
@@ -71,8 +70,6 @@ const VOICE_PREVIEW_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_VOICE_PREVIEW_PCM_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LIVE_TURN_PCM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LIVE_TRANSCRIPT_BYTES: usize = 64 * 1024;
-const MIN_STREAM_SAMPLES: usize = 320; // 20 ms at 16 kHz
-const SPEECH_GATE_MIN_SAMPLES: usize = 4000; // 250 ms at 16 kHz
 
 fn push_capped_str(buf: &mut String, delta: &str, max_bytes: usize) {
     let avail = max_bytes.saturating_sub(buf.len());
@@ -728,7 +725,10 @@ pub enum LiveTurnResult {
         incomplete: bool,
     },
     Canceled,
+    /// Live failed before Gemini had the whole question, so standard Gemini can take over.
     FallbackError(String),
+    /// Live failed after the whole question was sent. Sending it again could be charged twice.
+    Unanswered { question: String, reason: String },
 }
 
 pub struct LiveTurnStart {
@@ -737,8 +737,6 @@ pub struct LiveTurnStart {
     pub voice: String,
     pub voice_hint: String,
     pub screenshot: CapturedScreen,
-    pub tap: LiveTap,
-    pub silence_rms: f32,
     pub on_progress: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_repaint: Arc<dyn Fn() + Send + Sync>,
 }
@@ -753,13 +751,12 @@ struct TurnSpec {
     model: String,
     voice_hint: String,
     screenshot: CapturedScreen,
-    tap: LiveTap,
-    silence_rms: f32,
     turn_gen: u64,
     on_progress: Arc<dyn Fn(String, String) + Send + Sync>,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
     stop_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
+    all_sent: Arc<AtomicBool>,
     finish_rx: mpsc::Receiver<FinishSignal>,
     result_tx: mpsc::SyncSender<LiveTurnResult>,
 }
@@ -795,6 +792,7 @@ struct ActiveTurnHandle {
     finish_tx: mpsc::SyncSender<FinishSignal>,
     result_rx: mpsc::Receiver<LiveTurnResult>,
     cancel_flag: Arc<AtomicBool>,
+    all_sent: Arc<AtomicBool>,
 }
 
 pub struct LiveManager {
@@ -891,6 +889,7 @@ impl LiveManager {
         let (result_tx, result_rx) = mpsc::sync_channel::<LiveTurnResult>(1);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let all_sent = Arc::new(AtomicBool::new(false));
 
         let model = effective_live_model(&req.model).to_owned();
         let voice = effective_live_voice(&req.voice).to_owned();
@@ -900,13 +899,12 @@ impl LiveManager {
             model: model.clone(),
             voice_hint: voice_hint.clone(),
             screenshot: req.screenshot,
-            tap: req.tap,
-            silence_rms: req.silence_rms,
             turn_gen,
             on_progress: req.on_progress,
             on_repaint: req.on_repaint,
             stop_flag: stop_flag.clone(),
             cancel_flag: cancel_flag.clone(),
+            all_sent: all_sent.clone(),
             finish_rx,
             result_tx,
         });
@@ -988,6 +986,7 @@ impl LiveManager {
             finish_tx,
             result_rx,
             cancel_flag,
+            all_sent,
         });
         Ok(())
     }
@@ -1006,17 +1005,26 @@ impl LiveManager {
         let _ = handle
             .finish_tx
             .try_send(FinishSignal::Finish(final_samples_16k.to_vec()));
+        // The sound is uploaded after release, so allow a longer question more time to get there.
+        let upload = Duration::from_secs_f32(final_samples_16k.len() as f32 / 16_000.0);
+        let no_result = |reason: &str| {
+            handle.cancel_flag.store(true, Ordering::SeqCst);
+            if handle.all_sent.load(Ordering::SeqCst) {
+                LiveTurnResult::Unanswered { question: String::new(), reason: reason.into() }
+            } else {
+                LiveTurnResult::FallbackError(reason.into())
+            }
+        };
         match handle
             .result_rx
-            .recv_timeout(TURN_REPLY_TIMEOUT + SETUP_TIMEOUT)
+            .recv_timeout(SETUP_TIMEOUT + upload + TURN_REPLY_TIMEOUT)
         {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                LiveTurnResult::FallbackError("Gemini Live session ended unexpectedly.".into())
+                no_result("Gemini Live session ended unexpectedly.")
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                handle.cancel_flag.store(true, Ordering::Release);
-                LiveTurnResult::FallbackError("Gemini Live timed out waiting for a reply.".into())
+                no_result("Gemini Live timed out waiting for a reply.")
             }
         }
     }
@@ -1162,39 +1170,21 @@ fn connect_and_setup(
     Err("Gemini Live timed out waiting for session setup.".into())
 }
 
-fn send_tap_chunk(
+/// Sends the recorded question. Returns `false` if it was canceled partway.
+fn send_recording(
     ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
-    tap: &LiveTap,
-    cursor: &mut usize,
-    end: usize,
-) -> Result<(), String> {
-    if end <= *cursor {
-        return Ok(());
-    }
-    let samples = tap.range_16k(*cursor, end);
-    if samples.is_empty() {
-        return Ok(());
-    }
-    *cursor += samples.len();
-    let pcm = f32_to_pcm16_le(&samples);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(pcm);
-    ws_send_json(ws, &build_audio_message(&b64))
-}
-
-fn send_final_tail(
-    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
-    final_samples: &[f32],
-    cursor: &mut usize,
-) -> Result<(), String> {
+    samples_16k: &[f32],
+    cancel_flag: &AtomicBool,
+) -> Result<bool, String> {
     const CHUNK_SAMPLES: usize = 3200; // 200 ms at 16 kHz
-    while *cursor < final_samples.len() {
-        let next_end = (*cursor + CHUNK_SAMPLES).min(final_samples.len());
-        let pcm = f32_to_pcm16_le(&final_samples[*cursor..next_end]);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(pcm);
+    for chunk in samples_16k.chunks(CHUNK_SAMPLES) {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(f32_to_pcm16_le(chunk));
         ws_send_json(ws, &build_audio_message(&b64))?;
-        *cursor = next_end;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn run_single_turn(
@@ -1209,13 +1199,12 @@ fn run_single_turn(
         model,
         voice_hint: _,
         screenshot,
-        tap,
-        silence_rms,
         turn_gen,
         on_progress,
         on_repaint,
         stop_flag,
         cancel_flag,
+        all_sent,
         finish_rx,
         result_tx,
     } = *spec;
@@ -1231,53 +1220,22 @@ fn run_single_turn(
         (keep_socket, res)
     };
 
-    let mut media_started = false;
-    let start_media = |ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
-                       media_started: &mut bool|
-     -> Result<(), String> {
-        if *media_started {
-            return Ok(());
-        }
-        let img_b64 = base64::engine::general_purpose::STANDARD.encode(&screenshot.image_bytes);
-        ws_send_json(ws, &build_video_message(screenshot.mime_type, &img_b64))?;
-        ws_send_json(ws, &build_activity_start_message())?;
-        *media_started = true;
-        Ok(())
-    };
-
     set_ws_read_timeout(ws, Some(Duration::from_millis(25)));
 
     let mut question = String::new();
     let mut answer = String::new();
-    let mut cursor = 0usize;
-    let mut gate_checked = 0usize;
+    // While the user is still asking, only keep the connection healthy. Nothing is sent until
+    // release, so canceling before then always means Gemini got none of the question.
     let final_samples: Vec<f32> = loop {
         if cancel_flag.load(Ordering::Acquire) {
-            return finish_and_send(LiveTurnResult::Canceled, !media_started);
+            return finish_and_send(LiveTurnResult::Canceled, true);
         }
         match finish_rx.try_recv() {
             Ok(FinishSignal::Finish(samples)) => break samples,
             Ok(FinishSignal::Cancel) | Err(mpsc::TryRecvError::Disconnected) => {
-                return finish_and_send(LiveTurnResult::Canceled, !media_started);
+                return finish_and_send(LiveTurnResult::Canceled, true);
             }
             Err(mpsc::TryRecvError::Empty) => {}
-        }
-
-        let avail = tap.len_16k();
-        if !media_started && avail >= SPEECH_GATE_MIN_SAMPLES && avail > gate_checked {
-            let win_start = gate_checked.saturating_sub(1600);
-            let win = tap.range_16k(win_start, avail);
-            gate_checked = avail;
-            if crate::speech::peak_window_rms(&win) >= silence_rms {
-                if let Err(e) = start_media(ws, &mut media_started) {
-                    return finish_and_send(LiveTurnResult::FallbackError(e), false);
-                }
-            }
-        }
-        if media_started && avail.saturating_sub(cursor) >= MIN_STREAM_SAMPLES {
-            if let Err(e) = send_tap_chunk(ws, &tap, &mut cursor, avail) {
-                return finish_and_send(LiveTurnResult::FallbackError(e), false);
-            }
         }
 
         match ws_read_events(ws) {
@@ -1290,14 +1248,6 @@ fn run_single_turn(
             Ok(Some((false, evs))) => {
                 for ev in evs {
                     match ev {
-                        LiveServerEvent::InputTranscript(delta) => {
-                            push_capped_str(&mut question, &delta, MAX_LIVE_TRANSCRIPT_BYTES);
-                            on_progress(question.trim().to_owned(), answer.trim().to_owned());
-                        }
-                        LiveServerEvent::OutputTranscript(delta) => {
-                            push_capped_str(&mut answer, &delta, MAX_LIVE_TRANSCRIPT_BYTES);
-                            on_progress(question.trim().to_owned(), answer.trim().to_owned());
-                        }
                         LiveServerEvent::Error(err) => {
                             return finish_and_send(LiveTurnResult::FallbackError(err), false);
                         }
@@ -1309,6 +1259,7 @@ fn run_single_turn(
                                 false,
                             );
                         }
+                        // Nothing was sent yet, so any words here are left over from the last question.
                         _ => {}
                     }
                 }
@@ -1318,14 +1269,26 @@ fn run_single_turn(
         }
     };
 
-    if let Err(e) = start_media(ws, &mut media_started) {
-        return finish_and_send(LiveTurnResult::FallbackError(e), false);
+    if cancel_flag.load(Ordering::Acquire) {
+        return finish_and_send(LiveTurnResult::Canceled, true);
     }
-    if let Err(e) = send_final_tail(ws, &final_samples, &mut cursor) {
-        return finish_and_send(LiveTurnResult::FallbackError(e), false);
+    let img_b64 = base64::engine::general_purpose::STANDARD.encode(&screenshot.image_bytes);
+    let uploaded = ws_send_json(ws, &build_video_message(screenshot.mime_type, &img_b64))
+        .and_then(|()| ws_send_json(ws, &build_activity_start_message()))
+        .and_then(|()| send_recording(ws, &final_samples, &cancel_flag));
+    match uploaded {
+        Ok(true) => {}
+        Ok(false) => return finish_and_send(LiveTurnResult::Canceled, false),
+        Err(e) => return finish_and_send(LiveTurnResult::FallbackError(e), false),
     }
-    if let Err(e) = ws_send_json(ws, &build_activity_end_message()) {
-        return finish_and_send(LiveTurnResult::FallbackError(e), false);
+    // Mark it sent before sending the end signal, then check for a cancel. `finish_turn` does the
+    // reverse, so a question Gemini may answer is never treated as unsent and asked again.
+    all_sent.store(true, Ordering::SeqCst);
+    if cancel_flag.load(Ordering::SeqCst) {
+        return finish_and_send(LiveTurnResult::Canceled, false);
+    }
+    if let Err(reason) = ws_send_json(ws, &build_activity_end_message()) {
+        return finish_and_send(LiveTurnResult::Unanswered { question, reason }, false);
     }
 
     let mut received_pcm_bytes: usize = 0;
@@ -1356,6 +1319,10 @@ fn run_single_turn(
             tts_note: note,
             incomplete,
         }
+    };
+    let unanswered = |question: &str, reason: &str| LiveTurnResult::Unanswered {
+        question: question.trim().to_owned(),
+        reason: reason.to_owned(),
     };
 
     while Instant::now() < reply_deadline {
@@ -1412,9 +1379,7 @@ fn run_single_turn(
                             if !audio_started && answer.trim().is_empty() && playback_note.is_none()
                             {
                                 return finalize_reply(
-                                    LiveTurnResult::FallbackError(
-                                        "Gemini Live returned an empty reply.".into(),
-                                    ),
+                                    unanswered(&question, "Gemini Live returned an empty reply."),
                                     false,
                                     player,
                                 );
@@ -1426,7 +1391,7 @@ fn run_single_turn(
                             let res = if audio_started || !answer.trim().is_empty() {
                                 build_ok(&question, &answer, playback_note.take().or(Some(err)), true)
                             } else {
-                                LiveTurnResult::FallbackError(err)
+                                unanswered(&question, &err)
                             };
                             return finalize_reply(res, false, player);
                         }
@@ -1441,9 +1406,7 @@ fn run_single_turn(
                                     true,
                                 )
                             } else {
-                                LiveTurnResult::FallbackError(
-                                    "Gemini Live requested reconnect.".into(),
-                                )
+                                unanswered(&question, "Gemini Live requested reconnect.")
                             };
                             return finalize_reply(res, false, player);
                         }
@@ -1461,7 +1424,7 @@ fn run_single_turn(
                             true,
                         )
                     } else {
-                        LiveTurnResult::FallbackError("Gemini Live closed unexpectedly.".into())
+                        unanswered(&question, "Gemini Live closed unexpectedly.")
                     };
                     return finalize_reply(res, false, player);
                 }
@@ -1478,7 +1441,7 @@ fn run_single_turn(
                         true,
                     )
                 } else {
-                    LiveTurnResult::FallbackError(err)
+                    unanswered(&question, &err)
                 };
                 return finalize_reply(res, false, player);
             }
@@ -1495,7 +1458,7 @@ fn run_single_turn(
             true,
         )
     } else {
-        LiveTurnResult::FallbackError("Gemini Live timed out waiting for a reply.".into())
+        unanswered(&question, "Gemini Live timed out waiting for a reply.")
     };
     finalize_reply(res, false, player)
 }
@@ -1765,7 +1728,7 @@ pub(crate) fn preview_voice_stream(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
@@ -1952,15 +1915,13 @@ mod tests {
                 voice: String::new(),
                 voice_hint: String::new(),
                 screenshot: screen.clone(),
-                tap: LiveTap::default(),
-                silence_rms: 0.008,
                 on_progress: Arc::new(move |_q, _a| {
                     p_cb.fetch_add(1, Ordering::Relaxed);
                 }),
                 on_repaint: Arc::new(|| {}),
             })
             .expect("start_turn");
-            // Even with an empty LiveTap (simulating recorder.stop()), final tail samples must stream.
+            // The whole recording is sent on release.
             let res = mgr.finish_turn(&tail_samples, false);
             assert_eq!(
                 res,
@@ -2288,8 +2249,6 @@ mod tests {
             voice: String::new(),
             voice_hint: String::new(),
             screenshot: screen.clone(),
-            tap: LiveTap::default(),
-            silence_rms: 0.008,
             on_progress: Arc::new(|_, _| {}),
             on_repaint: Arc::new(|| {}),
         })
@@ -2306,8 +2265,6 @@ mod tests {
             voice: String::new(),
             voice_hint: String::new(),
             screenshot: screen,
-            tap: LiveTap::default(),
-            silence_rms: 0.008,
             on_progress: Arc::new(|_, _| {}),
             on_repaint: Arc::new(|| {}),
         })
@@ -2327,6 +2284,188 @@ mod tests {
             0,
             "silent or canceled turn must never upload audio"
         );
+    }
+
+    /// What the stand-in Gemini server received: "video", "start", "audio" or "end", in order.
+    pub(crate) type Received = Arc<Mutex<Vec<&'static str>>>;
+
+    fn received_kind(text: &str) -> &'static str {
+        let v: Value = serde_json::from_str(text).unwrap();
+        let input = &v["realtimeInput"];
+        if input["video"].is_object() {
+            "video"
+        } else if input["activityStart"].is_object() {
+            "start"
+        } else if input["audio"].is_object() {
+            "audio"
+        } else if input["activityEnd"].is_object() {
+            "end"
+        } else {
+            "other"
+        }
+    }
+
+    /// Accepts one connection, completes setup, then records messages until `on_message` says stop.
+    pub(crate) fn recording_server(
+        on_message: impl Fn(&'static str, &mut WebSocket<TcpStream>) -> bool + Send + 'static,
+    ) -> (String, Received, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let received = Received::default();
+        let log = Arc::clone(&received);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _ = ws.read().unwrap();
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into())).unwrap();
+            while let Ok(msg) = ws.read() {
+                let Message::Text(t) = msg else { continue };
+                let kind = received_kind(&t);
+                log.lock().unwrap().push(kind);
+                if !on_message(kind, &mut ws) {
+                    break;
+                }
+            }
+        });
+        (url, received, server)
+    }
+
+    pub(crate) fn live_turn() -> LiveTurnStart {
+        LiveTurnStart {
+            api_key: "test-key".into(),
+            model: String::new(),
+            voice: String::new(),
+            voice_hint: String::new(),
+            screenshot: CapturedScreen {
+                image_bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
+                mime_type: "image/jpeg",
+                scope_label: "Active window".into(),
+            },
+            on_progress: Arc::new(|_, _| {}),
+            on_repaint: Arc::new(|| {}),
+        }
+    }
+
+    fn tone(seconds: f32) -> Vec<f32> {
+        (0..(seconds * 16_000.0) as usize)
+            .map(|i| 0.3 * (i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin())
+            .collect()
+    }
+
+    #[test]
+    fn nothing_is_sent_when_a_question_is_canceled_before_release() {
+        // The Live code isn't given the microphone at all: it only gets the recording on release.
+        for silent_release in [false, true] {
+            let (url, received, server) = recording_server(|_, _| true);
+            let mgr = LiveManager::with_url(url, true);
+            mgr.start_turn(live_turn()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            if silent_release {
+                assert_eq!(mgr.finish_turn(&tone(1.0), true), LiveTurnResult::Canceled);
+            }
+            mgr.cancel_turn();
+            let _ = server.join();
+            assert_eq!(*received.lock().unwrap(), Vec::<&str>::new(), "silent: {silent_release}");
+        }
+    }
+
+    #[test]
+    fn release_sends_one_picture_then_all_the_sound() {
+        let (url, received, server) = recording_server(|kind, ws| {
+            if kind == "end" {
+                let reply = r#"{"serverContent":{"outputTranscription":{"text":"Yes."},"turnComplete":true}}"#;
+                ws.send(Message::Text(reply.into())).unwrap();
+            }
+            kind != "end"
+        });
+        let mgr = LiveManager::with_url(url, true);
+        let question = tone(1.0);
+        mgr.start_turn(live_turn()).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(received.lock().unwrap().is_empty(), "sent before release");
+        let res = mgr.finish_turn(&question, false);
+        assert!(matches!(res, LiveTurnResult::Ok { incomplete: false, .. }), "{res:?}");
+        mgr.shutdown();
+        let _ = server.join();
+        assert_eq!(
+            *received.lock().unwrap(),
+            ["video", "start", "audio", "audio", "audio", "audio", "audio", "end"]
+        );
+    }
+
+    #[test]
+    fn canceling_during_the_upload_stops_the_rest() {
+        let (first_audio_tx, first_audio_rx) = mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let resume_rx = Mutex::new(resume_rx);
+        let paused = AtomicBool::new(false);
+        let (url, received, server) = recording_server(move |kind, _| {
+            // Stop reading at the first sound, so the rest of the upload has to wait.
+            if kind == "audio" && !paused.swap(true, Ordering::SeqCst) {
+                first_audio_tx.send(()).unwrap();
+                let _ = resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(4));
+            }
+            true
+        });
+        let mgr = Arc::new(LiveManager::with_url(url, true));
+        let question = vec![0.3_f32; 16_000 * 300];
+        let total_chunks = question.len() / 3200;
+        mgr.start_turn(live_turn()).unwrap();
+        let asking = {
+            let mgr = Arc::clone(&mgr);
+            std::thread::spawn(move || mgr.finish_turn(&question, false))
+        };
+        first_audio_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        mgr.cancel_turn();
+        resume_tx.send(()).unwrap();
+        assert_eq!(asking.join().unwrap(), LiveTurnResult::Canceled);
+        let _ = server.join();
+        let received = received.lock().unwrap();
+        let sent = received.iter().filter(|k| **k == "audio").count();
+        assert!(sent < total_chunks, "all {total_chunks} pieces were sent after the cancel");
+        assert!(!received.contains(&"end"));
+    }
+
+    #[test]
+    fn an_answer_cut_off_by_a_lost_connection_is_marked_incomplete() {
+        let (url, _, server) = recording_server(|kind, ws| {
+            if kind == "end" {
+                let part = r#"{"serverContent":{"outputTranscription":{"text":"Only proceed if"}}}"#;
+                ws.send(Message::Text(part.into())).unwrap();
+            }
+            kind != "end"
+        });
+        let mgr = LiveManager::with_url(url, true);
+        mgr.start_turn(live_turn()).unwrap();
+        let res = mgr.finish_turn(&tone(1.0), false);
+        assert!(
+            matches!(&res, LiveTurnResult::Ok { answer, incomplete: true, .. } if answer == "Only proceed if"),
+            "{res:?}"
+        );
+        mgr.shutdown();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_lost_connection_only_falls_back_before_everything_was_sent() {
+        // Lost partway through the upload: Gemini never got the whole question.
+        let (url, _, server) = recording_server(|kind, _| kind != "audio");
+        let mgr = LiveManager::with_url(url, true);
+        mgr.start_turn(live_turn()).unwrap();
+        let res = mgr.finish_turn(&vec![0.3; 16_000 * 300], false);
+        assert!(matches!(res, LiveTurnResult::FallbackError(_)), "{res:?}");
+        mgr.shutdown();
+        let _ = server.join();
+
+        // Lost after the upload: asking again could be charged twice, so never do it silently.
+        let (url, _, server) = recording_server(|kind, _| kind != "end");
+        let mgr = LiveManager::with_url(url, true);
+        mgr.start_turn(live_turn()).unwrap();
+        let res = mgr.finish_turn(&tone(1.0), false);
+        assert!(matches!(res, LiveTurnResult::Unanswered { .. }), "{res:?}");
+        mgr.shutdown();
+        let _ = server.join();
     }
 
     #[test]
@@ -2412,8 +2551,6 @@ mod tests {
             voice: String::new(),
             voice_hint: String::new(),
             screenshot: screen.clone(),
-            tap: LiveTap::default(),
-            silence_rms: 0.008,
             on_progress: Arc::new(|_, _| {}),
             on_repaint: Arc::new(|| {}),
         })
@@ -2426,8 +2563,6 @@ mod tests {
             voice: String::new(),
             voice_hint: String::new(),
             screenshot: screen.clone(),
-            tap: LiveTap::default(),
-            silence_rms: 0.008,
             on_progress: Arc::new(|_, _| {}),
             on_repaint: Arc::new(|| {}),
         })
@@ -2446,8 +2581,6 @@ mod tests {
             voice: String::new(),
             voice_hint: String::new(),
             screenshot: screen,
-            tap: LiveTap::default(),
-            silence_rms: 0.008,
             on_progress: Arc::new(|_, _| {}),
             on_repaint: Arc::new(|| {}),
         })
@@ -2540,8 +2673,6 @@ mod tests {
             voice: String::new(),
             voice_hint: String::new(),
             screenshot: screen.clone(),
-            tap: LiveTap::default(),
-            silence_rms: 0.008,
             on_progress: Arc::new(|_, _| {}),
             on_repaint: Arc::new(|| {}),
         })
@@ -2566,8 +2697,6 @@ mod tests {
             voice: String::new(),
             voice_hint: String::new(),
             screenshot: screen,
-            tap: LiveTap::default(),
-            silence_rms: 0.008,
             on_progress: Arc::new(|_, _| {}),
             on_repaint: Arc::new(|| {}),
         })
@@ -2590,7 +2719,7 @@ mod tests {
     }
 
     #[test]
-    fn hold_loop_preserves_early_input_transcript_and_stale_gen_cannot_clear_speaking() {
+    fn early_input_transcript_is_kept_and_stale_gen_cannot_clear_speaking() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -2600,21 +2729,30 @@ mod tests {
             let mut ws = tungstenite::accept(stream).unwrap();
             let _ = ws.read().unwrap();
             ws.send(Message::Text(r#"{"setupComplete":{}}"#.into())).unwrap();
-            // Emit real-time inputTranscription while client is still holding (before activityEnd).
+            // Words left over from an earlier question must not join this one.
             ws.send(Message::Text(
-                json!({
-                    "serverContent": {
-                        "inputTranscription": {"text": "Early question part "}
-                    }
-                })
-                .to_string()
-                .into(),
+                r#"{"serverContent":{"inputTranscription":{"text":"Old question. "}}}"#.into(),
             ))
             .unwrap();
+            let mut early_sent = false;
             loop {
                 let msg = ws.read().unwrap();
                 if let Message::Text(t) = msg {
                     let v: Value = serde_json::from_str(&t).unwrap();
+                    // Emit real-time inputTranscription before activityEnd.
+                    if v["realtimeInput"]["audio"].is_object() && !early_sent {
+                        early_sent = true;
+                        ws.send(Message::Text(
+                            json!({
+                                "serverContent": {
+                                    "inputTranscription": {"text": "Early question part "}
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .unwrap();
+                    }
                     if v["realtimeInput"]["activityEnd"].is_object() {
                         break;
                     }
@@ -2649,13 +2787,11 @@ mod tests {
             voice: String::new(),
             voice_hint: String::new(),
             screenshot: screen,
-            tap: LiveTap::default(),
-            silence_rms: 0.008,
             on_progress: Arc::new(|_, _| {}),
             on_repaint: Arc::new(|| {}),
         })
         .unwrap();
-        // Hold long enough for the hold-loop `ws_read_events` to drain the early inputTranscription frame.
+        // Hold long enough for the hold loop to read the leftover words from the earlier question.
         std::thread::sleep(Duration::from_millis(120));
         let res = mgr.finish_turn(&tail, false);
         assert_eq!(
