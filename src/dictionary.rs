@@ -508,7 +508,7 @@ fn is_apostrophe(c: char) -> bool {
 }
 
 /// Returns `true` when `text[start..end]` sits adjacent to an intra-word apostrophe contraction
-/// (e.g. `'t`, `'s`, `don't`, `cat's`, `don’t`).
+/// (e.g. `'t`, `'s`, `don't`, `don’t`). A trailing possessive such as `cat's` is not one.
 fn is_apostrophe_contraction_boundary(text: &str, start: usize, end: usize) -> bool {
     let before = &text[..start];
     let after = &text[end..];
@@ -524,8 +524,10 @@ fn is_apostrophe_contraction_boundary(text: &str, start: usize, end: usize) -> b
 
     if let Some(next) = after.chars().next() {
         if is_apostrophe(next) {
+            // `drafter's` still names the drafter, so only the word itself is replaced.
             let after_apos = &after[next.len_utf8()..];
-            if after_apos.chars().next().is_some_and(is_word_char) {
+            let unowned = after_apos.strip_prefix(['s', 'S']).unwrap_or(after_apos);
+            if unowned.chars().next().is_some_and(is_word_char) {
                 return true;
             }
         }
@@ -611,7 +613,7 @@ fn compile_wrong_regex(wrong: &str, case_sensitive: bool, flexible: bool) -> Opt
 /// - Keeps phrases on one line. Unambiguous, case-insensitive manual aliases also accept
 ///   typographic variants of apostrophes and hyphens inside words.
 /// - Uses [`crate::formatting::has_whole_word_boundaries`] and skips apostrophe contractions
-///   (e.g. `'t`, `'s`, `don't`, `cat's`).
+///   (e.g. `'t`, `'s`, `don't`), while a corrected name keeps its possessive `'s`.
 /// - Skips protected spans (code blocks/inline code, URLs, emails, and technical literals).
 /// - Preserves sentence-initial capitalization when `!case_sensitive` and `right` is lowercase
 ///   except for protected literals and internal camelCase styling such as `iPhone` or `macOS`.
@@ -1154,10 +1156,14 @@ mod tests {
         for input in [
             "Sean Oneal", "Sean O’Nealy",
             "Pat O’Neil", "pat o'neil", "twenty one Elm", "twenty—one Elm",
-            "Sean O’Neal’s", "unsean O’Neal", "see `sean o’neal`.",
+            "unsean O’Neal", "see `sean o’neal`.",
         ] {
             assert_eq!(apply_replacements(input, &entries), (input.to_owned(), vec![], 0));
         }
+        assert_eq!(
+            apply_replacements("Sean O’Neal’s", &entries),
+            ("Shawn O’Neill’s".to_owned(), vec![1], 1)
+        );
     }
 
     #[test]
@@ -1231,6 +1237,18 @@ mod tests {
         assert_eq!(out3, "I don't touch cat's bowl, don’t worry.");
         assert!(ids3.is_empty());
         assert_eq!(count3, 0);
+
+        // A corrected name keeps its correction when it owns something.
+        for (said, expected) in [
+            ("I read drafter's notes.", "I read draftr's notes."),
+            ("Drafter’s notes are here.", "Draftr’s notes are here."),
+            ("The whisper flow's price.", "The Wispr Flow's price."),
+            ("Don't use don's bag.", "Don't use Donald's bag."),
+            ("Drafter'll and drafter'd stay.", "Drafter'll and drafter'd stay."),
+            ("My drafter'small typo.", "My drafter'small typo."),
+        ] {
+            assert_eq!(apply_replacements(said, &entries).0, expected);
+        }
 
         // Case-sensitive rule only replaces exact case; already-matching text is not counted as a hit.
         let (out4, ids4, count4) = apply_replacements("Run cuda vs CUDA and Wispr.", &entries);
