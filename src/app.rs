@@ -377,6 +377,16 @@ struct LabStageMetric {
     status: &'static str,
 }
 
+fn read_with_retry<T>(mut read: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for _ in 0..2 {
+        if let Ok(value) = read() {
+            return Ok(value);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    read()
+}
+
 fn can_reload_speech_runtime_now(
     preview: bool,
     phase: Phase,
@@ -713,6 +723,8 @@ pub struct DraftrApp {
     pending_gemini_model: Option<(String, DebouncedEdit)>,
     pending_live_model: Option<(String, DebouncedEdit)>,
     settings_read_only: bool,
+    /// The engine is using an edit that could not be saved, so undoing it must reach the engine too.
+    engine_has_unsaved_settings: bool,
     data_changed_retry: Option<(u8, Instant)>,
     lab_app_context: Option<String>,
     lab_metrics: VecDeque<LabStageMetric>,
@@ -1398,6 +1410,7 @@ impl DraftrApp {
             pending_gemini_model: None,
             pending_live_model: None,
             settings_read_only,
+            engine_has_unsaved_settings: false,
             data_changed_retry: None,
             lab_app_context,
             lab_metrics: VecDeque::new(),
@@ -2702,6 +2715,24 @@ impl DraftrApp {
         self.flush_lab_draft();
     }
 
+    /// Call before other text replaces the editor's. Text that could not be saved moves to Kept.
+    fn keep_unsaved_lab_draft(&mut self) {
+        let draft = &self.lab_ui.draft;
+        let unsaved = self.lab_draft_save_error.is_some() || self.runtime.workspace.is_read_only();
+        if !unsaved || draft.trim().is_empty() || self.favorites.iter().any(|f| f.text == *draft) {
+            return;
+        }
+        self.runtime
+            .retained
+            .push((draft.clone(), "Kept because this draft could not be saved.".into()));
+        self.runtime.sync_retained_ids();
+    }
+
+    fn report_lab_switch_failure(&mut self) {
+        self.sync_lab_ui();
+        self.lab_ui.error = Some("Draftr could not save this change, so your draft was left as it was. Try again.".into());
+    }
+
     fn clear_lab_unsaved_guards(&mut self) {
         self.lab_draft_dirty = None;
         self.lab_draft_save_error = None;
@@ -2739,7 +2770,7 @@ impl DraftrApp {
     }
 
     fn flush_meeting_my_notes(&mut self) {
-        let Some((note_id, my_notes, edited_at)) = self.meeting_ui.dirty_my_notes.take() else {
+        let Some((note_id, my_notes, _)) = self.meeting_ui.dirty_my_notes.take() else {
             return;
         };
         if self.preview() {
@@ -2753,7 +2784,8 @@ impl DraftrApp {
             {
                 Ok(_) => self.sync_meetings_ui(),
                 Err(e) => {
-                    self.meeting_ui.dirty_my_notes = Some((note_id, my_notes, edited_at));
+                    let retry_at = Instant::now() + Duration::from_secs(2);
+                    self.meeting_ui.dirty_my_notes = Some((note_id, my_notes, retry_at));
                     self.push_storage_warning(format!("Could not save meeting notes: {e}"));
                 }
             }
@@ -2929,7 +2961,11 @@ impl DraftrApp {
         if let Some((dirty_id, _, edited_at)) = self.meeting_ui.dirty_my_notes.as_ref() {
             let my_notes_focused =
                 ctx.memory(|m| m.has_focus(egui::Id::new(("meeting_my_notes", *dirty_id))));
-            if !my_notes_focused || now.duration_since(*edited_at) >= Duration::from_millis(600) {
+            // A failed save sets `edited_at` ahead, so a locked file is not retried on every frame.
+            let retry_ready = now >= *edited_at;
+            if retry_ready
+                && (!my_notes_focused || now.duration_since(*edited_at) >= Duration::from_millis(600))
+            {
                 self.flush_meeting_my_notes();
             }
         }
@@ -4049,6 +4085,21 @@ impl DraftrApp {
         let result = self.mutate_dictionary_at(None, f);
         if result.is_ok() { self.dictionary_ui.presets.invalidate_words(); }
         result
+    }
+
+    fn apply_dictionary_update_from(&mut self, path: &std::path::Path) {
+        let loaded = {
+            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+            read_with_retry(|| crate::dictionary::load_from_strict(path))
+        };
+        // A file that is briefly locked is not an empty one. Keep the words already loaded.
+        match loaded {
+            Ok(dict) => {
+                self.dictionary = dict;
+                self.sync_vocab_from_dictionary(true);
+            }
+            Err(e) => eprintln!("kept the loaded dictionary: {e}"),
+        }
     }
 
     fn sync_vocab_from_dictionary(&mut self, mark_voice_profile_dirty: bool) {
@@ -5882,10 +5933,16 @@ impl DraftrApp {
                 UiAction::LabNewDraft => {
                     self.cancel_active_lab_job();
                     self.flush_lab_edits();
+                    if self.runtime.workspace.call("new_draft", &[]) != Some(json!(true))
+                        && !self.runtime.workspace.is_read_only()
+                    {
+                        self.report_lab_switch_failure();
+                        continue;
+                    }
+                    self.keep_unsaved_lab_draft();
                     self.clear_lab_unsaved_guards();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     self.lab_app_context = None;
-                    let _ = self.runtime.workspace.call("new_draft", &[]);
                     self.lab_ui.draft.clear();
                     self.lab_ui.clear_draft_ephemeral(true);
                     self.lab_ui.show_project_popover = false;
@@ -5984,6 +6041,7 @@ impl DraftrApp {
                     self.flush_lab_edits();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     if self.runtime.workspace.call("select_rev", &[json!(idx as u64)]) == Some(json!(true)) {
+                        self.keep_unsaved_lab_draft();
                         self.lab_draft_dirty = None;
                         self.lab_draft_save_error = None;
                         self.lab_ui.clear_draft_ephemeral(false);
@@ -6019,6 +6077,17 @@ impl DraftrApp {
                 UiAction::LabLoadFavorite(idx) => {
                     self.cancel_active_lab_job();
                     self.flush_lab_edits();
+                    if idx < self.favorites.len()
+                        && !self.lab_ui.draft.trim().is_empty()
+                        && self.runtime.workspace.call("new_draft", &[]) != Some(json!(true))
+                        && !self.runtime.workspace.is_read_only()
+                    {
+                        self.report_lab_switch_failure();
+                        continue;
+                    }
+                    if idx < self.favorites.len() {
+                        self.keep_unsaved_lab_draft();
+                    }
                     if let Some(f) = self.favorites.get_mut(idx) {
                         let prev_uses = f.uses;
                         f.uses = f.uses.saturating_add(1);
@@ -6030,9 +6099,6 @@ impl DraftrApp {
                                 }
                                 self.push_storage_warning(format!("Could not save favorite use count: {e}"));
                             }
-                        }
-                        if !self.lab_ui.draft.trim().is_empty() {
-                            let _ = self.runtime.workspace.call("new_draft", &[]);
                         }
                         self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                         self.lab_app_context = None;
@@ -6090,12 +6156,15 @@ impl DraftrApp {
                 UiAction::LabRestoreArchived(id) => {
                     self.cancel_active_lab_job();
                     self.flush_lab_edits();
+                    if self.runtime.workspace.call("restore_draft", &[json!(id)]) != Some(json!(true)) {
+                        self.report_lab_switch_failure();
+                        continue;
+                    }
+                    self.keep_unsaved_lab_draft();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     self.lab_app_context = None;
-                    if self.runtime.workspace.call("restore_draft", &[json!(id)]) == Some(json!(true)) {
-                        self.clear_lab_unsaved_guards();
-                        self.lab_ui.clear_draft_ephemeral(true);
-                    }
+                    self.clear_lab_unsaved_guards();
+                    self.lab_ui.clear_draft_ephemeral(true);
                     self.sync_lab_ui();
                     self.toast("Restored draft");
                 }
@@ -6124,10 +6193,14 @@ impl DraftrApp {
                 UiAction::LabUndo => {
                     if let Some(record) = self.lab_ui.last_undo.take() {
                         match record {
-                            crate::ui::LabUndoRecord::DeletedArchived { draft_json, .. } => {
+                            crate::ui::LabUndoRecord::DeletedArchived { title, draft_json } => {
                                 if self.runtime.workspace.restore_exported_archived_draft(&draft_json) {
                                     self.sync_lab_ui();
                                     self.toast("Restored archived draft");
+                                } else {
+                                    self.lab_ui.last_undo =
+                                        Some(crate::ui::LabUndoRecord::DeletedArchived { title, draft_json });
+                                    self.toast("Could not restore the draft. Try Undo again.");
                                 }
                             }
                             crate::ui::LabUndoRecord::DismissedWorkspaceRetained {
@@ -11250,12 +11323,7 @@ impl DraftrApp {
                 }
                 UiEvent::DictionaryUpdated => {
                     if !self.preview() {
-                        let dict = {
-                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                            crate::dictionary::load().0
-                        };
-                        self.dictionary = dict;
-                        self.sync_vocab_from_dictionary(true);
+                        self.apply_dictionary_update_from(&crate::dictionary::dictionary_path());
                     } else {
                         self.insights_dirty = true;
                         self.voice_profile_dirty = true;
@@ -11264,7 +11332,12 @@ impl DraftrApp {
                 UiEvent::TransformsUpdated => {
                     if !self.preview() {
                         let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                        self.transforms = transforms::load_transforms();
+                        match read_with_retry(|| {
+                            transforms::load_transforms_from_strict(&storage::data_dir().join("transforms.json"))
+                        }) {
+                            Ok(store) => self.transforms = store,
+                            Err(e) => eprintln!("kept the loaded recipes: {e}"),
+                        }
                     }
                 }
                 UiEvent::SnippetsUsed(triggers) => {
@@ -11441,6 +11514,9 @@ impl DraftrApp {
         if self.settings == self.saved {
             // A user may undo an edit while the file is still locked.
             self.storage_warnings.retain(|w| !w.starts_with("Could not save settings:"));
+            if std::mem::take(&mut self.engine_has_unsaved_settings) {
+                *self.core.settings.lock().unwrap() = self.settings.clone();
+            }
             return;
         }
         let path = (!self.preview()).then(|| storage::data_dir().join("settings.json"));
@@ -11459,6 +11535,7 @@ impl DraftrApp {
         };
         // Apply revocations to the current session even when persistence fails.
         *self.core.settings.lock().unwrap() = self.settings.clone();
+        self.engine_has_unsaved_settings = result.is_err();
         match result {
             Ok(()) => self.storage_warnings.retain(|w| !w.starts_with("Could not save settings:")),
             Err(e) => {
@@ -20436,6 +20513,7 @@ mod close_policy_tests {
             pending_gemini_model: None,
             pending_live_model: None,
             settings_read_only: false,
+            engine_has_unsaved_settings: false,
             data_changed_retry: None,
             lab_app_context: None,
             lab_metrics: std::collections::VecDeque::new(),
@@ -28345,6 +28423,126 @@ mod close_policy_tests {
         assert!(!app.core.settings.lock().unwrap().cloud_enabled);
         assert!(!app.core.settings.lock().unwrap().mcp_allow_writes);
         assert!(app.pending_permission_warning().is_none());
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn switching_drafts_never_drops_text_that_could_not_be_saved() {
+        use crate::ui::UiAction;
+        let big = "Unsaved wording. ".repeat(70_000);
+        assert!(big.len() > super::MAX_LAB_TEXT_BYTES);
+        let ctx = eframe::egui::Context::default();
+        for switch in ["new", "favorite", "archived", "revision"] {
+            let path = test_profile(&format!("draft-switch-{switch}"));
+            let mut app = make_test_app(&path);
+            app.favorites = vec![crate::storage::Favorite { text: "Favorite text".into(), ..Default::default() }];
+            let write = |app: &mut super::DraftrApp, text: &str| {
+                app.handle_actions(&ctx, vec![UiAction::LabDraftChanged(text.into())]);
+                app.flush_lab_edits();
+                app.sync_lab_ui();
+            };
+            write(&mut app, "First draft");
+            app.handle_actions(&ctx, vec![UiAction::LabNewDraft]);
+            write(&mut app, "Second draft");
+            write(&mut app, &big);
+            let archived = app.lab_ui.archived[0].id.clone();
+            let action = match switch {
+                "new" => UiAction::LabNewDraft,
+                "favorite" => UiAction::LabLoadFavorite(0),
+                "archived" => UiAction::LabRestoreArchived(archived),
+                _ => UiAction::LabSelectRevision(0),
+            };
+            app.handle_actions(&ctx, vec![action]);
+            assert!(
+                app.lab_ui.draft == big || app.runtime.retained.iter().any(|(text, _)| *text == big),
+                "{switch} dropped the unsaved draft"
+            );
+            remove_test_profile(&path);
+        }
+    }
+
+    #[test]
+    fn a_draft_switch_that_cannot_be_saved_leaves_the_editor_and_undo_alone() {
+        use crate::ui::UiAction;
+        let ctx = eframe::egui::Context::default();
+        let path = test_profile("draft-switch-locked");
+        let file = path.join("workspace.json");
+        let mut app = make_test_app(&path);
+        app.favorites = vec![crate::storage::Favorite { text: "Favorite text".into(), ..Default::default() }];
+        app.handle_actions(&ctx, vec![UiAction::LabDraftChanged("First draft".into()), UiAction::LabNewDraft]);
+        app.handle_actions(&ctx, vec![UiAction::LabDraftChanged("Second draft".into())]);
+        app.flush_lab_edits();
+        app.sync_lab_ui();
+        let archived = app.lab_ui.archived[0].id.clone();
+
+        // A folder in the file's place makes every save fail.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        for action in [
+            UiAction::LabNewDraft,
+            UiAction::LabLoadFavorite(0),
+            UiAction::LabRestoreArchived(archived.clone()),
+        ] {
+            app.toast = None;
+            app.lab_ui.error = None;
+            app.handle_actions(&ctx, vec![action]);
+            assert_eq!(app.lab_ui.draft, "Second draft");
+            assert!(app.lab_ui.error.is_some(), "a failed switch must say so");
+            assert!(app.toast.is_none(), "a failed switch must not report success");
+        }
+
+        // Undo keeps the only copy of a deleted draft until it is really back.
+        std::fs::remove_dir(&file).unwrap();
+        app.handle_actions(&ctx, vec![UiAction::LabDeleteArchived(archived)]);
+        assert!(app.lab_ui.archived.is_empty());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        app.handle_actions(&ctx, vec![UiAction::LabUndo]);
+        assert!(app.lab_ui.last_undo.is_some(), "a failed undo must stay available");
+        std::fs::remove_dir(&file).unwrap();
+        app.handle_actions(&ctx, vec![UiAction::LabUndo]);
+        assert_eq!(app.lab_ui.archived.len(), 1);
+        assert!(app.lab_ui.last_undo.is_none());
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn undoing_a_setting_that_could_not_be_saved_also_reaches_the_engine() {
+        let path = test_profile("setting-undo");
+        let mut app = make_test_app(&path);
+        let original = app.settings.quiet_mode;
+        app.settings.quiet_mode = !original;
+        app.persist_to(Some(&path)); // A directory is not a writable settings file.
+        assert_eq!(app.core.settings.lock().unwrap().quiet_mode, !original);
+        app.settings.quiet_mode = original;
+        app.persist();
+        assert_eq!(app.core.settings.lock().unwrap().quiet_mode, original);
+        remove_test_profile(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_dictionary_never_empties_the_word_list_or_speech_hints() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = test_profile("dictionary-locked");
+        let file = path.join("dictionary.json");
+        let mut app = make_test_app(&path);
+        app.dictionary
+            .add_entry("draftrr", "Draftr", false, crate::dictionary::DictSource::Manual)
+            .unwrap();
+        crate::dictionary::save_to(&file, &app.dictionary).unwrap();
+        app.apply_dictionary_update_from(&file);
+        assert!(app.settings.vocab.contains("Draftr"));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        app.apply_dictionary_update_from(&file);
+        assert_eq!(app.dictionary.entries.len(), 1);
+        assert!(app.settings.vocab.contains("Draftr"));
+        drop(held);
+        let mut newer = app.dictionary.clone();
+        newer.add_entry("k8s", "Kubernetes", false, crate::dictionary::DictSource::Manual).unwrap();
+        crate::dictionary::save_to(&file, &newer).unwrap();
+        app.apply_dictionary_update_from(&file);
+        assert_eq!(app.dictionary.entries.len(), 2);
         let _ = std::fs::remove_dir_all(path);
     }
 
