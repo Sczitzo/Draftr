@@ -7065,7 +7065,7 @@ fn split_last_plain_word(before: &str) -> Option<(&str, String)> {
 pub(crate) fn takes_contracted_s(word: &str) -> bool {
     matches!(
         word,
-        "it" | "that" | "this" | "he" | "she" | "what" | "there" | "here" | "let" | "who" | "where"
+        "it" | "that" | "this" | "one" | "he" | "she" | "what" | "there" | "here" | "let" | "who" | "where"
             | "how" | "when" | "why"
     )
 }
@@ -7075,22 +7075,24 @@ fn new_line_is_a_noun(before: &str, next: Option<&str>) -> bool {
     let Some((left, prev)) = split_last_plain_word(before) else {
         return false;
     };
-    let possessive = prev
-        .strip_suffix("'s")
-        .is_some_and(|owner| !owner.is_empty() && !takes_contracted_s(owner));
-    if possessive {
-        // "Meet me at Bob's new line" ends at a place, "the company's new line" does not.
-        let nearby = left.split_whitespace().rev().take(2).any(|word| {
-            matches!(word.to_ascii_lowercase().as_str(), "at" | "to" | "from" | "by")
-        });
-        return !nearby;
+    // "I love my mom's new line she cooks well" is a command, so ownership alone proves nothing.
+    if prev.strip_suffix("'s").is_some_and(|owner| !owner.is_empty() && !takes_contracted_s(owner)) {
+        return matches!(
+            next,
+            Some(
+                "manager" | "managers" | "leader" | "leaders" | "up" | "item" | "items" | "features"
+                    | "feature" | "looks" | "looked" | "sells" | "sold" | "launches" | "launched"
+                    | "ships" | "shipped" | "includes" | "has" | "will"
+            )
+        );
     }
-    matches!(
-        prev.as_str(),
-        "whole" | "brand" | "entire" | "entirely" | "completely" | "their" | "its" | "whose"
-    ) || (prev == "exciting"
-        && split_last_plain_word(left)
-            .is_some_and(|(_, word)| matches!(word.as_str(), "a" | "an" | "the" | "this" | "our")))
+    matches!(prev.as_str(), "brand" | "their" | "its" | "whose")
+        || (matches!(
+            prev.as_str(),
+            "whole" | "entire" | "entirely" | "completely" | "exciting"
+        ) && split_last_plain_word(left).is_some_and(|(_, word)| {
+            matches!(word.as_str(), "a" | "an" | "the" | "this" | "our" | "another")
+        }))
         || matches!(
             next,
             Some("characters" | "delimiter" | "delimited" | "separator" | "separated")
@@ -7320,13 +7322,16 @@ pub(crate) fn blocks_spoken_deletion(before: &str) -> bool {
 
 /// "I'll delete that", "let me scratch that", "will automatically delete that": the words are part
 /// of the sentence. Only for speech without a pause; "I'll, scratch that, we'll" is a correction.
-fn describes_a_deletion(before: &str, sentence_goes_on: bool) -> bool {
+fn describes_a_deletion(before: &str, next: Option<&str>) -> bool {
     let Some((mut left, mut prev)) = split_last_plain_word(before) else {
         return false;
     };
-    if prev.ends_with("ly")
-        && !matches!(prev.as_str(), "reply" | "apply" | "supply" | "rely" | "family" | "july" | "fly")
-    {
+    if matches!(
+        prev.as_str(),
+        "automatically" | "probably" | "definitely" | "certainly" | "actually" | "really"
+            | "simply" | "usually" | "normally" | "eventually" | "finally" | "accidentally"
+            | "permanently" | "manually" | "immediately" | "quickly" | "possibly" | "likely"
+    ) {
         if blocks_spoken_deletion(left) {
             return true;
         }
@@ -7335,13 +7340,18 @@ fn describes_a_deletion(before: &str, sentence_goes_on: bool) -> bool {
         };
         (left, prev) = earlier;
     }
+    // "I'll scratch that I'm going to walk" starts over; "the cat might scratch that chair" does not.
     if prev.ends_with("'ll")
         || matches!(prev.as_str(), "might" | "gonna" | "wanna" | "gotta" | "lemme")
     {
-        return true;
+        return !next.is_some_and(|word| {
+            let pronoun = word.split('\'').next().unwrap_or_default();
+            matches!(pronoun, "i" | "we" | "you" | "he" | "she" | "it" | "they" | "let" | "the")
+                || is_imperative_starter_verb(word)
+        });
     }
     // "I didn't scratch that I did send it" restarts the sentence; "I didn't scratch that." is one.
-    if sentence_goes_on {
+    if next.is_some_and(|word| word != "and") {
         return false;
     }
     let earlier = split_last_plain_word(left).map(|(_, word)| word).unwrap_or_default();
@@ -7431,10 +7441,9 @@ fn try_apply_one_scratch_command(text: &str) -> Option<String> {
 
         if !has_comma_sep && !has_period_sep {
             let before = &text[..cmd.start()];
-            let sentence_goes_on = !at_end
-                && !after.as_str().contains(['.', '!', '?'])
-                && next_immediate_word(remainder).as_deref() != Some("and");
-            if describes_a_deletion(before, sentence_goes_on) {
+            let next = next_immediate_word(remainder)
+                .filter(|_| !after.as_str().contains(['.', '!', '?']));
+            if describes_a_deletion(before, next.as_deref()) {
                 continue;
             }
         }
@@ -7972,20 +7981,27 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
         if is_protected_span(text, &protected, s, e) || overlaps_existing(&replacements, s, e) {
             continue;
         }
-        if continues_a_number(text, s)
+        let mut num = caps.name("num").map_or("", |m| m.as_str());
+        let plural = caps.name("unit").is_some_and(|m| m.as_str().to_ascii_lowercase().ends_with('s'));
+        // "two hundred 50 dollar tickets" is a count of $50 tickets.
+        let counted_price = !plural
+            && num.starts_with(|c: char| c.is_ascii_digit())
+            && split_last_plain_word(&text[..s])
+                .is_some_and(|(_, word)| matches!(word.as_str(), "hundred" | "thousand"));
+        if (continues_a_number(text, s) && !counted_price)
             || ends_a_spoken_range(text, s)
             || text[e..].starts_with(['\'', '’'])
         {
             continue;
         }
-        let mut num = caps.name("num").map_or("", |m| m.as_str());
-        let plural = caps.name("unit").is_some_and(|m| m.as_str().to_ascii_lowercase().ends_with('s'));
         // "5 hundred dollar bills" counts $100 bills; "a 5 thousand dollar laptop" is one price.
         if let Some((_, magnitude)) = num.rsplit_once(char::is_whitespace).filter(|(count, _)| {
             !plural && count.starts_with(|c: char| c.is_ascii_digit())
         }) {
             let one_item = split_last_plain_word(&text[..s]).is_some_and(|(_, word)| {
-                matches!(word.as_str(), "a" | "an" | "the" | "this" | "that" | "my" | "another")
+                matches!(word.as_str(), "a" | "an" | "another")
+                    || (matches!(word.as_str(), "the" | "this" | "that" | "my")
+                        && !next_immediate_word(&text[e..]).is_some_and(|item| item.ends_with('s')))
             });
             if !one_item {
                 s += num.len() - magnitude.len();
@@ -8149,7 +8165,13 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
             frac.as_str().len() >= 2
                 && frac.as_str().bytes().all(|b| b.is_ascii_digit())
                 && num_str.eq_ignore_ascii_case("one")
-                && split_last_plain_word(&text[..s]).is_some_and(|(_, word)| word == "at")
+                // "The rate is at one point 75 percent" is a rate, so "at" must open the clause.
+                && split_last_plain_word(&text[..s]).is_some_and(|(left, word)| {
+                    word == "at"
+                        && split_last_plain_word(left).is_none_or(|(_, word)| {
+                            matches!(word.as_str(), "and" | "but" | "so" | "because" | "that" | "then")
+                        })
+                })
         }) {
             replacements.push((frac.start(), e, format!("{}%", frac.as_str())));
             continue;
@@ -9930,6 +9952,9 @@ mod tests {
             ("I have 5 hundred dollar bills.", "I have 5 $100 bills."),
             ("I need 3 thousand dollar laptops.", "I need 3 $1,000 laptops."),
             ("I bought a 3 thousand dollar laptop.", "I bought a $3,000 laptop."),
+            ("Return the 3 thousand dollar laptop.", "Return the $3,000 laptop."),
+            ("Hand me the 3 hundred dollar bills.", "Hand me the 3 $100 bills."),
+            ("We sold two hundred 50 dollar tickets.", "We sold two hundred $50 tickets."),
             ("I found some hundred dollar bills.", "I found some $100 bills."),
             ("I need two 50 dollar gift cards.", "I need two $50 gift cards."),
             ("Send me two 10 percent coupons.", "Send me two 10% coupons."),
@@ -9941,6 +9966,8 @@ mod tests {
             ("At one point 50 percent left.", "At one point 50% left."),
             ("My main point fifty dollars is a lot.", "My main point $50 is a lot."),
             ("The rate is at one point five percent.", "The rate is at 1.5%."),
+            ("The rate is at one point 75 percent now.", "The rate is at 1.75% now."),
+            ("It grew, but at one point 50 percent left.", "It grew, but at one point 50% left."),
             ("Take the six am flight and the 6 pm flight.", "Take the 6 AM flight and the 6 PM flight."),
             ("The 8 am, 9 am, and 10 am slots.", "The 8 AM, 9 AM, and 10 AM slots."),
             ("Take the one am bus.", "Take the 1 AM bus."),
@@ -10019,6 +10046,9 @@ mod tests {
             ("I didn't scratch that I did send it.", "I did send it."),
             ("Ask Bob to help me scratch that ask Alice to help me.", "Ask Alice to help me."),
             ("Open the scratch that close the window.", "Close the window."),
+            ("Send the draft to Emily scratch that send the draft to Oscar.", "Send the draft to Oscar."),
+            ("Change it to weekly scratch that change it to daily.", "Change it to daily."),
+            ("I'll scratch that I'm going to walk.", "I'm going to walk."),
             ("I want a scratch that I want two coffees.", "I want two coffees."),
             ("Meet on Monday scratch that part two is on Tuesday.", "Part two is on Tuesday."),
             ("We are open Monday scratch that out of office Monday.", "Out of office Monday."),
@@ -10027,7 +10057,7 @@ mod tests {
         }
         for raw in [
             "Hello world. Scratch that.", "Send at 4 PM, delete that", "my email scratch that",
-            "Send it now delete that", "Please reply delete that",
+            "Send it now delete that", "Please reply delete that", "Send it to Kelly delete that",
         ] {
             assert!(prepare_dictation(raw, "").discarded, "{raw}");
         }
@@ -10068,6 +10098,9 @@ item two.",
             ("Meet me at Bob's new line bring cash.", "Meet me at Bob's\nbring cash."),
             ("What are you waiting for, new line, let me know.", "What are you waiting for\nlet me know."),
             ("That sounds exciting new line let me know.", "That sounds exciting\nlet me know."),
+            ("I agree completely new line see you Monday.", "I agree completely\nsee you Monday."),
+            ("The report is Monday's new line the slides are Friday's.", "The report is Monday's\nthe slides are Friday's."),
+            ("I love my mom's new line she cooks well.", "I love my mom's\nshe cooks well."),
             ("We leave on the first new line see you then.", "We leave on the first\nsee you then."),
             ("That is what I asked for new line thanks.", "That is what I asked for\nthanks."),
             ("The bike is theirs, new line, the car is its, new line, done.", "The bike is theirs\nthe car is its\ndone."),

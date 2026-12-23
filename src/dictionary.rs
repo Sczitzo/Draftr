@@ -1264,8 +1264,9 @@ mod tests {
             entry(2, "levi", "Levi’s", false),
             entry(3, "he", "they", false),
             entry(4, "what", "which", false),
+            entry(5, "one", "1", false),
         ];
-        for same in ["McDonald's is open.", "Levi’s are blue.", "Levi's are blue.", "I think he's here.", "So what's new?"] {
+        for same in ["McDonald's is open.", "Levi’s are blue.", "Levi's are blue.", "I think he's here.", "So what's new?", "To each one's own."] {
             assert_eq!(apply_replacements(same, &owned), (same.to_owned(), vec![], 0));
         }
 
