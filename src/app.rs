@@ -1211,11 +1211,14 @@ impl DraftrApp {
         if let Some(w) = transforms_warn {
             storage_warnings.push(w);
         }
-        let style_profile = if preview {
-            StyleProfileStore::default()
+        let (style_profile, style_warn) = if preview {
+            (StyleProfileStore::default(), None)
         } else {
-            style_profile::load_style_profile()
+            style_profile::load_style_profile_with_warning()
         };
+        if let Some(w) = style_warn {
+            storage_warnings.push(w);
+        }
         let voice_profile_cache = if preview || history.is_empty() {
             VoiceProfileCache::default()
         } else {
@@ -4629,7 +4632,7 @@ impl DraftrApp {
             let is_live_dir = dir == storage::data_dir();
             if is_live_dir {
                 self.transforms = transforms::load_transforms();
-                self.style_profile = style_profile::load_style_profile();
+                let _ = self.refresh_style_profile_from_disk();
                 self.meeting_templates = meeting_qa::all_templates();
                 self.meeting_skills = meeting_qa::all_skills();
             }
@@ -5336,12 +5339,25 @@ impl DraftrApp {
             && self.settings_ui.style_ui.tone_comparison.open
     }
 
+    /// Start every edit from the saved file. It may have been locked when Draftr last read it, and
+    /// saving the defaults over it would lose the user's own samples.
+    fn refresh_style_profile_from_disk(&mut self) -> Result<(), String> {
+        if let Some(path) = &self.style_profile_path {
+            self.style_profile =
+                read_with_retry(|| style_profile::load_style_profile_from_strict(path))?;
+        }
+        Ok(())
+    }
+
     fn edit_writing_preferences(
         &mut self,
         edit: impl FnOnce(&mut StyleProfileStore) -> Result<(), String>,
     ) -> bool {
+        let fresh = self
+            .refresh_style_profile_from_disk()
+            .map_err(|_| "Could not save writing preferences. Try again.".to_owned());
         let mut candidate = self.style_profile.clone();
-        let result = edit(&mut candidate).and_then(|()| {
+        let result = fresh.and_then(|()| edit(&mut candidate)).and_then(|()| {
             if let Some(path) = &self.style_profile_path {
                 style_profile::save_style_profile_to(path, &candidate)
                     .map_err(|_| "Could not save writing preferences. Try again.".to_owned())?;
@@ -10250,6 +10266,10 @@ impl DraftrApp {
                 UiAction::StartToneComparison { source } => self.start_tone_comparison(ctx, source),
                 UiAction::CancelToneComparison => self.cancel_tone_comparison(),
                 UiAction::StyleSetLevel { category, level } => {
+                    if self.refresh_style_profile_from_disk().is_err() {
+                        self.toast("Could not save your dictation tone.");
+                        continue;
+                    }
                     let path = self.style_profile_path.clone();
                     let persist = !self.preview() || path.is_some();
                     self.apply_style_level(category, level, persist, |store| {
@@ -23921,6 +23941,38 @@ mod close_policy_tests {
         );
         let output = frame(&mut app, vec![]);
         at(&output, "Dictionary & voice snippets");
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn style_edits_never_replace_samples_that_could_not_be_read_at_startup() {
+        use crate::style_profile::{self, AutoCleanupLevel, StyleCategory, StyleLevel};
+        use crate::ui::UiAction;
+
+        let profile = test_profile("style-locked-at-start");
+        let mut app = make_test_app(&profile);
+        let file = profile.join(style_profile::STYLE_FILENAME);
+        app.style_profile_path = Some(file.clone());
+        let category = StyleCategory::Email;
+        let mut saved = style_profile::StyleProfileStore::default();
+        saved.add_sample(category, "Written by me.", 1).unwrap();
+        style_profile::save_style_profile_to(&file, &saved).unwrap();
+        // The file was locked when Draftr started, so the defaults are loaded.
+        app.style_profile = Default::default();
+        let ctx = eframe::egui::Context::default();
+        for action in [
+            UiAction::StyleSetLevel { category, level: StyleLevel::Casual },
+            UiAction::StyleSetAutoCleanup { category, level: AutoCleanupLevel::None },
+        ] {
+            app.style_profile = Default::default();
+            app.handle_actions(&ctx, vec![action]);
+        }
+        let on_disk = style_profile::load_style_profile_from(&file);
+        assert_eq!(on_disk.samples, saved.samples);
+        assert_eq!(on_disk.config_for(category).level, StyleLevel::Casual);
+        assert_eq!(on_disk.config_for(category).auto_cleanup, AutoCleanupLevel::None);
+        assert_eq!(app.style_profile, on_disk);
+        std::fs::remove_file(&file).unwrap();
         remove_test_profile(&profile);
     }
 

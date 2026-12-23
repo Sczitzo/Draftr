@@ -897,6 +897,57 @@ fn uppercase_sentence_start(s: &str) -> String {
     out
 }
 
+/// The word that directly follows, and what comes after it. Empty at punctuation or a line end.
+fn split_leading_word(text: &str) -> (&str, &str) {
+    let text = text.trim_start_matches([' ', '\t']);
+    let end = text
+        .find(|c: char| !c.is_alphabetic() && !matches!(c, '\'' | '’'))
+        .unwrap_or(text.len());
+    text.split_at(end)
+}
+
+fn is_often_after_has(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "been" | "got" | "gotten" | "had" | "become" | "taken" | "made" | "given" | "gone" | "come"
+            | "grown" | "changed" | "helped" | "worked" | "started" | "stopped" | "happened"
+            | "turned" | "lasted" | "cost" | "seemed" | "improved" | "caused" | "shown" | "proven"
+            | "led" | "brought" | "fallen" | "dropped" | "risen" | "increased" | "decreased"
+            | "continued" | "arrived" | "saved" | "taught"
+    )
+}
+
+fn is_adverb_before_participle(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "already" | "not" | "never" | "just" | "always" | "also" | "still" | "only" | "even"
+            | "really" | "barely" | "hardly" | "finally" | "recently" | "now" | "definitely"
+    )
+}
+
+/// Whether the subject follows a contraction such as "don't", as it does in a question.
+fn is_inverted(before: &str, next_word: &str) -> bool {
+    let next = next_word.to_lowercase();
+    if matches!(next.as_str(), "i" | "you" | "he" | "she" | "it" | "we" | "they") {
+        return true;
+    }
+    let before = before.trim_end();
+    let starts_clause = before.is_empty()
+        || before.ends_with(['.', '!', '?', ',', ';', ':', '\u{2013}', '\u{2014}'])
+        || matches!(
+            before.rsplit(char::is_whitespace).next().unwrap_or("").to_lowercase().as_str(),
+            "why" | "how" | "when" | "where" | "what" | "who" | "which" | "and" | "but" | "or" | "so"
+        );
+    starts_clause
+        && (next_word.starts_with(char::is_uppercase)
+            || matches!(
+                next.as_str(),
+                "this" | "that" | "these" | "those" | "there" | "the" | "a" | "an" | "my" | "your"
+                    | "his" | "her" | "its" | "our" | "their" | "anyone" | "anybody" | "anything"
+                    | "everyone" | "everybody" | "everything" | "someone" | "somebody" | "something"
+            ))
+}
+
 fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> String {
     const MAP: &[(&str, &str)] = &[
         ("can't", "cannot"),
@@ -922,8 +973,15 @@ fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> Str
         ("we've", "we have"),
         ("they're", "they are"),
         ("they'll", "they will"),
+        ("they've", "they have"),
         ("you're", "you are"),
         ("you'll", "you will"),
+        ("you've", "you have"),
+        ("he'll", "he will"),
+        ("she'll", "she will"),
+        ("it'll", "it will"),
+        ("mustn't", "must not"),
+        ("needn't", "need not"),
         ("it's", "it is"),
         ("that's", "that is"),
         ("there's", "there is"),
@@ -953,47 +1011,19 @@ fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> Str
                 input[tok_end..].chars().next(),
                 Some('"' | '\'' | '”' | '’' | '`')
             );
-        let skip_ambiguous_s = matches!(lower.as_str(), "it's" | "that's" | "there's") && {
-            let rest = input[tok_end..].trim_start_matches([' ', '\t']);
-            let mut next_end = 0usize;
-            for (idx, c) in rest.char_indices() {
-                if c.is_alphabetic() || matches!(c, '\'' | '’') {
-                    next_end = idx + c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let next_word = rest[..next_end].to_lowercase();
-            let direct_participle = matches!(next_word.as_str(), "been" | "got" | "gotten" | "had");
-            let adverb_then_participle = matches!(
-                next_word.as_str(),
-                "already"
-                    | "not"
-                    | "never"
-                    | "just"
-                    | "always"
-                    | "also"
-                    | "still"
-                    | "only"
-                    | "even"
-                    | "really"
-                    | "barely"
-                    | "hardly"
-            ) && {
-                let after_first = rest[next_end..].trim_start_matches([' ', '\t']);
-                let second_word: String = after_first
-                    .chars()
-                    .take_while(|c| c.is_alphabetic() || matches!(c, '\'' | '’'))
-                    .collect::<String>()
-                    .to_lowercase();
-                matches!(second_word.as_str(), "been" | "got" | "gotten" | "had")
-            };
-            direct_participle || adverb_then_participle
-        };
+        let (next_word, after_next) = split_leading_word(&input[tok_end..]);
+        // "It's been" means "it has been", so it must not become "it is been".
+        let skip_ambiguous_s = matches!(lower.as_str(), "it's" | "that's" | "there's")
+            && (is_often_after_has(next_word)
+                || (is_adverb_before_participle(next_word)
+                    && is_often_after_has(split_leading_word(after_next).0)));
+        // "Why don't we" must not become "Why do not we".
+        let asks_question = lower.ends_with("n't") && is_inverted(&input[..s], next_word);
         if has_outer_quote_or_backtick
             || formatting::is_protected_span(input, &protected, s, tok_end)
             || overlaps(&vocab_ranges, s, tok_end)
             || skip_ambiguous_s
+            || asks_question
         {
             out.push_str(tok);
             return;
@@ -1025,21 +1055,46 @@ fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> Str
 }
 
 pub fn load_style_profile() -> StyleProfileStore {
-    load_style_profile_from(&storage::data_dir().join(STYLE_FILENAME))
+    load_style_profile_with_warning().0
+}
+
+pub fn load_style_profile_with_warning() -> (StyleProfileStore, Option<String>) {
+    load_style_profile_with_warning_from(&storage::data_dir().join(STYLE_FILENAME))
 }
 
 pub fn save_style_profile(store: &StyleProfileStore) -> std::io::Result<()> {
     save_style_profile_to(&storage::data_dir().join(STYLE_FILENAME), store)
 }
 
-pub fn load_style_profile_from(path: &Path) -> StyleProfileStore {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => s,
-        _ => return StyleProfileStore::default(),
-    };
-    let mut store: StyleProfileStore = serde_json::from_str(&raw).unwrap_or_default();
+fn parse_style_json(raw: &str) -> Result<StyleProfileStore, serde_json::Error> {
+    let mut store: StyleProfileStore = serde_json::from_str(raw)?;
     store.normalize();
-    store
+    Ok(store)
+}
+
+/// A damaged file is moved aside with a warning, so the user's own samples are never lost.
+pub fn load_style_profile_with_warning_from(path: &Path) -> (StyleProfileStore, Option<String>) {
+    storage::load_json_with_quarantine(
+        path,
+        "writing style",
+        parse_style_json,
+        StyleProfileStore::default,
+    )
+}
+
+/// An error, not the defaults, when a saved file exists but cannot be read.
+pub fn load_style_profile_from_strict(path: &Path) -> Result<StyleProfileStore, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) if raw.trim().is_empty() => Ok(StyleProfileStore::default()),
+        Ok(raw) => parse_style_json(&raw).map_err(|e| format!("Could not parse {STYLE_FILENAME}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StyleProfileStore::default()),
+        Err(e) => Err(format!("Could not read {STYLE_FILENAME}: {e}")),
+    }
+}
+
+#[cfg(test)]
+pub fn load_style_profile_from(path: &Path) -> StyleProfileStore {
+    load_style_profile_with_warning_from(path).0
 }
 
 pub fn save_style_profile_to(path: &Path, store: &StyleProfileStore) -> std::io::Result<()> {
@@ -1608,5 +1663,48 @@ mod tests {
             apply_style_switches("It's not ready.", &email_formal),
             "It is not ready."
         );
+    }
+
+    #[test]
+    fn formal_questions_keep_their_word_order() {
+        let formal = CategoryStyleConfig::default_for(StyleCategory::Email);
+        for same in [
+            "Why don't we meet on Tuesday?",
+            "Can't you send it today?",
+            "Didn't Sarah approve the budget?",
+            "Why hasn't the client replied?",
+            "Isn't the invoice due on Friday?",
+            "It is on the shared drive, isn't it?",
+            "It's taken three weeks to get here.",
+            "That's finally made a difference.",
+        ] {
+            assert_eq!(apply_style_switches(same, &formal), same);
+        }
+        for (said, want) in [
+            ("We can't meet on Tuesday.", "We cannot meet on Tuesday."),
+            ("Don't worry about the invoice.", "Do not worry about the invoice."),
+            ("This isn't the right file.", "This is not the right file."),
+            ("Sarah didn't approve it.", "Sarah did not approve it."),
+            ("It's supposed to ship on Friday.", "It is supposed to ship on Friday."),
+            ("You've sent two files and they've arrived.", "You have sent two files and they have arrived."),
+            ("She'll call when it'll suit you.", "She will call when it will suit you."),
+        ] {
+            assert_eq!(apply_style_switches(said, &formal), want);
+        }
+    }
+
+    #[test]
+    fn a_damaged_style_file_is_set_aside_not_lost() {
+        let dir = std::env::temp_dir().join(format!("draftr-style-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(STYLE_FILENAME);
+        std::fs::write(&path, r#"{"samples": [{"text": "My own words"#).unwrap();
+        let (store, warning) = load_style_profile_with_warning_from(&path);
+        assert_eq!(store, StyleProfileStore::default());
+        assert!(warning.unwrap().contains("moved to"));
+        let kept = std::fs::read_dir(&dir).unwrap().flatten().next().unwrap().path();
+        assert!(std::fs::read_to_string(kept).unwrap().contains("My own words"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
