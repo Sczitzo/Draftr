@@ -714,6 +714,8 @@ pub struct DictateUiState {
     pub active_drawer: HomeDrawer,
     pub polishing_active: bool,
     pub live_clean_stream: String,
+    /// Off when Windows animations are off, and in saved pictures.
+    pub lively: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -859,6 +861,18 @@ pub struct HistoryStatsView {
     pub trend_words: Vec<Option<usize>>,
     pub trend_wpm: Vec<Option<u64>>,
     pub trend_latency: Vec<Option<f64>>,
+    /// Today and the six days before it, oldest first.
+    pub days: [DayStats; 7],
+}
+
+/// What you dictated on one calendar day. Commands, imported files and voice tests don't count.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DayStats {
+    pub count: usize,
+    pub words: usize,
+    pub seconds: f64,
+    /// Monday is 0.
+    pub weekday: u8,
 }
 
 #[derive(Clone, Debug, Default)]

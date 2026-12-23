@@ -173,6 +173,13 @@ pub fn underline(p: &Painter, from: Pos2, wide: f32, skin: &Skin) {
     ribbon(&mut m, &pts, |_| 1.35, paint_at, 1.0 / p.ctx().pixels_per_point(), true); p.add(Shape::mesh(m));
 }
 
+/// A line through your own numbers, in the room's three colors.
+pub fn thread(p: &Painter, pts: &[Pos2], half: f32, skin: &Skin) {
+    let (Some(a), Some(b)) = (pts.first(), pts.last()) else { return }; let c = skin.line.map(hex); let wide = (b.x - a.x).max(1.0);
+    let paint_at = |at: Pos2| { let q = ((at.x - a.x) / wide).clamp(0.0, 1.0) * 2.0; col(if q < 1.0 { mix(c[0], c[1], q) } else { mix(c[1], c[2], q - 1.0) }, 1.0) };
+    let mut m = Mesh::default(); ribbon(&mut m, pts, |_| half, paint_at, 1.0 / p.ctx().pixels_per_point(), true); p.add(Shape::mesh(m));
+}
+
 /// Draws into `rect`. `kept` are the words it holds after a failed paste.
 pub fn paint(p: &Painter, rect: Rect, k: &Ink, l: &Lens, skin: &Skin, kept: &str) {
     let z = rect.width() / 420.0; let small = k.small; let kind = Kind::of(l); let one = 1.0 / p.ctx().pixels_per_point(); let since = l.since;

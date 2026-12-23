@@ -2261,9 +2261,12 @@ fn render_engine_quick_switcher_body(
                         model_id,
                     });
                 }
+                // The redesigns' Home has no Unload of its own, so this one waits for work in progress like Original's does.
+                let free = view.settings.effective_look() == crate::look_style::Look::Original || view.local_llm_status.in_flight == 0;
                 if view.local_llm_status.running
-                    && widgets::secondary_btn(ui, p, "Unload", true)
+                    && widgets::secondary_btn(ui, p, "Unload", free)
                         .on_hover_text("Free GPU VRAM now (0 MB idle)")
+                        .on_disabled_hover_text("The AI is working. Wait for it to finish")
                         .clicked()
                 {
                     actions.push(UiAction::UnloadLocalAiNow);

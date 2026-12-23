@@ -455,7 +455,8 @@ impl DraftrApp {
                         for room in ink::ROOMS {
                             self.render_room_row(ui, p, room, folded, open_tasks, actions);
                         }
-                        if !folded {
+                        // Home shows the microphone and Quiet mode itself. Its Microphone switch names the speech engine too.
+                        if !folded && self.page != Page::Dictate {
                             ui.add_space(8.0);
                             self.render_readout(ui, p, actions);
                         }

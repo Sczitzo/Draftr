@@ -67,6 +67,8 @@ pub enum Icon {
     Close,
     Sound,
     SoundOff,
+    Sliders,
+    Panel,
 }
 
 #[allow(dead_code)]
@@ -608,6 +610,19 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             for d in [1.0, -1.0] {
                 painter.line_segment([c + vec2(-3.9 * s, -3.9 * s * d), c + vec2(3.9 * s, 3.9 * s * d)], st);
             }
+        }
+        Icon::Sliders => {
+            for (y, knob) in [(-3.2, 2.4), (3.2, -2.4)] {
+                painter.line_segment([c + vec2(-6.4 * s, y * s), c + vec2((knob - 2.3) * s, y * s)], st);
+                painter.line_segment([c + vec2((knob + 2.3) * s, y * s), c + vec2(6.4 * s, y * s)], st);
+                painter.circle_stroke(c + vec2(knob * s, y * s), 2.3 * s, st);
+            }
+        }
+        Icon::Panel => {
+            let bar = Rect::from_center_size(c, vec2(14.0 * s, 7.6 * s));
+            painter.rect_stroke(bar, CornerRadius::same((3.0 * s).round() as u8), st, StrokeKind::Inside);
+            painter.circle_filled(c + vec2(-3.6 * s, 0.0), 1.5 * s, color);
+            painter.line_segment([c + vec2(-0.6 * s, 0.0), c + vec2(4.2 * s, 0.0)], st);
         }
         Icon::Sound | Icon::SoundOff => {
             let body = [(-6.4, -2.1), (-4.0, -2.1), (-0.9, -5.0), (-0.9, 5.0), (-4.0, 2.1), (-6.4, 2.1)];
@@ -3937,11 +3952,13 @@ pub(super) fn needs_delivery_check(outcome: &str) -> bool {
         || status.eq_ignore_ascii_case("saved · delivery not confirmed")
 }
 
+pub(super) const CHECK_THE_APP: &str = "Check the original app before pasting.";
+
 pub(super) fn delivery_hint(ui: &mut Ui, p: &Palette, outcome: &str) {
     if needs_delivery_check(outcome) {
         ui.add(
             egui::Label::new(
-                egui::RichText::new("Check the original app before pasting.")
+                egui::RichText::new(CHECK_THE_APP)
                     .size(13.0)
                     .color(p.amber),
             )

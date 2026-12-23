@@ -1,5 +1,5 @@
 use crate::storage::HistoryEntry;
-use crate::ui::HistoryStatsView;
+use crate::ui::{DayStats, HistoryStatsView};
 
 pub fn stats(entries: &[HistoryEntry]) -> HistoryStatsView {
     let (when, unix) = crate::storage::now_stamp();
@@ -52,6 +52,12 @@ fn stats_at(entries: &[HistoryEntry], when: &str, unix: u64) -> HistoryStatsView
     let midnight = now / DAY * DAY;
     let mut earliest = i64::MAX;
     let mut daily = [0; 7];
+    // Day 0 of the local calendar was a Monday. Day 0 of the clock was a Thursday.
+    let monday = if local_now.is_some() { 0 } else { 3 };
+    let mut days: [DayStats; 7] = std::array::from_fn(|i| DayStats {
+        weekday: (midnight / DAY - 6 + i as i64 + monday).rem_euclid(7) as u8,
+        ..Default::default()
+    });
     let mut weekly: [WeekStats; 4] = Default::default();
     for entry in entries {
         if entry.kind == "voice_test" || entry.outcome.eq_ignore_ascii_case("voice test") {
@@ -73,6 +79,13 @@ fn stats_at(entries: &[HistoryEntry], when: &str, unix: u64) -> HistoryStatsView
         let day_offset = (midnight - stamp / DAY * DAY).max(0) / DAY;
         if let Some(count) = daily.get_mut(day_offset as usize) {
             if day_offset == 0 || stamp % DAY <= now % DAY { *count += 1; }
+        }
+        if let Some(day) = 6usize.checked_sub(day_offset as usize).filter(|_| !entry.is_non_dictation()).map(|i| &mut days[i]) {
+            day.count += 1;
+            day.words += entry.text().split_whitespace().count();
+            if entry.seconds.is_finite() && entry.seconds > 0.0 {
+                day.seconds += f64::from(entry.seconds);
+            }
         }
         let week_offset = (now - stamp).max(0).saturating_sub(1).max(0) / WEEK;
         if let Some(week) = weekly.get_mut(week_offset as usize) {
@@ -110,6 +123,7 @@ fn stats_at(entries: &[HistoryEntry], when: &str, unix: u64) -> HistoryStatsView
         trend_words: weeks.iter().map(|week| week.map(|week| week.words)).collect(),
         trend_wpm: weeks.iter().map(|week| week.and_then(WeekStats::wpm)).collect(),
         trend_latency: weeks.iter().map(|week| week.and_then(WeekStats::latency)).collect(),
+        days,
     }
 }
 
@@ -129,6 +143,30 @@ mod tests {
         assert_eq!(short.wpm, 0);
         entry.seconds = 31.0;
         assert_eq!(stats_at(&[older, entry], "2026-11-21 12:00", 0).wpm, 19);
+    }
+
+    #[test]
+    fn last_seven_days_are_whole_calendar_days_with_only_what_you_said() {
+        let said = |when: &str, text: &str, kind: &str| HistoryEntry {
+            when: when.into(), raw: text.into(), seconds: 30.0, kind: kind.into(), ..Default::default()
+        };
+        let entries = [
+            said("2026-12-16 23:59", "too old to count", ""),
+            said("2026-12-17 00:00", "one two", "dictate"),
+            // Later in the day than it is now, but on an earlier day, so it counts in full.
+            said("2026-12-22 23:50", "one two three", ""),
+            said("2026-12-23 09:00", "one two three four", ""),
+            said("2026-12-23 09:05", "one", ""),
+            said("2026-12-23 09:06", "a rewritten selection is not speech", "command"),
+            said("2026-12-23 09:07", "nor is a test", "voice_test"),
+        ];
+        let days = stats_at(&entries, "2026-12-23 12:00", 0).days;
+        assert_eq!(days.map(|d| d.words), [2, 0, 0, 0, 0, 3, 5]);
+        assert_eq!(days.map(|d| d.count), [1, 0, 0, 0, 0, 1, 2]);
+        assert_eq!(days.map(|d| d.seconds), [30.0, 0.0, 0.0, 0.0, 0.0, 30.0, 60.0]);
+        // The 23rd of December 2026 is a Wednesday, and Monday is 0.
+        assert_eq!(days.map(|d| d.weekday), [3, 4, 5, 6, 0, 1, 2]);
+        assert_eq!(stats_at(&[], "", 1_796_576_400).days[6].weekday, 6, "with no local date, the clock says Sunday 6 December 2026");
     }
 
     #[test]

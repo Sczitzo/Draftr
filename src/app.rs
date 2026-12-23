@@ -7,6 +7,8 @@
 //! floating Lantern pill, system tray close-to-tray lifecycle, and local screenshot/UI checks.
 
 mod companion;
+#[cfg(test)]
+mod look_home_tests;
 mod lantern_preview;
 mod updates;
 
@@ -14732,6 +14734,7 @@ impl DraftrApp {
             kept.selected.retain(|id| kept.ids.contains(id));
         }
         self.dictate_ui.hands_free = self.snap_hands_free;
+        self.dictate_ui.lively = self.lantern_animation && !self.preview();
         self.dictate_ui.file_picker_open = self.file_picker_rx.is_some();
         if self.settings.dictation_only {
             return self.render_dictation_only_shell(ctx, p);

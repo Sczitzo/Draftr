@@ -21,6 +21,8 @@ use eframe::egui::{
 };
 use std::collections::VecDeque;
 
+mod home;
+
 const DEMO_LIVE_TEXT: &str = "Okay so for the release notes I want three short sections, what changed, what got faster, and what people should try first. Keep it friendly and";
 pub const LAB_DRAFT_ID: &str = "lab_draft_editor";
 pub const LAB_SAMPLE_PROMPT: &str = "Summarize the key decisions, blockers, and next owners from today's standup into 3 crisp bullets.";
@@ -932,11 +934,22 @@ fn render_voice_rail_toggle(
         view.tour_registry.track("dictate.sandbox", &voice_resp);
     }
     if voice_resp.clicked() && enabled {
-        dictate_ui.active_drawer = if voice_open {
-            HomeDrawer::None
-        } else {
-            HomeDrawer::VoiceTest
-        };
+        toggle_voice_drawer(dictate_ui, voice_open);
+    }
+}
+
+fn toggle_voice_drawer(dictate_ui: &mut DictateUiState, open: bool) {
+    dictate_ui.active_drawer = if open { HomeDrawer::None } else { HomeDrawer::VoiceTest };
+}
+
+fn toggle_audio_drawer(view: &UiView<'_>, dictate_ui: &mut DictateUiState, open: bool, actions: &mut Vec<UiAction>) {
+    if open {
+        dictate_ui.active_drawer = HomeDrawer::None;
+        if has_audio_import_payload(view) {
+            actions.push(UiAction::ClearAudioFileImport);
+        }
+    } else {
+        dictate_ui.active_drawer = HomeDrawer::AudioFile;
     }
 }
 
@@ -964,14 +977,7 @@ fn render_audio_rail_toggle(
         view.tour_registry.track("dictate.audio_drop", &audio_resp);
     }
     if audio_resp.clicked() && enabled {
-        if audio_open {
-            dictate_ui.active_drawer = HomeDrawer::None;
-            if has_audio_import_payload(view) {
-                actions.push(UiAction::ClearAudioFileImport);
-            }
-        } else {
-            dictate_ui.active_drawer = HomeDrawer::AudioFile;
-        }
+        toggle_audio_drawer(view, dictate_ui, audio_open, actions);
     }
 }
 
@@ -1902,6 +1908,11 @@ pub fn render_dictate(
         && !view.meeting_active
         && !view.model_status.benchmark_active;
 
+    if view.settings.effective_look() != crate::look_style::Look::Original {
+        let now = home::Now { recording, working, loading, unavailable, can_start };
+        return home::render(ui, p, view, dictate_ui, show_how, recent_open, now, actions);
+    }
+
     let compact_home = ui.available_width() < 540.0;
     let card_gap = if compact_home { 10.0 } else { 14.0 };
     let hero_margin = if compact_home {
@@ -2321,30 +2332,8 @@ fn render_hero_details(
         "Click a text box in another app, then hold your shortcut. Test here with the mic. Finish saves to History. Discard cancels.".to_owned()
     };
 
-    let puck_tip = if recording {
-        "Finish this recording"
-    } else if view.settings.dictation_only {
-        "Start a voice test. Finish saves it to Recent on Home. Discard cancels it."
-    } else {
-        "Start a voice test. Finish saves it to History. Discard cancels it."
-    };
-    let puck_disabled_tip = if view.file_import.active {
-        "Wait for audio file transcription to finish or press Esc to cancel"
-    } else if view.meeting_active {
-        "Finish or stop the active meeting recording first"
-    } else if view.model_status.benchmark_active {
-        "Wait for the speech benchmark to finish"
-    } else if loading {
-        "Speech engine is loading…"
-    } else if unavailable {
-        "Speech unavailable. Check Settings → Voice & AI."
-    } else if no_mic {
-        "No microphone found. Connect a mic and click Refresh mics."
-    } else if missing_saved_mic {
-        "Selected microphone is disconnected. Choose another in Settings → General."
-    } else {
-        "Finish the current operation first"
-    };
+    let (puck_tip, puck_disabled_tip) =
+        puck_tips(view, recording, loading, unavailable, no_mic, missing_saved_mic);
 
     let wide_stage = ui.available_width() >= 560.0;
     if wide_stage {
@@ -2506,25 +2495,65 @@ fn render_hero_details(
 
     if *show_how {
         ui.add_space(10.0);
-        Frame::default()
-            .fill(p.bg)
-            .stroke(Stroke::new(1.0_f32, p.line_faint()))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(if cfg!(windows) {
-                        format!("Hold {hotkey_text} to talk or double tap for hands-free listening. Tap once to finish with AI cleanup, twice for plain text, or Esc to discard. Triple tap when idle to open the Lantern Action Pill.")
-                    } else { format!(
-                        "Click in Notepad or another text box. Hold {hotkey_text} and release to finish, or tap {hotkey_text} to start and tap again to finish. Press Esc while recording to discard. Say \"scratch that\" to undo the last phrase, \"new paragraph\" for a paragraph break, or set up Voice Snippets in Dictionary to expand spoken shortcuts."
-                    ) })
-                    .size(12.5)
-                    .line_height(Some(19.0))
-                    .color(p.muted),
-                );
-            });
+        render_how_it_works(ui, p, hotkey_text);
     }
+}
+
+/// What the round button does, and why it can't right now.
+fn puck_tips(
+    view: &UiView<'_>,
+    recording: bool,
+    loading: bool,
+    unavailable: bool,
+    no_mic: bool,
+    missing_saved_mic: bool,
+) -> (&'static str, &'static str) {
+    let puck_tip = if recording {
+        "Finish this recording"
+    } else if view.settings.dictation_only {
+        "Start a voice test. Finish saves it to Recent on Home. Discard cancels it."
+    } else {
+        "Start a voice test. Finish saves it to History. Discard cancels it."
+    };
+    let puck_disabled_tip = if view.file_import.active {
+        "Wait for audio file transcription to finish or press Esc to cancel"
+    } else if view.meeting_active {
+        "Finish or stop the active meeting recording first"
+    } else if view.model_status.benchmark_active {
+        "Wait for the speech benchmark to finish"
+    } else if loading {
+        "Speech engine is loading…"
+    } else if unavailable {
+        "Speech unavailable. Check Settings → Voice & AI."
+    } else if no_mic {
+        "No microphone found. Connect a mic and click Refresh mics."
+    } else if missing_saved_mic {
+        "Selected microphone is disconnected. Choose another in Settings → General."
+    } else {
+        "Finish the current operation first"
+    };
+    (puck_tip, puck_disabled_tip)
+}
+
+fn render_how_it_works(ui: &mut Ui, p: &Palette, hotkey_text: &str) {
+    Frame::default()
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0_f32, p.line_faint()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(if cfg!(windows) {
+                    format!("Hold {hotkey_text} to talk or double tap for hands-free listening. Tap once to finish with AI cleanup, twice for plain text, or Esc to discard. Triple tap when idle to open the Lantern Action Pill.")
+                } else { format!(
+                    "Click in Notepad or another text box. Hold {hotkey_text} and release to finish, or tap {hotkey_text} to start and tap again to finish. Press Esc while recording to discard. Say \"scratch that\" to undo the last phrase, \"new paragraph\" for a paragraph break, or set up Voice Snippets in Dictionary to expand spoken shortcuts."
+                ) })
+                .size(12.5)
+                .line_height(Some(19.0))
+                .color(p.muted),
+            );
+        });
 }
 
 fn render_live_transcript(
