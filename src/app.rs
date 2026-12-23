@@ -8430,8 +8430,10 @@ impl DraftrApp {
                             self.meeting_ui.skill_running = true;
                             self.meeting_ui.skill_output = None;
                             let repaint_ctx = ctx.clone();
+                            let core = self.core.clone();
                             self.runtime.skills.start(
                                 &skill, included_notes, note_id, &self.settings,
+                                Arc::new(move || core.is_dictating()),
                                 Arc::new(move || repaint_ctx.request_repaint()),
                             );
                         }

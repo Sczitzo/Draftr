@@ -2108,6 +2108,11 @@ impl Core {
         self.shared.lock().unwrap().phase
     }
 
+    /// Speaking, or spoken text still on its way to the target app.
+    pub fn is_dictating(&self) -> bool {
+        self.phase() != Phase::Idle || self.stacked_queue.in_flight() > 0
+    }
+
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
@@ -6198,7 +6203,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     transcript,
                                     sum_template_id.as_deref(),
                                     &sum_live_notes,
-                                    Some(&work_cancel),
+                                    &work_cancel,
+                                    &|| fin_core.is_dictating(),
                                     move || {
                                         cancel_check.load(Ordering::Acquire)
                                             || cancel_core.meeting.lock().unwrap().gen != my_gen
@@ -6281,7 +6287,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             &summary_transcript,
                             template_id.as_deref(),
                             &my_notes,
-                            Some(&work_cancel),
+                            &work_cancel,
+                            &|| fin_core.is_dictating(),
                             move || {
                                 cancel_check.load(Ordering::Acquire)
                                     || cancel_core.meeting.lock().unwrap().gen != my_gen

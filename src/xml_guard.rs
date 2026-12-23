@@ -5,6 +5,20 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
+/// A careful guess at how many tokens a local AI needs for `text`: three characters per token, and
+/// fewer for scripts the models split more finely (measured with the built-in Qwen models).
+pub fn estimate_tokens(text: &str) -> usize {
+    let twelfths: usize = text
+        .chars()
+        .map(|c| match c {
+            '\0'..='\u{36f}' | '\u{400}'..='\u{52f}' | '\u{600}'..='\u{6ff}' | '\u{2000}'..='\u{206f}' => 4,
+            '\u{3000}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' => 9,
+            _ => 12,
+        })
+        .sum();
+    twelfths.div_ceil(12)
+}
+
 fn sanitize_xml_tag(tag: &str) -> String {
     let clean: String = tag
         .trim()

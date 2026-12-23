@@ -3,7 +3,7 @@ use crate::{
     cleanup,
     engine::{Core, UiEvent},
     meeting::MeetingNote,
-    meeting_qa::{self, MeetingSkill},
+    meeting_qa::{self, MeetingSkill, SkillStop},
     models,
     project_context::{self, ProjectFolderIndex},
     storage::{self, PromptProvider, Settings},
@@ -508,6 +508,7 @@ impl MeetingSkills {
         included_notes: Vec<MeetingNote>,
         note_id: u64,
         settings: &Settings,
+        dictating: Arc<dyn Fn() -> bool + Send + Sync>,
         wake: crate::ui_wake::UiWake,
     ) {
         let settings = settings.with_meetings_ai_override();
@@ -525,17 +526,27 @@ impl MeetingSkills {
                         wake();
                     },
                     |prompt| {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err("Canceled.".into());
-                        }
-                        run_local_text_prompt_cancellable(
-                            &settings,
-                            &prompt.system,
-                            &prompt.user,
-                            meeting_qa::SKILL_MAX_TOKENS,
-                            cleanup::LAB_TIMEOUT,
-                            Some(&cancel),
-                        )
+                        let canceled = SkillStop::GiveUp("Canceled.".into());
+                        cleanup::run_between_dictations(&cancel, &*dictating, canceled, |stop| {
+                            let ai = match cleanup::resolve_local_endpoint_for_settings(&settings, None) {
+                                cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => {
+                                    return Err(SkillStop::GiveUp(no_local_ai_message(&reason)));
+                                }
+                                ai => ai,
+                            };
+                            cleanup::run_resolved_local_chat(
+                                &ai,
+                                &prompt.system,
+                                &prompt.user,
+                                cleanup::MEETING_STEP_TIMEOUT,
+                                meeting_qa::SKILL_MAX_TOKENS,
+                                None,
+                                true,
+                                Some(stop),
+                                None,
+                            )
+                            .map_err(SkillStop::ReadLess)
+                        })
                     },
                 );
                 if !cancel.load(Ordering::Acquire) {
@@ -557,6 +568,14 @@ impl MeetingSkills {
     }
 }
 
+fn no_local_ai_message(reason: &str) -> String {
+    if reason.trim().is_empty() {
+        "No local AI model is ready. Open Settings -> Voice & AI to set up Built-in local AI or Ollama.".into()
+    } else {
+        reason.to_owned()
+    }
+}
+
 pub(crate) fn run_local_text_prompt_with_model(
     settings: &Settings,
     system: &str,
@@ -573,30 +592,13 @@ pub(crate) fn run_local_text_prompt_with_model(
         }
         cleanup::ResolvedLocalEndpoint::Ollama { model, .. } => model.clone(),
         cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => {
-            let msg = if reason.trim().is_empty() {
-                "No local AI model is ready. Open Settings -> Voice & AI to set up Built-in local AI or Ollama.".into()
-            } else {
-                reason.clone()
-            };
-            return Err(msg);
+            return Err(no_local_ai_message(reason));
         }
     };
     let text = cleanup::run_resolved_local_chat(
         &resolved, system, user, timeout, max_tokens, None, true, cancel, None,
     )?;
     Ok((model_label, text))
-}
-
-fn run_local_text_prompt_cancellable(
-    settings: &Settings,
-    system: &str,
-    user: &str,
-    max_tokens: u32,
-    timeout: Duration,
-    cancel: Option<&Arc<AtomicBool>>,
-) -> Result<String, String> {
-    run_local_text_prompt_with_model(settings, system, user, max_tokens, timeout, cancel)
-        .map(|(_, text)| text)
 }
 
 #[cfg(test)]
@@ -677,7 +679,7 @@ mod tests {
             let skill = meeting_qa::builtin_skills().into_iter().find(|s| s.id == id).unwrap();
             let mut skills = MeetingSkills::default();
             let started = Instant::now();
-            skills.start(&skill, vec![note.clone()], 7, &settings, Arc::new(|| {}));
+            skills.start(&skill, vec![note.clone()], 7, &settings, Arc::new(|| false), Arc::new(|| {}));
             let (_, _, result) = loop {
                 if let Some(reply) = skills.poll() {
                     break reply;
@@ -715,6 +717,7 @@ mod tests {
             vec![note],
             7,
             &settings,
+            Arc::new(|| false),
             Arc::new(|| {}),
         );
         let started = std::time::Instant::now();
