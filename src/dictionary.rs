@@ -525,8 +525,13 @@ fn is_apostrophe_contraction_boundary(text: &str, start: usize, end: usize) -> b
     if let Some(next) = after.chars().next() {
         if is_apostrophe(next) {
             // `drafter's` still names the drafter, so only the word itself is replaced.
+            // "he's" is short for "he is", so a rule for "he" must leave it alone.
             let after_apos = &after[next.len_utf8()..];
-            let unowned = after_apos.strip_prefix(['s', 'S']).unwrap_or(after_apos);
+            let owner = text[start..end].rsplit(|c: char| !is_word_char(c)).next().unwrap_or_default();
+            let unowned = after_apos
+                .strip_prefix(['s', 'S'])
+                .filter(|_| !crate::formatting::takes_contracted_s(&owner.to_lowercase()))
+                .unwrap_or(after_apos);
             if unowned.chars().next().is_some_and(is_word_char) {
                 return true;
             }
@@ -691,10 +696,13 @@ pub fn apply_replacements(text: &str, entries: &[DictionaryEntry]) -> (String, V
         }
         let right = entry.right.trim();
         let right_has_internal_upper = right.chars().skip(1).any(char::is_uppercase);
+        let right_owns = right.to_lowercase().ends_with("'s") || right.to_lowercase().ends_with("’s");
         for m in re.find_iter(text) {
             let (start, end) = (m.start(), m.end());
             if !crate::formatting::has_whole_word_boundaries(text, start, end)
                 || is_apostrophe_contraction_boundary(text, start, end)
+                // "McDonald" -> "McDonald's" is already done in "McDonald's".
+                || (right_owns && text[end..].starts_with(is_apostrophe))
             {
                 continue;
             }
@@ -1248,6 +1256,17 @@ mod tests {
             ("My drafter'small typo.", "My drafter'small typo."),
         ] {
             assert_eq!(apply_replacements(said, &entries).0, expected);
+        }
+
+        // "he's" is a contraction, and a brand that already owns its 's never gains a second one.
+        let owned = [
+            entry(1, "mcdonald", "McDonald's", false),
+            entry(2, "levi", "Levi’s", false),
+            entry(3, "he", "they", false),
+            entry(4, "what", "which", false),
+        ];
+        for same in ["McDonald's is open.", "Levi’s are blue.", "Levi's are blue.", "I think he's here.", "So what's new?"] {
+            assert_eq!(apply_replacements(same, &owned), (same.to_owned(), vec![], 0));
         }
 
         // Case-sensitive rule only replaces exact case; already-matching text is not counted as a hit.
