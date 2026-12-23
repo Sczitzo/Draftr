@@ -647,6 +647,9 @@ pub struct Settings {
     pub look: crate::look_style::Look,
     #[serde(default, skip_serializing_if = "is_default")]
     pub look_shade: crate::look_style::LookShade,
+    /// The redesigns' own pages, or the ones Original has. Original ignores it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub look_pages: crate::look_style::LookPages,
     /// Play the look's own recordings instead of `sound_pack`.
     #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
     pub look_sounds: bool,
@@ -702,6 +705,13 @@ impl Settings {
         } else {
             self.look
         }
+    }
+
+    /// True when pages use the arrangement drawn for the redesigns.
+    #[allow(dead_code)]
+    pub fn new_pages(&self) -> bool {
+        self.look_pages == crate::look_style::LookPages::New
+            && self.effective_look() != crate::look_style::Look::Original
     }
 
     /// Clone settings with any optional per-window Rewrite AI model override applied.
@@ -1130,6 +1140,7 @@ impl Default for Settings {
             pre_prism_lantern_style: None,
             look: crate::look_style::Look::Original,
             look_shade: crate::look_style::LookShade::Auto,
+            look_pages: crate::look_style::LookPages::New,
             look_sounds: true,
             look_replaced_high_contrast: false,
             dictation_only: false,
@@ -2881,7 +2892,7 @@ mod tests {
 
     #[test]
     fn looks_are_additive_and_never_disturb_the_original_settings() {
-        use crate::look_style::{Look, LookShade};
+        use crate::look_style::{Look, LookPages, LookShade};
         // A file from before looks existed opens as Original and is written back without new keys.
         let old: Settings = serde_json::from_str(r#"{"theme":"Paper","layout":"Desk","sound_pack":"soft"}"#).unwrap();
         assert_eq!((old.look, old.look_shade, old.look_sounds), (Look::Original, LookShade::Auto, true));
@@ -2898,13 +2909,23 @@ mod tests {
         }
         s.look = Look::Original;
         assert_eq!(serde_json::to_value(&s).unwrap(), saved);
+        // Both redesigns open on their own pages. Classic brings back the pages you had, and Original never changes.
+        for look in Look::ALL {
+            let new = Settings { look, ..old.clone() };
+            assert_eq!(new.new_pages(), look != Look::Original, "{look:?}");
+            let classic = Settings { look_pages: LookPages::Classic, ..new };
+            assert!(!classic.new_pages(), "{look:?}");
+            let saved = serde_json::to_string(&classic).unwrap();
+            assert_eq!(serde_json::from_str::<Settings>(&saved).unwrap().look_pages, LookPages::Classic);
+        }
         // High contrast wins without forgetting the chosen look.
         let hc = Settings { look: Look::Line, high_contrast: true, ..old };
         assert_eq!(hc.effective_look(), Look::Original);
+        assert!(!hc.new_pages());
         assert_eq!(hc.look, Look::Line);
         // One odd value never costs you the rest of your settings.
-        let odd: Settings = serde_json::from_str(r#"{"look":"hologram","look_shade":3,"zoom":1.25}"#).unwrap();
-        assert_eq!((odd.look, odd.look_shade, odd.zoom), (Look::Original, LookShade::Auto, 1.25));
+        let odd: Settings = serde_json::from_str(r#"{"look":"hologram","look_shade":3,"look_pages":[1],"zoom":1.25}"#).unwrap();
+        assert_eq!((odd.look, odd.look_shade, odd.look_pages, odd.zoom), (Look::Original, LookShade::Auto, LookPages::New, 1.25));
     }
 
     #[test]

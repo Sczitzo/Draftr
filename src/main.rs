@@ -257,6 +257,7 @@ fn main() -> eframe::Result<()> {
             }
             "--look" => opts.look = args.next().and_then(|v| look_style::Look::from_key(&v)),
             "--shade" => opts.look_shade = args.next().and_then(|v| look_style::LookShade::from_key(&v)),
+            "--pages" => opts.look_pages = args.next().and_then(|v| look_style::LookPages::from_key(&v)),
             "--layout" => opts.layout = args.next().and_then(|v| LayoutId::from_key(&v)),
             "--page" => {
                 if let Some(v) = args.next() {

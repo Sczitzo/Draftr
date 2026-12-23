@@ -24,6 +24,15 @@ pub enum LookShade {
     Night,
 }
 
+/// Which pages a redesign shows: the ones drawn for it, or the ones Original has in its colors.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LookPages {
+    #[default]
+    New,
+    Classic,
+}
+
 #[allow(dead_code)] // draftr-cli only reads and writes the saved value
 impl Look {
     pub const ALL: [Self; 3] = [Self::Original, Self::CommandDeck, Self::Line];
@@ -93,6 +102,30 @@ impl LookShade {
     }
 }
 
+#[allow(dead_code)]
+impl LookPages {
+    pub const ALL: [Self; 2] = [Self::New, Self::Classic];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => "New",
+            Self::Classic => "Classic",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        let s = s.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|l| l.key() == s)
+    }
+}
+
 // A look from a newer Draftr must never make the whole settings file unreadable.
 impl<'de> Deserialize<'de> for Look {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -102,6 +135,13 @@ impl<'de> Deserialize<'de> for Look {
 }
 
 impl<'de> Deserialize<'de> for LookShade {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(v.as_str().and_then(Self::from_key).unwrap_or_default())
+    }
+}
+
+impl<'de> Deserialize<'de> for LookPages {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = serde_json::Value::deserialize(d)?;
         Ok(v.as_str().and_then(Self::from_key).unwrap_or_default())
@@ -125,7 +165,13 @@ mod tests {
             assert_eq!(json, format!("\"{}\"", shade.key()));
             assert_eq!(serde_json::from_str::<LookShade>(&json).unwrap(), shade);
         }
+        for pages in LookPages::ALL {
+            let json = serde_json::to_string(&pages).unwrap();
+            assert_eq!(json, format!("\"{}\"", pages.key()));
+            assert_eq!(serde_json::from_str::<LookPages>(&json).unwrap(), pages);
+        }
         for odd in ["\"hologram\"", "7", "null", "{\"a\":1}", "\"\""] {
+            assert_eq!(serde_json::from_str::<LookPages>(odd).unwrap(), LookPages::New, "{odd}");
             assert_eq!(serde_json::from_str::<Look>(odd).unwrap(), Look::Original, "{odd}");
             assert_eq!(serde_json::from_str::<LookShade>(odd).unwrap(), LookShade::Auto, "{odd}");
         }

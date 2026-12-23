@@ -7,7 +7,7 @@ use crate::{
         lens::{self, Lens},
         Room,
     },
-    look_style::{Look, LookShade},
+    look_style::{Look, LookPages, LookShade},
     storage::Settings,
     theme::Palette,
 };
@@ -70,6 +70,13 @@ pub(crate) fn render(ui: &mut Ui, p: &Palette, settings: &Settings, actions: &mu
                 let picked = widgets::segmented(ui, p, "look-shade", &["Day", "Night"], None, usize::from(night), false, true);
                 if let Some(i) = picked.clicked {
                     actions.push(UiAction::SetLookShade(if i == 1 { LookShade::Night } else { LookShade::Day }));
+                }
+            });
+            super::settings::setting_row(ui, p, "Pages", Some("New is drawn for this style. Classic is Original's pages in these colors."), |ui| {
+                let on = LookPages::ALL.iter().position(|pages| *pages == settings.look_pages).unwrap_or(0);
+                let picked = widgets::segmented(ui, p, "look-pages", &LookPages::ALL.map(LookPages::label), None, on, false, true);
+                if let Some(pages) = picked.clicked.and_then(|i| LookPages::ALL.get(i)) {
+                    actions.push(UiAction::SetLookPages(*pages));
                 }
             });
         },
@@ -273,5 +280,15 @@ mod tests {
         assert!(matches!(press(&s, "Day").as_slice(), [UiAction::SetLookShade(LookShade::Day)]));
         let s = Settings { look: Look::Line, ..Default::default() };
         assert!(matches!(press(&s, "Night").as_slice(), [UiAction::SetLookShade(LookShade::Night)]));
+    }
+
+    #[test]
+    fn a_redesign_can_keep_the_pages_you_had() {
+        for look in [Look::CommandDeck, Look::Line] {
+            let s = Settings { look, ..Default::default() };
+            assert!(matches!(press(&s, "Classic").as_slice(), [UiAction::SetLookPages(LookPages::Classic)]), "{look:?}");
+            let s = Settings { look_pages: LookPages::Classic, ..s };
+            assert!(matches!(press(&s, "New").as_slice(), [UiAction::SetLookPages(LookPages::New)]), "{look:?}");
+        }
     }
 }

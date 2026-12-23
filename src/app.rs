@@ -297,6 +297,7 @@ pub struct LaunchOptions {
     pub lantern_style: Option<crate::lantern_style::LanternStyle>,
     pub look: Option<crate::look_style::Look>,
     pub look_shade: Option<crate::look_style::LookShade>,
+    pub look_pages: Option<crate::look_style::LookPages>,
     pub layout: Option<LayoutId>,
     pub page: Option<Page>,
     pub insights_tab: Option<ui::InsightsTab>,
@@ -506,6 +507,7 @@ enum PCmd {
     Theme(ThemeId),
     Look(crate::look_style::Look),
     LookShade(crate::look_style::LookShade),
+    LookPages(crate::look_style::LookPages),
     ToggleHighContrast,
     Layout(LayoutId),
     ToggleSidebar,
@@ -928,6 +930,9 @@ impl DraftrApp {
         }
         if let Some(shade) = opts.look_shade {
             settings.look_shade = shade;
+        }
+        if let Some(pages) = opts.look_pages {
+            settings.look_pages = pages;
         }
         if let Some(l) = opts.layout {
             settings.layout = l;
@@ -7291,6 +7296,7 @@ impl DraftrApp {
                     self.helper.picked_look = true;
                 }
                 UiAction::SetLookShade(shade) => self.settings.look_shade = shade,
+                UiAction::SetLookPages(pages) => self.settings.look_pages = pages,
                 UiAction::SetLookSounds(on) => {
                     self.settings.look_sounds = on;
                     self.play_look_sound(crate::look::sounds::Sound::Done);
@@ -16987,6 +16993,8 @@ impl DraftrApp {
             for shade in [crate::look_style::LookShade::Day, crate::look_style::LookShade::Night] {
                 cmds.push(("Style", format!("{} version of this style", shade.label()), PCmd::LookShade(shade)));
             }
+            let other = if self.settings.new_pages() { crate::look_style::LookPages::Classic } else { crate::look_style::LookPages::New };
+            cmds.push(("Style", format!("Use the {} pages", other.label()), PCmd::LookPages(other)));
         }
         for t in ThemeId::CURATED {
             cmds.push(("Theme", t.label().into(), PCmd::Theme(t)));
@@ -17173,6 +17181,7 @@ impl DraftrApp {
                 }
                 PCmd::Look(look) => self.handle_actions(ctx, vec![UiAction::SetLook(look)]),
                 PCmd::LookShade(shade) => self.handle_actions(ctx, vec![UiAction::SetLookShade(shade)]),
+                PCmd::LookPages(pages) => self.handle_actions(ctx, vec![UiAction::SetLookPages(pages)]),
                 PCmd::ToggleHighContrast => {
                     let next = !self.settings.is_high_contrast();
                     self.handle_actions(ctx, vec![UiAction::SetHighContrast(next)]);

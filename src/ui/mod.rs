@@ -1798,6 +1798,7 @@ pub enum UiAction {
     SetTheme(ThemeId),
     SetLook(crate::look_style::Look),
     SetLookShade(crate::look_style::LookShade),
+    SetLookPages(crate::look_style::LookPages),
     SetLookSounds(bool),
     SetHighContrast(bool),
     SetLayout(LayoutId),
