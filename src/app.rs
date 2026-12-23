@@ -36,6 +36,7 @@ use crate::storage::{
     self, Destination, Favorite, HistoryEntry, PromptProvider, Settings,
 };
 use crate::style_profile::{self, StyleLevel, StyleProfileStore};
+use crate::snippets::{dict_conflict_for_snippet_trigger, snippet_conflict_for_dict_rule};
 use crate::tasks::{self, TaskStore, UnifiedTask};
 use crate::theme::{self, blend, LayoutId, Palette, ThemeId};
 use crate::tour::{
@@ -382,6 +383,8 @@ struct LabStageMetric {
     status: &'static str,
 }
 
+const TASK_GONE: &str = "That task is no longer in the list.";
+
 fn can_reload_speech_runtime_now(
     preview: bool,
     phase: Phase,
@@ -724,6 +727,8 @@ pub struct DraftrApp {
     pending_gemini_model: Option<(String, DebouncedEdit)>,
     pending_live_model: Option<(String, DebouncedEdit)>,
     settings_read_only: bool,
+    /// The engine is using an edit that could not be saved, so undoing it must reach the engine too.
+    engine_has_unsaved_settings: bool,
     data_changed_retry: Option<(u8, Instant)>,
     lab_app_context: Option<String>,
     lab_metrics: VecDeque<LabStageMetric>,
@@ -1220,11 +1225,14 @@ impl DraftrApp {
         if let Some(w) = transforms_warn {
             storage_warnings.push(w);
         }
-        let style_profile = if preview {
-            StyleProfileStore::default()
+        let (style_profile, style_warn) = if preview {
+            (StyleProfileStore::default(), None)
         } else {
-            style_profile::load_style_profile()
+            style_profile::load_style_profile_with_warning()
         };
+        if let Some(w) = style_warn {
+            storage_warnings.push(w);
+        }
         let voice_profile_cache = if preview || history.is_empty() {
             VoiceProfileCache::default()
         } else {
@@ -1422,6 +1430,7 @@ impl DraftrApp {
             pending_gemini_model: None,
             pending_live_model: None,
             settings_read_only,
+            engine_has_unsaved_settings: false,
             data_changed_retry: None,
             lab_app_context,
             lab_metrics: VecDeque::new(),
@@ -2726,6 +2735,24 @@ impl DraftrApp {
         self.flush_lab_draft();
     }
 
+    /// Call before other text replaces the editor's. Text that could not be saved moves to Kept.
+    fn keep_unsaved_lab_draft(&mut self) {
+        let draft = &self.lab_ui.draft;
+        let unsaved = self.lab_draft_save_error.is_some() || self.runtime.workspace.is_read_only();
+        if !unsaved || draft.trim().is_empty() || self.favorites.iter().any(|f| f.text == *draft) {
+            return;
+        }
+        self.runtime
+            .retained
+            .push((draft.clone(), "Kept because this draft could not be saved.".into()));
+        self.runtime.sync_retained_ids();
+    }
+
+    fn report_lab_switch_failure(&mut self) {
+        self.sync_lab_ui();
+        self.lab_ui.error = Some("Draftr could not save this change, so your draft was left as it was. Try again.".into());
+    }
+
     fn clear_lab_unsaved_guards(&mut self) {
         self.lab_draft_dirty = None;
         self.lab_draft_save_error = None;
@@ -2763,7 +2790,7 @@ impl DraftrApp {
     }
 
     fn flush_meeting_my_notes(&mut self) {
-        let Some((note_id, my_notes, edited_at)) = self.meeting_ui.dirty_my_notes.take() else {
+        let Some((note_id, my_notes, _)) = self.meeting_ui.dirty_my_notes.take() else {
             return;
         };
         if self.preview() {
@@ -2777,7 +2804,8 @@ impl DraftrApp {
             {
                 Ok(_) => self.sync_meetings_ui(),
                 Err(e) => {
-                    self.meeting_ui.dirty_my_notes = Some((note_id, my_notes, edited_at));
+                    let retry_at = Instant::now() + Duration::from_secs(2);
+                    self.meeting_ui.dirty_my_notes = Some((note_id, my_notes, retry_at));
                     self.push_storage_warning(format!("Could not save meeting notes: {e}"));
                 }
             }
@@ -2953,7 +2981,11 @@ impl DraftrApp {
         if let Some((dirty_id, _, edited_at)) = self.meeting_ui.dirty_my_notes.as_ref() {
             let my_notes_focused =
                 ctx.memory(|m| m.has_focus(egui::Id::new(("meeting_my_notes", *dirty_id))));
-            if !my_notes_focused || now.duration_since(*edited_at) >= Duration::from_millis(600) {
+            // A failed save sets `edited_at` ahead, so a locked file is not retried on every frame.
+            let retry_ready = now >= *edited_at;
+            if retry_ready
+                && (!my_notes_focused || now.duration_since(*edited_at) >= Duration::from_millis(600))
+            {
                 self.flush_meeting_my_notes();
             }
         }
@@ -4082,6 +4114,21 @@ impl DraftrApp {
         result
     }
 
+    fn apply_dictionary_update_from(&mut self, path: &std::path::Path) {
+        let loaded = {
+            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+            storage::read_with_retry(|| crate::dictionary::load_from_strict(path))
+        };
+        // A file that is briefly locked is not an empty one. Keep the words already loaded.
+        match loaded {
+            Ok(dict) => {
+                self.dictionary = dict;
+                self.sync_vocab_from_dictionary(true);
+            }
+            Err(e) => eprintln!("kept the loaded dictionary: {e}"),
+        }
+    }
+
     fn sync_vocab_from_dictionary(&mut self, mark_voice_profile_dirty: bool) {
         self.settings.vocab = self
             .dictionary
@@ -4607,8 +4654,13 @@ impl DraftrApp {
             }
             let is_live_dir = dir == storage::data_dir();
             if is_live_dir {
-                self.transforms = transforms::load_transforms();
-                self.style_profile = style_profile::load_style_profile();
+                match storage::read_with_retry(|| {
+                    transforms::load_transforms_from_strict(&dir.join("transforms.json"))
+                }) {
+                    Ok(store) => self.transforms = store,
+                    Err(e) => self.push_storage_warning(e),
+                }
+                let _ = self.refresh_style_profile_from_disk();
                 self.meeting_templates = meeting_qa::all_templates();
                 self.meeting_skills = meeting_qa::all_skills();
             }
@@ -5077,7 +5129,11 @@ impl DraftrApp {
 
     fn set_dictation_only(&mut self, enabled: bool) {
         if enabled && (self.meeting_ui.active || self.meeting_ui.summarizing) {
-            self.toast("Stop the active meeting recording before switching to Dictation Only.");
+            self.toast(if self.core.meeting_only_summarizing() {
+                "Wait for the meeting summary to finish, or cancel it, before switching to Dictation Only."
+            } else {
+                "Stop the active meeting recording before switching to Dictation Only."
+            });
             return;
         }
         self.flush_all_debounced();
@@ -5125,7 +5181,12 @@ impl DraftrApp {
         } else if let Ok(mut g) = self.call_detect_shared.try_lock() {
             g.enabled = self.settings.effective_call_auto_detect();
         }
+        // The engine reloads both indexes on its own thread, so it needs the new mode first.
+        self.persist();
         self.core.refresh_toolbox_index();
+        if self.settings.effective_vibe_coding() && !self.settings.vibe_coding_roots.is_empty() {
+            self.core.refresh_vibe_index();
+        }
         self.last_min_size_key = None;
     }
 
@@ -5310,12 +5371,39 @@ impl DraftrApp {
             && self.settings_ui.style_ui.tone_comparison.open
     }
 
+    /// Start every edit from the saved file. It may have been locked when Draftr last read it, and
+    /// saving the defaults over it would lose the user's own samples.
+    fn refresh_style_profile_from_disk(&mut self) -> Result<(), String> {
+        let Some(path) = self.style_profile_path.clone() else { return Ok(()) };
+        match storage::read_with_retry(|| style_profile::load_style_profile_from_strict(&path)) {
+            Ok(Some(saved)) => self.style_profile = saved,
+            // Never saved, or deleted since: what is loaded may be the only copy.
+            Ok(None) => {}
+            Err(e) => {
+                let (_, warning) = style_profile::load_style_profile_with_warning_from(&path);
+                if path.exists() {
+                    return Err(e);
+                }
+                // It was damaged and is now set aside. The loaded samples take its place.
+                style_profile::save_style_profile_to(&path, &self.style_profile)
+                    .map_err(|e| e.to_string())?;
+                if let Some(warning) = warning {
+                    self.push_storage_warning(warning);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn edit_writing_preferences(
         &mut self,
         edit: impl FnOnce(&mut StyleProfileStore) -> Result<(), String>,
     ) -> bool {
+        let fresh = self
+            .refresh_style_profile_from_disk()
+            .map_err(|_| "Could not save writing preferences. Try again.".to_owned());
         let mut candidate = self.style_profile.clone();
-        let result = edit(&mut candidate).and_then(|()| {
+        let result = fresh.and_then(|()| edit(&mut candidate)).and_then(|()| {
             if let Some(path) = &self.style_profile_path {
                 style_profile::save_style_profile_to(path, &candidate)
                     .map_err(|_| "Could not save writing preferences. Try again.".to_owned())?;
@@ -5912,10 +6000,16 @@ impl DraftrApp {
                 UiAction::LabNewDraft => {
                     self.cancel_active_lab_job();
                     self.flush_lab_edits();
+                    if self.runtime.workspace.call("new_draft", &[]) != Some(json!(true))
+                        && !self.runtime.workspace.is_read_only()
+                    {
+                        self.report_lab_switch_failure();
+                        continue;
+                    }
+                    self.keep_unsaved_lab_draft();
                     self.clear_lab_unsaved_guards();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     self.lab_app_context = None;
-                    let _ = self.runtime.workspace.call("new_draft", &[]);
                     self.lab_ui.draft.clear();
                     self.lab_ui.clear_draft_ephemeral(true);
                     self.lab_ui.show_project_popover = false;
@@ -6014,6 +6108,7 @@ impl DraftrApp {
                     self.flush_lab_edits();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     if self.runtime.workspace.call("select_rev", &[json!(idx as u64)]) == Some(json!(true)) {
+                        self.keep_unsaved_lab_draft();
                         self.lab_draft_dirty = None;
                         self.lab_draft_save_error = None;
                         self.lab_ui.clear_draft_ephemeral(false);
@@ -6049,6 +6144,17 @@ impl DraftrApp {
                 UiAction::LabLoadFavorite(idx) => {
                     self.cancel_active_lab_job();
                     self.flush_lab_edits();
+                    if idx < self.favorites.len()
+                        && !self.lab_ui.draft.trim().is_empty()
+                        && self.runtime.workspace.call("new_draft", &[]) != Some(json!(true))
+                        && !self.runtime.workspace.is_read_only()
+                    {
+                        self.report_lab_switch_failure();
+                        continue;
+                    }
+                    if idx < self.favorites.len() {
+                        self.keep_unsaved_lab_draft();
+                    }
                     if let Some(f) = self.favorites.get_mut(idx) {
                         let prev_uses = f.uses;
                         f.uses = f.uses.saturating_add(1);
@@ -6060,9 +6166,6 @@ impl DraftrApp {
                                 }
                                 self.push_storage_warning(format!("Could not save favorite use count: {e}"));
                             }
-                        }
-                        if !self.lab_ui.draft.trim().is_empty() {
-                            let _ = self.runtime.workspace.call("new_draft", &[]);
                         }
                         self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                         self.lab_app_context = None;
@@ -6120,12 +6223,15 @@ impl DraftrApp {
                 UiAction::LabRestoreArchived(id) => {
                     self.cancel_active_lab_job();
                     self.flush_lab_edits();
+                    if self.runtime.workspace.call("restore_draft", &[json!(id)]) != Some(json!(true)) {
+                        self.report_lab_switch_failure();
+                        continue;
+                    }
+                    self.keep_unsaved_lab_draft();
                     self.draft_change_stamp = self.draft_change_stamp.wrapping_add(1);
                     self.lab_app_context = None;
-                    if self.runtime.workspace.call("restore_draft", &[json!(id)]) == Some(json!(true)) {
-                        self.clear_lab_unsaved_guards();
-                        self.lab_ui.clear_draft_ephemeral(true);
-                    }
+                    self.clear_lab_unsaved_guards();
+                    self.lab_ui.clear_draft_ephemeral(true);
                     self.sync_lab_ui();
                     self.toast("Restored draft");
                 }
@@ -6154,10 +6260,14 @@ impl DraftrApp {
                 UiAction::LabUndo => {
                     if let Some(record) = self.lab_ui.last_undo.take() {
                         match record {
-                            crate::ui::LabUndoRecord::DeletedArchived { draft_json, .. } => {
+                            crate::ui::LabUndoRecord::DeletedArchived { title, draft_json } => {
                                 if self.runtime.workspace.restore_exported_archived_draft(&draft_json) {
                                     self.sync_lab_ui();
                                     self.toast("Restored archived draft");
+                                } else {
+                                    self.lab_ui.last_undo =
+                                        Some(crate::ui::LabUndoRecord::DeletedArchived { title, draft_json });
+                                    self.toast("Could not restore the draft. Try Undo again.");
                                 }
                             }
                             crate::ui::LabUndoRecord::DismissedWorkspaceRetained {
@@ -8382,8 +8492,10 @@ impl DraftrApp {
                             self.meeting_ui.skill_running = true;
                             self.meeting_ui.skill_output = None;
                             let repaint_ctx = ctx.clone();
+                            let core = self.core.clone();
                             self.runtime.skills.start(
-                                &skill, &included_notes, &note, self.settings.clone(),
+                                &skill, included_notes, note_id, &self.settings,
+                                Arc::new(move || core.is_dictating()),
                                 Arc::new(move || repaint_ctx.request_repaint()),
                             );
                         }
@@ -9103,7 +9215,10 @@ impl DraftrApp {
                         if let Ok(id) = rest.parse::<u64>() {
                             match self.try_mutate_tasks(|store| Ok(store.toggle_standalone(id, now_unix))) {
                                 Ok(Some(_)) => self.refresh_unified_tasks(),
-                                Ok(None) => {}
+                                Ok(None) => {
+                                    self.refresh_unified_tasks();
+                                    self.toast(TASK_GONE);
+                                }
                                 Err(e) => {
                                     self.push_storage_warning(format!("Could not save tasks: {e}"));
                                 }
@@ -9132,9 +9247,11 @@ impl DraftrApp {
                             let next_done = if let Some(note) =
                                 self.meeting_ui.notes.iter().find(|n| n.id == mid)
                             {
-                                let current = note.is_action_item_completed(idx)
-                                    || self.tasks_store.is_meeting_item_done(mid, idx);
-                                !current
+                                // Same rule as the task list: the old tasks.json mark only counts
+                                // when the meeting itself has no answer.
+                                !note.completed_action_items.get(idx).copied().unwrap_or_else(|| {
+                                    self.tasks_store.is_meeting_item_done(mid, idx)
+                                })
                             } else {
                                 !self.tasks_store.is_meeting_item_done(mid, idx)
                             };
@@ -9151,7 +9268,13 @@ impl DraftrApp {
                                 let meeting_res =
                                     self.core.set_meeting_action_item_done(mid, idx, next_done);
                                 match meeting_res {
-                                    Ok(_) => self.sync_meetings_ui(),
+                                    Ok(true) => self.sync_meetings_ui(),
+                                    Ok(false) => {
+                                        self.sync_meetings_ui();
+                                        self.refresh_unified_tasks();
+                                        self.toast(TASK_GONE);
+                                        continue;
+                                    }
                                     Err(e) => self.push_storage_warning(format!(
                                         "Could not save meeting task toggle: {e}"
                                     )),
@@ -9402,6 +9525,15 @@ impl DraftrApp {
                     self.switch_page(Page::Insights);
                 }
                 UiAction::VocabTriageAccept(cand) => {
+                    if let Some(conflict) = snippet_conflict_for_dict_rule(
+                        cand.wrong.as_deref().unwrap_or(""),
+                        &cand.term,
+                        false,
+                        &self.settings.snippets,
+                    ) {
+                        self.toast(conflict);
+                        continue;
+                    }
                     if let Some(sugg_id) = cand.suggestion_id {
                         match self.try_mutate_dictionary(|store| {
                             let cloned = store
@@ -9508,7 +9640,8 @@ impl DraftrApp {
                     }
                 }
                 UiAction::VocabTriageUndo => {
-                    if let Some(rec) = self.insights_ui.vocab_undo.take() {
+                    // Keep the record until the undo works, so it can be tried again.
+                    if let Some(rec) = self.insights_ui.vocab_undo.clone() {
                         match rec {
                             crate::ui::VocabTriageUndoRecord::AddedTerm {
                                 entry_id,
@@ -9519,6 +9652,7 @@ impl DraftrApp {
                                     store.remove_entry(entry_id);
                                     Ok(())
                                 }).is_ok() {
+                                    self.insights_ui.vocab_undo = None;
                                     if was_dismissed {
                                         let _ = crate::settings_bridge::dismiss_vocab_word(
                                             &mut self.settings,
@@ -9542,6 +9676,7 @@ impl DraftrApp {
                                     }
                                     Ok(())
                                 }).is_ok() {
+                                    self.insights_ui.vocab_undo = None;
                                     self.insights_ui.vocab_session_reviewed =
                                         self.insights_ui.vocab_session_reviewed.saturating_sub(1);
                                     self.sync_vocab_from_dictionary(true);
@@ -9549,6 +9684,7 @@ impl DraftrApp {
                                 }
                             }
                             crate::ui::VocabTriageUndoRecord::DismissedTerm(term) => {
+                                self.insights_ui.vocab_undo = None;
                                 let term_lower = term.to_lowercase();
                                 self.settings
                                     .vocab_dismissed
@@ -9567,6 +9703,7 @@ impl DraftrApp {
                                     }
                                     Ok(())
                                 }).is_ok() {
+                                    self.insights_ui.vocab_undo = None;
                                     self.insights_ui.vocab_session_reviewed =
                                         self.insights_ui.vocab_session_reviewed.saturating_sub(1);
                                     self.insights_dirty = true;
@@ -9918,7 +10055,8 @@ impl DraftrApp {
                     }
                 }
                 UiAction::DictionaryUndoDelete => {
-                    if let Some(rec) = self.dictionary_ui.last_removed.take() {
+                    // Keep the record until the restore works, so a refused Undo can be tried again.
+                    if let Some(rec) = self.dictionary_ui.last_removed.clone() {
                         match rec {
                             ui::DictionaryUndoRecord::RemovedEntry(entry) => {
                                 if let Some(conflict) = snippet_conflict_for_dict_rule(
@@ -9963,6 +10101,7 @@ impl DraftrApp {
                                                 .vocab_dismissed
                                                 .retain(|w| w.trim().to_lowercase() != right_lower);
                                         }
+                                        self.dictionary_ui.last_removed = None;
                                         self.dictionary_ui.error = None;
                                         self.insights_ui.vocab_undo = None;
                                         self.insights_ui.vocab_session_reviewed = 0;
@@ -10011,6 +10150,7 @@ impl DraftrApp {
                                                 Some(editing + 1);
                                         }
                                     }
+                                    self.dictionary_ui.last_removed = None;
                                     self.dictionary_ui.snippet_error = None;
                                     self.insights_dirty = true;
                                     self.toast("Snippet restored");
@@ -10022,6 +10162,7 @@ impl DraftrApp {
                                     Ok(())
                                 }) {
                                     Ok(()) => {
+                                        self.dictionary_ui.last_removed = None;
                                         self.insights_ui.vocab_undo = None;
                                         self.insights_ui.vocab_session_reviewed = 0;
                                         self.insights_dirty = true;
@@ -10037,6 +10178,7 @@ impl DraftrApp {
                                 self.settings
                                     .dismissed_snippet_phrases
                                     .retain(|fp| fp != &fingerprint);
+                                self.dictionary_ui.last_removed = None;
                                 self.dictionary_ui.cached_phrase_key = Default::default();
                                 self.toast("Phrase suggestion restored");
                             }
@@ -10208,6 +10350,10 @@ impl DraftrApp {
                 UiAction::StartToneComparison { source } => self.start_tone_comparison(ctx, source),
                 UiAction::CancelToneComparison => self.cancel_tone_comparison(),
                 UiAction::StyleSetLevel { category, level } => {
+                    if self.refresh_style_profile_from_disk().is_err() {
+                        self.toast("Could not save your dictation tone.");
+                        continue;
+                    }
                     let path = self.style_profile_path.clone();
                     let persist = !self.preview() || path.is_some();
                     self.apply_style_level(category, level, persist, |store| {
@@ -11312,12 +11458,7 @@ impl DraftrApp {
                 }
                 UiEvent::DictionaryUpdated => {
                     if !self.preview() {
-                        let dict = {
-                            let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-                            crate::dictionary::load().0
-                        };
-                        self.dictionary = dict;
-                        self.sync_vocab_from_dictionary(true);
+                        self.apply_dictionary_update_from(&crate::dictionary::dictionary_path());
                     } else {
                         self.insights_dirty = true;
                         self.voice_profile_dirty = true;
@@ -11326,7 +11467,12 @@ impl DraftrApp {
                 UiEvent::TransformsUpdated => {
                     if !self.preview() {
                         let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                        self.transforms = transforms::load_transforms();
+                        match storage::read_with_retry(|| {
+                            transforms::load_transforms_from_strict(&storage::data_dir().join("transforms.json"))
+                        }) {
+                            Ok(store) => self.transforms = store,
+                            Err(e) => eprintln!("kept the loaded recipes: {e}"),
+                        }
                     }
                 }
                 UiEvent::SnippetsUsed(triggers) => {
@@ -11507,6 +11653,9 @@ impl DraftrApp {
         if self.settings == self.saved {
             // A user may undo an edit while the file is still locked.
             self.storage_warnings.retain(|w| !w.starts_with("Could not save settings:"));
+            if std::mem::take(&mut self.engine_has_unsaved_settings) {
+                *self.core.settings.lock().unwrap() = self.settings.clone();
+            }
             return;
         }
         let path = (!self.preview()).then(|| storage::data_dir().join("settings.json"));
@@ -11525,6 +11674,7 @@ impl DraftrApp {
         };
         // Apply revocations to the current session even when persistence fails.
         *self.core.settings.lock().unwrap() = self.settings.clone();
+        self.engine_has_unsaved_settings = result.is_err();
         match result {
             Ok(()) => self.storage_warnings.retain(|w| !w.starts_with("Could not save settings:")),
             Err(e) => {
@@ -12212,7 +12362,7 @@ impl DraftrApp {
         } else if self.snap.phase != Phase::Idle {
             Some("Finish the current dictation before transcribing an audio file.")
         } else if self.meeting_ui.active || self.meeting_ui.summarizing {
-            Some("Finish the active meeting before transcribing an audio file.")
+            Some(self.core.meeting_blocks_import_message())
         } else if self.runtime.benchmarker.is_active() {
             Some("Finish or cancel the active benchmark before transcribing an audio file.")
         } else if matches!(self.snap.engine, EngineState::Loading) {
@@ -12489,7 +12639,11 @@ impl DraftrApp {
             return Some("Finish or cancel the recording first.");
         }
         if self.core.meeting_active() || self.meeting_ui.summarizing {
-            return Some("Stop or cancel the active meeting recording first.");
+            return Some(if self.core.meeting_only_summarizing() {
+                "Wait for the meeting summary to finish, or cancel it, first."
+            } else {
+                "Stop or cancel the active meeting recording first."
+            });
         }
         if self.core.file_import_active() {
             return Some("Wait for or cancel the active audio file transcription first.");
@@ -12649,7 +12803,11 @@ impl DraftrApp {
             return reject(&self.core, "Finish or cancel the recording, then close Draftr.");
         }
         if self.core.meeting_active() {
-            return reject(&self.core, "Stop or cancel the active meeting recording, then close Draftr.");
+            return reject(&self.core, if self.core.meeting_only_summarizing() {
+                "Wait for the meeting summary to finish, or cancel it, then close Draftr."
+            } else {
+                "Stop or cancel the active meeting recording, then close Draftr."
+            });
         }
         if self.core.file_import_active() {
             return reject(&self.core, "Wait for or cancel the active audio file transcription, then close Draftr.");
@@ -15565,6 +15723,7 @@ impl DraftrApp {
         }
 
         self.settings_ui.mcp_access_warning = self.mcp_access_warning();
+        let meeting_uses_speech = self.meeting_ui.active || self.core.meeting_transcribing();
         let view = UiView {
             page: self.page,
             settings: &self.settings,
@@ -15589,7 +15748,8 @@ impl DraftrApp {
             clipboard_recovery: !self.preview() && winput::clipboard_recovery_pending(),
             assistant_reply: self.assistant_reply.as_ref(),
             assistant_speaking: self.core.tts_speaking(),
-            meeting_active: self.meeting_ui.active || self.meeting_ui.summarizing,
+            meeting_active: meeting_uses_speech,
+            meeting_summarizing: self.meeting_ui.summarizing && !meeting_uses_speech,
             file_import: &self.file_import,
             toast: toast_owned.as_deref(),
             time_secs,
@@ -18526,6 +18686,7 @@ impl eframe::App for DraftrApp {
                 }
             }
             self.meeting_ui.skill_running = self.runtime.skills.is_running();
+            self.meeting_ui.skill_progress = self.runtime.skills.progress();
         }
         self.poll_narrative_rx();
         self.poll_feedback_rx(ctx);
@@ -19884,11 +20045,20 @@ pub(crate) fn reconcile_startup_stores_at_with_mode(
     settings_read_only: bool,
 ) -> SetupChecklist {
     if !dictionary.migrated_vocab {
-        let was_migrated = dictionary.migrated_vocab;
-        let added = crate::dictionary::migrate_from_vocab_csv(dictionary, &settings.vocab);
-        if added > 0 || !was_migrated {
-            let _io = dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(_write_lock) = storage::DataWriteLock::acquire() {
+        let _io = dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
+        let write_lock = storage::DataWriteLock::acquire();
+        // An unreadable file also loads as an empty, unmigrated dictionary. Read it
+        // again before saving, and never write over one that is still unreadable.
+        let mut can_save = write_lock.is_ok();
+        if dict_path.try_exists().unwrap_or(true) {
+            match crate::dictionary::load_from_strict(dict_path) {
+                Ok(on_disk) => *dictionary = on_disk,
+                Err(_) => can_save = false,
+            }
+        }
+        if !dictionary.migrated_vocab {
+            crate::dictionary::migrate_from_vocab_csv(dictionary, &settings.vocab);
+            if can_save {
                 let _ = crate::dictionary::save_to(dict_path, dictionary);
             }
         }
@@ -19940,75 +20110,6 @@ pub(crate) fn reconcile_startup_stores_at_with_mode(
         }
     }
     checklist
-}
-
-fn snippet_conflict_for_dict_rule(
-    wrong: &str,
-    right: &str,
-    _case_sensitive: bool,
-    snippets: &[crate::snippets::Snippet],
-) -> Option<String> {
-    let wrong_t = wrong.trim();
-    let right_t = right.trim();
-    // Always probe case-insensitively because snippet triggers match case-insensitively and ASR
-    // capitalizes sentence starts (so a case-sensitive dict rule can still hijack a snippet).
-    let probe = (!wrong_t.is_empty()).then(|| crate::dictionary::DictionaryEntry {
-        id: 1,
-        wrong: wrong_t.to_owned(),
-        right: right_t.to_owned(),
-        case_sensitive: false,
-        source: DictSource::Manual,
-        ..Default::default()
-    });
-    for snip in snippets {
-        let exact_match = (!wrong_t.is_empty() && crate::snippets::triggers_equal(wrong_t, &snip.trigger))
-            || (!right_t.is_empty() && crate::snippets::triggers_equal(right_t, &snip.trigger));
-        let rewrites_trigger = probe.as_ref().is_some_and(|entry| {
-            !crate::dictionary::apply_replacements(&snip.trigger, std::slice::from_ref(entry))
-                .1
-                .is_empty()
-        });
-        if exact_match || rewrites_trigger {
-            return Some(format!(
-                "Conflicts with voice snippet “{}”. Edit or remove that snippet trigger first.",
-                snip.trigger
-            ));
-        }
-    }
-    None
-}
-
-fn dict_conflict_for_snippet_trigger(
-    trigger: &str,
-    entries: &[crate::dictionary::DictionaryEntry],
-) -> Option<String> {
-    let trig = trigger.trim();
-    if trig.is_empty() {
-        return None;
-    }
-    if entries.iter().any(|e| {
-        crate::snippets::triggers_equal(&e.right, trig)
-            || (!e.wrong.trim().is_empty() && crate::snippets::triggers_equal(&e.wrong, trig))
-    }) {
-        return Some(format!(
-            "A dictionary entry already uses “{trig}”. Choose another trigger or remove that entry first."
-        ));
-    }
-    let ci_entries: Vec<crate::dictionary::DictionaryEntry> = entries
-        .iter()
-        .filter(|e| !e.wrong.trim().is_empty())
-        .map(|e| {
-            let mut copy = e.clone();
-            copy.case_sensitive = false;
-            copy
-        })
-        .collect();
-    if !crate::dictionary::apply_replacements(trig, &ci_entries).1.is_empty() {
-        return Some(format!(
-            "A dictionary replacement rule changes “{trig}”. Update that rule or choose another trigger."
-        ));
-    }
-    None
 }
 
 pub(crate) fn update_snippet_at(
@@ -20458,6 +20559,53 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn the_home_page_lets_the_user_speak_while_a_meeting_is_summarized() {
+        use eframe::egui;
+        fn texts(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push_str(&format!("{}\n", t.galley.text())),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let path = test_profile("home-during-summary");
+        let mut app = make_test_app_on_page(&path, super::Page::Dictate);
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        for (summarizing, offered) in [(false, false), (true, true)] {
+            {
+                let mut m = app.core.meeting.lock().unwrap();
+                m.transcribing = true;
+                m.summarizing = summarizing;
+            }
+            // The preview keeps its sample meetings, so it is told directly.
+            super::sync_meeting_ui_from_core(&mut app.meeting_ui, &mut app.last_meeting_notes_ver, &app.core);
+            let mut drawn = String::new();
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+                    ..Default::default()
+                };
+                let p = app.settings.theme.palette();
+                let out = ctx.run(input, |ctx| {
+                    app.render_central(ctx, &p, 1100.0, egui::Margin::same(12), &mut Vec::new());
+                });
+                drawn.clear();
+                out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
+            }
+            assert!(drawn.contains("Quiet Mode"), "the Home page was not drawn: {drawn}");
+            assert_eq!(drawn.contains("Ask screen"), offered, "summarizing: {summarizing}\n{drawn}");
+            // What still has to wait says what it is waiting for.
+            let waits = [app.file_import_busy_reason(), app.update_restart_block_reason()];
+            assert!(
+                waits.iter().all(|reason| reason.is_some_and(|why| why.contains("summary") == summarizing)),
+                "summarizing: {summarizing}, {waits:?}"
+            );
+        }
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn upsert_favorite_deduplicates_normalized_name_and_rejects_empty_draft() {
         let mut favs = vec![Favorite {
             name: "Daily Standup".into(),
@@ -20668,6 +20816,7 @@ mod close_policy_tests {
             pending_gemini_model: None,
             pending_live_model: None,
             settings_read_only: false,
+            engine_has_unsaved_settings: false,
             data_changed_retry: None,
             lab_app_context: None,
             lab_metrics: std::collections::VecDeque::new(),
@@ -24249,6 +24398,86 @@ mod close_policy_tests {
         );
         let output = frame(&mut app, vec![]);
         at(&output, "Dictionary & voice snippets");
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn style_edits_never_replace_samples_that_could_not_be_read_at_startup() {
+        use crate::style_profile::{self, AutoCleanupLevel, StyleCategory, StyleLevel};
+        use crate::ui::UiAction;
+
+        let profile = test_profile("style-locked-at-start");
+        let mut app = make_test_app(&profile);
+        let file = profile.join(style_profile::STYLE_FILENAME);
+        app.style_profile_path = Some(file.clone());
+        let category = StyleCategory::Email;
+        let mut saved = style_profile::StyleProfileStore::default();
+        saved.add_sample(category, "Written by me.", 1).unwrap();
+        style_profile::save_style_profile_to(&file, &saved).unwrap();
+        // The file was locked when Draftr started, so the defaults are loaded.
+        app.style_profile = Default::default();
+        let ctx = eframe::egui::Context::default();
+        for action in [
+            UiAction::StyleSetLevel { category, level: StyleLevel::Casual },
+            UiAction::StyleSetAutoCleanup { category, level: AutoCleanupLevel::None },
+        ] {
+            app.style_profile = Default::default();
+            app.handle_actions(&ctx, vec![action]);
+        }
+        let on_disk = style_profile::load_style_profile_from(&file);
+        assert_eq!(on_disk.samples, saved.samples);
+        assert_eq!(on_disk.config_for(category).level, StyleLevel::Casual);
+        assert_eq!(on_disk.config_for(category).auto_cleanup, AutoCleanupLevel::None);
+        assert_eq!(app.style_profile, on_disk);
+        std::fs::remove_file(&file).unwrap();
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn a_style_file_damaged_or_deleted_while_running_never_costs_the_loaded_samples() {
+        use crate::style_profile::{self, StyleCategory, StyleLevel};
+        use crate::ui::UiAction;
+
+        let profile = test_profile("style-damaged-while-running");
+        let mut app = make_test_app(&profile);
+        let dir = profile.join("style-data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(style_profile::STYLE_FILENAME);
+        app.style_profile_path = Some(file.clone());
+        let category = StyleCategory::Email;
+        app.style_profile.add_sample(category, "Written by me.", 1).unwrap();
+        let samples = app.style_profile.samples.clone();
+        let ctx = eframe::egui::Context::default();
+        for (damage, level) in [
+            (Some("{\"samples\": [{"), StyleLevel::Casual),
+            (Some(""), StyleLevel::Formal),
+            (None, StyleLevel::Casual),
+        ] {
+            match damage {
+                Some(text) => std::fs::write(&file, text).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+            app.handle_actions(&ctx, vec![UiAction::StyleSetLevel { category, level }]);
+            assert_eq!(app.style_profile.samples, samples, "{damage:?}");
+            assert_eq!(style_profile::load_style_profile_from(&file), app.style_profile);
+            assert_eq!(app.style_profile.config_for(category).level, level);
+        }
+        // The damaged text was set aside, not deleted.
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|f| {
+            std::fs::read_to_string(f.path()).is_ok_and(|t| t == "{\"samples\": [{")
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn a_clicked_task_that_is_gone_says_so() {
+        use crate::ui::UiAction;
+        let profile = test_profile("task-gone");
+        let mut app = make_test_app(&profile);
+        let ctx = eframe::egui::Context::default();
+        app.handle_actions(&ctx, vec![UiAction::TaskToggle("manual:987654".into())]);
+        assert!(app.toast.as_ref().is_some_and(|t| t.0.contains("no longer")), "nothing was said");
         remove_test_profile(&profile);
     }
 
@@ -28727,6 +28956,126 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn switching_drafts_never_drops_text_that_could_not_be_saved() {
+        use crate::ui::UiAction;
+        let big = "Unsaved wording. ".repeat(70_000);
+        assert!(big.len() > super::MAX_LAB_TEXT_BYTES);
+        let ctx = eframe::egui::Context::default();
+        for switch in ["new", "favorite", "archived", "revision"] {
+            let path = test_profile(&format!("draft-switch-{switch}"));
+            let mut app = make_test_app(&path);
+            app.favorites = vec![crate::storage::Favorite { text: "Favorite text".into(), ..Default::default() }];
+            let write = |app: &mut super::DraftrApp, text: &str| {
+                app.handle_actions(&ctx, vec![UiAction::LabDraftChanged(text.into())]);
+                app.flush_lab_edits();
+                app.sync_lab_ui();
+            };
+            write(&mut app, "First draft");
+            app.handle_actions(&ctx, vec![UiAction::LabNewDraft]);
+            write(&mut app, "Second draft");
+            write(&mut app, &big);
+            let archived = app.lab_ui.archived[0].id.clone();
+            let action = match switch {
+                "new" => UiAction::LabNewDraft,
+                "favorite" => UiAction::LabLoadFavorite(0),
+                "archived" => UiAction::LabRestoreArchived(archived),
+                _ => UiAction::LabSelectRevision(0),
+            };
+            app.handle_actions(&ctx, vec![action]);
+            assert!(
+                app.lab_ui.draft == big || app.runtime.retained.iter().any(|(text, _)| *text == big),
+                "{switch} dropped the unsaved draft"
+            );
+            remove_test_profile(&path);
+        }
+    }
+
+    #[test]
+    fn a_draft_switch_that_cannot_be_saved_leaves_the_editor_and_undo_alone() {
+        use crate::ui::UiAction;
+        let ctx = eframe::egui::Context::default();
+        let path = test_profile("draft-switch-locked");
+        let file = path.join("workspace.json");
+        let mut app = make_test_app(&path);
+        app.favorites = vec![crate::storage::Favorite { text: "Favorite text".into(), ..Default::default() }];
+        app.handle_actions(&ctx, vec![UiAction::LabDraftChanged("First draft".into()), UiAction::LabNewDraft]);
+        app.handle_actions(&ctx, vec![UiAction::LabDraftChanged("Second draft".into())]);
+        app.flush_lab_edits();
+        app.sync_lab_ui();
+        let archived = app.lab_ui.archived[0].id.clone();
+
+        // A folder in the file's place makes every save fail.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        for action in [
+            UiAction::LabNewDraft,
+            UiAction::LabLoadFavorite(0),
+            UiAction::LabRestoreArchived(archived.clone()),
+        ] {
+            app.toast = None;
+            app.lab_ui.error = None;
+            app.handle_actions(&ctx, vec![action]);
+            assert_eq!(app.lab_ui.draft, "Second draft");
+            assert!(app.lab_ui.error.is_some(), "a failed switch must say so");
+            assert!(app.toast.is_none(), "a failed switch must not report success");
+        }
+
+        // Undo keeps the only copy of a deleted draft until it is really back.
+        std::fs::remove_dir(&file).unwrap();
+        app.handle_actions(&ctx, vec![UiAction::LabDeleteArchived(archived)]);
+        assert!(app.lab_ui.archived.is_empty());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        app.handle_actions(&ctx, vec![UiAction::LabUndo]);
+        assert!(app.lab_ui.last_undo.is_some(), "a failed undo must stay available");
+        std::fs::remove_dir(&file).unwrap();
+        app.handle_actions(&ctx, vec![UiAction::LabUndo]);
+        assert_eq!(app.lab_ui.archived.len(), 1);
+        assert!(app.lab_ui.last_undo.is_none());
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn undoing_a_setting_that_could_not_be_saved_also_reaches_the_engine() {
+        let path = test_profile("setting-undo");
+        let mut app = make_test_app(&path);
+        let original = app.settings.quiet_mode;
+        app.settings.quiet_mode = !original;
+        app.persist_to(Some(&path)); // A directory is not a writable settings file.
+        assert_eq!(app.core.settings.lock().unwrap().quiet_mode, !original);
+        app.settings.quiet_mode = original;
+        app.persist();
+        assert_eq!(app.core.settings.lock().unwrap().quiet_mode, original);
+        remove_test_profile(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_dictionary_never_empties_the_word_list_or_speech_hints() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = test_profile("dictionary-locked");
+        let file = path.join("dictionary.json");
+        let mut app = make_test_app(&path);
+        app.dictionary
+            .add_entry("draftrr", "Draftr", false, crate::dictionary::DictSource::Manual)
+            .unwrap();
+        crate::dictionary::save_to(&file, &app.dictionary).unwrap();
+        app.apply_dictionary_update_from(&file);
+        assert!(app.settings.vocab.contains("Draftr"));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        app.apply_dictionary_update_from(&file);
+        assert_eq!(app.dictionary.entries.len(), 1);
+        assert!(app.settings.vocab.contains("Draftr"));
+        drop(held);
+        let mut newer = app.dictionary.clone();
+        newer.add_entry("k8s", "Kubernetes", false, crate::dictionary::DictSource::Manual).unwrap();
+        crate::dictionary::save_to(&file, &newer).unwrap();
+        app.apply_dictionary_update_from(&file);
+        assert_eq!(app.dictionary.entries.len(), 2);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn unreadable_startup_has_unknown_access_and_no_pending_revocation() {
         let path = test_profile("unreadable-permissions");
         let file = path.join("settings.json");
@@ -29103,6 +29452,38 @@ mod close_policy_tests {
 
         let _ = std::fs::remove_file(path.join("dictionary.json"));
         let _ = std::fs::remove_file(path.join("settings.json"));
+        remove_test_profile(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dictionary_locked_at_startup_is_never_replaced_by_an_empty_one() {
+        use crate::dictionary::{DictSource, DictionaryStore};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let path = test_profile("startup-locked-dictionary");
+        let io_lock = std::sync::Mutex::new(());
+        let dict_path = path.join("dictionary.json");
+        let settings_path = path.join("settings.json");
+        let mut saved = DictionaryStore { migrated_vocab: true, ..Default::default() };
+        saved.add_entry("teh", "the", false, DictSource::Manual).unwrap();
+        crate::dictionary::save_to(&dict_path, &saved).unwrap();
+        let before = std::fs::read(&dict_path).unwrap();
+
+        // Another program (backup, antivirus) holds the file just while Draftr reads it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&dict_path).unwrap();
+        let (mut dictionary, warning) = crate::dictionary::load_from(&dict_path);
+        assert!(dictionary.entries.is_empty() && warning.is_some());
+        drop(held);
+
+        let mut settings = Settings { vocab: "Draftr".into(), ..Default::default() };
+        super::reconcile_startup_stores_at(&mut dictionary, &mut settings, &io_lock, &dict_path, &settings_path);
+        assert_eq!(std::fs::read(&dict_path).unwrap(), before, "the saved dictionary was overwritten");
+        assert_eq!(dictionary.entries.len(), 1, "the readable dictionary should be back in use");
+        assert_eq!(dictionary.entries[0].right, "the");
+        for name in ["dictionary.json", "settings.json"] {
+            let _ = std::fs::remove_file(path.join(name));
+        }
         remove_test_profile(&path);
     }
 
@@ -29850,6 +30231,106 @@ mod close_policy_tests {
         assert_eq!(app.settings.snippets[0].trigger, "s1");
         assert_eq!(app.dictionary_ui.editing_snippet_idx, Some(1));
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn a_meeting_task_unticked_in_the_meeting_can_be_ticked_again_with_one_click() {
+        let profile = std::env::temp_dir().join(format!("draftr-task-reclick-{}", std::process::id()));
+        std::fs::create_dir_all(&profile).unwrap();
+        let mut app = make_test_app(&profile);
+        let ctx = eframe::egui::Context::default();
+        app.meeting_ui.notes = vec![crate::meeting::MeetingNote {
+            id: 77,
+            title: "Sync".into(),
+            action_items: vec!["Send the invoice".into()],
+            ..Default::default()
+        }];
+        let done = |a: &super::DraftrApp| {
+            a.unified_tasks.iter().find(|t| t.key == "meeting:77:0").unwrap().done
+        };
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::TaskToggle("meeting:77:0".into())]);
+        assert!(done(&app));
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::MeetingToggleActionItem { note_id: 77, item_index: 0 }],
+        );
+        assert!(!done(&app));
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::TaskToggle("meeting:77:0".into())]);
+        assert!(done(&app), "one click must tick the task again");
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn accepting_a_learned_word_on_insights_cannot_break_a_snippet() {
+        let profile = std::env::temp_dir().join(format!("draftr-triage-clash-{}", std::process::id()));
+        std::fs::create_dir_all(&profile).unwrap();
+        let mut app = make_test_app(&profile);
+        let ctx = eframe::egui::Context::default();
+        app.settings.snippets = vec![crate::snippets::Snippet {
+            trigger: "my email".into(),
+            expansion: "me@example.com".into(),
+            ..Default::default()
+        }];
+        app.dictionary.suggestions.push(crate::dictionary::AutoLearnSuggestion {
+            id: 5,
+            wrong: "email".into(),
+            right: "e-mail".into(),
+            count: 3,
+            ..Default::default()
+        });
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::VocabTriageAccept(crate::insights::VocabTriageCandidate {
+                term: "e-mail".into(),
+                wrong: Some("email".into()),
+                suggestion_id: Some(5),
+                category: None,
+                frequency: 3,
+                first_used: String::new(),
+                is_correction: true,
+            })],
+        );
+        assert!(app.dictionary.entries.is_empty(), "the rule would stop “my email” from working");
+        assert_eq!(app.dictionary.suggestions.len(), 1);
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn a_dictionary_undo_that_is_refused_can_be_tried_again() {
+        use crate::ui::UiAction;
+        let path = test_profile("dictionary-undo-retry");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        let add_snippet = |app: &mut super::DraftrApp, trigger: &str| {
+            crate::snippets::add_snippet(
+                &mut app.settings.snippets, trigger, "Text", "", crate::snippets::SnippetFormat::Plain,
+            ).unwrap();
+        };
+
+        // A word rule blocked by a new snippet comes back once that snippet is gone.
+        let rule = app.dictionary
+            .add_entry("k eights", "Kubernetes", false, crate::dictionary::DictSource::Manual)
+            .unwrap();
+        app.handle_actions(&ctx, vec![UiAction::DictRemoveEntry(rule)]);
+        add_snippet(&mut app, "k eights");
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert!(app.dictionary.entries.is_empty());
+        app.settings.snippets.clear();
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert_eq!(app.dictionary.entries.len(), 1, "the removed rule must still be restorable");
+        assert!(app.dictionary_ui.last_removed.is_none());
+
+        // The same for a snippet whose trigger was reused.
+        add_snippet(&mut app, "sign off");
+        app.handle_actions(&ctx, vec![UiAction::DeleteSnippet(0)]);
+        add_snippet(&mut app, "sign off");
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert_eq!(app.settings.snippets.len(), 1);
+        app.settings.snippets.clear();
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert_eq!(app.settings.snippets.len(), 1, "the removed snippet must still be restorable");
+        assert!(app.dictionary_ui.last_removed.is_none());
         remove_test_profile(&path);
     }
 
@@ -31753,6 +32234,31 @@ mod close_policy_tests {
             "reconcile_startup_stores_at_with_mode clobbered concurrent disk settings"
         );
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn leaving_dictation_only_reloads_toolbox_and_code_index_in_the_new_mode() {
+        let path = test_profile("leave_dictation_only_indexes");
+        let mut app = make_test_app(&path);
+        app.settings.toolbox_enabled = true;
+        app.settings.toolbox_file_path = "toolbox.md".into();
+        app.settings.vibe_coding_enabled = true;
+        app.settings.vibe_coding_roots = vec!["project".into()];
+        app.set_dictation_only(true);
+        app.persist();
+
+        crate::engine::INDEX_REFRESHES.with(|r| r.borrow_mut().clear());
+        app.set_dictation_only(false);
+        let seen = crate::engine::INDEX_REFRESHES.with(|r| r.borrow().clone());
+        assert!(
+            seen.contains(&("toolbox", false)),
+            "the Toolbox reload must run in Full Workspace, not the old mode: {seen:?}"
+        );
+        assert!(
+            seen.contains(&("vibe", false)),
+            "the code index is only built at startup in Full Workspace: {seen:?}"
+        );
         remove_test_profile(&path);
     }
 

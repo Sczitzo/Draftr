@@ -1314,6 +1314,60 @@ mod imp {
         matched
     }
 
+    /// The destination for one Smart Taps poll. `Some(None)` is a registered shortcut
+    /// whose press could not be matched to a window: it still records, and the text is
+    /// kept in Draftr. It must not pick up whatever window is in front on a later poll.
+    fn smart_target(
+        message: Option<Option<Target>>,
+        unverified: &mut bool,
+        live: impl FnOnce() -> Option<Target>,
+    ) -> Option<Option<Target>> {
+        if let Some(pressed) = message {
+            *unverified = pressed.is_none();
+            return Some(pressed);
+        }
+        if *unverified { Some(None) } else { live().map(Some) }
+    }
+
+    #[test]
+    fn a_shortcut_without_a_verified_destination_still_records_for_manual_recovery() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let elsewhere = Target { window: 1, pid: 2, focus_pid: 2, thread: 3, focus: 4 };
+        let live = || Some(elsewhere);
+
+        // Software-sent keys reach WM_HOTKEY but not the physical-key hook, so the
+        // press has no destination. Holding still records and never adopts `elsewhere`.
+        let (mut smart, mut unverified) = (Gesture::default(), false);
+        let target = smart_target(Some(None), &mut unverified, live);
+        assert_eq!(smart.step(at(0), Session::Idle(4), target, true, true, false), None);
+        let target = smart_target(None, &mut unverified, live);
+        assert_eq!(
+            smart.step(at(160), Session::Idle(4), target, false, true, false),
+            Some(Action::Start(None, false))
+        );
+
+        // A double tap is hands-free, again without a destination.
+        let (mut smart, mut unverified) = (Gesture::default(), false);
+        let mut result = None;
+        for (ms, edge, down) in [(0, true, true), (40, false, false), (100, true, true), (140, false, false), (400, false, false)] {
+            let target = smart_target(edge.then_some(None), &mut unverified, live);
+            result = smart.step(at(ms), Session::Idle(4), target, edge, down, false);
+        }
+        assert_eq!(result, Some(Action::Start(None, true)));
+
+        // A verified press keeps its own destination and still stops when focus moves.
+        let (mut smart, mut unverified) = (Gesture::default(), true);
+        let target = smart_target(Some(Some(elsewhere)), &mut unverified, || None);
+        assert_eq!(target, Some(Some(elsewhere)));
+        assert_eq!(smart.step(at(0), Session::Idle(4), target, true, true, false), None);
+        let target = smart_target(None, &mut unverified, || None);
+        assert_eq!(smart.step(at(160), Session::Idle(4), target, false, true, false), None);
+
+        // Single-key shortcuts have no message. With nothing focused they stay quiet.
+        assert_eq!(smart_target(None, &mut false, || None), None);
+    }
+
     fn registration_matches_msg(registration: &Registration, event: &MSG) -> bool {
         let packed = event.lParam as u32;
         let event_binding = Binding::Registered { modifiers: packed & 0xF, key: packed >> 16 };
@@ -1872,6 +1926,7 @@ mod imp {
                 // generation. A rejected start never blocks retry or another shortcut.
                 let mut pending_smart = None;
                 let mut smart_before = [false; 256];
+                let mut smart_unverified = false;
                 let mut plain_st = St::WaitRelease;
                 let mut plain_was_down = false;
                 let mut plain_pad = crate::controller::Gesture::default();
@@ -2231,8 +2286,11 @@ mod imp {
                                 Some(generation) => Session::Recording(generation),
                                 None => Session::Idle(core.shared.lock().unwrap().rec_gen),
                             };
+                            if !smart.busy() {
+                                smart_unverified = false;
+                            }
                             let target = if phase != Phase::Recording {
-                                plain_msg_edge.unwrap_or_else(capture_target)
+                                smart_target(plain_msg_edge, &mut smart_unverified, capture_target)
                             } else {
                                 None
                             };
@@ -2255,7 +2313,7 @@ mod imp {
                                 shortcut = smart.shortcut(&keys, &smart_before, plain_edge, plain_cfg.hot);
                             }
                             let abort = esc_now || shortcut || clean_busy || cmd_busy || asst_busy
-                                || (phase == Phase::Working && (!can_accept_stacked || target.is_some_and(Target::is_ours)))
+                                || (phase == Phase::Working && (!can_accept_stacked || target.flatten().is_some_and(Target::is_ours)))
                                 || (phase == Phase::Recording && smart_generation.is_none());
                             // The gesture decision window starts on release. Refresh
                             // the preview hint after a slow first press too.
@@ -2285,7 +2343,7 @@ mod imp {
                                         if let Some(saved_target) = core.take_quick_menu_voice_target() {
                                             core.emit(crate::engine::UiEvent::QuickMenuDismiss);
                                             core.send(Cmd::StartCommand {
-                                                target: saved_target.or(Some(target)),
+                                                target: saved_target.or(target),
                                                 selected_text: None,
                                                 hands_free,
                                                 smart: true,
@@ -2295,14 +2353,14 @@ mod imp {
                                     } else if core.is_quick_menu_open() {
                                         core.close_quick_menu();
                                     }
-                                    core.send(Cmd::StartSmart { target: Some(target), hands_free });
+                                    core.send(Cmd::StartSmart { target, hands_free });
                                 }
                                 Some(Action::Finish(generation, plain)) => {
                                     core.send(Cmd::FinishSmart { generation, plain });
                                 }
                                 Some(Action::Cancel(generation)) => core.send(Cmd::CancelSmart { generation }),
                                 Some(Action::Menu(saved_target)) if phase == Phase::Idle => {
-                                    core.request_quick_menu(saved_target.or_else(capture_target));
+                                    core.request_quick_menu(saved_target.flatten().or_else(capture_target));
                                 }
                                 Some(Action::Menu(_)) => {}
                                 None => {}
@@ -3202,6 +3260,62 @@ mod imp {
         );
     }
 
+    #[test]
+    fn closing_to_the_tray_hides_a_maximised_window_and_brings_it_back_maximised() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let rect = |h: HWND| unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            (r.left, r.top, r.right, r.bottom)
+        };
+        for maximised in [false, true] {
+            // Fully transparent and click-through, so nothing appears on the desktop.
+            let window = TestWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                    windows_sys::w!("STATIC"), windows_sys::w!("Draftr park test"),
+                    WS_OVERLAPPEDWINDOW, 200, 150, 900, 600,
+                    null_mut(), null_mut(), null_mut(), std::ptr::null(),
+                )
+            });
+            let h = window.0;
+            assert!(!h.is_null());
+            unsafe {
+                SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+                let mut place: WINDOWPLACEMENT = std::mem::zeroed();
+                place.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                GetWindowPlacement(h, &mut place);
+                place.showCmd = if maximised { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE } as u32;
+                SetWindowPlacement(h, &place);
+            }
+            let before = rect(h);
+            assert_eq!(unsafe { IsZoomed(h) } != 0, maximised);
+
+            let parked = unsafe { park(h) };
+            let hidden = rect(h);
+            assert!(
+                hidden.2 <= unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) },
+                "maximised={maximised}: still on the desktop at {hidden:?}"
+            );
+            // Windows only paints, and so keeps the app running, while the window counts as shown.
+            assert!(unsafe { IsWindowVisible(h) } != 0);
+
+            unsafe { unpark(h, parked) };
+            assert_eq!((rect(h), unsafe { IsZoomed(h) } != 0), (before, maximised));
+            if maximised {
+                unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+                assert_eq!(rect(h), (200, 150, 1100, 750), "un-maximising must return to the old size and place");
+            }
+        }
+    }
+
     /// Auto-reset event signaled when a second Draftr.exe launch asks the running instance to show its window.
     static SHOW_EVENT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
@@ -3239,7 +3353,53 @@ mod imp {
     }
 
     /// Where the window was before it was tucked away, so "Open Draftr" puts it back.
-    static PARKED: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+    static PARKED: std::sync::Mutex<Option<Parked>> = std::sync::Mutex::new(None);
+
+    struct Parked {
+        x: i32,
+        y: i32,
+        maximised: Option<windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>,
+    }
+
+    unsafe fn park(h: HWND) -> Parked {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let mut r: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut r);
+        let maximised = (IsZoomed(h) != 0).then(|| {
+            let mut place: WINDOWPLACEMENT = std::mem::zeroed();
+            place.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            GetWindowPlacement(h, &mut place);
+            place
+        });
+        let parked = Parked { x: r.left, y: r.top, maximised };
+        ShowWindow(h, SW_HIDE);
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize));
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let (mut w, mut height, mut keep_size) = (r.right - r.left, 0, SWP_NOSIZE);
+        if let Some(place) = &parked.maximised {
+            // Windows always puts a maximised window back on a monitor, so park it at its usual size.
+            let usual = place.rcNormalPosition;
+            (w, height, keep_size) = (usual.right - usual.left, usual.bottom - usual.top, 0);
+            SetWindowLongPtrW(h, GWL_STYLE, GetWindowLongPtrW(h, GWL_STYLE) & !(WS_MAXIMIZE as isize));
+        }
+        SetWindowPos(h, std::ptr::null_mut(), vx - w - 200, vy, w, height, keep_size | SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        parked
+    }
+
+    unsafe fn unpark(h: HWND, parked: Parked) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        ShowWindow(h, SW_HIDE);
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW as isize));
+        if let Some(place) = parked.maximised {
+            SetWindowPlacement(h, &place);
+        } else {
+            SetWindowPos(h, std::ptr::null_mut(), parked.x, parked.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
 
     /// "Hide" the main window (close → hide; Quit lives in the tray).
     ///
@@ -3257,17 +3417,8 @@ mod imp {
             if IsIconic(h) != 0 {
                 ShowWindow(h, SW_RESTORE);
             }
-            let mut r: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
-            GetWindowRect(h, &mut r);
-            *PARKED.lock().unwrap() = Some((r.left, r.top));
-            ShowWindow(h, SW_HIDE);
-            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize));
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let w = r.right - r.left;
-            SetWindowPos(h, std::ptr::null_mut(), vx - w - 200, vy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            ShowWindow(h, SW_SHOWNOACTIVATE);
+            let parked = park(h);
+            *PARKED.lock().unwrap() = Some(parked);
         }
     }
 
@@ -3281,11 +3432,8 @@ mod imp {
             let h = hwnd as HWND;
             // Showing or moving a window sends other Windows messages synchronously.
             let parked = PARKED.lock().unwrap().take();
-            if let Some((x, y)) = parked {
-                ShowWindow(h, SW_HIDE);
-                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW as isize));
-                SetWindowPos(h, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if let Some(parked) = parked {
+                unpark(h, parked);
             }
             ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
             SetForegroundWindow(h);

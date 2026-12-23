@@ -2288,6 +2288,10 @@ pub(crate) mod tests {
         mgr2.cancel_turn();
         mgr2.shutdown();
 
+        // A turn canceled before it connects leaves the server waiting for a caller.
+        for _ in 0..2 {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        }
         let _ = server.join();
         assert_eq!(
             video_count.load(Ordering::SeqCst),
@@ -2321,6 +2325,7 @@ pub(crate) mod tests {
     }
 
     /// Accepts one connection, completes setup, then records messages until `on_message` says stop.
+    /// A turn canceled before it connects never calls, so the wait for a caller ends too.
     pub(crate) fn recording_server(
         on_message: impl Fn(&'static str, &mut WebSocket<TcpStream>) -> bool + Send + 'static,
     ) -> (String, Received, std::thread::JoinHandle<()>) {
@@ -2329,7 +2334,16 @@ pub(crate) mod tests {
         let received = Received::default();
         let log = Arc::clone(&received);
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut ws = tungstenite::accept(stream).unwrap();
             let _ = ws.read().unwrap();
@@ -2691,6 +2705,7 @@ pub(crate) mod tests {
         let addr = listener.local_addr().unwrap();
         let saw_activity_end_on_err_turn = Arc::new(AtomicBool::new(false));
         let sae = Arc::clone(&saw_activity_end_on_err_turn);
+        let (error_sent, wait_for_error) = std::sync::mpsc::channel();
 
         let server = std::thread::spawn(move || {
             // Connection 1: sends an early server error while client is still holding.
@@ -2702,6 +2717,7 @@ pub(crate) mod tests {
                 let _ = ws.send(Message::Text(
                     r#"{"error":{"code":429,"message":"quota exceeded"}}"#.into(),
                 ));
+                let _ = error_sent.send(());
                 while let Ok(msg) = ws.read() {
                     if let Message::Text(t) = msg {
                         if let Ok(v) = serde_json::from_str::<Value>(&t) {
@@ -2766,6 +2782,7 @@ pub(crate) mod tests {
             on_repaint: Arc::new(|| {}),
         })
         .unwrap();
+        let _ = wait_for_error.recv_timeout(Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(120));
         let res1 = mgr1.finish_turn(&tail, false);
         assert!(

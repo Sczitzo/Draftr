@@ -2960,6 +2960,7 @@ fn render_file_import_drawer(
 
             let busy = view.snap.phase != Phase::Idle
                 || view.meeting_active
+                || view.meeting_summarizing
                 || matches!(
                     view.snap.engine,
                     EngineState::Loading | EngineState::Unavailable(_)
@@ -2970,6 +2971,8 @@ fn render_file_import_drawer(
                 "Audio file picker is already open"
             } else if view.meeting_active {
                 "Finish or stop the active meeting recording first"
+            } else if view.meeting_summarizing {
+                "Wait for the meeting summary to finish, or cancel it"
             } else if view.model_status.benchmark_active {
                 "Wait for the speech benchmark to finish"
             } else if matches!(view.snap.engine, EngineState::Loading) {
@@ -9047,6 +9050,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
@@ -9185,6 +9189,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
@@ -9418,6 +9423,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
@@ -9588,6 +9594,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
@@ -9862,6 +9869,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
@@ -10168,6 +10176,7 @@ mod tests {
             assistant_reply: Some(&reply),
             assistant_speaking: true,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &crate::engine::FileImportSnapshot::default(),
             toast: None,
             time_secs: 0.0,
@@ -10388,6 +10397,7 @@ mod tests {
                 assistant_reply: None,
                 assistant_speaking: false,
                 meeting_active: false,
+                meeting_summarizing: false,
                 file_import: &file_import,
                 toast: None,
                 time_secs: 0.0,
@@ -10519,6 +10529,7 @@ mod tests {
                 assistant_reply: None,
                 assistant_speaking: false,
                 meeting_active: false,
+                meeting_summarizing: false,
                 file_import: &file_import,
                 toast: None,
                 time_secs: 0.0,
@@ -10841,6 +10852,7 @@ mod tests {
                 assistant_reply: None,
                 assistant_speaking: false,
                 meeting_active: false,
+                meeting_summarizing: false,
                 file_import: &file_import,
                 toast: None,
                 time_secs: 0.0,
@@ -10974,6 +10986,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
@@ -11185,6 +11198,7 @@ mod tests {
             assistant_reply: Some(&reply),
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
@@ -11528,6 +11542,7 @@ mod tests {
                     assistant_reply: None,
                     assistant_speaking: false,
                     meeting_active: false,
+                    meeting_summarizing: false,
                     file_import: &self.file_import,
                     toast: None,
                     time_secs: 0.0,
@@ -12380,6 +12395,7 @@ mod tests {
                     assistant_reply: None,
                     assistant_speaking: false,
                     meeting_active: false,
+                    meeting_summarizing: false,
                     file_import: &file_import,
                     toast: None,
                     time_secs: 0.0,
@@ -12733,6 +12749,7 @@ mod tests {
                 assistant_reply: None,
                 assistant_speaking: false,
                 meeting_active: false,
+                meeting_summarizing: false,
                 file_import: fi,
                 toast: None,
                 time_secs: 0.0,
@@ -13075,6 +13092,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &fi,
             toast: None,
             time_secs: 0.0,
@@ -13455,6 +13473,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,

@@ -745,8 +745,10 @@ pub fn mutate_transforms<T>(
     mutate_transforms_at(&storage::data_dir().join(TRANSFORMS_FILENAME), edit)
 }
 
-pub fn load_transforms() -> TransformStore {
-    load_transforms_with_warning().0
+/// For dictation. A damaged file is left alone here, because only the app can tell the user.
+pub fn load_transforms_read_only() -> TransformStore {
+    let path = storage::data_dir().join(TRANSFORMS_FILENAME);
+    storage::read_with_retry(|| load_transforms_from_strict(&path)).unwrap_or_default()
 }
 
 pub fn load_transforms_from(path: &Path) -> TransformStore {

@@ -1718,6 +1718,14 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             if !store.migrated_vocab {
                 dictionary::migrate_from_vocab_csv(&mut store, &settings.vocab);
             }
+            if let Some(conflict) = snippets::snippet_conflict_for_dict_rule(
+                wrong,
+                right,
+                case_sensitive,
+                &settings.snippets,
+            ) {
+                return Err(ToolError::Execution(conflict));
+            }
             let id = store
                 .add_entry(wrong, right, case_sensitive, DictSource::Manual)
                 .map_err(ToolError::InvalidParams)?;
@@ -1766,6 +1774,13 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                 .map_err(ToolError::Execution)?;
             if !settings_existed {
                 settings.pending_first_gui_launch = true;
+            }
+            let dict = dictionary::load_from_strict(&ctx.data_dir.join("dictionary.json"))
+                .map_err(ToolError::Execution)?;
+            if let Some(conflict) =
+                snippets::dict_conflict_for_snippet_trigger(trigger, &dict.entries)
+            {
+                return Err(ToolError::Execution(conflict));
             }
             snippets::add_snippet(
                 &mut settings.snippets,
@@ -2696,6 +2711,29 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_dict);
         let _ = std::fs::remove_dir_all(&dir_snip);
+    }
+
+    #[test]
+    fn outside_tools_cannot_add_words_and_snippets_that_break_each_other() {
+        let dir = temp_data_dir("word-snippet-clash");
+        let ctx = AutomationContext::for_dir(dir.clone(), Some(true));
+        let call = |args: Value| execute_tool(&ctx, "manage_personalization", &args);
+
+        call(json!({"action": "add_snippet", "trigger": "my email", "expansion": "me@example.com"}))
+            .unwrap();
+        let err = call(json!({"action": "add_dict", "wrong": "email", "right": "e-mail"}))
+            .expect_err("this rule would stop the snippet from working");
+        assert!(matches!(&err, ToolError::Execution(m) if m.contains("my email")), "{err:?}");
+        assert!(!dir.join("dictionary.json").exists());
+
+        call(json!({"action": "add_dict", "wrong": "zoom", "right": "Zoom Pro"})).unwrap();
+        let err = call(json!({"action": "add_snippet", "trigger": "zoom link", "expansion": "x"}))
+            .expect_err("the saved rule would change this trigger");
+        assert!(matches!(&err, ToolError::Execution(m) if m.contains("zoom link")), "{err:?}");
+        let saved = storage::load_settings_from_strict(&dir.join("settings.json")).unwrap();
+        assert_eq!(saved.snippets.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -924,7 +924,7 @@ pub fn is_disallowed_network_or_device_path(raw: &str) -> bool {
     let norm = raw.trim().replace('/', "\\");
     if let Some(rest) = norm.strip_prefix(r"\\") {
         if let Some(after_q) = rest.strip_prefix(r"?\") {
-            if after_q.len() >= 4 && after_q[..4].eq_ignore_ascii_case("unc\\") {
+            if after_q.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc\\")) {
                 return true;
             }
             let bytes = after_q.as_bytes();
@@ -1183,9 +1183,9 @@ fn load_json_with_quarantine_ex<T>(
     let mut raw = None;
     let mut last_err = None;
     for attempt in 0..3 {
-        match std::fs::read_to_string(path) {
-            Ok(s) => {
-                raw = Some(s);
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                raw = Some(bytes);
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1209,10 +1209,13 @@ fn load_json_with_quarantine_ex<T>(
             true,
         );
     };
-    if raw.trim().is_empty() {
-        return (default(), None, false);
-    }
-    match parse(&raw) {
+    // Text saved in another encoding never becomes readable by waiting, unlike a locked file.
+    let parsed = match std::str::from_utf8(&raw) {
+        Ok(text) if text.trim().is_empty() => return (default(), None, false),
+        Ok(text) => parse(text).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match parsed {
         Ok(value) => (value, None, false),
         Err(parse_err) => {
             let (warning, read_only) = match quarantine_corrupt_file(path) {
@@ -1248,6 +1251,17 @@ pub(crate) fn load_json_with_quarantine<T>(
 ) -> (T, Option<String>) {
     let (v, warn, _) = load_json_with_quarantine_ex(path, label, parse, default);
     (v, warn)
+}
+
+/// Try a read three times in 60 ms, because another program may hold the file for a moment.
+pub(crate) fn read_with_retry<T>(mut read: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for _ in 0..2 {
+        if let Ok(value) = read() {
+            return Ok(value);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    read()
 }
 
 #[derive(Debug)]
@@ -2187,7 +2201,9 @@ impl HistoryRotation {
 
 fn pending_history_rotation(path: &Path) -> std::io::Result<Option<HistoryRotation>> {
     match std::fs::read(path.with_file_name(HISTORY_ROTATION_FILE)) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        // A damaged marker describes no repair. Ignoring it leaves both history
+        // files as they are; failing here would block every later save.
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -2559,6 +2575,26 @@ mod history_tests {
     }
 
     #[test]
+    fn a_damaged_rotation_marker_never_stops_history_from_saving() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-history-bad-marker-{}", std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let entry = |raw: &str| HistoryEntry { raw: raw.into(), ..Default::default() };
+        append_history_row_with_limits(&path, &entry("First"), 1024 * 1024, 512 * 1024).unwrap();
+        for damaged in [&b""[..], &b"\0\0\0\0"[..], &b"{\"prefix_len\":1"[..]] {
+            std::fs::write(dir.join(HISTORY_ROTATION_FILE), damaged).unwrap();
+            append_history_row_with_limits(&path, &entry("Next"), 1024 * 1024, 512 * 1024).unwrap();
+        }
+        let rows = load_history_from(&dir);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].raw, "First");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn clear_history_in_removes_voice_profile_cache_and_app_icons() {
         let dir = std::env::temp_dir().join(format!(
             "draftr-clear-history-in-{}",
@@ -2685,11 +2721,32 @@ fn load_favorites_from(path: &Path) -> (Vec<Favorite>, Option<String>) {
 }
 
 pub fn load_favorites_with_warning() -> (Vec<Favorite>, Option<String>) {
-    load_favorites_from(&data_dir().join("favorites.json"))
+    load_favorites_guarded(&data_dir().join("favorites.json"))
 }
 
 pub fn save_favorites(f: &[Favorite]) -> std::io::Result<()> {
-    save_favorites_to(&data_dir().join("favorites.json"), f)
+    save_favorites_guarded(&data_dir().join("favorites.json"), f)
+}
+
+// Set when favorites.json exists but could not be read, so the empty list shown
+// in its place is never saved over the real one.
+static FAVORITES_READ_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn load_favorites_guarded(path: &Path) -> (Vec<Favorite>, Option<String>) {
+    let (favorites, warning, read_only) =
+        load_json_with_quarantine_ex(path, "favorites", parse_favorites_json, Vec::new);
+    FAVORITES_READ_ONLY.store(read_only, Ordering::Release);
+    (favorites, warning)
+}
+
+fn save_favorites_guarded(path: &Path, f: &[Favorite]) -> std::io::Result<()> {
+    if FAVORITES_READ_ONLY.load(Ordering::Acquire) {
+        return Err(std::io::Error::other(
+            "your saved favorites could not be read when Draftr started, so they were left unchanged. Restart Draftr and try again",
+        ));
+    }
+    save_favorites_to(path, f)
 }
 
 fn save_favorites_to(path: &Path, f: &[Favorite]) -> std::io::Result<()> {
@@ -2976,6 +3033,58 @@ mod tests {
         assert_eq!(legacy_loaded.len(), 1);
         assert_eq!(legacy_loaded[0].name, "Standup");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn favorites_locked_at_startup_are_never_overwritten_by_an_empty_list() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("draftr-locked-fav-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("favorites.json");
+        let favorite = |name: &str| Favorite { name: name.into(), text: "Text".into(), ..Default::default() };
+        save_favorites_to(&file, &[favorite("Standup"), favorite("Review")]).unwrap();
+        let before = std::fs::read(&file).unwrap();
+
+        // Another program (backup, antivirus) holds the file while Draftr starts.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let (mut favorites, warning) = load_favorites_guarded(&file);
+        assert!(favorites.is_empty() && warning.is_some());
+        drop(held);
+
+        favorites.push(favorite("New"));
+        assert!(save_favorites_guarded(&file, &favorites).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        // A readable file lifts the guard.
+        let (mut favorites, warning) = load_favorites_guarded(&file);
+        assert!(favorites.len() == 2 && warning.is_none());
+        favorites.push(favorite("New"));
+        save_favorites_guarded(&file, &favorites).unwrap();
+        assert_eq!(load_favorites_from(&file).0.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_in_another_text_encoding_is_set_aside_so_saving_still_works() {
+        let dir = std::env::temp_dir().join(format!("draftr-utf16-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("favorites.json");
+        let utf16: Vec<u8> = "\u{feff}[]".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&file, &utf16).unwrap();
+
+        let (favorites, warning, read_only) =
+            load_json_with_quarantine_ex(&file, "favorites", parse_favorites_json, Vec::new);
+        assert!(favorites.is_empty() && !read_only);
+        assert!(warning.unwrap().contains("was moved to favorites.json.corrupt."));
+        let kept = std::fs::read_dir(&dir).unwrap().flatten()
+            .find(|f| f.file_name().to_string_lossy().contains(".corrupt.")).unwrap();
+        assert_eq!(std::fs::read(kept.path()).unwrap(), utf16);
+        save_favorites_to(&file, &[Favorite { name: "New".into(), ..Default::default() }]).unwrap();
+        assert_eq!(load_favorites_from(&file).0.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3526,6 +3635,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accented_folder_names_are_checked_without_crashing() {
+        for local in [r"\\?\C:\École\model.gguf", r"\\?\D:\Übung\transcribe.dll", r"C:\École\model.gguf"] {
+            assert!(!is_disallowed_network_or_device_path(local), "{local}");
+        }
+        for blocked in [r"\\?\UNC\srv\École", r"\\?\unc\srv\share", r"\\?\éa", r"\\?\aбв\x", r"\\?\"] {
+            assert!(is_disallowed_network_or_device_path(blocked), "{blocked}");
+        }
     }
 
     #[test]

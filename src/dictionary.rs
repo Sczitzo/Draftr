@@ -419,6 +419,9 @@ pub fn load_from_strict(path: &Path) -> Result<DictionaryStore, String> {
         }
         Err(e) => return Err(format!("Could not read dictionary: {e}")),
     };
+    if raw.trim().is_empty() {
+        return Ok(DictionaryStore::default());
+    }
     let mut store = serde_json::from_str::<DictionaryStore>(&raw)
         .map_err(|e| format!("Could not parse dictionary.json: {e}"))?;
     let max_existing = store
@@ -435,6 +438,12 @@ pub fn load_from_strict(path: &Path) -> Result<DictionaryStore, String> {
 /// Loads `%APPDATA%\Draftr\dictionary.json` with quarantine-on-corrupt protection.
 pub fn load() -> (DictionaryStore, Option<String>) {
     load_from(&dictionary_path())
+}
+
+/// For dictation. A damaged file is left alone here, because only the app can tell the user.
+pub fn load_read_only() -> DictionaryStore {
+    let path = dictionary_path();
+    crate::storage::read_with_retry(|| load_from_strict(&path)).unwrap_or_default()
 }
 
 /// Persists `DictionaryStore` atomically to a specific path.
@@ -505,7 +514,7 @@ fn is_apostrophe(c: char) -> bool {
 }
 
 /// Returns `true` when `text[start..end]` sits adjacent to an intra-word apostrophe contraction
-/// (e.g. `'t`, `'s`, `don't`, `cat's`, `don’t`).
+/// (e.g. `'t`, `'s`, `don't`, `don’t`). A trailing possessive such as `cat's` is not one.
 fn is_apostrophe_contraction_boundary(text: &str, start: usize, end: usize) -> bool {
     let before = &text[..start];
     let after = &text[end..];
@@ -521,8 +530,15 @@ fn is_apostrophe_contraction_boundary(text: &str, start: usize, end: usize) -> b
 
     if let Some(next) = after.chars().next() {
         if is_apostrophe(next) {
+            // `drafter's` still names the drafter, so only the word itself is replaced.
+            // "he's" is short for "he is", so a rule for "he" must leave it alone.
             let after_apos = &after[next.len_utf8()..];
-            if after_apos.chars().next().is_some_and(is_word_char) {
+            let owner = text[start..end].rsplit(|c: char| !is_word_char(c)).next().unwrap_or_default();
+            let unowned = after_apos
+                .strip_prefix(['s', 'S'])
+                .filter(|_| !crate::formatting::takes_contracted_s(&owner.to_lowercase()))
+                .unwrap_or(after_apos);
+            if unowned.chars().next().is_some_and(is_word_char) {
                 return true;
             }
         }
@@ -608,7 +624,7 @@ fn compile_wrong_regex(wrong: &str, case_sensitive: bool, flexible: bool) -> Opt
 /// - Keeps phrases on one line. Unambiguous, case-insensitive manual aliases also accept
 ///   typographic variants of apostrophes and hyphens inside words.
 /// - Uses [`crate::formatting::has_whole_word_boundaries`] and skips apostrophe contractions
-///   (e.g. `'t`, `'s`, `don't`, `cat's`).
+///   (e.g. `'t`, `'s`, `don't`), while a corrected name keeps its possessive `'s`.
 /// - Skips protected spans (code blocks/inline code, URLs, emails, and technical literals).
 /// - Preserves sentence-initial capitalization when `!case_sensitive` and `right` is lowercase
 ///   except for protected literals and internal camelCase styling such as `iPhone` or `macOS`.
@@ -686,10 +702,13 @@ pub fn apply_replacements(text: &str, entries: &[DictionaryEntry]) -> (String, V
         }
         let right = entry.right.trim();
         let right_has_internal_upper = right.chars().skip(1).any(char::is_uppercase);
+        let right_owns = right.to_lowercase().ends_with("'s") || right.to_lowercase().ends_with("’s");
         for m in re.find_iter(text) {
             let (start, end) = (m.start(), m.end());
             if !crate::formatting::has_whole_word_boundaries(text, start, end)
                 || is_apostrophe_contraction_boundary(text, start, end)
+                // "McDonald" -> "McDonald's" is already done in "McDonald's".
+                || (right_owns && text[end..].starts_with(is_apostrophe))
             {
                 continue;
             }
@@ -1151,10 +1170,14 @@ mod tests {
         for input in [
             "Sean Oneal", "Sean O’Nealy",
             "Pat O’Neil", "pat o'neil", "twenty one Elm", "twenty—one Elm",
-            "Sean O’Neal’s", "unsean O’Neal", "see `sean o’neal`.",
+            "unsean O’Neal", "see `sean o’neal`.",
         ] {
             assert_eq!(apply_replacements(input, &entries), (input.to_owned(), vec![], 0));
         }
+        assert_eq!(
+            apply_replacements("Sean O’Neal’s", &entries),
+            ("Shawn O’Neill’s".to_owned(), vec![1], 1)
+        );
     }
 
     #[test]
@@ -1228,6 +1251,30 @@ mod tests {
         assert_eq!(out3, "I don't touch cat's bowl, don’t worry.");
         assert!(ids3.is_empty());
         assert_eq!(count3, 0);
+
+        // A corrected name keeps its correction when it owns something.
+        for (said, expected) in [
+            ("I read drafter's notes.", "I read draftr's notes."),
+            ("Drafter’s notes are here.", "Draftr’s notes are here."),
+            ("The whisper flow's price.", "The Wispr Flow's price."),
+            ("Don't use don's bag.", "Don't use Donald's bag."),
+            ("Drafter'll and drafter'd stay.", "Drafter'll and drafter'd stay."),
+            ("My drafter'small typo.", "My drafter'small typo."),
+        ] {
+            assert_eq!(apply_replacements(said, &entries).0, expected);
+        }
+
+        // "he's" is a contraction, and a brand that already owns its 's never gains a second one.
+        let owned = [
+            entry(1, "mcdonald", "McDonald's", false),
+            entry(2, "levi", "Levi’s", false),
+            entry(3, "he", "they", false),
+            entry(4, "what", "which", false),
+            entry(5, "one", "1", false),
+        ];
+        for same in ["McDonald's is open.", "Levi’s are blue.", "Levi's are blue.", "I think he's here.", "So what's new?", "To each one's own."] {
+            assert_eq!(apply_replacements(same, &owned), (same.to_owned(), vec![], 0));
+        }
 
         // Case-sensitive rule only replaces exact case; already-matching text is not counted as a hit.
         let (out4, ids4, count4) = apply_replacements("Run cuda vs CUDA and Wispr.", &entries);
@@ -1339,6 +1386,10 @@ mod tests {
         let missing = load_from_strict(&path).expect("missing file should default");
         assert!(missing.entries.is_empty());
         assert_eq!(missing.next_id, 1);
+
+        // An empty file is a fresh dictionary, as it is for every other Draftr store.
+        std::fs::write(&path, "\n").unwrap();
+        assert!(load_from_strict(&path).expect("empty file should default").entries.is_empty());
 
         // Stale next_id is normalized in memory without touching disk.
         let raw_valid = serde_json::json!({

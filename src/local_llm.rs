@@ -634,6 +634,30 @@ impl RunningChild {
     }
 }
 
+/// A child being ended on another thread. It holds the VRAM lease until its process has exited,
+/// so the next start waits for `closing` to reach zero.
+struct ClosingChild {
+    proc: Option<RunningChild>,
+    closing: Arc<AtomicUsize>,
+}
+
+impl ClosingChild {
+    /// Call with the supervisor state still locked, so no start can miss the count.
+    fn new(proc: RunningChild, closing: &Arc<AtomicUsize>) -> Self {
+        closing.fetch_add(1, Ordering::AcqRel);
+        Self { proc: Some(proc), closing: Arc::clone(closing) }
+    }
+}
+
+impl Drop for ClosingChild {
+    fn drop(&mut self) {
+        if let Some(proc) = self.proc.take() {
+            proc.terminate();
+        }
+        self.closing.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct SupervisorState {
     running: Option<RunningChild>,
     kv_warmed_base_url: Option<String>,
@@ -648,6 +672,7 @@ pub(crate) struct LocalLlmSupervisor {
     lifecycle_lock: Mutex<()>,
     state: Arc<Mutex<SupervisorState>>,
     in_flight: Arc<AtomicUsize>,
+    closing: Arc<AtomicUsize>,
     last_activity: Arc<Mutex<Instant>>,
     startup_gen: AtomicU64,
     watchdog_started: AtomicBool,
@@ -669,6 +694,7 @@ impl LocalLlmSupervisor {
                 cached_runtime_installed: None,
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            closing: Arc::new(AtomicUsize::new(0)),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             startup_gen: AtomicU64::new(0),
             watchdog_started: AtomicBool::new(false),
@@ -744,6 +770,7 @@ impl LocalLlmSupervisor {
         }
         let state = Arc::clone(&self.state);
         let in_flight = Arc::clone(&self.in_flight);
+        let closing = Arc::clone(&self.closing);
         let last_activity = Arc::clone(&self.last_activity);
         let stop_signal = Arc::clone(&self.stop_signal);
         let spawned = std::thread::Builder::new()
@@ -768,7 +795,7 @@ impl LocalLlmSupervisor {
                     let fullscreen_busy = is_fullscreen_3d_app_active();
                     let child_to_kill = {
                         let mut st = lock_unpoisoned(&state);
-                        if let Some(ref mut proc) = st.running {
+                        let taken = if let Some(ref mut proc) = st.running {
                             if !proc.is_alive() {
                                 st.kv_warmed_base_url = None;
                                 st.running.take()
@@ -790,11 +817,10 @@ impl LocalLlmSupervisor {
                             }
                         } else {
                             None
-                        }
+                        };
+                        taken.map(|proc| ClosingChild::new(proc, &closing))
                     };
-                    if let Some(child) = child_to_kill {
-                        child.terminate();
-                    }
+                    drop(child_to_kill);
                 }
             });
         match spawned {
@@ -932,6 +958,10 @@ impl LocalLlmSupervisor {
             }
         }
 
+        // An unload or the idle timer may still be ending the previous child on its own thread.
+        // A timeout here falls through to the lease check, which reports the conflict.
+        let _ = wait_for_inflight_drain(&self.closing, MODEL_SWITCH_DRAIN_TIMEOUT, &is_canceled);
+
         // Attempt 1: Vulkan GPU offload (`--n-gpu-layers 99 --flash-attn on`).
         let spawned = match spawn_attempt(false, &cancel_token) {
             Ok(child) => Ok(child),
@@ -1018,15 +1048,6 @@ impl LocalLlmSupervisor {
     /// and reaps any running `llama-server.exe` child on a tracked background reaper thread
     /// without acquiring `lifecycle_lock`.
     pub(crate) fn request_unload(&self) -> bool {
-        struct ReaperChild(Option<RunningChild>);
-        impl Drop for ReaperChild {
-            fn drop(&mut self) {
-                if let Some(proc) = self.0.take() {
-                    proc.terminate();
-                }
-            }
-        }
-
         self.startup_gen.fetch_add(1, Ordering::AcqRel);
         let (child, canceled_startup) = {
             let mut st = lock_unpoisoned(&self.state);
@@ -1037,17 +1058,15 @@ impl LocalLlmSupervisor {
                 false
             };
             st.kv_warmed_base_url = None;
-            (st.running.take(), canceled)
+            let child = st.running.take().map(|proc| ClosingChild::new(proc, &self.closing));
+            (child, canceled)
         };
         let had_child = child.is_some();
-        if let Some(proc) = child {
-            let mut guarded = ReaperChild(Some(proc));
+        if let Some(closing_child) = child {
+            // If the thread cannot start, dropping the closure ends the child here instead.
             if let Ok(handle) = std::thread::Builder::new()
                 .name("local-llm-unload".into())
-                .spawn(move || {
-                    let _ = &mut guarded;
-                    drop(guarded);
-                })
+                .spawn(move || drop(closing_child))
             {
                 self.track_reaper(handle);
             }
@@ -1812,7 +1831,14 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .creation_flags(0x0800_0000);
-        let child = cmd.spawn().expect("spawn cmd");
+        let mut child = cmd.spawn().expect("spawn cmd");
+        // How long Windows needs to run `cmd` says nothing about the wait that is measured here.
+        for _ in 0..1000 {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let started = Instant::now();
         let cancel = AtomicBool::new(false);
@@ -1840,6 +1866,18 @@ mod tests {
             elapsed < Duration::from_millis(750),
             "fast-exiting child should not burn ~1s+ in loopback TCP SYN retries, elapsed={elapsed:?}"
         );
+    }
+
+    /// Wait until a start on another thread has taken over from the previous model.
+    #[cfg(windows)]
+    fn wait_for_startup(sup: &LocalLlmSupervisor) {
+        for _ in 0..1000 {
+            if lock_unpoisoned(&sup.state).active_cancel.is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the start did not begin");
     }
 
     #[cfg(windows)]
@@ -1918,6 +1956,55 @@ mod tests {
         assert!(sup.request_unload());
         sup.unload_now();
         assert!(lock_unpoisoned(&sup.reapers).is_empty());
+    }
+
+    /// The unloaded child keeps the VRAM lease until its process has really ended. A start right
+    /// behind it used to fail as "already active in another Draftr process".
+    #[cfg(windows)]
+    #[test]
+    fn a_start_right_after_an_unload_waits_for_the_old_child_to_release_the_vram_lease() {
+        let entry = find_catalog_entry("qwen2.5-1.5b").unwrap();
+        let lock_path = std::env::temp_dir()
+            .join(format!("draftr-unload-restart-test-{}.lock", std::process::id()));
+        let start = |sup: &LocalLlmSupervisor| {
+            sup.ensure_ready_with_spawner(entry, 180, |_cpu, _cancel| {
+                let lease = try_acquire_vram_lease_at(&lock_path)?;
+                let (child, job) = spawn_dummy_sleeping_child();
+                Ok(RunningChild {
+                    child,
+                    _job: job,
+                    _vram_lease: Some(lease),
+                    model_id: entry.id.into(),
+                    port: 50021,
+                    api_key: "k".into(),
+                    disable_thinking: false,
+                    cpu_fallback: false,
+                })
+            })
+            .map(drop)
+        };
+
+        let sup = LocalLlmSupervisor::new();
+        start(&sup).expect("first start");
+        for round in 0..10 {
+            assert!(sup.request_unload());
+            start(&sup).unwrap_or_else(|e| panic!("restart {round} after an unload: {e}"));
+        }
+
+        // The idle timer ends the child on its own thread and must be waited for as well.
+        for round in 0..10 {
+            let idle_since = Instant::now().checked_sub(Duration::from_secs(5));
+            *lock_unpoisoned(&sup.last_activity) = idle_since.expect("PC has been up for 5 s");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while sup.status().running {
+                assert!(Instant::now() < deadline, "idle timer never unloaded");
+                sup.set_idle_unload_secs(1); // also wakes the timer thread
+                std::thread::yield_now();
+            }
+            start(&sup).unwrap_or_else(|e| panic!("restart {round} after idling: {e}"));
+        }
+        sup.shutdown_blocking();
+        let _ = std::fs::remove_file(&lock_path);
     }
 
     #[cfg(windows)]
@@ -2048,13 +2135,10 @@ mod tests {
         }
         let guard = sup3.acquire_in_flight();
         let sup3_worker = Arc::clone(&sup3);
-        let switch_started = Arc::new(AtomicBool::new(false));
-        let switch_started_bg = Arc::clone(&switch_started);
         let spawner_ran = Arc::new(AtomicBool::new(false));
         let spawner_ran_bg = Arc::clone(&spawner_ran);
 
         let handle = std::thread::spawn(move || {
-            switch_started_bg.store(true, Ordering::Release);
             sup3_worker.ensure_ready_with_spawner(entry_b, 90, |_cpu, _cancel| {
                 spawner_ran_bg.store(true, Ordering::Release);
                 let (child, job) = spawn_dummy_sleeping_child();
@@ -2071,10 +2155,8 @@ mod tests {
             })
         });
 
-        while !switch_started.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // Give switch thread enough time to enter wait_for_inflight_drain.
+        wait_for_startup(&sup3);
+        // Give it time to run on, if it does not wait for the request in flight.
         std::thread::sleep(Duration::from_millis(100));
         assert!(
             !spawner_ran.load(Ordering::Acquire),
@@ -2153,7 +2235,7 @@ mod tests {
             })
         });
 
-        std::thread::sleep(Duration::from_millis(80));
+        wait_for_startup(&sup);
         assert!(sup.request_unload(), "request_unload must cancel active drain");
         let res = handle.join().unwrap();
         let elapsed = started.elapsed();
@@ -2196,8 +2278,9 @@ mod tests {
         assert!(sup.status().running);
 
         let started = Instant::now();
-        sup.set_idle_unload_secs(30);
         while sup.status().running && started.elapsed() < Duration::from_secs(2) {
+            // Again each time: on a busy PC the watchdog may only now begin to wait.
+            sup.set_idle_unload_secs(30);
             std::thread::sleep(Duration::from_millis(15));
         }
         assert!(

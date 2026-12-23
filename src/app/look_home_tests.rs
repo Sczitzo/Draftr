@@ -470,11 +470,6 @@ fn trouble_is_said_plainly_and_can_be_fixed_from_home() {
     app.settings.microphone.clear();
     app.mics = vec!["Default Microphone".into()];
 
-    // A meeting that ended is still being written up, so it never claims to be listening to it.
-    app.meeting_ui.summarizing = true;
-    assert!(stage.run(&mut app, vec![]).says("Working on your meeting"));
-    app.meeting_ui.summarizing = false;
-
     // It never says "ready" while something else has the microphone or the engine.
     app.file_import.active = true;
     let texts: Vec<String> = stage.run(&mut app, vec![]).texts.into_iter().map(|t| t.0).collect();
@@ -488,6 +483,38 @@ fn trouble_is_said_plainly_and_can_be_fixed_from_home() {
     assert!(stage.click(&mut app, "Finish").iter().any(|a| matches!(a, UiAction::FinishDictation)));
     assert!(stage.click(&mut app, "Home options").iter().any(|a| matches!(a, UiAction::OpenFeatureOptions { .. })));
     assert!(stage.click(&mut app, "Discard").iter().any(|a| matches!(a, UiAction::CancelDictation)));
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn you_can_talk_and_ask_while_a_meeting_summary_is_written() {
+    let (path, mut app) = home("look-home-summary");
+    app.settings.assistant_capture_full_screen = true;
+    for look in LOOKS {
+        let stage = Stage::new(&mut app, look, WINDOWS[0]);
+        app.dictate_ui.active_drawer = HomeDrawer::AudioFile;
+        for summary in [false, true] {
+            let at = format!("{look:?}, only the summary is left: {summary}");
+            {
+                let mut m = app.core.meeting.lock().unwrap();
+                (m.transcribing, m.summarizing) = (true, summary);
+            }
+            app.meeting_ui.summarizing = true;
+            assert_eq!(stage.run(&mut app, vec![]).says("Working on your meeting"), !summary, "{at}");
+            let talks = |a: &UiAction| matches!(a, UiAction::StartDictation);
+            assert_eq!(stage.click(&mut app, "Start voice test on Home").iter().any(talks), summary, "{at}: microphone");
+            let asks = |a: &UiAction| matches!(a, UiAction::StartScreenAssistant);
+            assert_eq!(stage.click(&mut app, "Ask screen").iter().any(asks), summary, "{at}: Ask screen");
+            // The engine still refuses a file until the summary is done.
+            let opens = |a: &UiAction| matches!(a, UiAction::OpenAudioFilePicker);
+            assert!(!stage.click(&mut app, "Open audio file").iter().any(opens), "{at}: audio file");
+        }
+        app.core.meeting.lock().unwrap().transcribing = false;
+        app.meeting_ui.summarizing = false;
+        let does = stage.click(&mut app, "Open audio file");
+        assert!(does.iter().any(|a| matches!(a, UiAction::OpenAudioFilePicker)), "{look:?}: free again");
+    }
     drop(app);
     close_policy_tests::remove_test_profile(&path);
 }

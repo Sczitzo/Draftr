@@ -3,7 +3,7 @@ use crate::{
     cleanup,
     engine::{Core, UiEvent},
     meeting::MeetingNote,
-    meeting_qa::{self, MeetingSkill},
+    meeting_qa::{self, MeetingSkill, SkillStop},
     models,
     project_context::{self, ProjectFolderIndex},
     storage::{self, PromptProvider, Settings},
@@ -17,7 +17,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -471,11 +471,18 @@ type SkillReply = (u64, u64, String, Result<String, String>);
 pub(crate) struct MeetingSkills {
     seq: u64,
     active: Option<(Arc<AtomicBool>, Receiver<SkillReply>)>,
+    /// `(part, parts)` while a long meeting is read, `(0, parts)` while the result is written.
+    progress: Arc<Mutex<Option<(usize, usize)>>>,
 }
 
 impl MeetingSkills {
     pub(crate) fn is_running(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(crate) fn progress(&self) -> Option<(usize, usize)> {
+        self.active.as_ref()?;
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn cancel(&mut self) {
@@ -490,42 +497,60 @@ impl MeetingSkills {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(1);
         self.active = Some((cancel.clone(), rx));
+        // A new cell per run, so a run that was replaced cannot report into this one.
+        self.progress = Arc::default();
         (self.seq, cancel, tx)
     }
 
     pub(crate) fn start(
         &mut self,
         skill: &MeetingSkill,
-        included_notes: &[MeetingNote],
-        note: &MeetingNote,
-        settings: Settings,
+        included_notes: Vec<MeetingNote>,
+        note_id: u64,
+        settings: &Settings,
+        dictating: Arc<dyn Fn() -> bool + Send + Sync>,
         wake: crate::ui_wake::UiWake,
     ) {
-        let prompt = if skill.multi_meeting {
-            meeting_qa::build_multi_meeting_skill_prompt(
-                skill,
-                included_notes,
-                meeting_qa::MAX_QA_CONTEXT_CHARS,
-            )
-        } else {
-            meeting_qa::build_skill_prompt(skill, note)
-        };
-        let name = skill.name.clone();
-        let note_id = note.id;
+        let settings = settings.with_meetings_ai_override();
+        let skill = skill.clone();
         let (run, cancel, tx) = self.begin();
+        let progress = self.progress.clone();
         let _ = std::thread::Builder::new()
             .name("meeting-skill".into())
             .spawn(move || {
-                let result = run_local_text_prompt_cancellable(
-                    &settings,
-                    &prompt.system,
-                    &prompt.user,
-                    900,
-                    Duration::from_secs(45),
-                    Some(&cancel),
+                let result = meeting_qa::run_skill(
+                    &skill,
+                    &included_notes,
+                    |part, parts| {
+                        *progress.lock().unwrap_or_else(|e| e.into_inner()) = Some((part, parts));
+                        wake();
+                    },
+                    |prompt| {
+                        let canceled = SkillStop::GiveUp("Canceled.".into());
+                        cleanup::run_between_dictations(&cancel, &*dictating, canceled, Some(SkillStop::Interrupted), |stop| {
+                            let ai = match cleanup::resolve_local_endpoint_unless_cancelled(&settings, None, Some(stop)) {
+                                cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => {
+                                    return Err(SkillStop::GiveUp(no_local_ai_message(&reason)));
+                                }
+                                ai => ai,
+                            };
+                            cleanup::run_resolved_local_chat(
+                                &ai,
+                                &prompt.system,
+                                &prompt.user,
+                                cleanup::MEETING_STEP_TIMEOUT,
+                                meeting_qa::SKILL_MAX_TOKENS,
+                                None,
+                                true,
+                                Some(stop),
+                                None,
+                            )
+                            .map_err(SkillStop::ReadLess)
+                        })
+                    },
                 );
                 if !cancel.load(Ordering::Acquire) {
-                    let _ = tx.send((run, note_id, name, result));
+                    let _ = tx.send((run, note_id, skill.name, result));
                     wake();
                 }
             });
@@ -540,6 +565,14 @@ impl MeetingSkills {
         };
         self.active = None;
         reply
+    }
+}
+
+fn no_local_ai_message(reason: &str) -> String {
+    if reason.trim().is_empty() {
+        "No local AI model is ready. Open Settings -> Voice & AI to set up Built-in local AI or Ollama.".into()
+    } else {
+        reason.to_owned()
     }
 }
 
@@ -559,12 +592,7 @@ pub(crate) fn run_local_text_prompt_with_model(
         }
         cleanup::ResolvedLocalEndpoint::Ollama { model, .. } => model.clone(),
         cleanup::ResolvedLocalEndpoint::DeterministicFallback { reason } => {
-            let msg = if reason.trim().is_empty() {
-                "No local AI model is ready. Open Settings -> Voice & AI to set up Built-in local AI or Ollama.".into()
-            } else {
-                reason.clone()
-            };
-            return Err(msg);
+            return Err(no_local_ai_message(reason));
         }
     };
     let text = cleanup::run_resolved_local_chat(
@@ -573,21 +601,174 @@ pub(crate) fn run_local_text_prompt_with_model(
     Ok((model_label, text))
 }
 
-fn run_local_text_prompt_cancellable(
-    settings: &Settings,
-    system: &str,
-    user: &str,
-    max_tokens: u32,
-    timeout: Duration,
-    cancel: Option<&Arc<AtomicBool>>,
-) -> Result<String, String> {
-    run_local_text_prompt_with_model(settings, system, user, max_tokens, timeout, cancel)
-        .map(|(_, text)| text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real local AI, real skills: facts said at the start, middle and end of a 45-minute call.
+    #[test]
+    #[ignore = "requires the built-in local AI and a disposable APPDATA profile; DRAFTR_TEST_LLM picks the model"]
+    fn live_skills_find_facts_across_a_whole_long_call() {
+        use crate::meeting::{Speaker, TranscriptSegment};
+        let model = std::env::var("DRAFTR_TEST_LLM").expect("set DRAFTR_TEST_LLM");
+        let openers = ["Yeah, ", "Right, ", "Honestly, ", "Hmm, ", "So ", "I mean, ", "Well, "];
+        let topics = [
+            "the setup screen", "the spring report", "the support queue", "the new color set",
+            "the customer survey", "the old printer", "the welcome email", "the pricing page",
+            "the phone layout", "the search box", "the partner demo", "the help section",
+            "the chart legend", "the sign-up form", "the office move",
+        ];
+        let remarks = [
+            "looked a lot better than it did last month.",
+            "came up twice when I was talking with the sales folks.",
+            "is the part people mention first, and I never expected that.",
+            "took most of my morning, but it was kind of fun.",
+            "still feels slow on my laptop, though it is fine at home.",
+            "got a laugh out of everybody in the room on Tuesday.",
+            "reminds me of how we worked at my last company.",
+            "has been quiet since the holidays, which is nice.",
+            "was easier to read once the text got bigger.",
+            "is something my sister noticed too, and she never uses this stuff.",
+            "went the way it always goes, a bit messy and then fine.",
+            "seems to matter more to new people than to the regulars.",
+            "had about four hundred replies, and half of them were one word.",
+            "was on my mind during the drive in, with all that rain.",
+            "is close to what I pictured, just a little heavier.",
+            "was a headache in the summer, and it has been calm since.",
+            "gets compared with the other app a lot, mostly kindly.",
+            "looks fine to me, and I have stared at it for weeks.",
+        ];
+        let said = [
+            (12, "Priya here. I will send the revised budget to Marcus by Thursday."),
+            (70, "So that is settled, we are going with the annual plan and dropping the monthly one."),
+            (135, "I will book the Denver venue before January ninth, that one is on me."),
+            (200, "Does anyone know whether legal has signed off on the new contract? Nobody could answer that today."),
+            (266, "One last thing. I will call the insurance broker about the flood policy on Monday."),
+        ];
+        let segments: Vec<TranscriptSegment> = (0..270usize)
+            .map(|i| TranscriptSegment {
+                speaker: if i % 2 == 0 { Speaker::Microphone } else { Speaker::SystemAudio },
+                speaker_id: None,
+                start_ms: i as u64 * 10_000,
+                end_ms: i as u64 * 10_000 + 9_500,
+                text: said.iter().find(|(at, _)| *at == i).map_or_else(
+                    || format!("{}{} {}", openers[i % 7], topics[i % 15], remarks[(i / 15 + i) % 18]),
+                    |(_, text)| (*text).to_owned(),
+                ),
+            })
+            .collect();
+        let note = MeetingNote {
+            id: 7,
+            ts: "2026-12-01 10:00".into(),
+            title: "Launch planning".into(),
+            duration_secs: 2_700,
+            segments,
+            ..Default::default()
+        };
+        let settings = Settings {
+            local_ai_backend: crate::storage::LocalAiBackend::BuiltIn,
+            local_ai_model_id: model.clone(),
+            ..Default::default()
+        };
+        let (mut missed, mut wrong_times) = (Vec::new(), Vec::new());
+        for (id, facts) in [
+            ("action-items", &[("budget", "02:00"), ("venue", "22:30"), ("broker", "44:20")][..]),
+            ("decision-log", &[("annual", "11:40")][..]),
+            ("open-questions", &[("contract", "33:20")][..]),
+        ] {
+            let skill = meeting_qa::builtin_skills().into_iter().find(|s| s.id == id).unwrap();
+            let mut skills = MeetingSkills::default();
+            let started = Instant::now();
+            skills.start(&skill, vec![note.clone()], 7, &settings, Arc::new(|| false), Arc::new(|| {}));
+            let (_, _, result) = loop {
+                if let Some(reply) = skills.poll() {
+                    break reply;
+                }
+                assert!(started.elapsed() < Duration::from_secs(400), "too slow");
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let answer = result.unwrap_or_else(|error| format!("ERROR: {error}"));
+            println!("## {model} {id} took {:.1}s\n{answer}\n", started.elapsed().as_secs_f32());
+            for (word, time) in facts {
+                if !answer.to_lowercase().contains(word) {
+                    missed.push(format!("{id}: no {word}"));
+                } else if !answer.contains(time) {
+                    wrong_times.push(format!("{id}: {word} without {time}"));
+                }
+            }
+        }
+        // Small models still miss or misread a time now and then, so those are listed, not failed.
+        println!("{model}: times to improve: {wrong_times:?}");
+        assert!(missed.is_empty(), "{model}: {missed:?}");
+    }
+
+    /// Real local AI: a canceled long request must free it, because it answers one at a time.
+    #[test]
+    #[ignore = "requires the built-in local AI and a disposable APPDATA profile; DRAFTR_TEST_LLM picks the model"]
+    fn live_a_canceled_request_frees_the_local_ai_for_dictation() {
+        let settings = Settings {
+            local_ai_backend: crate::storage::LocalAiBackend::BuiltIn,
+            local_ai_model_id: std::env::var("DRAFTR_TEST_LLM").expect("set DRAFTR_TEST_LLM"),
+            ..Default::default()
+        };
+        let ask = |prompt: &str, max_tokens: u32, stream: bool, cancel: Option<&Arc<AtomicBool>>| {
+            let started = Instant::now();
+            let ai = cleanup::resolve_local_endpoint_for_settings(&settings, None);
+            let result = cleanup::run_resolved_local_chat(
+                &ai, "You are a helpful writer.", prompt, Duration::from_secs(120), max_tokens, None, stream, cancel, None,
+            );
+            (started.elapsed(), result)
+        };
+        let short = "Reply with the single word: ready.";
+        ask(short, 16, true, None).1.expect("the local AI must answer");
+        let (alone, _) = ask(short, 16, true, None);
+        let long = "Write a long story about a lighthouse, with many chapters. ".repeat(250);
+        for (wait, stream) in [(300, true), (4_000, true), (300, false), (4_000, false)] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let later = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(wait));
+                later.store(true, Ordering::Release);
+            });
+            let (canceled_after, result) = ask(&long, 2_000, stream, Some(&cancel));
+            assert_eq!(result.unwrap_err(), "Request canceled.");
+            let (next, answer) = ask(short, 16, true, None);
+            println!("bit by bit: {stream}, canceled at {wait} ms: back after {canceled_after:?}, next answer {next:?} (alone {alone:?})");
+            answer.expect("the next request must work");
+            assert!(canceled_after < Duration::from_millis(wait + 1_000), "canceling took {canceled_after:?}");
+            assert!(next < alone + Duration::from_secs(2), "the canceled request was still running: {next:?}");
+        }
+    }
+
+    #[test]
+    fn meeting_skills_use_the_model_picked_for_meetings() {
+        let note = MeetingNote { id: 7, transcript: "We ship on Friday.".into(), ..Default::default() };
+        let settings = Settings {
+            local_ai_backend: crate::storage::LocalAiBackend::Ollama,
+            ollama_url: "http://192.0.2.1:11434".into(),
+            meetings_ai_model_override: Some("no-such-meeting-model".into()),
+            ..Default::default()
+        };
+        let mut skills = MeetingSkills::default();
+        skills.start(
+            &meeting_qa::builtin_skills()[0],
+            vec![note],
+            7,
+            &settings,
+            Arc::new(|| false),
+            Arc::new(|| {}),
+        );
+        let started = std::time::Instant::now();
+        let reply = loop {
+            if let Some(reply) = skills.poll() {
+                break reply;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "the skill never answered");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let err = reply.2.unwrap_err();
+        assert!(err.contains("no-such-meeting-model"), "used another model: {err}");
+    }
 
     #[test]
     fn runtime_meeting_skill_replacement_drops_old_results_and_disconnects_cleanly() {

@@ -389,7 +389,10 @@ pub struct MeetingSnapshot {
 #[derive(Default)]
 pub struct MeetingState {
     pub active: bool,
+    /// The meeting has ended and is still being finished: transcribed, then summarized.
     pub transcribing: bool,
+    /// Only the summary is left, so the speech model is free again.
+    pub summarizing: bool,
     pub started: Option<Instant>,
     pub elapsed_secs: u64,
     pub loopback_active: bool,
@@ -1020,8 +1023,37 @@ impl Core {
         m.active || m.transcribing
     }
 
+    /// A finished meeting still needs the speech model. Its summary does not.
     pub fn meeting_transcribing(&self) -> bool {
-        self.meeting.lock().unwrap().transcribing
+        let m = self.meeting.lock().unwrap();
+        m.transcribing && !m.summarizing
+    }
+
+    fn meeting_busy_message(&self) -> &'static str {
+        if self.meeting_only_summarizing() {
+            "The last meeting is still being summarized. Wait for it to finish, or cancel the summary."
+        } else {
+            "A meeting recording is already in progress."
+        }
+    }
+
+    pub(crate) fn meeting_blocks_import_message(&self) -> &'static str {
+        if self.meeting_only_summarizing() {
+            "Wait for the meeting summary to finish, or cancel it, before transcribing an audio file."
+        } else {
+            "Finish the active meeting before transcribing an audio file."
+        }
+    }
+
+    /// The meeting is over and transcribed. Only its summary is still being written.
+    pub fn meeting_only_summarizing(&self) -> bool {
+        self.meeting_active() && !self.meeting_needs_audio()
+    }
+
+    /// A meeting is being recorded or transcribed right now.
+    fn meeting_needs_audio(&self) -> bool {
+        let m = self.meeting.lock().unwrap();
+        m.active || (m.transcribing && !m.summarizing)
     }
 
     pub fn meeting_recording_only(&self) -> bool {
@@ -1250,7 +1282,7 @@ impl Core {
             return Err("Finish the current dictation before starting a meeting.".into());
         }
         if self.meeting_active() {
-            return Err("A meeting recording is already in progress.".into());
+            return Err(self.meeting_busy_message().into());
         }
         if self.file_import_active() {
             return Err("Wait for or cancel the active audio file transcription before starting a meeting.".into());
@@ -1600,7 +1632,7 @@ impl Core {
             return Err("Finish the current dictation before transcribing an audio file.".into());
         }
         if self.meeting_active() {
-            return Err("Finish the active meeting before transcribing an audio file.".into());
+            return Err(self.meeting_blocks_import_message().into());
         }
         if !path.is_file() {
             return Err("The selected audio file could not be found.".into());
@@ -1652,7 +1684,7 @@ impl Core {
         {
             Some("Finish the current dictation before transcribing an audio file.")
         } else if self.meeting_active() {
-            Some("Finish the active meeting before transcribing an audio file.")
+            Some(self.meeting_blocks_import_message())
         } else if self.benchmark_active.load(Ordering::Acquire) {
             Some("Finish the speech benchmark before transcribing an audio file.")
         } else {
@@ -2149,6 +2181,11 @@ impl Core {
         self.shared.lock().unwrap().phase
     }
 
+    /// Speaking, or spoken text still on its way to the target app.
+    pub fn is_dictating(&self) -> bool {
+        self.phase() != Phase::Idle || self.stacked_queue.in_flight() > 0
+    }
+
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
@@ -2314,6 +2351,8 @@ impl Core {
 
     #[allow(dead_code)]
     pub fn refresh_vibe_index(&self) {
+        #[cfg(test)]
+        INDEX_REFRESHES.with(|r| r.borrow_mut().push(("vibe", self.settings().dictation_only)));
         self.send(Cmd::RefreshVibeIndex);
     }
 
@@ -2329,6 +2368,8 @@ impl Core {
 
     #[allow(dead_code)]
     pub fn refresh_toolbox_index(&self) {
+        #[cfg(test)]
+        INDEX_REFRESHES.with(|r| r.borrow_mut().push(("toolbox", self.settings().dictation_only)));
         self.send(Cmd::RefreshToolboxIndex);
     }
 
@@ -2585,7 +2626,7 @@ fn load_effective_vocab_for_core(core: &Core, base_vocab: &str) -> String {
     }
     let dict_store = {
         let _io = core.dictionary_io.lock().unwrap();
-        crate::dictionary::load().0
+        crate::dictionary::load_read_only()
     };
     merge_effective_vocab(base_vocab, &dict_store.entries)
 }
@@ -4349,6 +4390,7 @@ fn finalize_meeting_tracks_with<T, SM, SD, LD, CD, SUM>(
         if m.gen != my_gen {
             return;
         }
+        m.summarizing = true;
         m.status = "Summarizing meeting…".into();
     }
     core.repaint();
@@ -4774,9 +4816,9 @@ fn handle_dictation_start(
             let app_name = target.and_then(Target::app_name);
             let (preclean_tone, preclean_vocab, preclean_exclusions, preclean_dict_entries, run_preclean_chunks) =
                 if !core.preview {
-                    let (dict_store, _) = {
+                    let dict_store = {
                         let _io = core.dictionary_io.lock().unwrap();
-                        crate::dictionary::load()
+                        crate::dictionary::load_read_only()
                     };
                     let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
                     let exclusions = case_sensitive_vocab_exclusions(&dict_store.entries);
@@ -4793,8 +4835,8 @@ fn handle_dictation_start(
                             (None, None)
                         } else {
                             (
-                                Some(crate::style_profile::load_style_profile()),
-                                Some(crate::transforms::load_transforms()),
+                                Some(crate::style_profile::load_style_profile_read_only()),
+                                Some(crate::transforms::load_transforms_read_only()),
                             )
                         };
                         let auto_recipe_active = !to_workspace
@@ -4856,7 +4898,7 @@ fn handle_dictation_start(
             core.set_phase(Phase::Recording);
             core.set_status(format!("Listening on {label}."));
             core.cue(Cue::Start);
-            if s.auto_pause_media && !core.meeting_active() {
+            if s.auto_pause_media && !core.meeting_needs_audio() {
                 core.media_duck.pause(gen);
             }
             if !core.preview {
@@ -4921,6 +4963,13 @@ fn select_finish(state: &mut Shared, action: &Cmd) -> bool {
     }
     state.smart_recording = false;
     true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Index reloads requested on this thread, with the mode the engine held at that moment.
+    pub static INDEX_REFRESHES: std::cell::RefCell<Vec<(&'static str, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
@@ -5134,7 +5183,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         core.set_phase(Phase::Recording);
                         core.set_status(start_status);
                         core.cue(Cue::Start);
-                        if s.auto_pause_media && !core.meeting_active() {
+                        if s.auto_pause_media && !core.meeting_needs_audio() {
                             core.media_duck.pause(gen);
                         }
                         if !core.preview {
@@ -5347,7 +5396,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     core.cue(Cue::Error);
                     continue;
                 }
-                if core.meeting_active() {
+                if core.meeting_needs_audio() {
                     core.set_status("Stop the active meeting recording before using Screen Assistant.");
                     core.set_outcome("Meeting recording active", 2.5);
                     core.cue(Cue::Error);
@@ -5451,7 +5500,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 match recorder.start_with_options(&s.microphone, s.quiet_mode) {
                     Ok(label) => {
                         if core.file_import_active()
-                            || core.meeting_active()
+                            || core.meeting_needs_audio()
                             || core.benchmark_active.load(Ordering::Acquire)
                             || core.engine_loading()
                         {
@@ -5905,7 +5954,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     continue;
                 }
                 if core.meeting_active() {
-                    let _ = reply.send(Err("A meeting recording is already in progress.".into()));
+                    let _ = reply.send(Err(core.meeting_busy_message().into()));
                     continue;
                 }
                 if core.file_import_active() {
@@ -5973,10 +6022,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             m.live_notes.clear();
                             m.live_segments.clear();
                             m.work_cancel = Some(work_cancel.clone());
-                            m.status = match &info.loopback_label {
-                                Some(lb) => format!("Recording meeting ({} + {lb})…", info.mic_label),
-                                None => format!("Recording meeting ({} · mic only)…", info.mic_label),
-                            };
+                            m.status = audio::meeting_status_text(
+                                &info.mic_label,
+                                info.loopback_label.as_deref(),
+                            );
                             draft_id
                         };
                         let drain_core = core.clone();
@@ -5999,6 +6048,18 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     };
                                     if !keep_going {
                                         break;
+                                    }
+                                    let device_news = drain_rec.lock().unwrap().take_device_notice();
+                                    if let Some(news) = device_news {
+                                        let mut m = drain_core.meeting.lock().unwrap();
+                                        if m.gen == my_gen && m.active {
+                                            m.status = news.text;
+                                        }
+                                        drop(m);
+                                        if news.lost {
+                                            drain_core.cue(Cue::Error);
+                                        }
+                                        drain_core.repaint();
                                     }
                                     // Checkpoint typed edits even if no speech chunk is ready.
                                     let notes = drain_core.meeting.lock().unwrap().live_notes.clone();
@@ -6083,7 +6144,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         let chunk_start_sample = out.carry_start_sample;
                                         let dict_entries = {
                                             let _io = drain_core.dictionary_io.lock().unwrap();
-                                            crate::dictionary::load().0.entries
+                                            crate::dictionary::load_read_only().entries
                                         };
                                         let chunk_res = transcribe_meeting_tracks(
                                             &drain_core,
@@ -6203,6 +6264,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let elapsed_wall = m.started.map_or(0, |t| t.elapsed().as_secs());
                         m.active = false;
                         m.transcribing = true;
+                        m.summarizing = false;
                         m.elapsed_secs = elapsed_wall;
                         m.status = "Transcribing remaining audio…".into();
                         m.saving_recording = true;
@@ -6256,7 +6318,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let s = fin_core.settings().with_meetings_ai_override();
                         let dict_entries = {
                             let _io = fin_core.dictionary_io.lock().unwrap();
-                            crate::dictionary::load().0.entries
+                            crate::dictionary::load_read_only().entries
                         };
                         let drain_out = drain_handle
                             .and_then(|h| h.join().ok())
@@ -6309,7 +6371,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     transcript,
                                     sum_template_id.as_deref(),
                                     &sum_live_notes,
-                                    Some(&work_cancel),
+                                    &work_cancel,
+                                    &|| fin_core.is_dictating(),
                                     move || {
                                         cancel_check.load(Ordering::Acquire)
                                             || cancel_core.meeting.lock().unwrap().gen != my_gen
@@ -6355,6 +6418,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             m.gen = m.gen.wrapping_add(1);
                             let my_gen = m.gen;
                             m.transcribing = true;
+                            m.summarizing = true;
                             m.work_cancel = Some(work_cancel.clone());
                             m.status = "Re-summarizing meeting…".into();
                             Ok((my_gen, transcript, incomplete, orig_ts, template_id, my_notes, work_cancel))
@@ -6392,7 +6456,8 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             &summary_transcript,
                             template_id.as_deref(),
                             &my_notes,
-                            Some(&work_cancel),
+                            &work_cancel,
+                            &|| fin_core.is_dictating(),
                             move || {
                                 cancel_check.load(Ordering::Acquire)
                                     || cancel_core.meeting.lock().unwrap().gen != my_gen
@@ -10525,7 +10590,7 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
                 ) {
                     let existing_entries = {
                         let _io = core.dictionary_io.lock().unwrap();
-                        crate::dictionary::load().0.entries
+                        crate::dictionary::load_read_only().entries
                     };
                     let tx_cb = tx.clone();
                     crate::winput::spawn_post_paste_edit_observer(
@@ -10737,7 +10802,7 @@ fn process_dictation_into_delivery(
         crate::dictionary::DictionaryStore::default()
     } else {
         let _io = core.dictionary_io.lock().unwrap();
-        crate::dictionary::load().0
+        crate::dictionary::load_read_only()
     };
     let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
     let exclusions = case_sensitive_vocab_exclusions(&dict_store.entries);
@@ -10853,8 +10918,8 @@ fn process_dictation_into_delivery(
         (None, None)
     } else {
         (
-            Some(crate::style_profile::load_style_profile()),
-            Some(crate::transforms::load_transforms()),
+            Some(crate::style_profile::load_style_profile_read_only()),
+            Some(crate::transforms::load_transforms_read_only()),
         )
     };
 
@@ -16055,6 +16120,40 @@ mod tests {
     }
 
     #[test]
+    fn the_user_can_dictate_while_a_finished_meeting_is_summarized() {
+        let core = recording_test_core();
+        let mut summarized = false;
+        finalize_meeting_tracks_with(
+            &core, 2, 42, "2026-12-20".into(), None, String::new(), false, 30,
+            MeetingDrainOutput::default(),
+            &[0.1; 16_000], &[],
+            |_, _, _, _| {
+                assert!(core.meeting_transcribing(), "the speech model is still needed for the meeting");
+                MeetingChunkResult { parts: vec!["We agreed on Friday.".into()], ..Default::default() }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            || None,
+            || {},
+            |_| {
+                summarized = true;
+                assert!(!core.meeting_transcribing(), "dictation was refused for the whole summary");
+                assert!(core.meeting_active(), "a second meeting must still wait");
+                Ok(("T".into(), "S".into(), Vec::new()))
+            },
+            false,
+        );
+        assert!(summarized && !core.meeting_active());
+    }
+
+    #[test]
+    fn dictating_never_moves_a_damaged_dictionary_aside() {
+        // Only the app itself may set the file aside, because only it can say so and save the words again.
+        let loads = concat!("dictionary::", "load()");
+        assert!(!include_str!("engine.rs").contains(loads), "use load_read_only");
+    }
+
+    #[test]
     fn finalize_meeting_with_preserves_draft_id_and_recover_is_idempotent() {
         let core = recording_test_core();
         let segs = vec![
@@ -19119,12 +19218,17 @@ mod tests {
         let s = Settings::default();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_flip = Arc::clone(&cancel);
-        std::thread::spawn(move || {
+        let answering = Arc::clone(&saw_stream_true);
+        let canceled = std::thread::spawn(move || {
+            let give_up = Instant::now() + Duration::from_secs(4);
+            while !answering.load(Ordering::Acquire) && Instant::now() < give_up {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             std::thread::sleep(Duration::from_millis(120));
             cancel_flip.store(true, Ordering::Release);
+            Instant::now()
         });
 
-        let started = Instant::now();
         let res = clean_dictation_with_resolver_and_timeout(
             &s,
             "um hello world",
@@ -19144,7 +19248,8 @@ mod tests {
                 )
             },
         );
-        let elapsed = started.elapsed();
+        let returned = Instant::now();
+        let elapsed = returned.saturating_duration_since(canceled.join().unwrap());
         let _ = srv.join();
         stop_srv.store(true, Ordering::Release);
 
@@ -19468,7 +19573,7 @@ mod tests {
         use std::net::TcpListener;
         use std::sync::atomic::AtomicUsize;
 
-        // Mock loopback Built-in/OpenAI-compat server that stalls 400ms before sending HTTP 200 OK.
+        // Mock loopback Built-in/OpenAI-compat server that stalls 1500ms before sending HTTP 200 OK.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let late_sent = Arc::new(AtomicBool::new(false));
@@ -19476,8 +19581,10 @@ mod tests {
         let srv = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                std::thread::sleep(Duration::from_millis(400));
+                if stream.read(&mut buf).unwrap_or(0) == 0 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1500));
                 let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"Late LLM response that must be discarded."}}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -19528,16 +19635,17 @@ mod tests {
             None,
             |input, _style_block, _vocab| {
                 let input_owned = input.to_owned();
-                run_bounded_cleanup(Duration::from_millis(100), cancel_for_work, move |c| {
+                run_bounded_cleanup(Duration::from_millis(400), cancel_for_work, move |_cancel| {
                     cleanup::run_resolved_local_chat(
                         &ep,
                         "System",
                         &input_owned,
-                        Duration::from_secs(2),
+                        Duration::from_secs(5),
                         256,
                         None,
                         false,
-                        Some(&c),
+                        // Without the cancel flag it does not hang up, so the late answer does arrive.
+                        None,
                         None,
                     )
                 })
@@ -19547,8 +19655,8 @@ mod tests {
 
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(320),
-            "bounded cleanup must return promptly at ~100ms timeout before 400ms server reply: {elapsed:?}"
+            elapsed < Duration::from_millis(1400),
+            "bounded cleanup must return promptly at ~400ms timeout before 1500ms server reply: {elapsed:?}"
         );
         assert!(cancel.load(Ordering::Acquire), "timeout must set cooperative cancel flag");
 
@@ -19583,9 +19691,11 @@ mod tests {
         assert_eq!(copy_count.load(Ordering::SeqCst), 0);
         assert_eq!(delivered_texts.lock().unwrap().as_slice(), &["hello world."]);
 
-        // Wait until the late 400ms HTTP 200 OK response finishes arriving on the server side.
+        // Wait until the late HTTP 200 OK response finishes arriving on the server side.
+        // On a very busy PC no request was sent in time, and the server would wait for it forever.
+        let _ = std::net::TcpStream::connect(addr);
         let _ = srv.join();
-        assert!(late_sent.load(Ordering::Acquire));
+        assert!(late_sent.load(Ordering::Acquire), "no request reached the server in time");
         std::thread::sleep(Duration::from_millis(40));
 
         // Still strictly ONE delivery and zero clipboard mutations.
@@ -19735,6 +19845,8 @@ mod tests {
             while !stop_srv.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Windows hands on the listener's setting.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).unwrap_or(0);

@@ -2820,6 +2820,16 @@ fn render_meeting_transcript_panel(
         });
 }
 
+fn skill_running_label(progress: Option<(usize, usize)>) -> String {
+    match progress {
+        Some((0, _)) => "Writing the result...".to_owned(),
+        Some((part, parts)) if parts > 1 => {
+            format!("Reading the full transcript: part {part} of {parts}...")
+        }
+        _ => "Running meeting skill locally...".to_owned(),
+    }
+}
+
 fn render_meeting_skill_result_card(
     ui: &mut Ui,
     p: &Palette,
@@ -2838,7 +2848,7 @@ fn render_meeting_skill_result_card(
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::Spinner::new().size(14.0).color(p.accent));
             ui.label(
-                RichText::new("Running meeting skill locally...")
+                RichText::new(skill_running_label(state.skill_progress))
                     .size(12.2)
                     .color(p.muted),
             );
@@ -4538,6 +4548,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_running_skill_says_which_part_of_the_call_it_is_reading() {
+        assert_eq!(skill_running_label(None), "Running meeting skill locally...");
+        assert_eq!(skill_running_label(Some((1, 1))), "Running meeting skill locally...");
+        assert_eq!(
+            skill_running_label(Some((3, 12))),
+            "Reading the full transcript: part 3 of 12..."
+        );
+        assert_eq!(skill_running_label(Some((0, 12))), "Writing the result...");
+    }
+
+    #[test]
     fn delivery_hint_covers_live_and_reopened_entries_without_flagging_known_failures() {
         for status in ["sent to Windows · paste not confirmed", "saved · delivery not confirmed", "text sent"] {
             assert!(widgets::needs_delivery_check(status), "{status}");
@@ -4818,6 +4839,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
@@ -5099,6 +5121,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
@@ -5574,6 +5597,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
@@ -5762,6 +5786,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: true,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 1.0,
@@ -5929,6 +5954,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 1.0,
@@ -6194,6 +6220,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
@@ -6477,6 +6504,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,
@@ -6722,6 +6750,7 @@ mod tests {
             assistant_reply: None,
             assistant_speaking: false,
             meeting_active: false,
+            meeting_summarizing: false,
             file_import: &file_import,
             toast: None,
             time_secs: 0.0,

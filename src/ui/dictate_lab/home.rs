@@ -187,7 +187,7 @@ fn ready_row(ui: &mut Ui, p: &Palette, view: &UiView<'_>, now: &Now, show_how: &
     } else if view.file_import.active {
         "Turning your file into text"
     } else if view.meeting_active {
-        // Also while it writes the summary, after the recording has stopped.
+        // Not while it writes the summary: you can talk again by then.
         "Working on your meeting"
     } else if view.model_status.benchmark_active {
         "Timing your speech engine"

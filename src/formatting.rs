@@ -7049,6 +7049,60 @@ fn next_immediate_word(after: &str) -> Option<String> {
         .map(|w| w.to_lowercase().replace('’', "'"))
 }
 
+/// The last word directly before `before` ends, and the text left of it (no punctuation between).
+fn split_last_plain_word(before: &str) -> Option<(&str, String)> {
+    let trimmed = before.trim_end_matches([' ', '\t']);
+    let start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_alphanumeric() || matches!(c, '\'' | '’'))
+        .last()?
+        .0;
+    Some((&trimmed[..start], trimmed[start..].to_lowercase().replace('’', "'")))
+}
+
+/// Words whose `'s` is short for "is" or "has" rather than ownership.
+pub(crate) fn takes_contracted_s(word: &str) -> bool {
+    matches!(
+        word,
+        "it" | "that" | "this" | "one" | "he" | "she" | "what" | "there" | "here" | "let" | "who" | "where"
+            | "how" | "when" | "why"
+    )
+}
+
+/// "a whole new line", "the company's new line", "two new line items": a thing, not a command.
+fn new_line_is_a_noun(before: &str, next: Option<&str>) -> bool {
+    let Some((left, prev)) = split_last_plain_word(before) else {
+        return false;
+    };
+    // "I love my mom's new line she cooks well" is a command, so ownership alone proves nothing.
+    if prev.strip_suffix("'s").is_some_and(|owner| !owner.is_empty() && !takes_contracted_s(owner)) {
+        return matches!(
+            next,
+            Some(
+                "manager" | "managers" | "leader" | "leaders" | "up" | "item" | "items" | "features"
+                    | "feature" | "looks" | "looked" | "sells" | "sold" | "launches" | "launched"
+                    | "ships" | "shipped" | "includes" | "has" | "will"
+            )
+        );
+    }
+    matches!(prev.as_str(), "brand" | "their" | "its" | "whose")
+        || (matches!(
+            prev.as_str(),
+            "whole" | "entire" | "entirely" | "completely" | "exciting"
+        ) && split_last_plain_word(left).is_some_and(|(_, word)| {
+            matches!(word.as_str(), "a" | "an" | "the" | "this" | "our" | "another")
+        }))
+        || matches!(
+            next,
+            Some("characters" | "delimiter" | "delimited" | "separator" | "separated")
+        )
+        || (next == Some("items")
+            && (is_spoken_number_word(&prev)
+                || prev.bytes().all(|b| b.is_ascii_digit())
+                || matches!(prev.as_str(), "some" | "few" | "more" | "several" | "these")))
+}
+
 fn apply_newline_commands(text: &str) -> (String, bool) {
     if !NEWLINE_CMD.is_match(text) {
         return (text.to_owned(), false);
@@ -7070,8 +7124,26 @@ fn apply_newline_commands(text: &str) -> (String, bool) {
             continue;
         }
 
-        // Reject when preceded by determiners/quantifiers.
-        if let Some(prev) = prev_word_in_clause(&text[..pre.start()]) {
+        let before = &text[..pre.start()];
+        // A comma is a clear pause, so whatever came before it is finished.
+        if !pre.as_str().contains(',')
+            && new_line_is_a_noun(before, next_immediate_word(&text[cmd.end()..]).as_deref())
+        {
+            continue;
+        }
+
+        // Reject when preceded by determiners/quantifiers, except a counted label ("item one").
+        let counted_label = split_last_plain_word(before).is_some_and(|(left, prev)| {
+            prev == "one"
+                && split_last_plain_word(left).is_some_and(|(_, label)| {
+                    matches!(
+                        label.as_str(),
+                        "item" | "step" | "number" | "option" | "part" | "chapter" | "phase"
+                            | "point" | "section" | "question" | "task" | "level" | "version"
+                    )
+                })
+        });
+        if let Some(prev) = prev_word_in_clause(before).filter(|_| !counted_label) {
             if matches!(
                 prev.as_str(),
                 "a" | "an"
@@ -7248,6 +7320,96 @@ pub(crate) fn blocks_spoken_deletion(before: &str) -> bool {
     ))
 }
 
+/// "I'll delete that", "let me scratch that", "will automatically delete that": the words are part
+/// of the sentence. Only for speech without a pause; "I'll, scratch that, we'll" is a correction.
+fn describes_a_deletion(before: &str, next: Option<&str>) -> bool {
+    let Some((mut left, mut prev)) = split_last_plain_word(before) else {
+        return false;
+    };
+    if matches!(
+        prev.as_str(),
+        "automatically" | "probably" | "definitely" | "certainly" | "actually" | "really"
+            | "simply" | "usually" | "normally" | "eventually" | "finally" | "accidentally"
+            | "permanently" | "manually" | "immediately" | "quickly" | "possibly" | "likely"
+    ) {
+        if blocks_spoken_deletion(left) {
+            return true;
+        }
+        let Some(earlier) = split_last_plain_word(left) else {
+            return false;
+        };
+        (left, prev) = earlier;
+    }
+    // "I'll scratch that I'm going to walk" starts over; "the cat might scratch that chair" does not.
+    if prev.ends_with("'ll")
+        || matches!(prev.as_str(), "might" | "gonna" | "wanna" | "gotta" | "lemme")
+    {
+        return !next.is_some_and(|word| {
+            let pronoun = word.split('\'').next().unwrap_or_default();
+            matches!(pronoun, "i" | "we" | "you" | "he" | "she" | "it" | "they" | "let" | "the")
+                || is_imperative_starter_verb(word)
+        });
+    }
+    // "I didn't scratch that I did send it" restarts the sentence; "I didn't scratch that." is one.
+    if next.is_some_and(|word| word != "and") {
+        return false;
+    }
+    let earlier = split_last_plain_word(left).map(|(_, word)| word).unwrap_or_default();
+    match prev.as_str() {
+        "rather" => true,
+        // "Let me delete that" is prose, but "send it to me" can end right before a command.
+        "me" | "him" | "her" | "them" | "us" => matches!(
+            earlier.as_str(),
+            "let" | "help" | "helps" | "helped" | "make" | "made" | "have" | "had"
+                | "watch" | "watched" | "saw"
+        ),
+        "better" => {
+            earlier.ends_with("'d") || matches!(earlier.as_str(), "had" | "you" | "we" | "i" | "they")
+        }
+        word => word.ends_with("'d") || word.ends_with("n't"),
+    }
+}
+
+/// "from scratch that week", "a scratch that goes across", "scratch that itch": ordinary wording.
+fn scratch_is_ordinary_wording(before: &str, after: &str) -> bool {
+    let next = next_immediate_word(after);
+    let next = next.as_deref().unwrap_or_default();
+    if next == "itch" {
+        return true;
+    }
+    // "Scratch that part out" and "scratch that idea." name a thing; "scratch that part two is on
+    // Tuesday" starts over.
+    if matches!(next, "part" | "surface" | "spot" | "idea" | "off" | "out") {
+        let rest = &after.trim_start_matches([' ', '\t'])[next.len()..];
+        if !rest.starts_with([' ', '\t'])
+            || matches!(
+                next_immediate_word(rest).as_deref(),
+                Some("out" | "off" | "and" | "the" | "my" | "your" | "our" | "with" | "for" | "again")
+            )
+        {
+            return true;
+        }
+    }
+    let Some((left, prev)) = split_last_plain_word(before) else {
+        return false;
+    };
+    if prev == "from" {
+        return true;
+    }
+    // A mark on something: "a scratch that goes across", "a big scratch that runs along".
+    let describes_a_mark = matches!(
+        next,
+        "goes" | "went" | "runs" | "ran" | "won't" | "looks" | "looked" | "needs" | "covers"
+            | "came" | "happened" | "hurts" | "itches" | "bleeds" | "shows" | "keeps" | "stretches"
+            | "extends" | "appeared" | "doesn't" | "didn't" | "wasn't" | "isn't"
+    );
+    let article = |word: &str| matches!(word, "a" | "an" | "the" | "this" | "one" | "another");
+    if article(&prev) {
+        return describes_a_mark || matches!(next, "is" | "was" | "has" | "had");
+    }
+    describes_a_mark && split_last_plain_word(left).is_some_and(|(_, word)| article(&word))
+}
+
 fn try_apply_one_scratch_command(text: &str) -> Option<String> {
     for caps in SCRATCH_CMD.captures_iter(text) {
         let sep = caps.name("sep")?;
@@ -7277,12 +7439,40 @@ fn try_apply_one_scratch_command(text: &str) -> Option<String> {
             .as_str()
             .contains([',', '.', ';', '!', '?']);
 
+        if !has_comma_sep && !has_period_sep {
+            let before = &text[..cmd.start()];
+            let next = next_immediate_word(remainder)
+                .filter(|_| !after.as_str().contains(['.', '!', '?']));
+            if describes_a_deletion(before, next.as_deref()) {
+                continue;
+            }
+        }
+        if !is_delete
+            && scratch_is_ordinary_wording(&text[..cmd.start()], &text[cmd.end()..])
+        {
+            continue;
+        }
+
         // Extra guard for `delete that`: reject demonstrative objects like "delete that file",
         // questions like "Did Bob delete that?", and mid-clause prose like "clicks delete that, it breaks."
         if is_delete {
             // A pause in a negative request can sound like a full stop.
             // Preserve explicit “Scratch that” after a completed sentence.
             let before = text[..sep.start()].trim_end();
+            // "Go ahead and delete that" asks someone else to delete something.
+            if !has_comma_sep
+                && !has_period_sep
+                && split_last_plain_word(before).is_some_and(|(left, word)| match word.as_str() {
+                    "and" | "then" | "just" | "also" => true,
+                    // "Okay now delete that", but not "send it now delete that".
+                    "now" => split_last_plain_word(left).is_none_or(|(_, word)| {
+                        matches!(word.as_str(), "okay" | "ok" | "so" | "and" | "alright")
+                    }),
+                    _ => false,
+                })
+            {
+                continue;
+            }
             // The same question may be decoded with a missing or misplaced "?".
             // An ambiguous final "delete that" must not erase the question.
             if at_end {
@@ -7411,47 +7601,51 @@ pub(crate) fn apply_spoken_commands(raw: &str) -> (String, bool, bool, u32) {
     (current, changed, discarded, count)
 }
 
+// Numbers on two lines are two numbers, so no spoken amount or time may cross a line break.
+const SAME_LINE_SPACE: &str = r"[\s&&[^\r\n]]";
+
 static SPOKEN_CURRENCY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)\b(?P<num>(?:\d+(?:,\d{3})*|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|",
+    Regex::new(&concat!(
+        r"(?i)\b(?P<num>(?:\d+(?:,\d{3})*(?:\.\d{2}|\s+(?:hundred|thousand))?|",
+        r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|",
         r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
         r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:[\s-]+(?:and[\s-]+)?",
         r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|",
         r"fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|",
-        r"eighty|ninety|hundred|thousand)){0,5}))",
+        r"eighty|ninety|hundred|thousand)){0,11}))",
         r"\s+(?P<unit>dollars?|euros?)",
         r"(?:\s+(?:and\s+)?(?P<cents>\d{1,2}|(?:one|two|three|four|five|six|seven|eight|nine|ten|",
         r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
         r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(?:one|two|three|four|",
         r"five|six|seven|eight|nine))?)\s+cents?)?\b"
-    ))
+    ).replace(r"\s", SAME_LINE_SPACE))
     .unwrap()
 });
 
 static SPOKEN_CENTS_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    Regex::new(&concat!(
         r"(?i)\b(?P<cents>\d{1,2}|(?:one|two|three|four|five|six|seven|eight|nine|ten|",
         r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
         r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(?:one|two|three|four|",
         r"five|six|seven|eight|nine))?)\s+cents?\b"
-    ))
+    ).replace(r"\s", SAME_LINE_SPACE))
     .unwrap()
 });
 
 static SPOKEN_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    Regex::new(&concat!(
         r"(?i)\b(?P<hour>1[0-2]|0?[1-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)",
         r"(?:\s+(?P<min>(?:oh|o)[\s-]+(?:one|two|three|four|five|six|seven|eight|nine|[1-9])|",
         r"(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
         r"twenty|thirty|forty|fifty)(?:[\s-]+(?:one|two|three|four|five|six|seven|eight|nine))?|[0-5]\d))?",
         r"\s+(?P<meridiem>a\.m\.|p\.m\.|(?:am|pm)\b)"
-    ))
+    ).replace(r"\s", SAME_LINE_SPACE))
     .unwrap()
 });
 
 static SPOKEN_PERCENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)\b(?P<num>(?:\d+(?:\.\d+)?|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|",
+    Regex::new(&concat!(
+        r"(?i)\b(?P<num>(?:\d+(?:,\d{3})*(?:\.\d+)?|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|",
         r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
         r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)(?:[\s-]+(?:and[\s-]+)?",
         r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|",
@@ -7459,7 +7653,7 @@ static SPOKEN_PERCENT_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"eighty|ninety|hundred)){0,4}))",
         r"(?:\s+point\s+(?P<frac>\d+|(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)(?:\s+(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)){0,3}))?",
         r"\s+(?:percent|per\s+cent)\b"
-    ))
+    ).replace(r"\s", SAME_LINE_SPACE))
     .unwrap()
 });
 
@@ -7497,6 +7691,13 @@ fn parse_spoken_unit_word(w: &str) -> Option<u64> {
     }
 }
 
+fn is_spoken_number_word(word: &str) -> bool {
+    parse_spoken_unit_word(word).is_some_and(|_| !matches!(word, "o" | "oh"))
+        || matches!(word, "hundred" | "thousand" | "million" | "billion" | "trillion")
+}
+
+/// Reads one well-formed number ("two thousand five hundred", "a hundred and twenty" without the
+/// article). Loose sequences such as "one fifty" or "twenty and thirty" are ambiguous: `None`.
 fn parse_spoken_integer(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -7506,36 +7707,124 @@ fn parse_spoken_integer(raw: &str) -> Option<u64> {
     if digits_only.bytes().all(|b| b.is_ascii_digit()) {
         return digits_only.parse::<u64>().ok();
     }
-    let mut total: u64 = 0;
-    let mut current: u64 = 0;
-    let mut saw_any = false;
-    for part in trimmed.split(|c: char| c.is_whitespace() || c == '-') {
-        let lower = part.to_ascii_lowercase();
-        if lower.is_empty() || lower == "and" {
-            continue;
+    let words: Vec<String> = trimmed
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let result = match words.iter().position(|word| word == "thousand") {
+        Some(at) => {
+            let thousands = if at == 0 { 1 } else { parse_spoken_below_thousand(&words[..at])? };
+            let rest = match &words[at + 1..] {
+                [] => 0,
+                [and, rest @ ..] if and == "and" => parse_spoken_below_thousand(rest)?,
+                rest => parse_spoken_below_thousand(rest)?,
+            };
+            thousands.checked_mul(1000)?.checked_add(rest)?
         }
-        saw_any = true;
-        if lower == "hundred" {
-            if current == 0 {
-                current = 1;
-            }
-            current = current.checked_mul(100)?;
-        } else if lower == "thousand" {
-            if current == 0 {
-                current = 1;
-            }
-            total = total.checked_add(current.checked_mul(1000)?)?;
-            current = 0;
-        } else {
-            let v = parse_spoken_unit_word(&lower)?;
-            current = current.checked_add(v)?;
-        }
-    }
-    if !saw_any {
-        return None;
-    }
-    let result = total.checked_add(current)?;
+        None => parse_spoken_below_thousand(&words)?,
+    };
     (result <= 999_999).then_some(result)
+}
+
+/// "seven", "forty two", "three hundred and five", and "twenty five hundred".
+fn parse_spoken_below_thousand(words: &[String]) -> Option<u64> {
+    let below_hundred = |words: &[String]| -> Option<u64> {
+        match words {
+            [digits] if digits.bytes().all(|b| b.is_ascii_digit()) => digits.parse().ok(),
+            [one] => parse_spoken_unit_word(one),
+            [tens, unit] => {
+                let (tens, unit) = (parse_spoken_unit_word(tens)?, parse_spoken_unit_word(unit)?);
+                (tens >= 20 && (1..=9).contains(&unit)).then_some(tens + unit)
+            }
+            _ => None,
+        }
+    };
+    let Some(at) = words.iter().position(|word| word == "hundred") else {
+        return below_hundred(words);
+    };
+    let hundreds = if at == 0 { 1 } else { below_hundred(&words[..at])? };
+    let rest = match &words[at + 1..] {
+        [] => 0,
+        [and, rest @ ..] if and == "and" => below_hundred(rest)?,
+        rest => below_hundred(rest)?,
+    };
+    hundreds.checked_mul(100)?.checked_add(rest)
+}
+
+/// True when the text just before `start` belongs to the same number, so converting only the
+/// matched tail would change the value ("12.50", "two point five", "five million two hundred").
+fn continues_a_number(text: &str, start: usize) -> bool {
+    let before = &text[..start];
+    let mut chars = before.chars().rev();
+    match chars.next() {
+        Some('$' | '€' | '£') => return true,
+        Some('.' | ',' | ':' | '/') if chars.next().is_some_and(|c| c.is_ascii_digit()) => {
+            return true;
+        }
+        _ => {}
+    }
+    let has_digits = text[start..].starts_with(|c: char| c.is_ascii_digit());
+    split_last_plain_word(before).is_some_and(|(left, word)| {
+        if word == "point" {
+            return ends_before_a_decimal_point(left);
+        }
+        // "two 50 dollar gift cards" is a count and a price, "five million 200 thousand" is not.
+        if has_digits {
+            matches!(word.as_str(), "hundred" | "thousand" | "million" | "billion" | "trillion")
+        } else {
+            is_spoken_number_word(&word)
+        }
+    })
+}
+
+/// "two point ..." and "was point ..." are decimals. "At one point" and "my main point" are not.
+fn ends_before_a_decimal_point(left: &str) -> bool {
+    let Some((earlier, word)) = split_last_plain_word(left) else {
+        return true;
+    };
+    if word == "one" {
+        return !split_last_plain_word(earlier).is_some_and(|(_, word)| word == "at");
+    }
+    is_spoken_number_word(&word)
+        || word.bytes().all(|b| b.is_ascii_digit())
+        || matches!(
+            word.as_str(),
+            "oh" | "a" | "is" | "was" | "by" | "at" | "of" | "to" | "only" | "just" | "about"
+                | "around" | "than" | "and"
+        )
+}
+
+/// "ten to fifteen thousand dollars", "five or ten dollars", "5-10 dollars".
+fn ends_a_spoken_range(text: &str, start: usize) -> bool {
+    let is_number = |word: &str| {
+        is_spoken_number_word(word) || word.starts_with(|c: char| c.is_ascii_digit())
+    };
+    let before = &text[..start];
+    if let Some(left) = before.strip_suffix(['-', '–']) {
+        return left.ends_with(char::is_alphanumeric);
+    }
+    split_last_plain_word(before).is_some_and(|(left, link)| {
+        // "$5 or ten dollars" already names the first amount in full.
+        matches!(link.as_str(), "to" | "or" | "and" | "through")
+            && split_last_plain_word(left).is_some_and(|(earlier, word)| {
+                is_number(&word) && !earlier.ends_with(['$', '€', '£'])
+            })
+    })
+}
+
+/// "few hundred", "couple thousand", "half a thousand": a bare magnitude with an unspoken count.
+fn has_vague_count(before: &str) -> bool {
+    let vague = |word: &str| {
+        matches!(
+            word,
+            "few" | "several" | "couple" | "of" | "many" | "some" | "half" | "quarter" | "dozen"
+        ) || word.ends_with(|c: char| c.is_ascii_digit())
+    };
+    split_last_plain_word(before).is_some_and(|(left, word)| {
+        vague(&word)
+            || (word == "a" && split_last_plain_word(left).is_some_and(|(_, word)| vague(&word)))
+    })
 }
 
 fn parse_spoken_minute(raw: &str) -> Option<u32> {
@@ -7688,11 +7977,39 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
     // 1. Spoken currency ("twenty five dollars", "twelve dollars and fifty cents", "fifty euros").
     for caps in SPOKEN_CURRENCY_RE.captures_iter(text) {
         let Some(full) = caps.get(0) else { continue };
-        let (s, e) = (full.start(), full.end());
+        let (mut s, e) = (full.start(), full.end());
         if is_protected_span(text, &protected, s, e) || overlaps_existing(&replacements, s, e) {
             continue;
         }
-        let Some(amount) = caps.name("num").and_then(|m| parse_spoken_integer(m.as_str())) else {
+        let mut num = caps.name("num").map_or("", |m| m.as_str());
+        let plural = caps.name("unit").is_some_and(|m| m.as_str().to_ascii_lowercase().ends_with('s'));
+        // "two hundred 50 dollar tickets" is a count of $50 tickets.
+        let counted_price = !plural
+            && num.starts_with(|c: char| c.is_ascii_digit())
+            && split_last_plain_word(&text[..s])
+                .is_some_and(|(_, word)| matches!(word.as_str(), "hundred" | "thousand"));
+        if (continues_a_number(text, s) && !counted_price)
+            || ends_a_spoken_range(text, s)
+            || text[e..].starts_with(['\'', '’'])
+        {
+            continue;
+        }
+        // "5 hundred dollar bills" counts $100 bills; "a 5 thousand dollar laptop" is one price.
+        if let Some((_, magnitude)) = num.rsplit_once(char::is_whitespace).filter(|(count, _)| {
+            !plural && count.starts_with(|c: char| c.is_ascii_digit())
+        }) {
+            let one_item = split_last_plain_word(&text[..s]).is_some_and(|(_, word)| {
+                matches!(word.as_str(), "a" | "an" | "another")
+                    || (matches!(word.as_str(), "the" | "this" | "that" | "my")
+                        && !next_immediate_word(&text[e..]).is_some_and(|item| item.ends_with('s')))
+            });
+            if !one_item {
+                s += num.len() - magnitude.len();
+                num = magnitude;
+            }
+        }
+        let (whole, decimals) = num.split_once('.').map_or((num, None), |(w, d)| (w, Some(d)));
+        let Some(amount) = parse_spoken_integer(whole) else {
             continue;
         };
         let unit = caps
@@ -7700,14 +8017,36 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
             .map_or("", |m| m.as_str())
             .to_ascii_lowercase();
         let sym = if unit.starts_with("euro") { "€" } else { "$" };
-        let cents = caps
-            .name("cents")
-            .and_then(|m| parse_spoken_integer(m.as_str()));
-        if let Some(c) = cents {
-            if c >= 100 {
+        let starts_with_magnitude = num
+            .split(|c: char| c.is_whitespace() || c == '-')
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("hundred") || w.eq_ignore_ascii_case("thousand"));
+        if starts_with_magnitude {
+            // "some hundred dollars" is vague, "some hundred dollar bills" are $100 bills.
+            if plural && has_vague_count(&text[..s]) {
                 continue;
             }
+            // "a hundred dollars" is "$100", but "a hundred dollar bill" is "a $100 bill".
+            if plural {
+                // The "A" in "Plan A hundred dollars" is a name.
+                if let Some((left, _)) = split_last_plain_word(&text[..s]).filter(|(left, word)| {
+                    word == "a"
+                        && (text[left.len()..].starts_with('a') || prev_word_in_clause(left).is_none())
+                }) {
+                    s = left.len();
+                }
+            }
+        }
+        if let Some(cents) = caps.name("cents") {
+            // An unreadable cents part must not be dropped from the amount.
+            let Some(c) = parse_spoken_integer(cents.as_str())
+                .filter(|&c| c < 100 && decimals.is_none())
+            else {
+                continue;
+            };
             replacements.push((s, e, format!("{sym}{}.{c:02}", format_grouped_u64(amount))));
+        } else if let Some(decimals) = decimals {
+            replacements.push((s, e, format!("{sym}{}.{decimals}", format_grouped_u64(amount))));
         } else {
             replacements.push((s, e, format!("{sym}{}", format_grouped_u64(amount))));
         }
@@ -7726,7 +8065,18 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
         else {
             continue;
         };
-        if !(1..=99).contains(&c) {
+        // "my two cents" is an opinion and "50 Cent" is a name.
+        let owned = split_last_plain_word(&text[..s]).is_some_and(|(_, word)| {
+            matches!(word.as_str(), "my" | "your" | "his" | "her" | "our" | "their")
+                || word.ends_with("'s")
+        });
+        if !(1..=99).contains(&c)
+            || continues_a_number(text, s)
+            || ends_a_spoken_range(text, s)
+            || (c == 2 && owned)
+            || full.as_str().ends_with("Cent")
+            || text[e..].starts_with(['\'', '’'])
+        {
             continue;
         }
         replacements.push((s, e, format!("$0.{c:02}")));
@@ -7742,14 +8092,40 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
         if is_protected_span(text, &protected, s, e) || overlaps_existing(&replacements, s, e) {
             continue;
         }
-        let Some(hour) = caps
-            .name("hour")
-            .and_then(|m| parse_spoken_integer(m.as_str()))
+        let hour_raw = caps.name("hour").map_or("", |m| m.as_str());
+        let Some(hour) = parse_spoken_integer(hour_raw)
             .filter(|&h| (1..=12).contains(&h))
         else {
             continue;
         };
         let meridiem_raw = caps.name("meridiem").map_or("", |m| m.as_str());
+        let prev = split_last_plain_word(&text[..s]).map(|(_, word)| word);
+        let prev = prev.as_deref().unwrap_or_default();
+        // The "10 pm" in "1:10 pm" is a minute, so only the letters change.
+        if text[..s].strip_suffix(':').is_some_and(|hour| hour.ends_with(|c: char| c.is_ascii_digit()))
+            && hour_raw.len() == 2
+            && hour_raw.bytes().all(|b| b.is_ascii_digit())
+            && caps.name("min").is_none()
+            && matches!(meridiem_raw, "am" | "pm")
+        {
+            replacements.push((s, e, format!("{hour_raw} {}", meridiem_raw.to_uppercase())));
+            continue;
+        }
+        // "twenty three pm" is not "twenty 3 PM".
+        if text[..s].ends_with([':', '.'])
+            || matches!(prev, "twenty" | "thirty" | "forty" | "fifty" | "sixty" | "seventy" | "eighty" | "ninety")
+        {
+            continue;
+        }
+        // "Which one am I supposed to use?" is a question, not one o'clock.
+        if meridiem_raw.eq_ignore_ascii_case("am")
+            && hour_raw.eq_ignore_ascii_case("one")
+            && caps.name("min").is_none()
+            && next_immediate_word(&text[e..]).as_deref() == Some("i")
+            && matches!(prev, "which" | "no" | "the" | "only" | "that" | "this")
+        {
+            continue;
+        }
         let meridiem = if meridiem_raw.to_ascii_lowercase().starts_with('a') {
             "AM"
         } else {
@@ -7784,7 +8160,36 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
         let Some(num_str) = caps.name("num").map(|m| m.as_str()) else {
             continue;
         };
-        let formatted = if num_str.contains('.') {
+        // "At one point 50 percent" is half, not 1.50%.
+        if let Some(frac) = caps.name("frac").filter(|frac| {
+            frac.as_str().len() >= 2
+                && frac.as_str().bytes().all(|b| b.is_ascii_digit())
+                && num_str.eq_ignore_ascii_case("one")
+                // "The rate is at one point 75 percent" is a rate, so "at" must open the clause.
+                && split_last_plain_word(&text[..s]).is_some_and(|(left, word)| {
+                    word == "at"
+                        && split_last_plain_word(left).is_none_or(|(_, word)| {
+                            matches!(word.as_str(), "and" | "but" | "so" | "because" | "that" | "then")
+                        })
+                })
+        }) {
+            replacements.push((frac.start(), e, format!("{}%", frac.as_str())));
+            continue;
+        }
+        let has_digits = num_str.starts_with(|c: char| c.is_ascii_digit());
+        let starts_with_hundred = num_str
+            .get(..7)
+            .is_some_and(|word| word.eq_ignore_ascii_case("hundred"));
+        // "a hundred percent" reads correctly in words both before a noun and on its own.
+        let counted = split_last_plain_word(&text[..s])
+            .is_some_and(|(_, word)| word == "a" || has_vague_count(&text[..s]));
+        if continues_a_number(text, s)
+            || (!has_digits && ends_a_spoken_range(text, s))
+            || (starts_with_hundred && counted)
+        {
+            continue;
+        }
+        let formatted = if has_digits && caps.name("frac").is_none() {
             format!("{num_str}%")
         } else {
             let Some(whole) = parse_spoken_integer(num_str) else {
@@ -9466,6 +9871,244 @@ mod tests {
         );
         assert!(prep.locally_edited);
         assert!(prep.fixes.corrections >= 1);
+    }
+
+    #[test]
+    fn spoken_numbers_never_change_the_value_that_was_said() {
+        // Ambiguous or ranged amounts stay exactly as spoken instead of being summed.
+        for untouched in [
+            "It is between twenty and thirty dollars.",
+            "Growth was between twenty and thirty percent.",
+            "Budget between one hundred and two hundred dollars.",
+            "It costs ten to fifteen thousand dollars.",
+            "It costs five or ten dollars.",
+            "It costs 5-10 dollars.",
+            "It was one fifty dollars.",
+            "It was nineteen ninety nine dollars.",
+            "It was one two three dollars.",
+            "Rates rose twenty twenty five percent.",
+            "Maybe five ten percent.",
+            "It cost two point five dollars.",
+            "Only point five percent changed.",
+            "It rose two point twenty five percent.",
+            "It is 99.5 cents each.",
+            "Pay 12,50 euros.",
+            "It costs a few hundred dollars.",
+            "It costs several thousand dollars.",
+            "It costs a couple hundred dollars.",
+            "It costs half a thousand dollars.",
+            "It costs 3.5 thousand dollars.",
+            "It costs two point five thousand dollars.",
+            "It costs five million two hundred thousand dollars.",
+            "It is one hundred fifty cents.",
+            "It costs $5 dollars.",
+            "Five dollars and ten five cents.",
+            "I am a hundred percent sure.",
+            "That is my two cents.",
+            "Play some Fifty Cent.",
+            "Play some 50 Cent.",
+            "Get fifty dollars' worth of parts.",
+            "Meet at three ten five pm.",
+            "Meet at twenty three pm.",
+            "Meet at 10:05 AM.",
+            "Which one am I supposed to use?",
+            "No one am I aware of.",
+            "The one am I missing?",
+        ] {
+            let (out, changed) = normalize_spoken_numbers_and_currency(untouched);
+            assert_eq!(out, untouched);
+            assert!(!changed, "{untouched}");
+        }
+
+        for (raw, expected) in [
+            ("It costs 12.50 dollars.", "It costs $12.50."),
+            ("It costs 1500.75 dollars.", "It costs $1,500.75."),
+            ("It costs a hundred dollars.", "It costs $100."),
+            ("It costs a hundred and twenty dollars.", "It costs $120."),
+            ("It costs a hundred thousand dollars.", "It costs $100,000."),
+            ("I found a hundred dollar bill.", "I found a $100 bill."),
+            ("Add another hundred dollars.", "Add another $100."),
+            ("A hundred dollars is fine. A thousand dollars is not.", "$100 is fine. $1,000 is not."),
+            ("Plan A hundred dollars a month.", "Plan A $100 a month."),
+            ("It costs 5 thousand dollars.", "It costs $5,000."),
+            ("It costs 200 thousand dollars.", "It costs $200,000."),
+            (
+                "It costs one hundred twenty three thousand four hundred fifty six dollars.",
+                "It costs $123,456.",
+            ),
+            ("It costs twenty five hundred dollars.", "It costs $2,500."),
+            ("Between twenty dollars and thirty dollars.", "Between $20 and $30."),
+            ("Get that one, twenty dollars.", "Get that one, $20."),
+            ("At this point fifty dollars is fine.", "At this point $50 is fine."),
+            ("In 2026 fifty dollars was a lot.", "In 2026 $50 was a lot."),
+            ("Growth was 5-10 percent and 1,500 percent.", "Growth was 5-10% and 1,500%."),
+            ("Between 5 and 10 percent.", "Between 5 and 10%."),
+            ("It rose one hundred and ten percent.", "It rose 110%."),
+            ("At one am I woke up.", "At 1 AM I woke up."),
+            ("The call is one am tomorrow.", "The call is 1 AM tomorrow."),
+            ("Meet at twelve thirty five pm.", "Meet at 12:35 PM."),
+            ("Meet at 1:05 pm.", "Meet at 1:05 PM."),
+            // A count in front of a price is not part of the price.
+            ("I have 5 hundred dollar bills.", "I have 5 $100 bills."),
+            ("I need 3 thousand dollar laptops.", "I need 3 $1,000 laptops."),
+            ("I bought a 3 thousand dollar laptop.", "I bought a $3,000 laptop."),
+            ("Return the 3 thousand dollar laptop.", "Return the $3,000 laptop."),
+            ("Hand me the 3 hundred dollar bills.", "Hand me the 3 $100 bills."),
+            ("We sold two hundred 50 dollar tickets.", "We sold two hundred $50 tickets."),
+            ("I found some hundred dollar bills.", "I found some $100 bills."),
+            ("I need two 50 dollar gift cards.", "I need two $50 gift cards."),
+            ("Send me two 10 percent coupons.", "Send me two 10% coupons."),
+            ("Phase one 50 percent done.", "Phase one 50% done."),
+            ("Take $5 or ten dollars.", "Take $5 or $10."),
+            // "At one point" is a moment, not the start of a decimal.
+            ("At one point 500 dollars was a lot.", "At one point $500 was a lot."),
+            ("At one point fifty percent left.", "At one point 50% left."),
+            ("At one point 50 percent left.", "At one point 50% left."),
+            ("My main point fifty dollars is a lot.", "My main point $50 is a lot."),
+            ("The rate is at one point five percent.", "The rate is at 1.5%."),
+            ("The rate is at one point 75 percent now.", "The rate is at 1.75% now."),
+            ("It grew, but at one point 50 percent left.", "It grew, but at one point 50% left."),
+            ("Take the six am flight and the 6 pm flight.", "Take the 6 AM flight and the 6 PM flight."),
+            ("The 8 am, 9 am, and 10 am slots.", "The 8 AM, 9 AM, and 10 AM slots."),
+            ("Take the one am bus.", "Take the 1 AM bus."),
+            ("It was five am I think.", "It was 5 AM I think."),
+            // Numbers on two lines are two numbers.
+            ("Quantity twenty\nfive dollars each.", "Quantity twenty\n$5 each."),
+            ("Room five\nten am start.", "Room five\n10 AM start."),
+        ] {
+            let (out, changed) = normalize_spoken_numbers_and_currency(raw);
+            assert_eq!(out, expected);
+            assert!(changed, "{raw}");
+        }
+    }
+
+    #[test]
+    fn cleanup_keeps_its_result_when_it_formats_a_counted_price_or_time() {
+        for (raw, cleaned) in [
+            ("um I need two 50 dollar gift cards for the team", "I need two $50 gift cards for the team."),
+            ("um I missed the six am flight today", "I missed the 6 AM flight today."),
+            ("um at one point 500 dollars was a lot", "At one point, $500 was a lot."),
+        ] {
+            let prep = prepare_dictation_for_delivery(raw, "", &[], true);
+            for style in [crate::storage::Style::Clean, crate::storage::Style::Tighten] {
+                assert!(prep.is_safe_output_for_style(cleaned, style, &[]), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn everyday_scratch_and_delete_wording_is_never_erased() {
+        for prose in [
+            "I'll delete that.",
+            "I’ll delete that.",
+            "Okay, that file is old. I'll delete that.",
+            "Let me delete that.",
+            "Go ahead and delete that.",
+            "Find the old config and delete that.",
+            "I'm gonna delete that.",
+            "We'd better delete that.",
+            "I'd rather delete that.",
+            "Then just delete that.",
+            "You might delete that.",
+            "Okay now delete that.",
+            "Let me scratch that.",
+            "It helped me scratch that itch.",
+            "I built an app from scratch that tracks orders.",
+            "We wrote the engine from scratch that week.",
+            "There is a scratch that goes across the door.",
+            "Just scratch that part out.",
+            "Dogs often scratch that spot.",
+            "Okay, scratch that idea. Let's go with blue.",
+            "Please cross it out and scratch that off the list.",
+            "The app will automatically delete that.",
+            "There is a big scratch that runs along the door.",
+            "The cat might scratch that chair.",
+        ] {
+            let prep = prepare_dictation(prose, "");
+            assert!(!prep.discarded, "{prose}");
+            assert_eq!(prep.corrected, prose);
+        }
+
+        // Real corrections keep working, with or without punctuation around them.
+        for (raw, expected) in [
+            ("Send it to Bob scratch that send it to Alice.", "Send it to Alice."),
+            ("Send it to me scratch that send it to Bob.", "Send it to Bob."),
+            ("Let's meet Tuesday scratch that Wednesday works better.", "Wednesday works better."),
+            ("Put it on the scratch that put it in the box.", "Put it in the box."),
+            ("Make it better scratch that make it faster.", "Make it faster."),
+            ("Send the report on Friday. Scratch that, send it Monday.", "Send it Monday."),
+            ("I went to the store. Delete that. I went to the bank.", "I went to the bank."),
+            // A cut-off sentence is the usual reason to say it.
+            ("I'll, scratch that, we'll send it tomorrow.", "We'll send it tomorrow."),
+            ("The report isn't, scratch that, the report is ready.", "The report is ready."),
+            ("Tell her I'd, delete that, tell her I will come.", "Tell her I will come."),
+            ("I might, scratch that, I will be there.", "I will be there."),
+            ("I didn't scratch that I did send it.", "I did send it."),
+            ("Ask Bob to help me scratch that ask Alice to help me.", "Ask Alice to help me."),
+            ("Open the scratch that close the window.", "Close the window."),
+            ("Send the draft to Emily scratch that send the draft to Oscar.", "Send the draft to Oscar."),
+            ("Change it to weekly scratch that change it to daily.", "Change it to daily."),
+            ("I'll scratch that I'm going to walk.", "I'm going to walk."),
+            ("I want a scratch that I want two coffees.", "I want two coffees."),
+            ("Meet on Monday scratch that part two is on Tuesday.", "Part two is on Tuesday."),
+            ("We are open Monday scratch that out of office Monday.", "Out of office Monday."),
+        ] {
+            assert_eq!(prepare_dictation(raw, "").corrected, expected, "{raw}");
+        }
+        for raw in [
+            "Hello world. Scratch that.", "Send at 4 PM, delete that", "my email scratch that",
+            "Send it now delete that", "Please reply delete that", "Send it to Kelly delete that",
+        ] {
+            assert!(prepare_dictation(raw, "").discarded, "{raw}");
+        }
+        // Live pieces share this check, so ordinary endings must still get their full stop.
+        for ending in ["No, she didn't", "Send it over and help me", "I know I should have, but I'd"] {
+            assert!(!blocks_spoken_deletion(ending), "{ending}");
+        }
+    }
+
+    #[test]
+    fn new_line_as_a_product_or_text_noun_is_not_a_command() {
+        for prose in [
+            "They launched a whole new line of shoes.",
+            "They launched a whole new line yesterday.",
+            "We saw their new line yesterday.",
+            "It is a brand new line leader.",
+            "The company's new line looks great.",
+            "This is an exciting new line today.",
+            "Add two new line items to the invoice.",
+            "Strip any new line characters.",
+        ] {
+            assert_eq!(prepare_dictation(prose, "").corrected, prose);
+        }
+        for (raw, expected) in [
+            ("Hello team new line see you Monday.", "Hello team
+see you Monday."),
+            ("First item new line second item.", "First item
+second item."),
+            ("Chapter two new line it was dark.", "Chapter two
+it was dark."),
+            (
+                "Groceries new line item one new line item two.",
+                "Groceries
+item one
+item two.",
+            ),
+            ("I'll be at the doctor's, new line, call me later.", "I'll be at the doctor's\ncall me later."),
+            ("Meet me at Bob's new line bring cash.", "Meet me at Bob's\nbring cash."),
+            ("What are you waiting for, new line, let me know.", "What are you waiting for\nlet me know."),
+            ("That sounds exciting new line let me know.", "That sounds exciting\nlet me know."),
+            ("I agree completely new line see you Monday.", "I agree completely\nsee you Monday."),
+            ("The report is Monday's new line the slides are Friday's.", "The report is Monday's\nthe slides are Friday's."),
+            ("I love my mom's new line she cooks well.", "I love my mom's\nshe cooks well."),
+            ("We leave on the first new line see you then.", "We leave on the first\nsee you then."),
+            ("That is what I asked for new line thanks.", "That is what I asked for\nthanks."),
+            ("The bike is theirs, new line, the car is its, new line, done.", "The bike is theirs\nthe car is its\ndone."),
+            ("I think it's new line see you Monday.", "I think it's
+see you Monday."),
+        ] {
+            assert_eq!(prepare_dictation(raw, "").corrected, expected, "{raw}");
+        }
     }
 
     #[test]
