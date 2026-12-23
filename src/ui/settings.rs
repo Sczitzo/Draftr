@@ -134,7 +134,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::General,
         title: "Screen Assistant · Capture, AI & Voice",
         location: "General > Screen Assistant",
-        keywords: "screen assistant ask screen privacy screenshot lantern hide reply after seconds timer capture scope vision gemini live zonos elevenlabs windows voice tts speak voice speed tone audio active window monitor",
+        keywords: "screen assistant ask screen privacy screenshot lantern hide reply after close floating bar seconds timer capture scope vision gemini live zonos elevenlabs windows voice tts speak voice speed tone audio active window monitor",
         dictation_only_ok: false,
         target: SettingsSearchTarget::ScreenAssistant,
         target_key: "screen_assistant.tts",
@@ -3796,28 +3796,6 @@ fn render_general_screen_assistant_card(
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
 
-        let delay_row = ui.scope(|ui| {
-            setting_row(
-                ui,
-                p,
-                "Hide reply after",
-                Some("The Lantern closes after speech ends. Text-only replies start the timer immediately."),
-                |ui| {
-                    let mut seconds = view.settings.assistant_lantern_seconds.clamp(1, 5);
-                    let options = [(1, "1 second"), (2, "2 seconds"), (3, "3 seconds"),
-                        (4, "4 seconds"), (5, "5 seconds")];
-                    let label = options[usize::from(seconds - 1)].1;
-                    if widgets::styled_combo(ui, "assistant_lantern_seconds", &mut seconds, label, 140.0, &options) {
-                        actions.push(UiAction::SetAssistantLanternSeconds(seconds));
-                    }
-                },
-            );
-        });
-        view.tour_registry.track("settings.reply_delay", &delay_row.response);
-        ui.add_space(8.0);
-        widgets::hline_soft(ui, p);
-        ui.add_space(8.0);
-
         let is_live = view.settings.assistant_provider == PromptProvider::Gemini
             && view.settings.assistant_live_mode;
         let engine_opts: [((PromptProvider, bool), &str); 5] = [
@@ -4281,6 +4259,29 @@ fn render_general_screen_assistant_card(
             }
         }
 
+        ui.add_space(8.0);
+        widgets::hline_soft(ui, p);
+        ui.add_space(8.0);
+
+        let delay_row = ui.scope(|ui| {
+            setting_status_row(
+                ui,
+                p,
+                "Close floating bar after",
+                "The answer stays in Draftr until you dismiss it.",
+                Some("The Lantern closes after speech ends. Text-only replies start the timer immediately."),
+                |ui| {
+                    let mut seconds = view.settings.assistant_lantern_seconds.clamp(1, 5);
+                    let options = [(1, "1 second"), (2, "2 seconds"), (3, "3 seconds"),
+                        (4, "4 seconds"), (5, "5 seconds")];
+                    let label = options[usize::from(seconds - 1)].1;
+                    if widgets::styled_combo(ui, "assistant_lantern_seconds", &mut seconds, label, 140.0, &options) {
+                        actions.push(UiAction::SetAssistantLanternSeconds(seconds));
+                    }
+                },
+            );
+        });
+        view.tour_registry.track("settings.reply_delay", &delay_row.response);
         ui.add_space(8.0);
         widgets::hline_soft(ui, p);
         ui.add_space(8.0);
@@ -10573,7 +10574,16 @@ mod tests {
             for item in &rendered.shapes {
                 collect(&item.shape, &mut labels);
             }
-            assert!(labels.iter().any(|s| s == "Hide reply after"), "{theme:?}");
+            let row = |label: &str| labels.iter().position(|s| s == label);
+            let timer = row("Close floating bar after").expect("timer row");
+            assert!(row("Assistant engine").is_some_and(|engine| engine < timer), "{theme:?} {labels:?}");
+            // The first screen of the small window must say which AI service gets the picture.
+            let engine_bottom = rendered.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Assistant engine" => Some(t.pos.y + t.galley.size().y),
+                _ => None,
+            });
+            assert!(engine_bottom.is_some_and(|y| y < 600.0), "{theme:?} {engine_bottom:?}");
+            assert!(labels.iter().any(|s| s.contains("The answer stays in Draftr until you dismiss it.")), "{theme:?}");
             assert!(labels.iter().any(|s| s == "2 seconds"), "{theme:?}");
         }
         // Summary card shows Screen Assistant & Configure when collapsed; drill-down shows full controls.
@@ -10624,7 +10634,7 @@ mod tests {
             }
             let joined = texts.join("\n");
             assert!(joined.contains("Screen Assistant"), "w={w} h={h} got:\n{joined}");
-            assert!(joined.contains("Hide reply after"), "w={w} h={h} got:\n{joined}");
+            assert!(joined.contains("Close floating bar after"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Capture scope"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("Assistant engine"), "w={w} h={h} got:\n{joined}");
             assert!(joined.contains("ELEVENLABS_API_KEY ready"), "w={w} h={h} got:\n{joined}");

@@ -784,8 +784,8 @@ const RELEASE_1_20_0_TOUR_STEPS: &[TourStep] = &[
         target_id: "settings.reply_delay",
         page: Page::Settings,
         settings_section: Some(SettingsSection::General),
-        title: "Choose how long the reply stays",
-        body: "Pick 1–5 seconds. The countdown starts after speech ends, or as soon as a text-only reply arrives. The gear on a reply brings you back here.",
+        title: "Choose when the floating bar closes",
+        body: "Pick 1–5 seconds. The countdown starts after speech ends, or as soon as a text-only reply arrives. The answer stays in Draftr until you dismiss it. The gear on a reply brings you back here.",
         sample_action: None,
     },
 ];

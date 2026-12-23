@@ -26705,7 +26705,7 @@ mod close_policy_tests {
                         "settings.dictation_keys" => "Dictate & Quick Actions",
                         "settings.lantern_dodge" => "Classic dodge",
                         "settings.floating_card" => "Floating card",
-                        "settings.reply_delay" => "Hide reply after",
+                        "settings.reply_delay" => "Close floating bar after",
                         "settings.mcp_test" => "Test MCP Handshake",
                         "settings.calls" => "Call Auto-Detect",
                         "settings.updates" => "Check for updates",
