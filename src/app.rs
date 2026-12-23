@@ -15591,6 +15591,7 @@ impl DraftrApp {
         }
 
         self.settings_ui.mcp_access_warning = self.mcp_access_warning();
+        let meeting_uses_speech = self.meeting_ui.active || self.core.meeting_transcribing();
         let view = UiView {
             page: self.page,
             settings: &self.settings,
@@ -15615,7 +15616,8 @@ impl DraftrApp {
             clipboard_recovery: !self.preview() && winput::clipboard_recovery_pending(),
             assistant_reply: self.assistant_reply.as_ref(),
             assistant_speaking: self.core.tts_speaking(),
-            meeting_active: self.meeting_ui.active || self.meeting_ui.summarizing,
+            meeting_active: meeting_uses_speech,
+            meeting_summarizing: self.meeting_ui.summarizing && !meeting_uses_speech,
             file_import: &self.file_import,
             toast: toast_owned.as_deref(),
             time_secs,
@@ -20303,6 +20305,46 @@ mod close_policy_tests {
         assert!(!ui.summarizing);
         assert!(!core.meeting_active());
         assert_eq!(ui.status_text, "Summarization canceled.");
+    }
+
+    #[test]
+    fn the_home_page_lets_the_user_speak_while_a_meeting_is_summarized() {
+        use eframe::egui;
+        fn texts(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push_str(&format!("{}\n", t.galley.text())),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let path = test_profile("home-during-summary");
+        let mut app = make_test_app_on_page(&path, super::Page::Dictate);
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        for (summarizing, offered) in [(false, false), (true, true)] {
+            {
+                let mut m = app.core.meeting.lock().unwrap();
+                m.transcribing = true;
+                m.summarizing = summarizing;
+            }
+            app.sync_meetings_ui();
+            let mut drawn = String::new();
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+                    ..Default::default()
+                };
+                let p = app.settings.theme.palette();
+                let out = ctx.run(input, |ctx| {
+                    app.render_central(ctx, &p, 1100.0, egui::Margin::same(12), &mut Vec::new());
+                });
+                drawn.clear();
+                out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
+            }
+            assert!(drawn.contains("Quiet Mode"), "the Home page was not drawn: {drawn}");
+            assert_eq!(drawn.contains("Ask screen"), offered, "summarizing: {summarizing}\n{drawn}");
+        }
+        remove_test_profile(&path);
     }
 
     #[test]

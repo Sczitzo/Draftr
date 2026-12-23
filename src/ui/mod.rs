@@ -1108,7 +1108,10 @@ pub struct UiView<'a> {
     pub clipboard_recovery: bool,
     pub assistant_reply: Option<&'a crate::engine::AssistantReply>,
     pub assistant_speaking: bool,
+    /// A meeting is being recorded or transcribed, so nothing else can use the speech model.
     pub meeting_active: bool,
+    /// Only the summary of the last meeting is still running. Dictation works.
+    pub meeting_summarizing: bool,
     pub file_import: &'a crate::engine::FileImportSnapshot,
     pub toast: Option<&'a str>,
     pub time_secs: f64,
@@ -1269,6 +1272,7 @@ pub(crate) fn make_test_view<'a>(page: Page, settings: &'a Settings) -> UiView<'
         assistant_reply: None,
         assistant_speaking: false,
         meeting_active: false,
+        meeting_summarizing: false,
         file_import: &d.file_import,
         toast: None,
         time_secs: 0.0,

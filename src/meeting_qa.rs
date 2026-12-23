@@ -47,7 +47,10 @@ pub enum SkillStop {
     GiveUp(String),
     /// Too slow, out of room, or lost on the way. Less text at a time may work.
     ReadLess(String),
+    /// Dictation kept interrupting it. Less text at a time fits between two dictations.
+    Interrupted,
 }
+
 /// BM25 term-frequency saturation parameter.
 const BM25_K1: f64 = 1.5;
 /// BM25 document-length normalization parameter.
@@ -753,6 +756,7 @@ fn fits_local_window(prompt: &QaPrompt) -> bool {
 fn skill_stop_message(stop: SkillStop) -> String {
     let why = match stop {
         SkillStop::GiveUp(why) => return why,
+        SkillStop::Interrupted => return "Dictation kept interrupting this. Try again.".into(),
         SkillStop::ReadLess(why) => why,
     };
     if why.contains("took too long") {
@@ -765,19 +769,21 @@ fn skill_stop_message(stop: SkillStop) -> String {
 }
 
 /// Have the local AI turn `text` into notes. When it cannot, each half is read on its own.
+/// `ask` is also told whether less text can be tried.
 fn read_in_pieces(
     system: &str,
     skill: &MeetingSkill,
     heading: &str,
     text: &str,
-    ask: &mut dyn FnMut(&QaPrompt) -> Result<String, SkillStop>,
+    ask: &mut dyn FnMut(&QaPrompt, bool) -> Result<String, SkillStop>,
 ) -> Result<String, SkillStop> {
-    let stop = match ask(&skill_prompt(system, skill, &format!("{heading}\n{text}"))) {
+    let chars = text.chars().count();
+    let can_split = chars > SKILL_PART_MIN_CHARS;
+    let stop = match ask(&skill_prompt(system, skill, &format!("{heading}\n{text}")), can_split) {
         Ok(notes) => return Ok(notes),
         Err(stop) => stop,
     };
-    let chars = text.chars().count();
-    if matches!(stop, SkillStop::GiveUp(_)) || chars <= SKILL_PART_MIN_CHARS {
+    if matches!(stop, SkillStop::GiveUp(_)) || !can_split {
         return Err(stop);
     }
     let lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
@@ -852,18 +858,24 @@ pub fn run_skill(
     mut progress: impl FnMut(usize, usize),
     mut run_llm: impl FnMut(&QaPrompt) -> Result<String, SkillStop>,
 ) -> Result<String, String> {
-    let mut ask = |prompt: &QaPrompt| {
+    let mut ask = |prompt: &QaPrompt, can_split: bool| {
         // Some local AIs silently drop the start of a prompt that does not fit.
-        if fits_local_window(prompt) {
-            run_llm(prompt)
-        } else {
-            Err(SkillStop::ReadLess("larger than the context window".into()))
+        if !fits_local_window(prompt) {
+            return Err(SkillStop::ReadLess("larger than the context window".into()));
+        }
+        loop {
+            match run_llm(prompt) {
+                // What cannot be made shorter waits for the next break between dictations.
+                Err(SkillStop::Interrupted) if !can_split => {}
+                done => return done,
+            }
         }
     };
     let whole = build_skill_prompt(skill, notes);
     if estimate_tokens(&whole.user) <= SKILL_SINGLE_SHOT_MAX_TOKENS {
-        match ask(&whole) {
-            Err(SkillStop::ReadLess(_)) if whole.user.chars().count() > SKILL_PART_MIN_CHARS => {}
+        let can_split = whole.user.chars().count() > SKILL_PART_MIN_CHARS;
+        match ask(&whole, can_split) {
+            Err(SkillStop::ReadLess(_) | SkillStop::Interrupted) if can_split => {}
             done => return done.map_err(skill_stop_message),
         }
     }
@@ -909,9 +921,10 @@ pub fn run_skill(
             } else {
                 format!("{about}\n---\nNotes from every part of the transcript:\n{found}")
             };
-            match ask(&skill_prompt(&system, skill, &context)) {
+            let can_shorten = !tried_last_step && passes_left > 0;
+            match ask(&skill_prompt(&system, skill, &context), can_shorten) {
                 // Once more, from shorter notes.
-                Err(SkillStop::ReadLess(_)) if !tried_last_step && passes_left > 0 => tried_last_step = true,
+                Err(SkillStop::ReadLess(_) | SkillStop::Interrupted) if can_shorten => tried_last_step = true,
                 done => return done.map_err(skill_stop_message),
             }
         }
@@ -1924,6 +1937,28 @@ mod tests {
             });
             assert!(result.is_ok(), "{result:?}");
             assert_all_facts_answered(&answered, 400);
+        }
+    }
+
+    #[test]
+    fn a_skill_finishes_even_if_the_user_dictates_all_the_time() {
+        let skill = builtin_skills().remove(0);
+        // Only short requests are done before the user speaks again, and the last step waits longest.
+        for lines in [20, 60, 400] {
+            let note = long_meeting(1, "Planning", lines, false);
+            let (mut answered, mut last_step_tries) = (Vec::new(), 0);
+            let result = run_skill(&skill, &[note], |_, _| {}, |p| {
+                if p.system.ends_with(SKILL_FROM_NOTES_CLAUSE) || p.user.chars().count() <= 4_000 {
+                    last_step_tries += u32::from(p.system.starts_with(SKILL_SYSTEM));
+                    if !p.system.starts_with(SKILL_SYSTEM) || last_step_tries > 6 {
+                        answered.push(p.clone());
+                        return Ok("short notes".into());
+                    }
+                }
+                Err(SkillStop::Interrupted)
+            });
+            assert_eq!(result.as_deref(), Ok("short notes"), "{lines} lines");
+            assert_all_facts_answered(&answered, lines);
         }
     }
 

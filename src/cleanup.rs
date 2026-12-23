@@ -890,18 +890,17 @@ fn local_agent() -> &'static ureq::Agent {
     })
 }
 
-fn build_local_streaming_agent(read_timeout: Duration) -> ureq::Agent {
+fn local_streaming_builder(read_timeout: Duration) -> ureq::AgentBuilder {
     ureq::AgentBuilder::new()
         .redirects(0)
         .try_proxy_from_env(false)
         .timeout_connect(Duration::from_secs(3).min(read_timeout))
         .timeout_read(read_timeout)
-        .build()
 }
 
 fn local_streaming_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| build_local_streaming_agent(STREAM_READ_TIMEOUT))
+    AGENT.get_or_init(|| local_streaming_builder(STREAM_READ_TIMEOUT).build())
 }
 
 fn cloud_agent() -> &'static ureq::Agent {
@@ -1340,14 +1339,88 @@ fn ollama_chat_with_options(
     )
 }
 
-/// Send a local AI request without making Cancel wait: the AI can stay silent for minutes while it
-/// reads a long prompt. A canceled request ends at the first word that comes back.
-fn send_unless_cancelled(
-    request: ureq::Request,
+/// A connection that can be closed while another thread waits for its answer. This shares the
+/// socket itself: closing a duplicate of a new socket can fail on Windows ("not connected").
+#[derive(Clone, Debug)]
+struct SharedConnection(Arc<Box<dyn ureq::ReadWrite>>);
+
+impl SharedConnection {
+    fn tcp(&self) -> std::io::Result<&std::net::TcpStream> {
+        self.0.socket().ok_or_else(|| ErrorKind::NotConnected.into())
+    }
+}
+
+impl Read for SharedConnection {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.tcp()?.read(buf)
+    }
+}
+
+impl std::io::Write for SharedConnection {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tcp()?.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp()?.flush()
+    }
+}
+
+impl ureq::ReadWrite for SharedConnection {
+    fn socket(&self) -> Option<&std::net::TcpStream> {
+        self.0.socket()
+    }
+}
+
+/// The connection of one local AI request, so that a canceled request can hang up.
+struct HangUp {
+    cancel: Arc<AtomicBool>,
+    connection: Mutex<Option<SharedConnection>>,
+}
+
+impl ureq::TlsConnector for HangUp {
+    fn connect(
+        &self,
+        _host: &str,
+        io: Box<dyn ureq::ReadWrite>,
+    ) -> Result<Box<dyn ureq::ReadWrite>, ureq::Error> {
+        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(std::io::Error::from(ErrorKind::Interrupted).into());
+        }
+        let io = SharedConnection(Arc::new(io));
+        *connection = Some(io.clone());
+        Ok(Box::new(io))
+    }
+}
+
+/// Send a local AI request. The AI can stay silent for minutes while it reads a long prompt, so
+/// `cancel` closes the connection: the caller returns at once and the AI is free for the next request.
+fn post_to_local_ai(
+    url: &str,
+    auth: Option<&str>,
     body: Value,
+    read_timeout: Duration,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Result<ureq::Response, ureq::Error>, String> {
-    let Some(cancel) = cancel else { return Ok(request.send_json(body)) };
+    let request = |agent: &ureq::Agent, url: &str| match auth {
+        Some(auth) => agent.post(url).set("Authorization", auth),
+        None => agent.post(url),
+    };
+    let Some(cancel) = cancel else {
+        let scoped;
+        let agent = if read_timeout == STREAM_READ_TIMEOUT {
+            local_streaming_agent()
+        } else {
+            scoped = local_streaming_builder(read_timeout).build();
+            &scoped
+        };
+        return Ok(request(agent, url).send_json(body));
+    };
+    let line = Arc::new(HangUp { cancel: cancel.clone(), connection: Mutex::default() });
+    let agent = local_streaming_builder(read_timeout).tls_connector(line.clone()).build();
+    // Still plain HTTP on this PC: ureq hands over the connection only for an "https" address.
+    let request = request(&agent, &url.replacen("http://", "https://", 1));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("local-ai-request".into())
@@ -1359,6 +1432,9 @@ fn send_unless_cancelled(
         match rx.recv_timeout(CANCEL_CHECK) {
             Ok(response) => return Ok(response),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::Acquire) => {
+                if let Some(connection) = line.connection.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = connection.tcp().and_then(|tcp| tcp.shutdown(std::net::Shutdown::Both));
+                }
                 return Err("Request canceled.".into());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1418,15 +1494,7 @@ fn ollama_chat_at_base_url(
         if let Some(idle_timeout) = stream_idle_timeout {
             // Avoid `.timeout(remaining)` on streaming requests: ureq 2.12.1 overwrites the
             // socket read timeout with the full deadline, defeating the idle limit.
-            let scoped;
-            let idle_timeout = remaining.min(idle_timeout);
-            let stream_agent = if idle_timeout != STREAM_READ_TIMEOUT {
-                scoped = build_local_streaming_agent(idle_timeout);
-                &scoped
-            } else {
-                agent
-            };
-            send_unless_cancelled(stream_agent.post(&chat_url), body, cancel)
+            post_to_local_ai(&chat_url, None, body, remaining.min(idle_timeout), cancel)
         } else {
             Ok(agent.post(&chat_url).timeout(remaining).send_json(body))
         }
@@ -1824,15 +1892,7 @@ fn local_openai_compat_stream_with(
     let auth = format!("Bearer {api_key}");
     // Avoid `.timeout(remaining)` on streaming requests (ureq 2.12 overwrites the socket read
     // timeout with the full deadline); bound socket reads by the configured idle limit.
-    let scoped;
-    let idle_timeout = remaining.min(idle_timeout);
-    let agent = if idle_timeout != STREAM_READ_TIMEOUT {
-        scoped = build_local_streaming_agent(idle_timeout);
-        &scoped
-    } else {
-        local_streaming_agent()
-    };
-    let resp = send_unless_cancelled(agent.post(&url).set("Authorization", &auth), payload, cancel)?
+    let resp = post_to_local_ai(&url, Some(&auth), payload, remaining.min(idle_timeout), cancel)?
         .map_err(|e| {
             if is_cancelled(cancel) {
                 "Request canceled.".into()
@@ -4770,15 +4830,21 @@ const MEETING_CHUNK_MIN_CHARS: usize = 2_500;
 /// A slow PC may need minutes for one part. The user sees that it is running and can cancel.
 pub(crate) const MEETING_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 const MEETING_SUMMARY_CANCELED: &str = "Summarization canceled.";
+const MEETING_SUMMARY_INTERRUPTED: &str = "Dictation kept interrupting the summary.";
+const MAX_INTERRUPTIONS: u32 = 2;
 
 /// Run one request of a long job, but let dictation go first: the local AI answers one request
 /// at a time, and may need another model for dictation. An interrupted request starts again.
+/// Someone who dictates often could hold up a long request forever, so after a few interruptions
+/// this returns `interrupted`, if given, and the caller can ask for less at a time.
 pub(crate) fn run_between_dictations<T, E>(
     cancel: &Arc<AtomicBool>,
     dictating: &(dyn Fn() -> bool + Sync),
     canceled: E,
+    interrupted: Option<E>,
     mut request: impl FnMut(&Arc<AtomicBool>) -> Result<T, E>,
 ) -> Result<T, E> {
+    let mut interruptions = 0;
     loop {
         while dictating() && !cancel.load(Ordering::Acquire) {
             std::thread::sleep(CANCEL_CHECK);
@@ -4807,31 +4873,40 @@ pub(crate) fn run_between_dictations<T, E>(
         if result.is_ok() || !gave_way {
             return result;
         }
+        interruptions += 1;
+        if interruptions >= MAX_INTERRUPTIONS && !cancel.load(Ordering::Acquire) {
+            if let Some(interrupted) = interrupted {
+                return Err(interrupted);
+            }
+        }
     }
 }
 
-/// Whether the local AI gave up over the amount of text, so that less at a time may work.
+/// Whether the local AI needs less text at a time.
 fn may_work_with_less(error: &str) -> bool {
-    ["took too long", "stopped before finishing", "returned nothing", "context window"]
+    [MEETING_SUMMARY_INTERRUPTED, "took too long", "stopped before finishing", "returned nothing", "context window"]
         .iter()
         .any(|why| error.contains(why))
 }
 
 /// Have the local AI turn `text` into notes. When it cannot, each half is read on its own.
+/// `ask` is also told whether the text can still be split.
 fn summarize_in_pieces(
     system: &str,
     heading: &str,
     tag: &str,
     text: &str,
-    ask: &mut dyn FnMut(&str, &str) -> Result<String, String>,
+    ask: &mut dyn FnMut(&str, &str, bool) -> Result<String, String>,
 ) -> Result<String, String> {
-    let answer = ask(system, &format!("{heading}\n{}", wrap_untrusted_xml(tag, text))).and_then(|raw| {
+    let chars = text.chars().count();
+    let can_split = chars > MEETING_CHUNK_MIN_CHARS;
+    let prompt = format!("{heading}\n{}", wrap_untrusted_xml(tag, text));
+    let answer = ask(system, &prompt, can_split).and_then(|raw| {
         let notes = strip_think(&raw);
         if notes.is_empty() { Err("the model returned nothing".into()) } else { Ok(notes) }
     });
-    let chars = text.chars().count();
     match answer {
-        Err(e) if chars > MEETING_CHUNK_MIN_CHARS && may_work_with_less(&e) => {
+        Err(e) if can_split && may_work_with_less(&e) => {
             let mut notes = Vec::new();
             for half in split_meeting_transcript_chunks(text, chars.div_ceil(2)) {
                 notes.push(summarize_in_pieces(system, heading, tag, &half, ask)?);
@@ -5104,15 +5179,20 @@ where
         return Err("Meeting transcript is empty.".into());
     }
 
-    let mut invoke = |system: &str, prompt: &str, json_output: bool| -> Result<String, String> {
-        if is_cancelled() {
-            return Err(MEETING_SUMMARY_CANCELED.into());
+    let mut invoke = |system: &str, prompt: &str, json_output: bool, can_split: bool| -> Result<String, String> {
+        loop {
+            if is_cancelled() {
+                return Err(MEETING_SUMMARY_CANCELED.into());
+            }
+            let res = run_llm(system, prompt, json_output);
+            if is_cancelled() {
+                return Err(MEETING_SUMMARY_CANCELED.into());
+            }
+            // What cannot be made shorter waits for the next break between dictations.
+            if can_split || !matches!(&res, Err(e) if e == MEETING_SUMMARY_INTERRUPTED) {
+                return res;
+            }
         }
-        let res = run_llm(system, prompt, json_output);
-        if is_cancelled() {
-            return Err(MEETING_SUMMARY_CANCELED.into());
-        }
-        res
     };
     let explain = |e: String| format_meeting_summary_error_for_backend(&e, uses_builtin);
     // Counted in characters of English. Other scripts can need more room per character.
@@ -5146,9 +5226,10 @@ where
             (crate::meeting::meeting_summary_system_prompt().to_owned(), user)
         };
         let chars = trimmed.chars().count();
-        match invoke(&system, &prompt, true) {
+        let can_split = chars > MEETING_CHUNK_MIN_CHARS;
+        match invoke(&system, &prompt, true, can_split) {
             Ok(raw) => return parse_final_meeting_summary(&raw),
-            Err(e) if chars > MEETING_CHUNK_MIN_CHARS && may_work_with_less(&e) => {
+            Err(e) if can_split && may_work_with_less(&e) => {
                 chunk_max = chunk_max.min(chars.div_ceil(2));
             }
             Err(e) => return Err(explain(e)),
@@ -5163,7 +5244,7 @@ where
         mapped.push(
             summarize_in_pieces(
                 MEETING_SEGMENT_SUMMARY_SYSTEM, &heading, "transcript", chunk,
-                &mut |system, prompt| invoke(system, prompt, false),
+                &mut |system, prompt, can_split| invoke(system, prompt, false, can_split),
             )
             .map_err(explain)?,
         );
@@ -5185,7 +5266,7 @@ where
             reduced.push(
                 summarize_in_pieces(
                     MEETING_REDUCE_INTERMEDIATE_SYSTEM, &heading, "segment_summaries", chunk,
-                    &mut |system, prompt| invoke(system, prompt, false),
+                    &mut |system, prompt, can_split| invoke(system, prompt, false, can_split),
                 )
                 .map_err(explain)?,
             );
@@ -5238,7 +5319,7 @@ where
         final_prompt.push('\n');
         final_prompt.push_str(&wrap_untrusted_xml("my_notes", &bounded_notes));
     }
-    let raw = invoke(&final_system, &final_prompt, true).map_err(explain)?;
+    let raw = invoke(&final_system, &final_prompt, true, false).map_err(explain)?;
     parse_final_meeting_summary(&raw)
 }
 
@@ -5314,13 +5395,17 @@ pub fn summarize_meeting_with_template_cancellable_with_token<F: Fn() -> bool>(
             crate::meeting_qa::find_template(id, &custom)
         });
     // Dictation may switch the built-in AI to another model, so it is looked up again for each step.
-    let uses_builtin = run_between_dictations(cancel, dictating, MEETING_SUMMARY_CANCELED.to_owned(), |stop| {
-        match resolve_local_endpoint_unless_cancelled(s, None, Some(stop)) {
-            ResolvedLocalEndpoint::BuiltIn(_) => Ok(true),
-            ResolvedLocalEndpoint::Ollama { .. } => Ok(false),
-            ResolvedLocalEndpoint::DeterministicFallback { reason } if stop.load(Ordering::Acquire) => Err(reason),
-            ResolvedLocalEndpoint::DeterministicFallback { .. } => Ok(crate::engine::uses_builtin_local_ai(s)),
+    let uses_builtin = run_between_dictations(cancel, dictating, MEETING_SUMMARY_CANCELED.to_owned(), None, |stop| {
+        let resolved = resolve_local_endpoint_unless_cancelled(s, None, Some(stop));
+        if stop.load(Ordering::Acquire) {
+            // An interrupted look-up can name the wrong AI.
+            return Err(MEETING_SUMMARY_CANCELED.to_owned());
         }
+        Ok(match resolved {
+            ResolvedLocalEndpoint::BuiltIn(_) => true,
+            ResolvedLocalEndpoint::Ollama { .. } => false,
+            ResolvedLocalEndpoint::DeterministicFallback { .. } => crate::engine::uses_builtin_local_ai(s),
+        })
     })?;
     summarize_meeting_with_template_runner_for_backend(
         transcript,
@@ -5329,7 +5414,8 @@ pub fn summarize_meeting_with_template_cancellable_with_token<F: Fn() -> bool>(
         uses_builtin,
         is_cancelled,
         |system, prompt, json_output| {
-            run_between_dictations(cancel, dictating, MEETING_SUMMARY_CANCELED.into(), |stop| {
+            let interrupted = Some(MEETING_SUMMARY_INTERRUPTED.to_owned());
+            run_between_dictations(cancel, dictating, MEETING_SUMMARY_CANCELED.into(), interrupted, |stop| {
                 run_resolved_local_chat(
                     &resolve_local_endpoint_unless_cancelled(s, None, Some(stop)),
                     system,
@@ -5581,7 +5667,7 @@ pub(crate) fn ask_screen_assistant_ollama(
         let resp = if stream {
             let scoped;
             let stream_agent = if remaining < STREAM_READ_TIMEOUT {
-                scoped = build_local_streaming_agent(remaining);
+                scoped = local_streaming_builder(remaining).build();
                 &scoped
             } else {
                 agent
@@ -5941,7 +6027,8 @@ mod local_tests {
     #[test]
     fn local_model_cache_respects_ttl_key_isolation_and_remote_rejection() {
         let now = Instant::now();
-        let url = "http://127.0.0.1:11434";
+        // Its own address: warming one model evicts the others there, also those of other tests.
+        let url = "http://127.0.0.1:9";
         let model = "unit-test-local-cache-model";
         assert!(!is_recently_verified(url, model, now));
         assert!(needs_warm(url, model, now));
@@ -7216,7 +7303,7 @@ mod local_tests {
         let speaking = Arc::new(AtomicBool::new(false));
         let is_speaking = speaking.clone();
         let mut tries = 0;
-        let result = run_between_dictations(&cancel, &move || is_speaking.load(Ordering::Acquire), "Canceled.", |stop| {
+        let result = run_between_dictations(&cancel, &move || is_speaking.load(Ordering::Acquire), "Canceled.", None, |stop| {
             tries += 1;
             assert!(!speaking.load(Ordering::Acquire), "asked the AI while the user was dictating");
             if tries == 2 {
@@ -7241,6 +7328,57 @@ mod local_tests {
     }
 
     #[test]
+    fn a_step_that_dictation_keeps_interrupting_is_handed_back() {
+        // Someone who dictates again as soon as each request has started.
+        let running = Arc::new(AtomicBool::new(false));
+        let dictating = running.clone();
+        let mut tries = 0;
+        let result = run_between_dictations(
+            &Arc::new(AtomicBool::new(false)),
+            &move || dictating.swap(false, Ordering::AcqRel),
+            "canceled",
+            Some("interrupted"),
+            |stop| -> Result<&str, _> {
+                tries += 1;
+                if tries > 5 {
+                    return Ok("still trying");
+                }
+                running.store(true, Ordering::Release);
+                let started = Instant::now();
+                while !stop.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err("Request canceled.")
+            },
+        );
+        assert_eq!((result, tries), (Err("interrupted"), MAX_INTERRUPTIONS));
+    }
+
+    #[test]
+    fn a_meeting_is_summarized_even_if_the_user_dictates_all_the_time() {
+        // Only requests of up to 3,000 characters are done before the user speaks again,
+        // and the last step, which cannot be split, has to wait for a longer break.
+        for lines in [100, 400] {
+            let transcript: String = (0..lines).map(|i| format!("fact{i:04} we agreed on this point.\n")).collect();
+            let (mut read, mut last_step_tries) = (String::new(), 0);
+            let result = summarize_meeting_with_runner(&transcript, || false, |_, prompt, json_output| {
+                if json_output && !prompt.contains("fact") {
+                    last_step_tries += 1;
+                    if last_step_tries > 3 {
+                        return Ok(r#"{"title":"T","summary":"S","action_items":[]}"#.into());
+                    }
+                } else if prompt.chars().count() <= 3_000 {
+                    read.push_str(prompt);
+                    return Ok("short notes".into());
+                }
+                Err(MEETING_SUMMARY_INTERRUPTED.into())
+            });
+            assert_eq!(result, Ok(("T".into(), "S".into(), Vec::new())), "{lines} lines");
+            assert!((0..lines).all(|i| read.contains(&format!("fact{i:04}"))), "{lines} lines: a part was left out");
+        }
+    }
+
+    #[test]
     fn canceling_a_long_ai_job_works_while_it_waits_and_while_it_runs() {
         let cancel = Arc::new(AtomicBool::new(false));
         let later = cancel.clone();
@@ -7248,14 +7386,14 @@ mod local_tests {
             std::thread::sleep(Duration::from_millis(100));
             later.store(true, Ordering::Release);
         });
-        let waiting = run_between_dictations(&cancel, &|| true, "Canceled.", |_| -> Result<&str, _> {
+        let waiting = run_between_dictations(&cancel, &|| true, "Canceled.", None, |_| -> Result<&str, _> {
             panic!("the user was dictating")
         });
         assert_eq!(waiting, Err("Canceled."));
 
         cancel.store(false, Ordering::Release);
         let mut tries = 0;
-        let running = run_between_dictations(&cancel, &|| false, "Canceled.", |stop| -> Result<&str, _> {
+        let running = run_between_dictations(&cancel, &|| false, "Canceled.", None, |stop| -> Result<&str, _> {
             tries += 1;
             cancel.store(true, Ordering::Release);
             let started = Instant::now();
@@ -7270,12 +7408,15 @@ mod local_tests {
     }
 
     /// A local AI that takes the request, answers with `reply`, and then says nothing more.
-    fn stalling_local_ai(reply: &'static [u8]) -> std::net::SocketAddr {
+    /// The receiver hears whether each caller hung up within four seconds.
+    fn stalling_local_ai(reply: &'static [u8]) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<bool>) {
         use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (hung_up, calls) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                let hung_up = hung_up.clone();
                 std::thread::spawn(move || {
                     let mut stream = stream;
                     let mut request = [0u8; 4096];
@@ -7287,16 +7428,24 @@ mod local_tests {
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                         return;
                     }
-                    std::thread::sleep(Duration::from_secs(4));
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+                    let ended = loop {
+                        match stream.read(&mut request) {
+                            Ok(0) => break true,
+                            Ok(_) => {}
+                            Err(e) => break !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                        }
+                    };
+                    let _ = hung_up.send(ended);
                 });
             }
         });
-        addr
+        (addr, calls)
     }
 
     #[test]
     fn a_step_that_runs_out_of_time_is_tried_with_less_text() {
-        let addr = stalling_local_ai(
+        let (addr, _calls) = stalling_local_ai(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
               data: {\"choices\":[{\"finish_reason\":null,\"delta\":{}}],\"prompt_progress\":{\"n\":1}}\n\n",
         );
@@ -7311,7 +7460,7 @@ mod local_tests {
 
     #[test]
     fn canceling_does_not_wait_for_an_ai_that_is_still_reading() {
-        let addr = stalling_local_ai(b"");
+        let (addr, calls) = stalling_local_ai(b"");
         let patient = Duration::from_secs(60);
         for ollama in [false, true] {
             let cancel = Arc::new(AtomicBool::new(false));
@@ -7334,6 +7483,8 @@ mod local_tests {
             .unwrap_err();
             assert_eq!(error, "Request canceled.", "Ollama: {ollama}");
             assert!(started.elapsed() < Duration::from_secs(2), "Ollama: {ollama}, {:?}", started.elapsed());
+            // Otherwise the AI keeps working on it, and the next dictation has to wait.
+            assert_eq!(calls.recv_timeout(Duration::from_secs(6)), Ok(true), "Ollama: {ollama}, still connected");
         }
     }
 

@@ -362,7 +362,7 @@ pub struct MeetingState {
     /// The meeting has ended and is still being finished: transcribed, then summarized.
     pub transcribing: bool,
     /// Only the summary is left, so the speech model is free again.
-    summarizing: bool,
+    pub summarizing: bool,
     pub started: Option<Instant>,
     pub elapsed_secs: u64,
     pub loopback_active: bool,
@@ -988,6 +988,14 @@ impl Core {
         m.transcribing && !m.summarizing
     }
 
+    fn meeting_busy_message(&self) -> &'static str {
+        if self.meeting_needs_audio() {
+            "A meeting recording is already in progress."
+        } else {
+            "The last meeting is still being summarized. Wait for it to finish, or cancel the summary."
+        }
+    }
+
     /// A meeting is being recorded or transcribed right now.
     fn meeting_needs_audio(&self) -> bool {
         let m = self.meeting.lock().unwrap();
@@ -1220,7 +1228,7 @@ impl Core {
             return Err("Finish the current dictation before starting a meeting.".into());
         }
         if self.meeting_active() {
-            return Err("A meeting recording is already in progress.".into());
+            return Err(self.meeting_busy_message().into());
         }
         if self.file_import_active() {
             return Err("Wait for or cancel the active audio file transcription before starting a meeting.".into());
@@ -5799,7 +5807,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     continue;
                 }
                 if core.meeting_active() {
-                    let _ = reply.send(Err("A meeting recording is already in progress.".into()));
+                    let _ = reply.send(Err(core.meeting_busy_message().into()));
                     continue;
                 }
                 if core.file_import_active() {

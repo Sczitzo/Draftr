@@ -1310,29 +1310,40 @@ struct MeetingSource<S> {
     stream: Option<S>,
     label: String,
     opened: Instant,
-    /// Open, but no audio has come from it.
-    silent: bool,
+    /// How often this device was opened without any audio coming from it.
+    silent_tries: u32,
     /// The new Windows default that could not be opened, so the old device is still recorded.
     refused: Option<String>,
 }
 
 impl<S> MeetingSource<S> {
     fn new(stream: S, label: String) -> Self {
-        Self { stream: Some(stream), label, opened: Instant::now(), silent: false, refused: None }
+        Self { stream: Some(stream), label, opened: Instant::now(), silent_tries: 0, refused: None }
     }
 
     /// Whether nothing has been heard for longer than `limit`, as when a device stops without an error.
     fn went_quiet(&mut self, last_audio: Option<Instant>, limit: Duration) -> bool {
-        // One that stayed silent may only be slow to start, so opening it again waits longer.
-        let limit = if self.silent { limit * 3 } else { limit };
+        let limit = if self.is_silent() { limit * 3 } else { limit };
         let heard = last_audio.is_some_and(|at| at >= self.opened);
         let quiet = last_audio.map_or(self.opened, |at| at.max(self.opened)).elapsed() > limit;
         if heard {
-            self.silent = false;
+            self.silent_tries = 0;
         } else if quiet {
-            self.silent = true;
+            self.silent_tries += 1;
         }
         quiet
+    }
+
+    /// A Bluetooth headset can be slow to start, so one silent try is no reason to alarm anyone.
+    fn is_silent(&self) -> bool {
+        self.silent_tries > 1
+    }
+
+    /// Whether the speaker being recorded is gone. While Windows uses `default` instead, a quiet one
+    /// is no sign of that: `follow` tries the new one and keeps this one if it cannot be opened.
+    fn speaker_is_lost(&mut self, default: Option<&str>, last_audio: Option<Instant>, limit: Duration) -> bool {
+        let quiet = self.went_quiet(last_audio, limit);
+        default.is_none_or(|name| quiet && name == self.label)
     }
 
     /// Keep recording when a device changes or disappears. `wanted` is the current Windows default,
@@ -1350,6 +1361,9 @@ impl<S> MeetingSource<S> {
         }
         match open() {
             Ok((stream, label)) => {
+                if self.stream.is_none() || self.label != label {
+                    self.silent_tries = 0;
+                }
                 self.stream = Some(stream);
                 self.label = label;
                 self.opened = Instant::now();
@@ -1401,10 +1415,10 @@ fn follow_meeting_devices(
     if let Some(speaker) = &mut active.loopback {
         let default_speaker = host.default_output_device().and_then(|d| d.name().ok());
         // The Mac recorder listens to every output, so only Windows follows the default speaker.
-        let unsure = cfg!(windows)
-            && (default_speaker.is_none() || speaker.went_quiet(last_speaker, MEETING_SPEAKER_REOPEN_AFTER));
+        let gone = cfg!(windows)
+            && speaker.speaker_is_lost(default_speaker.as_deref(), last_speaker, MEETING_SPEAKER_REOPEN_AFTER);
         let wanted = default_speaker.as_deref().filter(|_| cfg!(windows));
-        speaker.follow(levels.take_lost(true) || unsure, wanted, || {
+        speaker.follow(levels.take_lost(true) || gone, wanted, || {
             open_loopback_stream(&host, mix.clone(), levels.clone())
         });
     }
@@ -1424,7 +1438,7 @@ fn meeting_device_state<M, L>(mic: &MeetingSource<M>, speaker: Option<&MeetingSo
     } else {
         if mic_down {
             problems.push("Microphone disconnected, so your voice is not being recorded. Reconnect it to continue.".into());
-        } else if mic.silent {
+        } else if mic.is_silent() {
             problems.push("Your microphone is sending no sound, so your voice is not being recorded. Check that it is switched on.".into());
         } else if let Some(new) = &mic.refused {
             problems.push(format!("Could not switch to the microphone {new}. Still recording {}.", mic.label));
@@ -3352,12 +3366,34 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_speaker_is_kept_while_the_new_default_cannot_be_opened() {
+        let limit = Duration::from_millis(20);
+        let mut speaker = MeetingSource::new(1, "Speakers".into());
+        std::thread::sleep(limit * 2);
+        // Nobody spoke for a while, and Windows now prefers a device that does not open.
+        let lost = speaker.speaker_is_lost(Some("Headphones"), None, limit);
+        speaker.follow(lost, Some("Headphones"), || Err("no".into()));
+        assert_eq!((lost, speaker.stream), (false, Some(1)));
+
+        // The same silence from the default speaker may mean it was replugged. None at all is gone.
+        assert!(speaker.speaker_is_lost(Some("Speakers"), None, limit));
+        assert!(speaker.speaker_is_lost(None, Some(Instant::now()), limit));
+        assert!(!speaker.speaker_is_lost(Some("Speakers"), Some(Instant::now()), limit));
+    }
+
+    #[test]
     fn a_microphone_that_sends_nothing_is_reported_until_it_does() {
         let limit = Duration::from_millis(40);
         let mut mic = MeetingSource::new(1, "Mic".into());
         let told = |mic: &MeetingSource<i32>| meeting_device_state(mic, None::<&MeetingSource<i32>>);
         let fine = told(&mic);
         assert!(!mic.went_quiet(None, limit), "a microphone needs a moment to start");
+        std::thread::sleep(limit * 2);
+
+        // A headset that is slow to start gets a second try before anyone is alarmed.
+        assert!(mic.went_quiet(None, limit));
+        mic.follow(true, None, || Ok((1, "Mic".into())));
+        assert_eq!(told(&mic), fine);
         std::thread::sleep(limit * 2);
 
         // Opening it again changes nothing, so the user keeps seeing the problem.
