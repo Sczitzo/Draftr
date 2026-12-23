@@ -1155,9 +1155,9 @@ fn load_json_with_quarantine_ex<T>(
     let mut raw = None;
     let mut last_err = None;
     for attempt in 0..3 {
-        match std::fs::read_to_string(path) {
-            Ok(s) => {
-                raw = Some(s);
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                raw = Some(bytes);
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1181,10 +1181,13 @@ fn load_json_with_quarantine_ex<T>(
             true,
         );
     };
-    if raw.trim().is_empty() {
-        return (default(), None, false);
-    }
-    match parse(&raw) {
+    // Text saved in another encoding never becomes readable by waiting, unlike a locked file.
+    let parsed = match std::str::from_utf8(&raw) {
+        Ok(text) if text.trim().is_empty() => return (default(), None, false),
+        Ok(text) => parse(text).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match parsed {
         Ok(value) => (value, None, false),
         Err(parse_err) => {
             let (warning, read_only) = match quarantine_corrupt_file(path) {
@@ -2994,6 +2997,27 @@ mod tests {
         favorites.push(favorite("New"));
         save_favorites_guarded(&file, &favorites).unwrap();
         assert_eq!(load_favorites_from(&file).0.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_in_another_text_encoding_is_set_aside_so_saving_still_works() {
+        let dir = std::env::temp_dir().join(format!("draftr-utf16-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("favorites.json");
+        let utf16: Vec<u8> = "\u{feff}[]".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&file, &utf16).unwrap();
+
+        let (favorites, warning, read_only) =
+            load_json_with_quarantine_ex(&file, "favorites", parse_favorites_json, Vec::new);
+        assert!(favorites.is_empty() && !read_only);
+        assert!(warning.unwrap().contains("was moved to favorites.json.corrupt."));
+        let kept = std::fs::read_dir(&dir).unwrap().flatten()
+            .find(|f| f.file_name().to_string_lossy().contains(".corrupt.")).unwrap();
+        assert_eq!(std::fs::read(kept.path()).unwrap(), utf16);
+        save_favorites_to(&file, &[Favorite { name: "New".into(), ..Default::default() }]).unwrap();
+        assert_eq!(load_favorites_from(&file).0.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
