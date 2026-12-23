@@ -711,29 +711,29 @@ mod tests {
             local_ai_model_id: std::env::var("DRAFTR_TEST_LLM").expect("set DRAFTR_TEST_LLM"),
             ..Default::default()
         };
-        let ask = |prompt: &str, max_tokens: u32, cancel: Option<&Arc<AtomicBool>>| {
+        let ask = |prompt: &str, max_tokens: u32, stream: bool, cancel: Option<&Arc<AtomicBool>>| {
             let started = Instant::now();
             let ai = cleanup::resolve_local_endpoint_for_settings(&settings, None);
             let result = cleanup::run_resolved_local_chat(
-                &ai, "You are a helpful writer.", prompt, Duration::from_secs(120), max_tokens, None, true, cancel, None,
+                &ai, "You are a helpful writer.", prompt, Duration::from_secs(120), max_tokens, None, stream, cancel, None,
             );
             (started.elapsed(), result)
         };
         let short = "Reply with the single word: ready.";
-        ask(short, 16, None).1.expect("the local AI must answer");
-        let (alone, _) = ask(short, 16, None);
+        ask(short, 16, true, None).1.expect("the local AI must answer");
+        let (alone, _) = ask(short, 16, true, None);
         let long = "Write a long story about a lighthouse, with many chapters. ".repeat(250);
-        for wait in [300, 4_000] {
+        for (wait, stream) in [(300, true), (4_000, true), (300, false), (4_000, false)] {
             let cancel = Arc::new(AtomicBool::new(false));
             let later = cancel.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(wait));
                 later.store(true, Ordering::Release);
             });
-            let (canceled_after, result) = ask(&long, 2_000, Some(&cancel));
+            let (canceled_after, result) = ask(&long, 2_000, stream, Some(&cancel));
             assert_eq!(result.unwrap_err(), "Request canceled.");
-            let (next, answer) = ask(short, 16, None);
-            println!("canceled at {wait} ms: back after {canceled_after:?}, next answer {next:?} (alone {alone:?})");
+            let (next, answer) = ask(short, 16, true, None);
+            println!("bit by bit: {stream}, canceled at {wait} ms: back after {canceled_after:?}, next answer {next:?} (alone {alone:?})");
             answer.expect("the next request must work");
             assert!(canceled_after < Duration::from_millis(wait + 1_000), "canceling took {canceled_after:?}");
             assert!(next < alone + Duration::from_secs(2), "the canceled request was still running: {next:?}");

@@ -18970,16 +18970,16 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_flip = Arc::clone(&cancel);
         let answering = Arc::clone(&saw_stream_true);
-        std::thread::spawn(move || {
+        let canceled = std::thread::spawn(move || {
             let give_up = Instant::now() + Duration::from_secs(4);
             while !answering.load(Ordering::Acquire) && Instant::now() < give_up {
                 std::thread::sleep(Duration::from_millis(5));
             }
             std::thread::sleep(Duration::from_millis(120));
             cancel_flip.store(true, Ordering::Release);
+            Instant::now()
         });
 
-        let started = Instant::now();
         let res = clean_dictation_with_resolver_and_timeout(
             &s,
             "um hello world",
@@ -18999,7 +18999,8 @@ mod tests {
                 )
             },
         );
-        let elapsed = started.elapsed();
+        let returned = Instant::now();
+        let elapsed = returned.saturating_duration_since(canceled.join().unwrap());
         let _ = srv.join();
         stop_srv.store(true, Ordering::Release);
 

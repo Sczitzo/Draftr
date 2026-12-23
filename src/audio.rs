@@ -1312,32 +1312,32 @@ struct MeetingSource<S> {
     opened: Instant,
     /// How often this device was opened without any audio coming from it.
     silent_tries: u32,
+    /// Nothing is coming from it, also after opening it again.
+    silent: bool,
     /// The new Windows default that could not be opened, so the old device is still recorded.
     refused: Option<String>,
 }
 
 impl<S> MeetingSource<S> {
     fn new(stream: S, label: String) -> Self {
-        Self { stream: Some(stream), label, opened: Instant::now(), silent_tries: 0, refused: None }
+        Self { stream: Some(stream), label, opened: Instant::now(), silent_tries: 0, silent: false, refused: None }
     }
 
     /// Whether nothing has been heard for longer than `limit`, as when a device stops without an error.
     fn went_quiet(&mut self, last_audio: Option<Instant>, limit: Duration) -> bool {
-        // One that stayed silent may only be slow to start, so opening it again waits longer.
-        let limit = if self.silent_tries > 0 { limit * 3 } else { limit };
         let heard = last_audio.is_some_and(|at| at >= self.opened);
-        let quiet = last_audio.map_or(self.opened, |at| at.max(self.opened)).elapsed() > limit;
+        let silence = last_audio.map_or(self.opened, |at| at.max(self.opened)).elapsed();
+        // One that stayed silent may only be slow to start, so opening it again waits longer.
+        let patience = if self.silent_tries > 0 { limit * 3 } else { limit };
+        let quiet = silence > patience;
         if heard {
-            self.silent_tries = 0;
-        } else if quiet {
-            self.silent_tries += 1;
+            (self.silent_tries, self.silent) = (0, false);
+        } else {
+            // A Bluetooth headset can be slow to start, so one silent try is no reason to alarm anyone.
+            self.silent |= self.silent_tries > 0 && silence > limit;
+            self.silent_tries += u32::from(quiet);
         }
         quiet
-    }
-
-    /// A Bluetooth headset can be slow to start, so one silent try is no reason to alarm anyone.
-    fn is_silent(&self) -> bool {
-        self.silent_tries > 1
     }
 
     /// Whether the speaker being recorded is gone. While Windows uses `default` instead, a quiet one
@@ -1363,7 +1363,7 @@ impl<S> MeetingSource<S> {
         match open() {
             Ok((stream, label)) => {
                 if self.stream.is_none() || self.label != label {
-                    self.silent_tries = 0;
+                    (self.silent_tries, self.silent) = (0, false);
                 }
                 self.stream = Some(stream);
                 self.label = label;
@@ -1439,7 +1439,7 @@ fn meeting_device_state<M, L>(mic: &MeetingSource<M>, speaker: Option<&MeetingSo
     } else {
         if mic_down {
             problems.push("Microphone disconnected, so your voice is not being recorded. Reconnect it to continue.".into());
-        } else if mic.is_silent() {
+        } else if mic.silent {
             problems.push("Your microphone is sending no sound, so your voice is not being recorded. Check that it is switched on.".into());
         } else if let Some(new) = &mic.refused {
             problems.push(format!("Could not switch to the microphone {new}. Still recording {}.", mic.label));
@@ -3386,20 +3386,26 @@ mod tests {
 
     #[test]
     fn a_microphone_that_sends_nothing_is_reported_until_it_does() {
-        let limit = Duration::from_millis(40);
+        // Time passes by moving the start back, so a busy PC cannot change the result.
+        let limit = Duration::from_secs(5);
+        let pass = |mic: &mut MeetingSource<i32>, time: Duration| mic.opened = mic.opened.checked_sub(time).unwrap();
         let mut mic = MeetingSource::new(1, "Mic".into());
         let told = |mic: &MeetingSource<i32>| meeting_device_state(mic, None::<&MeetingSource<i32>>);
         let fine = told(&mic);
         assert!(!mic.went_quiet(None, limit), "a microphone needs a moment to start");
-        std::thread::sleep(limit * 2);
+        pass(&mut mic, limit * 2);
 
         // A headset that is slow to start gets a second try before anyone is alarmed.
         assert!(mic.went_quiet(None, limit));
         mic.follow(true, None, || Ok((1, "Mic".into())));
+        assert!(!mic.went_quiet(None, limit));
         assert_eq!(told(&mic), fine);
-        std::thread::sleep(limit * 2);
-        assert!(!mic.went_quiet(None, limit), "opening it again so soon would start its wait over");
-        std::thread::sleep(limit * 2);
+
+        // The user hears about it soon, but opening it again so soon would start its wait over.
+        pass(&mut mic, limit * 2);
+        assert!(!mic.went_quiet(None, limit));
+        assert!(told(&mic).lost, "{:?}", told(&mic));
+        pass(&mut mic, limit * 2);
 
         // Opening it again changes nothing, so the user keeps seeing the problem.
         for stream in 2..4 {
@@ -3407,15 +3413,14 @@ mod tests {
             mic.follow(true, None, || Ok((stream, "Mic".into())));
             assert!(!mic.went_quiet(None, limit));
             assert!(told(&mic).lost && told(&mic).text.contains("no sound"), "{:?}", told(&mic));
-            std::thread::sleep(limit * 4);
+            pass(&mut mic, limit * 4);
         }
         assert!(!mic.went_quiet(Some(Instant::now()), limit));
         assert_eq!(told(&mic), fine);
 
         // One that worked and then stopped is opened again before anyone is alarmed.
-        let last_audio = Some(Instant::now());
-        std::thread::sleep(limit * 2);
-        assert!(mic.went_quiet(last_audio, limit));
+        pass(&mut mic, limit * 3);
+        assert!(mic.went_quiet(Instant::now().checked_sub(limit * 2), limit));
         mic.follow(true, None, || Ok((9, "Mic".into())));
         assert_eq!(told(&mic), fine);
     }
