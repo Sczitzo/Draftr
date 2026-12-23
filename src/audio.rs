@@ -338,6 +338,7 @@ where
     f32: cpal::FromSample<T>,
 {
     let ch = config.channels.max(1) as usize;
+    hush_look_sounds();
     device
         .build_input_stream(
             config,
@@ -461,6 +462,7 @@ where
     f32: cpal::FromSample<T>,
 {
     let ch = config.channels.max(1) as usize;
+    hush_look_sounds();
     device
         .build_input_stream(
             config,
@@ -2514,6 +2516,7 @@ where
     let mut out_16k = Vec::with_capacity(512);
     let source_name = if is_loopback { "system audio loopback" } else { "microphone" };
 
+    hush_look_sounds();
     device
         .build_input_stream(
             config,
@@ -2841,6 +2844,16 @@ pub(crate) fn cue_samples_for_pack(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_microphone_quiets_the_styles_before_it_opens() {
+        let source = include_str!("audio.rs").replace("\r\n", "\n");
+        let opens: Vec<&str> = source.split(concat!(".build_input", "_stream(\n")).collect();
+        assert!(opens.len() > 3, "dictation, the microphone check and meetings");
+        for before in &opens[..opens.len() - 1] {
+            assert!(before.ends_with("hush_look_sounds();\n    device\n        "), "{}", &before[before.len() - 160..]);
+        }
+    }
+
     #[test]
     fn a_look_sound_is_gone_within_a_moment_of_the_microphone_opening() {
         let (rate, open_at) = (48_000.0, 1_000);

@@ -10,6 +10,7 @@ use crate::look::{
     sounds::Sound,
     Room,
 };
+use crate::engine::{PasteNote, TEXT_SENT};
 use crate::look_style::Look;
 
 const MENU_W: f32 = 246.0;
@@ -18,6 +19,7 @@ const MENU_FOLDED_W: f32 = 72.0;
 pub(super) const MENU_EXTRA: f32 = MENU_W - SIDEBAR_EXPANDED_W + look::WALL * 2.0;
 /// How long the character stays pleased after your words land.
 const HAPPY_FOR: Duration = Duration::from_millis(1900);
+const PASTE_IT: &str = if cfg!(target_os = "macos") { "Press \u{2318}V to paste it" } else { "Press Ctrl+V to paste it" };
 
 /// What the character is doing, from what Draftr is doing.
 pub(super) fn mood(recording: bool, working: bool, missed: bool, landed: Option<Duration>) -> Mode {
@@ -56,7 +58,12 @@ pub(super) struct Helper {
     /// The room whose note played last.
     heard_room: Option<Room>,
     tapped: Option<Instant>,
-    was_quiet: bool,
+    /// How the last draft or snippet landed, and until when that is news.
+    pub(super) note: Option<(PasteNote, Instant)>,
+    /// The note it already cheered about.
+    cheered: Option<Instant>,
+    /// Your words are on the clipboard and nowhere else, so it is not holding them.
+    copied: bool,
 }
 
 impl Default for Helper {
@@ -70,7 +77,9 @@ impl Default for Helper {
             picked_look: false,
             heard_room: None,
             tapped: None,
-            was_quiet: false,
+            note: None,
+            cheered: None,
+            copied: false,
         }
     }
 }
@@ -159,9 +168,19 @@ impl DraftrApp {
 
     /// Plays one of the look's own sounds. Silent in Original, and with sounds switched off.
     pub(super) fn play_look_sound(&self, sound: Sound) {
-        if let Some((look, night)) = look::own_sounds(&self.settings).filter(|_| self.settings.sounds && !self.preview()) {
+        if let Some((look, night)) = self.sounding_look().filter(|_| !self.preview()) {
             audio::play_look_sound(look, night, sound);
         }
+    }
+
+    /// The redesign whose own sounds may play right now.
+    fn sounding_look(&self) -> Option<(Look, bool)> {
+        look::own_sounds(&self.settings).filter(|_| self.settings.sounds && !self.someone_is_listening())
+    }
+
+    /// Dictation, a meeting or the microphone check is hearing the room, so nothing decorative plays.
+    fn someone_is_listening(&self) -> bool {
+        self.snap.phase == Phase::Recording || self.meeting_ui.active || self.mic_quiz.sampling
     }
 
     /// A soft tap for clicks, a note for each room and a chime for a new style. Runs once a frame,
@@ -174,19 +193,16 @@ impl DraftrApp {
 
     fn next_click_sound(&mut self, ctx: &egui::Context) -> Option<Sound> {
         let picked = std::mem::take(&mut self.helper.picked_look);
+        if self.look() == Look::Original {
+            return None;
+        }
         let room = Room::of(self.page, self.insights_ui.tab);
         let moved = match (self.helper.heard_room, room) {
             (Some(before), Some(now)) if before != now => Some(now),
             _ => None,
         };
         self.helper.heard_room = room.or(self.helper.heard_room);
-        // Nothing decorative ever plays into an open microphone or a meeting recording.
-        let quiet = self.snap.phase == Phase::Recording || self.meeting_ui.active;
-        if quiet && !std::mem::replace(&mut self.helper.was_quiet, quiet) && self.meeting_ui.active {
-            audio::hush_look_sounds();
-        }
-        self.helper.was_quiet = quiet;
-        look::own_sounds(&self.settings).filter(|_| self.settings.sounds && !quiet)?;
+        self.sounding_look()?;
         if picked {
             return Some(Sound::Yes);
         }
@@ -211,23 +227,32 @@ impl DraftrApp {
     pub(super) fn tick_helper(&mut self, ctx: &egui::Context) {
         if self.look() == Look::Original {
             // Nothing shows it here, so it must not cost anything either.
-            self.helper = Helper::default();
+            if self.helper.last.is_some() {
+                self.helper = Helper::default();
+            }
             return;
         }
         let recording = self.snap.phase == Phase::Recording || self.demo_recording;
         let working = self.snap.phase == Phase::Working || self.file_import.active;
         let outcome = self.snap.outcome.as_deref();
+        let note = self.helper.note.filter(|n| Instant::now() < n.1);
         if recording || working {
             self.helper.landed = None;
+        } else if let Some((_, until)) = note.filter(|n| n.0 == PasteNote::Landed && self.helper.cheered != Some(n.1)) {
+            self.helper.cheered = Some(until);
+            self.helper.landed = Some((Instant::now(), TEXT_SENT.to_owned()));
+            self.play_look_sound(Sound::Done);
         } else if let Some(said) = outcome.filter(|o| self.helper.was_busy && lantern::feeling(o) == Mode::Happy) {
             self.helper.landed = Some((Instant::now(), said.to_owned()));
             self.play_look_sound(Sound::Done);
         }
         self.helper.was_busy = recording || working;
+        self.helper.copied = outcome.is_some_and(lantern::is_copied);
         let missed = outcome.is_some_and(is_missed_delivery_outcome)
             && !self.dictate_ui.kept.ids.is_empty()
             && self.dictate_ui.kept.clipboard_hidden_generation != Some(self.snap.generation)
-            || outcome.is_some_and(|o| !is_missed_delivery_outcome(o) && lantern::feeling(o) == Mode::Stuck);
+            || note.is_some_and(|n| n.0 == PasteNote::Missed) && !self.runtime.retained.is_empty()
+            || self.helper.copied && !self.copied_on_purpose();
         let mode = mood(recording, working, missed, self.helper.landed.as_ref().map(|t| t.0.elapsed()));
 
         let now = ctx.input(|i| i.time);
@@ -256,7 +281,9 @@ impl DraftrApp {
         h.ink.update(&h.lens, dt, motion);
 
         let awake = (mode != Mode::Idle || ctx.input(|i| i.focused)) && ui::main_window_visible(ctx);
-        if let Some(wait) = next_step(mode, motion, awake) {
+        // News goes away by itself, even when nothing moves.
+        let news = self.helper.copied || mode == Mode::Stuck;
+        if let Some(wait) = next_step(mode, motion, awake).or(news.then_some(Duration::from_millis(300))) {
             ctx.request_repaint_after(wait);
         }
     }
@@ -269,7 +296,7 @@ impl DraftrApp {
         let mode = self.helper.lens.mode;
         let label = match mode {
             Mode::Listening => "Finish talking",
-            Mode::Stuck => "Show the words I kept",
+            Mode::Stuck if !self.helper.copied => "Show the words I kept",
             _ => "Start talking",
         };
         if resp.has_focus() {
@@ -286,8 +313,8 @@ impl DraftrApp {
             match mode {
                 Mode::Listening => actions.push(UiAction::FinishDictation),
                 Mode::Thinking => {}
-                Mode::Stuck => actions.push(UiAction::GoPage(Page::Dictate)),
-                Mode::Idle | Mode::Happy => {
+                Mode::Stuck if !self.helper.copied => actions.push(UiAction::GoPage(Page::Dictate)),
+                Mode::Idle | Mode::Happy | Mode::Stuck => {
                     actions.push(UiAction::GoPage(Page::Dictate));
                     actions.push(UiAction::StartDictation);
                 }
@@ -327,7 +354,12 @@ impl DraftrApp {
 
     /// The first words of what it is still holding, for the Line's lasso.
     fn last_kept_words(&self) -> &str {
-        self.runtime.retained.last().map_or("", |kept| kept.1.as_str())
+        self.runtime.retained.last().filter(|_| !self.helper.copied).map_or("", |kept| kept.0.as_str())
+    }
+
+    /// You picked a snippet with no app to paste it into, so copying it was the whole job.
+    pub(super) fn copied_on_purpose(&self) -> bool {
+        self.helper.note.is_some_and(|(how, until)| how == PasteNote::Copied && Instant::now() < until)
     }
 
     fn helper_words(&self) -> (String, &'static str) {
@@ -335,7 +367,12 @@ impl DraftrApp {
         match self.helper.lens.mode {
             Mode::Listening => ("I'm listening".into(), "Click me to finish"),
             Mode::Thinking => ("Tidying that up".into(), "Your words are safe"),
+            Mode::Happy if self.just_landed() == Some(TEXT_SENT) => ("Done".into(), "Sent to your app"),
             Mode::Happy => ("Done".into(), "It's where your cursor was"),
+            Mode::Stuck | Mode::Idle if self.helper.copied => ("It's on your clipboard".into(), PASTE_IT),
+            Mode::Stuck if self.snap.outcome.as_deref() == Some("Check the original app first") => {
+                ("Check that app first".into(), "I kept your words, just in case")
+            }
             Mode::Stuck => ("I couldn't paste that".into(), "I'm still holding your words"),
             Mode::Idle => {
                 let (hotkey, _) = self.hotkey_display_parts();
@@ -541,17 +578,22 @@ impl DraftrApp {
         }
     }
 
+    /// Orange stays free for a paste that failed.
+    fn badge_tone(&self, p: &Palette, room: Room, folded: bool, open_tasks: usize) -> Option<egui::Color32> {
+        let meeting = self.meeting_ui.active || self.meeting_ui.summarizing;
+        match room {
+            Room::Meet if meeting => Some(if self.meeting_ui.active { p.rec } else { p.accent }),
+            Room::Keep if open_tasks > 0 && folded => Some(p.accent),
+            Room::Teach if !self.dictionary.suggestions.is_empty() => Some(p.accent),
+            _ => None,
+        }
+    }
+
     /// The same signals Original shows next to a page: live meeting, open tasks, suggested words.
     #[allow(clippy::too_many_arguments)]
     fn room_badge(&self, ui: &Ui, p: &Palette, room: Room, folded: bool, body: egui::Rect, solid: bool, open_tasks: usize) {
         let at = if folded { pos2(body.right() - 7.0, body.top() + 7.0) } else { pos2(body.right() - 14.0, body.top() + 14.0) };
-        let meeting = self.meeting_ui.active || self.meeting_ui.summarizing;
-        let tone = match room {
-            Room::Meet if meeting => Some(if self.meeting_ui.active { p.rec } else { p.amber }),
-            Room::Keep if open_tasks > 0 && folded => Some(p.accent),
-            Room::Teach if !self.dictionary.suggestions.is_empty() => Some(p.amber),
-            _ => None,
-        };
+        let tone = self.badge_tone(p, room, folded, open_tasks);
         if room == Room::Keep && open_tasks > 0 && !folded {
             let text = if open_tasks > 99 { "99+".to_owned() } else { open_tasks.to_string() };
             let (fill, ink) = if solid { (p.accent_fg, p.accent) } else { (p.accent, p.accent_fg) };
@@ -777,6 +819,17 @@ mod tests {
         assert_eq!(next_step(Mode::Idle, Motion::Lively, false), None, "out of sight or in another app");
         assert_eq!(next_step(Mode::Idle, Motion::Still, true), None, "Windows animations are off");
         assert_eq!(next_step(Mode::Happy, Motion::Still, true), Some(Duration::from_millis(300)), "so it ends");
+        // Nor is a new one built for every redraw.
+        let ctx = egui::Context::default();
+        let mark = Instant::now();
+        app.helper.tapped = Some(mark);
+        tick(&mut app, &ctx, 9.0);
+        assert_eq!(app.helper.tapped, Some(mark), "the character was rebuilt");
+        // Changing pages repaints nothing extra.
+        let key = |s: &crate::storage::Settings, room| crate::app::LookKey::of(s, room);
+        assert_eq!(key(&app.settings, Room::Talk), key(&app.settings, Room::Teach));
+        app.settings.look = Look::Line;
+        assert_ne!(key(&app.settings, Room::Talk), key(&app.settings, Room::Teach), "the Line has a color per room");
         drop(app);
         close_policy_tests::remove_test_profile(&path);
     }
@@ -802,6 +855,116 @@ mod tests {
             app.snap.outcome = Some(outcome.into());
             tick(&mut app, &ctx, 0.1);
             assert_eq!(app.helper.lens.mode, mode, "{outcome}");
+        }
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+
+    #[test]
+    fn no_style_sound_reaches_an_open_microphone_or_a_meeting() {
+        let path = close_policy_tests::test_profile("look-open-mic");
+        let mut app = close_policy_tests::make_test_app(&path);
+        (app.settings.look, app.settings.sounds) = (Look::CommandDeck, true);
+        assert!(app.sounding_look().is_some());
+        app.meeting_ui.active = true;
+        assert_eq!(app.sounding_look(), None, "a finished paste must not chime into the meeting");
+        app.meeting_ui.active = false;
+        app.mic_quiz.sampling = true;
+        assert_eq!(app.sounding_look(), None, "the microphone check measures the room, not Draftr");
+        app.mic_quiz.sampling = false;
+        app.snap.phase = Phase::Recording;
+        assert_eq!(app.sounding_look(), None);
+        app.snap.phase = Phase::Idle;
+        assert!(app.sounding_look().is_some(), "and they come back afterwards");
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+
+    #[test]
+    fn trying_a_style_gives_high_contrast_back() {
+        let path = close_policy_tests::test_profile("look-high-contrast");
+        let mut app = close_policy_tests::make_test_app(&path);
+        let ctx = egui::Context::default();
+        let act = |app: &mut DraftrApp, does: UiAction| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.handle_actions(ctx, vec![does.clone()]));
+        };
+        use crate::theme::ThemeId;
+        // Both ways High contrast can be saved: the switch, and the theme older versions wrote.
+        for (switch, theme) in [(true, ThemeId::WalnutBrass), (false, ThemeId::HighContrast)] {
+            (app.settings.high_contrast, app.settings.theme) = (switch, theme);
+            act(&mut app, UiAction::SetLook(Look::CommandDeck));
+            assert_eq!(app.settings.effective_look(), Look::CommandDeck);
+            act(&mut app, UiAction::SetLook(Look::Line));
+            // The promise has to survive closing Draftr.
+            app.settings = serde_json::from_str(&serde_json::to_string(&app.settings).unwrap()).unwrap();
+            act(&mut app, UiAction::SetLook(Look::Original));
+            assert!(app.settings.is_high_contrast(), "{theme:?}: High contrast was lost");
+        }
+        assert!(app.settings.theme == ThemeId::HighContrast || app.settings.high_contrast);
+        // Choosing something else inside a style is a new choice, so nothing comes back by surprise.
+        for choice in [UiAction::SetTheme(ThemeId::GildedLedger), UiAction::SetHighContrast(false)] {
+            app.settings.high_contrast = true;
+            act(&mut app, UiAction::SetLook(Look::Line));
+            act(&mut app, choice);
+            act(&mut app, UiAction::SetLook(Look::Original));
+            assert!(!app.settings.is_high_contrast());
+        }
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+
+    #[test]
+    fn the_character_never_claims_more_than_draftr_knows() {
+        let path = close_policy_tests::test_profile("look-honest-words");
+        let mut app = close_policy_tests::make_test_app(&path);
+        app.settings.look = Look::CommandDeck;
+        let ctx = egui::Context::default();
+        let until = Instant::now() + Duration::from_secs(9);
+        // A dictation that could not be pasted, so it was copied. Draftr is holding nothing.
+        app.snap.outcome = Some("Copied · Press Ctrl+V".into());
+        tick(&mut app, &ctx, 1.0);
+        assert_eq!(app.helper.lens.mode, Mode::Stuck);
+        assert_eq!(app.helper_words(), ("It's on your clipboard".into(), "Press Ctrl+V to paste it"));
+        assert_eq!(app.last_kept_words(), "", "not somebody else's words");
+        // A snippet picked with no app to paste into. Nothing failed, so nothing looks failed.
+        app.helper.note = Some((PasteNote::Copied, until));
+        tick(&mut app, &ctx, 2.0);
+        assert_eq!(app.helper.lens.mode, Mode::Idle);
+        assert_eq!(app.helper_words().0, "It's on your clipboard");
+        // Drafts and snippets move the character too.
+        app.snap.outcome = None;
+        app.helper.note = Some((PasteNote::Landed, until));
+        tick(&mut app, &ctx, 3.0);
+        assert_eq!(app.helper.lens.mode, Mode::Happy);
+        app.helper.landed = None;
+        tick(&mut app, &ctx, 4.0);
+        assert_eq!(app.helper.lens.mode, Mode::Idle, "one paste, one celebration");
+        app.helper.note = Some((PasteNote::Missed, until));
+        tick(&mut app, &ctx, 5.0);
+        assert_eq!(app.helper.lens.mode, Mode::Idle, "nothing is being held any more");
+        app.runtime.retained.push(("Draft text".into(), "Elevated window".into()));
+        tick(&mut app, &ctx, 6.0);
+        assert_eq!(app.helper.lens.mode, Mode::Stuck);
+        assert_eq!(app.last_kept_words(), "Draft text");
+        assert_eq!(app.helper_words().1, "I'm still holding your words");
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+
+    #[test]
+    fn orange_in_the_menu_never_competes_with_a_failed_paste() {
+        let path = close_policy_tests::test_profile("look-badges");
+        let mut app = close_policy_tests::make_test_app(&path);
+        app.meeting_ui.summarizing = true;
+        app.dictionary.suggestions = vec![Default::default()];
+        for look in [Look::CommandDeck, Look::Line] {
+            app.settings.look = look;
+            let p = app.palette();
+            for room in [Room::Meet, Room::Teach] {
+                let tone = app.badge_tone(&p, room, false, 0);
+                assert!(tone.is_some(), "the signal itself stays");
+                assert_ne!(tone, Some(p.amber), "{look:?} {room:?}");
+            }
         }
         drop(app);
         close_policy_tests::remove_test_profile(&path);
@@ -928,7 +1091,7 @@ mod tests {
             app.sync_look_room();
             let ctx = egui::Context::default();
             crate::app::install_fonts(&ctx);
-            let mut press = |app: &mut DraftrApp, key: Option<egui::Key>| {
+            let press = |app: &mut DraftrApp, key: Option<egui::Key>| {
                 let mut actions = Vec::new();
                 let modifiers = egui::Modifiers::NONE;
                 let events = key.map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });

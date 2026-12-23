@@ -48,11 +48,16 @@ impl Companion {
     }
 }
 
+/// The words are on your clipboard, waiting for you to paste them.
+pub fn is_copied(outcome: &str) -> bool {
+    outcome.starts_with("Copied · Press ")
+}
+
 /// How the character takes the message a finished recording leaves behind.
 pub fn feeling(outcome: &str) -> Mode {
     match outcome {
         PASTE_CONFIRMED | TEXT_SENT | "Added to Voice test" | "Review in Draftr" => Mode::Happy,
-        _ if outcome.starts_with("Copied · Press ") || crate::app::is_missed_delivery_outcome(outcome) => Mode::Stuck,
+        _ if is_copied(outcome) || crate::app::is_missed_delivery_outcome(outcome) => Mode::Stuck,
         _ => Mode::Idle,
     }
 }
@@ -102,7 +107,11 @@ impl State {
             return;
         }
         let c = self.companion.get_or_insert_with(Companion::new);
-        let (mode, motion) = (mode_of(card), if animated { Motion::Lively } else { Motion::Still });
+        let mode = match mode_of(card) {
+            Mode::Stuck if self.copied_on_purpose && is_copied(card.status) => Mode::Idle,
+            mode => mode,
+        };
+        let (mode, motion) = (mode, if animated { Motion::Lively } else { Motion::Still });
         let dt = c.last.replace(t).map_or(0.0, |last| (t - last) as f32);
         c.lens.voice = (mode == Mode::Listening).then(|| lens::loudness(level));
         c.lens.set_mode(mode, motion);
@@ -427,6 +436,23 @@ mod tests {
                 assert_eq!(frame(&ctx, &mut s, &card, mouse(at(&texts, "Cancel"), false)).0, Action::Cancel);
             }
         }
+    }
+
+    #[test]
+    fn copying_on_purpose_does_not_look_like_a_failed_paste() {
+        let mut card = listening("Copied · Press Ctrl+V");
+        card.recording = false;
+        for (on_purpose, mode) in [(false, Mode::Stuck), (true, Mode::Idle)] {
+            let mut s = bar(CommandDeck, true, &card);
+            s.copied_on_purpose = on_purpose;
+            s.tick_companion(&card, 1.0, 0.0, true);
+            assert_eq!(s.companion.unwrap().lens.mode, mode);
+        }
+        card.status = "Open Draftr to recover text";
+        let mut s = bar(Line, true, &card);
+        s.copied_on_purpose = true;
+        s.tick_companion(&card, 1.0, 0.0, true);
+        assert_eq!(s.companion.unwrap().lens.mode, Mode::Stuck, "a real failure still shows");
     }
 
     #[test]

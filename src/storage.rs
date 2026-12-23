@@ -639,6 +639,9 @@ pub struct Settings {
     /// Play the look's own recordings instead of `sound_pack`.
     #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
     pub look_sounds: bool,
+    /// Picking a look turned High contrast off, so returning to Original turns it on again.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub look_replaced_high_contrast: bool,
     #[serde(default)]
     pub dictation_only: bool,
     #[serde(default)]
@@ -1117,6 +1120,7 @@ impl Default for Settings {
             look: crate::look_style::Look::Original,
             look_shade: crate::look_style::LookShade::Auto,
             look_sounds: true,
+            look_replaced_high_contrast: false,
             dictation_only: false,
             mode_chosen: false,
             start_minimized_to_tray: false,

@@ -7124,6 +7124,7 @@ impl DraftrApp {
                 }
                 UiAction::SetTheme(t) => {
                     let prev_theme = self.settings.theme;
+                    self.settings.look_replaced_high_contrast = false;
                     if t == ThemeId::HighContrast {
                         self.settings.high_contrast = true;
                     } else {
@@ -7157,6 +7158,7 @@ impl DraftrApp {
                 }
                 UiAction::SetHighContrast(on) => {
                     self.settings.high_contrast = on;
+                    self.settings.look_replaced_high_contrast = false;
                     if !on && self.settings.theme == ThemeId::HighContrast {
                         self.settings.theme = ThemeId::CURATED[0];
                     }
@@ -7164,7 +7166,10 @@ impl DraftrApp {
                 UiAction::SetLook(look) => {
                     // Only the look changes. Every Original choice waits, untouched, for your return.
                     self.settings.look = look;
-                    if look != crate::look_style::Look::Original {
+                    if look == crate::look_style::Look::Original {
+                        self.settings.high_contrast |= std::mem::take(&mut self.settings.look_replaced_high_contrast);
+                    } else {
+                        self.settings.look_replaced_high_contrast |= self.settings.is_high_contrast();
                         self.settings.high_contrast = false;
                         if self.settings.theme == ThemeId::HighContrast {
                             self.settings.theme = ThemeId::CURATED[0];
@@ -10876,6 +10881,7 @@ impl DraftrApp {
             recording_error: sh.recording_error.clone(),
             outcome,
         };
+        self.helper.note = sh.paste_note;
         drop(sh);
         let preview_polishing = self
             .theme_preview_polish_started
@@ -16790,7 +16796,9 @@ impl DraftrApp {
             }
         }
         for look in crate::look_style::Look::ALL {
-            cmds.push(("Style", format!("Use the {} style", look.label().trim_start_matches("The ")), PCmd::Look(look)));
+            let off = look != crate::look_style::Look::Original && self.settings.is_high_contrast();
+            let note = if off { " (turns off High contrast)" } else { "" };
+            cmds.push(("Style", format!("Use the {} style{note}", look.label().trim_start_matches("The ")), PCmd::Look(look)));
         }
         if self.look() != crate::look_style::Look::Original {
             for shade in [crate::look_style::LookShade::Day, crate::look_style::LookShade::Night] {
@@ -17510,6 +17518,7 @@ impl DraftrApp {
         self.lantern
             .set_theme_palette(crate::look::bar_palette(&self.settings));
         self.lantern.set_look(crate::look::bar_look(&self.settings));
+        self.lantern.copied_on_purpose = self.copied_on_purpose();
 
         let recording = self.snap.phase == Phase::Recording;
         let has_retained_outcome = self
@@ -18224,7 +18233,33 @@ impl DraftrApp {
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::Appearance, ThemeId::Midnight, LayoutId::Compact, false, false, true),
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::System, ThemeId::Sage, LayoutId::Compact, false, false, true),
         ];
+        // Both redesigns: menu open and folded, Desk, Compact and Dictation Only, by day and by night.
+        use crate::look_style::{Look, LookShade};
+        let styled: Vec<(Look, LookShade, Page, LayoutId, bool, bool)> = [Look::CommandDeck, Look::Line]
+            .into_iter()
+            .flat_map(|look| {
+                [
+                    (look, LookShade::Day, Page::Dictate, LayoutId::Sidebar, false, false),
+                    (look, LookShade::Night, Page::Settings, LayoutId::Sidebar, true, false),
+                    (look, LookShade::Night, Page::Lab, LayoutId::Desk, false, false),
+                    (look, LookShade::Day, Page::Meetings, LayoutId::Compact, false, false),
+                    (look, LookShade::Night, Page::Dictate, LayoutId::Compact, false, true),
+                ]
+            })
+            .collect();
         ctx.request_repaint();
+        if let Some(&(look, shade, page, lay, collapsed, dict_only)) =
+            self.ui_check_step_idx.checked_sub(steps.len()).and_then(|i| styled.get(i))
+        {
+            (self.settings.look, self.settings.look_shade) = (look, shade);
+            (self.settings.theme, self.settings.high_contrast) = (ThemeId::CURATED[0], false);
+            (self.page, self.settings.layout) = (page, lay);
+            (self.settings.sidebar_collapsed, self.settings.dictation_only) = (collapsed, dict_only);
+            self.settings_ui.section = SettingsSection::Appearance;
+            self.tour_state.skip();
+            self.ui_check_step_idx += 1;
+            return;
+        }
         if self.ui_check_step_idx < steps.len() {
             let (pg, dict_tab, sec, th, lay, collapsed, tour_on, dict_only) = steps[self.ui_check_step_idx];
             self.page = if pg == Page::Style { Page::Settings } else { pg };
@@ -18257,7 +18292,15 @@ impl DraftrApp {
                 "tour_overlay": tour_on,
                 "dictation_only": dict_only,
                 "ok": true
-            })).collect::<Vec<_>>(),
+            })).chain(styled.iter().map(|(look, shade, pg, lay, collapsed, dict_only)| json!({
+                "page": pg.label(),
+                "style": look.label(),
+                "shade": shade.label(),
+                "layout": lay.label(),
+                "sidebar_collapsed": collapsed,
+                "dictation_only": dict_only,
+                "ok": true
+            }))).collect::<Vec<_>>(),
         });
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("result.json"), serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -19999,11 +20042,13 @@ struct LookKey {
 
 impl LookKey {
     fn of(s: &Settings, room: crate::look::Room) -> Self {
+        let look = s.effective_look();
         Self {
             theme: s.effective_theme(),
-            look: s.effective_look(),
+            look,
             night: crate::look::is_night(s),
-            room,
+            // Only the Line changes color between rooms.
+            room: if look == crate::look_style::Look::Line { room } else { crate::look::Room::Talk },
             zoom: s.zoom.to_bits(),
         }
     }

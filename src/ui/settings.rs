@@ -8324,6 +8324,14 @@ pub(crate) fn render_appearance(
         Some(&style_badge),
         false,
         |ui| {
+            if view.settings.effective_look() != crate::look_style::Look::Original {
+                ui.label(
+                    egui::RichText::new("For Original's floating bar. The style you're using now has its own.")
+                        .size(12.5)
+                        .color(p.muted),
+                );
+                ui.add_space(8.0);
+            }
             let animated = crate::lantern::animations_enabled();
             let now_t = ui.input(|i| i.time);
             let dt = if state.lantern_preview_t > 0.0 {

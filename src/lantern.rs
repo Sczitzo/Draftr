@@ -16,7 +16,7 @@ pub use action_pill::{
     draw_action_pill_in_ui, draw_action_pill_viewport, ActionPillAction, ActionPillState,
     ACTION_PILL_HEIGHT, ACTION_PILL_WIDTH,
 };
-pub use companion_bar::{companion_bar_size, feeling, BarLook};
+pub use companion_bar::{companion_bar_size, feeling, is_copied, BarLook};
 pub use snippet_launcher::{
     draw_snippet_launcher_viewport, SnippetLauncherAction, SnippetLauncherState,
     SNIPPET_LAUNCHER_HEIGHT, SNIPPET_LAUNCHER_WIDTH,
@@ -274,6 +274,8 @@ pub struct State {
     theme_palette: Option<crate::theme::Palette>,
     bar_look: Option<BarLook>,
     companion: Option<companion_bar::Companion>,
+    /// There was no app to paste into, so "Copied" is not bad news.
+    pub copied_on_purpose: bool,
     hovered: bool,
     exclude_from_capture: bool,
     demo_mode: bool,

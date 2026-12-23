@@ -192,6 +192,15 @@ pub enum RetainedKind {
 pub const PASTE_CONFIRMED: &str = "Paste confirmed";
 pub const TEXT_SENT: &str = "Text sent";
 
+/// How a draft or snippet landed, for the redesigns' character. Original never shows it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PasteNote {
+    Landed,
+    Missed,
+    /// There was no app to paste into, so Draftr copied it on purpose. Nothing failed.
+    Copied,
+}
+
 pub enum UiEvent {
     #[cfg(windows)]
     QuickMenu(Option<Target>),
@@ -252,6 +261,8 @@ pub struct Shared {
     pub recording_error: String,
     pub shortcut_error: String,
     pub paste_waiting: bool,
+    /// How the last draft or snippet landed. Only the redesigns' character reads it.
+    pub paste_note: Option<(PasteNote, Instant)>,
     pub active_draft: Option<(u64, u64)>,
     captured_draft: Option<(u64, u64)>,
     captured_in_app: bool,
@@ -766,6 +777,7 @@ impl Core {
                 recording_error: String::new(),
                 shortcut_error: String::new(),
                 paste_waiting: false,
+                paste_note: None,
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
@@ -2146,6 +2158,11 @@ impl Core {
         self.repaint();
     }
 
+    fn note_paste(&self, how: PasteNote, secs: f32) {
+        self.shared.lock().unwrap().paste_note = Some((how, Instant::now() + Duration::from_secs_f32(secs)));
+        self.repaint();
+    }
+
     pub fn set_shortcut_error(&self, message: &str) {
         self.shared.lock().unwrap().shortcut_error = message.to_owned();
         self.repaint();
@@ -2154,6 +2171,9 @@ impl Core {
     fn set_phase(&self, p: Phase) {
         let mut sh = self.shared.lock().unwrap();
         sh.phase = p;
+        if p != Phase::Idle {
+            sh.paste_note = None;
+        }
         if p == Phase::Recording {
             sh.started = Some(Instant::now());
         } else if p == Phase::Idle {
@@ -2167,10 +2187,20 @@ impl Core {
         self.repaint();
     }
 
+    /// The redesign whose own recordings may play right now. A meeting gets the same short chimes
+    /// as in Original, because it records what your speakers play.
+    fn cue_look(&self) -> Option<(crate::look_style::Look, bool)> {
+        if self.meeting_recording_only() {
+            return None;
+        }
+        crate::look::own_sounds(&self.settings.lock().unwrap())
+    }
+
     pub fn cue(&self, c: Cue) {
-        let (sounds, pack, own) = {
+        let own = self.cue_look();
+        let (sounds, pack) = {
             let s = self.settings.lock().unwrap();
-            (s.sounds, s.sound_pack.clone(), crate::look::own_sounds(&s))
+            (s.sounds, s.sound_pack.clone())
         };
         if sounds && !self.preview {
             match own {
@@ -6463,6 +6493,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         reason: "Draftr was the active window. Copy and paste where you want the draft.".into(),
                     });
                     core.set_status("Open Draftr to copy the saved draft.");
+                    core.note_paste(PasteNote::Missed, 15.0);
                     core.cue(Cue::DeliveryMissed);
                     core.draft_delivery_pending.store(false, Ordering::Release);
                     continue;
@@ -6478,7 +6509,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                 }
                 let settings = core.settings();
                 let allow_ctrl_v = allow_ctrl_v_for_settings(&settings);
-                match crate::winput::deliver_draft(&text, target, allow_ctrl_v, settings.restore_clipboard) {
+                let sent = crate::winput::deliver_draft(&text, target, allow_ctrl_v, settings.restore_clipboard);
+                core.note_paste(if sent.is_ok() { PasteNote::Landed } else { PasteNote::Missed }, if sent.is_ok() { 3.0 } else { 15.0 });
+                match sent {
                     Ok(crate::winput::Delivery::Confirmed) => core.set_status("Draft paste confirmed."),
                     Ok(_) => core.set_status("Draft sent to the original app."),
                     Err(
@@ -6577,9 +6610,11 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                     )
                 };
 
+                let no_target = matches!(&disposition, SnippetDisposition::CopyFallback(why) if why.starts_with("No external app target"));
                 match disposition {
                     SnippetDisposition::Pasted => {
                         core.set_status("Snippet pasted.");
+                        core.note_paste(PasteNote::Landed, 3.0);
                     }
                     SnippetDisposition::CopyFallback(fallback_reason) => {
                         if !core.preview && !crate::winput::clipboard_recovery_pending() {
@@ -6595,6 +6630,9 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         },
                                         4.0,
                                     );
+                                    if no_target {
+                                        core.note_paste(PasteNote::Copied, 4.0);
+                                    }
                                     core.set_status("Snippet copied — press Ctrl+V.");
                                 }
                                 Err(_) => {
@@ -6604,6 +6642,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         kind: RetainedKind::Draft,
                                     });
                                     core.set_status("Open Draftr to copy the snippet.");
+                                    core.note_paste(PasteNote::Missed, 15.0);
                                     core.cue(Cue::DeliveryMissed);
                                 }
                             }
@@ -6614,6 +6653,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                 kind: RetainedKind::Draft,
                             });
                             core.set_status("Open Draftr to copy the snippet.");
+                            core.note_paste(PasteNote::Missed, 15.0);
                             core.cue(Cue::DeliveryMissed);
                         }
                     }
@@ -11815,6 +11855,7 @@ mod offline_flow {
                 recording_error: String::new(),
                 shortcut_error: String::new(),
                 paste_waiting: false,
+                paste_note: None,
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
@@ -14420,6 +14461,38 @@ mod tests {
     }
 
     #[test]
+    fn a_snippet_that_could_not_be_pasted_reaches_the_character_until_you_talk_again() {
+        let (core, events) = Core::new(Settings::default(), true);
+        // Holding the claim keeps the loop from loading a real speech model.
+        let claim = core.begin_engine_reload().expect("nothing is loading yet");
+        let (tx, rx) = mpsc::channel();
+        let engine = { let core = core.clone(); std::thread::spawn(move || controller(core, rx)) };
+        let snippet = crate::snippets::Snippet { trigger: "sig".into(), expansion: "Kind regards".into(), ..Default::default() };
+        tx.send(Cmd::DeliverSnippet { snippet, target: None }).unwrap();
+        drop(tx);
+        engine.join().unwrap();
+        drop(claim);
+        let note = core.shared.lock().unwrap().paste_note.expect("the character hears about it");
+        assert_eq!(note.0, PasteNote::Missed);
+        assert!(note.1 > Instant::now());
+        assert!(events.try_iter().any(|e| matches!(e, UiEvent::Retained { text, .. } if text == "Kind regards")), "and the words are safe");
+        core.set_phase(Phase::Idle);
+        assert!(core.shared.lock().unwrap().paste_note.is_some());
+        core.set_phase(Phase::Recording);
+        assert_eq!(core.shared.lock().unwrap().paste_note, None, "old news ends when you talk again");
+    }
+
+    #[test]
+    fn a_meeting_hears_the_same_short_chimes_in_every_style() {
+        let (core, _) = Core::new(Settings { look: crate::look_style::Look::Line, ..Settings::default() }, true);
+        assert!(core.cue_look().is_some());
+        core.meeting.lock().unwrap().active = true;
+        assert_eq!(core.cue_look(), None, "the long recordings stay out of a meeting");
+        core.meeting.lock().unwrap().transcribing = true;
+        assert!(core.cue_look().is_some(), "nobody is recording any more");
+    }
+
+    #[test]
     fn meeting_mid_call_dictation_gate_live_notes_and_dictionary_postpass() {
         let (core, _) = Core::new(Settings::default(), true);
         assert!(!core.meeting_recording_only());
@@ -15190,6 +15263,7 @@ mod tests {
                 recording_error: String::new(),
                 shortcut_error: String::new(),
                 paste_waiting: false,
+                paste_note: None,
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
@@ -15616,6 +15690,7 @@ mod tests {
                 recording_error: String::new(),
                 shortcut_error: String::new(),
                 paste_waiting: false,
+                paste_note: None,
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
@@ -15764,6 +15839,7 @@ mod tests {
                 recording_error: String::new(),
                 shortcut_error: String::new(),
                 paste_waiting: false,
+                paste_note: None,
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
@@ -17539,6 +17615,7 @@ mod tests {
                 recording_error: String::new(),
                 shortcut_error: String::new(),
                 paste_waiting: false,
+                paste_note: None,
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
@@ -18352,6 +18429,7 @@ mod tests {
                 recording_error: String::new(),
                 shortcut_error: String::new(),
                 paste_waiting: false,
+                paste_note: None,
                 active_draft: None,
                 captured_draft: None,
                 captured_in_app: false,
