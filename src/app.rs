@@ -23601,6 +23601,60 @@ mod close_policy_tests {
         remove_test_profile(&path);
     }
 
+    fn ask_screen_reply(answer: &str, streaming: bool) -> crate::engine::AssistantReply {
+        crate::engine::AssistantReply {
+            question: "Is it safe to delete this?".into(),
+            answer: answer.into(),
+            app_name: Some("File Explorer".into()),
+            scope_label: "Active window".into(),
+            provider_label: "Local".into(),
+            tts_note: None,
+            error: None,
+            streaming,
+        }
+    }
+
+    #[test]
+    fn ask_screen_red_dismissed_answer_stays_dismissed() {
+        let path = test_profile("ask-dismiss");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.assistant_reply = Some(ask_screen_reply("Partial", true));
+        // The worker's final answer is already queued when the user clicks Dismiss.
+        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply("Final", false)));
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DismissAssistantReply]);
+        app.drain_events();
+        let shown = app.assistant_reply.as_ref().map(|r| r.answer.clone());
+        remove_test_profile(&path);
+        assert_eq!(shown, None, "a dismissed answer came back");
+    }
+
+    #[test]
+    fn ask_screen_red_older_answer_never_replaces_newer() {
+        let path = test_profile("ask-order");
+        let mut app = make_test_app(&path);
+        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply("Newer question's answer", false)));
+        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply("Older question's answer", false)));
+        app.drain_events();
+        let shown = app.assistant_reply.as_ref().map(|r| r.answer.clone());
+        remove_test_profile(&path);
+        assert_eq!(shown.as_deref(), Some("Newer question's answer"));
+    }
+
+    #[test]
+    fn ask_screen_red_cut_off_answer_is_labelled_when_sent_on() {
+        let path = test_profile("ask-partial");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.snap.phase = crate::engine::Phase::Idle;
+        app.assistant_reply = Some(ask_screen_reply("Only proceed if", true));
+        app.reconcile_assistant_reply_streaming();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::SendAssistantToLab]);
+        let draft = app.lab_ui.draft.clone();
+        remove_test_profile(&path);
+        assert!(draft.to_lowercase().contains("incomplete"), "sent on with no warning: {draft:?}");
+    }
+
     #[test]
     fn legacy_style_opens_writing_preferences_from_cold_and_running_app() {
         use super::Page;
