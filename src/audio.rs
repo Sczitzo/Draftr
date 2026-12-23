@@ -1,5 +1,7 @@
 //! Microphone capture and the little sound cues.
 
+use crate::look::sounds::{self, Sound};
+use crate::look_style::Look;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -2631,11 +2633,55 @@ pub fn play_cue(cue: Cue) {
 pub fn play_cue_pack(cue: Cue, pack: &str) {
     let pack = pack.trim().to_ascii_lowercase();
     std::thread::spawn(move || {
-        let _ = play(cue, &pack);
+        let _ = play(|rate| {
+            let (total, mut next) = cue_samples_for_pack(cue, &pack, rate);
+            (total, move || [next(); 2])
+        });
     });
 }
 
-fn play(cue: Cue, pack: &str) -> Result<(), String> {
+/// Goes up each time the microphone opens. Longer sounds that began earlier fade out when it does.
+static MIC_OPENED: AtomicU32 = AtomicU32::new(0);
+const HUSH_SECS: f32 = 0.025;
+
+/// Quiets a redesign's sounds at once, so none of them ends up in a recording.
+pub fn hush_look_sounds() {
+    MIC_OPENED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Plays one of a redesign's own recordings.
+pub fn play_look_sound(look: Look, night: bool, sound: Sound) {
+    if sound == Sound::Start {
+        hush_look_sounds();
+    }
+    let born = MIC_OPENED.load(Ordering::Relaxed);
+    std::thread::spawn(move || {
+        let _ = play(|rate| {
+            let clip = sounds::render(look, night, sound, rate);
+            let total = clip.len();
+            let hush = move || MIC_OPENED.load(Ordering::Relaxed) != born;
+            (total, fade_when(clip, rate, hush))
+        });
+    });
+}
+
+fn fade_when(clip: Vec<[f32; 2]>, rate: f32, hush: impl Fn() -> bool + Send) -> impl FnMut() -> [f32; 2] + Send {
+    let mut left = 1.0_f32;
+    let mut clip = clip.into_iter();
+    move || {
+        if hush() {
+            left = (left - 1.0 / (HUSH_SECS * rate)).max(0.0);
+        }
+        clip.next().unwrap_or_default().map(|v| v * left)
+    }
+}
+
+/// Plays samples on the default speaker. `make` gets the speaker's rate and gives back how many
+/// samples there are and a source of left and right pairs.
+fn play<N>(make: impl FnOnce(f32) -> (usize, N)) -> Result<(), String>
+where
+    N: FnMut() -> [f32; 2] + Send + 'static,
+{
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no speaker")?;
     let cfg = device.default_output_config().map_err(|e| e.to_string())?;
@@ -2643,14 +2689,14 @@ fn play(cue: Cue, pack: &str) -> Result<(), String> {
     let config: cpal::StreamConfig = cfg.into();
     let rate = config.sample_rate.0 as f32;
     let ch = config.channels.max(1) as usize;
-    let (total, mut next) = cue_samples_for_pack(cue, pack, rate);
+    let (total, mut next) = make(rate);
     let stream = match fmt {
         cpal::SampleFormat::F32 => device.build_output_stream(
             &config,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 for frame in data.chunks_mut(ch) {
                     let v = next();
-                    frame.fill(v);
+                    frame.iter_mut().zip(v.iter().cycle()).for_each(|(to, v)| *to = *v);
                 }
             },
             |_| {},
@@ -2660,8 +2706,8 @@ fn play(cue: Cue, pack: &str) -> Result<(), String> {
             &config,
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                 for frame in data.chunks_mut(ch) {
-                    let v = (next() * 32767.0) as i16;
-                    frame.fill(v);
+                    let v = next().map(|v| (v * 32767.0) as i16);
+                    frame.iter_mut().zip(v.iter().cycle()).for_each(|(to, v)| *to = *v);
                 }
             },
             |_| {},
@@ -2795,6 +2841,24 @@ pub(crate) fn cue_samples_for_pack(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_look_sound_is_gone_within_a_moment_of_the_microphone_opening() {
+        let (rate, open_at) = (48_000.0, 1_000);
+        let opened = std::sync::Arc::new(AtomicBool::new(false));
+        let mic = opened.clone();
+        let mut next = super::fade_when(vec![[0.5, -0.25]; 10_000], rate, move || mic.load(Ordering::Relaxed));
+        let out: Vec<[f32; 2]> = (0..9_000)
+            .map(|i| {
+                opened.store(i >= open_at, Ordering::Relaxed);
+                next()
+            })
+            .collect();
+        assert!(out[..open_at].iter().all(|s| *s == [0.5, -0.25]), "untouched until then");
+        let gone = open_at + (super::HUSH_SECS * rate) as usize + 1;
+        assert!(out[gone..].iter().flatten().all(|v| *v == 0.0), "silent after {} ms", super::HUSH_SECS * 1000.0);
+        assert!(out.windows(2).all(|w| (w[0][0] - w[1][0]).abs() < 0.01 || w[1] == [0.0; 2]), "no click");
+    }
+
     use super::*;
 
     fn rms(xs: &[f32]) -> f32 {

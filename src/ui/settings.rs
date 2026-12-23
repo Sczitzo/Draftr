@@ -60,6 +60,28 @@ pub(crate) const SOUND_PACK_OPTIONS: &[(&str, &str)] = &[
     ("crisp", "Crisp"),
     ("minimal", "Minimal"),
 ];
+/// The sound choices: the style's own recordings first when a redesign is on, then the four packs.
+/// Also returns the one in use.
+pub(crate) fn sound_choices(s: &crate::storage::Settings) -> (Vec<(&'static str, &'static str)>, &'static str) {
+    let look = s.effective_look();
+    let own = (look != crate::look_style::Look::Original).then(|| ("look", look.label()));
+    let saved = s.sound_pack.trim();
+    let current = if crate::look::own_sounds(s).is_some() {
+        "look"
+    } else {
+        SOUND_PACK_OPTIONS.iter().find(|&&(id, _)| id.eq_ignore_ascii_case(saved)).map_or("default", |&(id, _)| id)
+    };
+    (own.into_iter().chain(SOUND_PACK_OPTIONS.iter().copied()).collect(), current)
+}
+
+pub(crate) fn pick_sounds(id: &str) -> UiAction {
+    if id == "look" {
+        UiAction::SetLookSounds(true)
+    } else {
+        UiAction::SetSoundPack(id.to_owned())
+    }
+}
+
 const MCP_CLIENT_BUTTONS: &[(&str, &str)] = &[
     ("claude-desktop", "Claude Desktop"),
     ("cursor", "Cursor"),
@@ -3580,19 +3602,20 @@ fn render_general_behavior_card(
                 bottom: 0,
             })
             .show(ui, |ui| {
+                let (choices, sound_now) = sound_choices(view.settings);
                 ui.add_enabled_ui(sounds, |ui| {
                     setting_row(
                         ui,
                         p,
                         "Sound pack",
-                        Some("Chime profile (default, soft, crisp, or minimal)."),
+                        Some(if sound_now == "look" {
+                            "Recorded glass, wood and clay: recording, clicks and moving around."
+                        } else {
+                            "Chime profile (default, soft, crisp, or minimal)."
+                        }),
                         |ui| {
-                            let saved_pack = view.settings.sound_pack.trim();
-                            let mut selected_pack = SOUND_PACK_OPTIONS
-                                .iter()
-                                .find(|&&(id, _)| id.eq_ignore_ascii_case(saved_pack))
-                                .map_or("default", |&(id, _)| id);
-                            let sel_lbl = SOUND_PACK_OPTIONS
+                            let mut selected_pack = sound_now;
+                            let sel_lbl = choices
                                 .iter()
                                 .find_map(|&(id, lbl)| (id == selected_pack).then_some(lbl))
                                 .unwrap_or("Default");
@@ -3602,9 +3625,9 @@ fn render_general_behavior_card(
                                 &mut selected_pack,
                                 sel_lbl,
                                 145.0,
-                                SOUND_PACK_OPTIONS,
+                                &choices,
                             ) {
-                                actions.push(UiAction::SetSoundPack(selected_pack.to_owned()));
+                                actions.push(pick_sounds(selected_pack));
                             }
                         },
                     );

@@ -2168,12 +2168,15 @@ impl Core {
     }
 
     pub fn cue(&self, c: Cue) {
-        let (sounds, pack) = {
+        let (sounds, pack, own) = {
             let s = self.settings.lock().unwrap();
-            (s.sounds, s.sound_pack.clone())
+            (s.sounds, s.sound_pack.clone(), crate::look::own_sounds(&s))
         };
         if sounds && !self.preview {
-            audio::play_cue_pack(c, &pack);
+            match own {
+                Some((look, night)) => audio::play_look_sound(look, night, c.into()),
+                None => audio::play_cue_pack(c, &pack),
+            }
         }
     }
 

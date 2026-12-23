@@ -23,6 +23,10 @@ Windows tray icon:
 Embedded brand font (`assets/fonts/Sora-SemiBold.ttf`, converted to static SemiBold from Google Fonts):
 - Sora (https://github.com/sora-xor/sora-font, commit `7f9a9c5d0ccd1c099cfac420aa27133df1c5fdc4`, SIL Open Font License 1.1)
 
+Embedded sound recordings for the Command deck and The Line styles (`assets/sounds/*.wav`, cut, tuned and mixed for Draftr; both sources are public domain under CC0 1.0):
+- Versilian Community Sample Library (https://github.com/sgossner/VCSL, commit `c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e`, CC0 1.0): hand chimes, wine glasses, marimba, ocarina
+- Fantasy Accessory SFX Library by janschupke (https://opengameart.org/content/fantasy-accessory-sfx-library, `accessory.zip`, SHA-256 `1d1166b2469be771d8894cd77ffcd6d500bcb676e2b6cb1c9cecacf97e957217`, CC0 1.0): glass vials, glass and clay bottles, wooden bowl
+
 Optional on-demand built-in local AI runtime (downloaded only if requested by the user into `%LOCALAPPDATA%\Draftr\runtimes\llama-cpp\`, run strictly as an isolated child process):
 - llama.cpp (https://github.com/ggml-org/llama.cpp, release `b12900`, asset `llama-b12900-bin-win-vulkan-x64.zip`, MIT License)
 

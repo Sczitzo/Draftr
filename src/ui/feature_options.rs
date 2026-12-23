@@ -1091,14 +1091,11 @@ fn render_window_options_body(
                         }
                         compact_divider(ui, p);
                         // Merged Sound cues + Sound pack into one pop-up button
+                        let (sound_choices, sound_now) = settings::sound_choices(view.settings);
                         let sound_label = if !view.settings.sounds {
                             "Off"
                         } else {
-                            let saved = view.settings.sound_pack.trim();
-                            settings::SOUND_PACK_OPTIONS
-                                .iter()
-                                .find(|&&(id, _)| id.eq_ignore_ascii_case(saved))
-                                .map_or("Default", |&(_, lbl)| lbl)
+                            sound_choices.iter().find(|c| c.0 == sound_now).map_or("Default", |c| c.1)
                         };
                         compact_control_row(
                             ui,
@@ -1122,12 +1119,8 @@ fn render_window_options_body(
                                         {
                                             picked = Some(None);
                                         }
-                                        for &(pack_id, pack_lbl) in settings::SOUND_PACK_OPTIONS {
-                                            let is_cur = view.settings.sounds
-                                                && view
-                                                    .settings
-                                                    .sound_pack
-                                                    .eq_ignore_ascii_case(pack_id);
+                                        for &(pack_id, pack_lbl) in &sound_choices {
+                                            let is_cur = view.settings.sounds && sound_now == pack_id;
                                             if ui.selectable_label(is_cur, pack_lbl).clicked()
                                                 && !is_cur
                                             {
@@ -1143,7 +1136,7 @@ fn render_window_options_body(
                                             if !view.settings.sounds {
                                                 actions.push(UiAction::SetSounds(true));
                                             }
-                                            actions.push(UiAction::SetSoundPack(pack.to_owned()));
+                                            actions.push(settings::pick_sounds(pack));
                                         }
                                     }
                                 }

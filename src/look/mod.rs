@@ -7,6 +7,7 @@ mod hand;
 pub mod ink;
 pub mod lens;
 mod letters;
+pub mod sounds;
 
 pub use ink::Room;
 
@@ -173,6 +174,12 @@ pub fn active_palette(s: &Settings, room: Room) -> Palette {
 pub fn bar_palette(s: &Settings) -> Option<Palette> {
     let theme = s.effective_theme();
     palette(s.effective_look(), is_night(s), Room::Talk).or_else(|| theme.is_textured().then(|| theme.palette()))
+}
+
+/// The look and shade whose own recordings play, or `None` for the chosen sound pack.
+pub fn own_sounds(s: &Settings) -> Option<(Look, bool)> {
+    let look = s.effective_look();
+    (look != Look::Original && s.look_sounds).then(|| (look, is_night(s)))
 }
 
 /// The redesign the floating bar should wear, if one is on.

@@ -6892,7 +6892,12 @@ impl DraftrApp {
                 UiAction::SetSoundPack(pack) => {
                     let normalized = pack.trim().to_ascii_lowercase();
                     if matches!(normalized.as_str(), "default" | "soft" | "crisp" | "minimal") {
-                        let changed = self.settings.sound_pack != normalized;
+                        // Picking a pack while a redesign plays its own sounds means you want the pack.
+                        let own = crate::look::own_sounds(&self.settings).is_some();
+                        let changed = own || self.settings.sound_pack != normalized;
+                        if own {
+                            self.settings.look_sounds = false;
+                        }
                         self.settings.sound_pack = normalized.clone();
                         if changed && self.settings.sounds && !self.preview() {
                             audio::play_cue_pack(audio::Cue::Copied, &normalized);
@@ -7165,9 +7170,13 @@ impl DraftrApp {
                             self.settings.theme = ThemeId::CURATED[0];
                         }
                     }
+                    self.helper.picked_look = true;
                 }
                 UiAction::SetLookShade(shade) => self.settings.look_shade = shade,
-                UiAction::SetLookSounds(on) => self.settings.look_sounds = on,
+                UiAction::SetLookSounds(on) => {
+                    self.settings.look_sounds = on;
+                    self.play_look_sound(crate::look::sounds::Sound::Done);
+                }
                 UiAction::SetLayout(l) => self.settings.layout = l,
                 UiAction::SetZoom(z) => {
                     let snapped = ((z.clamp(0.85, 1.60) * 20.0).round() / 20.0).clamp(0.85, 1.60);
@@ -18650,6 +18659,7 @@ impl eframe::App for DraftrApp {
         }
         self.update_focused_draftr_field(ctx);
         self.handle_actions(ctx, actions);
+        self.click_sounds(ctx);
         self.sync_voice_ai_auto_refresh();
         if self.palette_open {
             self.command_palette(ctx, &p);

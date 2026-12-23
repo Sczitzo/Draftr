@@ -192,6 +192,21 @@ fn miniature(painter: &Painter, r: Rect, settings: &Settings, look: Look) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_redesign_adds_its_own_sounds_to_the_list_and_original_keeps_its_four() {
+        use super::super::settings::{pick_sounds, sound_choices};
+        let mut s = Settings { sound_pack: "Crisp".into(), ..Default::default() };
+        let (packs, now) = sound_choices(&s);
+        assert_eq!((packs.len(), now), (4, "crisp"));
+        s.look = Look::Line;
+        let (choices, now) = sound_choices(&s);
+        assert_eq!((choices.len(), choices[0], now), (5, ("look", "The Line"), "look"));
+        s.look_sounds = false;
+        assert_eq!(sound_choices(&s).1, "crisp", "the pack you had is still there");
+        assert!(matches!(pick_sounds("look"), UiAction::SetLookSounds(true)));
+        assert!(matches!(pick_sounds("soft"), UiAction::SetSoundPack(p) if p == "soft"));
+    }
+
     fn press(settings: &Settings, find: &str) -> Vec<UiAction> {
         let ctx = egui::Context::default();
         crate::app::install_fonts(&ctx);
