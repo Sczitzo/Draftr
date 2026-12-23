@@ -22,6 +22,8 @@ pub enum CanvasMotif {
     LiquidLightShow,
     /// Command deck's rings around its character.
     DeckArcs,
+    /// The Line: flat color, no pattern anywhere.
+    Plain,
 }
 
 /// Physical surface material texture decoupled from `CanvasMotif` so each of the 8 blind-tested

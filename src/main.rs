@@ -355,11 +355,15 @@ fn main() -> eframe::Result<()> {
     } else {
         opts.layout.unwrap_or(settings.layout)
     };
+    let look = opts.look.unwrap_or_else(|| settings.effective_look());
     let saved_effective_theme = settings.effective_theme();
     let size = if opts.lantern_preview.is_some() {
         [620.0, 740.0]
     } else if opts.theme_preview.is_some() && layout != LayoutId::Compact {
         [1080.0, 760.0]
+    } else if opts.demo_lantern && look != look_style::Look::Original {
+        let size = lantern::companion_bar_size(look);
+        [size.x, size.y]
     } else if opts.demo_lantern {
         if opts.demo_polishing {
             if opts.theme.unwrap_or(saved_effective_theme).is_textured() {
@@ -416,7 +420,6 @@ fn main() -> eframe::Result<()> {
         .with_inner_size(size)
         .with_min_inner_size(min_size)
         .with_icon(mark::window_icon({
-            let look = opts.look.unwrap_or_else(|| if preview { look_style::Look::Original } else { settings.effective_look() });
             if look == look_style::Look::Original {
                 mark::theme_accent(effective_theme)
             } else {

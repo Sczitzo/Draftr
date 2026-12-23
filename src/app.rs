@@ -13064,7 +13064,7 @@ impl DraftrApp {
                         |ui| {
                             ui.set_max_width(left_w);
                             ui.spacing_mut().item_spacing.x = if narrow { 6.0 } else { 8.0 };
-                            ui::widgets::brand_mark(ui, p, mark_size);
+                            self.shell_mark(ui, p, mark_size, &mut actions);
                             if show_wordmark {
                                 ui.add_space(2.0);
                                 ui::widgets::brand_wordmark(ui, p, 18.5);
@@ -14777,7 +14777,7 @@ impl DraftrApp {
                                         .show(ui, |ui| {
                                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                                 ui.spacing_mut().item_spacing.x = nav.item_gap;
-                                                ui::widgets::brand_mark(ui, p, nav.mark_size);
+                                                self.shell_mark(ui, p, nav.mark_size, &mut actions);
                                                 if nav.show_wordmark {
                                                     ui.add_space(4.0);
                                                     ui::widgets::brand_wordmark(ui, p, 19.0);
@@ -15237,7 +15237,7 @@ impl DraftrApp {
                         );
                         ui.horizontal(|ui| {
                             ui.set_height(48.0);
-                            ui::widgets::brand_mark(ui, p, 24.0);
+                            self.shell_mark(ui, p, 24.0, &mut actions);
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new(if self.page.is_writing_tool() { "Writing" } else { self.page.label() })
@@ -17499,7 +17499,8 @@ impl DraftrApp {
         self.lantern.set_high_contrast(self.settings.is_high_contrast());
         self.lantern.set_style(self.settings.lantern_style);
         self.lantern
-            .set_theme_palette(crate::look::bar_palette(&self.settings, self.look_room));
+            .set_theme_palette(crate::look::bar_palette(&self.settings));
+        self.lantern.set_look(crate::look::bar_look(&self.settings));
 
         let recording = self.snap.phase == Phase::Recording;
         let has_retained_outcome = self
@@ -17595,7 +17596,7 @@ impl DraftrApp {
             }
             let t = ctx.input(|i| i.time);
             let title = self.lantern.window_title();
-            let palette = self.palette();
+            let palette = crate::look::active_palette(&self.settings, crate::look::Room::Talk);
             let (hotkey_lbl, _) = self.hotkey_display_parts();
             let anchor = self
                 .action_pill
@@ -17636,7 +17637,7 @@ impl DraftrApp {
                         return lantern::ActionPillAction::None;
                     }
                     ctx.request_repaint_after(self.lantern.repaint_delay(false));
-                    lantern::draw_action_pill_viewport(
+                    let action = lantern::draw_action_pill_viewport(
                         ctx,
                         &palette,
                         &self.action_pill,
@@ -17644,16 +17645,20 @@ impl DraftrApp {
                         quiet_mode,
                         t,
                         audio_level,
-                    )
+                    );
+                    self.lantern.restyle(ctx);
+                    action
                 },
             );
             ctx.request_repaint_after(self.lantern.repaint_delay(false));
             self.handle_action_pill_action(pill_action);
             return;
         }
+        // A redesign's bar says "done" for a moment after your words land.
+        let landed = self.snap.phase == Phase::Idle && !show_reply_card && self.just_landed();
         if self.preview()
             || !self.settings.floating_card
-            || (self.snap.phase == Phase::Idle && !has_retained_outcome && !recovery)
+            || (self.snap.phase == Phase::Idle && !has_retained_outcome && !recovery && !landed)
             || (self.snap.phase == Phase::Idle && is_missed_outcome && !recovery)
         {
             self.lantern.clear();
@@ -17682,6 +17687,7 @@ impl DraftrApp {
             (_, Phase::Working) if snap.live_note == "Thinking…" => "Thinking…",
             (_, Phase::Working) if snap.live_note == "Speaking…" => "Speaking…",
             (_, Phase::Working) => "Working…",
+            _ if landed => lantern::LANDED,
             _ => snap.outcome.as_deref().unwrap_or("Ready"),
         };
         let t = ctx.input(|i| i.time);
@@ -17745,7 +17751,9 @@ impl DraftrApp {
                     }
                     let delay = self.lantern.repaint_delay(false);
                     ctx.request_repaint_after(delay);
-                    self.lantern.draw_compact_recovery(ctx, &rec_card)
+                    let action = self.lantern.draw_compact_recovery(ctx, &rec_card);
+                    self.lantern.restyle(ctx);
+                    action
                 },
             );
             ctx.request_repaint_after(self.lantern.repaint_delay(false));
@@ -17926,7 +17934,7 @@ impl DraftrApp {
             return;
         }
         let title = format!("Draftr - Quick Snippets ({})", std::process::id());
-        let palette = self.palette();
+        let palette = crate::look::active_palette(&self.settings, crate::look::Room::Talk);
         let anchor = self
             .snippet_launcher
             .target
@@ -17990,12 +17998,14 @@ impl DraftrApp {
                     }
                     _ => {}
                 }
-                lantern::draw_snippet_launcher_viewport(
+                let action = lantern::draw_snippet_launcher_viewport(
                     ctx,
                     &palette,
                     &mut self.snippet_launcher,
                     &snippets,
-                )
+                );
+                self.lantern.restyle(ctx);
+                action
             },
         );
         match action {
@@ -18312,7 +18322,8 @@ impl eframe::App for DraftrApp {
             self.lantern.set_high_contrast(self.settings.is_high_contrast());
             self.lantern.set_style(self.settings.lantern_style);
             self.lantern
-                .set_theme_palette(crate::look::bar_palette(&self.settings, self.look_room));
+                .set_theme_palette(crate::look::bar_palette(&self.settings));
+            self.lantern.set_look(crate::look::bar_look(&self.settings));
             self.lantern.set_polishing(
                 demo_polishing,
                 if demo_polishing { "We should clean up the" } else { "" },
@@ -18320,7 +18331,7 @@ impl eframe::App for DraftrApp {
             self.lantern.update(&card, t, 0.092, true);
             self.lantern
                 .use_regular_recording_design(&card, self.settings.lantern_dodge);
-            if demo_polishing {
+            if demo_polishing && self.look() == crate::look_style::Look::Original {
                 let _ = self.lantern.draw(ctx, &card, t, true);
             } else {
                 let _ = self.lantern.draw_recording_card_demo(ctx, &card, t);
@@ -20083,8 +20094,10 @@ pub(crate) fn install_look_fonts(ctx: &egui::Context, look: crate::look_style::L
     if look == crate::look_style::Look::CommandDeck {
         let dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
         if let Ok(b) = std::fs::read(dir.join("bahnschrift.ttf")) {
-            fonts.font_data.insert("deck".into(), Arc::new(FontData::from_owned(b)));
-            for family in [&mut prop, &mut semi, &mut humanist] {
+            // Bahnschrift sits a little high in its line, so nudge it back to the middle.
+            let tweak = egui::FontTweak { y_offset_factor: 0.11, ..Default::default() };
+            fonts.font_data.insert("deck".into(), Arc::new(FontData::from_owned(b).tweak(tweak)));
+            for family in [&mut prop, &mut semi, &mut humanist, &mut serif] {
                 family.insert(0, "deck".into());
             }
         }
@@ -20101,6 +20114,7 @@ pub(crate) fn install_look_fonts(ctx: &egui::Context, look: crate::look_style::L
     }
     if look == crate::look_style::Look::Line {
         humanist.insert(0, "sora-semibold".into());
+        serif.insert(0, "sora-semibold".into());
     }
     fonts.families.insert(FontFamily::Name("lantern-transcript".into()), transcript);
     fonts.families.insert(FontFamily::Proportional, prop);

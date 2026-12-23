@@ -922,7 +922,12 @@ pub fn render_dictionary_and_snippets(
     let snip_count = view.settings.snippets.len();
     let pending_dot = (!view.dictionary.suggestions.is_empty()).then_some(p.accent);
 
+    // The redesigns show these two, with their counts, in the strip above the page.
+    let tabs_above = crate::look::has_room_tabs(view.settings);
     let render_tabs = |ui: &mut Ui, state: &mut DictionaryUiState| {
+        if tabs_above {
+            return;
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for tab in DictionaryTab::ALL {

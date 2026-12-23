@@ -144,7 +144,7 @@ fn line(night: bool, room: Room) -> Palette {
         grid: None,
         textured: false,
         tactile_3d: false,
-        motif: CanvasMotif::None,
+        motif: CanvasMotif::Plain,
         material: MaterialTexture::None,
     }
 }
@@ -168,9 +168,17 @@ pub fn active_palette(s: &Settings, room: Room) -> Palette {
 }
 
 /// Colors for the floating bar. Plain Original themes keep its classic warm finish.
-pub fn bar_palette(s: &Settings, room: Room) -> Option<Palette> {
+///
+/// Talking belongs to the Talk room, so the bar keeps those colors whichever page is open.
+pub fn bar_palette(s: &Settings) -> Option<Palette> {
     let theme = s.effective_theme();
-    palette(s.effective_look(), is_night(s), room).or_else(|| theme.is_textured().then(|| theme.palette()))
+    palette(s.effective_look(), is_night(s), Room::Talk).or_else(|| theme.is_textured().then(|| theme.palette()))
+}
+
+/// The redesign the floating bar should wear, if one is on.
+pub fn bar_look(s: &Settings) -> Option<crate::lantern::BarLook> {
+    let look = s.effective_look();
+    (look != Look::Original).then(|| crate::lantern::BarLook { look, night: is_night(s) })
 }
 
 /// Tint for the window, taskbar and tray icon. It stays put when you change rooms.
@@ -197,6 +205,11 @@ pub fn edge(look: Look, night: bool, room: Room) -> Color32 {
         Look::Line => h(ink::room_skin(room, night).ink),
         _ => h(if night { 0x2C9DC4 } else { 0x4E9DB8 }),
     }
+}
+
+/// True when the strip above the page already shows this room's tabs.
+pub fn has_room_tabs(s: &Settings) -> bool {
+    s.effective_look() != Look::Original && s.layout == crate::theme::LayoutId::Sidebar && !s.dictation_only
 }
 
 /// A rectangle with its top left and bottom right corners cut off.
@@ -226,14 +239,23 @@ pub fn cut(r: Rect, top: f32, bottom: f32) -> Vec<Pos2> {
 /// Switch tracks, dots and tiny badges keep their own shape in every look.
 fn keeps_shape(r: Rect, radius: f32) -> bool {
     let (w, hi) = (r.width(), r.height());
-    w < 20.0 || hi < 15.0 || (radius >= hi * 0.5 - 1.0 && hi <= 26.0 && w <= hi * 2.6)
+    w < 20.0 || hi < 15.0 || (radius >= hi * 0.5 - 1.0 && hi <= 26.0 && w <= hi * 2.1)
 }
 
-fn restyle_shape(shape: &mut Shape, look: Look) {
+/// Where each piece of text starts, so a corner never runs through its first letter.
+fn text_starts(shape: &Shape, out: &mut Vec<Pos2>) {
+    match shape {
+        Shape::Vec(list) => list.iter().for_each(|s| text_starts(s, out)),
+        Shape::Text(t) => out.push(t.pos + t.galley.rect.min.to_vec2()),
+        _ => {}
+    }
+}
+
+fn restyle_shape(shape: &mut Shape, look: Look, texts: &[Pos2]) {
     let rect = match shape {
         Shape::Vec(list) => {
             for s in list {
-                restyle_shape(s, look);
+                restyle_shape(s, look, texts);
             }
             return;
         }
@@ -246,13 +268,18 @@ fn restyle_shape(shape: &mut Shape, look: Look) {
         return;
     }
     let (r, hi) = (rect.rect, rect.rect.height());
+    let text_near = |reach: f32| texts.iter().any(|t| r.contains(*t) && t.x - r.left() < reach);
     match look {
         Look::Original => {}
         Look::CommandDeck => {
             let size = if hi > 72.0 { 13.0 } else { (hi * 0.27).clamp(5.0, 9.0) };
             let at = |on: u8| if on > 0 { size } else { 0.0 };
+            let crowded = texts.iter().any(|t| {
+                let d = *t - r.min;
+                d.x >= 0.0 && d.y >= 0.0 && d.x + d.y < size
+            });
             *shape = Shape::Path(PathShape {
-                points: cut(r, at(c.nw), at(c.se)),
+                points: cut(r, if crowded { 0.0 } else { at(c.nw) }, at(c.se)),
                 closed: true,
                 fill: rect.fill,
                 stroke: PathStroke {
@@ -264,6 +291,9 @@ fn restyle_shape(shape: &mut Shape, look: Look) {
         }
         Look::Line => {
             let want = if hi > 72.0 { 18.0 } else { (radius * 1.8).clamp(8.0, 15.0) }.min(hi * 0.5);
+            if hi <= 72.0 && text_near(want * 0.75) {
+                return;
+            }
             let grow = |v: u8| if v == 0 { 0 } else { v.max(want as u8) };
             rect.corner_radius = CornerRadius {
                 nw: grow(c.nw),
@@ -289,8 +319,10 @@ pub fn restyle(ctx: &egui::Context, look: Look) {
     ctx.graphics_mut(|g| {
         for layer in layers {
             if let Some(list) = g.get_mut(layer) {
+                let mut texts = Vec::new();
+                list.all_entries().for_each(|s| text_starts(&s.shape, &mut texts));
                 for i in 0..list.next_idx().0 {
-                    list.mutate_shape(egui::layers::ShapeIdx(i), |s| restyle_shape(&mut s.shape, look));
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |s| restyle_shape(&mut s.shape, look, &texts));
                 }
             }
         }
@@ -419,7 +451,7 @@ mod tests {
             Shape::rect_filled(Rect::from_min_size(pos2(10.0, 10.0), vec2(w, hi)), CornerRadius::same(r), Color32::RED)
         };
         let run = |mut s: Shape, look| {
-            restyle_shape(&mut s, look);
+            restyle_shape(&mut s, look, &[]);
             s
         };
         for look in [Look::Original, Look::CommandDeck, Look::Line] {
@@ -437,6 +469,15 @@ mod tests {
         assert!(round.corner_radius.nw > 8);
         let Shape::Vec(nested) = run(Shape::Vec(vec![button]), Look::CommandDeck) else { panic!() };
         assert!(matches!(nested[0], Shape::Path(_)));
+        // A letter sitting in the corner keeps that corner square.
+        let mut busy = rect(300.0, 200.0, 8);
+        restyle_shape(&mut busy, Look::CommandDeck, &[pos2(14.0, 12.0)]);
+        let Shape::Path(path) = busy else { panic!() };
+        assert!(path.points.contains(&pos2(10.0, 10.0)) && path.points.len() == 5);
+        // A text box, whose words start right at the edge, keeps the corners it was drawn with.
+        let mut field = rect(300.0, 32.0, 6);
+        restyle_shape(&mut field, Look::Line, &[pos2(14.0, 18.0)]);
+        assert_eq!(field, rect(300.0, 32.0, 6));
         // Half of a joined pair keeps its flat side.
         let mut half = rect(80.0, 34.0, 8);
         if let Shape::Rect(r) = &mut half {

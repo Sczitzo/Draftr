@@ -2317,7 +2317,9 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
     let focal_st = Stroke::new(1.35_f32, focal_col);
 
     match p.motif {
-        crate::theme::CanvasMotif::None | crate::theme::CanvasMotif::DeckArcs => return,
+        crate::theme::CanvasMotif::None
+        | crate::theme::CanvasMotif::DeckArcs
+        | crate::theme::CanvasMotif::Plain => return,
         crate::theme::CanvasMotif::AcousticSchematic => {
             // Kiln Clay: Vellum fiber paper + translucent 24px registration micro-dots + Draftr D-caliper protractor + VU dB ladder
             let mut shapes = vec![
@@ -3151,7 +3153,8 @@ fn corner_chord_trim(dist_from_edge: f32, radius: f32) -> f32 {
 }
 
 fn drafting_grid_shapes(rect: Rect, p: &Palette) -> Vec<Shape> {
-    if rect.width() <= 6.0 || rect.height() <= 6.0 {
+    let flat = matches!(p.motif, crate::theme::CanvasMotif::DeckArcs | crate::theme::CanvasMotif::Plain);
+    if flat || rect.width() <= 6.0 || rect.height() <= 6.0 {
         return Vec::new();
     }
     let radius = 12.0_f32;

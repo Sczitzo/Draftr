@@ -66,7 +66,17 @@ impl DraftrApp {
 
     /// True when the redesigned side menu is showing, with its band around the window.
     pub(super) fn look_shell(&self) -> bool {
-        self.look() != Look::Original && self.settings.layout == LayoutId::Sidebar && !self.settings.dictation_only
+        look::has_room_tabs(&self.settings)
+    }
+
+    /// The mark at the start of the Desk, Compact and dictation-only bars. The redesigns put their
+    /// character there, so it is one click away in every layout.
+    pub(super) fn shell_mark(&self, ui: &mut Ui, p: &Palette, size: f32, actions: &mut Vec<UiAction>) {
+        match self.look() {
+            Look::Original => ui::widgets::brand_mark(ui, p, size),
+            Look::CommandDeck => self.helper_button(ui, vec2(size + 14.0, 44.0), actions),
+            Look::Line => self.helper_button(ui, vec2(size + 30.0, 40.0), actions),
+        }
     }
 
     fn look_menu_width(&self, window: f32) -> f32 {
@@ -108,10 +118,15 @@ impl DraftrApp {
             target
         };
         self.render_look_menu(ctx, p, width < 150.0, width, actions);
-        self.render_room_strip(ctx, p, actions);
         let max_w = if matches!(self.page, Page::Meetings | Page::Scratchpad) { 1180.0 } else { 920.0 };
+        self.render_room_strip(ctx, p, max_w, actions);
         self.render_central(ctx, p, max_w, Margin { left: 28, right: 28, top: 12, bottom: 22 }, actions);
         look::paint_frame(&ctx.layer_painter(egui::LayerId::background()), full, look, night, self.look_room);
+    }
+
+    /// True for a moment after your words land, while a redesign is on.
+    pub(super) fn just_landed(&self) -> bool {
+        self.look() != Look::Original && self.helper.landed.is_some_and(|t| t.elapsed() < HAPPY_FOR)
     }
 
     /// Moves the character. Costs nothing at rest when Windows animations are off, when the window
@@ -134,7 +149,13 @@ impl DraftrApp {
         let now = ctx.input(|i| i.time);
         let dt = self.helper.last.replace(now).map_or(0.0, |t| (now - t) as f32);
         let motion = if self.lantern_animation && !self.preview() { Motion::Lively } else { Motion::Still };
+        let small = !self.look_shell()
+            || self.look_menu_width(ctx.screen_rect().width()) == MENU_FOLDED_W;
         let h = &mut self.helper;
+        if h.ink.small != small {
+            // Folding the menu swaps in the bolder version that was drawn for small sizes.
+            h.ink = Ink::new(small);
+        }
         h.lens.voice = (mode == Mode::Listening).then(|| lens::loudness(self.core.level()));
         h.lens.set_mode(mode, motion);
         h.ink.room = self.look_room;
@@ -195,13 +216,21 @@ impl DraftrApp {
     pub(super) fn paint_helper(&self, painter: &egui::Painter, rect: egui::Rect) {
         let night = look::is_night(&self.settings);
         // Both were drawn on a 420 by 380 sheet.
-        let w = rect.width().min(rect.height() * 420.0 / 380.0);
-        let sheet = egui::Rect::from_center_size(rect.center(), vec2(w, w * 380.0 / 420.0));
+        // The Line uses less than half of its sheet, so its empty top and bottom may hang over.
+        let w = match self.look() {
+            Look::Line if self.helper.ink.small => rect.width() * 1.3,
+            Look::Line => rect.width().min(rect.height() * 1.75),
+            _ => rect.width().min(rect.height() * 420.0 / 380.0),
+        };
+        let small = self.helper.ink.small;
+        // The small Line sits low on its sheet, so lift it to the middle.
+        let lift = if small && self.look() == Look::Line { w * 0.12 } else { 0.0 };
+        let sheet = egui::Rect::from_center_size(rect.center() - vec2(0.0, lift), vec2(w, w * 380.0 / 420.0));
         match self.look() {
             Look::Original => {}
             Look::CommandDeck => {
                 look::set_arcs_center(painter.ctx(), sheet.center());
-                lens::paint(painter, sheet, &self.helper.lens, night, false);
+                lens::paint(painter, sheet, &self.helper.lens, night, small);
             }
             Look::Line => ink::paint(
                 painter,
@@ -490,8 +519,10 @@ impl DraftrApp {
     }
 
     /// The strip above a page: the room's own tabs, and one place to find anything.
-    pub(super) fn render_room_strip(&mut self, ctx: &egui::Context, p: &Palette, actions: &mut Vec<UiAction>) {
+    fn render_room_strip(&mut self, ctx: &egui::Context, p: &Palette, max_w: f32, actions: &mut Vec<UiAction>) {
         let tabs = room_tabs(self.page, self.insights_ui.tab, self.dictionary_ui.tab);
+        // Line up with the page below, which keeps room for a scroll bar.
+        let gutter = if matches!(self.page, Page::Meetings | Page::Scratchpad) { 0.0 } else { 14.0 };
         let mut open_search = false;
         egui::TopBottomPanel::top("look-strip")
             .exact_height(50.0)
@@ -500,11 +531,21 @@ impl DraftrApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 ui::widgets::paint_canvas_grid(ui.painter(), rect.expand2(vec2(28.0, 12.0)), p);
+                let avail = (rect.width() - gutter).max(220.0);
+                let wide = avail.min(max_w);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space((avail - wide) * 0.5);
+                    let end = ui.cursor().left() + wide;
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    for (label, on, target, action) in tabs {
+                    for (name, on, target, action) in tabs {
+                        let label = &match name {
+                            "Words" => format!("{name}  {}", self.dictionary.entries.len()),
+                            "Snippets" => format!("{name}  {}", self.settings.snippets.len()),
+                            _ => name.to_owned(),
+                        };
                         let font = FontId::proportional(13.5);
-                        let text = ui.fonts(|f| f.layout_no_wrap(label.into(), font.clone(), p.fg).size().x);
+                        let text = ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), p.fg).size().x);
                         let (r, resp) = ui.allocate_exact_size(vec2(text + 26.0, 34.0), Sense::click());
                         let (fill, ink) = if on {
                             (p.fg, p.bg)
@@ -525,7 +566,7 @@ impl DraftrApp {
                             actions.push(action);
                         }
                     }
-                    let w = ui.available_width();
+                    let w = end - ui.cursor().left();
                     if w > 90.0 {
                         let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
                         ui.painter().rect_filled(r, CornerRadius::same(8), if resp.hovered() { p.surface2 } else { p.surface });
@@ -595,6 +636,7 @@ fn room_icon(room: Room) -> ui::widgets::Icon {
 }
 
 type RoomTab = (&'static str, bool, Option<&'static str>, UiAction);
+
 
 fn room_tabs(page: Page, insights: InsightsTab, words: ui::DictionaryTab) -> Vec<RoomTab> {
     use ui::DictionaryTab::{Dictionary, Snippets};

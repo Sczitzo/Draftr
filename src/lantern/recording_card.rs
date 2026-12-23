@@ -20,10 +20,12 @@ fn finish_rect(card: Rect) -> Rect {
 pub(super) struct RecordingCard {
     monitor: Option<(Rect, f32)>,
     motion: Avoidance,
-    settings_open: bool,
-    motion_enabled: bool,
-    start_drag: Option<Vec2>,
+    pub(super) settings_open: bool,
+    pub(super) motion_enabled: bool,
+    pub(super) start_drag: Option<Vec2>,
     drag_offset: Option<Vec2>,
+    /// Where a redesign's bar holds still for the mouse. `None` uses Original's own buttons.
+    pub(super) still_zones: Option<[Rect; 2]>,
 }
 
 impl RecordingCard {
@@ -98,17 +100,16 @@ impl RecordingCard {
             return dragged;
         }
         // Keep the header action and footer targets still while aiming.
-        let controls =
-            Rect::from_min_size(origin + vec2(0.0, HEADER), vec2(size.x, size.y - HEADER));
+        let zones = self.still_zones.unwrap_or_else(|| {
+            [
+                Rect::from_min_size(pos2(0.0, HEADER), vec2(size.x, size.y - HEADER)),
+                finish_rect(Rect::from_min_size(Pos2::ZERO, size)),
+            ]
+        });
         if !self.motion_enabled
             || !animated
             || self.settings_open
-            || cursor.is_some_and(|p| {
-                controls.expand(6.0).contains(p)
-                    || finish_rect(Rect::from_min_size(origin, size))
-                        .expand(6.0)
-                        .contains(p)
-            })
+            || cursor.is_some_and(|p| zones.iter().any(|z| z.expand(6.0).contains(p - origin.to_vec2())))
         {
             self.motion.pos = Some(origin);
             self.motion.pressure = 0.0;
@@ -205,7 +206,7 @@ impl State {
             .show(ctx, |ui| {
                 let full = ui.max_rect();
                 let painter = ui.painter().clone();
-                let rect = if demo {
+                let rect = if demo && self.bar_look.is_none() {
                     if let Some(tp) = self.theme_palette.filter(|p| p.textured && !self.high_contrast) {
                         painter.rect_filled(full, 0.0, tp.bg);
                         crate::ui::widgets::paint_canvas_grid(&painter, full, &tp);
@@ -236,6 +237,9 @@ impl State {
         t: f64,
         demo: bool,
     ) -> super::Action {
+        if self.bar_look.is_some() {
+            return self.draw_companion_bar(ctx, ui, rect, card, demo);
+        }
         let preview = self.recording_card.as_mut().expect("recording card state");
         let pal = LanternPalette::resolve(self.theme_palette, self.high_contrast);
         let mut voice = pal.voice_palette(self.theme_palette, self.high_contrast);
@@ -442,20 +446,7 @@ impl State {
         let stop_center = footer_center + vec2(rect.width() * 0.31, 0.0);
         let grip = icon_button(ui, grip_center, "Drag Lantern", egui::Sense::drag());
         if grip.drag_started_by(egui::PointerButton::Primary) {
-            preview.start_drag = ui.input(|i| {
-                i.events
-                    .iter()
-                    .find_map(|event| match event {
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed: true,
-                            ..
-                        } if grip.rect.contains(*pos) => Some(pos.to_vec2()),
-                        _ => None,
-                    })
-                    .or_else(|| i.pointer.press_origin().map(Pos2::to_vec2))
-            });
+            preview.start_drag = press_point(ui, grip.rect);
         }
         for y in [-5.0, 0.0, 5.0] {
             for x in [-3.0, 3.0] {
@@ -547,6 +538,24 @@ fn recording_button(
         || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary))
 }
 
+/// The exact spot that was pressed. The mouse may already have moved on by the time a drag starts.
+pub(super) fn press_point(ui: &egui::Ui, on: Rect) -> Option<Vec2> {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if on.contains(*pos) => Some(pos.to_vec2()),
+                _ => None,
+            })
+            .or_else(|| i.pointer.press_origin().map(Pos2::to_vec2))
+    })
+}
+
 fn icon_button(
     ui: &mut egui::Ui,
     at: Pos2,
@@ -569,6 +578,10 @@ fn icon_button(
 }
 
 pub(super) fn draw_gear(painter: &egui::Painter, gear_center: Pos2, pal: &LanternPalette) {
+    paint_gear(painter, gear_center, pal.text);
+}
+
+pub(super) fn paint_gear(painter: &egui::Painter, gear_center: Pos2, color: Color32) {
     let gear_outline = (0..32)
         .map(|i| {
             let angle = i as f32 * std::f32::consts::TAU / 32.0;
@@ -578,9 +591,9 @@ pub(super) fn draw_gear(painter: &egui::Painter, gear_center: Pos2, pal: &Lanter
         .collect();
     painter.add(egui::Shape::closed_line(
         gear_outline,
-        Stroke::new(1.5_f32, pal.text),
+        Stroke::new(1.5_f32, color),
     ));
-    painter.circle_stroke(gear_center, 3.0, Stroke::new(1.5_f32, pal.text));
+    painter.circle_stroke(gear_center, 3.0, Stroke::new(1.5_f32, color));
 }
 
 #[cfg(test)]

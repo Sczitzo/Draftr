@@ -150,7 +150,7 @@ fn miniature(painter: &Painter, r: Rect, settings: &Settings, look: Look) {
             POSES.with(|k| lens::paint(&painter, sheet, &k.lens, night, false));
         }
         Look::Line => {
-            let sheet = Rect::from_center_size(pos2(side.center().x, r.top() + 22.0), vec2(58.0, 52.5));
+            let sheet = Rect::from_center_size(pos2(side.center().x, r.top() + 22.0), vec2(104.0, 94.1));
             POSES.with(|k| ink::paint(&painter, sheet, &k.ink, &k.lens, &look::skin(night, Room::Talk), ""));
         }
     }
@@ -163,7 +163,7 @@ fn miniature(painter: &Painter, r: Rect, settings: &Settings, look: Look) {
         } else {
             painter.rect_filled(Rect::from_min_size(row.min + vec2(3.0, 2.0), vec2(row.width() * 0.6, 3.0)), CornerRadius::ZERO, p.muted);
             if i == 0 {
-                ink::underline(&painter, row.left_bottom() + vec2(3.0, 0.0), row.width() * 0.8, &look::skin(night, Room::Talk));
+                ink::underline(&painter, row.left_bottom() + vec2(3.0, 1.0), row.width() * 0.8, &look::skin(night, Room::Talk));
             }
         }
     }

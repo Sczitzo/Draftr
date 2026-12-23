@@ -8,6 +8,7 @@ use eframe::egui::{
 use std::time::Duration;
 
 mod action_pill;
+mod companion_bar;
 mod recording_card;
 mod recovery_preview;
 mod snippet_launcher;
@@ -15,6 +16,7 @@ pub use action_pill::{
     draw_action_pill_in_ui, draw_action_pill_viewport, ActionPillAction, ActionPillState,
     ACTION_PILL_HEIGHT, ACTION_PILL_WIDTH,
 };
+pub use companion_bar::{companion_bar_size, BarLook, LANDED};
 pub use snippet_launcher::{
     draw_snippet_launcher_viewport, SnippetLauncherAction, SnippetLauncherState,
     SNIPPET_LAUNCHER_HEIGHT, SNIPPET_LAUNCHER_WIDTH,
@@ -270,6 +272,8 @@ pub struct State {
     animated: bool,
     high_contrast: bool,
     theme_palette: Option<crate::theme::Palette>,
+    bar_look: Option<BarLook>,
+    companion: Option<companion_bar::Companion>,
     hovered: bool,
     exclude_from_capture: bool,
     demo_mode: bool,
@@ -355,6 +359,11 @@ impl State {
     }
 
     pub fn repaint_delay(&self, recording: bool) -> Duration {
+        // The characters were drawn for 30 redraws a second. Dodging needs the faster rate.
+        let dodging = self.recording_card.as_ref().is_some_and(|c| c.motion_enabled);
+        if self.bar_look.is_some() && !dodging && !self.avoid.needs_fast_frame() {
+            return Duration::from_millis(if self.animated { 33 } else { 50 });
+        }
         if recording || self.polishing || self.avoid.needs_fast_frame() {
             Duration::from_millis(16)
         } else {
@@ -371,6 +380,7 @@ impl State {
         let style = self.style;
         let high_contrast = self.high_contrast;
         let theme_palette = self.theme_palette;
+        let bar_look = self.bar_look;
         let exclude_from_capture = self.exclude_from_capture;
         let demo_mode = self.demo_mode;
         *self = Self {
@@ -378,6 +388,7 @@ impl State {
             style,
             high_contrast,
             theme_palette,
+            bar_look,
             exclude_from_capture,
             demo_mode,
             ..Self::default()
@@ -389,6 +400,8 @@ impl State {
             let style = self.style;
             let high_contrast = self.high_contrast;
             let theme_palette = self.theme_palette;
+            let bar_look = self.bar_look;
+            let companion = self.companion.take();
             let hovered = self.hovered;
             let exclude_from_capture = self.exclude_from_capture;
             let demo_mode = self.demo_mode;
@@ -407,6 +420,8 @@ impl State {
                 style,
                 high_contrast,
                 theme_palette,
+                bar_look,
+                companion,
                 hovered,
                 exclude_from_capture,
                 demo_mode,
@@ -423,6 +438,7 @@ impl State {
             };
         }
         self.animated = animated;
+        self.tick_companion(card, t, level, animated);
         if !card.recording {
             self.energy = 0.0;
             self.levels = [0.0; 5];
@@ -455,7 +471,9 @@ impl State {
         card: &Card<'_>,
         dodge: bool,
     ) {
-        self.set_recording_card(card.recording && !card.recovery && !self.polishing);
+        // A redesign's bar stays in place while it tidies up and says it is done.
+        let stays = self.bar_look.is_some() || (card.recording && !self.polishing);
+        self.set_recording_card(stays && !card.recovery);
         if let Some(edge) = &mut self.recording_card {
             edge.set_dodge(dodge);
         }
@@ -480,7 +498,7 @@ impl State {
         let title = self.window_title();
         let work = work_area_size(ctx, anchor);
         let size = if let Some(edge) = &self.recording_card {
-            edge.size_for(work, self.rich_gear)
+            self.companion_size(work).unwrap_or_else(|| edge.size_for(work, self.rich_gear))
         } else {
             self.size(ctx, work, card)
         };
@@ -513,12 +531,21 @@ impl State {
                 if self.recording_card.is_some() {
                     self.draw_recording_card(ctx, card, t)
                 } else {
-                    self.draw(ctx, card, t, false)
+                    let action = self.draw(ctx, card, t, false);
+                    self.restyle(ctx);
+                    action
                 }
             },
         );
         ctx.request_repaint_after(self.repaint_delay(card.recording));
         action
+    }
+
+    /// Gives the cards that both redesigns share with Original the redesign's corners.
+    pub fn restyle(&self, ctx: &egui::Context) {
+        if let Some(bar) = self.bar_look {
+            crate::look::restyle(ctx, bar.look);
+        }
     }
 
     pub fn size(&mut self, ctx: &egui::Context, work: egui::Vec2, card: &Card<'_>) -> egui::Vec2 {
@@ -1005,7 +1032,7 @@ impl State {
     ) -> bool {
         #[cfg(windows)]
         {
-            let edge = if _recording && !_recovery {
+            let edge = if (_recording || self.bar_look.is_some()) && !_recovery {
                 self.recording_card.as_mut()
             } else {
                 None
@@ -1023,7 +1050,8 @@ impl State {
                 _pointer_down,
             ) {
                 self.hovered = hovered;
-                self.shadow.update(hwnd);
+                let bar = self.recording_card.as_ref().and(self.bar_look);
+                self.shadow.update(hwnd, bar.map(|b| (_scale, b.look)));
                 let want_exclude = self.effective_exclude_from_capture();
                 let shadow_hwnd = self.shadow.hwnd as isize;
                 if self.applied_capture_exclusion != Some(want_exclude) {
@@ -1077,7 +1105,7 @@ impl State {
                 );
                 let card_logical = vec2(info.width.max(1.0), info.height.max(1.0));
                 let cursor_logical = info.cursor.map(|(x, y)| pos2(x, y));
-                let target_logical = if _recording && !_recovery {
+                let target_logical = if (_recording || self.bar_look.is_some()) && !_recovery {
                     if let Some(preview) = self.recording_card.as_mut() {
                         let primary_down = crate::macos::is_primary_mouse_down();
                         preview.place(
@@ -2186,7 +2214,8 @@ mod native_shadow {
     }
 
     impl Shadow {
-        pub(super) fn update(&mut self, card: HWND) {
+        /// `bar` is the screen scale and look of a redesign's bar, which has its own size and corners.
+        pub(super) fn update(&mut self, card: HWND, bar: Option<(f32, crate::look_style::Look)>) {
             let mut rect: RECT = unsafe { mem::zeroed() };
             if unsafe { GetWindowRect(card, &mut rect) } == 0 {
                 return;
@@ -2200,7 +2229,7 @@ mod native_shadow {
             if self.layout == Some(layout) {
                 return;
             }
-            let scale = (width as f32 / super::WIDTH).clamp(0.75, 3.0);
+            let scale = bar.map_or(width as f32 / super::WIDTH, |b| b.0).clamp(0.75, 3.0);
             let padding = (24.0 * scale).ceil() as i32;
 
             // Fast path: when only position changed (e.g., cursor-avoidance glide), move
@@ -2258,7 +2287,12 @@ mod native_shadow {
             // cleanly with no transparent seam on light desktops.
             let card_w = (width as f32 - 2.0 * scale).max(1.0);
             let card_h = (height as f32 - 2.0 * scale).max(1.0);
-            let radius = (24.0 * scale).min(card_w.min(card_h) / 2.0);
+            let (corner, cut) = match bar {
+                Some((_, crate::look_style::Look::CommandDeck)) => (1.0, super::companion_bar::DECK_CUT),
+                Some(_) => (super::companion_bar::LINE_RADIUS, 0.0),
+                None => (24.0, 0.0),
+            };
+            let radius = (corner * scale).min(card_w.min(card_h) / 2.0);
             let origin = POINT {
                 x: rect.left - padding,
                 y: rect.top - padding,
@@ -2279,6 +2313,7 @@ mod native_shadow {
                             card_w,
                             card_h,
                             radius,
+                            cut * scale,
                             scale,
                         )) << 24,
                     );
@@ -2318,12 +2353,19 @@ mod native_shadow {
         width: f32,
         height: f32,
         radius: f32,
+        cut: f32,
         scale: f32,
     ) -> u8 {
         let distance = |y: f32| {
             let dx = x.abs() - width / 2.0 + radius;
             let dy = y.abs() - height / 2.0 + radius;
-            dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
+            let round = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+            if cut > 0.0 {
+                // The top left and bottom right corners are sliced off at 45 degrees.
+                round.max(((x + y).abs() - (width + height) / 2.0 + cut) * std::f32::consts::FRAC_1_SQRT_2)
+            } else {
+                round
+            }
         };
         if distance(y) <= 0.0 {
             return 0;
@@ -2940,7 +2982,7 @@ mod tests {
             assert!(!card.0.is_null());
 
             let mut shadow = native_shadow::Shadow::default();
-            shadow.update(card.0);
+            shadow.update(card.0, None);
             let first_hwnd = shadow.hwnd;
             assert!(!first_hwnd.is_null());
 
@@ -2949,7 +2991,7 @@ mod tests {
                 SetWindowPos(card.0, HWND_TOPMOST, 220, 180, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE),
                 0
             );
-            shadow.update(card.0);
+            shadow.update(card.0, None);
             assert_eq!(shadow.hwnd, first_hwnd);
 
             let mut card_rect: RECT = std::mem::zeroed();
@@ -2967,7 +3009,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn shadow_is_empty_inside_the_card_and_feathers_outside() {
-            let alpha = |y| native_shadow::shadow_alpha(0.0, y, 380.0, 200.0, 24.0, 1.0);
+            let alpha = |y| native_shadow::shadow_alpha(0.0, y, 380.0, 200.0, 24.0, 0.0, 1.0);
         assert_eq!(alpha(50.0), 0);
         assert!(alpha(101.0) > alpha(112.0));
         assert!(alpha(112.0) > alpha(123.0));
