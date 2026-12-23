@@ -1152,6 +1152,7 @@ pub fn fetch_elevenlabs_voices(cloud_enabled: bool) -> Result<Vec<ElevenLabsVoic
         .timeout_connect(Duration::from_secs(6))
         .timeout(ELEVENLABS_META_TIMEOUT)
         .try_proxy_from_env(true)
+        .tls_config(crate::cloud_tls::config())
         .build();
 
     let call = |url: &str| -> Result<String, (Option<u16>, String)> {
@@ -2594,6 +2595,7 @@ fn fetch_and_decode_elevenlabs_preview(
         .timeout_connect(Duration::from_secs(6))
         .timeout(ELEVENLABS_META_TIMEOUT)
         .try_proxy_from_env(true)
+        .tls_config(crate::cloud_tls::config())
         .build();
     let resp = agent
         .get(url)
@@ -2669,6 +2671,7 @@ fn stream_elevenlabs_into_player_with_capture(
         .timeout_connect(Duration::from_secs(6))
         .timeout(ELEVENLABS_TIMEOUT)
         .try_proxy_from_env(true)
+        .tls_config(crate::cloud_tls::config())
         .build();
     let url = format!(
         "https://api.elevenlabs.io/v1/text-to-speech/{safe_voice_id}?output_format=pcm_24000"

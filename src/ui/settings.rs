@@ -9294,7 +9294,7 @@ pub(crate) fn render_prompt_lab_cloud_card(
             "Model used when OpenAI is selected.",
             &view.settings.openai_model,
             OPENAI_MODEL_PRESETS,
-            "gpt-5-mini",
+            "gpt-6.1-terra",
             &mut state.openai_model_input,
             &state.openai_model_error,
             &mut state.openai_custom_open,
