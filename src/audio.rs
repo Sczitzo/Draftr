@@ -1187,6 +1187,8 @@ struct MeetingLevels {
     combined: Arc<AtomicU32>,
     mic_out: Arc<AtomicU32>,
     loop_out: Arc<AtomicU32>,
+    mic_lost: Arc<AtomicBool>,
+    loop_lost: Arc<AtomicBool>,
 }
 
 impl MeetingLevels {
@@ -1216,10 +1218,24 @@ impl MeetingLevels {
             combined,
             mic_out,
             loop_out,
+            mic_lost: Arc::default(),
+            loop_lost: Arc::default(),
         }
     }
 
+    fn mark_lost(&self, is_loopback: bool) {
+        let flag = if is_loopback { &self.loop_lost } else { &self.mic_lost };
+        flag.store(true, Ordering::Release);
+    }
+
+    fn take_lost(&self, is_loopback: bool) -> bool {
+        let flag = if is_loopback { &self.loop_lost } else { &self.mic_lost };
+        flag.swap(false, Ordering::AcqRel)
+    }
+
     fn reset(&self) {
+        self.mic_lost.store(false, Ordering::Release);
+        self.loop_lost.store(false, Ordering::Release);
         let mut st = self.state.lock().unwrap();
         st.mic_peak = 0.0;
         st.mic_rms = 0.0;
@@ -1289,9 +1305,109 @@ type LoopbackStream = mac_loopback::MacLoopbackStream;
 #[cfg(not(target_os = "macos"))]
 type LoopbackStream = cpal::Stream;
 
+/// One recorded device of a running meeting. `stream` is `None` while the device is gone.
+struct MeetingSource<S> {
+    stream: Option<S>,
+    label: String,
+}
+
+impl<S> MeetingSource<S> {
+    /// Keep recording when a device changes or disappears. `wanted` is the current Windows default,
+    /// or `None` when the user picked the device. Returns whether there is something new to say.
+    fn follow(
+        &mut self,
+        lost: bool,
+        wanted: Option<&str>,
+        open: impl FnOnce() -> Result<(S, String), String>,
+    ) -> bool {
+        if self.stream.is_some() && !lost && wanted.is_none_or(|name| name == self.label) {
+            return false;
+        }
+        match open() {
+            Ok((stream, label)) => {
+                self.stream = Some(stream);
+                self.label = label;
+                true
+            }
+            // A device that still works is better than none.
+            Err(_) => lost && self.stream.take().is_some(),
+        }
+    }
+}
+
 struct ActiveMeeting {
-    _mic_stream: cpal::Stream,
-    _loopback_stream: Option<LoopbackStream>,
+    /// The microphone picked in Settings. Empty means the Windows default.
+    mic_name: String,
+    mic: MeetingSource<cpal::Stream>,
+    mic_opened: Instant,
+    loopback: Option<MeetingSource<LoopbackStream>>,
+}
+
+/// How often a running meeting checks that it still records the right devices.
+const MEETING_DEVICE_CHECK: Duration = Duration::from_secs(2);
+/// A working microphone sends audio all the time, even when the room is silent.
+const MEETING_MIC_LOST_AFTER: Duration = Duration::from_secs(4);
+
+fn follow_meeting_devices(
+    active: &mut ActiveMeeting,
+    mix: &Arc<Mutex<MeetingMixBuffer>>,
+    levels: &MeetingLevels,
+    mic_muted: &Arc<AtomicBool>,
+) -> Option<MeetingDeviceNotice> {
+    let host = cpal::default_host();
+    let last_mic = mix.lock().unwrap().last_mic_push.map_or(active.mic_opened, |t| t.max(active.mic_opened));
+    let mic_lost = levels.take_lost(false) || last_mic.elapsed() > MEETING_MIC_LOST_AFTER;
+    let default_mic = active
+        .mic_name
+        .is_empty()
+        .then(|| host.default_input_device().and_then(|d| d.name().ok()))
+        .flatten();
+    let mut changed = active.mic.follow(mic_lost, default_mic.as_deref(), || {
+        open_meeting_mic(&host, &active.mic_name, mix.clone(), levels.clone(), mic_muted.clone())
+    });
+    if changed {
+        active.mic_opened = Instant::now();
+    }
+    if let Some(loopback) = &mut active.loopback {
+        let lost = levels.take_lost(true);
+        let default_speaker = host.default_output_device().and_then(|d| d.name().ok());
+        // The Mac recorder listens to every output, so only Windows follows the default speaker.
+        let wanted = default_speaker.as_deref().filter(|_| cfg!(windows));
+        changed |= loopback
+            .follow(lost, wanted, || open_loopback_stream(&host, mix.clone(), levels.clone()));
+    }
+    if !changed {
+        return None;
+    }
+    let mic_down = active.mic.stream.is_none();
+    let speaker_down = active.loopback.as_ref().is_some_and(|l| l.stream.is_none());
+    Some(MeetingDeviceNotice {
+        lost: mic_down || speaker_down,
+        text: match (mic_down, speaker_down) {
+            (true, true) => "Not recording: the microphone and speaker are disconnected. Reconnect one to continue.".into(),
+            (true, false) => "Microphone disconnected, so your voice is not being recorded. Reconnect it to continue.".into(),
+            (false, true) => "Speaker disconnected, so other people are not being recorded. Reconnect it to continue.".into(),
+            (false, false) => meeting_status_text(
+                &active.mic.label,
+                active.loopback.as_ref().map(|l| l.label.as_str()),
+            ),
+        },
+    })
+}
+
+/// Something about the recorded devices changed while a meeting was running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeetingDeviceNotice {
+    pub text: String,
+    /// A device is gone and could not be replaced.
+    pub lost: bool,
+}
+
+pub fn meeting_status_text(mic: &str, system: Option<&str>) -> String {
+    match system {
+        Some(system) => format!("Recording meeting ({mic} + {system})…"),
+        None => format!("Recording meeting ({mic} · mic only)…"),
+    }
 }
 
 /// Captures microphone + Windows WASAPI system-output loopback simultaneously on a dedicated thread,
@@ -1299,6 +1415,7 @@ struct ActiveMeeting {
 pub struct MeetingRecorder {
     tx: mpsc::Sender<MeetingCmd>,
     mix: Arc<Mutex<MeetingMixBuffer>>,
+    notice: Arc<Mutex<Option<MeetingDeviceNotice>>>,
 }
 
 impl MeetingRecorder {
@@ -1311,13 +1428,22 @@ impl MeetingRecorder {
         let (tx, rx) = mpsc::channel();
         let mix = Arc::new(Mutex::new(MeetingMixBuffer::new(MEETING_MAX_SAMPLES_16K)));
         let mix_worker = mix.clone();
+        let notice = Arc::new(Mutex::new(None));
+        let notice_worker = notice.clone();
         std::thread::Builder::new()
             .name("meeting-audio".into())
             .spawn(move || {
-                meeting_audio_thread(rx, level, mic_level, system_level, mic_muted, mix_worker)
+                meeting_audio_thread(
+                    rx, level, mic_level, system_level, mic_muted, mix_worker, notice_worker,
+                )
             })
             .expect("meeting-audio thread");
-        Self { tx, mix }
+        Self { tx, mix, notice }
+    }
+
+    /// What changed about the recorded devices since the last call, if anything.
+    pub fn take_device_notice(&self) -> Option<MeetingDeviceNotice> {
+        self.notice.lock().unwrap().take()
     }
 
     /// Start capturing the selected microphone and optionally default system output loopback
@@ -1406,14 +1532,32 @@ fn meeting_audio_thread(
     system_level: Arc<AtomicU32>,
     mic_muted: Arc<AtomicBool>,
     mix: Arc<Mutex<MeetingMixBuffer>>,
+    notice: Arc<Mutex<Option<MeetingDeviceNotice>>>,
 ) {
     let mut current: Option<ActiveMeeting> = None;
     let levels = MeetingLevels::new_with_channels(level, mic_level, system_level);
 
-    for cmd in rx {
+    loop {
+        let cmd = match current.as_mut() {
+            None => match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
+            Some(active) => match rx.recv_timeout(MEETING_DEVICE_CHECK) {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(news) = follow_meeting_devices(active, &mix, &levels, &mic_muted) {
+                        *notice.lock().unwrap() = Some(news);
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+        };
         match cmd {
             MeetingCmd::Start(device_name, include_system_audio, gen, abandoned, reply) => {
                 current = None;
+                *notice.lock().unwrap() = None;
                 levels.reset();
                 mic_muted.store(false, Ordering::Release);
                 if abandoned.load(Ordering::Acquire) {
@@ -1476,6 +1620,34 @@ fn meeting_audio_thread(
     }
 }
 
+fn open_meeting_mic(
+    host: &cpal::Host,
+    mic_name: &str,
+    mix: Arc<Mutex<MeetingMixBuffer>>,
+    levels: MeetingLevels,
+    mic_muted: Arc<AtomicBool>,
+) -> Result<(cpal::Stream, String), String> {
+    let device = select_input(
+        mic_name,
+        || host.default_input_device(),
+        |name| {
+            host.input_devices()
+                .ok()
+                .and_then(|mut it| it.find(|d| d.name().map(|n| n == name).unwrap_or(false)))
+        },
+    )?;
+    let label = device.name().unwrap_or_else(|_| "Microphone".into());
+    let cfg = device
+        .default_input_config()
+        .map_err(|e| format!("microphone: {e}"))?;
+    let fmt = cfg.sample_format();
+    let config: cpal::StreamConfig = cfg.into();
+    let stream =
+        build_meeting_stream_any(&device, &config, fmt, mix, false, levels, Some(mic_muted))?;
+    stream.play().map_err(|e| format!("microphone: {e}"))?;
+    Ok((stream, label))
+}
+
 fn open_meeting_streams(
     mic_name: &str,
     include_system_audio: bool,
@@ -1485,31 +1657,8 @@ fn open_meeting_streams(
     abandoned: &AtomicBool,
 ) -> Result<(ActiveMeeting, MeetingStartInfo), String> {
     let host = cpal::default_host();
-    let mic_device = select_input(
-        mic_name,
-        || host.default_input_device(),
-        |name| {
-            host.input_devices()
-                .ok()
-                .and_then(|mut it| it.find(|d| d.name().map(|n| n == name).unwrap_or(false)))
-        },
-    )?;
-    let mic_label = mic_device.name().unwrap_or_else(|_| "Microphone".into());
-    let mic_cfg = mic_device
-        .default_input_config()
-        .map_err(|e| format!("microphone: {e}"))?;
-    let mic_fmt = mic_cfg.sample_format();
-    let mic_config: cpal::StreamConfig = mic_cfg.into();
-    let mic_stream = build_meeting_stream_any(
-        &mic_device,
-        &mic_config,
-        mic_fmt,
-        mix.clone(),
-        false,
-        levels.clone(),
-        Some(mic_muted),
-    )?;
-    mic_stream.play().map_err(|e| format!("microphone: {e}"))?;
+    let (mic_stream, mic_label) =
+        open_meeting_mic(&host, mic_name, mix.clone(), levels.clone(), mic_muted)?;
     if abandoned.load(Ordering::Acquire) {
         drop(mic_stream);
         return Err("the meeting recorder didn't respond".into());
@@ -1525,15 +1674,20 @@ fn open_meeting_streams(
     };
 
     let info = MeetingStartInfo {
-        mic_label,
+        mic_label: mic_label.clone(),
         loopback_active: loopback_stream.is_some(),
-        loopback_label,
+        loopback_label: loopback_label.clone(),
         loopback_warning,
     };
     Ok((
         ActiveMeeting {
-            _mic_stream: mic_stream,
-            _loopback_stream: loopback_stream,
+            mic_name: mic_name.to_owned(),
+            mic: MeetingSource { stream: Some(mic_stream), label: mic_label },
+            mic_opened: Instant::now(),
+            loopback: loopback_stream.map(|stream| MeetingSource {
+                stream: Some(stream),
+                label: loopback_label.unwrap_or_default(),
+            }),
         },
         info,
     ))
@@ -2511,6 +2665,7 @@ where
     let mut mono_scratch = Vec::with_capacity(1024);
     let mut out_16k = Vec::with_capacity(512);
     let source_name = if is_loopback { "system audio loopback" } else { "microphone" };
+    let lost_levels = levels.clone();
 
     device
         .build_input_stream(
@@ -2573,7 +2728,10 @@ where
                     }
                 }
             },
-            move |e| eprintln!("meeting {source_name} error: {e}"),
+            move |e| {
+                eprintln!("meeting {source_name} error: {e}");
+                lost_levels.mark_lost(is_loopback);
+            },
             None,
         )
         .map_err(|e| format!("{source_name}: {e}"))
@@ -3106,12 +3264,73 @@ mod tests {
     }
 
     #[test]
+    fn a_meeting_moves_to_the_new_device_and_keeps_trying_a_lost_one() {
+        let mut source = MeetingSource { stream: Some(1), label: "Speakers".into() };
+        // Nothing changed: the device is not opened again.
+        assert!(!source.follow(false, Some("Speakers"), || panic!("reopened a working device")));
+        assert!(!source.follow(false, None, || panic!("reopened a working device")));
+
+        // Headphones become the Windows default halfway through the call.
+        assert!(source.follow(false, Some("Headphones"), || Ok((2, "Headphones".into()))));
+        assert_eq!((source.stream, source.label.as_str()), (Some(2), "Headphones"));
+
+        // A new default that cannot be opened never costs the one that still works.
+        assert!(!source.follow(false, Some("Broken"), || Err("no".into())));
+        assert_eq!((source.stream, source.label.as_str()), (Some(2), "Headphones"));
+
+        // Unplugged: said once, then tried again until it is back.
+        assert!(source.follow(true, Some("Headphones"), || Err("gone".into())));
+        assert_eq!(source.stream, None);
+        assert!(!source.follow(false, None, || Err("gone".into())));
+        assert!(source.follow(false, None, || Ok((3, "Headphones".into()))));
+        assert_eq!(source.stream, Some(3));
+    }
+
+    #[test]
+    fn speech_after_a_device_change_lands_at_its_real_time() {
+        let t0 = Instant::now();
+        let mut mix = MeetingMixBuffer::<cpal::StreamInstant>::new(MEETING_MAX_SAMPLES_16K);
+        mix.set_loopback_active(true);
+        let mut at = |ms: u64, mic: Option<f32>, system: Option<f32>| {
+            let now = t0 + Duration::from_millis(ms + 10);
+            if let Some(v) = mic {
+                mix.push_mic_with_clock(&[v; 160], None, None, now);
+            }
+            if let Some(v) = system {
+                mix.push_loop_with_clock(&[v; 160], None, None, now);
+            }
+        };
+        // The speaker goes quiet at 2 s and the headphones take over at 5 s.
+        for i in 0..200 {
+            at(i * 10, Some(0.1), Some(0.2));
+        }
+        for i in 200..500 {
+            at(i * 10, Some(0.1), None);
+        }
+        for i in 500..700 {
+            at(i * 10, Some(0.1), Some(0.3));
+        }
+        // Then the microphone drops out for a second.
+        for i in 700..800 {
+            at(i * 10, None, Some(0.3));
+        }
+        for i in 800..900 {
+            at(i * 10, Some(0.4), Some(0.3));
+        }
+        let all = mix.finish_tracks();
+        let first = |track: &[f32], v: f32| track.iter().position(|&s| (s - v).abs() < 1e-6).unwrap();
+        assert!(first(&all.system, 0.3).abs_diff(5 * 16_000) < 1_600);
+        assert!(first(&all.mic, 0.4).abs_diff(8 * 16_000) < 1_600);
+    }
+
+    #[test]
     fn meeting_recorder_generation_gates_drain_and_duration_queries() {
         let (tx, _rx) = mpsc::channel();
         let mix = Arc::new(Mutex::new(MeetingMixBuffer::new(MEETING_MAX_SAMPLES_16K)));
         let rec = MeetingRecorder {
             tx,
             mix: mix.clone(),
+            notice: Arc::default(),
         };
 
         {

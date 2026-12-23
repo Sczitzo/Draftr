@@ -5850,10 +5850,10 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             m.live_notes.clear();
                             m.live_segments.clear();
                             m.work_cancel = Some(work_cancel.clone());
-                            m.status = match &info.loopback_label {
-                                Some(lb) => format!("Recording meeting ({} + {lb})…", info.mic_label),
-                                None => format!("Recording meeting ({} · mic only)…", info.mic_label),
-                            };
+                            m.status = audio::meeting_status_text(
+                                &info.mic_label,
+                                info.loopback_label.as_deref(),
+                            );
                             draft_id
                         };
                         let drain_core = core.clone();
@@ -5876,6 +5876,18 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                     };
                                     if !keep_going {
                                         break;
+                                    }
+                                    let device_news = drain_rec.lock().unwrap().take_device_notice();
+                                    if let Some(news) = device_news {
+                                        let mut m = drain_core.meeting.lock().unwrap();
+                                        if m.gen == my_gen && m.active {
+                                            m.status = news.text;
+                                        }
+                                        drop(m);
+                                        if news.lost {
+                                            drain_core.cue(Cue::Error);
+                                        }
+                                        drain_core.repaint();
                                     }
                                     // Checkpoint typed edits even if no speech chunk is ready.
                                     let notes = drain_core.meeting.lock().unwrap().live_notes.clone();
