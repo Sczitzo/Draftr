@@ -11,6 +11,7 @@ pub mod dictate_lab;
 pub mod feature_options;
 pub mod help;
 pub mod insights_view;
+pub(crate) mod look_pages;
 pub mod meetings_history;
 pub(crate) mod meeting_approval;
 pub mod personalize;
@@ -784,6 +785,11 @@ pub struct LabUiState {
 }
 
 impl LabUiState {
+    /// The library or the project folder is open.
+    pub fn panel_open(&self) -> bool {
+        self.show_library || self.show_archived || self.show_recovery || self.show_project_popover
+    }
+
     pub fn clear_draft_ephemeral(&mut self, clear_annotations: bool) {
         self.gaps_signature.clear();
         self.expanded_annotations.clear();

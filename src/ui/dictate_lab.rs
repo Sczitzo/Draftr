@@ -11,7 +11,7 @@ use crate::storage::{
 use crate::theme::{blend, Palette};
 use crate::tour::{MicQuizState, MicQuizStep, TourRegistry, NOISE_FLOOR_DURATION_SECS};
 use crate::ui::{
-    widgets, DictateUiState, FloatingAnnotationState, HomeDrawer, LabAssessmentView, LabUiState,
+    look_pages::BoxStyle, widgets, DictateUiState, FloatingAnnotationState, HomeDrawer, LabAssessmentView, LabUiState,
     SettingsSection, UiAction, UiView,
 };
 use eframe::egui::{
@@ -22,6 +22,8 @@ use eframe::egui::{
 use std::collections::VecDeque;
 
 mod home;
+mod page;
+pub(crate) use page::{page_needs_bar, render_page, render_page_bar};
 
 const DEMO_LIVE_TEXT: &str = "Okay so for the release notes I want three short sections, what changed, what got faster, and what people should try first. Keep it friendly and";
 pub const LAB_DRAFT_ID: &str = "lab_draft_editor";
@@ -5074,6 +5076,31 @@ fn render_lab_project_strip(
     });
 }
 
+/// Up to five folders you could switch to: not the one in use, not listed twice and not in `skip`.
+fn other_folders(from: &[String], in_use: Option<&str>, skip: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in from.iter().map(|path| path.trim()).filter(|path| !path.is_empty()) {
+        let same = |other: &str| other.trim().eq_ignore_ascii_case(path);
+        if out.len() < 5 && !in_use.is_some_and(same) && !skip.iter().any(|o| same(o)) && !out.iter().any(|o| same(o)) {
+            out.push(path.to_owned());
+        }
+    }
+    out
+}
+
+/// Which files of the project go along with this prompt.
+fn project_match_line(preview: &crate::project_context::ProjectContextPreview) -> String {
+    if preview.preview_body.trim().is_empty() && preview.files_count > 0 {
+        "Draft fills the local context window; project context will be omitted (shorten draft or switch to cloud)".to_owned()
+    } else if !preview.matched_files.is_empty() {
+        format!("Matched for this draft: {}", preview.matched_files.join(", "))
+    } else if preview.files_count > 0 {
+        format!("Using project overview & layout ({} files indexed)", preview.files_count)
+    } else {
+        "Empty folder (no non-secret files indexed)".to_owned()
+    }
+}
+
 fn render_lab_project_popover(
     ui: &mut Ui,
     p: &Palette,
@@ -5164,26 +5191,8 @@ fn render_lab_project_popover(
             }
 
             // Separate Recent folders (clearable) and Workspace folders (managed in Settings)
-            let mut recent_folders: Vec<String> = Vec::new();
-            for candidate in &view.settings.lab_recent_folders {
-                let trimmed = candidate.trim();
-                if trimmed.is_empty()
-                    || attached_path
-                        .as_deref()
-                        .is_some_and(|cur| cur.eq_ignore_ascii_case(trimmed))
-                {
-                    continue;
-                }
-                if !recent_folders
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
-                {
-                    recent_folders.push(trimmed.to_owned());
-                }
-                if recent_folders.len() >= 5 {
-                    break;
-                }
-            }
+            let recent_folders =
+                other_folders(&view.settings.lab_recent_folders, attached_path.as_deref(), &[]);
             if !view.settings.lab_recent_folders.is_empty() {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -5215,31 +5224,11 @@ fn render_lab_project_popover(
                 }
             }
 
-            let mut workspace_folders: Vec<String> = Vec::new();
-            for candidate in &view.settings.vibe_coding_roots {
-                let trimmed = candidate.trim();
-                if trimmed.is_empty()
-                    || attached_path
-                        .as_deref()
-                        .is_some_and(|cur| cur.eq_ignore_ascii_case(trimmed))
-                    || view
-                        .settings
-                        .lab_recent_folders
-                        .iter()
-                        .any(|r| r.trim().eq_ignore_ascii_case(trimmed))
-                {
-                    continue;
-                }
-                if !workspace_folders
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
-                {
-                    workspace_folders.push(trimmed.to_owned());
-                }
-                if workspace_folders.len() >= 5 {
-                    break;
-                }
-            }
+            let workspace_folders = other_folders(
+                &view.settings.vibe_coding_roots,
+                attached_path.as_deref(),
+                &view.settings.lab_recent_folders,
+            );
             if !workspace_folders.is_empty() {
                 ui.add_space(8.0);
                 ui.label(
@@ -5315,21 +5304,7 @@ fn render_lab_project_popover(
                     ui.add_space(4.0);
                     let empty_for_budget =
                         preview.preview_body.trim().is_empty() && preview.files_count > 0;
-                    let matched_line = if empty_for_budget {
-                        "Draft fills the local context window; project context will be omitted (shorten draft or switch to cloud)".to_owned()
-                    } else if !preview.matched_files.is_empty() {
-                        format!(
-                            "Matched for this draft: {}",
-                            preview.matched_files.join(", ")
-                        )
-                    } else if preview.files_count > 0 {
-                        format!(
-                            "Using project overview & layout ({} files indexed)",
-                            preview.files_count
-                        )
-                    } else {
-                        "Empty folder (no non-secret files indexed)".to_owned()
-                    };
+                    let matched_line = project_match_line(preview);
                     let matched_color = if empty_for_budget {
                         p.muted
                     } else {
@@ -5956,7 +5931,14 @@ fn render_draft_deck_body(
         p,
         state,
         draft_id,
-        editor_rows,
+        BoxStyle {
+            size: 0.0,
+            line: None,
+            rows: editor_rows,
+            margin: Margin::same(12),
+            frame: true,
+            hint: "Write a prompt or describe what you want it to do.".into(),
+        },
         busy,
         tour_registry,
         actions,
@@ -6203,20 +6185,25 @@ fn render_lab_draft_editor(
     p: &Palette,
     state: &mut LabUiState,
     draft_id: egui::Id,
-    rows: usize,
+    style: BoxStyle,
     busy: bool,
     tour_registry: Option<&TourRegistry>,
     actions: &mut Vec<UiAction>,
 ) {
-    let output = TextEdit::multiline(&mut state.draft)
+    let mut hint = RichText::new(&style.hint).color(p.muted);
+    let mut layouter = |ui: &Ui, text: &str, width: f32| style.layout(ui, text, width, p.fg);
+    let mut editor = TextEdit::multiline(&mut state.draft)
         .id(draft_id)
-        .desired_rows(rows)
+        .desired_rows(style.rows)
         .desired_width(f32::INFINITY)
-        .margin(Margin::same(12))
-        .hint_text(
-            RichText::new("Write a prompt or describe what you want it to do.").color(p.muted),
-        )
-        .show(ui);
+        .margin(style.margin);
+    if !style.frame {
+        hint = hint.size(style.size);
+        editor = editor.frame(false).font(FontId::proportional(style.size)).layouter(&mut layouter);
+    }
+    let output = editor.hint_text(hint).show(ui);
+    // The redesigns' note button sits outside the box, so a highlight outlives the cursor there.
+    let keep_highlight = !style.frame && !output.response.has_focus();
     if let Some(reg) = tour_registry {
         reg.track("lab.draft", &output.response);
         reg.track("lab.editor", &output.response);
@@ -6357,7 +6344,8 @@ fn render_lab_draft_editor(
         {
             state.draft_selection = None;
         }
-    } else if !menu_open
+    } else if !keep_highlight
+        && !menu_open
         && !secondary_held
         && state.right_drag_selection.is_none()
         && state.floating_annotation.is_none()
@@ -6376,7 +6364,7 @@ fn render_lab_draft_editor(
                 ui.painter(),
                 &output.galley,
                 output.galley_pos,
-                output.response.rect.shrink(4.0),
+                output.response.rect.shrink(4.0).intersect(ui.clip_rect()),
                 lo,
                 hi,
                 fill,
@@ -6699,16 +6687,8 @@ fn render_save_favorite_prompt(
     });
 }
 
-fn render_lab_undo_banner(
-    ui: &mut Ui,
-    p: &Palette,
-    state: &LabUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    let Some(ref undo) = state.last_undo else {
-        return;
-    };
-    let msg = match undo {
+fn lab_undo_message(undo: &crate::ui::LabUndoRecord) -> String {
+    match undo {
         crate::ui::LabUndoRecord::DeletedArchived { title, .. } => {
             if title.trim().is_empty() {
                 "Deleted archived draft".to_owned()
@@ -6720,7 +6700,19 @@ fn render_lab_undo_banner(
         | crate::ui::LabUndoRecord::DismissedAppRetained { .. } => {
             "Dismissed recovery item".to_owned()
         }
+    }
+}
+
+fn render_lab_undo_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &LabUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(ref undo) = state.last_undo else {
+        return;
     };
+    let msg = lab_undo_message(undo);
     widgets::tinted_action_banner(
         ui,
         p,

@@ -8,6 +8,10 @@ use eframe::egui::{
     Rect, RichText, Stroke, TextEdit, Ui, ViewportCommand,
 };
 
+mod page;
+pub(crate) use page::render_page;
+
+use super::look_pages::BoxStyle;
 use crate::engine::TransformRunState;
 use crate::theme::{blend, Palette};
 use crate::transforms::{TransformRecipe, TransformTier};
@@ -54,7 +58,12 @@ pub(crate) struct TransformEditor {
     status: String,
     pub manage_recipes: bool,
     sample_loaded: bool,
+    /// The redesigns keep the instruction box on the page, for the whole draft or the highlighted words.
+    always_ask: bool,
+    /// The instruction being carried out, so its box empties once it worked.
+    asked: Option<String>,
 }
+
 
 #[derive(Clone, Debug)]
 pub(crate) struct EditTarget {
@@ -567,6 +576,11 @@ fn selection(ctx: &egui::Context, text: &str) -> Option<Range<usize>> {
 }
 
 fn select(ctx: &egui::Context, text: &str, range: Range<usize>) {
+    set_cursor(ctx, text, range);
+    ctx.memory_mut(|mem| mem.request_focus(Id::new(EDITOR)));
+}
+
+fn set_cursor(ctx: &egui::Context, text: &str, range: Range<usize>) {
     let id = Id::new(EDITOR);
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
     state.cursor.set_char_range(Some(CCursorRange::two(
@@ -574,7 +588,6 @@ fn select(ctx: &egui::Context, text: &str, range: Range<usize>) {
         CCursor::new(text[..range.end].chars().count()),
     )));
     state.store(ctx, id);
-    ctx.memory_mut(|mem| mem.request_focus(id));
 }
 
 fn empty_selection_menu(ui: &mut Ui, edit: &mut Option<Edit>) {
@@ -608,6 +621,9 @@ impl TransformEditor {
         *self = Self {
             draft_version: self.draft_version.wrapping_add(1),
             instruction_version: self.instruction_version,
+            always_ask: self.always_ask,
+            // It belongs to the page there, not to the draft that just left.
+            instruction_text: if self.always_ask { std::mem::take(&mut self.instruction_text) } else { String::new() },
             ..Default::default()
         };
     }
@@ -616,8 +632,14 @@ impl TransformEditor {
         self.draft_version
     }
 
+    /// Where words said into the instruction box go.
     pub fn instruction_id(&self) -> Option<u64> {
-        self.instruction.as_ref().map(|_| self.instruction_version)
+        (self.always_ask || self.instruction.is_some()).then_some(self.instruction_version)
+    }
+
+    /// An instruction is waiting for the passage it was opened on.
+    pub fn instruction_open(&self) -> bool {
+        self.instruction.is_some()
     }
 
     pub fn start(&mut self, target: EditTarget, completion: u64, label: impl Into<String>) {
@@ -636,6 +658,7 @@ impl TransformEditor {
     }
 
     pub fn reject(&mut self, message: &str) {
+        self.asked = None;
         self.status = message.into();
     }
 
@@ -651,6 +674,7 @@ impl TransformEditor {
             return;
         }
         let matching = run.version == pending.completion;
+        let asked = self.asked.take();
         let Pending { target, .. } = self.pending.take().unwrap();
         if !matching || *draft != target.draft {
             self.status = "Draft changed. Highlight the passage and edit again.".into();
@@ -697,6 +721,12 @@ impl TransformEditor {
         });
         if focus {
             select(ctx, draft, end..end);
+        } else if self.always_ask {
+            // The old highlight would now cover other words, and the next change would hit those.
+            set_cursor(ctx, draft, end..end);
+        }
+        if self.always_ask && asked.is_some_and(|text| text == self.instruction_text.trim()) {
+            self.instruction_text.clear();
         }
         self.status = result.note.clone().unwrap_or_else(|| match result.tier {
             TransformTier::Tier0Fallback => "Edit applied using basic formatting.".into(),
@@ -713,8 +743,10 @@ impl TransformEditor {
             let edit = self.applied.take().unwrap();
             *draft = edit.target.draft;
             self.highlight = None;
-            select(ctx, draft, edit.target.range);
-            self.status = "Original passage restored.".into();
+            let whole = edit.target.range == (0..draft.len());
+            let range = if self.always_ask && whole { draft.len()..draft.len() } else { edit.target.range };
+            select(ctx, draft, range);
+            self.status = if self.always_ask { "Your words are back." } else { "Original passage restored." }.into();
         }
     }
 
@@ -781,7 +813,7 @@ impl TransformEditor {
                 }
             }
             Edit::Voice => {
-                if self.instruction.is_some() {
+                if self.always_ask || self.instruction.is_some() {
                     ctx.memory_mut(|memory| memory.request_focus(Id::new(INSTRUCTION)));
                     return;
                 }
@@ -896,39 +928,9 @@ impl TransformEditor {
         actions: &mut Vec<UiAction>,
     ) {
         let ctx = ui.ctx().clone();
-        let id = Id::new(EDITOR);
-        let handles_esc = !ctx.memory(|m| m.any_popup_open())
-            && (self.toolbar_menu.is_some()
-                || self.instruction.is_some()
-                || self.pending.is_some()
-                || (self.manage_recipes && state.recipe_form_open()));
-        if handles_esc && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            if let Some(menu) = self.toolbar_menu.take() {
-                if menu.target.matches(&ctx, &state.input_text) {
-                    select(&ctx, &state.input_text, menu.target.range);
-                }
-            } else if let Some(target) = self.instruction.take() {
-                if target.draft == state.input_text {
-                    select(&ctx, &state.input_text, target.range);
-                }
-            } else if self.pending.is_some() {
-                actions.push(UiAction::TransformCancel);
-            } else if self.manage_recipes && state.recipe_form_open() {
-                state.close_recipe_form();
-            }
-        }
+        self.always_ask = false;
+        let has_undo = self.keys(&ctx, state, actions);
         let draft = &mut state.input_text;
-        let has_undo = self.pending.is_none()
-            && self
-                .applied
-                .as_ref()
-                .is_some_and(|edit| edit.after == *draft);
-        if has_undo
-            && ctx.memory(|m| m.has_focus(id))
-            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z))
-        {
-            self.restore(&ctx, draft);
-        }
 
         ui.label(
             RichText::new("Select a passage to polish it, shorten it, or dictate an edit.")
@@ -1014,7 +1016,72 @@ impl TransformEditor {
             });
         }
         ui.add_space(8.0);
+        let canvas = ui.clip_rect();
+        let style = BoxStyle {
+            size: 15.0,
+            line: None,
+            rows: 9,
+            margin: Margin::same(10),
+            frame: true,
+            hint: "Paste text here or try the sample.".into(),
+        };
+        self.draft_box(ui, p, view, &mut state.input_text, style, canvas, actions);
+    }
 
+    /// Esc steps back one thing at a time, and Ctrl+Z undoes a rewrite. True when there is one to undo.
+    fn keys(&mut self, ctx: &egui::Context, state: &mut TransformsUiState, actions: &mut Vec<UiAction>) -> bool {
+        let id = Id::new(EDITOR);
+        let handles_esc = !ctx.memory(|m| m.any_popup_open())
+            && (self.toolbar_menu.is_some()
+                || self.instruction.is_some()
+                || self.pending.is_some()
+                || (self.manage_recipes && (self.always_ask || state.recipe_form_open())));
+        if handles_esc && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            if let Some(menu) = self.toolbar_menu.take() {
+                if menu.target.matches(ctx, &state.input_text) {
+                    select(ctx, &state.input_text, menu.target.range);
+                }
+            } else if let Some(target) = self.instruction.take() {
+                if target.draft == state.input_text {
+                    select(ctx, &state.input_text, target.range);
+                }
+            } else if self.pending.is_some() {
+                actions.push(UiAction::TransformCancel);
+            } else if self.manage_recipes && state.recipe_form_open() {
+                state.close_recipe_form();
+            } else if self.manage_recipes {
+                self.manage_recipes = false;
+            }
+        }
+        let draft = &mut state.input_text;
+        let has_undo = self.pending.is_none()
+            && self
+                .applied
+                .as_ref()
+                .is_some_and(|edit| edit.after == *draft);
+        if has_undo
+            && ctx.memory(|m| m.has_focus(id))
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z))
+        {
+            self.restore(ctx, draft);
+        }
+        has_undo
+    }
+
+    /// The text box, with its right-click tools. `canvas` is how far those tools may reach.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_box(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        view: &UiView<'_>,
+        draft: &mut String,
+        style: BoxStyle,
+        canvas: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let ctx = ui.ctx().clone();
+        let id = Id::new(EDITOR);
         let now = ctx.input(|i| i.time);
         let highlight = self.highlight.clone().filter(|(_, end)| *end > now);
         let selected_before_pointer = selection(&ctx, draft);
@@ -1034,11 +1101,12 @@ impl TransformEditor {
                 .filter(|target| target.matches(&ctx, draft)))
             .or(self.pending.as_ref().map(|pending| &pending.target))
             .filter(|target| target.draft == *draft)
+            .filter(|target| !self.always_ask || target.range != (0..draft.len()))
             .cloned()
             .or_else(|| {
                 selected_before_pointer
                     .clone()
-                    .filter(|_| secondary_active)
+                    .filter(|_| secondary_active || (self.always_ask && !ctx.memory(|m| m.has_focus(id))))
                     .map(|range| EditTarget {
                         draft: draft.clone(),
                         range,
@@ -1055,7 +1123,8 @@ impl TransformEditor {
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = width;
             let format = egui::TextFormat {
-                font_id: FontId::proportional(15.0),
+                font_id: FontId::proportional(style.size),
+                line_height: style.line,
                 color: if draft_empty { p.muted } else { p.fg },
                 ..Default::default()
             };
@@ -1092,20 +1161,27 @@ impl TransformEditor {
         let mut open_toolbar = None;
         let mut selection_rect = None;
         {
-            let editor = TextEdit::multiline(draft)
+            let mut editor = TextEdit::multiline(draft)
                 .id(id)
                 .desired_width(f32::INFINITY)
-                .desired_rows(9)
-                .margin(Margin::same(10))
+                .desired_rows(style.rows)
+                .margin(style.margin)
+                .frame(style.frame)
                 .hint_text(
-                    RichText::new("Paste text here or try the sample.")
-                        .size(15.0)
+                    RichText::new(style.hint)
+                        .size(style.size)
                         .color(p.muted),
                 )
-                .layouter(&mut layouter)
-                .show(ui);
+                .layouter(&mut layouter);
+            if !style.frame {
+                editor = editor.font(FontId::proportional(style.size));
+            }
+            let editor = editor.show(ui);
             if editor.response.changed() {
                 self.highlight = None;
+                if self.always_ask {
+                    self.status.clear();
+                }
             }
             let editor_bounds = editor.response.rect.intersect(ui.clip_rect());
             let target_range = held_selection
@@ -1190,7 +1266,7 @@ impl TransformEditor {
             let (command, dismiss) = draw_selection_toolbar(
                 &ctx,
                 p,
-                ui.clip_rect().shrink(6.0),
+                canvas.shrink(6.0),
                 selection_rect,
                 menu,
                 &view.transforms.recipes,

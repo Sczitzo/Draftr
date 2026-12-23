@@ -7,9 +7,9 @@ use crate::ui::{FeatureWindow, HomeDrawer, HomeOptionsTab, InsightsTab};
 use eframe::egui::{Event, Rect};
 
 const CHECK: &str = "Check the original app before pasting.";
-const LOOKS: [Look; 2] = [Look::CommandDeck, Look::Line];
+pub(super) const LOOKS: [Look; 2] = [Look::CommandDeck, Look::Line];
 /// Layout, dictation only, window width, window height.
-const WINDOWS: [(LayoutId, bool, f32, f32); 8] = [
+pub(super) const WINDOWS: [(LayoutId, bool, f32, f32); 8] = [
     (LayoutId::Sidebar, false, 1180.0, 860.0),
     (LayoutId::Sidebar, false, 1000.0, 780.0),
     (LayoutId::Sidebar, false, 820.0, 560.0),
@@ -20,26 +20,37 @@ const WINDOWS: [(LayoutId, bool, f32, f32); 8] = [
     (LayoutId::Sidebar, true, 480.0, 760.0),
 ];
 
-struct Stage {
-    ctx: egui::Context,
-    size: egui::Vec2,
+pub(super) struct Stage {
+    pub ctx: egui::Context,
+    pub size: egui::Vec2,
 }
 
-struct Seen {
-    actions: Vec<UiAction>,
+pub(super) struct Seen {
+    pub actions: Vec<UiAction>,
     /// Every named control and where it is.
-    named: Vec<(String, Rect)>,
+    pub named: Vec<(String, Rect)>,
     /// Plain words a screen reader can read out.
     read: Vec<String>,
-    texts: Vec<(String, Rect)>,
+    pub texts: Vec<(String, Rect)>,
     /// Words that lose their left or right end to the edge they are drawn in.
-    cut: Vec<String>,
+    pub cut: Vec<String>,
     /// Every filled box, for checking drawings.
-    boxes: Vec<(Rect, egui::Color32)>,
+    pub boxes: Vec<(Rect, egui::Color32)>,
 }
 
 impl Seen {
-    fn says(&self, words: &str) -> bool {
+    /// No line of text sits on another one, and none is cut off by an edge.
+    pub fn assert_tidy(&self, at: &str) {
+        assert!(self.cut.is_empty(), "{at}: the edge cuts {:?}", self.cut);
+        for (i, (a, ra)) in self.texts.iter().enumerate() {
+            for (b, rb) in &self.texts[i + 1..] {
+                let both = ra.intersect(*rb);
+                assert!(!(both.width() > 1.0 && both.height() > 4.0), "{at}: {a:?} {ra:?} runs into {b:?} {rb:?}");
+            }
+        }
+    }
+
+    pub fn says(&self, words: &str) -> bool {
         self.texts.iter().any(|(t, _)| t.contains(words))
     }
 
@@ -50,10 +61,14 @@ impl Seen {
 
 impl Stage {
     fn new(app: &mut DraftrApp, look: Look, window: (LayoutId, bool, f32, f32)) -> Self {
+        Self::at(app, look, window, Page::Dictate)
+    }
+
+    pub fn at(app: &mut DraftrApp, look: Look, window: (LayoutId, bool, f32, f32), page: Page) -> Self {
         app.settings.look = look;
         app.settings.look_shade = LookShade::Night;
         (app.settings.layout, app.settings.dictation_only) = (window.0, window.1);
-        app.page = Page::Dictate;
+        app.page = page;
         app.sync_look_room();
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -65,7 +80,7 @@ impl Stage {
         stage
     }
 
-    fn run(&self, app: &mut DraftrApp, events: Vec<Event>) -> Seen {
+    pub fn run(&self, app: &mut DraftrApp, events: Vec<Event>) -> Seen {
         let mut actions = Vec::new();
         let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, self.size));
         let out = self.ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| {
@@ -91,9 +106,10 @@ impl Stage {
         seen
     }
 
-    fn click(&self, app: &mut DraftrApp, name: &str) -> Vec<UiAction> {
+    pub fn click(&self, app: &mut DraftrApp, name: &str) -> Vec<UiAction> {
         let seen = self.run(app, vec![]);
-        let at = seen.named.iter().find(|(n, _)| n.starts_with(name)).unwrap_or_else(|| {
+        let whole = seen.named.iter().find(|(n, _)| n == name);
+        let at = whole.or_else(|| seen.named.iter().find(|(n, _)| n.starts_with(name))).unwrap_or_else(|| {
             panic!("no control called {name:?} at {:?}. There is: {:?}", self.size, seen.named.iter().map(|n| &n.0).collect::<Vec<_>>())
         });
         let pos = at.1.center();
@@ -128,6 +144,8 @@ fn collect(shape: &egui::Shape, clip: Rect, out: &mut Seen) {
             }
         }
         egui::Shape::Rect(r) if r.fill.a() > 0 => out.boxes.push((r.rect, r.fill)),
+        // Command deck's boxes have cut corners.
+        egui::Shape::Path(path) if path.closed && path.fill.a() > 0 => out.boxes.push((Rect::from_points(&path.points), path.fill)),
         _ => {}
     }
 }
@@ -251,14 +269,8 @@ fn home_text_never_runs_into_other_text_or_off_the_window() {
                 let texts = &seen.texts;
                 let at = format!("{look:?} {window:?} {state}");
                 assert!(texts.len() > 20, "{at}: only {} texts", texts.len());
-                assert!(seen.cut.is_empty(), "{at}: the edge cuts {:?}", seen.cut);
                 assert!(seen.named.iter().any(|(n, _)| n.starts_with("Home options")), "{at}: options stay in reach");
-                for (i, (a, ra)) in texts.iter().enumerate() {
-                    for (b, rb) in &texts[i + 1..] {
-                        let both = ra.intersect(*rb);
-                        assert!(!(both.width() > 1.0 && both.height() > 4.0), "{at}: {a:?} {ra:?} runs into {b:?} {rb:?}");
-                    }
-                }
+                seen.assert_tidy(&at);
             }
         }
     }

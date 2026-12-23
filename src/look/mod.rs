@@ -1,9 +1,10 @@
 //! The two redesigns, Command deck and the Line, as looks that sit on top of Draftr.
 //!
 //! A look only changes how things are drawn: colors, fonts, shapes, the side menu, the character
-//! and the floating bar. Every page keeps its one shared implementation in `src/ui`, so a feature
-//! cannot exist in one look and be missing from another. Home is the one page the redesigns arrange
-//! differently (`ui::dictate_lab::home`), and `app::look_home_tests` checks nothing went missing.
+//! and the floating bar. Home, Rewrite and Prompt Lab are also arranged differently
+//! (`ui::dictate_lab::home`, `ui::transform_editor::page`, `ui::dictate_lab::page`). They reuse what
+//! Original's pages do, and `app::look_home_tests`, `look_write_tests` and `look_lab_tests` check
+//! that no feature went missing. Every other page is the same one in every look.
 mod hand;
 pub mod ink;
 pub mod lens;

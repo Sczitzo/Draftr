@@ -372,7 +372,7 @@ pub fn render_transforms(
     state.editor = editor;
 }
 
-fn render_inline_error(ui: &mut Ui, p: &Palette, err: &str) {
+pub(super) fn render_inline_error(ui: &mut Ui, p: &Palette, err: &str) {
     Frame::default()
         .fill(blend(p.surface, p.rec, if p.dark { 0.16 } else { 0.09 }))
         .stroke(Stroke::new(1.0_f32, blend(p.line, p.rec, 0.50)))

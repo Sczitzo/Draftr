@@ -9,6 +9,10 @@
 mod companion;
 #[cfg(test)]
 mod look_home_tests;
+#[cfg(test)]
+mod look_write_tests;
+#[cfg(test)]
+mod look_lab_tests;
 mod lantern_preview;
 mod updates;
 
@@ -1608,6 +1612,9 @@ impl DraftrApp {
             opts.dictionary_tab,
             opts.settings_section.as_deref(),
         );
+        if app.screenshot.is_some() && app.page == Page::Transforms && app.settings.new_pages() {
+            app.transforms_ui.input_text = "Hi Sam, sorry I missed your call. The new Settings page is nearly done and I would like you to try it before Friday. Tell me anything that is hard to find.".into();
+        }
         if app.screenshot.is_some() && app.page == Page::Dictionary {
             if let Some(query) = opts.settings_section.as_deref().and_then(|s| s.strip_prefix("presets:")) {
                 app.dictionary_ui.presets.preview(app.dictionary_ui.tab == ui::DictionaryTab::Dictionary, query);
@@ -3299,7 +3306,7 @@ impl DraftrApp {
             self.toast("Wait for Rewrite to finish before switching drafts.");
             return false;
         }
-        if self.transforms_ui.editor.instruction_id().is_some() {
+        if self.transforms_ui.editor.instruction_open() {
             self.switch_page(Page::Transforms);
             self.toast("Apply or cancel your instruction before switching drafts.");
             return false;
@@ -12121,12 +12128,12 @@ impl DraftrApp {
                 ctx.memory_mut(|m| m.request_focus(id));
             }
         }
-        if paste_shortcut && self.page == Page::Lab {
+        if paste_shortcut && self.page == Page::Lab && !self.lab_draft_hidden() {
             if self.lab_ui.busy_label.is_empty() && !self.runtime.workspace.busy() {
                 self.paste_draft(ctx);
             }
         }
-        if enter && self.page == Page::Lab {
+        if enter && self.page == Page::Lab && !self.lab_draft_hidden() {
             let busy = !self.lab_ui.busy_label.is_empty() || self.runtime.workspace.busy();
             let has_draft = !self.lab_ui.draft.trim().is_empty();
             if has_draft && !busy {
@@ -15818,11 +15825,18 @@ impl DraftrApp {
         } else {
             (ctx.screen_rect().width() - f32::from(margin.left + margin.right) - 14.0).max(220.0)
         };
+        // The redesigns draw Rewrite and Prompt Lab their own way, title and tabs included.
+        let new_write = matches!(self.page, Page::Transforms | Page::Lab) && self.settings.new_pages();
+        let new_lab_bar = new_write && self.page == Page::Lab && ui::dictate_lab::page_needs_bar(ctx, &self.lab_ui);
         let pin_lab_footer = self.page == Page::Lab
+            && !new_write
             && ui::dictate_lab::use_pinned_lab_footer(self.settings.layout, lab_content_w);
-        if pin_lab_footer {
-            let footer_h =
-                ui::dictate_lab::compact_footer_min_height(&self.lab_ui, &view);
+        if pin_lab_footer || new_lab_bar {
+            let footer_h = if new_lab_bar {
+                0.0
+            } else {
+                ui::dictate_lab::compact_footer_min_height(&self.lab_ui, &view)
+            };
             let footer_margin = Margin {
                 left: margin.left,
                 right: margin.right,
@@ -15833,7 +15847,7 @@ impl DraftrApp {
                 .resizable(false)
                 .min_height(footer_h)
                 .show_separator_line(false)
-                .frame(Frame::default().fill(p.nav).inner_margin(footer_margin))
+                .frame(Frame::default().fill(if new_lab_bar { p.bg } else { p.nav }).inner_margin(footer_margin))
                 .show(ctx, |ui| {
                     let rect = ui.max_rect();
                     ui.painter().line_segment(
@@ -15856,6 +15870,11 @@ impl DraftrApp {
                             |ui| {
                                 ui.set_width(w);
                                 ui.set_max_width(w);
+                                if new_lab_bar {
+                                    let over = f32::from(footer_margin.top + footer_margin.bottom);
+                                    ui::dictate_lab::render_page_bar(ui, p, &view, &mut self.lab_ui, over, actions);
+                                    return;
+                                }
                                 ui::dictate_lab::render_lab_compact_footer(
                                     ui,
                                     p,
@@ -15942,7 +15961,9 @@ impl DraftrApp {
                     return;
                 }
                 let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-                if self.page.is_writing_tool() {
+                if new_write {
+                    scroll = scroll.id_salt(("look-write", self.page.label()));
+                } else if self.page.is_writing_tool() {
                     let inner_avail = (ui.available_width() - 14.0).max(220.0);
                     let width = inner_avail.min(max_w);
                     let pad = (inner_avail - width) * 0.5;
@@ -16111,6 +16132,9 @@ impl DraftrApp {
                                     &mut self.recent_open,
                                     actions,
                                 ),
+                                Page::Lab if new_write => {
+                                    ui::dictate_lab::render_page(ui, p, &view, &mut self.lab_ui, actions);
+                                }
                                 Page::Lab => ui::dictate_lab::render_lab_with_footer_mode(
                                     ui,
                                     p,
@@ -16134,6 +16158,13 @@ impl DraftrApp {
                                     &view,
                                     &mut self.insights_ui,
                                     &mut self.history_ui,
+                                    actions,
+                                ),
+                                Page::Transforms if new_write => ui::transform_editor::render_page(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.transforms_ui,
                                     actions,
                                 ),
                                 Page::Transforms => ui::personalize::render_transforms(
@@ -16281,9 +16312,15 @@ impl DraftrApp {
         }
     }
 
+    /// The redesigns show the library and the project folder instead of the prompt, not next to it.
+    fn lab_draft_hidden(&self) -> bool {
+        self.settings.new_pages() && self.lab_ui.panel_open()
+    }
+
     fn is_lab_draft_dictation_target(&self) -> bool {
         !self.settings.dictation_only
             && self.page == Page::Lab
+            && !self.lab_draft_hidden()
             && self.focused_draftr_field == FocusedDraftrField::None
             && self.lab_ui.floating_annotation.is_none()
             && !self.lab_ui.show_models_popover
@@ -16757,14 +16794,16 @@ impl DraftrApp {
             ("Go", "Home (Dictate)".into(), PCmd::Go(Page::Dictate)),
         ];
         if !dict_only {
-            cmds.push(("Go", "Prompt Lab".into(), PCmd::Go(Page::Lab)));
+            // The new pages have their own titles, so both names find them.
+            let named = |title: &str, plain: &str| if self.settings.new_pages() { format!("{title} · {plain}") } else { plain.to_owned() };
+            cmds.push(("Go", named("Make a prompt clearer", "Prompt Lab"), PCmd::Go(Page::Lab)));
             cmds.push(("Go", "Meetings".into(), PCmd::Go(Page::Meetings)));
             cmds.push(("Go", "Scratchpad".into(), PCmd::Go(Page::Scratchpad)));
             cmds.push(("Go", "Tasks".into(), PCmd::Go(Page::Tasks)));
             cmds.push(("Go", "Insights".into(), PCmd::Go(Page::Insights)));
             cmds.push(("Go", "History (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::History)));
             cmds.push(("Go", "Voice Profile (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::VoiceProfile)));
-            cmds.push(("Go", "Rewrite text (Transforms)".into(), PCmd::Go(Page::Transforms)));
+            cmds.push(("Go", named("Say it better", "Rewrite text (Transforms)"), PCmd::Go(Page::Transforms)));
         }
         cmds.push(("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)));
         cmds.push(("Go", "Voice Snippets (Dictionary)".into(), PCmd::GoDictionaryTab(ui::DictionaryTab::Snippets)));
@@ -18427,24 +18466,30 @@ impl DraftrApp {
             (Page::Settings, ui::DictionaryTab::Dictionary, SettingsSection::System, ThemeId::Sage, LayoutId::Compact, false, false, true),
         ];
         // Both redesigns: menu open and folded, Desk, Compact and Dictation Only, by day and by night.
-        use crate::look_style::{Look, LookShade};
-        let styled: Vec<(Look, LookShade, Page, LayoutId, bool, bool)> = [Look::CommandDeck, Look::Line]
+        // Rewrite and Prompt Lab come in New and Classic pages.
+        use crate::look_style::{Look, LookPages, LookShade};
+        let styled: Vec<(Look, LookShade, LookPages, Page, LayoutId, bool, bool)> = [Look::CommandDeck, Look::Line]
             .into_iter()
             .flat_map(|look| {
                 [
-                    (look, LookShade::Day, Page::Dictate, LayoutId::Sidebar, false, false),
-                    (look, LookShade::Night, Page::Settings, LayoutId::Sidebar, true, false),
-                    (look, LookShade::Night, Page::Lab, LayoutId::Desk, false, false),
-                    (look, LookShade::Day, Page::Meetings, LayoutId::Compact, false, false),
-                    (look, LookShade::Night, Page::Dictate, LayoutId::Compact, false, true),
+                    (look, LookShade::Day, LookPages::New, Page::Dictate, LayoutId::Sidebar, false, false),
+                    (look, LookShade::Night, LookPages::New, Page::Settings, LayoutId::Sidebar, true, false),
+                    (look, LookShade::Night, LookPages::New, Page::Lab, LayoutId::Desk, false, false),
+                    (look, LookShade::Day, LookPages::New, Page::Lab, LayoutId::Compact, false, false),
+                    (look, LookShade::Night, LookPages::Classic, Page::Lab, LayoutId::Compact, false, false),
+                    (look, LookShade::Day, LookPages::New, Page::Transforms, LayoutId::Sidebar, false, false),
+                    (look, LookShade::Night, LookPages::New, Page::Transforms, LayoutId::Compact, false, false),
+                    (look, LookShade::Day, LookPages::Classic, Page::Transforms, LayoutId::Desk, false, false),
+                    (look, LookShade::Day, LookPages::New, Page::Meetings, LayoutId::Compact, false, false),
+                    (look, LookShade::Night, LookPages::New, Page::Dictate, LayoutId::Compact, false, true),
                 ]
             })
             .collect();
         ctx.request_repaint();
-        if let Some(&(look, shade, page, lay, collapsed, dict_only)) =
+        if let Some(&(look, shade, pages, page, lay, collapsed, dict_only)) =
             self.ui_check_step_idx.checked_sub(steps.len()).and_then(|i| styled.get(i))
         {
-            (self.settings.look, self.settings.look_shade) = (look, shade);
+            (self.settings.look, self.settings.look_shade, self.settings.look_pages) = (look, shade, pages);
             (self.settings.theme, self.settings.high_contrast) = (ThemeId::CURATED[0], false);
             (self.page, self.settings.layout) = (page, lay);
             (self.settings.sidebar_collapsed, self.settings.dictation_only) = (collapsed, dict_only);
@@ -18485,10 +18530,11 @@ impl DraftrApp {
                 "tour_overlay": tour_on,
                 "dictation_only": dict_only,
                 "ok": true
-            })).chain(styled.iter().map(|(look, shade, pg, lay, collapsed, dict_only)| json!({
+            })).chain(styled.iter().map(|(look, shade, pages, pg, lay, collapsed, dict_only)| json!({
                 "page": pg.label(),
                 "style": look.label(),
                 "shade": shade.label(),
+                "pages": pages.label(),
                 "layout": lay.label(),
                 "sidebar_collapsed": collapsed,
                 "dictation_only": dict_only,
