@@ -39,7 +39,19 @@ fn default_sound_pack() -> String {
 }
 
 fn default_openai_model() -> String {
-    "gpt-5-mini".into()
+    "gpt-6.1-terra".into()
+}
+
+/// OpenAI switched these off on 2026-12-11. Draftr saves the model name also when it is the default,
+/// so a new default alone would not reach anyone.
+fn read_openai_model<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let saved = String::deserialize(deserializer)?;
+    let name = saved.trim().to_ascii_lowercase();
+    let switched_off = ["gpt-5", "gpt-5-mini"]
+        .iter()
+        .filter_map(|model| name.strip_prefix(model))
+        .any(|date| date.is_empty() || date.starts_with("-2025-"));
+    Ok(if switched_off { default_openai_model() } else { saved })
 }
 
 fn default_gemini_model() -> String {
@@ -92,10 +104,9 @@ pub const CLAUDE_MODEL_PRESETS: &[(&str, &str)] = &[
 ];
 
 pub const OPENAI_MODEL_PRESETS: &[(&str, &str)] = &[
-    ("gpt-5-mini", "GPT-5 Mini — Fast & budget"),
-    ("gpt-5", "GPT-5 — Flagship quality"),
-    ("gpt-4.1-mini", "GPT-4.1 Mini — Lightweight"),
-    ("gpt-4.1", "GPT-4.1 — Standard"),
+    ("gpt-6.1-terra", "GPT-6.1 Terra — Balanced quality"),
+    ("gpt-6-luna", "GPT-6 Luna — Fast & budget"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol — Flagship quality"),
 ];
 
 pub const GEMINI_MODEL_PRESETS: &[(&str, &str)] = &[
@@ -200,7 +211,7 @@ pub fn validate_claude_model(model: &str) -> Result<String, String> {
 }
 
 pub fn validate_openai_model(model: &str) -> Result<String, String> {
-    validate_cloud_model_id(model, "OpenAI", None, "gpt-5-mini")
+    validate_cloud_model_id(model, "OpenAI", None, "gpt-6.1-terra")
 }
 
 pub fn validate_gemini_model(model: &str) -> Result<String, String> {
@@ -566,7 +577,7 @@ pub struct Settings {
 
     pub cloud_enabled: bool,
     pub claude_model: String,
-    #[serde(default = "default_openai_model")]
+    #[serde(default = "default_openai_model", deserialize_with = "read_openai_model")]
     pub openai_model: String,
     #[serde(default = "default_gemini_model")]
     pub gemini_model: String,
@@ -3424,10 +3435,28 @@ mod tests {
     }
 
     #[test]
+    fn saved_openai_models_that_were_switched_off_are_replaced() {
+        let load = |model: &str| {
+            let json = serde_json::json!({ "schema_version": 1, "openai_model": model });
+            serde_json::from_value::<Settings>(json).unwrap().openai_model
+        };
+        for old in ["gpt-5-mini", "gpt-5", " GPT-5-Mini ", "gpt-5-mini-2025-08-07", "gpt-5-2025-08-07"] {
+            assert_eq!(load(old), "gpt-6.1-terra", "{old}");
+        }
+        for kept in ["gpt-6.1-terra", "gpt-6-luna", "gpt-5.2", "gpt-5-nano", "gpt-4.1", "gpt-4.1-mini", "o3-mini", "my-model", ""] {
+            assert_eq!(load(kept), kept);
+        }
+        for (model, _) in OPENAI_MODEL_PRESETS {
+            assert_eq!(load(model), *model, "Draftr must not offer a model that was switched off");
+        }
+        assert_eq!(OPENAI_MODEL_PRESETS[0].0, default_openai_model());
+    }
+
+    #[test]
     fn cloud_model_presets_defaults_and_validators() {
         let legacy: Settings =
             serde_json::from_str(r#"{"schema_version":1,"hotkey":"RightCtrl"}"#).unwrap();
-        assert_eq!(legacy.openai_model, "gpt-5-mini");
+        assert_eq!(legacy.openai_model, "gpt-6.1-terra");
         assert_eq!(legacy.gemini_model, "gemini-3.5-flash-lite");
 
         assert_eq!(validate_openai_model("  gpt-5  ").unwrap(), "gpt-5");

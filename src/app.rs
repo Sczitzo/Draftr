@@ -31294,11 +31294,11 @@ mod close_policy_tests {
         let prev_oa = app.settings.openai_model.clone();
         app.handle_actions(
             &ctx,
-            vec![crate::ui::UiAction::SetOpenAiModel("gpt-5-mini".into())],
+            vec![crate::ui::UiAction::SetOpenAiModel("gpt-6-luna".into())],
         );
         assert_eq!(app.settings.openai_model, prev_oa, "OpenAI model must debounce");
         app.handle_actions(&ctx, vec![crate::ui::UiAction::FlushOpenAiModel]);
-        assert_eq!(app.settings.openai_model, "gpt-5-mini");
+        assert_eq!(app.settings.openai_model, "gpt-6-luna");
 
         let prev_gem = app.settings.gemini_model.clone();
         app.handle_actions(

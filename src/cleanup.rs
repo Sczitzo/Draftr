@@ -6234,9 +6234,9 @@ mod local_tests {
     #[test]
     fn prompt_routes_are_independent_and_cloud_is_off_by_default() {
         let settings = Settings { prompt_engine: PromptProvider::OpenAi, judge_local_model: "sample local".into(), ..Settings::default() };
-        assert_eq!(prompt_route(&settings, false), (PromptProvider::OpenAi, "gpt-5-mini"));
+        assert_eq!(prompt_route(&settings, false), (PromptProvider::OpenAi, "gpt-6.1-terra"));
         assert_eq!(prompt_route(&settings, true), (PromptProvider::Local, "sample local"));
-        let result = run_prompt_stage(PromptProvider::OpenAi, "gpt-5-mini", &settings, "System", "<draft>\nSample\n</draft>", false, || panic!("Cloud is disabled"));
+        let result = run_prompt_stage(PromptProvider::OpenAi, "gpt-6.1-terra", &settings, "System", "<draft>\nSample\n</draft>", false, || panic!("Cloud is disabled"));
         assert!(result.unwrap_err().contains("Allow paid cloud AI"));
         assert_eq!(cloud_text(PromptProvider::OpenAi, &json!({"output": [{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Sample result"}]}]})).as_deref(), Some("Sample result"));
         assert_eq!(cloud_text(PromptProvider::Gemini, &json!({"candidates":[{"content":{"parts":[{"text":"thinking","thought":true},{"text":"Sample result"}]}}]})).as_deref(), Some("Sample result"));
