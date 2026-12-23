@@ -222,6 +222,15 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::Appearance,
+        title: "Style: Original, Command deck or The Line",
+        location: "Appearance · Style",
+        keywords: "style look skin redesign original classic command deck the line character companion day night sounds",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: "appearance.style",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::Appearance,
         title: "Color scheme (8 Studio Themes)",
         location: "Appearance · Color scheme",
         keywords: "appearance theme color scheme palette dark light tactile 3d studio shadow bevel shuffle shader jewel midnight beacon titanium black arctic fjord walnut & brass gilded ledger rose quartz cotton press kiln clay",
@@ -533,6 +542,14 @@ fn is_compact_settings_chrome(view: &UiView<'_>, avail_w: f32) -> bool {
     view.settings.layout == LayoutId::Compact || avail_w < 520.0
 }
 
+/// Names the style on screen: a redesign, or Original's color scheme.
+fn style_summary(s: &crate::storage::Settings) -> &'static str {
+    match s.effective_look() {
+        crate::look_style::Look::Original => s.effective_theme().label(),
+        look => look.label(),
+    }
+}
+
 fn settings_section_summary(sec: SettingsSection, view: &UiView<'_>, state: &SettingsUiState) -> String {
     match sec {
         SettingsSection::General => {
@@ -551,7 +568,7 @@ fn settings_section_summary(sec: SettingsSection, view: &UiView<'_>, state: &Set
             };
             format!("{speech_val} · {cleanup_val}")
         }
-        SettingsSection::Appearance => view.settings.effective_theme().label().to_owned(),
+        SettingsSection::Appearance => style_summary(view.settings).to_owned(),
         SettingsSection::PromptLab => view.settings.prompt_engine.label().to_owned(),
         SettingsSection::System => format!("v{}", crate::updater::CURRENT_VERSION),
         SettingsSection::Integrations => {
@@ -1402,7 +1419,7 @@ fn render_setup_strip(
         ai_summary = resolve_active_ai_summary(view);
         ai_summary.strip_label.as_str()
     };
-    let theme_val = view.settings.effective_theme().label();
+    let theme_val = style_summary(view.settings);
 
     let chips: [(&str, &str, SettingsSection); 4] = [
         ("Hotkey", hotkey_val, SettingsSection::General),
@@ -7838,6 +7855,10 @@ pub(crate) fn render_appearance(
     state: &mut SettingsUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    let style_sc = ui.scope(|ui| super::style_picker::render(ui, p, view.settings, actions));
+    maybe_highlight_search_target(ui, p, state, "appearance.style", style_sc.response.rect);
+    ui.add_space(12.0);
+
     // Color scheme card (Curated 8 Tactile 3D Studio Themes: 4 Dark + 4 Light)
     let all_themes = ThemeId::CURATED;
     let total = all_themes.len();

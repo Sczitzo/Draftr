@@ -6,6 +6,7 @@
 //! themes, Command Palette (`Ctrl+K`), Spotlight guided tour, `draftr://` deep links, native
 //! floating Lantern pill, system tray close-to-tray lifecycle, and local screenshot/UI checks.
 
+mod companion;
 mod lantern_preview;
 mod updates;
 
@@ -291,6 +292,8 @@ pub struct LaunchOptions {
     pub screenshot: Option<PathBuf>,
     pub theme: Option<ThemeId>,
     pub lantern_style: Option<crate::lantern_style::LanternStyle>,
+    pub look: Option<crate::look_style::Look>,
+    pub look_shade: Option<crate::look_style::LookShade>,
     pub layout: Option<LayoutId>,
     pub page: Option<Page>,
     pub insights_tab: Option<ui::InsightsTab>,
@@ -496,6 +499,8 @@ enum PCmd {
         highlight: &'static str,
     },
     Theme(ThemeId),
+    Look(crate::look_style::Look),
+    LookShade(crate::look_style::LookShade),
     ToggleHighContrast,
     Layout(LayoutId),
     ToggleSidebar,
@@ -689,7 +694,10 @@ pub struct DraftrApp {
 
     settings: Settings,
     saved: Settings,
-    applied: Option<(ThemeId, u32)>,
+    applied: Option<LookKey>,
+    /// The room the redesigns are colored for. Settings and Help keep the last one.
+    look_room: crate::look::Room,
+    helper: companion::Helper,
     last_layout: LayoutId,
     last_min_size_key: Option<(LayoutId, bool, u32, Option<(i32, i32)>)>,
     page: Page,
@@ -907,6 +915,12 @@ impl DraftrApp {
             settings.pre_prism_lantern_style = None;
             settings.lantern_style = ls;
         }
+        if let Some(look) = opts.look {
+            settings.look = look;
+        }
+        if let Some(shade) = opts.look_shade {
+            settings.look_shade = shade;
+        }
         if let Some(l) = opts.layout {
             settings.layout = l;
         }
@@ -955,8 +969,13 @@ impl DraftrApp {
         if !preview {
             winput::spawn_hotkey_thread(core.clone());
         }
-        let eff_theme = settings.effective_theme();
-        theme::apply(&cc.egui_ctx, &eff_theme.palette(), settings.zoom);
+        let icon_accent = crate::look::icon_accent(&settings);
+        install_look_fonts(&cc.egui_ctx, settings.effective_look());
+        theme::apply(
+            &cc.egui_ctx,
+            &crate::look::active_palette(&settings, crate::look::Room::Talk),
+            settings.zoom,
+        );
 
         let hwnd: isize = {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1013,7 +1032,7 @@ impl DraftrApp {
             None
         } else {
             let ctx = cc.egui_ctx.clone();
-            match crate::tray::Tray::new(&favorites, crate::mark::theme_accent(eff_theme), move || {
+            match crate::tray::Tray::new(&favorites, icon_accent, move || {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }) {
                 Ok(t) => Some(t),
@@ -1031,7 +1050,7 @@ impl DraftrApp {
                 profile.join("theme-icons"),
                 !preview && opts.hardware_trial.is_none(),
             );
-            icon.apply(crate::mark::theme_accent(eff_theme));
+            icon.apply(icon_accent);
             icon
         });
 
@@ -1372,7 +1391,9 @@ impl DraftrApp {
             rx,
             runtime: DraftrRuntime::new(workspace, updater, tray),
             saved: saved_baseline,
-            applied: Some((eff_theme, settings.zoom.to_bits())),
+            applied: Some(LookKey::of(&settings, crate::look::Room::Talk)),
+            look_room: crate::look::Room::Talk,
+            helper: companion::Helper::default(),
             last_layout: layout,
             last_min_size_key: None,
             settings,
@@ -3642,7 +3663,14 @@ impl DraftrApp {
             arch: std::env::consts::ARCH.to_owned(),
             speech_engine: engine_lbl,
             formatting_mode: formatting_lbl,
-            theme_label: self.settings.effective_theme().label().to_owned(),
+            theme_label: match self.look() {
+                crate::look_style::Look::Original => self.settings.effective_theme().label().to_owned(),
+                look => format!(
+                    "{} ({})",
+                    look.label(),
+                    if crate::look::is_night(&self.settings) { "night" } else { "day" }
+                ),
+            },
             layout_label: self.settings.layout.label().to_owned(),
             data_dir_redacted: data_lbl,
             last_lab_summary: lab_line,
@@ -7094,6 +7122,8 @@ impl DraftrApp {
                     if t == ThemeId::HighContrast {
                         self.settings.high_contrast = true;
                     } else {
+                        // Color schemes belong to Original, so picking one goes back to it.
+                        self.settings.look = crate::look_style::Look::Original;
                         self.settings.high_contrast = false;
                         self.settings.theme = t;
                         if t == ThemeId::PrismTrip && prev_theme != ThemeId::PrismTrip {
@@ -7126,6 +7156,18 @@ impl DraftrApp {
                         self.settings.theme = ThemeId::CURATED[0];
                     }
                 }
+                UiAction::SetLook(look) => {
+                    // Only the look changes. Every Original choice waits, untouched, for your return.
+                    self.settings.look = look;
+                    if look != crate::look_style::Look::Original {
+                        self.settings.high_contrast = false;
+                        if self.settings.theme == ThemeId::HighContrast {
+                            self.settings.theme = ThemeId::CURATED[0];
+                        }
+                    }
+                }
+                UiAction::SetLookShade(shade) => self.settings.look_shade = shade,
+                UiAction::SetLookSounds(on) => self.settings.look_sounds = on,
                 UiAction::SetLayout(l) => self.settings.layout = l,
                 UiAction::SetZoom(z) => {
                     let snapped = ((z.clamp(0.85, 1.60) * 20.0).round() / 20.0).clamp(0.85, 1.60);
@@ -11338,18 +11380,22 @@ impl DraftrApp {
     }
 
     fn apply_settings(&mut self, ctx: &egui::Context) {
-        let eff_theme = self.settings.effective_theme();
-        let key = (eff_theme, self.settings.zoom.to_bits());
+        self.sync_look_room();
+        let key = LookKey::of(&self.settings, self.look_room);
         if self.applied != Some(key) {
-            theme::apply(ctx, &eff_theme.palette(), self.settings.zoom);
-            if self.applied.map(|(theme, _)| theme) != Some(eff_theme) {
+            if self.applied.map(|k| k.look) != Some(key.look) {
+                install_look_fonts(ctx, key.look);
+            }
+            theme::apply(ctx, &self.palette(), self.settings.zoom);
+            if self.applied.map(|k| (k.theme, k.look, k.night)) != Some((key.theme, key.look, key.night)) {
+                let accent = crate::look::icon_accent(&self.settings);
                 ctx.send_viewport_cmd_to(
                     egui::ViewportId::ROOT,
-                    ViewportCommand::Icon(Some(crate::mark::window_icon(eff_theme))),
+                    ViewportCommand::Icon(Some(crate::mark::window_icon(accent))),
                 );
                 #[cfg(windows)]
                 if let Some(icon) = self.windows_icon.as_mut() {
-                    icon.apply(crate::mark::theme_accent(eff_theme));
+                    icon.apply(accent);
                 }
             }
             self.applied = Some(key);
@@ -11498,21 +11544,22 @@ impl DraftrApp {
 
     fn toggle_sidebar(&mut self, ctx: &egui::Context) {
         let size = ctx.screen_rect().size();
-        if self.settings.layout == LayoutId::Sidebar && size.x < SIDEBAR_AUTOCOLLAPSE_MIN_W {
+        let extra = if self.look_shell() { companion::MENU_EXTRA } else { 0.0 };
+        if self.settings.layout == LayoutId::Sidebar && size.x - extra < SIDEBAR_AUTOCOLLAPSE_MIN_W {
             self.settings.sidebar_collapsed = false;
             if self.page == Page::Meetings {
                 self.meetings_sidebar_override = Some(false);
             }
             // Round up at fractional display scales to stay above the collapse threshold.
             let scale = ctx.pixels_per_point();
-            let width = (SIDEBAR_AUTOCOLLAPSE_MIN_W * scale).ceil() / scale;
+            let width = ((SIDEBAR_AUTOCOLLAPSE_MIN_W + extra) * scale).ceil() / scale;
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(width, size.y)));
         } else if self.settings.layout == LayoutId::Sidebar && self.page == Page::Meetings {
             let cur = effective_sidebar_collapsed_for_page(
                 self.settings.sidebar_collapsed,
                 self.page,
                 self.meetings_sidebar_override,
-                size.x,
+                size.x - extra,
             );
             self.meetings_sidebar_override = Some(!cur);
         } else {
@@ -11926,7 +11973,14 @@ impl DraftrApp {
                 }
             }
         }
-        if t {
+        if t && self.look() != crate::look_style::Look::Original {
+            let shade = if crate::look::is_night(&self.settings) {
+                crate::look_style::LookShade::Day
+            } else {
+                crate::look_style::LookShade::Night
+            };
+            self.handle_actions(ctx, vec![UiAction::SetLookShade(shade)]);
+        } else if t {
             let next_theme = self.settings.theme.next();
             self.handle_actions(ctx, vec![UiAction::SetTheme(next_theme)]);
         }
@@ -12345,7 +12399,7 @@ impl DraftrApp {
         if let Some(t) = self.runtime.tray.as_mut() {
             t.sync(
                 state,
-                crate::mark::theme_accent(self.settings.effective_theme()),
+                crate::look::icon_accent(&self.settings),
                 &status,
                 &self.favorites,
                 self.last_unsaved_dictation
@@ -14873,6 +14927,7 @@ impl DraftrApp {
                 };
                 self.render_central(ctx, p, central_max_w, Margin::symmetric(28, 20), &mut actions);
             }
+            LayoutId::Sidebar if self.look_shell() => self.render_look_shell(ctx, p, &mut actions),
             LayoutId::Sidebar => {
                 let win_w = ctx.screen_rect().width();
                 let effective_collapsed = effective_sidebar_collapsed_for_page(
@@ -15543,7 +15598,9 @@ impl DraftrApp {
             engine_popover_open: self.feature_options.engine_popover_open_for,
         };
 
-        let lab_content_w = if self.settings.layout == LayoutId::Sidebar {
+        let lab_content_w = if self.look_shell() {
+            (self.look_page_width(ctx.screen_rect().width()) - f32::from(margin.left + margin.right) - 14.0).max(220.0)
+        } else if self.settings.layout == LayoutId::Sidebar {
             let w = ctx.screen_rect().width();
             let rail_w = if effective_sidebar_collapsed_for_page(
                 self.settings.sidebar_collapsed,
@@ -16723,6 +16780,14 @@ impl DraftrApp {
                 }
             }
         }
+        for look in crate::look_style::Look::ALL {
+            cmds.push(("Style", format!("Use the {} style", look.label().trim_start_matches("The ")), PCmd::Look(look)));
+        }
+        if self.look() != crate::look_style::Look::Original {
+            for shade in [crate::look_style::LookShade::Day, crate::look_style::LookShade::Night] {
+                cmds.push(("Style", format!("{} version of this style", shade.label()), PCmd::LookShade(shade)));
+            }
+        }
         for t in ThemeId::CURATED {
             cmds.push(("Theme", t.label().into(), PCmd::Theme(t)));
         }
@@ -16906,6 +16971,8 @@ impl DraftrApp {
                 PCmd::Theme(t) => {
                     self.handle_actions(ctx, vec![UiAction::SetTheme(t)]);
                 }
+                PCmd::Look(look) => self.handle_actions(ctx, vec![UiAction::SetLook(look)]),
+                PCmd::LookShade(shade) => self.handle_actions(ctx, vec![UiAction::SetLookShade(shade)]),
                 PCmd::ToggleHighContrast => {
                     let next = !self.settings.is_high_contrast();
                     self.handle_actions(ctx, vec![UiAction::SetHighContrast(next)]);
@@ -17429,12 +17496,10 @@ impl DraftrApp {
             || ctx.input(|i| i.key_pressed(egui::Key::Escape));
         self.prev_esc_down = raw_esc;
 
-        let eff_theme = self.settings.effective_theme();
         self.lantern.set_high_contrast(self.settings.is_high_contrast());
         self.lantern.set_style(self.settings.lantern_style);
-        self.lantern.set_theme_palette(
-            eff_theme.is_textured().then(|| eff_theme.palette()),
-        );
+        self.lantern
+            .set_theme_palette(crate::look::bar_palette(&self.settings, self.look_room));
 
         let recording = self.snap.phase == Phase::Recording;
         let has_retained_outcome = self
@@ -17530,7 +17595,7 @@ impl DraftrApp {
             }
             let t = ctx.input(|i| i.time);
             let title = self.lantern.window_title();
-            let palette = eff_theme.palette();
+            let palette = self.palette();
             let (hotkey_lbl, _) = self.hotkey_display_parts();
             let anchor = self
                 .action_pill
@@ -17861,8 +17926,7 @@ impl DraftrApp {
             return;
         }
         let title = format!("Draftr - Quick Snippets ({})", std::process::id());
-        let eff_theme = self.settings.effective_theme();
-        let palette = eff_theme.palette();
+        let palette = self.palette();
         let anchor = self
             .snippet_launcher
             .target
@@ -18245,12 +18309,10 @@ impl eframe::App for DraftrApp {
                 speaking: false,
             };
             let t = f64::from(self.frames.min(120)) / 25.0;
-            let eff_theme = self.settings.effective_theme();
             self.lantern.set_high_contrast(self.settings.is_high_contrast());
             self.lantern.set_style(self.settings.lantern_style);
-            self.lantern.set_theme_palette(
-                eff_theme.is_textured().then(|| eff_theme.palette()),
-            );
+            self.lantern
+                .set_theme_palette(crate::look::bar_palette(&self.settings, self.look_room));
             self.lantern.set_polishing(
                 demo_polishing,
                 if demo_polishing { "We should clean up the" } else { "" },
@@ -18434,7 +18496,7 @@ impl eframe::App for DraftrApp {
 
         if self.theme_preview_active {
             let eff_theme = self.settings.effective_theme();
-            let p = eff_theme.palette();
+            let p = self.palette();
             egui::TopBottomPanel::top("midnight_gold_preview_strip")
                 .frame(
                     egui::Frame::new()
@@ -18473,7 +18535,8 @@ impl eframe::App for DraftrApp {
                     });
                 });
         }
-        let p = self.settings.effective_theme().palette();
+        self.tick_helper(ctx);
+        let p = self.palette();
         self.render_scratchpad_transform_confirmation(ctx, &p);
         self.settings_ui.models_refreshing = self.models_refreshing;
         let mut actions = self.render_shell(ctx, &p);
@@ -18631,6 +18694,7 @@ impl eframe::App for DraftrApp {
                 self.toast = None;
             }
         }
+        crate::look::restyle(ctx, self.look());
         self.ui_check_step(ctx);
         self.screenshot_step(ctx);
     }
@@ -18639,7 +18703,7 @@ impl eframe::App for DraftrApp {
         if self.demo_lantern {
             [0.0; 4]
         } else {
-            self.settings.effective_theme().palette().bg.to_normalized_gamma_f32()
+            self.palette().bg.to_normalized_gamma_f32()
         }
     }
 
@@ -19902,7 +19966,35 @@ fn format_hotkey_label(val: &str) -> String {
     winput::hotkey_label(val)
 }
 
+/// What is currently on screen, so colors, fonts and icons are only rebuilt when it changes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct LookKey {
+    theme: ThemeId,
+    look: crate::look_style::Look,
+    night: bool,
+    room: crate::look::Room,
+    zoom: u32,
+}
+
+impl LookKey {
+    fn of(s: &Settings, room: crate::look::Room) -> Self {
+        Self {
+            theme: s.effective_theme(),
+            look: s.effective_look(),
+            night: crate::look::is_night(s),
+            room,
+            zoom: s.zoom.to_bits(),
+        }
+    }
+}
+
 pub(crate) fn install_fonts(ctx: &egui::Context) {
+    install_look_fonts(ctx, crate::look_style::Look::Original);
+}
+
+/// Command deck reads in Bahnschrift, which comes with Windows. The Line keeps Segoe for reading and
+/// uses Draftr's own Sora for headings.
+pub(crate) fn install_look_fonts(ctx: &egui::Context, look: crate::look_style::Look) {
     let mut fonts = FontDefinitions::default();
     let base: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut prop = base.clone();
@@ -19987,6 +20079,16 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
         }
     }
 
+    #[cfg(windows)]
+    if look == crate::look_style::Look::CommandDeck {
+        let dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+        if let Ok(b) = std::fs::read(dir.join("bahnschrift.ttf")) {
+            fonts.font_data.insert("deck".into(), Arc::new(FontData::from_owned(b)));
+            for family in [&mut prop, &mut semi, &mut humanist] {
+                family.insert(0, "deck".into());
+            }
+        }
+    }
     let mut brand = humanist.clone();
     fonts.font_data.insert(
         "sora-semibold".into(),
@@ -19994,7 +20096,12 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
             "../assets/fonts/Sora-SemiBold.ttf"
         ))),
     );
-    brand.insert(0, "sora-semibold".into());
+    if look != crate::look_style::Look::CommandDeck {
+        brand.insert(0, "sora-semibold".into());
+    }
+    if look == crate::look_style::Look::Line {
+        humanist.insert(0, "sora-semibold".into());
+    }
     fonts.families.insert(FontFamily::Name("lantern-transcript".into()), transcript);
     fonts.families.insert(FontFamily::Proportional, prop);
     fonts.families.insert(FontFamily::Name("semibold".into()), semi);
@@ -20459,6 +20566,8 @@ mod close_policy_tests {
             ),
             saved: settings.clone(),
             applied: None,
+            look_room: crate::look::Room::Talk,
+            helper: super::companion::Helper::default(),
             last_layout: settings.layout,
             last_min_size_key: None,
             settings,

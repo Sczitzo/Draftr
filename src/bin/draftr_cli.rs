@@ -41,6 +41,9 @@ mod theme {
 #[path = "../lantern_style.rs"]
 mod lantern_style;
 
+#[path = "../look_style.rs"]
+mod look_style;
+
 mod diagnostics {
     #[allow(dead_code)]
     pub(crate) const FLIGHT_RECORDER_FILE: &str = "flight-recorder.jsonl";

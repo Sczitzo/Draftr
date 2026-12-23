@@ -20,6 +20,8 @@ pub enum CanvasMotif {
     InkyVellumDots,
     WoodcutPress,
     LiquidLightShow,
+    /// Command deck's rings around its character.
+    DeckArcs,
 }
 
 /// Physical surface material texture decoupled from `CanvasMotif` so each of the 8 blind-tested
@@ -1837,9 +1839,17 @@ mod tests {
         for theme in ThemeId::ALL {
             assert_eq!(ThemeId::from_key(theme.key()), Some(theme));
             assert_eq!(ThemeId::from_key(theme.label()), Some(theme));
-
-            let p = theme.palette();
-            let name = theme.label();
+        }
+        let themes = ThemeId::ALL.into_iter().map(|t| (t.label().to_owned(), t.palette(), Some(t)));
+        let looks = [crate::look_style::Look::CommandDeck, crate::look_style::Look::Line].into_iter().flat_map(|look| {
+            crate::look::ink::ROOMS.into_iter().flat_map(move |room| {
+                [false, true].map(|night| {
+                    let name = format!("{} {} {}", look.label(), room.name(), if night { "night" } else { "day" });
+                    (name, crate::look::palette(look, night, room).expect("a redesign has colors"), None)
+                })
+            })
+        });
+        for (name, p, theme) in themes.chain(looks) {
 
             let fg_bg = contrast_ratio(p.fg, p.bg);
             let fg_sf = contrast_ratio(p.fg, p.surface);
@@ -2137,10 +2147,10 @@ mod tests {
             let line_bg = contrast_ratio(p.line, p.bg);
             let line_sf = contrast_ratio(p.line, p.surface);
             match theme {
-                ThemeId::Paper => {
+                Some(ThemeId::Paper) => {
                     assert!(line_bg >= 1.9 && line_sf >= 2.1, "{name}: preserved line contrast drifted ({line_bg:.2}, {line_sf:.2})");
                 }
-                ThemeId::Midnight => {
+                Some(ThemeId::Midnight) => {
                     assert!(line_bg >= 2.8 && line_sf >= 2.5, "{name}: preserved line contrast drifted ({line_bg:.2}, {line_sf:.2})");
                 }
                 _ => {
@@ -2151,7 +2161,7 @@ mod tests {
 
             if matches!(
                 theme,
-                ThemeId::ClassicBlueprint
+                Some(ThemeId::ClassicBlueprint
                     | ThemeId::BlueprintPaper
                     | ThemeId::CadSlate
                     | ThemeId::CadPaper
@@ -2184,7 +2194,7 @@ mod tests {
                     | ThemeId::GildedLedger
                     | ThemeId::RoseQuartz
                     | ThemeId::CottonPress
-                    | ThemeId::KilnClay
+                    | ThemeId::KilnClay)
             ) {
                 for (label, color) in [
                     ("accent", p.accent),

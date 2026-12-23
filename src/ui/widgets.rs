@@ -1428,6 +1428,10 @@ fn push_reg_target(shapes: &mut Vec<Shape>, center: Pos2, r: f32, st: Stroke) {
 /// Tactile material texture, recessed inner edge shadow, and subtle on-brand Draftr ruler &
 /// compass emblem painted onto Sidebar / Desk / Compact navigation rails on Tactile 3D themes.
 pub fn paint_nav_backdrop(painter: &egui::Painter, rect: Rect, p: &Palette) {
+    if p.motif == crate::theme::CanvasMotif::DeckArcs {
+        crate::look::paint_arcs(painter, rect, p);
+        return;
+    }
     if !p.tactile_3d || !rect.is_positive() || !rect.is_finite() {
         return;
     }
@@ -2297,6 +2301,10 @@ pub fn paint_prism_lantern_accent(painter: &egui::Painter, rect: Rect) {
 /// `BeaconFresnel`, `SeigaihaWaves`, `CymaticIsobars`, `HarmonicConstellation`, `InkyVellumDots`,
 /// `WoodcutPress`, and `LiquidLightShow`), plus tactile micro-grain on Textured Studio themes.
 pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
+    if p.motif == crate::theme::CanvasMotif::DeckArcs {
+        crate::look::paint_arcs(painter, rect, p);
+        return;
+    }
     let Some((base, minor_w, major_w)) = p.grid else { return };
     if !rect.is_positive() || !rect.is_finite() {
         return;
@@ -2309,7 +2317,7 @@ pub fn paint_canvas_grid(painter: &egui::Painter, rect: Rect, p: &Palette) {
     let focal_st = Stroke::new(1.35_f32, focal_col);
 
     match p.motif {
-        crate::theme::CanvasMotif::None => return,
+        crate::theme::CanvasMotif::None | crate::theme::CanvasMotif::DeckArcs => return,
         crate::theme::CanvasMotif::AcousticSchematic => {
             // Kiln Clay: Vellum fiber paper + translucent 24px registration micro-dots + Draftr D-caliper protractor + VU dB ladder
             let mut shapes = vec![

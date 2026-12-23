@@ -31,6 +31,8 @@ mod live_input_assets;
 mod live_pipe;
 mod lantern_anim;
 mod lantern_style;
+mod look;
+mod look_style;
 mod local_llm;
 #[cfg(all(test, windows))]
 mod test_child;
@@ -252,6 +254,8 @@ fn main() -> eframe::Result<()> {
                     .next()
                     .and_then(|v| crate::lantern_style::LanternStyle::from_id(&v));
             }
+            "--look" => opts.look = args.next().and_then(|v| look_style::Look::from_key(&v)),
+            "--shade" => opts.look_shade = args.next().and_then(|v| look_style::LookShade::from_key(&v)),
             "--layout" => opts.layout = args.next().and_then(|v| LayoutId::from_key(&v)),
             "--page" => {
                 if let Some(v) = args.next() {
@@ -411,7 +415,14 @@ fn main() -> eframe::Result<()> {
         })
         .with_inner_size(size)
         .with_min_inner_size(min_size)
-        .with_icon(mark::window_icon(effective_theme));
+        .with_icon(mark::window_icon({
+            let look = opts.look.unwrap_or_else(|| if preview { look_style::Look::Original } else { settings.effective_look() });
+            if look == look_style::Look::Original {
+                mark::theme_accent(effective_theme)
+            } else {
+                look::icon_accent(&storage::Settings { look, high_contrast: false, ..settings.clone() })
+            }
+        }));
     #[cfg(target_os = "macos")]
     {
         // Enable an alpha-capable GL pixel format on the shared display config so secondary

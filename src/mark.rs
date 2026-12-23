@@ -54,10 +54,10 @@ pub fn theme_accent(theme: crate::theme::ThemeId) -> [u8; 3] {
     [red, green, blue]
 }
 
-pub fn window_icon(theme: crate::theme::ThemeId) -> std::sync::Arc<eframe::egui::IconData> {
+pub fn window_icon(accent: [u8; 3]) -> std::sync::Arc<eframe::egui::IconData> {
     let size = 256;
     std::sync::Arc::new(eframe::egui::IconData {
-        rgba: rgba(size, theme_accent(theme), None),
+        rgba: rgba(size, accent, None),
         width: size,
         height: size,
     })

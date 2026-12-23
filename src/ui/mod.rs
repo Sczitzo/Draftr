@@ -19,6 +19,7 @@ pub mod report_modal;
 pub(crate) mod transform_editor;
 pub mod scratchpad_tasks;
 pub mod settings;
+pub(crate) mod style_picker;
 pub mod tour_overlay;
 pub mod widgets;
 
@@ -1776,6 +1777,9 @@ pub enum UiAction {
     DeleteAppToneRule(usize),
     DeleteSnippet(usize),
     SetTheme(ThemeId),
+    SetLook(crate::look_style::Look),
+    SetLookShade(crate::look_style::LookShade),
+    SetLookSounds(bool),
     SetHighContrast(bool),
     SetLayout(LayoutId),
     SetZoom(f32),

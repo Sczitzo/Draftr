@@ -22,6 +22,9 @@ fn default_assistant_lantern_seconds() -> u8 {
     2
 }
 
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
 fn default_true() -> bool {
     true
 }
@@ -628,6 +631,14 @@ pub struct Settings {
     pub lantern_style: crate::lantern_style::LanternStyle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_prism_lantern_style: Option<crate::lantern_style::LanternStyle>,
+    /// Original, Command deck or the Line. Never touches `theme`, `layout`, `lantern_style` or `sound_pack`.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub look: crate::look_style::Look,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub look_shade: crate::look_style::LookShade,
+    /// Play the look's own recordings instead of `sound_pack`.
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
+    pub look_sounds: bool,
     #[serde(default)]
     pub dictation_only: bool,
     #[serde(default)]
@@ -666,6 +677,16 @@ impl Settings {
             ThemeId::HighContrast
         } else {
             self.theme.clone()
+        }
+    }
+
+    /// The look on screen. High contrast always shows Original, and the saved look is kept for later.
+    #[allow(dead_code)]
+    pub fn effective_look(&self) -> crate::look_style::Look {
+        if self.is_high_contrast() {
+            crate::look_style::Look::Original
+        } else {
+            self.look
         }
     }
 
@@ -1093,6 +1114,9 @@ impl Default for Settings {
             sound_pack: default_sound_pack(),
             lantern_style: crate::lantern_style::LanternStyle::default(),
             pre_prism_lantern_style: None,
+            look: crate::look_style::Look::Original,
+            look_shade: crate::look_style::LookShade::Auto,
+            look_sounds: true,
             dictation_only: false,
             mode_chosen: false,
             start_minimized_to_tray: false,
@@ -2781,6 +2805,34 @@ mod tests {
         let enabled = Settings { smart_taps: true, ..fresh };
         let saved = serde_json::to_string(&enabled).unwrap();
         assert!(serde_json::from_str::<Settings>(&saved).unwrap().smart_taps);
+    }
+
+    #[test]
+    fn looks_are_additive_and_never_disturb_the_original_settings() {
+        use crate::look_style::{Look, LookShade};
+        // A file from before looks existed opens as Original and is written back without new keys.
+        let old: Settings = serde_json::from_str(r#"{"theme":"Paper","layout":"Desk","sound_pack":"soft"}"#).unwrap();
+        assert_eq!((old.look, old.look_shade, old.look_sounds), (Look::Original, LookShade::Auto, true));
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(saved.as_object().unwrap().keys().all(|k| !k.starts_with("look")), "{saved}");
+        // Trying both looks and coming back leaves the file exactly as it was.
+        let mut s = old.clone();
+        for look in [Look::CommandDeck, Look::Line] {
+            s.look = look;
+            let there: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(there.look, look);
+            assert_eq!(there.effective_look(), look);
+            s = there;
+        }
+        s.look = Look::Original;
+        assert_eq!(serde_json::to_value(&s).unwrap(), saved);
+        // High contrast wins without forgetting the chosen look.
+        let hc = Settings { look: Look::Line, high_contrast: true, ..old };
+        assert_eq!(hc.effective_look(), Look::Original);
+        assert_eq!(hc.look, Look::Line);
+        // One odd value never costs you the rest of your settings.
+        let odd: Settings = serde_json::from_str(r#"{"look":"hologram","look_shade":3,"zoom":1.25}"#).unwrap();
+        assert_eq!((odd.look, odd.look_shade, odd.zoom), (Look::Original, LookShade::Auto, 1.25));
     }
 
     #[test]
