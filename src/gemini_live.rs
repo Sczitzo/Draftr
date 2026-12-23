@@ -2464,6 +2464,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let saw_activity_end_on_err_turn = Arc::new(AtomicBool::new(false));
         let sae = Arc::clone(&saw_activity_end_on_err_turn);
+        let (error_sent, wait_for_error) = std::sync::mpsc::channel();
 
         let server = std::thread::spawn(move || {
             // Connection 1: sends an early server error while client is still holding.
@@ -2475,6 +2476,7 @@ mod tests {
                 let _ = ws.send(Message::Text(
                     r#"{"error":{"code":429,"message":"quota exceeded"}}"#.into(),
                 ));
+                let _ = error_sent.send(());
                 while let Ok(msg) = ws.read() {
                     if let Message::Text(t) = msg {
                         if let Ok(v) = serde_json::from_str::<Value>(&t) {
@@ -2541,6 +2543,7 @@ mod tests {
             on_repaint: Arc::new(|| {}),
         })
         .unwrap();
+        let _ = wait_for_error.recv_timeout(Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(120));
         let res1 = mgr1.finish_turn(&tail, false);
         assert!(

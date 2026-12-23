@@ -2290,6 +2290,8 @@ pub(crate) fn run_tone_comparison_chat(
         }
         let wait = Duration::from_millis(50).min(deadline - now);
         match rx.recv_timeout(wait) {
+            // The canceled request can fail before this loop sees the cancel.
+            Ok(Err(_)) if cancel.load(Ordering::Relaxed) => continue,
             Ok(res) => return res,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -9542,6 +9544,8 @@ mod local_tests {
             while !stop_srv.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Windows hands on the listener's setting.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).unwrap_or(0);

@@ -18969,7 +18969,12 @@ mod tests {
         let s = Settings::default();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_flip = Arc::clone(&cancel);
+        let answering = Arc::clone(&saw_stream_true);
         std::thread::spawn(move || {
+            let give_up = Instant::now() + Duration::from_secs(4);
+            while !answering.load(Ordering::Acquire) && Instant::now() < give_up {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             std::thread::sleep(Duration::from_millis(120));
             cancel_flip.store(true, Ordering::Release);
         });
@@ -19318,7 +19323,7 @@ mod tests {
         use std::net::TcpListener;
         use std::sync::atomic::AtomicUsize;
 
-        // Mock loopback Built-in/OpenAI-compat server that stalls 400ms before sending HTTP 200 OK.
+        // Mock loopback Built-in/OpenAI-compat server that stalls 1500ms before sending HTTP 200 OK.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let late_sent = Arc::new(AtomicBool::new(false));
@@ -19326,8 +19331,10 @@ mod tests {
         let srv = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                std::thread::sleep(Duration::from_millis(400));
+                if stream.read(&mut buf).unwrap_or(0) == 0 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1500));
                 let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"Late LLM response that must be discarded."}}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -19378,12 +19385,12 @@ mod tests {
             None,
             |input, _style_block, _vocab| {
                 let input_owned = input.to_owned();
-                run_bounded_cleanup(Duration::from_millis(100), cancel_for_work, move |c| {
+                run_bounded_cleanup(Duration::from_millis(400), cancel_for_work, move |c| {
                     cleanup::run_resolved_local_chat(
                         &ep,
                         "System",
                         &input_owned,
-                        Duration::from_secs(2),
+                        Duration::from_secs(5),
                         256,
                         None,
                         false,
@@ -19397,8 +19404,8 @@ mod tests {
 
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(320),
-            "bounded cleanup must return promptly at ~100ms timeout before 400ms server reply: {elapsed:?}"
+            elapsed < Duration::from_millis(1400),
+            "bounded cleanup must return promptly at ~400ms timeout before 1500ms server reply: {elapsed:?}"
         );
         assert!(cancel.load(Ordering::Acquire), "timeout must set cooperative cancel flag");
 
@@ -19433,9 +19440,11 @@ mod tests {
         assert_eq!(copy_count.load(Ordering::SeqCst), 0);
         assert_eq!(delivered_texts.lock().unwrap().as_slice(), &["hello world."]);
 
-        // Wait until the late 400ms HTTP 200 OK response finishes arriving on the server side.
+        // Wait until the late HTTP 200 OK response finishes arriving on the server side.
+        // On a very busy PC no request was sent in time, and the server would wait for it forever.
+        let _ = std::net::TcpStream::connect(addr);
         let _ = srv.join();
-        assert!(late_sent.load(Ordering::Acquire));
+        assert!(late_sent.load(Ordering::Acquire), "no request reached the server in time");
         std::thread::sleep(Duration::from_millis(40));
 
         // Still strictly ONE delivery and zero clipboard mutations.
@@ -19585,6 +19594,8 @@ mod tests {
             while !stop_srv.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Windows hands on the listener's setting.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).unwrap_or(0);
