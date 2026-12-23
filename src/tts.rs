@@ -1232,6 +1232,10 @@ pub(crate) fn elevenlabs_key() -> Option<String> {
 /// Convert markdown-formatted assistant text into clean, natural plain text suitable for TTS,
 /// capped at `MAX_SPEECH_CHARS` on a sentence or word boundary.
 pub fn sanitize_for_speech(text: &str) -> String {
+    clip_for_speech(&plain_speech_text(text), MAX_SPEECH_CHARS).to_owned()
+}
+
+fn plain_speech_text(text: &str) -> String {
     static MD_LINK: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\((?:[^()\s]+|\([^)]*\))+\)").unwrap());
     static HEADING_LINE: LazyLock<Regex> =
@@ -1263,8 +1267,7 @@ pub fn sanitize_for_speech(text: &str) -> String {
         }
     }
 
-    let collapsed = WHITESPACE.replace_all(plain.trim(), " ").into_owned();
-    clip_for_speech(&collapsed, MAX_SPEECH_CHARS).to_owned()
+    WHITESPACE.replace_all(plain.trim(), " ").into_owned()
 }
 
 /// At most `max` characters, ending after a sentence when one ends late enough, else after a word.
@@ -1676,7 +1679,7 @@ impl TtsStreamHandle {
         if self.remaining_chars == 0 {
             return;
         }
-        let clean = sanitize_for_speech(&raw);
+        let clean = plain_speech_text(&raw);
         if clean.is_empty() {
             return;
         }
@@ -3170,6 +3173,31 @@ mod tests {
         let capped = sanitize_for_speech(&long_input);
         assert!(capped.chars().count() <= MAX_SPEECH_CHARS);
         assert!(capped.ends_with('.'));
+    }
+
+    #[test]
+    fn nothing_is_read_after_a_sentence_that_was_too_long_to_finish() {
+        for long in [
+            "\u{660e}\u{5929}\u{5f00}\u{4f1a}\u{3002}".repeat(280),
+            "- one more item without a full stop\n".repeat(60),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut stream = TtsStreamHandle {
+                tx: Some(tx),
+                buf: String::new(),
+                remaining_chars: MAX_SPEECH_CHARS,
+                enabled: true,
+                speaking: None,
+                active_gen: None,
+                my_gen: 1,
+            };
+            stream.send_sentence(long);
+            stream.send_sentence("Hope this helps!".into());
+            stream.finish();
+            let spoken: Vec<String> = rx.iter().collect();
+            assert_eq!(spoken.len(), 1, "{:?}", spoken.last());
+            assert!(spoken[0].chars().count() <= MAX_SPEECH_CHARS);
+        }
     }
 
     #[test]
