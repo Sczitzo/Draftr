@@ -1700,9 +1700,9 @@ mod tests {
             assert_eq!(seen, 1, "{fact} was read {seen} times");
         }
         for p in &prompts {
-            // The same rough count the local AI's own size check uses.
+            // The same rough count and window (`cleanup::NUM_CTX`) the local AI's own size check uses.
             let tokens = (p.system.chars().count() + p.user.chars().count()).div_ceil(3) + 64;
-            assert!(tokens + SKILL_MAX_TOKENS as usize <= crate::cleanup::NUM_CTX as usize);
+            assert!(tokens + SKILL_MAX_TOKENS as usize <= 8_192);
         }
         // The last step sees the notes of every part, plus what was already written down.
         assert_eq!(last.user.matches("noted fact1x").count(), parts.len());

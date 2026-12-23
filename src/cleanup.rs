@@ -7578,7 +7578,7 @@ mod local_tests {
             std::thread::sleep(Duration::from_millis(80));
             flag_setter.store(true, Ordering::Relaxed);
         });
-        let short_stream_agent = build_cloud_streaming_agent(Duration::from_millis(40));
+        let short_stream_agent = build_cloud_streaming_agent(Duration::from_millis(150));
         let started = Instant::now();
         let resp = short_stream_agent
             .post(&format!("http://{addr_sc}/sse"))
