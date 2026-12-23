@@ -1314,6 +1314,60 @@ mod imp {
         matched
     }
 
+    /// The destination for one Smart Taps poll. `Some(None)` is a registered shortcut
+    /// whose press could not be matched to a window: it still records, and the text is
+    /// kept in Draftr. It must not pick up whatever window is in front on a later poll.
+    fn smart_target(
+        message: Option<Option<Target>>,
+        unverified: &mut bool,
+        live: impl FnOnce() -> Option<Target>,
+    ) -> Option<Option<Target>> {
+        if let Some(pressed) = message {
+            *unverified = pressed.is_none();
+            return Some(pressed);
+        }
+        if *unverified { Some(None) } else { live().map(Some) }
+    }
+
+    #[test]
+    fn a_shortcut_without_a_verified_destination_still_records_for_manual_recovery() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let elsewhere = Target { window: 1, pid: 2, focus_pid: 2, thread: 3, focus: 4 };
+        let live = || Some(elsewhere);
+
+        // Software-sent keys reach WM_HOTKEY but not the physical-key hook, so the
+        // press has no destination. Holding still records and never adopts `elsewhere`.
+        let (mut smart, mut unverified) = (Gesture::default(), false);
+        let target = smart_target(Some(None), &mut unverified, live);
+        assert_eq!(smart.step(at(0), Session::Idle(4), target, true, true, false), None);
+        let target = smart_target(None, &mut unverified, live);
+        assert_eq!(
+            smart.step(at(160), Session::Idle(4), target, false, true, false),
+            Some(Action::Start(None, false))
+        );
+
+        // A double tap is hands-free, again without a destination.
+        let (mut smart, mut unverified) = (Gesture::default(), false);
+        let mut result = None;
+        for (ms, edge, down) in [(0, true, true), (40, false, false), (100, true, true), (140, false, false), (400, false, false)] {
+            let target = smart_target(edge.then_some(None), &mut unverified, live);
+            result = smart.step(at(ms), Session::Idle(4), target, edge, down, false);
+        }
+        assert_eq!(result, Some(Action::Start(None, true)));
+
+        // A verified press keeps its own destination and still stops when focus moves.
+        let (mut smart, mut unverified) = (Gesture::default(), true);
+        let target = smart_target(Some(Some(elsewhere)), &mut unverified, || None);
+        assert_eq!(target, Some(Some(elsewhere)));
+        assert_eq!(smart.step(at(0), Session::Idle(4), target, true, true, false), None);
+        let target = smart_target(None, &mut unverified, || None);
+        assert_eq!(smart.step(at(160), Session::Idle(4), target, false, true, false), None);
+
+        // Single-key shortcuts have no message. With nothing focused they stay quiet.
+        assert_eq!(smart_target(None, &mut false, || None), None);
+    }
+
     fn registration_matches_msg(registration: &Registration, event: &MSG) -> bool {
         let packed = event.lParam as u32;
         let event_binding = Binding::Registered { modifiers: packed & 0xF, key: packed >> 16 };
@@ -1872,6 +1926,7 @@ mod imp {
                 // generation. A rejected start never blocks retry or another shortcut.
                 let mut pending_smart = None;
                 let mut smart_before = [false; 256];
+                let mut smart_unverified = false;
                 let mut plain_st = St::WaitRelease;
                 let mut plain_was_down = false;
                 let mut plain_pad = crate::controller::Gesture::default();
@@ -2231,8 +2286,11 @@ mod imp {
                                 Some(generation) => Session::Recording(generation),
                                 None => Session::Idle(core.shared.lock().unwrap().rec_gen),
                             };
+                            if !smart.busy() {
+                                smart_unverified = false;
+                            }
                             let target = if phase != Phase::Recording {
-                                plain_msg_edge.unwrap_or_else(capture_target)
+                                smart_target(plain_msg_edge, &mut smart_unverified, capture_target)
                             } else {
                                 None
                             };
@@ -2255,7 +2313,7 @@ mod imp {
                                 shortcut = smart.shortcut(&keys, &smart_before, plain_edge, plain_cfg.hot);
                             }
                             let abort = esc_now || shortcut || clean_busy || cmd_busy || asst_busy
-                                || (phase == Phase::Working && (!can_accept_stacked || target.is_some_and(Target::is_ours)))
+                                || (phase == Phase::Working && (!can_accept_stacked || target.flatten().is_some_and(Target::is_ours)))
                                 || (phase == Phase::Recording && smart_generation.is_none());
                             // The gesture decision window starts on release. Refresh
                             // the preview hint after a slow first press too.
@@ -2285,7 +2343,7 @@ mod imp {
                                         if let Some(saved_target) = core.take_quick_menu_voice_target() {
                                             core.emit(crate::engine::UiEvent::QuickMenuDismiss);
                                             core.send(Cmd::StartCommand {
-                                                target: saved_target.or(Some(target)),
+                                                target: saved_target.or(target),
                                                 selected_text: None,
                                                 hands_free,
                                                 smart: true,
@@ -2295,14 +2353,14 @@ mod imp {
                                     } else if core.is_quick_menu_open() {
                                         core.close_quick_menu();
                                     }
-                                    core.send(Cmd::StartSmart { target: Some(target), hands_free });
+                                    core.send(Cmd::StartSmart { target, hands_free });
                                 }
                                 Some(Action::Finish(generation, plain)) => {
                                     core.send(Cmd::FinishSmart { generation, plain });
                                 }
                                 Some(Action::Cancel(generation)) => core.send(Cmd::CancelSmart { generation }),
                                 Some(Action::Menu(saved_target)) if phase == Phase::Idle => {
-                                    core.request_quick_menu(saved_target.or_else(capture_target));
+                                    core.request_quick_menu(saved_target.flatten().or_else(capture_target));
                                 }
                                 Some(Action::Menu(_)) => {}
                                 None => {}
