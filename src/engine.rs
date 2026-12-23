@@ -2252,6 +2252,8 @@ impl Core {
 
     #[allow(dead_code)]
     pub fn refresh_vibe_index(&self) {
+        #[cfg(test)]
+        INDEX_REFRESHES.with(|r| r.borrow_mut().push(("vibe", self.settings().dictation_only)));
         self.send(Cmd::RefreshVibeIndex);
     }
 
@@ -2267,6 +2269,8 @@ impl Core {
 
     #[allow(dead_code)]
     pub fn refresh_toolbox_index(&self) {
+        #[cfg(test)]
+        INDEX_REFRESHES.with(|r| r.borrow_mut().push(("toolbox", self.settings().dictation_only)));
         self.send(Cmd::RefreshToolboxIndex);
     }
 
@@ -4798,6 +4802,13 @@ fn select_finish(state: &mut Shared, action: &Cmd) -> bool {
     }
     state.smart_recording = false;
     true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Index reloads requested on this thread, with the mode the engine held at that moment.
+    pub static INDEX_REFRESHES: std::cell::RefCell<Vec<(&'static str, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {

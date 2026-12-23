@@ -5145,7 +5145,12 @@ impl DraftrApp {
         } else if let Ok(mut g) = self.call_detect_shared.try_lock() {
             g.enabled = self.settings.effective_call_auto_detect();
         }
+        // The engine reloads both indexes on its own thread, so it needs the new mode first.
+        self.persist();
         self.core.refresh_toolbox_index();
+        if self.settings.effective_vibe_coding() && !self.settings.vibe_coding_roots.is_empty() {
+            self.core.refresh_vibe_index();
+        }
         self.last_min_size_key = None;
     }
 
@@ -31605,6 +31610,31 @@ mod close_policy_tests {
             "reconcile_startup_stores_at_with_mode clobbered concurrent disk settings"
         );
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn leaving_dictation_only_reloads_toolbox_and_code_index_in_the_new_mode() {
+        let path = test_profile("leave_dictation_only_indexes");
+        let mut app = make_test_app(&path);
+        app.settings.toolbox_enabled = true;
+        app.settings.toolbox_file_path = "toolbox.md".into();
+        app.settings.vibe_coding_enabled = true;
+        app.settings.vibe_coding_roots = vec!["project".into()];
+        app.set_dictation_only(true);
+        app.persist();
+
+        crate::engine::INDEX_REFRESHES.with(|r| r.borrow_mut().clear());
+        app.set_dictation_only(false);
+        let seen = crate::engine::INDEX_REFRESHES.with(|r| r.borrow().clone());
+        assert!(
+            seen.contains(&("toolbox", false)),
+            "the Toolbox reload must run in Full Workspace, not the old mode: {seen:?}"
+        );
+        assert!(
+            seen.contains(&("vibe", false)),
+            "the code index is only built at startup in Full Workspace: {seen:?}"
+        );
         remove_test_profile(&path);
     }
 
