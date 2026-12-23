@@ -1868,6 +1868,18 @@ mod tests {
         );
     }
 
+    /// Wait until a start on another thread has taken over from the previous model.
+    #[cfg(windows)]
+    fn wait_for_startup(sup: &LocalLlmSupervisor) {
+        for _ in 0..1000 {
+            if lock_unpoisoned(&sup.state).active_cancel.is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the start did not begin");
+    }
+
     #[cfg(windows)]
     fn spawn_dummy_sleeping_child() -> (Child, Option<JobGuard>) {
         crate::test_child::spawn_sleeping_child()
@@ -2123,13 +2135,10 @@ mod tests {
         }
         let guard = sup3.acquire_in_flight();
         let sup3_worker = Arc::clone(&sup3);
-        let switch_started = Arc::new(AtomicBool::new(false));
-        let switch_started_bg = Arc::clone(&switch_started);
         let spawner_ran = Arc::new(AtomicBool::new(false));
         let spawner_ran_bg = Arc::clone(&spawner_ran);
 
         let handle = std::thread::spawn(move || {
-            switch_started_bg.store(true, Ordering::Release);
             sup3_worker.ensure_ready_with_spawner(entry_b, 90, |_cpu, _cancel| {
                 spawner_ran_bg.store(true, Ordering::Release);
                 let (child, job) = spawn_dummy_sleeping_child();
@@ -2146,10 +2155,8 @@ mod tests {
             })
         });
 
-        while !switch_started.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // Give switch thread enough time to enter wait_for_inflight_drain.
+        wait_for_startup(&sup3);
+        // Give it time to run on, if it does not wait for the request in flight.
         std::thread::sleep(Duration::from_millis(100));
         assert!(
             !spawner_ran.load(Ordering::Acquire),
@@ -2228,7 +2235,7 @@ mod tests {
             })
         });
 
-        std::thread::sleep(Duration::from_millis(80));
+        wait_for_startup(&sup);
         assert!(sup.request_unload(), "request_unload must cancel active drain");
         let res = handle.join().unwrap();
         let elapsed = started.elapsed();
@@ -2271,8 +2278,9 @@ mod tests {
         assert!(sup.status().running);
 
         let started = Instant::now();
-        sup.set_idle_unload_secs(30);
         while sup.status().running && started.elapsed() < Duration::from_secs(2) {
+            // Again each time: on a busy PC the watchdog may only now begin to wait.
+            sup.set_idle_unload_secs(30);
             std::thread::sleep(Duration::from_millis(15));
         }
         assert!(
