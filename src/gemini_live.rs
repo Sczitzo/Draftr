@@ -1298,6 +1298,7 @@ fn run_single_turn(
     let mut received_pcm_bytes: usize = 0;
     let mut player = StreamingPcmPlayer::new(stop_flag.clone(), audio_enabled);
     let mut audio_started = false;
+    let mut muted = false;
     let mut playback_note: Option<String> = None;
     let reply_deadline = Instant::now() + TURN_REPLY_TIMEOUT;
 
@@ -1333,13 +1334,14 @@ fn run_single_turn(
         if cancel_flag.load(Ordering::Acquire) {
             return finalize_reply(LiveTurnResult::Canceled, false, player);
         }
-        if stop_flag.load(Ordering::Acquire) {
-            let res = if audio_started || !answer.trim().is_empty() {
-                build_ok(&question, &answer, playback_note.take(), true)
-            } else {
-                LiveTurnResult::Canceled
-            };
-            return finalize_reply(res, false, player);
+        if !muted && stop_flag.load(Ordering::Acquire) {
+            if audio_started || !answer.trim().is_empty() {
+                let res = build_ok(&question, &answer, playback_note.take(), true);
+                return finalize_reply(res, false, player);
+            }
+            // Voices were silenced before the answer began, such as by opening Settings. The
+            // question is already sent, so keep the words and skip only the voice.
+            muted = true;
         }
         match ws_read_events(ws) {
             Ok(Some((closed, evs))) => {
@@ -2449,6 +2451,47 @@ pub(crate) mod tests {
             matches!(&res, LiveTurnResult::Ok { answer, incomplete: false, .. } if answer == "Yes."),
             "sent, then thrown away: {res:?}"
         );
+        mgr.shutdown();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn silencing_voices_while_thinking_keeps_the_whole_answer() {
+        let (asked, wait_asked) = mpsc::channel();
+        let (silenced, wait_silenced) = mpsc::channel::<()>();
+        let (url, _, server) = recording_server(move |kind, ws| {
+            if kind == "end" {
+                asked.send(()).unwrap();
+                wait_silenced.recv_timeout(Duration::from_secs(5)).unwrap();
+                for reply in [
+                    r#"{"serverContent":{"outputTranscription":{"text":"Yes, "}}}"#,
+                    r#"{"serverContent":{"outputTranscription":{"text":"it is."},"turnComplete":true}}"#,
+                ] {
+                    // Gone already if the answer was thrown away.
+                    let _ = ws.send(Message::Text(reply.into()));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            kind != "end"
+        });
+        let mgr = LiveManager::with_url(url, true);
+        mgr.start_turn(live_turn()).unwrap();
+        let live = &mgr;
+        let res = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                wait_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+                // The user opens Settings after letting go, before the answer starts.
+                live.stop_playback();
+                std::thread::sleep(Duration::from_millis(200));
+                silenced.send(()).unwrap();
+            });
+            mgr.finish_turn(&tone(1.0), false)
+        });
+        assert!(
+            matches!(&res, LiveTurnResult::Ok { answer, incomplete: false, .. } if answer == "Yes, it is."),
+            "sent, then thrown away: {res:?}"
+        );
+        assert!(!mgr.is_speaking(), "the voice must stay silent");
         mgr.shutdown();
         let _ = server.join();
     }
