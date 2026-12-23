@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.27.4] - 2026-12-23
+
+### Windows
+
+- Ask Screen with Gemini Live sends the picture and your voice only after you finish asking. Pressing **Esc** before then sends nothing. Longer questions can take longer to answer, because everything is sent at the end, so they also get more time before Draftr gives up.
+- If you change the AI service, its model, or cloud permission while asking, nothing is sent and Draftr says why.
+- Once Gemini Live has your whole question, a failure shows an error instead of asking again, so one question is not charged twice.
+- Draftr refuses an Ask Screen picture that would include another window, such as a notification, and asks you to move it.
+- Answers that stop early are marked incomplete on the card, the Lantern, Copy, and Prompt Lab. Dismissed or canceled answers no longer come back.
+- Opening Settings while Ask Screen is listening or thinking no longer loses the answer.
+- **Hide reply after** is now **Close floating bar after**. The timer closes only the floating bar, and the answer stays in Draftr until you dismiss it. The AI service now appears above it.
+
 ## [1.27.3] - 2026-12-22
 
 ### Windows
