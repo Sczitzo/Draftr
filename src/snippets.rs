@@ -136,6 +136,77 @@ pub fn triggers_equal(a: &str, b: &str) -> bool {
     }
 }
 
+/// Explains why a dictionary rule would stop a saved voice snippet from working, if it would.
+pub fn snippet_conflict_for_dict_rule(
+    wrong: &str,
+    right: &str,
+    _case_sensitive: bool,
+    snippets: &[Snippet],
+) -> Option<String> {
+    let wrong_t = wrong.trim();
+    let right_t = right.trim();
+    // Always probe case-insensitively because snippet triggers match case-insensitively and ASR
+    // capitalizes sentence starts (so a case-sensitive dict rule can still hijack a snippet).
+    let probe = (!wrong_t.is_empty()).then(|| crate::dictionary::DictionaryEntry {
+        id: 1,
+        wrong: wrong_t.to_owned(),
+        right: right_t.to_owned(),
+        case_sensitive: false,
+        source: crate::dictionary::DictSource::Manual,
+        ..Default::default()
+    });
+    for snip in snippets {
+        let exact_match = (!wrong_t.is_empty() && triggers_equal(wrong_t, &snip.trigger))
+            || (!right_t.is_empty() && triggers_equal(right_t, &snip.trigger));
+        let rewrites_trigger = probe.as_ref().is_some_and(|entry| {
+            !crate::dictionary::apply_replacements(&snip.trigger, std::slice::from_ref(entry))
+                .1
+                .is_empty()
+        });
+        if exact_match || rewrites_trigger {
+            return Some(format!(
+                "Conflicts with voice snippet “{}”. Edit or remove that snippet trigger first.",
+                snip.trigger
+            ));
+        }
+    }
+    None
+}
+
+/// Explains why a saved dictionary rule would stop a new snippet trigger from working, if it would.
+pub fn dict_conflict_for_snippet_trigger(
+    trigger: &str,
+    entries: &[crate::dictionary::DictionaryEntry],
+) -> Option<String> {
+    let trig = trigger.trim();
+    if trig.is_empty() {
+        return None;
+    }
+    if entries.iter().any(|e| {
+        triggers_equal(&e.right, trig)
+            || (!e.wrong.trim().is_empty() && triggers_equal(&e.wrong, trig))
+    }) {
+        return Some(format!(
+            "A dictionary entry already uses “{trig}”. Choose another trigger or remove that entry first."
+        ));
+    }
+    let ci_entries: Vec<crate::dictionary::DictionaryEntry> = entries
+        .iter()
+        .filter(|e| !e.wrong.trim().is_empty())
+        .map(|e| {
+            let mut copy = e.clone();
+            copy.case_sensitive = false;
+            copy
+        })
+        .collect();
+    if !crate::dictionary::apply_replacements(trig, &ci_entries).1.is_empty() {
+        return Some(format!(
+            "A dictionary replacement rule changes “{trig}”. Update that rule or choose another trigger."
+        ));
+    }
+    None
+}
+
 /// Validates and normalizes a voice snippet definition.
 ///
 /// Trims and collapses internal whitespace in `trigger` and rejects empty or hyphen-only triggers,

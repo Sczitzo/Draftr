@@ -33,6 +33,7 @@ use crate::storage::{
     self, Destination, Favorite, HistoryEntry, PromptProvider, Settings,
 };
 use crate::style_profile::{self, StyleLevel, StyleProfileStore};
+use crate::snippets::{dict_conflict_for_snippet_trigger, snippet_conflict_for_dict_rule};
 use crate::tasks::{self, TaskStore, UnifiedTask};
 use crate::theme::{self, blend, LayoutId, Palette, ThemeId};
 use crate::tour::{
@@ -9152,9 +9153,11 @@ impl DraftrApp {
                             let next_done = if let Some(note) =
                                 self.meeting_ui.notes.iter().find(|n| n.id == mid)
                             {
-                                let current = note.is_action_item_completed(idx)
-                                    || self.tasks_store.is_meeting_item_done(mid, idx);
-                                !current
+                                // Same rule as the task list: the old tasks.json mark only counts
+                                // when the meeting itself has no answer.
+                                !note.completed_action_items.get(idx).copied().unwrap_or_else(|| {
+                                    self.tasks_store.is_meeting_item_done(mid, idx)
+                                })
                             } else {
                                 !self.tasks_store.is_meeting_item_done(mid, idx)
                             };
@@ -9422,6 +9425,15 @@ impl DraftrApp {
                     self.switch_page(Page::Insights);
                 }
                 UiAction::VocabTriageAccept(cand) => {
+                    if let Some(conflict) = snippet_conflict_for_dict_rule(
+                        cand.wrong.as_deref().unwrap_or(""),
+                        &cand.term,
+                        false,
+                        &self.settings.snippets,
+                    ) {
+                        self.toast(conflict);
+                        continue;
+                    }
                     if let Some(sugg_id) = cand.suggestion_id {
                         match self.try_mutate_dictionary(|store| {
                             let cloned = store
@@ -19852,75 +19864,6 @@ pub(crate) fn reconcile_startup_stores_at_with_mode(
     checklist
 }
 
-fn snippet_conflict_for_dict_rule(
-    wrong: &str,
-    right: &str,
-    _case_sensitive: bool,
-    snippets: &[crate::snippets::Snippet],
-) -> Option<String> {
-    let wrong_t = wrong.trim();
-    let right_t = right.trim();
-    // Always probe case-insensitively because snippet triggers match case-insensitively and ASR
-    // capitalizes sentence starts (so a case-sensitive dict rule can still hijack a snippet).
-    let probe = (!wrong_t.is_empty()).then(|| crate::dictionary::DictionaryEntry {
-        id: 1,
-        wrong: wrong_t.to_owned(),
-        right: right_t.to_owned(),
-        case_sensitive: false,
-        source: DictSource::Manual,
-        ..Default::default()
-    });
-    for snip in snippets {
-        let exact_match = (!wrong_t.is_empty() && crate::snippets::triggers_equal(wrong_t, &snip.trigger))
-            || (!right_t.is_empty() && crate::snippets::triggers_equal(right_t, &snip.trigger));
-        let rewrites_trigger = probe.as_ref().is_some_and(|entry| {
-            !crate::dictionary::apply_replacements(&snip.trigger, std::slice::from_ref(entry))
-                .1
-                .is_empty()
-        });
-        if exact_match || rewrites_trigger {
-            return Some(format!(
-                "Conflicts with voice snippet “{}”. Edit or remove that snippet trigger first.",
-                snip.trigger
-            ));
-        }
-    }
-    None
-}
-
-fn dict_conflict_for_snippet_trigger(
-    trigger: &str,
-    entries: &[crate::dictionary::DictionaryEntry],
-) -> Option<String> {
-    let trig = trigger.trim();
-    if trig.is_empty() {
-        return None;
-    }
-    if entries.iter().any(|e| {
-        crate::snippets::triggers_equal(&e.right, trig)
-            || (!e.wrong.trim().is_empty() && crate::snippets::triggers_equal(&e.wrong, trig))
-    }) {
-        return Some(format!(
-            "A dictionary entry already uses “{trig}”. Choose another trigger or remove that entry first."
-        ));
-    }
-    let ci_entries: Vec<crate::dictionary::DictionaryEntry> = entries
-        .iter()
-        .filter(|e| !e.wrong.trim().is_empty())
-        .map(|e| {
-            let mut copy = e.clone();
-            copy.case_sensitive = false;
-            copy
-        })
-        .collect();
-    if !crate::dictionary::apply_replacements(trig, &ci_entries).1.is_empty() {
-        return Some(format!(
-            "A dictionary replacement rule changes “{trig}”. Update that rule or choose another trigger."
-        ));
-    }
-    None
-}
-
 pub(crate) fn update_snippet_at(
     snippets: &mut [crate::snippets::Snippet],
     index: usize,
@@ -29718,6 +29661,68 @@ mod close_policy_tests {
         assert_eq!(app.dictionary_ui.editing_snippet_idx, Some(1));
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn a_meeting_task_unticked_in_the_meeting_can_be_ticked_again_with_one_click() {
+        let profile = std::env::temp_dir().join(format!("draftr-task-reclick-{}", std::process::id()));
+        std::fs::create_dir_all(&profile).unwrap();
+        let mut app = make_test_app(&profile);
+        let ctx = eframe::egui::Context::default();
+        app.meeting_ui.notes = vec![crate::meeting::MeetingNote {
+            id: 77,
+            title: "Sync".into(),
+            action_items: vec!["Send the invoice".into()],
+            ..Default::default()
+        }];
+        let done = |a: &super::DraftrApp| {
+            a.unified_tasks.iter().find(|t| t.key == "meeting:77:0").unwrap().done
+        };
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::TaskToggle("meeting:77:0".into())]);
+        assert!(done(&app));
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::MeetingToggleActionItem { note_id: 77, item_index: 0 }],
+        );
+        assert!(!done(&app));
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::TaskToggle("meeting:77:0".into())]);
+        assert!(done(&app), "one click must tick the task again");
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn accepting_a_learned_word_on_insights_cannot_break_a_snippet() {
+        let profile = std::env::temp_dir().join(format!("draftr-triage-clash-{}", std::process::id()));
+        std::fs::create_dir_all(&profile).unwrap();
+        let mut app = make_test_app(&profile);
+        let ctx = eframe::egui::Context::default();
+        app.settings.snippets = vec![crate::snippets::Snippet {
+            trigger: "my email".into(),
+            expansion: "me@example.com".into(),
+            ..Default::default()
+        }];
+        app.dictionary.suggestions.push(crate::dictionary::AutoLearnSuggestion {
+            id: 5,
+            wrong: "email".into(),
+            right: "e-mail".into(),
+            count: 3,
+            ..Default::default()
+        });
+        app.handle_actions(
+            &ctx,
+            vec![crate::ui::UiAction::VocabTriageAccept(crate::insights::VocabTriageCandidate {
+                term: "e-mail".into(),
+                wrong: Some("email".into()),
+                suggestion_id: Some(5),
+                category: None,
+                frequency: 3,
+                first_used: String::new(),
+                is_correction: true,
+            })],
+        );
+        assert!(app.dictionary.entries.is_empty(), "the rule would stop “my email” from working");
+        assert_eq!(app.dictionary.suggestions.len(), 1);
+        let _ = std::fs::remove_dir_all(&profile);
     }
 
     #[test]
