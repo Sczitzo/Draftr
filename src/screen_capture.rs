@@ -79,6 +79,23 @@ pub(crate) fn resolve_capture_plan(
     })
 }
 
+pub(crate) const COVERED_WINDOW_ERROR: &str = "Another window is covering this one. Move it and try again.";
+pub(crate) const MOVED_WINDOW_ERROR: &str = "The window moved or closed while Draftr was copying it. Try again.";
+
+/// Whether any window above the target would show up in a copy of the target's part of the screen.
+/// Ignores shared borders and tiny helper windows, which are too small to show anything private.
+pub(crate) fn is_covered(target: CaptureRect, above: &[CaptureRect]) -> bool {
+    above.iter().any(|w| {
+        let overlap = CaptureRect {
+            left: w.left.max(target.left),
+            top: w.top.max(target.top),
+            right: w.right.min(target.right),
+            bottom: w.bottom.min(target.bottom),
+        };
+        overlap.dimensions().is_some_and(|(w, h)| w.min(h) >= 8 && w.max(h) >= 32)
+    })
+}
+
 /// Choose the `BitBlt` raster op: omit `CAPTUREBLT` on `"Active window"` fallback so layered
 /// notification toasts, floating overlays, and Lantern are excluded from active-window crops.
 pub(crate) const fn bitblt_rop_for_scope(try_print_window: bool) -> u32 {
@@ -264,8 +281,10 @@ mod imp {
         is_mostly_black_rgb, resolve_capture_plan, CaptureRect, CapturedScreen,
     };
     use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO,
@@ -274,7 +293,9 @@ mod imp {
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, SM_CXSCREEN, SM_CYSCREEN,
+        EnumWindows, GetAncestor, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow,
+        GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, GA_ROOT, GWL_STYLE, GW_OWNER, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, WS_CAPTION,
     };
 
     const PW_RENDERFULLCONTENT: u32 = 2;
@@ -473,6 +494,108 @@ mod imp {
         CaptureRect { left: 0, top: 0, right: w, bottom: h }
     }
 
+    /// Bounds of every other window that is drawn above `target`, or `None` once `target` is gone.
+    /// Leaves out `own_pid` (Draftr's floating bar) and the target's own menus and dialogs.
+    pub(super) fn windows_above(target: HWND, own_pid: u32) -> Option<Vec<CaptureRect>> {
+        struct Search {
+            target: HWND,
+            target_pid: u32,
+            own_pid: u32,
+            above: Vec<CaptureRect>,
+            reached_target: bool,
+        }
+
+        fn window_pid(hwnd: HWND) -> u32 {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            pid
+        }
+
+        /// `GetAncestor(GA_ROOTOWNER)` misses owned windows that aren't popups, so follow owners here.
+        fn is_owned_by(hwnd: HWND, owner: HWND) -> bool {
+            std::iter::successors(Some(hwnd), |&h| {
+                Some(unsafe { GetWindow(h, GW_OWNER) }).filter(|next| !next.is_null())
+            })
+            .take(16)
+            .any(|h| h == owner)
+        }
+
+        fn is_drawn(hwnd: HWND) -> bool {
+            if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            let known = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED as u32,
+                    (&mut cloaked as *mut u32) as *mut c_void,
+                    std::mem::size_of::<u32>() as u32,
+                )
+            } == 0;
+            if known && cloaked != 0 {
+                return false;
+            }
+            let (mut alpha, mut flags) = (255u8, 0u32);
+            let layered = unsafe {
+                GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags)
+            } != 0;
+            !(layered && flags & LWA_ALPHA != 0 && alpha == 0)
+        }
+
+        // Windows lists top-level windows from front to back, so stop at the target.
+        unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+            let search = unsafe { &mut *(data as *mut Search) };
+            if hwnd == search.target {
+                search.reached_target = true;
+                return 0;
+            }
+            if !is_drawn(hwnd) {
+                return 1;
+            }
+            let pid = window_pid(hwnd);
+            let has_title_bar =
+                unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION == WS_CAPTION;
+            let part_of_target = is_owned_by(hwnd, search.target)
+                || (pid == search.target_pid && !has_title_bar);
+            if pid != search.own_pid && !part_of_target {
+                if let Some((bounds, _)) = window_rects(hwnd) {
+                    search.above.push(bounds);
+                }
+            }
+            1
+        }
+
+        let root = unsafe { GetAncestor(target, GA_ROOT) };
+        let target = if root.is_null() { target } else { root };
+        let mut search = Search {
+            target,
+            target_pid: window_pid(target),
+            own_pid,
+            above: Vec::new(),
+            reached_target: false,
+        };
+        // Stopping early makes this report failure, so go by whether the target was reached.
+        unsafe { EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM) };
+        search.reached_target.then_some(search.above)
+    }
+
+    /// The backup copy reads the screen, not the window, so anything on top would be in the picture.
+    fn check_only_target_shows(target: HWND, rect: CaptureRect) -> Result<(), String> {
+        let still_there = unsafe { IsIconic(target) } == 0
+            && window_rects(target).is_some_and(|(bounds, _)| bounds == rect);
+        match windows_above(target, std::process::id()) {
+            Some(above) if still_there => {
+                if super::is_covered(rect, &above) {
+                    Err(super::COVERED_WINDOW_ERROR.into())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(super::MOVED_WINDOW_ERROR.into()),
+        }
+    }
+
     pub(super) fn capture_screen(
         target_hwnd: Option<isize>,
         full_monitor: bool,
@@ -533,6 +656,9 @@ mod imp {
             Some(rgb) => rgb,
             None => {
                 super::checked_bgra_buffer_len(width, height)?;
+                if try_print_window {
+                    check_only_target_shows(hwnd, rect)?;
+                }
                 let bmp = BitmapGuard::compatible(screen.hdc, width as i32, height as i32)?;
                 let rop = bitblt_rop_for_scope(try_print_window);
                 let blt_ok = {
@@ -554,6 +680,10 @@ mod imp {
                 if blt_ok == 0 {
                     return Err("Windows could not copy pixels from the screen.".into());
                 }
+                if try_print_window {
+                    // Something may have opened or moved during the copy.
+                    check_only_target_shows(hwnd, rect)?;
+                }
                 // `bmp.hbmp` is deselected before calling `GetDIBits` (`read_dib_rgb`).
                 read_dib_rgb(screen.hdc, bmp.hbmp, width, height)?
             }
@@ -571,6 +701,113 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> CaptureRect {
+        CaptureRect { left, top, right, bottom }
+    }
+
+    #[test]
+    fn covered_window_check_needs_a_real_overlap() {
+        let target = rect(100, 100, 900, 700);
+        assert!(!is_covered(target, &[]));
+        assert!(is_covered(target, &[rect(0, 0, 1920, 1080)]), "fully covered");
+        assert!(is_covered(target, &[rect(200, 200, 300, 300)]), "partly covered");
+        assert!(is_covered(target, &[rect(0, 0, 50, 50), rect(850, 650, 1200, 900)]), "second one covers");
+        // A thin strip can still show a line of private text.
+        assert!(is_covered(target, &[rect(100, 100, 900, 120)]), "strip");
+        assert!(!is_covered(target, &[rect(900, 100, 1500, 700)]), "side by side");
+        assert!(!is_covered(target, &[rect(894, 100, 1500, 700)]), "snapped windows share a border");
+        assert!(!is_covered(target, &[rect(100, 100, 128, 128)]), "tiny helper window");
+        assert!(!is_covered(target, &[rect(500, 500, 400, 400)]), "empty bounds");
+    }
+
+    /// Real windows, far off-screen and never focused, so nothing appears in front of anyone.
+    #[cfg(windows)]
+    #[test]
+    fn windows_above_finds_only_other_visible_windows_on_top() {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+            HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+            WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        struct TestWindow(HWND);
+        impl TestWindow {
+            fn new(style: u32, owner: HWND, left: i32) -> Self {
+                let class: Vec<u16> = "Static\0".encode_utf16().collect();
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                        class.as_ptr(),
+                        class.as_ptr(),
+                        style,
+                        left,
+                        -20_000,
+                        400,
+                        300,
+                        owner,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                };
+                assert!(!hwnd.is_null());
+                let window = Self(hwnd);
+                window.alpha(255);
+                unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                window.to_top();
+                window
+            }
+            fn alpha(&self, alpha: u8) {
+                assert_ne!(unsafe { SetLayeredWindowAttributes(self.0, 0, alpha, LWA_ALPHA) }, 0);
+            }
+            fn to_top(&self) {
+                let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+                assert_ne!(unsafe { SetWindowPos(self.0, HWND_TOPMOST, 0, 0, 0, 0, flags) }, 0);
+            }
+        }
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let none = std::ptr::null_mut();
+        // Only the test's own windows are this far off-screen.
+        let above = |target: &TestWindow, own_pid: u32| -> usize {
+            imp::windows_above(target.0, own_pid)
+                .expect("target still open")
+                .iter()
+                .filter(|r| r.top <= -19_000)
+                .count()
+        };
+        let below = TestWindow::new(WS_CAPTION, none, -20_000);
+        let target = TestWindow::new(WS_CAPTION, none, -20_000);
+        assert_eq!(above(&target, 0), 0, "a window underneath doesn't count");
+        assert_eq!(above(&below, 0), 1, "the window on top does");
+
+        let cover = TestWindow::new(WS_CAPTION, none, -19_800);
+        assert_eq!(above(&target, 0), 1);
+        assert_eq!(above(&target, std::process::id()), 0, "Draftr's own windows don't count");
+        cover.alpha(0);
+        assert_eq!(above(&target, 0), 0, "an invisible overlay doesn't count");
+        cover.alpha(255);
+        unsafe { ShowWindow(cover.0, SW_HIDE) };
+        assert_eq!(above(&target, 0), 0, "a hidden window doesn't count");
+        unsafe { ShowWindow(cover.0, SW_SHOWNOACTIVATE) };
+        assert_eq!(above(&target, 0), 1);
+        drop(cover);
+
+        let _menu = TestWindow::new(WS_POPUP, none, -19_900);
+        let _dialog = TestWindow::new(WS_CAPTION, target.0, -19_900);
+        assert_eq!(above(&target, 0), 0, "the app's own menu and dialog belong in the picture");
+
+        let gone = target.0;
+        drop(_dialog);
+        drop(target);
+        assert!(imp::windows_above(gone, 0).is_none());
+    }
 
     #[test]
     fn compute_scaled_size_preserves_aspect_ratio_and_bounds() {
