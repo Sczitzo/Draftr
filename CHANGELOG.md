@@ -12,8 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 **Styles**
 
-- Add two new styles, **Command deck** and **The Line**, in **App Preferences → Look & Mode → Style**. **Original** stays the default and is unchanged. Each new style has its own character, floating bar, recorded sounds, and day and night colors, and every feature works in all three.
-- In the two new styles, **Home** shows your week, your last words, and quick switches, including one that turns sounds on or off.
+- Add two new styles, **Command deck** and **The Line**, in **App Preferences → Look & Mode → Style**. **Original** stays the default and looks the same as before. Each new style has its own character, floating bar, recorded sounds, and day and night colors, and every feature works in all three.
+- In the two new styles, **Home** shows your week, your last words, open tasks and quick switches. A speaker button in the menu turns all sounds on or off.
 
 **Ask Screen**
 

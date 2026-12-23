@@ -50,6 +50,8 @@ README_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("lantern.png", ("--screenshot-lantern", "{out}", "--theme", "midnight-beacon")),
     ("prompt-lab.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
     ("scratchpad.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "scratchpad")),
+    ("style-command-deck.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "command_deck", "--shade", "night", "--layout", "sidebar", "--page", "home")),
+    ("style-the-line.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "line", "--shade", "day", "--layout", "sidebar", "--page", "home")),
     ("tasks.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "tasks")),
     ("transforms.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "transforms")),
     ("writing-preferences.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "style")),
@@ -69,6 +71,8 @@ PAGES_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("lantern.png", ("--screenshot-lantern", "{out}", "--theme", "midnight-beacon")),
     ("prompt-lab.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
     ("scratchpad.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "scratchpad")),
+    ("style-command-deck.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "command_deck", "--shade", "night", "--layout", "sidebar", "--page", "home")),
+    ("style-the-line.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "line", "--shade", "day", "--layout", "sidebar", "--page", "home")),
     ("tasks.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "tasks")),
 )
 
