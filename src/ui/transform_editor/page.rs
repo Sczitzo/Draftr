@@ -50,11 +50,7 @@ impl TransformEditor {
         let ctx = ui.ctx().clone();
         let options = look::head(ui, p, TITLE, PLAIN, &[("Options", "Rewrite options (Ctrl+,)", Kind::Plain, true)]);
         if options[0].clicked() {
-            actions.push(if view.feature_options_open == Some(FeatureWindow::Rewrite) {
-                UiAction::CloseFeatureOptions
-            } else {
-                UiAction::OpenFeatureOptions { window: FeatureWindow::Rewrite, home_tab: None, highlight: None }
-            });
+            look::toggle_options(view, FeatureWindow::Rewrite, actions);
         }
         ui.add_space(12.0);
         look::write_tabs(ui, p, view, Page::Transforms, actions);

@@ -853,6 +853,23 @@ pub struct MeetingUiState {
     pub speaker_picker: Option<(u64, usize)>,
     pub undo_speaker: Option<crate::meeting::SpeakerChange>,
     pub undo_speaker_rename: Option<(u64, String, Option<String>)>,
+    /// What the new Meet page shows.
+    pub part: MeetPart,
+    /// Cancel was pressed on a running recording, and is being asked about.
+    pub confirm_discard: bool,
+    /// The answer that was closed, by its version.
+    pub closed_answer: Option<u64>,
+    /// The side menu already names the microphone.
+    pub mic_in_menu: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeetPart {
+    #[default]
+    Calls,
+    Templates,
+    /// What Draftr can make from the open call.
+    Make,
 }
 
 #[allow(dead_code)]

@@ -118,17 +118,18 @@ impl DraftrApp {
     }
 
     fn look_menu_width(&self, window: f32) -> f32 {
-        let folded = effective_sidebar_collapsed_for_page(
-            self.settings.sidebar_collapsed,
-            self.page,
-            self.meetings_sidebar_override,
-            window - MENU_EXTRA,
-        );
-        if folded {
-            MENU_FOLDED_W
-        } else {
-            MENU_W
-        }
+        if self.look_menu_folded(window) { MENU_FOLDED_W } else { MENU_W }
+    }
+
+    /// The new Meet page has room beside the open menu, so it folds only when every page's does.
+    fn look_menu_folded(&self, window: f32) -> bool {
+        let page = if self.settings.new_pages() { Page::Dictate } else { self.page };
+        effective_sidebar_collapsed_for_page(self.settings.sidebar_collapsed, page, self.meetings_sidebar_override, window - MENU_EXTRA)
+    }
+
+    /// The open menu names the microphone in use.
+    pub(super) fn mic_in_menu(&self, window: f32) -> bool {
+        self.look_shell() && !self.look_menu_folded(window)
     }
 
     /// Room left for the page beside the menu and inside the band.
@@ -436,8 +437,11 @@ impl DraftrApp {
 
                 let meeting = self.meeting_ui.active || self.meeting_ui.summarizing;
                 if meeting && !folded {
-                    self.render_live_meeting_sidebar_card(ui, p, actions);
-                    ui.add_space(4.0);
+                    // The new Meet page has the clock and Stop on it already.
+                    if !(self.settings.new_pages() && self.page == Page::Meetings) {
+                        self.render_live_meeting_sidebar_card(ui, p, actions);
+                        ui.add_space(4.0);
+                    }
                 } else if !meeting && !self.checklist.dismissed {
                     self.render_sidebar_checklist_card(ui, p, folded, actions);
                     ui.add_space(4.0);

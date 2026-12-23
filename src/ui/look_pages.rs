@@ -5,7 +5,7 @@
 //! the code Original uses.
 use super::{
     widgets::{self, Icon},
-    UiAction, UiView,
+    FeatureWindow, UiAction, UiView,
 };
 use crate::{app::Page, theme::Palette};
 use eframe::egui::{
@@ -59,7 +59,7 @@ pub(crate) fn semibold(size: f32) -> FontId {
 }
 
 /// One line, cut short with an ellipsis when it has no room.
-fn fit(ui: &Ui, text: &str, font: FontId, color: Color32, room: f32) -> Arc<Galley> {
+pub(crate) fn fit(ui: &Ui, text: &str, font: FontId, color: Color32, room: f32) -> Arc<Galley> {
     let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(8.0));
     ui.fonts(|f| f.layout_job(job))
@@ -233,6 +233,8 @@ pub(crate) fn pad_room(ui: &Ui, page: f32) -> f32 {
 pub(crate) fn field(ui: &mut Ui, p: &Palette, id: Id, text: &mut String, name: &str, hint: &str, width: f32) -> Response {
     let resp = framed(ui, |ui| {
         let edit = TextEdit::singleline(text).id(id).font(FontId::proportional(15.0)).desired_width(width - 24.0);
+        // As tall as the buttons beside it, whatever the style's letters are.
+        let edit = edit.min_size(vec2(0.0, TALL)).vertical_align(Align::Center);
         ui.add(edit.margin(Margin::symmetric(12, 9)).background_color(p.surface).hint_text(RichText::new(hint).size(15.0).color(p.muted)))
     });
     name_it(ui, resp.id, name);
@@ -382,13 +384,18 @@ pub(crate) fn reading(ui: &mut Ui, p: &Palette, salt: &str, text: &str, size: f3
 
 /// Says what was just removed. `Some(true)` puts it back, `Some(false)` hides the bar.
 pub(crate) fn undo_bar(ui: &mut Ui, p: &Palette, said: &str) -> Option<bool> {
+    said_bar(ui, p, said, "Undo")
+}
+
+/// One line of news with a thing to do about it. `Some(true)` does it, `Some(false)` hides the bar.
+pub(crate) fn said_bar(ui: &mut Ui, p: &Palette, said: &str, does: &str) -> Option<bool> {
     let mut pick = None;
     egui::Frame::default().fill(p.surface).corner_radius(CornerRadius::same(12)).inner_margin(Margin { left: 16, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, 4.0);
             ui.label(RichText::new(said).size(14.5).color(p.fg));
-            if button(ui, p, "Undo", Kind::Main, true, "").clicked() {
+            if button(ui, p, does, Kind::Main, true, "").clicked() {
                 pick = Some(true);
             }
             if button(ui, p, "Dismiss", Kind::Plain, true, "").clicked() {
@@ -398,4 +405,107 @@ pub(crate) fn undo_bar(ui: &mut Ui, p: &Palette, said: &str) -> Option<bool> {
     });
     ui.add_space(14.0);
     pick
+}
+
+/// Opens the page's options panel, or closes it when it is open.
+pub(crate) fn toggle_options(view: &UiView<'_>, window: FeatureWindow, actions: &mut Vec<UiAction>) {
+    actions.push(if view.feature_options_open == Some(window) {
+        UiAction::CloseFeatureOptions
+    } else {
+        UiAction::OpenFeatureOptions { window, home_tab: None, highlight: None }
+    });
+}
+
+/// A dropdown as tall as the buttons beside it. `name` is what a screen reader says.
+pub(crate) fn pick(ui: &mut Ui, p: &Palette, id: impl std::hash::Hash, name: &str, now: &str, width: f32, list: impl FnOnce(&mut Ui)) -> Response {
+    // It may shrink a little to stay on the row, but never to where its words are gone.
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < width.min(140.0) {
+        ui.end_row();
+    }
+    let resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().interact_size.y = TALL;
+            ui.spacing_mut().button_padding = vec2(PAD, 8.0);
+            let w = &mut ui.visuals_mut().widgets;
+            for (state, fill) in [(&mut w.inactive, p.surface), (&mut w.hovered, p.surface2), (&mut w.active, p.surface2), (&mut w.open, p.surface2)] {
+                (state.weak_bg_fill, state.bg_fill, state.bg_stroke) = (fill, fill, Stroke::NONE);
+                (state.corner_radius, state.expansion, state.fg_stroke.color) = (ROUND, 0.0, p.fg);
+            }
+            widgets::bounded_combo(ui, id, RichText::new(now).size(14.5).color(p.fg), Some(name), width, list).response
+        })
+        .inner;
+    name_it(ui, resp.id, &format!("{name}: {now}"));
+    ring(ui, p, resp.rect, &resp);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// One line of a slim list: a plain name with a quiet line under it. Only the open one has a box.
+pub(crate) fn slim_row(ui: &mut Ui, p: &Palette, name: &str, small: &str, on: bool, says: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    if on || resp.hovered() {
+        ui.painter().rect_filled(rect, ROUND, if on { p.surface } else { p.surface2 });
+    }
+    if on {
+        let bar = Rect::from_min_size(rect.left_top() + vec2(1.0, 10.0), vec2(3.0, rect.height() - 20.0));
+        ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+    }
+    let room = rect.width() - 20.0;
+    let (title, under) = (fit(ui, name, semibold(14.5), p.fg, room), fit(ui, small, FontId::proportional(12.5), p.muted, room));
+    ui.painter().galley(rect.left_top() + vec2(11.0, 6.0), title, p.fg);
+    ui.painter().galley(rect.left_top() + vec2(11.0, 26.0), under, p.muted);
+    ring(ui, p, rect, &resp);
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), on, says));
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(says)
+}
+
+/// "Today, 10:00" or "Monday, 10:00" or "Nov 25, 10:00" from "2026-11-25 10:00".
+pub(crate) fn friendly_time(when: &str) -> String {
+    friendly_time_on(when, crate::storage::local_today_ymd())
+}
+
+fn friendly_time_on(when: &str, today: (i32, u32, u32)) -> String {
+    let when = when.trim();
+    let number = |from: usize, to: usize| when.get(from..to).and_then(|t| t.parse::<u32>().ok());
+    let (Some(y), Some(m), Some(d)) = (number(0, 4), number(5, 7), number(8, 10)) else {
+        return when.to_owned();
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return when.to_owned();
+    }
+    let days = |y: i32, m: u32, d: u32| crate::insights::days_from_civil(y, m, d);
+    let day = days(y as i32, m, d);
+    let name = match days(today.0, today.1, today.2) - day {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        // Day 0 was a Thursday.
+        2..=6 => ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"][day.rem_euclid(7) as usize].to_owned(),
+        _ => {
+            let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m as usize - 1];
+            if y as i32 == today.0 { format!("{month} {d}") } else { format!("{month} {d}, {y}") }
+        }
+    };
+    match when.get(11..16) {
+        Some(time) => format!("{name}, {time}"),
+        None => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::friendly_time_on;
+
+    #[test]
+    fn dates_read_like_a_person_says_them() {
+        let on = |when| friendly_time_on(when, (2026, 12, 23));
+        assert_eq!(on("2026-12-23 09:05"), "Today, 09:05");
+        assert_eq!(on("2026-12-22T16:02:11"), "Yesterday, 16:02");
+        assert_eq!(on("2026-12-21 10:00"), "Monday, 10:00");
+        assert_eq!(on("2026-12-16 10:00"), "Dec 16, 10:00");
+        assert_eq!(on("2025-12-23 10:00"), "Dec 23, 2025, 10:00");
+        assert_eq!(on("2026-12-24 10:00"), "Dec 24, 10:00");
+        assert_eq!(on("2026-12-20"), "Sunday");
+        for odd in ["", "soon", "2026-13-01 10:00", "ééééééééééé"] {
+            assert_eq!(on(odd), odd);
+        }
+    }
 }

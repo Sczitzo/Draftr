@@ -154,11 +154,7 @@ fn title(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState, bu
     ]);
     view.tour_registry.track("lab.more", &head[1]);
     if head[0].clicked() {
-        actions.push(if view.feature_options_open == Some(FeatureWindow::PromptLab) {
-            UiAction::CloseFeatureOptions
-        } else {
-            UiAction::OpenFeatureOptions { window: FeatureWindow::PromptLab, home_tab: None, highlight: None }
-        });
+        look::toggle_options(view, FeatureWindow::PromptLab, actions);
     }
     if head[1].clicked() {
         state.show_library = true;

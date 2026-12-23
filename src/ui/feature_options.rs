@@ -1932,6 +1932,15 @@ fn render_window_options_body(
                     "meetings_opts_ai_pin",
                     actions,
                 );
+                // Classic pages show these two beside Start.
+                if view.settings.new_pages() {
+                    compact_divider(ui, p);
+                    compact_control_row(ui, p, "Microphone and speech", None, 92.0, |ui| {
+                        if widgets::secondary_btn(ui, p, "Change", true).clicked() {
+                            actions.push(UiAction::ToggleEnginePopover(FeatureWindow::Meetings));
+                        }
+                    });
+                }
             });
         }
         FeatureWindow::Scratchpad => {

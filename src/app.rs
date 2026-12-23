@@ -13,6 +13,8 @@ mod look_home_tests;
 mod look_write_tests;
 #[cfg(test)]
 mod look_lab_tests;
+#[cfg(test)]
+mod look_meet_tests;
 mod lantern_preview;
 mod updates;
 
@@ -50,7 +52,7 @@ use crate::transforms::{self, TransformStore};
 use crate::ui::{
     self, ArchivedDraftItem, CallBannerState, DictateUiState, DictionaryUiState,
     HelpUiState, HistoryStatsView, HistoryUiState, HotkeyModalState, InsightsTab, InsightsUiState,
-    LabAssessmentView, LabUiState, MeetingUiState, ModelStatusSnapshot, ScratchpadUiState,
+    LabAssessmentView, LabUiState, MeetPart, MeetingUiState, ModelStatusSnapshot, ScratchpadUiState,
     SettingsSection, SettingsUiState, TasksUiState, TransformsUiState, UiAction,
     UiView,
 };
@@ -1147,6 +1149,30 @@ impl DraftrApp {
                 segments: Vec::new(),
                 ..Default::default()
             }];
+            // The new pages list calls beside the open one and show who spoke when.
+            if settings.new_pages() {
+                let said = |speaker, speaker_id, start_ms, end_ms, text: &str| crate::meeting::TranscriptSegment { speaker, speaker_id, start_ms, end_ms, text: text.into() };
+                use crate::meeting::Speaker::{Microphone as Me, SystemAudio as Them};
+                let day = storage::local_today_ymd();
+                meeting_ui.notes.insert(0, MeetingNote {
+                    id: 2,
+                    ts: format!("{:04}-{:02}-{:02} 09:30", day.0, day.1, day.2),
+                    title: "Team call (Sample)".into(),
+                    duration_secs: 2520,
+                    loopback_used: true,
+                    summary: "The onboarding checklist is approved. The launch moves to Thursday so support has a day to read it.".into(),
+                    action_items: vec!["Send the checklist to Dana".into(), "Tell everyone about Thursday".into()],
+                    segments: vec![
+                        said(Me, None, 0, 95_000, "Shall we go through the checklist first? I think it is ready."),
+                        said(Them, Some(1), 97_000, 420_000, "It looks good to me. The second page is much clearer now."),
+                        said(Them, Some(2), 424_000, 760_000, "Support would like a day to read it before the launch."),
+                        said(Me, None, 765_000, 1_100_000, "Then let's move the launch to Thursday."),
+                        said(Them, Some(1), 1_104_000, 1_900_000, "Thursday works better for me too."),
+                        said(Me, None, 1_910_000, 2_500_000, "I'll send the checklist to Dana and tell everyone."),
+                    ],
+                    ..Default::default()
+                });
+            }
         }
 
         let (mut dictionary, dict_warn) = if preview {
@@ -4335,12 +4361,19 @@ impl DraftrApp {
                 "insights.history" => self.insights_ui.tab = InsightsTab::History,
                 "insights.voice" => self.insights_ui.tab = InsightsTab::VoiceProfile,
                 "dictate.sandbox" => self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest,
+                // The new page has Start above the list, not above an open call.
+                "meetings.record" if self.settings.new_pages() => {
+                    self.meeting_ui.part = MeetPart::Calls;
+                    self.meeting_ui.compact_detail_open = false;
+                }
                 "meetings.list" => {
+                    self.meeting_ui.part = MeetPart::Calls;
                     self.meeting_ui.hide_list = false;
                     self.meeting_ui.compact_detail_open = false;
                     self.meeting_ui.browse_archive_during_live = true;
                 }
                 "meetings.reader" => {
+                    self.meeting_ui.part = MeetPart::Calls;
                     self.meeting_ui.compact_detail_open = true;
                     self.meeting_ui.browse_archive_during_live = true;
                 }
@@ -11735,7 +11768,7 @@ impl DraftrApp {
             let scale = ctx.pixels_per_point();
             let width = ((SIDEBAR_AUTOCOLLAPSE_MIN_W + extra) * scale).ceil() / scale;
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(width, size.y)));
-        } else if self.settings.layout == LayoutId::Sidebar && self.page == Page::Meetings {
+        } else if self.settings.layout == LayoutId::Sidebar && self.page == Page::Meetings && !self.settings.new_pages() {
             let cur = effective_sidebar_collapsed_for_page(
                 self.settings.sidebar_collapsed,
                 self.page,
@@ -11834,6 +11867,8 @@ impl DraftrApp {
                 || self.meeting_ui.custom_template_open
                 || self.meeting_ui.renaming_title_id.is_some()
                 || self.meeting_ui.renaming_speaker.is_some()
+                || self.meeting_ui.part != MeetPart::Calls
+                || self.meeting_ui.confirm_discard
                 || self.meeting_ui.ask_drawer_open
                 || self.meeting_ui.compact_detail_open
                 || !self.meeting_ui.filter.is_empty());
@@ -12313,6 +12348,10 @@ impl DraftrApp {
                     self.meeting_ui.renaming_title_id = None;
                 } else if self.meeting_ui.renaming_speaker.is_some() {
                     self.meeting_ui.renaming_speaker = None;
+                } else if self.meeting_ui.confirm_discard {
+                    self.meeting_ui.confirm_discard = false;
+                } else if self.meeting_ui.part != MeetPart::Calls {
+                    self.meeting_ui.part = MeetPart::Calls;
                 } else if self.meeting_ui.ask_drawer_open {
                     self.meeting_ui.ask_drawer_open = false;
                 } else if self.meeting_ui.compact_detail_open {
@@ -15751,6 +15790,7 @@ impl DraftrApp {
 
         self.settings_ui.mcp_access_warning = self.mcp_access_warning();
         let meeting_uses_speech = self.meeting_ui.active || self.core.meeting_transcribing();
+        self.meeting_ui.mic_in_menu = self.mic_in_menu(ctx.screen_rect().width());
         let view = UiView {
             page: self.page,
             settings: &self.settings,
@@ -16799,7 +16839,7 @@ impl DraftrApp {
             // The new pages have their own titles, so both names find them.
             let named = |title: &str, plain: &str| if self.settings.new_pages() { format!("{title} · {plain}") } else { plain.to_owned() };
             cmds.push(("Go", named("Make a prompt clearer", "Prompt Lab"), PCmd::Go(Page::Lab)));
-            cmds.push(("Go", "Meetings".into(), PCmd::Go(Page::Meetings)));
+            cmds.push(("Go", named("Remember the whole call", "Meetings"), PCmd::Go(Page::Meetings)));
             cmds.push(("Go", "Scratchpad".into(), PCmd::Go(Page::Scratchpad)));
             cmds.push(("Go", "Tasks".into(), PCmd::Go(Page::Tasks)));
             cmds.push(("Go", "Insights".into(), PCmd::Go(Page::Insights)));

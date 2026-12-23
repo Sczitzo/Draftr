@@ -41,13 +41,24 @@ pub(super) struct Seen {
 impl Seen {
     /// No line of text sits on another one, and none is cut off by an edge.
     pub fn assert_tidy(&self, at: &str) {
-        assert!(self.cut.is_empty(), "{at}: the edge cuts {:?}", self.cut);
+        let wrong = self.untidy(at);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    pub fn untidy(&self, at: &str) -> Vec<String> {
+        let mut wrong = Vec::new();
+        if !self.cut.is_empty() {
+            wrong.push(format!("{at}: the edge cuts {:?}", self.cut));
+        }
         for (i, (a, ra)) in self.texts.iter().enumerate() {
             for (b, rb) in &self.texts[i + 1..] {
                 let both = ra.intersect(*rb);
-                assert!(!(both.width() > 1.0 && both.height() > 4.0), "{at}: {a:?} {ra:?} runs into {b:?} {rb:?}");
+                if both.width() > 1.0 && both.height() > 4.0 {
+                    wrong.push(format!("{at}: {a:?} {ra:?} runs into {b:?} {rb:?}"));
+                }
             }
         }
+        wrong
     }
 
     pub fn says(&self, words: &str) -> bool {
@@ -83,7 +94,9 @@ impl Stage {
     pub fn run(&self, app: &mut DraftrApp, events: Vec<Event>) -> Seen {
         let mut actions = Vec::new();
         let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, self.size));
-        let out = self.ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| {
+        // A pause after each click, so two clicks never count as a double click.
+        let predicted_dt = if events.contains(&Event::PointerGone) { 0.5 } else { 1.0 / 60.0 };
+        let out = self.ctx.run(egui::RawInput { screen_rect, events, predicted_dt, ..Default::default() }, |ctx| {
             let p = app.palette();
             app.tour_registry.begin_frame();
             actions = app.render_shell(ctx, &p);
@@ -112,7 +125,10 @@ impl Stage {
         let at = whole.or_else(|| seen.named.iter().find(|(n, _)| n.starts_with(name))).unwrap_or_else(|| {
             panic!("no control called {name:?} at {:?}. There is: {:?}", self.size, seen.named.iter().map(|n| &n.0).collect::<Vec<_>>())
         });
-        let pos = at.1.center();
+        self.press(app, at.1.center())
+    }
+
+    pub fn press(&self, app: &mut DraftrApp, pos: egui::Pos2) -> Vec<UiAction> {
         let button = |pressed| Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,

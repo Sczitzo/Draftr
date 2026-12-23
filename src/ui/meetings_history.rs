@@ -17,6 +17,8 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
+mod page;
+
 const HISTORY_PAGE_SIZE: usize = 100;
 const LONG_ENTRY_CHAR_LIMIT: usize = 420;
 const LONG_ENTRY_PREVIEW_CHARS: usize = 380;
@@ -286,6 +288,11 @@ pub fn render_meetings(
         state.selected_template_id = "general-sync".to_owned();
     }
 
+    if view.settings.new_pages() {
+        page::render(ui, p, view, state, actions);
+        return;
+    }
+
     let is_live = state.active || state.summarizing;
     let avail_w = ui.available_width().max(260.0);
     if is_live {
@@ -435,27 +442,7 @@ pub fn render_meetings(
     // 6. Compute filtered meeting indices & keep selection valid
     let filter = state.filter.trim().to_owned();
     let folder_filter = state.selected_folder_id.clone();
-    let matched_indices: Vec<usize> = state
-        .notes
-        .iter()
-        .enumerate()
-        .filter(|(_, note)| {
-            let folder_ok = match folder_filter.as_deref() {
-                None => true,
-                Some(fid) => note.folder_id.as_deref() == Some(fid),
-            };
-            folder_ok && meeting_matches_query(note, &filter)
-        })
-        .map(|(i, _)| i)
-        .collect();
-
-    let selected_idx = state
-        .selected_meeting_id
-        .and_then(|sel_id| matched_indices.iter().copied().find(|&i| state.notes[i].id == sel_id))
-        .or_else(|| matched_indices.first().copied());
-    if let Some(sel_i) = selected_idx {
-        state.selected_meeting_id = Some(state.notes[sel_i].id);
-    }
+    let (matched_indices, selected_idx) = matched_meetings(state);
 
     if selected_idx.is_none() {
         view.tour_registry.register("meetings.filtered", ui.available_rect_before_wrap());
@@ -556,6 +543,27 @@ pub fn render_meetings(
             );
         }
     }
+}
+
+/// The meetings that match the search and folder, and the open one. Keeps the open one among them.
+fn matched_meetings(state: &mut MeetingUiState) -> (Vec<usize>, Option<usize>) {
+    let filter = state.filter.trim();
+    let folder = state.selected_folder_id.as_deref();
+    let matched: Vec<usize> = state
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(_, note)| folder.is_none_or(|id| note.folder_id.as_deref() == Some(id)) && meeting_matches_query(note, filter))
+        .map(|(i, _)| i)
+        .collect();
+    let selected = state
+        .selected_meeting_id
+        .and_then(|id| matched.iter().copied().find(|&i| state.notes[i].id == id))
+        .or_else(|| matched.first().copied());
+    if let Some(i) = selected {
+        state.selected_meeting_id = Some(state.notes[i].id);
+    }
+    (matched, selected)
 }
 
 fn render_meetings_top_bar(
@@ -1679,20 +1687,7 @@ fn render_ask_meeting_drawer(
                         render_amber_notice_strip(ui, p, notice);
                     }
                     ui.add_space(6.0);
-                    let display_answer = {
-                        let trimmed = qa.answer.trim();
-                        if let Some(notice) = qa_notice.as_deref() {
-                            let suffix = format!("\n\nNote: {notice}");
-                            let alt_suffix = format!("Note: {notice}");
-                            trimmed
-                                .strip_suffix(&suffix)
-                                .or_else(|| trimmed.strip_suffix(&alt_suffix))
-                                .map(str::trim_end)
-                                .unwrap_or(trimmed)
-                        } else {
-                            trimmed
-                        }
-                    };
+                    let display_answer = answer_without_notice(&qa.answer, qa_notice.as_deref());
                     ui.add(
                         Label::new(
                             RichText::new(display_answer)
@@ -4288,6 +4283,13 @@ fn resolve_qa_review_notice(
         }
     }
     None
+}
+
+/// The answer without the warning at its end, which is shown on its own.
+fn answer_without_notice<'a>(answer: &'a str, notice: Option<&str>) -> &'a str {
+    let trimmed = answer.trim();
+    let Some(notice) = notice else { return trimmed };
+    trimmed.strip_suffix(&format!("Note: {notice}")).map_or(trimmed, str::trim_end)
 }
 
 fn format_qa_answer_copy(answer: &str, notice: Option<&str>) -> String {
