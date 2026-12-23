@@ -16,9 +16,10 @@ pub const LAB_TIMEOUT: Duration = Duration::from_secs(120);
 pub const NUM_CTX: u32 = 8192;
 const ASSESS_MAX_TOKENS: u32 = 1400;
 const REWRITE_MAX_TOKENS: u32 = 4000;
-const GEMINI_ASSESS_MAX_TOKENS: u32 = 8192;
-const GEMINI_REWRITE_MAX_TOKENS: u32 = 16384;
-const GEMINI_ASSISTANT_MAX_TOKENS: u32 = 4096;
+// Ceilings for models that think before they answer: that thinking counts toward the limit.
+const THINKING_ASSESS_MAX_TOKENS: u32 = 8192;
+const THINKING_REWRITE_MAX_TOKENS: u32 = 16384;
+const THINKING_ASSISTANT_MAX_TOKENS: u32 = 4096;
 const VERIFY_TTL: Duration = Duration::from_secs(15);
 const WARM_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_CLOUD_RETRIES: usize = 2;
@@ -2430,7 +2431,8 @@ pub fn api_key_storage_hint() -> &'static str {
 #[derive(Clone)]
 enum EnvOverride {
     Set(String),
-    Cleared,
+    /// The process environment still holds the launch-time value: use only the saved user environment.
+    ProcessStale,
 }
 
 fn user_env_overrides() -> &'static Mutex<HashMap<String, EnvOverride>> {
@@ -2450,7 +2452,7 @@ fn resolve_api_key_env_with(
     if let Some(entry) = lock_unpoisoned(user_env_overrides()).get(name).cloned() {
         return match entry {
             EnvOverride::Set(val) => usable(val),
-            EnvOverride::Cleared => user_env(name).and_then(usable),
+            EnvOverride::ProcessStale => user_env(name).and_then(usable),
         };
     }
     process_env(name)
@@ -2769,8 +2771,10 @@ pub fn invalidate_user_env_cache() {
     {
         lock_unpoisoned(macos_user_env_cache()).clear();
     }
-    lock_unpoisoned(user_env_overrides())
-        .retain(|_, v| matches!(v, EnvOverride::Cleared));
+    // Forget the remembered value, not that this key changed after launch.
+    for entry in lock_unpoisoned(user_env_overrides()).values_mut() {
+        *entry = EnvOverride::ProcessStale;
+    }
 }
 
 // A running launcher can have an older copy of the user's Windows environment.
@@ -3038,7 +3042,7 @@ pub fn remove_user_env_var(name: &str) -> Result<String, String> {
     };
 
     invalidate_user_env_cache();
-    lock_unpoisoned(user_env_overrides()).insert(name.to_owned(), EnvOverride::Cleared);
+    lock_unpoisoned(user_env_overrides()).insert(name.to_owned(), EnvOverride::ProcessStale);
     Ok(ok_msg)
 }
 
@@ -3170,46 +3174,50 @@ fn claude_request_payload_with_stream(
 ) -> Value {
     let mut payload = json!({
         "model": model,
-        "max_tokens": if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS },
+        "max_tokens": if json_output { THINKING_ASSESS_MAX_TOKENS } else { THINKING_REWRITE_MAX_TOKENS },
         "system": system,
         "messages": [{ "role": "user", "content": prompt }]
     });
     if json_output {
-        payload["temperature"] = json!(0);
-        payload["tools"] = json!([{
-            "name": "submit_assessment",
-            "description": "Submit the structured prompt assessment JSON.",
-            "input_schema": assessment_json_schema(true)
-        }]);
-        payload["tool_choice"] = json!({
-            "type": "tool",
-            "name": "submit_assessment"
-        });
+        // Claude 5.5 rejects both `temperature` and a forced tool call with HTTP 400.
+        let mut schema = assessment_json_schema(true);
+        strip_number_ranges(&mut schema);
+        payload["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
     } else if stream {
         payload["stream"] = json!(true);
     }
     payload
 }
 
+/// Claude's structured outputs answer `minimum`/`maximum` with HTTP 400. The prompt states the
+/// ranges and the assessment parser clamps them.
+fn strip_number_ranges(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            map.remove("minimum");
+            map.remove("maximum");
+            map.values_mut().for_each(strip_number_ranges);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_number_ranges),
+        _ => {}
+    }
+}
+
+fn check_claude_stop_reason(reason: &str) -> Result<(), String> {
+    match reason {
+        "end_turn" | "stop_sequence" => Ok(()),
+        "max_tokens" => Err("Claude reached its output limit before finishing.".into()),
+        "refusal" => Err("Claude declined to process this request.".into()),
+        other => Err(format!(
+            "Claude stopped before finishing ({}). Your draft is still saved.",
+            sanitize_provider_detail(other)
+        )),
+    }
+}
+
 fn extract_claude_text(v: &Value) -> Result<String, String> {
     if let Some(reason) = v.get("stop_reason").and_then(Value::as_str) {
-        if reason == "max_tokens" {
-            return Err("Claude reached its output limit before finishing.".into());
-        }
-        if reason == "refusal" {
-            return Err("Claude declined to process this request.".into());
-        }
-    }
-    if let Some(blocks) = v["content"].as_array() {
-        if let Some(tool_input) = blocks.iter().find_map(|b| {
-            (b["type"] == "tool_use"
-                && (b["name"] == "submit_assessment" || b["name"].as_str().is_some())
-                && b["input"].is_object())
-            .then(|| &b["input"])
-        }) {
-            return serde_json::to_string(tool_input)
-                .map_err(|_| "Claude returned an unreadable tool output".into());
-        }
+        check_claude_stop_reason(reason)?;
     }
     let raw = v["content"]
         .as_array()
@@ -3259,10 +3267,23 @@ fn is_gemini_3_or_newer(model: &str) -> bool {
     digits.parse::<u32>().is_ok_and(|major| major >= 3)
 }
 
-fn supports_minimal_reasoning(model: &str) -> bool {
+/// The least reasoning each OpenAI model accepts. Only the first GPT-5 family takes `minimal`;
+/// later models answer it with HTTP 400, some of them reject `none` too, and all accept `low`.
+fn openai_reasoning_effort(model: &str) -> Option<&'static str> {
     let normalized = model.trim().to_ascii_lowercase();
     let base = normalized.rsplit('/').next().unwrap_or(&normalized);
-    base.starts_with("gpt-5") && !base.contains("chat-latest") && !base.ends_with("-pro")
+    let version = base.strip_prefix("gpt-")?;
+    let major: String = version.chars().take_while(char::is_ascii_digit).collect();
+    if major.parse::<u32>().ok()? < 5 || base.contains("chat-latest") || base.ends_with("-pro") {
+        return None;
+    }
+    let undated = version.split("-20").next().unwrap_or(version);
+    Some(if matches!(undated, "5" | "5-mini" | "5-nano") { "minimal" } else { "low" })
+}
+
+/// Output limit for an OpenAI request: models that think longer than `minimal` need more room.
+fn openai_max_tokens(model: &str, plain: u32, thinking: u32) -> u32 {
+    if openai_reasoning_effort(model) == Some("low") { thinking } else { plain }
 }
 
 fn openai_request_payload(
@@ -3282,10 +3303,14 @@ fn openai_request_payload(
         "store": false,
         "instructions": system,
         "input": input_text,
-        "max_output_tokens": if json_output { ASSESS_MAX_TOKENS } else { REWRITE_MAX_TOKENS }
+        "max_output_tokens": if json_output {
+            openai_max_tokens(model, ASSESS_MAX_TOKENS, THINKING_ASSESS_MAX_TOKENS)
+        } else {
+            openai_max_tokens(model, REWRITE_MAX_TOKENS, THINKING_REWRITE_MAX_TOKENS)
+        }
     });
-    if supports_minimal_reasoning(model) {
-        payload["reasoning"] = json!({"effort": "minimal"});
+    if let Some(effort) = openai_reasoning_effort(model) {
+        payload["reasoning"] = json!({"effort": effort});
     }
     if json_output {
         payload["text"] = json!({
@@ -3304,7 +3329,7 @@ fn openai_request_payload(
 
 fn gemini_request_payload(model: &str, system: &str, user_prompt: &str, json_output: bool) -> Value {
     let mut gen_cfg = json!({
-        "maxOutputTokens": if json_output { GEMINI_ASSESS_MAX_TOKENS } else { GEMINI_REWRITE_MAX_TOKENS }
+        "maxOutputTokens": if json_output { THINKING_ASSESS_MAX_TOKENS } else { THINKING_REWRITE_MAX_TOKENS }
     });
     if json_output {
         if !is_gemini_3_or_newer(model) {
@@ -4093,13 +4118,8 @@ fn read_claude_sse_stream<R: BufRead>(
             }
             Some("message_delta") => {
                 if let Some(reason) = v["delta"]["stop_reason"].as_str() {
-                    if reason == "max_tokens" {
-                        return Err("Claude reached its output limit before finishing.".into());
-                    }
-                    if reason == "refusal" {
-                        return Err("Claude declined to process this request.".into());
-                    }
                     if !reason.trim().is_empty() {
+                        check_claude_stop_reason(reason)?;
                         done_seen = true;
                     }
                 }
@@ -4209,12 +4229,13 @@ fn check_gemini_safety_and_finish(v: &Value) -> Result<(), String> {
             "MAX_TOKENS" => {
                 return Err("Gemini reached its output limit before finishing.".into());
             }
-            "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
+            "STOP" | "FINISH_REASON_UNSPECIFIED" | "" => {}
+            other => {
                 return Err(format!(
-                    "Gemini stopped the response ({reason}). Your draft is still saved."
+                    "Gemini stopped the response ({}). Your draft is still saved.",
+                    sanitize_provider_detail(other)
                 ));
             }
-            _ => {}
         }
     }
     Ok(())
@@ -5268,7 +5289,7 @@ pub(crate) fn gemini_vision_payload(
             ]
         }],
         "generationConfig": {
-            "maxOutputTokens": GEMINI_ASSISTANT_MAX_TOKENS
+            "maxOutputTokens": THINKING_ASSISTANT_MAX_TOKENS
         }
     })
 }
@@ -5283,7 +5304,7 @@ pub(crate) fn claude_vision_payload(
 ) -> Value {
     let mut payload = json!({
         "model": model,
-        "max_tokens": ASSISTANT_MAX_TOKENS,
+        "max_tokens": THINKING_ASSISTANT_MAX_TOKENS,
         "system": system,
         "messages": [{
             "role": "user",
@@ -5328,10 +5349,10 @@ pub(crate) fn openai_vision_payload(
                 {"type": "input_image", "image_url": format!("data:{mime_type};base64,{img_base64}")}
             ]
         }],
-        "max_output_tokens": ASSISTANT_MAX_TOKENS
+        "max_output_tokens": openai_max_tokens(model, ASSISTANT_MAX_TOKENS, THINKING_ASSISTANT_MAX_TOKENS)
     });
-    if supports_minimal_reasoning(model) {
-        payload["reasoning"] = json!({"effort": "minimal"});
+    if let Some(effort) = openai_reasoning_effort(model) {
+        payload["reasoning"] = json!({"effort": effort});
     }
     if stream {
         payload["stream"] = json!(true);
@@ -5875,7 +5896,7 @@ mod local_tests {
         assert_eq!(parsed_env_d.get("OPENAI_API_KEY").map(String::as_str), Some("sk-proj-abc"));
         assert!(!parsed_env_d.contains_key("OTHER_VAR"));
 
-        // Override map resolves Set & Cleared tombstones without touching process environ.
+        // Override map resolves Set & ProcessStale entries without touching process environ.
         let test_var = "DRAFTR_TEST_OVERRIDE_ENV";
         {
             let mut ov = lock_unpoisoned(user_env_overrides());
@@ -5887,11 +5908,24 @@ mod local_tests {
         );
         {
             let mut ov = lock_unpoisoned(user_env_overrides());
-            ov.insert(test_var.to_owned(), EnvOverride::Cleared);
+            ov.insert(test_var.to_owned(), EnvOverride::ProcessStale);
         }
         assert_eq!(
             resolve_api_key_env_with(test_var, |_| Some("stale-proc".into()), |_| None),
             None
+        );
+
+        // Saving a key refreshes the key cache straight away. The value the app started with is
+        // still in the process environment and must not win over the one just saved.
+        {
+            let mut ov = lock_unpoisoned(user_env_overrides());
+            ov.insert(test_var.to_owned(), EnvOverride::Set("sk-new".to_owned()));
+        }
+        invalidate_user_env_cache();
+        assert_eq!(
+            resolve_api_key_env_with(test_var, |_| Some("sk-old".into()), |_| Some("sk-new".into()))
+                .as_deref(),
+            Some("sk-new")
         );
         lock_unpoisoned(user_env_overrides()).remove(test_var);
 
@@ -6471,7 +6505,7 @@ mod local_tests {
             "expected vocab words in command mode prompt, got: {with_vocab}"
         );
 
-        // claude_request_payload uses tool_choice without contradictory raw-JSON text reinforcement or `{` prefill.
+        // claude_request_payload uses structured outputs without contradictory raw-JSON text reinforcement or `{` prefill.
         let plain = claude_request_payload("claude-haiku-5-5", "Review draft.", "<draft>hi</draft>", false);
         assert_eq!(plain["system"], "Review draft.");
         assert_eq!(plain["messages"].as_array().unwrap().len(), 1);
@@ -6481,12 +6515,9 @@ mod local_tests {
         assert_eq!(
             json_payload["system"].as_str().unwrap(),
             "Review draft.",
-            "must not append contradictory raw-JSON text instruction when tool_choice is set"
+            "must not append contradictory raw-JSON text instruction when a schema is set"
         );
-        assert_eq!(
-            json_payload["tool_choice"],
-            json!({"type": "tool", "name": "submit_assessment"})
-        );
+        assert_eq!(json_payload["output_config"]["format"]["type"], "json_schema");
         let messages = json_payload["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1, "must NOT add assistant '{{' prefill message");
         assert_eq!(messages[0]["role"], "user");
@@ -6661,21 +6692,14 @@ mod local_tests {
 
     #[test]
     fn cloud_text_and_claude_check_finish_and_safety_reasons() {
-        let tool_resp = json!({
-            "stop_reason": "tool_use",
-            "content": [{
-                "type": "tool_use",
-                "id": "toolu_1",
-                "name": "submit_assessment",
-                "input": {
-                    "score": 8,
-                    "criteria": {"clarity": 4, "context": 4, "task": 4, "constraints": 4, "success_criteria": 4, "format": 4},
-                    "gaps": ["Add verification command"],
-                    "improved": "Goal: Fix bug"
-                }
-            }]
+        let schema_resp = json!({
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "text", "text": "{\"score\": 8, \"gaps\": [{\"issue\": \"Add verification command\", \"tier\": \"meaningful\"}]}"}
+            ]
         });
-        let extracted = extract_claude_text(&tool_resp).unwrap();
+        let extracted = extract_claude_text(&schema_resp).unwrap();
         let parsed: Value = serde_json::from_str(&extracted).unwrap();
         assert_eq!(parsed["score"], 8);
 
@@ -7038,6 +7062,87 @@ mod local_tests {
         assert!(check_local_context_budget(&huge_sys, &huge_prompt, ASSESS_MAX_TOKENS).is_ok());
     }
 
+    /// Structured outputs reject number ranges and need every object closed.
+    fn assert_claude_schema_is_accepted(schema: &Value) {
+        match schema {
+            Value::Object(map) => {
+                assert!(!map.contains_key("minimum") && !map.contains_key("maximum"), "{schema}");
+                if map.get("type") == Some(&json!("object")) {
+                    assert_eq!(map.get("additionalProperties"), Some(&json!(false)), "{schema}");
+                }
+                map.values().for_each(assert_claude_schema_is_accepted);
+            }
+            Value::Array(items) => items.iter().for_each(assert_claude_schema_is_accepted),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn openai_reasoning_effort_is_one_each_model_accepts() {
+        for model in ["gpt-5", "gpt-5-mini", "GPT-5-nano", "openai/gpt-5-mini", "gpt-5-mini-2025-08-07"] {
+            assert_eq!(openai_reasoning_effort(model), Some("minimal"), "{model}");
+            let p = openai_request_payload(model, "S", "U", false, false);
+            assert_eq!(p["max_output_tokens"], REWRITE_MAX_TOKENS, "{model}");
+        }
+        // Later models answer `minimal` with HTTP 400, and without a setting they think at medium.
+        for model in ["gpt-5.1", "gpt-5.2", "gpt-5.4-mini", "gpt-5.5", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-10"] {
+            assert_eq!(openai_reasoning_effort(model), Some("low"), "{model}");
+            let assess = openai_request_payload(model, "S", "U", true, false);
+            assert_eq!(assess["reasoning"]["effort"], "low", "{model}");
+            assert_eq!(assess["max_output_tokens"], THINKING_ASSESS_MAX_TOKENS, "{model}");
+            let rewrite = openai_request_payload(model, "S", "U", false, true);
+            assert_eq!(rewrite["max_output_tokens"], THINKING_REWRITE_MAX_TOKENS, "{model}");
+            let vision = openai_vision_payload(model, "S", "U", "image/jpeg", "QUJD", true);
+            assert_eq!(vision["reasoning"]["effort"], "low", "{model}");
+            assert_eq!(vision["max_output_tokens"], THINKING_ASSISTANT_MAX_TOKENS, "{model}");
+        }
+        for model in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o3-mini", "gpt-5-chat-latest", "gpt-5.2-pro", "gpt-", "my-gpt-6"] {
+            assert_eq!(openai_reasoning_effort(model), None, "{model}");
+            let p = openai_request_payload(model, "S", "U", true, false);
+            assert!(p.get("reasoning").is_none(), "{model}");
+            assert_eq!(p["max_output_tokens"], ASSESS_MAX_TOKENS, "{model}");
+        }
+    }
+
+    #[test]
+    fn replies_that_stopped_early_are_not_treated_as_complete() {
+        use std::io::Cursor;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for reason in ["max_tokens", "model_context_window_exceeded", "pause_turn", "a_future_reason"] {
+            let v = json!({"stop_reason": reason, "content": [{"type": "text", "text": "Half a"}]});
+            assert!(extract_claude_text(&v).is_err(), "{reason}");
+            let sse = format!(
+                "data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"Half a\"}}}}\n\n\
+                 data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\"}}}}\n\n\
+                 data: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            assert!(
+                read_claude_sse_stream(&mut BufReader::new(Cursor::new(sse)), deadline, None, None).is_err(),
+                "{reason}"
+            );
+        }
+        for reason in ["end_turn", "stop_sequence"] {
+            let v = json!({"stop_reason": reason, "content": [{"type": "text", "text": "Whole"}]});
+            assert_eq!(extract_claude_text(&v).unwrap(), "Whole", "{reason}");
+        }
+        for reason in ["MAX_TOKENS", "OTHER", "LANGUAGE", "MALFORMED_RESPONSE", "CONTINUATION", "A_FUTURE_REASON"] {
+            let v = json!({"candidates": [{"finishReason": reason, "content": {"parts": [{"text": "Half a"}]}}]});
+            assert!(extract_cloud_response(PromptProvider::Gemini, &v).is_err(), "{reason}");
+            let sse = format!("data: {v}\n\n");
+            assert!(
+                read_gemini_sse_stream(&mut BufReader::new(Cursor::new(sse)), deadline, None, None).is_err(),
+                "{reason}"
+            );
+        }
+        for v in [
+            json!({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "Whole"}]}}]}),
+            json!({"candidates": [{"content": {"parts": [{"text": "Whole"}]}}]}),
+        ] {
+            assert_eq!(extract_cloud_response(PromptProvider::Gemini, &v).unwrap(), "Whole");
+        }
+    }
+
     #[test]
     fn native_json_schema_payloads_for_all_four_providers() {
         let ollama = ollama_chat_payload(
@@ -7088,7 +7193,7 @@ mod local_tests {
 
         let gemini_assess = gemini_request_payload("gemini-3.5-flash-lite", "System", "User", true);
         assert!(gemini_assess["generationConfig"].get("temperature").is_none(), "Gemini 3+ must omit temperature: 0");
-        assert_eq!(gemini_assess["generationConfig"]["maxOutputTokens"], GEMINI_ASSESS_MAX_TOKENS);
+        assert_eq!(gemini_assess["generationConfig"]["maxOutputTokens"], THINKING_ASSESS_MAX_TOKENS);
         assert_eq!(gemini_assess["generationConfig"]["responseMimeType"], "application/json");
         assert!(gemini_assess["generationConfig"]["responseSchema"]["properties"]["criteria"].is_object());
         assert_eq!(
@@ -7100,22 +7205,31 @@ mod local_tests {
         assert!(gemini_assess["generationConfig"].get("thinkingConfig").is_none());
 
         let gemini_rewrite = gemini_request_payload("gemini-3.8-flash", "System", "User", false);
-        assert_eq!(gemini_rewrite["generationConfig"]["maxOutputTokens"], GEMINI_REWRITE_MAX_TOKENS);
+        assert_eq!(gemini_rewrite["generationConfig"]["maxOutputTokens"], THINKING_REWRITE_MAX_TOKENS);
         assert!(gemini_rewrite["generationConfig"].get("thinkingConfig").is_none());
 
         let gemini_25_assess = gemini_request_payload("gemini-2.5-flash", "System", "User", true);
         assert_eq!(gemini_25_assess["generationConfig"]["temperature"], 0);
-        assert_eq!(gemini_25_assess["generationConfig"]["maxOutputTokens"], GEMINI_ASSESS_MAX_TOKENS);
+        assert_eq!(gemini_25_assess["generationConfig"]["maxOutputTokens"], THINKING_ASSESS_MAX_TOKENS);
 
-        let claude_assess = claude_request_payload_with_stream("claude-sonnet-4-5", "System", "User", true, false);
-        assert_eq!(claude_assess["temperature"], 0);
-        assert_eq!(claude_assess["max_tokens"], ASSESS_MAX_TOKENS);
-        assert_eq!(claude_assess["tools"][0]["name"], "submit_assessment");
-        assert!(claude_assess["tools"][0]["input_schema"]["properties"].get("improved").is_none());
-        assert_eq!(claude_assess["tool_choice"], json!({"type": "tool", "name": "submit_assessment"}));
-        let claude_stream = claude_request_payload_with_stream("claude-sonnet-4-5", "System", "User", false, true);
-        assert_eq!(claude_stream["stream"], true);
-        assert_eq!(claude_stream["max_tokens"], REWRITE_MAX_TOKENS);
+        for &(model, _) in crate::storage::CLAUDE_MODEL_PRESETS {
+            let claude_assess = claude_request_payload_with_stream(model, "System", "User", true, false);
+            // Claude 5.5 answers a sampling setting or a forced tool with HTTP 400.
+            for rejected in ["temperature", "top_p", "top_k", "tools", "tool_choice"] {
+                assert!(claude_assess.get(rejected).is_none(), "{model} rejects {rejected}");
+            }
+            // Thinking counts toward the limit, so it needs the same room as Gemini.
+            assert_eq!(claude_assess["max_tokens"], THINKING_ASSESS_MAX_TOKENS);
+            let format = &claude_assess["output_config"]["format"];
+            assert_eq!(format["type"], "json_schema");
+            assert_eq!(format["schema"]["required"], json!(["score", "criteria", "gaps", "violations"]));
+            assert!(format["schema"]["properties"].get("improved").is_none());
+            assert_claude_schema_is_accepted(&format["schema"]);
+            let claude_stream = claude_request_payload_with_stream(model, "System", "User", false, true);
+            assert_eq!(claude_stream["stream"], true);
+            assert_eq!(claude_stream["max_tokens"], THINKING_REWRITE_MAX_TOKENS);
+            assert!(claude_stream.get("output_config").is_none());
+        }
 
         // Prompt contract checks: ASSESS_* omits `improved`, honors `<resolved_annotations>`, and calibrates gaps;
         // ENGINEER_* and REFINE_* enforce `<annotations_to_apply>`, missing-fact placeholders/discovery, and anti-bloat.
@@ -7498,7 +7612,7 @@ mod local_tests {
         assert_eq!(g["systemInstruction"]["parts"][0]["text"], "SYS");
         assert_eq!(g["contents"][0]["parts"][1]["inline_data"]["mime_type"], "image/jpeg");
         assert_eq!(g["contents"][0]["parts"][1]["inline_data"]["data"], "QUJD");
-        assert_eq!(g["generationConfig"]["maxOutputTokens"], GEMINI_ASSISTANT_MAX_TOKENS);
+        assert_eq!(g["generationConfig"]["maxOutputTokens"], THINKING_ASSISTANT_MAX_TOKENS);
 
         let c = claude_vision_payload("claude-haiku-5-5", "SYS", &prompt, "image/jpeg", "QUJD", true);
         assert_eq!(c["model"], "claude-haiku-5-5");
@@ -7507,6 +7621,7 @@ mod local_tests {
         assert_eq!(c["messages"][0]["content"][0]["source"]["media_type"], "image/jpeg");
         assert_eq!(c["messages"][0]["content"][0]["source"]["data"], "QUJD");
         assert_eq!(c["messages"][0]["content"][1]["type"], "text");
+        assert_eq!(c["max_tokens"], THINKING_ASSISTANT_MAX_TOKENS);
 
         let o = openai_vision_payload("gpt-5-mini", "SYS", &prompt, "image/jpeg", "QUJD", true);
         assert_eq!(o["model"], "gpt-5-mini");
