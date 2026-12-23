@@ -4023,7 +4023,7 @@ mod tests {
 
     #[test]
     fn dotted_dir_sibling_paths_preserve_full_version_name() {
-        let target = Path::new(r"C:\Users\test\AppData\Local\Draftr\runtimes\transcribe-0.6.0-cpu-vulkan");
+        let target = &Path::new("runtimes").join("transcribe-0.6.0-cpu-vulkan");
         let pid = std::process::id();
         assert_eq!(
             staging_dir_for(target).file_name().unwrap().to_str().unwrap(),
@@ -4114,6 +4114,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // These models are not offered on a Mac.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn transcribe_gguf_catalog_entries_pin_sha256_and_resolve_active_id() {
         assert_eq!(TRANSCRIBE_CPP_WIN_X64_SHA256.len(), 64);

@@ -947,7 +947,7 @@ mod tests {
         app.snap.outcome = Some("Copied · Press Ctrl+V".into());
         tick(&mut app, &ctx, 1.0);
         assert_eq!(app.helper.lens.mode, Mode::Stuck);
-        assert_eq!(app.helper_words(), ("It's on your clipboard".into(), "Press Ctrl+V to paste it"));
+        assert_eq!(app.helper_words(), ("It's on your clipboard".into(), PASTE_IT));
         assert_eq!(app.last_kept_words(), "", "not somebody else's words");
         // A snippet picked with no app to paste into. Nothing failed, so nothing looks failed.
         app.helper.note = Some((PasteNote::Copied, until));

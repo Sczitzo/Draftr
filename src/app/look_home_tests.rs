@@ -166,12 +166,14 @@ fn every_home_feature_is_still_one_click_away() {
             let only = window.1;
             let at = format!("{look:?} {window:?}");
             let stage = Stage::new(&mut app, look, window);
+            let talk_key = app.hotkey_display_parts().0;
             let mut expect = |name: &str, right: &dyn Fn(&UiAction) -> bool| {
                 let does = stage.click(&mut app, name);
                 assert!(does.iter().any(right), "{at}: {name} did not do its job");
             };
             expect("Start voice test on Home", &|a| matches!(a, UiAction::StartDictation));
-            expect("Right Ctrl", &|a| matches!(a, UiAction::OpenHotkeyPicker));
+            // The talk key is Right Option on a Mac.
+            expect(&talk_key, &|a| matches!(a, UiAction::OpenHotkeyPicker));
             expect("Home options", &|a| matches!(a, UiAction::OpenFeatureOptions { window: FeatureWindow::Home, .. }));
             expect("Microphone", &|a| matches!(a, UiAction::ToggleEnginePopover(FeatureWindow::Home)));
             // Which of the two depends on the AI, and other tests start it for a moment. See the trouble test.

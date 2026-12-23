@@ -34396,7 +34396,7 @@ mod close_policy_tests {
         // Completion clears persisted legacy v0.4.2 transcribe_dir so v0.6.0 takes over cleanly.
         let profile = test_profile("transcribe-v060-completion");
         let mut app = make_test_app_on_page(&profile, super::Page::Settings);
-        app.settings.transcribe_dir = r"C:\Users\test\AppData\Local\Draftr\runtimes\transcribe-0.4.2-cpu-vulkan".into();
+        app.settings.transcribe_dir = std::path::Path::new("Draftr").join("runtimes").join("transcribe-0.4.2-cpu-vulkan").to_string_lossy().into_owned();
         app.apply_model_install_completion(&serde_json::json!({
             "run_id": 99,
             "kind": "speech_runtime",

@@ -718,6 +718,8 @@ mod tests {
         assert_eq!(back.assistant_live_voice, "voice_ext_42");
     }
 
+    // These models are not offered on a Mac.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn selecting_parakeet_clears_managed_transcribe_gguf_path_but_preserves_custom_parakeet() {
         let mut s = Settings::default();
