@@ -7,6 +7,7 @@ use crate::theme::LayoutId;
 use crate::ui::dictate_lab::{LAB_ANNOTATION_DRAFT_ID, LAB_DRAFT_ID, LAB_FLOATING_ANNOTATION_ID, LAB_SAMPLE_PROMPT};
 use crate::ui::{ArchivedDraftItem, FeatureWindow, LabAssessmentView, LabUndoRecord};
 use eframe::egui::text::{CCursor, CCursorRange};
+use eframe::egui::{Key, Modifiers};
 
 const PROMPT: &str = "Update the Settings page so new people can find their hotkey.";
 const HELP: [&str; 2] = ["Say how you'll know it worked", "Say which files may change"];
@@ -263,6 +264,115 @@ fn a_note_can_be_pinned_on_highlighted_words() {
     close_policy_tests::remove_test_profile(&path);
 }
 
+/// Ctrl+Enter on a prompt with nothing left to do, or Ctrl+Shift+Enter on an empty one. Each answers
+/// with a short message and starts nothing.
+fn press_enter(stage: &Stage, app: &mut DraftrApp, draft: &str) -> Option<String> {
+    app.lab_ui.draft = draft.into();
+    app.lab_ui.selected_gaps.clear();
+    app.toast = None;
+    let modifiers = if draft.is_empty() { Modifiers::COMMAND | Modifiers::SHIFT } else { Modifiers::COMMAND };
+    let key = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers };
+    let _ = stage.ctx.run(egui::RawInput { modifiers, events: vec![key], ..Default::default() }, |ctx| app.shortcuts(ctx));
+    app.toast.take().map(|t| t.0)
+}
+
+#[test]
+fn an_older_version_waits_until_the_running_job_is_done() {
+    let (path, mut app) = lab("look-lab-busy-versions");
+    for look in LOOKS {
+        for busy in [false, true] {
+            fill(&mut app);
+            app.lab_ui.busy_label = if busy { "Improving your prompt".into() } else { String::new() };
+            let stage = Stage::at(&mut app, look, WINDOWS[1], Page::Lab);
+            let picks = stage.click(&mut app, "Version 1").iter().any(|a| matches!(a, UiAction::LabSelectRevision(0)));
+            assert_eq!(picks, !busy, "{look:?}: changing version stops a job that may have been paid for");
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn long_words_in_the_library_can_be_read_in_full() {
+    let (path, mut app) = lab("look-lab-read-all");
+    let long = |end: &str| format!("{} {end}", "Say what may change. ".repeat(40));
+    app.runtime.retained = vec![(long("RECOVEREDEND"), "You cancelled this rewrite".into())];
+    app.runtime.sync_retained_ids();
+    app.favorites[0].text = long("SAVEDEND");
+    for look in LOOKS {
+        fill(&mut app);
+        app.lab_ui.archived[0].text = long("OLDEREND");
+        app.lab_ui.show_library = true;
+        let stage = Stage::at(&mut app, look, WINDOWS[1], Page::Lab);
+        for (name, end) in [("Stand-up", "SAVEDEND"), ("Yesterday, 4:10 PM", "OLDEREND"), ("recovered rewrite 1", "RECOVEREDEND")] {
+            assert!(!stage.run(&mut app, vec![]).says(end), "{look:?}");
+            stage.click(&mut app, &format!("Read all of {name}"));
+            let seen = stage.run(&mut app, vec![]);
+            assert!(seen.says(end), "{look:?}: {name}");
+            seen.assert_tidy(&format!("{look:?} {name}"));
+            stage.click(&mut app, &format!("Show less of {name}"));
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn the_page_says_how_the_project_folder_is_doing() {
+    let (path, mut app) = lab("look-lab-folder-state");
+    for look in LOOKS {
+        fill(&mut app);
+        app.lab_ui.project_folder = Some(r"C:\code\website".into());
+        app.lab_ui.project_scanning = true;
+        let stage = Stage::at(&mut app, look, WINDOWS[1], Page::Lab);
+        assert!(stage.run(&mut app, vec![]).says("Reading the folder"), "{look:?}");
+        (app.lab_ui.project_scanning, app.lab_ui.project_error) = (false, Some("That folder could not be opened.".into()));
+        assert!(stage.run(&mut app, vec![]).says("That folder could not be opened."), "{look:?}");
+        (app.lab_ui.project_error, app.lab_ui.project_preview) = (None, Some(preview()));
+        assert!(stage.run(&mut app, vec![]).says("website, 12 files"), "{look:?}");
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn an_open_note_stays_in_sight_over_the_library() {
+    let (path, mut app) = lab("look-lab-note-library");
+    app.lab_ui.draft_selection = Some((11, 24, "Settings page".into()));
+    let stage = Stage::at(&mut app, Look::CommandDeck, WINDOWS[1], Page::Lab);
+    stage.click(&mut app, "Note on highlighted words");
+    app.lab_ui.floating_annotation.as_mut().unwrap().note = "Say which part".into();
+    app.lab_ui.show_library = true;
+    stage.run(&mut app, vec![]);
+    let seen = stage.run(&mut app, vec![]);
+    assert!(seen.named.iter().any(|(n, _)| n == "Pin note"), "words said now go into it");
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn a_message_takes_the_same_room_in_the_page_and_in_the_bar() {
+    let (path, mut app) = lab("look-lab-bar-width");
+    for words in 8..34 {
+        let rows = [0, 9].map(|gaps| {
+            fill(&mut app);
+            app.lab_ui.error = Some(format!("Error {}", vec!["word"; words].join(" ")));
+            app.lab_ui.assessment.as_mut().unwrap().gaps = (0..gaps).map(|i| format!("Suggestion number {i}")).collect();
+            let mut stage = Stage::at(&mut app, Look::Line, WINDOWS[2], Page::Lab);
+            // Room to spare, then far too little, so the message is drawn in each place.
+            stage.size.y = if gaps == 0 { 1700.0 } else { 560.0 };
+            for _ in 0..4 {
+                stage.run(&mut app, vec![]);
+            }
+            let seen = stage.run(&mut app, vec![]);
+            seen.texts.iter().filter(|(t, _)| t.starts_with("Error word") || t.starts_with("word")).count()
+        });
+        assert!(rows[0] > 0 && rows[0] == rows[1], "{words} words take {rows:?} lines, so the bar would come and go");
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
 #[test]
 fn nothing_reaches_a_prompt_you_cannot_see() {
     let (path, mut app) = lab("look-lab-hidden");
@@ -274,7 +384,14 @@ fn nothing_reaches_a_prompt_you_cannot_see() {
         stage.run(&mut app, vec![]);
         assert!(!app.is_lab_draft_dictation_target());
         assert!(app.lab_draft_hidden(), "so Ctrl+Enter and paste wait too");
+        for draft in [PROMPT, ""] {
+            assert_eq!(press_enter(&stage, &mut app, draft), None);
+        }
     }
+    // The same keys on the prompt itself, so silence above means the keys were stopped.
+    fill(&mut app);
+    assert!(press_enter(&stage, &mut app, PROMPT).is_some_and(|said| said.contains("add a note")));
+    assert!(press_enter(&stage, &mut app, "").is_some_and(|said| said.contains("empty")));
     // Classic keeps the prompt on screen next to its library.
     fill(&mut app);
     app.lab_ui.show_library = true;
@@ -350,13 +467,16 @@ fn improve_stays_on_screen_however_long_the_list_is() {
     let (path, mut app) = lab("look-lab-fold");
     for look in LOOKS {
         for (window, dock) in [(WINDOWS[5], 56.0), (WINDOWS[1], 0.0), (WINDOWS[2], 0.0)] {
-            for (gaps, draft) in [(0, PROMPT.to_owned()), (9, PROMPT.to_owned()), (9, [PROMPT; 60].join("\n\n"))] {
-                let at = format!("{look:?} {window:?} with {gaps} suggestions");
+            let long = [PROMPT; 60].join("\n\n");
+            let warnings = |n| vec!["Your notes could not be saved. Check that the disk is not full.".to_owned(); n];
+            for (gaps, draft, warnings) in (0..4).map(|n| (n, PROMPT.to_owned(), warnings(n))).chain([(9, PROMPT.to_owned(), vec![]), (9, long, warnings(1))]) {
+                let at = format!("{look:?} {window:?} with {gaps} suggestions and {} warnings", warnings.len());
                 fill(&mut app);
                 app.lab_ui.draft = draft;
                 app.lab_ui.assessment.as_mut().unwrap().gaps = (0..gaps).map(|i| format!("Suggestion number {i}")).collect();
                 let mut stage = Stage::at(&mut app, look, window, Page::Lab);
                 stage.size.y = window.3;
+                app.storage_warnings = warnings.clone();
                 for _ in 0..4 {
                     stage.run(&mut app, vec![]);
                 }

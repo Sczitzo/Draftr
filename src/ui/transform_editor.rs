@@ -654,6 +654,7 @@ impl TransformEditor {
 
     pub fn cancel_pending(&mut self) {
         self.pending = None;
+        self.asked = None;
         self.status = "Edit canceled.".into();
     }
 

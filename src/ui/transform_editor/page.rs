@@ -61,7 +61,7 @@ impl TransformEditor {
         ui.add_space(14.0);
 
         let canvas = ui.clip_rect();
-        let most = look::pad_room(canvas.height());
+        let most = look::pad_room(ui, canvas.height());
         let style = BoxStyle::large(most, format!("Type here, or hold {} and talk.", view.hotkey_display));
         look::pad(ui, p, Id::new(EDITOR), most, |ui| self.draft_box(ui, p, view, &mut state.input_text, style, canvas, actions));
         self.under_the_box(ui, p, state, actions);
@@ -162,7 +162,7 @@ impl TransformEditor {
         };
         look::beside(ui, keys, 150.0, words, |ui| {
             if empty {
-                if look::button(ui, p, "Try a sample", Kind::Plain, true, "").clicked() {
+                if look::button(ui, p, "Try a sample", Kind::Plain, self.pending.is_none(), "").clicked() {
                     crate::ui::clear_transforms_text_edit_state(&ctx);
                     self.replace_draft();
                     self.sample_loaded = true;

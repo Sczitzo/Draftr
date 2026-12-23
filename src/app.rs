@@ -15857,7 +15857,9 @@ impl DraftrApp {
                         ],
                         Stroke::new(1.0_f32, p.line_soft()),
                     );
-                    let inner_avail = ui.available_width().max(220.0);
+                    // As wide as the page, so a message takes the same number of lines in both.
+                    let gutter = if new_lab_bar { 14.0 } else { 0.0 };
+                    let inner_avail = (ui.available_width() - gutter).max(220.0);
                     let w = inner_avail.min(max_w);
                     let pad = ((inner_avail - w) * 0.5).max(0.0);
                     ui.horizontal(|ui| {

@@ -240,6 +240,31 @@ fn an_instruction_can_be_said_and_never_blocks_your_draft() {
 }
 
 #[test]
+fn cancel_keeps_your_instruction_and_sample_waits_for_the_running_change() {
+    let (path, mut app) = writing("look-write-cancel");
+    for look in LOOKS {
+        app.transforms_ui.input_text = DRAFT.into();
+        app.transforms_ui.editor.replace_draft();
+        app.transforms_ui.editor.instruction_text = "make it warmer".into();
+        let stage = Stage::at(&mut app, look, WINDOWS[1], Page::Transforms);
+        let does = stage.click(&mut app, "Change it");
+        app.transforms_ui.editor.start(target(&does).unwrap().0.clone(), 6, "Your instruction");
+        app.transforms_ui.editor.cancel_pending();
+        let does = stage.click(&mut app, "Polish & Clarify");
+        let recipe = target(&does).unwrap().0.clone();
+        finish(&stage, &mut app, recipe.clone(), "Shall we move the launch to Thursday?");
+        assert_eq!(app.transforms_ui.editor.instruction_text, "make it warmer", "{look:?}: it was never carried out");
+
+        app.transforms_ui.editor.start(recipe, 8, "Polish");
+        app.transforms_ui.input_text.clear();
+        stage.click(&mut app, "Try a sample");
+        assert!(app.transforms_ui.input_text.is_empty(), "{look:?}: the running change still has its Cancel");
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
 fn rewrite_text_never_runs_into_other_text_or_off_the_window() {
     let (path, mut app) = writing("look-write-overlap");
     let long = app.transforms.add_custom("Weekly summary for the whole leadership team and everyone who asked", "", "Summarize it.").unwrap().id.clone();
@@ -292,6 +317,7 @@ fn bottom(seen: &Seen, name: &str) -> f32 {
 fn the_buttons_stay_on_screen_under_a_long_draft() {
     let (path, mut app) = writing("look-write-fold");
     app.transforms_ui.input_text = [DRAFT; 40].join("\n\n");
+    app.storage_warnings = vec!["Your notes could not be saved. Check that the disk is not full.".into()];
     for look in LOOKS {
         for (window, dock) in [(WINDOWS[5], 56.0), (WINDOWS[1], 0.0)] {
             let mut stage = Stage::at(&mut app, look, window, Page::Transforms);

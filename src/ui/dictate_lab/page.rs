@@ -61,6 +61,7 @@ pub fn render_page(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabU
         state.show_recovery = false;
     }
     ui.spacing_mut().item_spacing.y = 0.0;
+    let pinned = fold(ui.ctx()).pinned && !state.panel_open();
     if state.show_project_popover {
         project(ui, p, view, state, actions);
     } else if state.panel_open() {
@@ -68,11 +69,21 @@ pub fn render_page(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabU
     } else {
         prompt(ui, p, view, state, actions);
     }
+
+    let notes = state.custom_annotations.len();
+    let busy = !state.busy_label.is_empty();
+    // After the page, so pressing Improve still sees a note you were typing. Over a panel too,
+    // because what you say goes into it for as long as it is open.
+    render_floating_annotation_box(ui, p, view, state, busy, pinned);
+    if state.custom_annotations.len() != notes {
+        actions.push(UiAction::LabPreviewInputsChanged);
+    }
 }
 
 fn prompt(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState, actions: &mut Vec<UiAction>) {
     let ctx = ui.ctx().clone();
-    let start = ui.cursor().top();
+    // Not the cursor: a warning above the page takes room on the screen as well.
+    let start = ui.min_rect().top();
     let bar = fold(&ctx);
     let room = ui.clip_rect().height() + bar.bar;
     let busy = !state.busy_label.is_empty();
@@ -87,10 +98,10 @@ fn prompt(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState, a
     title(ui, p, view, state, busy, actions);
     ui.add_space(12.0);
     look::write_tabs(ui, p, view, Page::Lab, actions);
-    versions(ui, p, state, actions);
+    ui.add_enabled_ui(!busy, |ui| versions(ui, p, state, actions));
     ui.add_space(14.0);
 
-    let most = look::pad_room(room);
+    let most = look::pad_room(ui, room);
     let compare = if state.show_diff { state.prev_draft.clone() } else { None };
     if let Some(before) = compare {
         let shown = before_and_after(ui, p, &before, &state.draft, most);
@@ -127,13 +138,6 @@ fn prompt(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState, a
 
     ui.add_space(20.0);
     around_it(ui, p, view, state, busy, actions);
-
-    let notes = state.custom_annotations.len();
-    // Last, so pressing Improve still sees a note you were typing.
-    render_floating_annotation_box(ui, p, view, state, busy, bar.pinned);
-    if state.custom_annotations.len() != notes {
-        actions.push(UiAction::LabPreviewInputsChanged);
-    }
 }
 
 fn title(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState, busy: bool, actions: &mut Vec<UiAction>) {
@@ -542,7 +546,8 @@ fn around_it(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState
     let mut opened = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(GAP, 6.0);
-        let name = state.project_folder.as_deref().map_or("Add project folder".to_owned(), |f| format!("Project: {}", folder_display_name(f)));
+        let count = state.project_preview.as_ref().map_or(String::new(), |pr| format!(", {} files", pr.files_count));
+        let name = state.project_folder.as_deref().map_or("Add project folder".to_owned(), |f| format!("Project: {}{count}", folder_display_name(f)));
         let folder = look::button(ui, p, &name, Kind::Plain, true, "Lets the prompt mention your real files. You see what is shared first.");
         view.tour_registry.track("lab.project", &folder);
         if folder.clicked() {
@@ -558,6 +563,13 @@ fn around_it(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState
         }
         render_lab_toolbox_badges(ui, p, state, actions);
     });
+    if state.project_scanning {
+        ui.add_space(8.0);
+        reading_folder(ui, p);
+    } else if let Some(err) = &state.project_error {
+        ui.add_space(8.0);
+        render_inline_error(ui, p, err);
+    }
     if state.show_models_popover {
         ui.add_space(8.0);
         let card = ui.scope(|ui| render_models_popover(ui, p, view, state, busy, actions)).response;
@@ -578,6 +590,14 @@ fn around_it(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState
     }
 }
 
+fn reading_folder(ui: &mut Ui, p: &Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.add(egui::Spinner::new().size(18.0).color(p.accent));
+        look::note(ui, p, "Reading the folder");
+    });
+}
+
 fn undo(ui: &mut Ui, p: &Palette, state: &LabUiState, actions: &mut Vec<UiAction>) {
     if let Some(record) = &state.last_undo {
         match look::undo_bar(ui, p, &lab_undo_message(record)) {
@@ -596,6 +616,25 @@ fn panel_title(ui: &mut Ui, p: &Palette, view: &UiView<'_>, title: &str) -> bool
         view.tour_registry.track(stop, &head[0]);
     }
     head[0].clicked()
+}
+
+/// The rest of words that an item only shows the start of.
+fn read_all(ui: &mut Ui, p: &Palette, name: &str, text: &str, shown: usize) {
+    if text.split_whitespace().map(|w| w.chars().count() + 1).sum::<usize>() <= shown + 1 {
+        return;
+    }
+    let id = Id::new(("look-lab-read-all", name));
+    let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    let label = if open { "Show less" } else { "Read all" };
+    if look::named_button(ui, p, label, &format!("{label} of {name}"), Kind::Plain, true, "").clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    if open {
+        ui.add_space(GAP);
+        look::reading(ui, p, name, text, 15.0, 260.0);
+    }
+    ui.add_space(11.0);
 }
 
 fn library(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState, actions: &mut Vec<UiAction>) {
@@ -643,6 +682,7 @@ fn library(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState, 
                 actions.push(UiAction::LabDeleteFavorite(i));
             }
         });
+        read_all(ui, p, &saved.name, &saved.text, 140);
     }
 
     look::part(ui, p, "Older drafts");
@@ -662,6 +702,7 @@ fn library(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState, 
                 actions.push(UiAction::LabDeleteArchived(old.id.clone()));
             }
         });
+        read_all(ui, p, &old.label, &old.text, 140);
     }
     if !urgent {
         recovered(ui, p, view, state, &mut close, actions);
@@ -694,6 +735,7 @@ fn recovered(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &LabUiState, cl
                 actions.push(UiAction::DismissRetained(i));
             }
         });
+        read_all(ui, p, &format!("recovered rewrite {n}"), text, 400);
     }
 }
 
@@ -718,11 +760,7 @@ fn project(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut LabUiState, 
             }
         });
         if state.project_scanning {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                ui.add(egui::Spinner::new().size(18.0).color(p.accent));
-                look::note(ui, p, "Reading the folder");
-            });
+            reading_folder(ui, p);
         } else if let Some(preview) = &state.project_preview {
             shared(ui, p, preview, state.show_project_context_preview, actions);
         }

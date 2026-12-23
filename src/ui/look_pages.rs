@@ -192,7 +192,7 @@ pub(crate) fn head(ui: &mut Ui, p: &Palette, title: &str, plain: &str, buttons: 
 pub(crate) fn choice(ui: &mut Ui, p: &Palette, label: &str, on: bool, tip: &str) -> Response {
     let (fill, ink) = if on { (p.fg, p.bg) } else { (p.surface, p.fg) };
     let resp = draw_button(ui, p, label, fill, ink, true).on_hover_text(tip);
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, on, label));
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), on, label));
     resp
 }
 
@@ -222,9 +222,11 @@ pub(crate) fn pad(ui: &mut Ui, p: &Palette, id: Id, most: f32, edit: impl FnOnce
     rect
 }
 
-/// The most room the large text box may take in a page this high.
-pub(crate) fn pad_room(page: f32) -> f32 {
-    (page - 304.0).clamp(150.0, 440.0)
+/// The most room the large text box may take in a page this high: what is left under everything
+/// above it, less the rows that follow.
+pub(crate) fn pad_room(ui: &Ui, page: f32) -> f32 {
+    let above = ui.cursor().top() - ui.min_rect().top();
+    (page - above - 196.0).clamp(150.0, 440.0)
 }
 
 /// A one-line box to type in. `name` is what a screen reader says.
