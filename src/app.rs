@@ -5618,11 +5618,8 @@ impl DraftrApp {
                     }
                 }
                 UiAction::DismissAssistantReply => {
-                    let shown = self.assistant_reply.take();
-                    // Dismissing an old answer must not stop a question asked since then.
-                    if shown.is_none_or(|r| r.turn == self.core.assistant_turn()) {
-                        self.core.cancel_assistant_stream();
-                    }
+                    self.stop_shown_answer();
+                    self.assistant_reply = None;
                     if self.snap.outcome.as_deref() == Some("Screen Assistant") {
                         self.core.shared.lock().unwrap().outcome = None;
                     }
@@ -17970,6 +17967,16 @@ impl DraftrApp {
         self.settings_ui.filter.clear();
     }
 
+    /// Stops the answer on show and its voice, but never a question asked since then.
+    fn stop_shown_answer(&self) {
+        let shown = self.assistant_reply.as_ref().map(|r| r.turn);
+        if shown.is_none_or(|turn| turn == self.core.assistant_turn()) {
+            self.core.cancel_assistant_stream();
+        } else if !self.core.assistant_active() {
+            self.core.tts.stop();
+        }
+    }
+
     fn handle_lantern_action(
         &mut self,
         action: lantern::Action,
@@ -18035,7 +18042,7 @@ impl DraftrApp {
                 self.core.stop_tts();
             }
             lantern::Action::Dismiss => {
-                self.core.cancel_assistant_stream();
+                self.stop_shown_answer();
                 self.core.shared.lock().unwrap().outcome = None;
             }
         }
@@ -23675,6 +23682,34 @@ mod close_policy_tests {
         app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply(asking, "New", false)));
         app.drain_events();
         assert_eq!(shown_answer(&app), Some("New"));
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn ask_screen_dismiss_stops_the_voice_of_an_answer_closed_on_the_lantern() {
+        let path = test_profile("ask-dismiss-voice");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.assistant_reply = Some(ask_screen_reply(app.core.assistant_turn(), "Answer", false));
+        app.handle_lantern_action(crate::lantern::Action::Dismiss, 1, Some("Answer".into()));
+        assert_eq!(shown_answer(&app), Some("Answer"), "the answer stays in the app");
+        // The user presses Speak on the card that's still there, then Dismiss.
+        app.core.tts.speaking_flag().store(true, std::sync::atomic::Ordering::Release);
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DismissAssistantReply]);
+        assert_eq!(shown_answer(&app), None);
+        assert!(!app.core.tts.speaking_flag().load(std::sync::atomic::Ordering::Acquire), "the voice kept reading");
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn ask_screen_closing_an_old_answer_on_the_lantern_keeps_the_new_question() {
+        let path = test_profile("ask-lantern-old");
+        let mut app = make_test_app(&path);
+        app.assistant_reply = Some(ask_screen_reply(app.core.assistant_turn(), "Old", false));
+        app.core.cancel_assistant_stream(); // Every new question does this first.
+        let asking = app.core.assistant_turn();
+        app.handle_lantern_action(crate::lantern::Action::Dismiss, 1, Some("Old".into()));
+        assert_eq!(app.core.assistant_turn(), asking, "the new question was thrown away");
         remove_test_profile(&path);
     }
 

@@ -829,11 +829,15 @@ impl LiveManager {
     }
 
     pub fn stop_playback(&self) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // A question still being asked has no voice yet. Stopping it here would send it on
+        // release and then throw the answer away.
+        if self.active_turn.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return;
+        }
         self.active_gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(st) = self.state.lock() {
-            if let Some(flag) = &st.current_stop {
-                flag.store(true, Ordering::Release);
-            }
+        if let Some(flag) = &st.current_stop {
+            flag.store(true, Ordering::Release);
         }
         self.speaking.store(false, Ordering::Release);
     }
@@ -2425,6 +2429,28 @@ pub(crate) mod tests {
         let sent = received.iter().filter(|k| **k == "audio").count();
         assert!(sent < total_chunks, "all {total_chunks} pieces were sent after the cancel");
         assert!(!received.contains(&"end"));
+    }
+
+    #[test]
+    fn silencing_voices_while_asking_keeps_the_answer() {
+        let (url, _, server) = recording_server(|kind, ws| {
+            if kind == "end" {
+                let reply = r#"{"serverContent":{"outputTranscription":{"text":"Yes."},"turnComplete":true}}"#;
+                ws.send(Message::Text(reply.into())).unwrap();
+            }
+            kind != "end"
+        });
+        let mgr = LiveManager::with_url(url, true);
+        mgr.start_turn(live_turn()).unwrap();
+        // Opening Settings silences every voice, even while the user is still asking.
+        mgr.stop_playback();
+        let res = mgr.finish_turn(&tone(1.0), false);
+        assert!(
+            matches!(&res, LiveTurnResult::Ok { answer, incomplete: false, .. } if answer == "Yes."),
+            "sent, then thrown away: {res:?}"
+        );
+        mgr.shutdown();
+        let _ = server.join();
     }
 
     #[test]

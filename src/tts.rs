@@ -1806,6 +1806,11 @@ impl TtsSpeaker {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn speaking_flag(&self) -> &AtomicBool {
+        &self.speaking
+    }
+
     pub fn is_speaking(&self) -> bool {
         self.enabled && self.speaking.load(Ordering::Acquire)
     }

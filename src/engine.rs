@@ -2741,6 +2741,18 @@ fn preclean_worker(
 /// Live preview: incrementally recognise speech while recording, committing finalized pieces at
 /// quiet pauses so `Finish` only has to transcribe the short remaining tail (or 0 ms if trailing
 /// audio is silent) and can reuse background pre-cleaned chunks.
+const LIVE_SEND_NOTE: &str = "Sends when you finish";
+
+fn preview_note(current: &str, failed: bool) -> String {
+    if current == LIVE_SEND_NOTE {
+        current.into()
+    } else if failed {
+        "Preview paused".into()
+    } else {
+        String::new()
+    }
+}
+
 fn live_preview(
     core: Arc<Core>,
     tap: audio::LiveTap,
@@ -3004,7 +3016,7 @@ fn live_preview(
             .map(|editor| (editor, text.clone()));
         if show_indicator {
             sh.live_text = text;
-            sh.live_note = if failed { "Preview paused".into() } else { String::new() };
+            sh.live_note = preview_note(&sh.live_note, failed);
         }
         drop(sh);
         if show_indicator {
@@ -3231,6 +3243,7 @@ struct ActiveAssistant {
 
 pub(crate) fn join_notes(first: Option<String>, second: Option<String>) -> Option<String> {
     match (first, second) {
+        (Some(a), Some(b)) if a.contains(&b) => Some(a),
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
         (a, b) => a.or(b),
     }
@@ -5491,7 +5504,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                             sh.live_text.clear();
                             sh.recording_mode = RecordingMode::Assistant;
                             sh.live_note = if live_active {
-                                "Sends when you finish".into()
+                                LIVE_SEND_NOTE.into()
                             } else {
                                 "Screen Assistant".into()
                             };
@@ -19904,6 +19917,16 @@ mod tests {
         assert!(both.starts_with(&note) && both.ends_with("Spoke with Windows voice."), "{both}");
         assert_eq!(join_notes(None, Some("b".into())).as_deref(), Some("b"));
         assert_eq!(join_notes(Some("a".into()), None).as_deref(), Some("a"));
+        // Pressing Speak again must not add the same voice note again.
+        assert_eq!(join_notes(Some(both.clone()), Some("Spoke with Windows voice.".into())), Some(both));
+    }
+
+    #[test]
+    fn ask_screen_not_sent_yet_note_stays_for_the_whole_question() {
+        assert_eq!(preview_note(LIVE_SEND_NOTE, false), LIVE_SEND_NOTE);
+        assert_eq!(preview_note(LIVE_SEND_NOTE, true), LIVE_SEND_NOTE);
+        assert_eq!(preview_note("Screen Assistant", false), "");
+        assert_eq!(preview_note("", true), "Preview paused");
     }
 
     #[test]

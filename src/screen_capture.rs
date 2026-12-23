@@ -281,7 +281,7 @@ mod imp {
         is_mostly_black_rgb, resolve_capture_plan, CaptureRect, CapturedScreen,
     };
     use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
@@ -293,7 +293,7 @@ mod imp {
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetAncestor, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow,
+        FindWindowExW, GetAncestor, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow,
         GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
         IsWindowVisible, GA_ROOT, GWL_STYLE, GW_OWNER, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, WS_CAPTION,
     };
@@ -447,29 +447,32 @@ mod imp {
         }
     }
 
-    fn window_rects(hwnd: HWND) -> Option<(CaptureRect, CaptureRect)> {
-        let mut win_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        let win_ok = unsafe { GetWindowRect(hwnd, &mut win_rect) } != 0
-            && win_rect.right.saturating_sub(win_rect.left) >= 32
-            && win_rect.bottom.saturating_sub(win_rect.top) >= 32;
-        let mut ext_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    fn outer_rect(hwnd: HWND) -> Option<RECT> {
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        (unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
+    }
+
+    fn frame_rect(hwnd: HWND) -> Option<RECT> {
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let hr = unsafe {
             DwmGetWindowAttribute(
                 hwnd,
                 DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                (&mut ext_rect as *mut RECT) as *mut c_void,
+                (&mut rect as *mut RECT) as *mut c_void,
                 std::mem::size_of::<RECT>() as u32,
             )
         };
-        let ext_ok = hr == 0
-            && ext_rect.right.saturating_sub(ext_rect.left) >= 32
-            && ext_rect.bottom.saturating_sub(ext_rect.top) >= 32;
-        match (ext_ok, win_ok) {
-            (true, true) => Some((to_capture_rect(ext_rect), to_capture_rect(win_rect))),
-            (true, false) => Some((to_capture_rect(ext_rect), to_capture_rect(ext_rect))),
-            (false, true) => Some((to_capture_rect(win_rect), to_capture_rect(win_rect))),
-            (false, false) => None,
-        }
+        (hr == 0).then_some(rect)
+    }
+
+    fn is_at_least(rect: &RECT, size: i32) -> bool {
+        rect.right.saturating_sub(rect.left) >= size && rect.bottom.saturating_sub(rect.top) >= size
+    }
+
+    fn window_rects(hwnd: HWND) -> Option<(CaptureRect, CaptureRect)> {
+        let frame = frame_rect(hwnd).filter(|r| is_at_least(r, 32)).map(to_capture_rect);
+        let outer = outer_rect(hwnd).filter(|r| is_at_least(r, 32)).map(to_capture_rect);
+        Some((frame.or(outer)?, outer.or(frame)?))
     }
 
     fn monitor_rect(hwnd: HWND) -> CaptureRect {
@@ -496,15 +499,26 @@ mod imp {
 
     /// Bounds of every other window that is drawn above `target`, or `None` once `target` is gone.
     /// Leaves out `own_pid` (Draftr's floating bar) and the target's own menus and dialogs.
-    pub(super) fn windows_above(target: HWND, own_pid: u32) -> Option<Vec<CaptureRect>> {
-        struct Search {
-            target: HWND,
-            target_pid: u32,
-            own_pid: u32,
-            above: Vec<CaptureRect>,
-            reached_target: bool,
-        }
+    /// `EnumWindows` leaves out Windows' own pop-ups, such as notifications, Start and Search.
+    pub(super) fn windows_front_to_back() -> Vec<HWND> {
+        let next = |after: HWND| {
+            let found =
+                unsafe { FindWindowExW(std::ptr::null_mut(), after, std::ptr::null(), std::ptr::null()) };
+            Some(found).filter(|hwnd| !hwnd.is_null())
+        };
+        std::iter::successors(next(std::ptr::null_mut()), |&hwnd| next(hwnd)).take(10_000).collect()
+    }
 
+    /// Unlike `window_rects`, keeps thin windows such as caption bars.
+    pub(super) fn shown_bounds(hwnd: HWND) -> Option<CaptureRect> {
+        let has_size = |r: &RECT| is_at_least(r, 1);
+        frame_rect(hwnd)
+            .filter(has_size)
+            .or_else(|| outer_rect(hwnd).filter(has_size))
+            .map(to_capture_rect)
+    }
+
+    pub(super) fn windows_above(target: HWND, own_pid: u32) -> Option<Vec<CaptureRect>> {
         fn window_pid(hwnd: HWND) -> u32 {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -543,41 +557,20 @@ mod imp {
             !(layered && flags & LWA_ALPHA != 0 && alpha == 0)
         }
 
-        // Windows lists top-level windows from front to back, so stop at the target.
-        unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-            let search = unsafe { &mut *(data as *mut Search) };
-            if hwnd == search.target {
-                search.reached_target = true;
-                return 0;
-            }
-            if !is_drawn(hwnd) {
-                return 1;
-            }
+        let root = unsafe { GetAncestor(target, GA_ROOT) };
+        let target = if root.is_null() { target } else { root };
+        let target_pid = window_pid(target);
+        // The list is cut short if a window closes while it's being read, so try again.
+        let windows =
+            (0..3).map(|_| windows_front_to_back()).find(|windows| windows.contains(&target))?;
+        let above = windows.into_iter().take_while(|&hwnd| hwnd != target).filter(|&hwnd| {
             let pid = window_pid(hwnd);
             let has_title_bar =
                 unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION == WS_CAPTION;
-            let part_of_target = is_owned_by(hwnd, search.target)
-                || (pid == search.target_pid && !has_title_bar);
-            if pid != search.own_pid && !part_of_target {
-                if let Some((bounds, _)) = window_rects(hwnd) {
-                    search.above.push(bounds);
-                }
-            }
-            1
-        }
-
-        let root = unsafe { GetAncestor(target, GA_ROOT) };
-        let target = if root.is_null() { target } else { root };
-        let mut search = Search {
-            target,
-            target_pid: window_pid(target),
-            own_pid,
-            above: Vec::new(),
-            reached_target: false,
-        };
-        // Stopping early makes this report failure, so go by whether the target was reached.
-        unsafe { EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM) };
-        search.reached_target.then_some(search.above)
+            let part_of_target = is_owned_by(hwnd, target) || (pid == target_pid && !has_title_bar);
+            is_drawn(hwnd) && pid != own_pid && !part_of_target
+        });
+        Some(above.filter_map(shown_bounds).collect())
     }
 
     /// The backup copy reads the screen, not the window, so anything on top would be in the picture.
@@ -807,6 +800,47 @@ mod tests {
         drop(_dialog);
         drop(target);
         assert!(imp::windows_above(gone, 0).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_list_includes_windows_own_popups_and_thin_strips() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, FindWindowW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        // Notifications, Start and Search use this window type. A PC without them has nothing to check.
+        let class: Vec<u16> = "Windows.UI.Core.CoreWindow\0".encode_utf16().collect();
+        let popup = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        if !popup.is_null() {
+            assert!(imp::windows_front_to_back().contains(&popup), "a notification would be missed");
+        }
+
+        // Never shown, so nothing appears on screen.
+        let class: Vec<u16> = "Static\0".encode_utf16().collect();
+        let none = std::ptr::null_mut();
+        let strip = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_POPUP,
+                -20_000,
+                -20_000,
+                800,
+                24,
+                none,
+                none,
+                none,
+                std::ptr::null(),
+            )
+        };
+        assert!(!strip.is_null());
+        let bounds = imp::shown_bounds(strip);
+        unsafe { DestroyWindow(strip) };
+        // Windows may report screen pixels here, so compare the shape instead of the exact size.
+        let (width, height) = bounds.and_then(CaptureRect::dimensions).expect("a caption bar was ignored");
+        assert!(width >= 800 && width / height == 800 / 24, "{width}x{height}");
     }
 
     #[test]
