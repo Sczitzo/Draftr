@@ -175,7 +175,7 @@ fn miniature(painter: &Painter, r: Rect, settings: &Settings, look: Look) {
             painter.add(egui::epaint::PathShape::convex_polygon(
                 look::cut(sheet, 7.0, 7.0),
                 p.surface,
-                egui::epaint::PathStroke::new(1.0, p.line),
+                egui::epaint::PathStroke::new(1.0_f32, p.line),
             ));
         }
         _ => {
@@ -212,7 +212,7 @@ mod tests {
         crate::app::install_fonts(&ctx);
         let mut actions = Vec::new();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760.0, 600.0));
-        let mut run = |events: Vec<egui::Event>, actions: &mut Vec<UiAction>| {
+        let run = |events: Vec<egui::Event>, actions: &mut Vec<UiAction>| {
             ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     render(ui, &look::active_palette(settings, Room::Talk), settings, actions);

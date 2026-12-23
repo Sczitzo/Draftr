@@ -381,7 +381,7 @@ pub fn paint_frame(painter: &egui::Painter, full: Rect, look: Look, night: bool,
                 painter.add(PathShape::convex_polygon(vec![q(-1.0, -1.0), q(C, -1.0), q(-1.0, C)], wall, PathStroke::NONE));
                 painter.add(PathShape::convex_polygon(vec![q(C, 0.0), q(C + 9.0, 0.0), q(0.0, C + 9.0), q(0.0, C)], edge, PathStroke::NONE));
             }
-            painter.add(PathShape::closed_line(cut(r, C, C), PathStroke::new(1.3, edge)));
+            painter.add(PathShape::closed_line(cut(r, C, C), PathStroke::new(1.3_f32, edge)));
         }
         Look::Line => {
             const R: f32 = 20.0;

@@ -917,6 +917,67 @@ mod tests {
     }
 
     #[test]
+    fn the_keyboard_alone_reaches_everything_in_the_menu() {
+        let path = close_policy_tests::test_profile("look-keyboard");
+        let mut app = close_policy_tests::make_test_app(&path);
+        app.settings.layout = crate::theme::LayoutId::Sidebar;
+        for (look, folded) in [(Look::CommandDeck, false), (Look::CommandDeck, true), (Look::Line, false), (Look::Line, true)] {
+            app.settings.look = look;
+            app.settings.sidebar_collapsed = folded;
+            app.page = Page::Tasks;
+            app.sync_look_room();
+            let ctx = egui::Context::default();
+            crate::app::install_fonts(&ctx);
+            let mut press = |app: &mut DraftrApp, key: Option<egui::Key>| {
+                let mut actions = Vec::new();
+                let modifiers = egui::Modifiers::NONE;
+                let events = key.map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1180.0, 800.0)));
+                let out = ctx.run(egui::RawInput { screen_rect, events: events.into_iter().collect(), ..Default::default() }, |ctx| {
+                    let p = app.palette();
+                    app.render_look_shell(ctx, &p, &mut actions);
+                });
+                let focus = out.platform_output.events.into_iter().find_map(|e| match e {
+                    egui::output::OutputEvent::FocusGained(info) => info.label,
+                    _ => None,
+                });
+                (focus, actions)
+            };
+            press(&mut app, None);
+            let (mut stops, mut opened) = (Vec::new(), Vec::new());
+            for _ in 0..40 {
+                let now = press(&mut app, Some(egui::Key::Tab)).0;
+                let Some(name) = press(&mut app, None).0.or(now) else { continue };
+                if stops.contains(&name) {
+                    break;
+                }
+                for action in press(&mut app, Some(egui::Key::Enter)).1 {
+                    match action {
+                        UiAction::GoPage(page) => opened.push(page),
+                        UiAction::OpenWriting => opened.push(Page::Lab),
+                        _ => {}
+                    }
+                }
+                stops.push(name);
+            }
+            let fold = if folded { "Unfold" } else { "Fold up" };
+            for name in ["Start talking", fold, "Settings", "Help", "Quit", "What do you want to do? Opens search"] {
+                assert!(stops.iter().any(|s| s == name), "{look:?} folded={folded}: Tab never reaches {name}");
+            }
+            let in_order = |names: &[&str]| {
+                let at: Vec<_> = names.iter().map(|n| stops.iter().position(|s| s == n)).collect();
+                assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{look:?} folded={folded}: {names:?} in {stops:?}");
+            };
+            in_order(&["Talk", "Write", "Meet", "Keep", "Teach", "Notes", "Tasks", "History"]);
+            let rooms = [Page::Dictate, Page::Dictate, Page::Lab, Page::Meetings, Page::Scratchpad, Page::Dictionary];
+            assert!(opened.starts_with(&rooms), "{look:?} folded={folded}: Enter opened {opened:?}");
+            assert!(opened.contains(&Page::Settings) && opened.contains(&Page::Help));
+        }
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+
+    #[test]
     fn exactly_one_tab_is_lit() {
         for (page, tab, words) in [
             (Page::Scratchpad, InsightsTab::Overview, ui::DictionaryTab::Dictionary),

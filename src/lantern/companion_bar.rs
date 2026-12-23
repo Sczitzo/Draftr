@@ -134,7 +134,7 @@ impl State {
                 points: look::cut(r, DECK_CUT, DECK_CUT),
                 closed: true,
                 fill: pal.bg,
-                stroke: PathStroke::new(1.5, edge),
+                stroke: PathStroke::new(1.5_f32, edge),
             });
             for (at, d) in [(r.min, 1.0_f32), (r.max, -1.0)] {
                 let points = [(DECK_CUT, 0.0), (DECK_CUT + 10.0, 0.0), (0.0, DECK_CUT + 10.0), (0.0, DECK_CUT)];
@@ -314,7 +314,7 @@ fn plate(painter: &egui::Painter, look: Look, pal: &Palette, at: Rect, main: boo
     if look == Look::Line {
         painter.rect(at, 14.0, fill, Stroke::new(1.5_f32, edge), egui::StrokeKind::Inside);
     } else {
-        painter.add(PathShape { points: look::cut(at, 9.0, 9.0), closed: true, fill, stroke: PathStroke::new(1.5, edge) });
+        painter.add(PathShape { points: look::cut(at, 9.0, 9.0), closed: true, fill, stroke: PathStroke::new(1.5_f32, edge) });
     }
 }
 
