@@ -1010,7 +1010,7 @@ impl LiveManager {
             .finish_tx
             .try_send(FinishSignal::Finish(final_samples_16k.to_vec()));
         // The sound is uploaded after release, so allow a longer question more time to get there.
-        let upload = Duration::from_secs_f32(final_samples_16k.len() as f32 / 16_000.0);
+        let upload = spoken_time(final_samples_16k.len());
         let no_result = |reason: &str| {
             handle.cancel_flag.store(true, Ordering::SeqCst);
             if handle.all_sent.load(Ordering::SeqCst) {
@@ -1021,7 +1021,7 @@ impl LiveManager {
         };
         match handle
             .result_rx
-            .recv_timeout(SETUP_TIMEOUT + upload + TURN_REPLY_TIMEOUT)
+            .recv_timeout(SETUP_TIMEOUT + upload + reply_time_limit(final_samples_16k.len()))
         {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1174,6 +1174,15 @@ fn connect_and_setup(
     Err("Gemini Live timed out waiting for session setup.".into())
 }
 
+fn spoken_time(samples_16k: usize) -> Duration {
+    Duration::from_secs_f32(samples_16k as f32 / 16_000.0)
+}
+
+/// Everything is sent on release, so Gemini takes longer to start answering a longer question.
+fn reply_time_limit(samples_16k: usize) -> Duration {
+    TURN_REPLY_TIMEOUT + spoken_time(samples_16k) / 2
+}
+
 /// Sends the recorded question. Returns `false` if it was canceled partway.
 fn send_recording(
     ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
@@ -1300,7 +1309,7 @@ fn run_single_turn(
     let mut audio_started = false;
     let mut muted = false;
     let mut playback_note: Option<String> = None;
-    let reply_deadline = Instant::now() + TURN_REPLY_TIMEOUT;
+    let reply_deadline = Instant::now() + reply_time_limit(final_samples.len());
 
     let finalize_reply = |res: LiveTurnResult,
                           keep_socket: bool,
@@ -2431,6 +2440,17 @@ pub(crate) mod tests {
         let sent = received.iter().filter(|k| **k == "audio").count();
         assert!(sent < total_chunks, "all {total_chunks} pieces were sent after the cancel");
         assert!(!received.contains(&"end"));
+    }
+
+    #[test]
+    fn longer_questions_get_more_time_for_an_answer() {
+        assert_eq!(reply_time_limit(0), TURN_REPLY_TIMEOUT);
+        // Measured with real questions of 3 to 14 seconds: the answer starts after about 0.75 s,
+        // plus 0.23 s for each second spoken. Leave 20 s for the answer itself.
+        for spoken in [14, 100, 300] {
+            let needed = Duration::from_secs_f32(0.75 + 0.23 * spoken as f32 + 20.0);
+            assert!(reply_time_limit(spoken * 16_000) > needed, "{spoken} s question would time out");
+        }
     }
 
     #[test]
