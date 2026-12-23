@@ -2159,7 +2159,9 @@ impl HistoryRotation {
 
 fn pending_history_rotation(path: &Path) -> std::io::Result<Option<HistoryRotation>> {
     match std::fs::read(path.with_file_name(HISTORY_ROTATION_FILE)) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        // A damaged marker describes no repair. Ignoring it leaves both history
+        // files as they are; failing here would block every later save.
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -2527,6 +2529,26 @@ mod history_tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows.last().unwrap().outcome, "confirmed");
         assert!(rows[..2].iter().all(|r| r.outcome.is_empty()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_damaged_rotation_marker_never_stops_history_from_saving() {
+        let dir = std::env::temp_dir().join(format!(
+            "draftr-history-bad-marker-{}", std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let entry = |raw: &str| HistoryEntry { raw: raw.into(), ..Default::default() };
+        append_history_row_with_limits(&path, &entry("First"), 1024 * 1024, 512 * 1024).unwrap();
+        for damaged in [&b""[..], &b"\0\0\0\0"[..], &b"{\"prefix_len\":1"[..]] {
+            std::fs::write(dir.join(HISTORY_ROTATION_FILE), damaged).unwrap();
+            append_history_row_with_limits(&path, &entry("Next"), 1024 * 1024, 512 * 1024).unwrap();
+        }
+        let rows = load_history_from(&dir);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].raw, "First");
         let _ = std::fs::remove_dir_all(dir);
     }
 
