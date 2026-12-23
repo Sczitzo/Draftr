@@ -16624,21 +16624,41 @@ mod tests {
             joined.contains("In full ZIP"),
             "Missing Parakeet row must show 'In full ZIP' badge instead of a dead Install button; got:\n{joined}"
         );
-        let downloadable_whisper_count = SPEECH_CATALOG
-            .iter()
-            .filter(|e| !e.filename.is_empty())
-            .count();
-        let install_rects: Vec<egui::Rect> = texts
-            .iter()
-            .filter(|(t, _)| t == "Install")
-            .map(|(_, r)| *r)
-            .collect();
+        let downloadable = |backend| {
+            SPEECH_CATALOG.iter().filter(|e| !e.filename.is_empty() && e.backend == backend).count()
+        };
+        let whisper = downloadable(crate::models::SpeechBackendKind::WhisperCpp);
+        let newer = downloadable(crate::models::SpeechBackendKind::TranscribeGguf);
+        assert!(whisper > 0 && newer > 0);
+        let count = |texts: &[(String, egui::Rect)], label: &str| texts.iter().filter(|(t, _)| t == label).count();
+        // An older speech engine can't run the newer models, so they say so instead of offering Install.
         assert_eq!(
-            install_rects.len(),
-            downloadable_whisper_count,
-            "Only downloadable Whisper models should render an Install button (got {} vs {})",
-            install_rects.len(),
-            downloadable_whisper_count
+            (count(&texts, "Install"), count(&texts, "Needs v0.6.0")),
+            (whisper, newer),
+            "old speech engine: only Whisper models can be installed"
+        );
+        let ready_status = ModelStatusSnapshot {
+            transcribe_v060_ready: true,
+            ..model_status.clone()
+        };
+        let ready_view = UiView {
+            model_status: &ready_status,
+            ..crate::ui::make_test_view(Page::Settings, &settings)
+        };
+        let ready_out = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_voice_ai(ui, &p, &ready_view, &mut ui_state, &mut actions);
+                });
+            },
+        );
+        let mut ready_texts = Vec::new();
+        ready_out.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut ready_texts));
+        assert_eq!(
+            (count(&ready_texts, "Install"), count(&ready_texts, "Needs v0.6.0")),
+            (whisper + newer, 0),
+            "current speech engine: every downloadable model can be installed"
         );
 
         // Clicking the Parakeet card area must never emit InstallSpeechModel(PARAKEET_ID).
