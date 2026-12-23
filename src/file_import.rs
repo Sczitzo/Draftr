@@ -2637,7 +2637,7 @@ mod tests {
 
     #[test]
     fn a_failed_speech_engine_is_not_asked_again_after_a_read_error() {
-        let (path, _guard) = cut_off_wav("engine_down", 40, 40);
+        let (path, _guard) = cut_off_wav("engine_down", 40, 60);
         let mut calls = 0;
         let result = transcribe_file_streaming(
             &path,

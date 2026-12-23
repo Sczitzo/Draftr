@@ -3283,7 +3283,11 @@ fn openai_reasoning_effort(model: &str) -> Option<&'static str> {
 
 /// Output limit for an OpenAI request: models that think longer than `minimal` need more room.
 fn openai_max_tokens(model: &str, plain: u32, thinking: u32) -> u32 {
-    if openai_reasoning_effort(model) == Some("low") { thinking } else { plain }
+    let base = model.trim().rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    // These think at their own level, so no level is sent for them.
+    let always_thinks = base.ends_with("-pro")
+        || base.strip_prefix('o').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    if always_thinks || openai_reasoning_effort(model) == Some("low") { thinking } else { plain }
 }
 
 fn openai_request_payload(
@@ -7096,7 +7100,12 @@ mod local_tests {
             assert_eq!(vision["reasoning"]["effort"], "low", "{model}");
             assert_eq!(vision["max_output_tokens"], THINKING_ASSISTANT_MAX_TOKENS, "{model}");
         }
-        for model in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o3-mini", "gpt-5-chat-latest", "gpt-5.2-pro", "gpt-", "my-gpt-6"] {
+        for model in ["o3-mini", "openai/o4-mini", "gpt-5.2-pro"] {
+            let p = openai_request_payload(model, "S", "U", true, false);
+            assert!(p.get("reasoning").is_none(), "{model}");
+            assert_eq!(p["max_output_tokens"], THINKING_ASSESS_MAX_TOKENS, "{model}");
+        }
+        for model in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-5-chat-latest", "gpt-", "my-gpt-6", "orca-2"] {
             assert_eq!(openai_reasoning_effort(model), None, "{model}");
             let p = openai_request_payload(model, "S", "U", true, false);
             assert!(p.get("reasoning").is_none(), "{model}");
