@@ -900,7 +900,7 @@ pub fn is_disallowed_network_or_device_path(raw: &str) -> bool {
     let norm = raw.trim().replace('/', "\\");
     if let Some(rest) = norm.strip_prefix(r"\\") {
         if let Some(after_q) = rest.strip_prefix(r"?\") {
-            if after_q.len() >= 4 && after_q[..4].eq_ignore_ascii_case("unc\\") {
+            if after_q.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc\\")) {
                 return true;
             }
             let bytes = after_q.as_bytes();
@@ -3579,6 +3579,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accented_folder_names_are_checked_without_crashing() {
+        for local in [r"\\?\C:\École\model.gguf", r"\\?\D:\Übung\transcribe.dll", r"C:\École\model.gguf"] {
+            assert!(!is_disallowed_network_or_device_path(local), "{local}");
+        }
+        for blocked in [r"\\?\UNC\srv\École", r"\\?\unc\srv\share", r"\\?\éa", r"\\?\aбв\x", r"\\?\"] {
+            assert!(is_disallowed_network_or_device_path(blocked), "{blocked}");
+        }
     }
 
     #[test]

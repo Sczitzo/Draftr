@@ -1240,6 +1240,17 @@ pub fn text_may_trigger_clipboard_snippet(text: &str, snippets: &[Snippet]) -> b
     })
 }
 
+/// True when the speaker went past the trigger and said the snippet's own words, so
+/// expanding it would repeat them ("Sounds good to me, thanks me, thanks").
+fn already_says_expansion(rest: &str, trigger_len: usize, expansion: &str) -> bool {
+    fn words(s: &str) -> impl Iterator<Item = String> + '_ {
+        s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
+    }
+    let mut said = words(rest);
+    words(expansion).count() > words(&rest[..trigger_len]).count()
+        && words(expansion).all(|word| said.next() == Some(word))
+}
+
 /// Expands enabled spoken snippet triggers inside `text`, optionally resolving dynamic template
 /// variables (`{{date}}`, `{{clipboard}}`, etc.) using `ctx`, returning match counts, matched
 /// snippet triggers, and safe HTML when any matched snippet uses [`SnippetFormat::RichHtml`].
@@ -1313,6 +1324,7 @@ pub fn expand_with_stats(
             }
             if !has_snippet_boundaries(text, start, end)
                 || crate::formatting::range_overlaps_protected(&protected, start, end)
+                || already_says_expansion(&text[start..], end - start, &snippet.expansion)
             {
                 continue;
             }
@@ -2464,6 +2476,23 @@ mod tests {
         );
         assert_eq!(multi.text, "Send action item and Best, Cam.");
         assert_eq!(multi.matched_triggers, vec!["follow-up", "sig"]);
+    }
+
+    #[test]
+    fn saying_the_whole_phrase_does_not_double_it() {
+        let reply = validate_snippet("sounds good to", "Sounds good to me, thanks.").unwrap();
+        let one = std::slice::from_ref(&reply);
+        for said in ["Sounds good to me, thanks.", "sounds good to me thanks", "Okay. Sounds good to me, thanks!"] {
+            let r = expand_with_stats(said, one, None);
+            assert_eq!(r.text, said);
+            assert!(!r.matched, "{said}");
+        }
+        // The short trigger still works, on its own and inside other words.
+        assert_eq!(expand_with_stats("Sounds good to.", one, None).text, "Sounds good to me, thanks.");
+        assert!(expand_with_stats("Sounds good to everyone.", one, None).matched);
+        // A snippet that only fixes capitals or punctuation still applies.
+        let name = validate_snippet("draftr app", "Draftr App").unwrap();
+        assert_eq!(expand_with_stats("open the draftr app", std::slice::from_ref(&name), None).text, "open the Draftr App");
     }
 
     #[test]
