@@ -815,6 +815,7 @@ pub struct MeetingUiState {
     pub skill_source_incomplete: bool,
     pub skill_source_unreviewed_speakers: bool,
     pub skill_running: bool,
+    pub skill_progress: Option<(usize, usize)>,
     pub skill_note_id: Option<u64>,
     pub skill_error: Option<String>,
     pub last_deleted_note: Option<MeetingNote>,

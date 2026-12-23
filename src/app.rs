@@ -8404,7 +8404,7 @@ impl DraftrApp {
                             self.meeting_ui.skill_output = None;
                             let repaint_ctx = ctx.clone();
                             self.runtime.skills.start(
-                                &skill, &included_notes, &note, self.settings.clone(),
+                                &skill, included_notes, note_id, &self.settings,
                                 Arc::new(move || repaint_ctx.request_repaint()),
                             );
                         }
@@ -18442,6 +18442,7 @@ impl eframe::App for DraftrApp {
                 }
             }
             self.meeting_ui.skill_running = self.runtime.skills.is_running();
+            self.meeting_ui.skill_progress = self.runtime.skills.progress();
         }
         self.poll_narrative_rx();
         self.poll_feedback_rx(ctx);
