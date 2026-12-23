@@ -15,6 +15,8 @@ use crate::look_style::Look;
 
 const MENU_W: f32 = 246.0;
 const MENU_FOLDED_W: f32 = 72.0;
+/// Room each symbol gets at the bottom of the menu.
+const DOCK: f32 = 38.0;
 /// How much wider than Original's side menu this one is, with the band on both sides.
 pub(super) const MENU_EXTRA: f32 = MENU_W - SIDEBAR_EXPANDED_W + look::WALL * 2.0;
 /// How long the character stays pleased after your words land.
@@ -170,6 +172,14 @@ impl DraftrApp {
     pub(super) fn play_look_sound(&self, sound: Sound) {
         if let Some((look, night)) = self.sounding_look().filter(|_| !self.preview()) {
             audio::play_look_sound(look, night, sound);
+        }
+    }
+
+    /// Turning sounds off also cuts short the one still ringing.
+    pub(super) fn set_sounds(&mut self, on: bool) {
+        self.settings.sounds = on;
+        if !on {
+            audio::hush_look_sounds();
         }
     }
 
@@ -433,7 +443,7 @@ impl DraftrApp {
                     ui.add_space(4.0);
                 }
 
-                let footer_h = if folded { 150.0 } else { 70.0 };
+                let footer_h = 8.0 + if folded { DOCK * 5.0 } else { DOCK };
                 let mid_h = (ui.available_height() - footer_h).max(110.0);
                 egui::ScrollArea::vertical()
                     .id_salt("look_menu_scroll")
@@ -445,78 +455,85 @@ impl DraftrApp {
                         for room in ink::ROOMS {
                             self.render_room_row(ui, p, room, folded, open_tasks, actions);
                         }
-                        if !folded && ui.available_height() > 62.0 {
+                        if !folded {
                             ui.add_space(8.0);
                             self.render_readout(ui, p, actions);
                         }
                     });
 
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                    let quit = MenuButton { icon: ui::widgets::Icon::Power, label: "Quit", tip: "Quit Draftr completely" };
-                    let help = MenuButton { icon: ui::widgets::Icon::Help, label: "Help", tip: "Help and tour" };
-                    let settings = MenuButton { icon: ui::widgets::Icon::Settings, label: "Settings", tip: "Settings (Ctrl+,)" };
-                    let ai = MenuButton { icon: ui::widgets::Icon::Mic, label: "Mic and AI", tip: "Choose your microphone, speech and AI engines" };
-                    let fold = MenuButton { icon: ui::widgets::Icon::CollapseLeft, label: "Fold up", tip: "Fold the side menu (Ctrl+B)" };
-                    if folded {
-                        self.menu_button(ui, p, &quit, true, UiAction::RequestQuit, actions);
-                        self.menu_button(ui, p, &help, true, UiAction::GoPage(Page::Help), actions);
-                        self.menu_button(ui, p, &settings, true, UiAction::GoPage(Page::Settings), actions);
-                        let unfold = MenuButton { icon: ui::widgets::Icon::CollapseRight, label: "Unfold", tip: "Unfold the side menu (Ctrl+B)" };
-                        self.menu_button(ui, p, &unfold, true, UiAction::ToggleSidebarCollapsed, actions);
-                    } else {
-                        ui.horizontal(|ui| {
-                            self.menu_button(ui, p, &ai, false, UiAction::OpenSettingsSection(SettingsSection::VoiceAi), actions);
-                            self.menu_button(ui, p, &fold, false, UiAction::ToggleSidebarCollapsed, actions);
-                        });
-                        ui.horizontal(|ui| {
-                            self.menu_button(ui, p, &settings, false, UiAction::GoPage(Page::Settings), actions);
-                            self.menu_button(ui, p, &help, false, UiAction::GoPage(Page::Help), actions);
-                            self.menu_button(ui, p, &quit, false, UiAction::RequestQuit, actions);
-                        });
-                    }
-                });
+                let base = ui.max_rect();
+                let dock = egui::Rect::from_min_max(pos2(base.left(), base.bottom() - footer_h + 8.0), base.right_bottom());
+                self.menu_dock(ui, p, dock, folded, actions);
             });
     }
 
-    fn menu_button(
-        &self,
-        ui: &mut Ui,
-        p: &Palette,
-        b: &MenuButton,
-        folded: bool,
-        action: UiAction,
-        actions: &mut Vec<UiAction>,
-    ) {
-        let on = matches!(action, UiAction::GoPage(page) if page == self.page);
-        let font = FontId::proportional(13.0);
-        let size = if folded {
-            vec2(ui.available_width(), 32.0)
+    /// The quiet end of the menu: one plate of symbols, a column when the menu is folded.
+    fn menu_dock(&self, ui: &mut Ui, p: &Palette, dock: egui::Rect, folded: bool, actions: &mut Vec<UiAction>) {
+        use ui::widgets::Icon;
+        let plate = if folded { egui::Rect::from_center_size(dock.center(), vec2(DOCK + 4.0, dock.height())) } else { dock };
+        ui.painter().rect_filled(plate, CornerRadius::same(8), p.surface);
+        let (arrow, fold, fold_tip) = if folded {
+            (Icon::CollapseRight, "Unfold", "Unfold the side menu (Ctrl+B)")
         } else {
-            let text = ui.fonts(|f| f.layout_no_wrap(b.label.into(), font.clone(), p.fg).size().x);
-            vec2(text + 22.0, 30.0)
+            (Icon::CollapseLeft, "Fold up", "Fold the side menu (Ctrl+B)")
         };
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        let (fill, ink) = if on {
-            (p.accent, p.accent_fg)
-        } else if resp.hovered() {
-            (p.surface2, p.fg)
-        } else {
-            (p.surface, p.fg)
-        };
-        let body = if folded { egui::Rect::from_center_size(rect.center(), vec2(40.0, 32.0)) } else { rect };
-        ui.painter().rect_filled(body, CornerRadius::same(8), fill);
-        if folded {
-            ui::widgets::draw_icon(ui.painter(), egui::Rect::from_center_size(body.center(), vec2(15.0, 15.0)), b.icon, ink);
-        } else {
-            ui.painter().text(body.center(), Align2::CENTER_CENTER, b.label, font, ink);
+        let items = [
+            (Icon::Settings, "Settings", "Settings (Ctrl+,)", UiAction::GoPage(Page::Settings)),
+            self.sound_switch(),
+            (Icon::Help, "Help", "Help and tour", UiAction::GoPage(Page::Help)),
+            (arrow, fold, fold_tip, UiAction::ToggleSidebarCollapsed),
+            (Icon::Power, "Quit", "Quit Draftr completely", UiAction::RequestQuit),
+        ];
+        for (i, item) in items.into_iter().enumerate() {
+            let step = DOCK * (i as f32 + 0.5);
+            let at = if folded {
+                pos2(plate.center().x, plate.top() + step)
+            } else if i < 3 {
+                pos2(plate.left() + step, plate.center().y)
+            } else {
+                // Folding and quitting sit apart from the rest.
+                pos2(plate.right() - DOCK * (4.5 - i as f32), plate.center().y)
+            };
+            self.dock_symbol(ui, p, i, egui::Rect::from_center_size(at, vec2(DOCK - 4.0, DOCK - 4.0)), item, actions);
         }
+    }
+
+    fn sound_switch(&self) -> DockItem {
+        use ui::widgets::Icon;
+        if self.settings.sounds {
+            (Icon::Sound, "Sounds", "Sounds are on. Click to turn them off", UiAction::SetSounds(false))
+        } else {
+            (Icon::SoundOff, "Sounds", "Sounds are off. Click to turn them on", UiAction::SetSounds(true))
+        }
+    }
+
+    /// The sound switch for the layouts without a side menu, next to Quit. Original has none.
+    pub(super) fn shell_speaker(&self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
+        if self.look() != Look::Original {
+            let (body, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            self.dock_symbol(ui, p, 1, body, self.sound_switch(), actions);
+        }
+    }
+
+    fn dock_symbol(&self, ui: &Ui, p: &Palette, n: usize, body: egui::Rect, item: DockItem, actions: &mut Vec<UiAction>) {
+        let (icon, name, tip, action) = item;
+        let resp = ui.interact(body, dock_id(n), Sense::click());
+        let here = matches!(action, UiAction::GoPage(page) if page == self.page);
+        if here || resp.hovered() {
+            ui.painter().rect_filled(body, CornerRadius::same(8), if here { p.accent } else { p.surface2 });
+        }
+        let off = icon == ui::widgets::Icon::SoundOff && !resp.hovered();
+        let ink = if here { p.accent_fg } else if off { p.muted } else { p.fg };
+        ui::widgets::draw_icon(ui.painter(), egui::Rect::from_center_size(body.center(), vec2(18.0, 18.0)), icon, ink);
         focus_ring(ui, p, &resp, body);
         if let UiAction::GoPage(page) = &action {
             self.tour_registry.track(page.tour_target_id(), &resp);
         }
-        let resp = resp.on_hover_text(b.tip).on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, b.label));
+        let resp = resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| match action {
+            UiAction::SetSounds(next) => egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, !next, name),
+            _ => egui::WidgetInfo::selected(egui::WidgetType::Button, true, here, name),
+        });
         if resp.clicked() {
             actions.push(action);
         }
@@ -607,31 +624,34 @@ impl DraftrApp {
 
     /// Mic, speech engine and Quiet mode at a glance. Each line is a shortcut.
     fn render_readout(&self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
+        use ui::widgets::Icon;
         let mic = self.settings.microphone.trim();
         let mic = if mic.is_empty() { "Windows default" } else { mic };
         let speech = self.settings.speech_engine.label();
         let (status, tone) = self.shell_status_badge(p);
         let mut rows = vec![
-            ("Mic", mic.to_owned(), p.fg, UiAction::OpenSettingsSection(SettingsSection::VoiceAi)),
-            ("Listens", speech.to_string(), p.fg, UiAction::OpenSettingsSection(SettingsSection::VoiceAi)),
+            (Icon::Mic, "Mic", mic.to_owned(), p.fg, UiAction::OpenSettingsSection(SettingsSection::VoiceAi)),
+            (Icon::Wave, "Listens", speech.to_string(), p.fg, UiAction::OpenSettingsSection(SettingsSection::VoiceAi)),
             (
+                Icon::Moon,
                 "Quiet",
-                if self.settings.quiet_mode { "On".to_owned() } else { "Off".to_owned() },
+                if self.settings.quiet_mode { "Quiet mode on".to_owned() } else { "Quiet mode off".to_owned() },
                 p.fg,
                 UiAction::SetQuietMode(!self.settings.quiet_mode),
             ),
         ];
         if !matches!(status, "Ready" | "Listening" | "Working") {
             let ink = Palette::ensure_text_aa(tone, p.nav, p.fg);
-            rows.insert(0, ("Status", status.to_owned(), ink, UiAction::OpenSettingsSection(SettingsSection::VoiceAi)));
+            rows.insert(0, (Icon::ReportIssue, "Status", status.to_owned(), ink, UiAction::OpenSettingsSection(SettingsSection::VoiceAi)));
         }
         ui.spacing_mut().item_spacing.y = 0.0;
-        for (name, value, tone, action) in rows {
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
+        for (icon, name, value, tone, action) in rows {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
             let clip = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
             let y = rect.center().y;
-            clip.text(pos2(rect.left() + 11.0, y), Align2::LEFT_CENTER, name, FontId::proportional(12.0), p.muted);
-            clip.text(pos2(rect.left() + 64.0, y), Align2::LEFT_CENTER, &value, FontId::proportional(12.0), tone);
+            let mark = egui::Rect::from_center_size(pos2(rect.left() + 19.0, y), vec2(14.0, 14.0));
+            ui::widgets::draw_icon(&clip, mark, icon, p.muted);
+            clip.text(pos2(rect.left() + 36.0, y), Align2::LEFT_CENTER, &value, FontId::proportional(12.0), tone);
             focus_ring(ui, p, &resp, rect);
             let tip = if name == "Quiet" { "Turn Quiet mode on or off".to_owned() } else { format!("{name}: {value}") };
             let resp = resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -714,11 +734,13 @@ impl DraftrApp {
     }
 }
 
-struct MenuButton {
-    icon: ui::widgets::Icon,
-    label: &'static str,
-    tip: &'static str,
+/// The nth symbol of the dock at the bottom of the menu.
+fn dock_id(n: usize) -> egui::Id {
+    egui::Id::new(("look-dock", n))
 }
+
+/// A symbol, its name, what it does in words, and the action.
+type DockItem = (ui::widgets::Icon, &'static str, &'static str, UiAction);
 
 fn helper_id() -> egui::Id {
     egui::Id::new("draftr-look-helper")
@@ -1124,7 +1146,7 @@ mod tests {
                 stops.push(name);
             }
             let fold = if folded { "Unfold" } else { "Fold up" };
-            for name in ["Start talking", fold, "Settings", "Help", "Quit", "What do you want to do? Opens search"] {
+            for name in ["Start talking", fold, "Settings", "Sounds", "Help", "Quit", "What do you want to do? Opens search"] {
                 assert!(stops.iter().any(|s| s == name), "{look:?} folded={folded}: Tab never reaches {name}");
             }
             let in_order = |names: &[&str]| {
@@ -1136,6 +1158,159 @@ mod tests {
             assert!(opened.starts_with(&rooms), "{look:?} folded={folded}: Enter opened {opened:?}");
             assert!(opened.contains(&Page::Settings) && opened.contains(&Page::Help));
         }
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+
+    #[test]
+    fn one_tidy_dock_holds_the_menu_symbols_and_the_sound_switch() {
+        let path = close_policy_tests::test_profile("look-dock");
+        let mut app = close_policy_tests::make_test_app(&path);
+        app.settings.layout = crate::theme::LayoutId::Sidebar;
+        for look in [Look::CommandDeck, Look::Line] {
+            for (folded, tall) in [(false, 800.0), (true, 800.0), (false, 560.0), (true, 560.0)] {
+                (app.settings.look, app.settings.sidebar_collapsed, app.settings.sounds) = (look, folded, true);
+                app.sync_look_room();
+                let ctx = egui::Context::default();
+                crate::app::install_fonts(&ctx);
+                let run = |app: &mut DraftrApp, events: Vec<egui::Event>| {
+                    let mut actions = Vec::new();
+                    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1180.0, tall)));
+                    let out = ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| {
+                        let p = app.palette();
+                        app.render_look_shell(ctx, &p, &mut actions);
+                    });
+                    (out, actions)
+                };
+                run(&mut app, vec![]);
+                let out = run(&mut app, vec![]).0;
+                let words: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                }).collect();
+                for old in ["Settings", "Help", "Quit", "Mic and AI", "Fold up"] {
+                    assert!(!words.iter().any(|w| w == old), "{look:?} folded={folded}: {old} is still a word");
+                }
+                let spots: Vec<_> = (0..5).map(|i| ctx.read_response(dock_id(i)).expect("five symbols").rect).collect();
+                let wide = app.look_menu_width(1180.0) + look::WALL;
+                for (i, a) in spots.iter().enumerate() {
+                    assert!(a.width() >= 32.0 && a.height() >= 32.0, "{look:?} too small to hit: {a:?}");
+                    assert!(a.left() >= look::WALL && a.right() <= wide && a.bottom() <= tall - look::WALL, "{look:?} outside: {a:?}");
+                    for b in &spots[i + 1..] {
+                        assert!(!a.shrink(0.5).intersects(*b), "{look:?} folded={folded}: {a:?} overlaps {b:?}");
+                        let aligned = if folded { a.center().x - b.center().x } else { a.center().y - b.center().y };
+                        assert!(aligned.abs() < 0.5, "{look:?} folded={folded}: not one line");
+                    }
+                }
+                for was_on in [true, false] {
+                    app.settings.sounds = was_on;
+                    run(&mut app, vec![]);
+                    let (pos, button, modifiers) = (spots[1].center(), egui::PointerButton::Primary, egui::Modifiers::NONE);
+                    let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+                    run(&mut app, vec![egui::Event::PointerMoved(pos), press(true)]);
+                    let does = run(&mut app, vec![press(false)]).1;
+                    assert!(matches!(does[..], [UiAction::SetSounds(on)] if on != was_on), "{look:?} folded={folded}");
+                    app.handle_actions(&ctx, does);
+                    assert_eq!(app.settings.sounds, !was_on, "{look:?} the click has to stick");
+                    app.settings.sounds = was_on;
+                    let search = if was_on { "Turn sounds off" } else { "Turn sounds on" };
+                    assert!(app.build_palette_commands().iter().any(|c| c.1 == search), "search can do it too");
+                }
+                for (i, spot) in spots.iter().enumerate() {
+                    run(&mut app, vec![]);
+                    let (pos, button, modifiers) = (spot.center(), egui::PointerButton::Primary, egui::Modifiers::NONE);
+                    let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+                    run(&mut app, vec![egui::Event::PointerMoved(pos), press(true)]);
+                    let does = run(&mut app, vec![press(false)]).1;
+                    let right = match (i, &does[..]) {
+                        (0, [UiAction::GoPage(page)]) => *page == Page::Settings,
+                        (2, [UiAction::GoPage(page)]) => *page == Page::Help,
+                        (1, [UiAction::SetSounds(_)]) | (3, [UiAction::ToggleSidebarCollapsed]) | (4, [UiAction::RequestQuit]) => true,
+                        _ => false,
+                    };
+                    assert!(right, "{look:?} folded={folded}: symbol {i} does the wrong thing");
+                }
+            }
+        }
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+
+    #[test]
+    fn the_sound_switch_is_in_every_layout_and_never_in_original() {
+        let path = close_policy_tests::test_profile("look-speaker");
+        let mut app = close_policy_tests::make_test_app(&path);
+        for look in [Look::CommandDeck, Look::Line, Look::Original] {
+            for (layout, short, width) in [
+                (crate::theme::LayoutId::Desk, false, 760.0),
+                (crate::theme::LayoutId::Desk, false, 1180.0),
+                (crate::theme::LayoutId::Compact, false, 480.0),
+                (crate::theme::LayoutId::Desk, true, 480.0),
+            ] {
+                (app.settings.look, app.settings.layout) = (look, layout);
+                let ctx = egui::Context::default();
+                crate::app::install_fonts(&ctx);
+                let run = |app: &mut DraftrApp, events: Vec<egui::Event>| {
+                    let mut actions = Vec::new();
+                    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 700.0)));
+                    let out = ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| {
+                        let p = app.palette();
+                        actions = if short { app.render_dictation_only_shell(ctx, &p) } else { app.render_shell(ctx, &p) };
+                    });
+                    (out, actions)
+                };
+                run(&mut app, vec![]);
+                let out = run(&mut app, vec![]).0;
+                let spot = ctx.read_response(dock_id(1)).map(|r| r.rect);
+                let name = format!("{look:?} {layout:?} short={short} {width}");
+                if look == Look::Original {
+                    assert!(spot.is_none(), "{name}: Original stays as it was");
+                    continue;
+                }
+                let spot = spot.expect(&name);
+                assert!(spot.width() >= 28.0 && spot.left() >= 0.0 && spot.right() <= width, "{name}: {spot:?}");
+                for shape in &out.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        let words = egui::Rect::from_min_size(t.pos, t.galley.size()).intersect(shape.clip_rect);
+                        assert!(!words.is_positive() || !words.intersects(spot), "{name}: {:?} runs into the speaker", t.galley.text());
+                    }
+                }
+                let (pos, button, modifiers) = (spot.center(), egui::PointerButton::Primary, egui::Modifiers::NONE);
+                let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+                run(&mut app, vec![egui::Event::PointerMoved(pos), press(true)]);
+                let does = run(&mut app, vec![press(false)]).1;
+                let was_on = app.settings.sounds;
+                assert!(does.iter().any(|a| matches!(a, UiAction::SetSounds(on) if *on != was_on)), "{name}");
+            }
+        }
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+
+    #[test]
+    fn a_short_window_still_has_the_mic_and_quiet_lines() {
+        let path = close_policy_tests::test_profile("look-readout");
+        let mut app = close_policy_tests::make_test_app(&path);
+        (app.settings.layout, app.settings.look, app.checklist.dismissed) = (crate::theme::LayoutId::Sidebar, Look::CommandDeck, false);
+        app.settings.sidebar_collapsed = false;
+        let ctx = egui::Context::default();
+        crate::app::install_fonts(&ctx);
+        let mut seen = String::new();
+        for wheel in [0.0, 0.0, -900.0, 0.0, 0.0, 0.0] {
+            let mut actions = Vec::new();
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1180.0, 560.0)));
+            let (unit, modifiers) = (egui::MouseWheelUnit::Point, egui::Modifiers::NONE);
+            let events = vec![egui::Event::PointerMoved(pos2(120.0, 380.0)), egui::Event::MouseWheel { unit, delta: vec2(0.0, wheel), modifiers }];
+            let out = ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| {
+                let p = app.palette();
+                app.render_look_shell(ctx, &p, &mut actions);
+            });
+            seen = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if s.clip_rect.contains(t.pos) => Some(format!("{}|", t.galley.text())),
+                _ => None,
+            }).collect();
+        }
+        assert!(seen.contains("Quiet mode off"), "{seen}");
         drop(app);
         close_policy_tests::remove_test_profile(&path);
     }

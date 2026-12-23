@@ -64,6 +64,9 @@ pub enum Icon {
     Shuffle,
     Grid,
     ReportIssue,
+    Close,
+    Sound,
+    SoundOff,
 }
 
 #[allow(dead_code)]
@@ -598,6 +601,25 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                         CornerRadius::same(1),
                         color,
                     );
+                }
+            }
+        }
+        Icon::Close => {
+            for d in [1.0, -1.0] {
+                painter.line_segment([c + vec2(-3.9 * s, -3.9 * s * d), c + vec2(3.9 * s, 3.9 * s * d)], st);
+            }
+        }
+        Icon::Sound | Icon::SoundOff => {
+            let body = [(-6.4, -2.1), (-4.0, -2.1), (-0.9, -5.0), (-0.9, 5.0), (-4.0, 2.1), (-6.4, 2.1)];
+            painter.add(Shape::closed_line(body.map(|(x, y)| c + vec2(x * s, y * s)).to_vec(), st));
+            if icon == Icon::Sound {
+                for r in [2.9, 5.9] {
+                    let arc = (-4..=4).map(|i| c + vec2(0.7 * s, 0.0) + Vec2::angled(i as f32 * 0.21) * r * s);
+                    painter.add(Shape::line(arc.collect(), st));
+                }
+            } else {
+                for d in [1.0, -1.0] {
+                    painter.line_segment([c + vec2(2.1 * s, -2.2 * s * d), c + vec2(6.5 * s, 2.2 * s * d)], st);
                 }
             }
         }
@@ -6960,6 +6982,9 @@ mod tests {
             Icon::Shuffle,
             Icon::Grid,
             Icon::ReportIssue,
+            Icon::Close,
+            Icon::Sound,
+            Icon::SoundOff,
         ];
         let mut cta_hits = 0usize;
         let mut dismiss_hits = 0usize;

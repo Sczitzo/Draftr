@@ -3,7 +3,7 @@
 //! It lives in the same no-focus window as Original's recording card and shares its drag, dodge
 //! and settings. It can show on a shared screen, so it never shows what you said: only "done".
 use super::{
-    clicked_cancel_for_recording, egui, pos2, recording_card, vec2, Action, Align2, Card, Color32, FontId, Pos2, Rect,
+    clicked_cancel_for_recording, egui, pos2, recording_card, vec2, Action, Card, Color32, FontId, Pos2, Rect,
     State, Stroke, Vec2,
 };
 use crate::{
@@ -16,15 +16,16 @@ use crate::{
     },
     look_style::Look,
     theme::Palette,
+    ui::widgets::{draw_icon, Icon},
 };
 use eframe::egui::epaint::{PathShape, PathStroke};
 
-pub(super) const DECK_CUT: f32 = 22.0;
-pub(super) const LINE_RADIUS: f32 = 28.0;
+pub(super) const DECK_CUT: f32 = 14.0;
+pub(super) const LINE_RADIUS: f32 = 18.0;
 
 /// The Line is long and low, so its bar is wider.
 pub fn companion_bar_size(look: Look) -> Vec2 {
-    vec2(if look == Look::Line { 590.0 } else { 490.0 }, 90.0)
+    vec2(if look == Look::Line { 360.0 } else { 300.0 }, 56.0)
 }
 
 /// Which redesign the bar wears. `None` in [`State`] means Original's card.
@@ -137,7 +138,7 @@ impl State {
 
         let edge = look::edge(look, bar.night, Room::Talk);
         if look == Look::Line {
-            painter.rect(r.shrink(0.5), LINE_RADIUS, pal.bg, Stroke::new(3.0_f32, edge), egui::StrokeKind::Inside);
+            painter.rect(r.shrink(0.5), LINE_RADIUS, pal.bg, Stroke::new(2.0_f32, edge), egui::StrokeKind::Inside);
         } else {
             painter.add(PathShape {
                 points: look::cut(r, DECK_CUT, DECK_CUT),
@@ -146,7 +147,7 @@ impl State {
                 stroke: PathStroke::new(1.5_f32, edge),
             });
             for (at, d) in [(r.min, 1.0_f32), (r.max, -1.0)] {
-                let points = [(DECK_CUT, 0.0), (DECK_CUT + 10.0, 0.0), (0.0, DECK_CUT + 10.0), (0.0, DECK_CUT)];
+                let points = [(DECK_CUT, 0.0), (DECK_CUT + 6.0, 0.0), (0.0, DECK_CUT + 6.0), (0.0, DECK_CUT)];
                 painter.add(PathShape::convex_polygon(
                     points.map(|(x, y)| at + vec2(x * d, y * d)).to_vec(),
                     edge,
@@ -155,10 +156,14 @@ impl State {
             }
         }
 
+        // A pop-up label would cover a bar this small, so its own words name what you point at.
+        let mut names: Option<(&str, &str)> = None;
+        let lit = |resp: &egui::Response| resp.hovered() || resp.has_focus();
+
         // Empty space moves the bar as well as the dots. Everything after this sits on top and wins.
         let space = ui.interact(r, ui.id().with("bar-space"), egui::Sense::DRAG);
-        let grip_at = pos2(r.left() + 25.0, r.center().y - 13.0);
-        let gear_at = pos2(r.left() + 25.0, r.center().y + 17.0);
+        let grip_at = pos2(r.left() + 19.0, r.center().y - 12.0);
+        let gear_at = pos2(r.left() + 19.0, r.center().y + 13.0);
         let grip = control(ui, grip_at, "Move the floating bar", egui::Sense::drag());
         for drag in [&space, &grip] {
             if drag.drag_started_by(egui::PointerButton::Primary) {
@@ -166,33 +171,39 @@ impl State {
             }
         }
         for i in 0..6 {
-            let dot = vec2((i % 2) as f32 * 7.0 - 3.5, (i / 2) as f32 * 7.0 - 7.0);
-            painter.circle_filled(grip_at + dot, 1.8, pal.muted);
+            let dot = vec2((i % 2) as f32 * 5.0 - 2.5, (i / 2) as f32 * 5.0 - 5.0);
+            painter.circle_filled(grip_at + dot, 1.4, if lit(&grip) { pal.fg } else { pal.muted });
         }
         let gear = control(ui, gear_at, "Floating bar settings", egui::Sense::click());
         if gear.clicked() {
             preview.settings_open = !preview.settings_open;
         }
-        if gear.hovered() || gear.has_focus() || preview.settings_open {
-            painter.circle_filled(gear_at, 14.0, pal.surface2);
+        if lit(&gear) || preview.settings_open {
+            painter.circle_filled(gear_at, 11.0, pal.surface2);
         }
-        recording_card::paint_gear(&painter, gear_at, pal.fg);
+        symbol(&painter, gear_at, 14.0, Icon::Settings, pal.fg);
+        if lit(&grip) {
+            names = Some(("Drag to move", ""));
+        } else if lit(&gear) {
+            names = Some(("Bar settings", ""));
+        }
 
         let who = if look == Look::Line {
-            Rect::from_center_size(pos2(r.left() + 128.0, r.center().y), vec2(158.0, 70.0))
+            Rect::from_center_size(pos2(r.left() + 84.0, r.center().y), vec2(96.0, 43.0))
         } else {
-            Rect::from_center_size(pos2(r.left() + 93.0, r.center().y), vec2(94.0, 85.0))
+            Rect::from_center_size(pos2(r.left() + 62.0, r.center().y), vec2(56.0, 52.0))
         };
         // Finishing works like the button beside it. Commands and Ask Screen end with their key.
         let sample = self.demo_mode && !demo;
         let dictation = mode == Mode::Listening && !sample && !matches!(card.status, "Command Mode" | "Screen Assistant");
+        const FINISH: (&str, &str) = ("Finish", "Use these words");
         if dictation {
             let id = ui.id().with(("bar-character", card.generation));
-            let resp = ui
-                .interact(who, id, egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Finish talking");
+            let resp = ui.interact(who, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Finish talking"));
+            if lit(&resp) {
+                names = Some(FINISH);
+            }
             if clicked_cancel_for_recording(ctx, ui, &resp, card.generation) {
                 action = Action::Finish;
             }
@@ -203,25 +214,20 @@ impl State {
             lens::paint(&painter, who, &companion.lens, bar.night, true);
         }
 
-        let x = who.right() + 10.0;
-        let mut right = r.right() - 16.0;
+        let x = who.right() + 6.0;
+        let mut right = r.right() - 14.0;
         if preview.settings_open {
-            let gap = 7.0;
+            let gap = 6.0;
             let wide = ((right - x - gap * 2.0) / 3.0).floor();
             let choices = [("Dodge", preview.motion_enabled), ("Quiet", self.quiet_mode), ("Sounds", self.sounds)];
             for (i, (label, on)) in choices.into_iter().enumerate() {
                 let at = Rect::from_min_size(
-                    pos2(x + i as f32 * (wide + gap), r.center().y - 18.0),
-                    vec2(wide, 36.0),
+                    pos2(x + i as f32 * (wide + gap), r.center().y - 19.0),
+                    vec2(wide, 38.0),
                 );
                 let resp = ui
                     .interact(at, ui.id().with(("bar-setting", label)), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(match label {
-                        "Dodge" => "Move aside when the mouse comes near",
-                        "Quiet" => "Quiet mode, for whispering",
-                        _ => "Start, stop and done sounds",
-                    });
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Checkbox,
@@ -229,10 +235,13 @@ impl State {
                         format!("{label}: {}", if on { "On" } else { "Off" }),
                     )
                 });
-                plate(&painter, look, &pal, at, on, resp.hovered() || resp.has_focus());
+                plate(&painter, look, &pal, at, on, lit(&resp));
                 let ink = if on { pal.accent_fg } else { pal.fg };
-                let text = format!("{label} {}", if on { "on" } else { "off" });
-                painter.text(at.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), ink);
+                let text = format!("{label}\n{}", if on { "on" } else { "off" });
+                let mut job = egui::text::LayoutJob::simple(text, FontId::proportional(12.0), ink, f32::INFINITY);
+                job.halign = egui::Align::Center;
+                let text = painter.layout_job(job);
+                painter.galley(pos2(at.center().x, at.center().y - text.size().y / 2.0), text, ink);
                 if resp.clicked() {
                     action = match label {
                         "Dodge" => {
@@ -252,27 +261,28 @@ impl State {
             }
             right = x;
         } else if mode == Mode::Listening {
-            let buttons: &[(&'static str, bool, Action)] = if sample {
-                &[("Stop sample", false, Action::Cancel)]
+            type Button = ((&'static str, &'static str), Icon, Action);
+            const DISCARD: (&str, &str) = ("Discard", "Throw them away");
+            let buttons: &[Button] = if sample {
+                &[(("Stop sample", ""), Icon::Close, Action::Cancel)]
             } else if dictation {
-                &[("Discard", false, Action::Cancel), ("Finish", true, Action::Finish)]
+                &[(FINISH, Icon::Check, Action::Finish), (DISCARD, Icon::Close, Action::Cancel)]
             } else {
-                &[("Cancel", false, Action::Cancel)]
+                &[(("Cancel", "Do nothing"), Icon::Close, Action::Cancel)]
             };
-            for &(label, main, does) in buttons {
-                let ink = if main { pal.accent_fg } else { pal.fg };
-                let text = painter.layout_no_wrap(label.into(), FontId::proportional(15.0), ink);
-                let at = Rect::from_min_max(
-                    pos2(right - text.size().x - 26.0, r.center().y - 18.0),
-                    pos2(right, r.center().y + 18.0),
-                );
-                right = at.left() - 7.0;
+            for &(name, icon, does) in buttons {
+                let at = Rect::from_center_size(pos2(right - 14.0, r.center().y), vec2(30.0, 30.0));
+                right -= 36.0;
                 let resp = ui
-                    .interact(at, ui.id().with((label, card.generation)), egui::Sense::click())
+                    .interact(at, ui.id().with((name.0, card.generation)), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-                plate(&painter, look, &pal, at, main, resp.hovered() || resp.has_focus());
-                painter.galley(at.center() - text.size() / 2.0, text, ink);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.0));
+                let main = icon == Icon::Check;
+                plate(&painter, look, &pal, at, main, lit(&resp));
+                symbol(&painter, at.center(), 17.0, icon, if main { pal.accent_fg } else { pal.fg });
+                if lit(&resp) {
+                    names = Some(name);
+                }
                 if clicked_cancel_for_recording(ctx, ui, &resp, card.generation)
                     || (resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary))
                 {
@@ -282,21 +292,24 @@ impl State {
         }
 
         if !preview.settings_open {
-            let (title, hint) = words(card, self.polishing);
-            let room = (right - x - 4.0).max(0.0);
-            let line = |text: &str, size: f32, color: Color32| {
-                let mut job = egui::text::LayoutJob::simple_singleline(text.into(), FontId::proportional(size), color);
-                job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+            let (title, hint) = names.unwrap_or_else(|| words(card, self.polishing));
+            let room = (right - x).max(0.0);
+            let line = |text: &str, size: f32, color: Color32, rows: usize| {
+                let mut job = egui::text::LayoutJob::simple(text.into(), FontId::proportional(size), color, room);
+                job.wrap.max_rows = rows;
                 painter.layout_job(job)
             };
-            let (title, hint) = (line(title, 17.0, pal.fg), line(hint, 14.0, pal.muted));
-            let y = if hint.is_empty() { r.center().y - title.size().y / 2.0 } else { r.center().y - 1.0 - title.size().y };
+            // A message on its own may use both lines.
+            let alone = hint.is_empty();
+            let title = line(title, 14.0, pal.fg, if alone { 2 } else { 1 });
+            let hint = line(hint, 12.0, pal.muted, 1);
+            let y = if alone { r.center().y - title.size().y / 2.0 } else { r.center().y - title.size().y + 1.0 };
             painter.galley(pos2(x, y), title, pal.fg);
-            painter.galley(pos2(x, r.center().y + 3.0), hint, pal.muted);
+            painter.galley(pos2(x, r.center().y + 1.0), hint, pal.muted);
         }
 
         // The bar holds still while the mouse is on something you can use, and dodges everywhere else.
-        let left = Rect::from_min_max(r.min, pos2(if dictation { who.right() } else { r.left() + 44.0 }, r.bottom()));
+        let left = Rect::from_min_max(r.min, pos2(if dictation { who.right() } else { r.left() + 32.0 }, r.bottom()));
         let from = match mode {
             _ if preview.settings_open => x,
             Mode::Listening => right,
@@ -317,21 +330,25 @@ fn plate(painter: &egui::Painter, look: Look, pal: &Palette, at: Rect, main: boo
     let fill = if main { pal.accent } else { pal.surface2 };
     let edge = match (lit, main) {
         (true, _) => pal.fg,
-        (_, true) => Color32::TRANSPARENT,
+        (_, true) => pal.accent,
         _ => pal.line,
     };
     if look == Look::Line {
-        painter.rect(at, 14.0, fill, Stroke::new(1.5_f32, edge), egui::StrokeKind::Inside);
+        painter.rect(at, 9.0, fill, Stroke::new(1.5_f32, edge), egui::StrokeKind::Inside);
     } else {
-        painter.add(PathShape { points: look::cut(at, 9.0, 9.0), closed: true, fill, stroke: PathStroke::new(1.5_f32, edge) });
+        painter.add(PathShape { points: look::cut(at, 7.0, 7.0), closed: true, fill, stroke: PathStroke::new(1.5_f32, edge) });
     }
 }
 
 fn control(ui: &mut egui::Ui, at: Pos2, label: &'static str, sense: egui::Sense) -> egui::Response {
-    let resp = ui.interact(Rect::from_center_size(at, vec2(30.0, 30.0)), ui.id().with(label), sense);
+    let resp = ui.interact(Rect::from_center_size(at, vec2(26.0, 25.0)), ui.id().with(label), sense);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let cursor = if sense.senses_drag() { egui::CursorIcon::Grab } else { egui::CursorIcon::PointingHand };
-    resp.on_hover_cursor(cursor).on_hover_text(label)
+    resp.on_hover_cursor(cursor)
+}
+
+fn symbol(painter: &egui::Painter, at: Pos2, size: f32, icon: Icon, color: Color32) {
+    draw_icon(painter, Rect::from_center_size(at, vec2(size, size)), icon, color);
 }
 
 #[cfg(test)]
@@ -391,7 +408,121 @@ mod tests {
     }
 
     fn at(texts: &[(String, Rect)], label: &str) -> Pos2 {
-        texts.iter().find(|t| t.0 == label).unwrap_or_else(|| panic!("no {label} in {texts:?}")).1.center()
+        texts.iter().find(|t| t.0.starts_with(label)).unwrap_or_else(|| panic!("no {label} in {texts:?}")).1.center()
+    }
+
+    /// The nth symbol button from the right.
+    fn button(look: Look, n: usize) -> Pos2 {
+        let size = companion_bar_size(look);
+        pos2(size.x - 28.0 - n as f32 * 36.0, size.y / 2.0)
+    }
+
+    fn character(look: Look) -> Pos2 {
+        pos2(if look == Line { 84.0 } else { 62.0 }, companion_bar_size(look).y / 2.0)
+    }
+
+    fn gear(look: Look) -> Pos2 {
+        pos2(19.0, companion_bar_size(look).y / 2.0 + 13.0)
+    }
+
+    /// The name a screen reader hears for whatever is under this point when it is clicked.
+    fn clicked_name(ctx: &egui::Context, s: &mut State, card: &Card<'_>, pos: Pos2) -> Option<String> {
+        let mut name = None;
+        for pressed in [true, false] {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, companion_bar_size(s.bar_look.unwrap().look)));
+            let input = egui::RawInput { screen_rect, events: mouse(pos, pressed), ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                s.draw_recording_card(ctx, card, 0.0);
+            });
+            name = out.platform_output.events.into_iter().find_map(|e| match e {
+                egui::output::OutputEvent::Clicked(info) => info.label,
+                _ => name.clone(),
+            });
+        }
+        name
+    }
+
+    #[test]
+    fn the_bar_is_about_sixty_percent_of_its_first_size() {
+        for (look, first) in [(CommandDeck, vec2(490.0, 90.0)), (Line, vec2(590.0, 90.0))] {
+            let now = companion_bar_size(look) / first;
+            for share in [now.x, now.y] {
+                assert!((0.55..=0.65).contains(&share), "{look:?}: {now:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn symbols_have_names_and_pointing_at_one_says_what_it_does() {
+        for look in [CommandDeck, Line] {
+            for (status, n, name, says) in [
+                ("Listening", 0, "Finish", "Use these words"),
+                ("Listening", 1, "Discard", "Throw them away"),
+                ("Command Mode", 0, "Cancel", "Do nothing"),
+            ] {
+                let ctx = egui::Context::default();
+                let card = listening(status);
+                let mut s = bar(look, true, &card);
+                let texts = frame(&ctx, &mut s, &card, vec![]).1;
+                assert!(!texts.iter().any(|t| t.0 == name), "{look:?} {name} is a symbol until you point at it");
+                frame(&ctx, &mut s, &card, vec![egui::Event::PointerMoved(button(look, n))]);
+                let texts = frame(&ctx, &mut s, &card, vec![]).1;
+                for word in [name, says] {
+                    assert!(texts.iter().any(|t| t.0 == word), "{look:?} {name}: {texts:?}");
+                }
+                assert_eq!(clicked_name(&ctx, &mut s, &card, button(look, n)).as_deref(), Some(name), "{look:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_message_fits_without_being_shortened() {
+        for look in [CommandDeck, Line] {
+            for (recording, status) in [
+                (true, "Listening"),
+                (true, "Hands-free"),
+                (true, "Command Mode"),
+                (true, "Screen Assistant"),
+                (false, "Working…"),
+                (false, PASTE_CONFIRMED),
+                (false, TEXT_SENT),
+                (false, "No speech heard"),
+                (false, "Added to Voice test"),
+                (false, "Review in Draftr"),
+                (false, "Copied · Press Ctrl+V"),
+                (false, "Open Draftr to recover text"),
+                (false, "Check the original app first"),
+                (false, "Audio file transcription active"),
+                (false, "Meeting recording active"),
+                (false, "Assistant API key missing"),
+                (false, "Command Mode unavailable"),
+                (false, "Another window is on top"),
+            ] {
+                let ctx = egui::Context::default();
+                crate::app::install_fonts(&ctx);
+                let mut card = listening(status);
+                card.recording = recording;
+                if status == "Hands-free" {
+                    card.caption = "Tap hotkey to finish";
+                }
+                let mut s = bar(look, true, &card);
+                let size = companion_bar_size(look);
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+                let out = ctx.run(input, |ctx| {
+                    s.draw_recording_card(ctx, &card, 0.0);
+                });
+                for shape in &out.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        assert!(!t.galley.elided, "{look:?} shortened {:?}", t.galley.text());
+                        let at = Rect::from_min_size(t.pos, t.galley.size());
+                        assert!(Rect::from_min_size(Pos2::ZERO, size).shrink(3.0).contains_rect(at), "{look:?} {status}: {at:?}");
+                        if t.galley.text() == "Open Draftr to recover text" {
+                            assert!((at.center().y - size.y / 2.0).abs() < 2.0, "{look:?} a lone message sits in the middle: {at:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -400,9 +531,8 @@ mod tests {
             let ctx = egui::Context::default();
             let mut card = listening("Listening");
             let mut s = bar(look, false, &card);
-            let texts = frame(&ctx, &mut s, &card, vec![]).1;
-            let (finish, discard) = (at(&texts, "Finish"), at(&texts, "Discard"));
-            let character = pos2(if look == Line { 128.0 } else { 93.0 }, 45.0);
+            frame(&ctx, &mut s, &card, vec![]);
+            let (finish, discard, character) = (button(look, 0), button(look, 1), character(look));
             for (button, other, does) in [
                 (finish, discard, Action::Finish),
                 (discard, finish, Action::Cancel),
@@ -427,13 +557,11 @@ mod tests {
                 let card = listening(status);
                 let mut s = bar(look, true, &card);
                 let texts = frame(&ctx, &mut s, &card, vec![]).1;
-                assert!(!texts.iter().any(|t| t.0 == "Finish"), "{look:?} {status}");
                 assert!(texts.iter().any(|t| t.0 == status));
-                let character = pos2(if look == Line { 128.0 } else { 93.0 }, 45.0);
-                frame(&ctx, &mut s, &card, mouse(character, true));
-                assert_eq!(frame(&ctx, &mut s, &card, mouse(character, false)).0, Action::None);
-                frame(&ctx, &mut s, &card, mouse(at(&texts, "Cancel"), true));
-                assert_eq!(frame(&ctx, &mut s, &card, mouse(at(&texts, "Cancel"), false)).0, Action::Cancel);
+                for (spot, does) in [(character(look), Action::None), (button(look, 1), Action::None), (button(look, 0), Action::Cancel)] {
+                    frame(&ctx, &mut s, &card, mouse(spot, true));
+                    assert_eq!(frame(&ctx, &mut s, &card, mouse(spot, false)).0, does, "{look:?} {status}");
+                }
             }
         }
     }
@@ -491,9 +619,8 @@ mod tests {
             let card = listening("Listening");
             let mut s = bar(look, false, &card);
             frame(&ctx, &mut s, &card, vec![]);
-            let gear = pos2(25.0, 62.0);
-            frame(&ctx, &mut s, &card, mouse(gear, true));
-            frame(&ctx, &mut s, &card, mouse(gear, false));
+            frame(&ctx, &mut s, &card, mouse(gear(look), true));
+            frame(&ctx, &mut s, &card, mouse(gear(look), false));
             for (name, does) in [
                 ("Dodge", Action::SetLanternDodge as fn(bool) -> Action),
                 ("Quiet", Action::SetQuietMode),
@@ -502,7 +629,7 @@ mod tests {
                 for _ in 0..2 {
                     let texts = frame(&ctx, &mut s, &card, vec![]).1;
                     let label = texts.iter().find(|t| t.0.starts_with(name)).expect(name).0.clone();
-                    let was_on = label.ends_with(" on");
+                    let was_on = label.ends_with("on");
                     frame(&ctx, &mut s, &card, mouse(at(&texts, &label), true));
                     assert_eq!(frame(&ctx, &mut s, &card, mouse(at(&texts, &label), false)).0, does(!was_on), "{look:?}");
                 }
@@ -518,19 +645,19 @@ mod tests {
             let mut s = bar(look, false, &card);
             s.use_regular_recording_design(&card, true);
             s.recording_card.as_mut().unwrap().set_dodge(true);
-            let texts = frame(&ctx, &mut s, &card, vec![]).1;
+            frame(&ctx, &mut s, &card, vec![]);
             let work = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
             let size = s.companion_size(work.size()).unwrap();
             let edge = s.recording_card.as_mut().unwrap();
             let home = edge.place(work, size, 1.0, None, 0.0, true, false);
             let mut t = 0.0;
-            for on in [at(&texts, "Finish"), at(&texts, "Discard"), pos2(25.0, 62.0), pos2(93.0, 45.0)] {
+            for on in [button(look, 0), button(look, 1), gear(look), character(look)] {
                 for _ in 0..40 {
                     t += 1.0 / 60.0;
                     assert_eq!(edge.place(work, size, 1.0, Some(home + on.to_vec2()), t, true, false), home, "{look:?} {on:?}");
                 }
             }
-            let words = home + vec2(size.x * 0.5, 45.0);
+            let words = home + vec2(button(look, 1).x - 60.0, size.y / 2.0);
             let mut now = home;
             for _ in 0..60 {
                 t += 1.0 / 60.0;

@@ -578,10 +578,6 @@ fn icon_button(
 }
 
 pub(super) fn draw_gear(painter: &egui::Painter, gear_center: Pos2, pal: &LanternPalette) {
-    paint_gear(painter, gear_center, pal.text);
-}
-
-pub(super) fn paint_gear(painter: &egui::Painter, gear_center: Pos2, color: Color32) {
     let gear_outline = (0..32)
         .map(|i| {
             let angle = i as f32 * std::f32::consts::TAU / 32.0;
@@ -591,9 +587,9 @@ pub(super) fn paint_gear(painter: &egui::Painter, gear_center: Pos2, color: Colo
         .collect();
     painter.add(egui::Shape::closed_line(
         gear_outline,
-        Stroke::new(1.5_f32, color),
+        Stroke::new(1.5_f32, pal.text),
     ));
-    painter.circle_stroke(gear_center, 3.0, Stroke::new(1.5_f32, color));
+    painter.circle_stroke(gear_center, 3.0, Stroke::new(1.5_f32, pal.text));
 }
 
 #[cfg(test)]

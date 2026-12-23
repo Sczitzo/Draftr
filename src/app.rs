@@ -506,6 +506,7 @@ enum PCmd {
     ToggleSidebar,
     ToggleCleanup,
     ToggleQuietMode,
+    ToggleSounds,
     ToggleDictationOnly,
     ToggleDestination,
     ToggleExcludeFromCapture,
@@ -6888,7 +6889,7 @@ impl DraftrApp {
                 UiAction::SetLivePreview(v) => self.settings.live_preview = v,
                 UiAction::SetFloatingCard(v) => self.settings.floating_card = v,
                 UiAction::SetLanternDodge(v) => self.settings.lantern_dodge = v,
-                UiAction::SetSounds(v) => self.settings.sounds = v,
+                UiAction::SetSounds(on) => self.set_sounds(on),
                 UiAction::SetSoundPack(pack) => {
                     let normalized = pack.trim().to_ascii_lowercase();
                     if matches!(normalized.as_str(), "default" | "soft" | "crisp" | "minimal") {
@@ -13048,6 +13049,7 @@ impl DraftrApp {
                     {
                         actions.push(UiAction::RequestQuit);
                     }
+                    self.shell_speaker(ui, p, &mut actions);
                     ui.add_space(6.0);
                     let prev_pad = ui.spacing().button_padding;
                     ui.spacing_mut().button_padding = vec2(btn_pad_x, 5.0);
@@ -14768,6 +14770,7 @@ impl DraftrApp {
                             {
                                 actions.push(UiAction::RequestQuit);
                             }
+                            self.shell_speaker(ui, p, &mut actions);
                             if self.meeting_ui.active || self.meeting_ui.summarizing {
                                 ui.add_space(6.0);
                                 self.render_live_meeting_pill_rtl(ui, p, nav.show_wordmark, &mut actions);
@@ -15267,6 +15270,7 @@ impl DraftrApp {
                                 {
                                     actions.push(UiAction::RequestQuit);
                                 }
+                                self.shell_speaker(ui, p, &mut actions);
                                 if self.meeting_ui.active || self.meeting_ui.summarizing {
                                     ui.add_space(6.0);
                                     self.render_live_meeting_pill_rtl(ui, p, false, &mut actions);
@@ -16712,6 +16716,8 @@ impl DraftrApp {
         }
         cmds.push(("Action", "Toggle AI formatting".into(), PCmd::ToggleCleanup));
         cmds.push(("Action", "Toggle Quiet / whisper mode".into(), PCmd::ToggleQuietMode));
+        let sounds = if self.settings.sounds { "Turn sounds off" } else { "Turn sounds on" };
+        cmds.push(("Action", sounds.into(), PCmd::ToggleSounds));
         if !dict_only {
             cmds.push(("Action", "Switch dictation destination".into(), PCmd::ToggleDestination));
         }
@@ -16998,6 +17004,7 @@ impl DraftrApp {
                 PCmd::ToggleSidebar => self.toggle_sidebar(ctx),
                 PCmd::ToggleCleanup => self.settings.cleanup = !self.settings.cleanup,
                 PCmd::ToggleQuietMode => self.settings.quiet_mode = !self.settings.quiet_mode,
+                PCmd::ToggleSounds => self.set_sounds(!self.settings.sounds),
                 PCmd::ToggleDictationOnly => self.set_dictation_only(!self.settings.dictation_only),
                 PCmd::ToggleDestination => {
                     self.settings.destination = match self.settings.destination {
@@ -18157,7 +18164,7 @@ impl DraftrApp {
             }
             lantern::Action::SetLanternDodge(enabled) => self.settings.lantern_dodge = enabled,
             lantern::Action::SetQuietMode(enabled) => self.settings.quiet_mode = enabled,
-            lantern::Action::SetSounds(enabled) => self.settings.sounds = enabled,
+            lantern::Action::SetSounds(enabled) => self.set_sounds(enabled),
             lantern::Action::StepLanternStyle(delta) => {
                 let next = self.settings.lantern_style.step(delta);
                 self.settings.lantern_style = next;
