@@ -440,6 +440,12 @@ pub fn load() -> (DictionaryStore, Option<String>) {
     load_from(&dictionary_path())
 }
 
+/// For dictation. A damaged file is left alone here, because only the app can tell the user.
+pub fn load_read_only() -> DictionaryStore {
+    let path = dictionary_path();
+    crate::storage::read_with_retry(|| load_from_strict(&path)).unwrap_or_default()
+}
+
 /// Persists `DictionaryStore` atomically to a specific path.
 pub fn save_to(path: &Path, store: &DictionaryStore) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(store).map_err(std::io::Error::other)?;

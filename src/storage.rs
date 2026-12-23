@@ -1225,6 +1225,17 @@ pub(crate) fn load_json_with_quarantine<T>(
     (v, warn)
 }
 
+/// Try a read three times in 60 ms, because another program may hold the file for a moment.
+pub(crate) fn read_with_retry<T>(mut read: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for _ in 0..2 {
+        if let Ok(value) = read() {
+            return Ok(value);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    read()
+}
+
 #[derive(Debug)]
 pub struct SettingsLoadOutcome {
     pub settings: Settings,

@@ -2527,7 +2527,7 @@ fn load_effective_vocab_for_core(core: &Core, base_vocab: &str) -> String {
     }
     let dict_store = {
         let _io = core.dictionary_io.lock().unwrap();
-        crate::dictionary::load().0
+        crate::dictionary::load_read_only()
     };
     merge_effective_vocab(base_vocab, &dict_store.entries)
 }
@@ -4674,8 +4674,8 @@ fn handle_dictation_start(
                             (None, None)
                         } else {
                             (
-                                Some(crate::style_profile::load_style_profile()),
-                                Some(crate::transforms::load_transforms()),
+                                Some(crate::style_profile::load_style_profile_read_only()),
+                                Some(crate::transforms::load_transforms_read_only()),
                             )
                         };
                         let auto_recipe_active = !to_workspace
@@ -5972,7 +5972,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                                         let chunk_start_sample = out.carry_start_sample;
                                         let dict_entries = {
                                             let _io = drain_core.dictionary_io.lock().unwrap();
-                                            crate::dictionary::load().0.entries
+                                            crate::dictionary::load_read_only().entries
                                         };
                                         let chunk_res = transcribe_meeting_tracks(
                                             &drain_core,
@@ -6145,7 +6145,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let s = fin_core.settings().with_meetings_ai_override();
                         let dict_entries = {
                             let _io = fin_core.dictionary_io.lock().unwrap();
-                            crate::dictionary::load().0.entries
+                            crate::dictionary::load_read_only().entries
                         };
                         let drain_out = drain_handle
                             .and_then(|h| h.join().ok())
@@ -10342,7 +10342,7 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
                 ) {
                     let existing_entries = {
                         let _io = core.dictionary_io.lock().unwrap();
-                        crate::dictionary::load().0.entries
+                        crate::dictionary::load_read_only().entries
                     };
                     let tx_cb = tx.clone();
                     crate::winput::spawn_post_paste_edit_observer(
@@ -10554,7 +10554,7 @@ fn process_dictation_into_delivery(
         crate::dictionary::DictionaryStore::default()
     } else {
         let _io = core.dictionary_io.lock().unwrap();
-        crate::dictionary::load().0
+        crate::dictionary::load_read_only()
     };
     let effective_vocab = merge_effective_vocab(&s.vocab, &dict_store.entries);
     let exclusions = case_sensitive_vocab_exclusions(&dict_store.entries);
@@ -10670,8 +10670,8 @@ fn process_dictation_into_delivery(
         (None, None)
     } else {
         (
-            Some(crate::style_profile::load_style_profile()),
-            Some(crate::transforms::load_transforms()),
+            Some(crate::style_profile::load_style_profile_read_only()),
+            Some(crate::transforms::load_transforms_read_only()),
         )
     };
 

@@ -906,15 +906,34 @@ fn split_leading_word(text: &str) -> (&str, &str) {
     text.split_at(end)
 }
 
-fn is_often_after_has(word: &str) -> bool {
-    matches!(
-        word.to_lowercase().as_str(),
-        "been" | "got" | "gotten" | "had" | "become" | "taken" | "made" | "given" | "gone" | "come"
-            | "grown" | "changed" | "helped" | "worked" | "started" | "stopped" | "happened"
-            | "turned" | "lasted" | "cost" | "seemed" | "improved" | "caused" | "shown" | "proven"
-            | "led" | "brought" | "fallen" | "dropped" | "risen" | "increased" | "decreased"
-            | "continued" | "arrived" | "saved" | "taught"
-    )
+/// Whether "it's" before `word` means "it has", or might. It must not become "it is" then.
+fn may_mean_has(contraction: &str, word: &str, rest: &str) -> bool {
+    let word = word.to_lowercase();
+    if contraction == "there's" {
+        return matches!(word.as_str(), "been" | "got" | "gotten" | "had" | "come" | "gone");
+    }
+    match word.as_str() {
+        "been" | "got" | "gotten" | "had" | "become" | "gone" | "come" | "grown" | "changed"
+        | "helped" | "worked" | "started" | "stopped" | "happened" | "turned" | "lasted"
+        | "seemed" | "improved" | "fallen" | "dropped" | "risen" | "increased" | "decreased"
+        | "continued" | "arrived" | "failed" | "rained" | "snowed" => true,
+        // "It's made of steel" is "it is". "It's made us late" is "it has".
+        "made" | "saved" | "shown" | "lost" | "kept" => !reads_as_passive(rest, true),
+        "taken" | "given" | "caused" | "proven" | "led" | "brought" | "taught" | "cost" | "paid"
+        | "won" => !reads_as_passive(rest, false),
+        _ => false,
+    }
+}
+
+/// Whether what follows a word such as "made" shows that something was done to the subject.
+fn reads_as_passive(rest: &str, place_may_follow: bool) -> bool {
+    let next = split_leading_word(rest).0.to_lowercase();
+    match next.as_str() {
+        "" => !rest.trim_start().starts_with(|c: char| c.is_ascii_digit() || matches!(c, '$' | '€' | '£')),
+        "by" | "of" | "from" | "with" | "as" | "here" | "there" | "care" | "effective" => true,
+        "in" | "on" | "under" | "inside" => place_may_follow,
+        _ => false,
+    }
 }
 
 fn is_adverb_before_participle(word: &str) -> bool {
@@ -925,27 +944,44 @@ fn is_adverb_before_participle(word: &str) -> bool {
     )
 }
 
+/// Whether the sentence that `rest` belongs to ends with a question mark.
+fn ends_as_question(rest: &str) -> bool {
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '?' => return true,
+            '\n' => return false,
+            '.' | '!' if chars.peek().is_none_or(|c| c.is_whitespace()) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether the subject follows a contraction such as "don't", as it does in a question.
-fn is_inverted(before: &str, next_word: &str) -> bool {
-    let next = next_word.to_lowercase();
+fn is_inverted(before: &str, rest: &str) -> bool {
+    let next = split_leading_word(rest).0.to_lowercase();
     if matches!(next.as_str(), "i" | "you" | "he" | "she" | "it" | "we" | "they") {
         return true;
     }
     let before = before.trim_end();
-    let starts_clause = before.is_empty()
-        || before.ends_with(['.', '!', '?', ',', ';', ':', '\u{2013}', '\u{2014}'])
-        || matches!(
-            before.rsplit(char::is_whitespace).next().unwrap_or("").to_lowercase().as_str(),
-            "why" | "how" | "when" | "where" | "what" | "who" | "which" | "and" | "but" | "or" | "so"
-        );
-    starts_clause
-        && (next_word.starts_with(char::is_uppercase)
-            || matches!(
-                next.as_str(),
-                "this" | "that" | "these" | "those" | "there" | "the" | "a" | "an" | "my" | "your"
-                    | "his" | "her" | "its" | "our" | "their" | "anyone" | "anybody" | "anything"
-                    | "everyone" | "everybody" | "everything" | "someone" | "somebody" | "something"
-            ))
+    let last_word = before.rsplit(char::is_whitespace).next().unwrap_or("").to_lowercase();
+    let starts_sentence = before.is_empty()
+        || before.ends_with(['.', '!', '?'])
+        || matches!(last_word.as_str(), "why" | "how" | "when" | "where");
+    if ends_as_question(rest) {
+        return starts_sentence
+            || before.ends_with([',', ';', ':', '\u{2013}', '\u{2014}'])
+            || matches!(last_word.as_str(), "what" | "who" | "which" | "and" | "but" | "or" | "so");
+    }
+    // The question mark is missing, but no statement goes on like this.
+    starts_sentence
+        && matches!(
+            next.as_str(),
+            "this" | "that" | "these" | "those" | "there" | "the" | "a" | "an" | "my" | "your"
+                | "his" | "her" | "its" | "our" | "their" | "anyone" | "anybody" | "anything"
+                | "everyone" | "everybody" | "everything" | "someone" | "somebody" | "something"
+        )
 }
 
 fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> String {
@@ -1011,14 +1047,16 @@ fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> Str
                 input[tok_end..].chars().next(),
                 Some('"' | '\'' | '”' | '’' | '`')
             );
-        let (next_word, after_next) = split_leading_word(&input[tok_end..]);
         // "It's been" means "it has been", so it must not become "it is been".
-        let skip_ambiguous_s = matches!(lower.as_str(), "it's" | "that's" | "there's")
-            && (is_often_after_has(next_word)
-                || (is_adverb_before_participle(next_word)
-                    && is_often_after_has(split_leading_word(after_next).0)));
+        let skip_ambiguous_s = matches!(lower.as_str(), "it's" | "that's" | "there's") && {
+            let (mut word, mut rest) = split_leading_word(&input[tok_end..]);
+            if is_adverb_before_participle(word) {
+                (word, rest) = split_leading_word(rest);
+            }
+            may_mean_has(&lower, word, rest)
+        };
         // "Why don't we" must not become "Why do not we".
-        let asks_question = lower.ends_with("n't") && is_inverted(&input[..s], next_word);
+        let asks_question = lower.ends_with("n't") && is_inverted(&input[..s], &input[tok_end..]);
         if has_outer_quote_or_backtick
             || formatting::is_protected_span(input, &protected, s, tok_end)
             || overlaps(&vocab_ranges, s, tok_end)
@@ -1054,8 +1092,13 @@ fn expand_common_contractions_with_context(input: &str, vocabulary: &str) -> Str
     out
 }
 
-pub fn load_style_profile() -> StyleProfileStore {
-    load_style_profile_with_warning().0
+/// For dictation. A damaged file is left alone here, because only the app can tell the user.
+pub fn load_style_profile_read_only() -> StyleProfileStore {
+    let path = storage::data_dir().join(STYLE_FILENAME);
+    storage::read_with_retry(|| load_style_profile_from_strict(&path))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 pub fn load_style_profile_with_warning() -> (StyleProfileStore, Option<String>) {
@@ -1082,12 +1125,14 @@ pub fn load_style_profile_with_warning_from(path: &Path) -> (StyleProfileStore, 
     )
 }
 
-/// An error, not the defaults, when a saved file exists but cannot be read.
-pub fn load_style_profile_from_strict(path: &Path) -> Result<StyleProfileStore, String> {
+/// `None` when nothing is saved. An error, not the defaults, when a saved file cannot be read.
+pub fn load_style_profile_from_strict(path: &Path) -> Result<Option<StyleProfileStore>, String> {
     match std::fs::read_to_string(path) {
-        Ok(raw) if raw.trim().is_empty() => Ok(StyleProfileStore::default()),
-        Ok(raw) => parse_style_json(&raw).map_err(|e| format!("Could not parse {STYLE_FILENAME}: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StyleProfileStore::default()),
+        Ok(raw) if raw.trim().is_empty() => Ok(None),
+        Ok(raw) => parse_style_json(&raw)
+            .map(Some)
+            .map_err(|e| format!("Could not parse {STYLE_FILENAME}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("Could not read {STYLE_FILENAME}: {e}")),
     }
 }
@@ -1677,6 +1722,20 @@ mod tests {
             "It is on the shared drive, isn't it?",
             "It's taken three weeks to get here.",
             "That's finally made a difference.",
+            "Why don't customers get the email?",
+            "Why hasn't payment arrived?",
+            "Don't most clients pay on time?",
+            "Isn't one of you going?",
+            "Won't sales be upset?",
+            "Why isn't the price on the page.",
+            "It's lost its appeal.",
+            "It's rained all week.",
+            "It's paid for itself.",
+            "It's failed twice.",
+            "It's saved us a day.",
+            "It's taken at least 3 weeks.",
+            "It's cost $400 so far.",
+            "It's led to problems.",
         ] {
             assert_eq!(apply_style_switches(same, &formal), same);
         }
@@ -1688,6 +1747,19 @@ mod tests {
             ("It's supposed to ship on Friday.", "It is supposed to ship on Friday."),
             ("You've sent two files and they've arrived.", "You have sent two files and they have arrived."),
             ("She'll call when it'll suit you.", "She will call when it will suit you."),
+            ("The problem, however, isn't the price.", "The problem, however, is not the price."),
+            ("The file is large but isn't the final version.", "The file is large but is not the final version."),
+            ("He is new and isn't the manager.", "He is new and is not the manager."),
+            ("Anyone who isn't a member must register.", "Anyone who is not a member must register."),
+            ("Our supplier, which isn't Acme, will deliver it.", "Our supplier, which is not Acme, will deliver it."),
+            ("Also, don't Slack the client.", "Also, do not Slack the client."),
+            ("Don't CC the whole team.", "Do not CC the whole team."),
+            ("It's saved on the shared drive.", "It is saved on the shared drive."),
+            ("That's shown in the attached chart.", "That is shown in the attached chart."),
+            ("It's made of steel.", "It is made of steel."),
+            ("It's caused by a bug.", "It is caused by a bug."),
+            ("There's increased demand.", "There is increased demand."),
+            ("It's cost effective.", "It is cost effective."),
         ] {
             assert_eq!(apply_style_switches(said, &formal), want);
         }

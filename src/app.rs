@@ -378,15 +378,7 @@ struct LabStageMetric {
     status: &'static str,
 }
 
-fn read_with_retry<T>(mut read: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    for _ in 0..2 {
-        if let Ok(value) = read() {
-            return Ok(value);
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    read()
-}
+const TASK_GONE: &str = "That task is no longer in the list.";
 
 fn can_reload_speech_runtime_now(
     preview: bool,
@@ -4094,7 +4086,7 @@ impl DraftrApp {
     fn apply_dictionary_update_from(&mut self, path: &std::path::Path) {
         let loaded = {
             let _io = self.core.dictionary_io.lock().unwrap_or_else(|e| e.into_inner());
-            read_with_retry(|| crate::dictionary::load_from_strict(path))
+            storage::read_with_retry(|| crate::dictionary::load_from_strict(path))
         };
         // A file that is briefly locked is not an empty one. Keep the words already loaded.
         match loaded {
@@ -4631,7 +4623,12 @@ impl DraftrApp {
             }
             let is_live_dir = dir == storage::data_dir();
             if is_live_dir {
-                self.transforms = transforms::load_transforms();
+                match storage::read_with_retry(|| {
+                    transforms::load_transforms_from_strict(&dir.join("transforms.json"))
+                }) {
+                    Ok(store) => self.transforms = store,
+                    Err(e) => self.push_storage_warning(e),
+                }
                 let _ = self.refresh_style_profile_from_disk();
                 self.meeting_templates = meeting_qa::all_templates();
                 self.meeting_skills = meeting_qa::all_skills();
@@ -5342,9 +5339,23 @@ impl DraftrApp {
     /// Start every edit from the saved file. It may have been locked when Draftr last read it, and
     /// saving the defaults over it would lose the user's own samples.
     fn refresh_style_profile_from_disk(&mut self) -> Result<(), String> {
-        if let Some(path) = &self.style_profile_path {
-            self.style_profile =
-                read_with_retry(|| style_profile::load_style_profile_from_strict(path))?;
+        let Some(path) = self.style_profile_path.clone() else { return Ok(()) };
+        match storage::read_with_retry(|| style_profile::load_style_profile_from_strict(&path)) {
+            Ok(Some(saved)) => self.style_profile = saved,
+            // Never saved, or deleted since: what is loaded may be the only copy.
+            Ok(None) => {}
+            Err(e) => {
+                let (_, warning) = style_profile::load_style_profile_with_warning_from(&path);
+                if path.exists() {
+                    return Err(e);
+                }
+                // It was damaged and is now set aside. The loaded samples take its place.
+                style_profile::save_style_profile_to(&path, &self.style_profile)
+                    .map_err(|e| e.to_string())?;
+                if let Some(warning) = warning {
+                    self.push_storage_warning(warning);
+                }
+            }
         }
         Ok(())
     }
@@ -9140,7 +9151,10 @@ impl DraftrApp {
                         if let Ok(id) = rest.parse::<u64>() {
                             match self.try_mutate_tasks(|store| Ok(store.toggle_standalone(id, now_unix))) {
                                 Ok(Some(_)) => self.refresh_unified_tasks(),
-                                Ok(None) => {}
+                                Ok(None) => {
+                                    self.refresh_unified_tasks();
+                                    self.toast(TASK_GONE);
+                                }
                                 Err(e) => {
                                     self.push_storage_warning(format!("Could not save tasks: {e}"));
                                 }
@@ -9190,7 +9204,13 @@ impl DraftrApp {
                                 let meeting_res =
                                     self.core.set_meeting_action_item_done(mid, idx, next_done);
                                 match meeting_res {
-                                    Ok(_) => self.sync_meetings_ui(),
+                                    Ok(true) => self.sync_meetings_ui(),
+                                    Ok(false) => {
+                                        self.sync_meetings_ui();
+                                        self.refresh_unified_tasks();
+                                        self.toast(TASK_GONE);
+                                        continue;
+                                    }
                                     Err(e) => self.push_storage_warning(format!(
                                         "Could not save meeting task toggle: {e}"
                                     )),
@@ -11379,7 +11399,7 @@ impl DraftrApp {
                 UiEvent::TransformsUpdated => {
                     if !self.preview() {
                         let _io = self.core.transforms_io.lock().unwrap_or_else(|e| e.into_inner());
-                        match read_with_retry(|| {
+                        match storage::read_with_retry(|| {
                             transforms::load_transforms_from_strict(&storage::data_dir().join("transforms.json"))
                         }) {
                             Ok(store) => self.transforms = store,
@@ -23973,6 +23993,54 @@ mod close_policy_tests {
         assert_eq!(on_disk.config_for(category).auto_cleanup, AutoCleanupLevel::None);
         assert_eq!(app.style_profile, on_disk);
         std::fs::remove_file(&file).unwrap();
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn a_style_file_damaged_or_deleted_while_running_never_costs_the_loaded_samples() {
+        use crate::style_profile::{self, StyleCategory, StyleLevel};
+        use crate::ui::UiAction;
+
+        let profile = test_profile("style-damaged-while-running");
+        let mut app = make_test_app(&profile);
+        let dir = profile.join("style-data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(style_profile::STYLE_FILENAME);
+        app.style_profile_path = Some(file.clone());
+        let category = StyleCategory::Email;
+        app.style_profile.add_sample(category, "Written by me.", 1).unwrap();
+        let samples = app.style_profile.samples.clone();
+        let ctx = eframe::egui::Context::default();
+        for (damage, level) in [
+            (Some("{\"samples\": [{"), StyleLevel::Casual),
+            (Some(""), StyleLevel::Formal),
+            (None, StyleLevel::Casual),
+        ] {
+            match damage {
+                Some(text) => std::fs::write(&file, text).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+            app.handle_actions(&ctx, vec![UiAction::StyleSetLevel { category, level }]);
+            assert_eq!(app.style_profile.samples, samples, "{damage:?}");
+            assert_eq!(style_profile::load_style_profile_from(&file), app.style_profile);
+            assert_eq!(app.style_profile.config_for(category).level, level);
+        }
+        // The damaged text was set aside, not deleted.
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|f| {
+            std::fs::read_to_string(f.path()).is_ok_and(|t| t == "{\"samples\": [{")
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+        remove_test_profile(&profile);
+    }
+
+    #[test]
+    fn a_clicked_task_that_is_gone_says_so() {
+        use crate::ui::UiAction;
+        let profile = test_profile("task-gone");
+        let mut app = make_test_app(&profile);
+        let ctx = eframe::egui::Context::default();
+        app.handle_actions(&ctx, vec![UiAction::TaskToggle("manual:987654".into())]);
+        assert!(app.toast.as_ref().is_some_and(|t| t.0.contains("no longer")), "nothing was said");
         remove_test_profile(&profile);
     }
 
