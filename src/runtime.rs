@@ -735,6 +735,7 @@ mod tests {
             let (next, answer) = ask(short, 16, None);
             println!("canceled at {wait} ms: back after {canceled_after:?}, next answer {next:?} (alone {alone:?})");
             answer.expect("the next request must work");
+            assert!(canceled_after < Duration::from_millis(wait + 1_000), "canceling took {canceled_after:?}");
             assert!(next < alone + Duration::from_secs(2), "the canceled request was still running: {next:?}");
         }
     }

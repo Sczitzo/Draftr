@@ -1323,7 +1323,8 @@ impl<S> MeetingSource<S> {
 
     /// Whether nothing has been heard for longer than `limit`, as when a device stops without an error.
     fn went_quiet(&mut self, last_audio: Option<Instant>, limit: Duration) -> bool {
-        let limit = if self.is_silent() { limit * 3 } else { limit };
+        // One that stayed silent may only be slow to start, so opening it again waits longer.
+        let limit = if self.silent_tries > 0 { limit * 3 } else { limit };
         let heard = last_audio.is_some_and(|at| at >= self.opened);
         let quiet = last_audio.map_or(self.opened, |at| at.max(self.opened)).elapsed() > limit;
         if heard {
@@ -3376,6 +3377,8 @@ mod tests {
         assert_eq!((lost, speaker.stream), (false, Some(1)));
 
         // The same silence from the default speaker may mean it was replugged. None at all is gone.
+        let mut speaker = MeetingSource::new(1, "Speakers".into());
+        std::thread::sleep(limit * 2);
         assert!(speaker.speaker_is_lost(Some("Speakers"), None, limit));
         assert!(speaker.speaker_is_lost(None, Some(Instant::now()), limit));
         assert!(!speaker.speaker_is_lost(Some("Speakers"), Some(Instant::now()), limit));
@@ -3394,6 +3397,8 @@ mod tests {
         assert!(mic.went_quiet(None, limit));
         mic.follow(true, None, || Ok((1, "Mic".into())));
         assert_eq!(told(&mic), fine);
+        std::thread::sleep(limit * 2);
+        assert!(!mic.went_quiet(None, limit), "opening it again so soon would start its wait over");
         std::thread::sleep(limit * 2);
 
         // Opening it again changes nothing, so the user keeps seeing the problem.

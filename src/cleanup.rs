@@ -769,6 +769,17 @@ fn read_bounded_ureq_body(resp: ureq::Response, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// Windows words a missed read timeout as "A connection attempt failed", so its text is no guide.
+fn timed_out(t: &ureq::Transport) -> bool {
+    let text = t.to_string().to_ascii_lowercase();
+    text.contains("timed out")
+        || text.contains("timeout")
+        || (t.kind() == ureq::ErrorKind::Io
+            && std::error::Error::source(t)
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .is_some_and(|e| matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)))
+}
+
 fn friendly(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(code, r) => {
@@ -778,13 +789,15 @@ fn friendly(e: ureq::Error) -> String {
         ureq::Error::Transport(t) => {
             let s = t.to_string();
             let lower = s.to_ascii_lowercase();
-            if lower.contains("timed out") || lower.contains("timeout") {
+            if timed_out(&t) {
                 "the model took too long".into()
             } else if matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns)
                 || lower.contains("refused")
                 || lower.contains("connect")
             {
                 "Ollama isn't running".into()
+            } else if t.kind() == ureq::ErrorKind::Io {
+                "Ollama closed the connection before it answered".into()
             } else {
                 s
             }
@@ -1062,6 +1075,11 @@ fn check_local_model(
 
 fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// A canceled request fails with whatever the closed connection looks like.
+fn or_canceled(error: String, cancel: Option<&Arc<AtomicBool>>) -> String {
+    if is_cancelled(cancel) { "Request canceled.".into() } else { error }
 }
 
 fn is_reasoning_local_model(model: &str) -> bool {
@@ -1372,13 +1390,22 @@ impl ureq::ReadWrite for SharedConnection {
     }
 }
 
-/// The connection of one local AI request, so that a canceled request can hang up.
-struct HangUp {
+/// The connection of the local AI request that is running now.
+struct LocalAiLine {
     cancel: Arc<AtomicBool>,
+    over: AtomicBool,
     connection: Mutex<Option<SharedConnection>>,
 }
 
-impl ureq::TlsConnector for HangUp {
+impl LocalAiLine {
+    fn hang_up(&self) {
+        if let Some(connection) = self.connection.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = connection.tcp().and_then(|tcp| tcp.shutdown(std::net::Shutdown::Both));
+        }
+    }
+}
+
+impl ureq::TlsConnector for LocalAiLine {
     fn connect(
         &self,
         _host: &str,
@@ -1394,55 +1421,68 @@ impl ureq::TlsConnector for HangUp {
     }
 }
 
-/// Send a local AI request. The AI can stay silent for minutes while it reads a long prompt, so
-/// `cancel` closes the connection: the caller returns at once and the AI is free for the next request.
+/// While this lives, canceling closes the connection of the local AI request at once. The AI can
+/// stay silent for minutes, before its answer and in the middle of it, and it works on for nobody
+/// until the connection closes, while the next dictation has to wait.
+struct HangUpOnCancel(Arc<LocalAiLine>);
+
+impl HangUpOnCancel {
+    fn new(cancel: Option<&Arc<AtomicBool>>) -> Option<Self> {
+        let line = Arc::new(LocalAiLine {
+            cancel: cancel?.clone(),
+            over: AtomicBool::new(false),
+            connection: Mutex::default(),
+        });
+        let watched = line.clone();
+        std::thread::Builder::new()
+            .name("local-ai-cancel".into())
+            .spawn(move || {
+                while !watched.over.load(Ordering::Acquire) {
+                    if watched.cancel.load(Ordering::Acquire) {
+                        return watched.hang_up();
+                    }
+                    std::thread::sleep(CANCEL_CHECK);
+                }
+            })
+            .ok()?;
+        Some(Self(line))
+    }
+}
+
+impl Drop for HangUpOnCancel {
+    fn drop(&mut self) {
+        self.0.over.store(true, Ordering::Release);
+        self.0.hang_up();
+    }
+}
+
 fn post_to_local_ai(
     url: &str,
     auth: Option<&str>,
     body: Value,
     read_timeout: Duration,
-    cancel: Option<&Arc<AtomicBool>>,
-) -> Result<Result<ureq::Response, ureq::Error>, String> {
-    let request = |agent: &ureq::Agent, url: &str| match auth {
-        Some(auth) => agent.post(url).set("Authorization", auth),
-        None => agent.post(url),
-    };
-    let Some(cancel) = cancel else {
-        let scoped;
-        let agent = if read_timeout == STREAM_READ_TIMEOUT {
-            local_streaming_agent()
-        } else {
-            scoped = local_streaming_builder(read_timeout).build();
-            &scoped
-        };
-        return Ok(request(agent, url).send_json(body));
-    };
-    let line = Arc::new(HangUp { cancel: cancel.clone(), connection: Mutex::default() });
-    let agent = local_streaming_builder(read_timeout).tls_connector(line.clone()).build();
-    // Still plain HTTP on this PC: ureq hands over the connection only for an "https" address.
-    let request = request(&agent, &url.replacen("http://", "https://", 1));
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("local-ai-request".into())
-        .spawn(move || {
-            let _ = tx.send(request.send_json(body));
-        })
-        .map_err(|e| format!("Could not start the local AI request: {e}"))?;
-    loop {
-        match rx.recv_timeout(CANCEL_CHECK) {
-            Ok(response) => return Ok(response),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::Acquire) => {
-                if let Some(connection) = line.connection.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = connection.tcp().and_then(|tcp| tcp.shutdown(std::net::Shutdown::Both));
-                }
-                return Err("Request canceled.".into());
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("The local AI request stopped unexpectedly.".into());
-            }
+    line: Option<&HangUpOnCancel>,
+) -> Result<ureq::Response, ureq::Error> {
+    let (scoped, secure_url);
+    let (agent, url) = match line {
+        // Still plain HTTP on this PC: ureq hands over the connection only for an "https" address.
+        Some(line) => {
+            scoped = local_streaming_builder(read_timeout).tls_connector(line.0.clone()).build();
+            secure_url = url.replacen("http://", "https://", 1);
+            (&scoped, secure_url.as_str())
         }
+        None if read_timeout == STREAM_READ_TIMEOUT => (local_streaming_agent(), url),
+        None => {
+            scoped = local_streaming_builder(read_timeout).build();
+            (&scoped, url)
+        }
+    };
+    let request = agent.post(url);
+    match auth {
+        Some(auth) => request.set("Authorization", auth),
+        None => request,
     }
+    .send_json(body)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1468,6 +1508,7 @@ fn ollama_chat_at_base_url(
     let stream = stream_idle_timeout.is_some();
     let agent = if stream { local_streaming_agent() } else { local_agent() };
     check_local_model(agent, url, model, timeout, allow_cached_verify)?;
+    let line = HangUpOnCancel::new(cancel);
     let send_chat = |include_think_false: bool| -> Result<Result<ureq::Response, ureq::Error>, String> {
         if is_cancelled(cancel) {
             return Err("Request canceled.".into());
@@ -1494,7 +1535,7 @@ fn ollama_chat_at_base_url(
         if let Some(idle_timeout) = stream_idle_timeout {
             // Avoid `.timeout(remaining)` on streaming requests: ureq 2.12.1 overwrites the
             // socket read timeout with the full deadline, defeating the idle limit.
-            post_to_local_ai(&chat_url, None, body, remaining.min(idle_timeout), cancel)
+            Ok(post_to_local_ai(&chat_url, None, body, remaining.min(idle_timeout), line.as_ref()))
         } else {
             Ok(agent.post(&chat_url).timeout(remaining).send_json(body))
         }
@@ -1531,7 +1572,7 @@ fn ollama_chat_at_base_url(
 
     let output = if stream {
         let mut reader = BufReader::new(resp.into_reader());
-        read_ollama_ndjson_stream(&mut reader, deadline, cancel, on_chunk)?
+        read_ollama_ndjson_stream(&mut reader, deadline, cancel, on_chunk).map_err(|e| or_canceled(e, cancel))?
     } else {
         let response: Value = resp
             .into_json()
@@ -1641,8 +1682,7 @@ fn local_compat_error(error: ureq::Error, api_key: &str) -> String {
             }
         }
         ureq::Error::Transport(t) => {
-            let lower = t.to_string().to_ascii_lowercase();
-            if lower.contains("timed out") || lower.contains("timeout") {
+            if timed_out(&t) {
                 "the model took too long".into()
             } else {
                 "Built-in local AI could not be reached.".into()
@@ -1892,7 +1932,8 @@ fn local_openai_compat_stream_with(
     let auth = format!("Bearer {api_key}");
     // Avoid `.timeout(remaining)` on streaming requests (ureq 2.12 overwrites the socket read
     // timeout with the full deadline); bound socket reads by the configured idle limit.
-    let resp = post_to_local_ai(&url, Some(&auth), payload, remaining.min(idle_timeout), cancel)?
+    let line = HangUpOnCancel::new(cancel);
+    let resp = post_to_local_ai(&url, Some(&auth), payload, remaining.min(idle_timeout), line.as_ref())
         .map_err(|e| {
             if is_cancelled(cancel) {
                 "Request canceled.".into()
@@ -1902,6 +1943,7 @@ fn local_openai_compat_stream_with(
         })?;
     let mut reader = BufReader::new(resp.into_reader());
     read_openai_compat_sse_stream(&mut reader, deadline, cancel, on_chunk).map_err(|e| {
+        let e = or_canceled(e, cancel);
         // Every local AI reports a missed deadline in the same words, which callers look for.
         if e == STREAM_TIMED_OUT { "the model took too long".into() } else { scrub_secret(&e, api_key) }
     })
@@ -3917,8 +3959,7 @@ where
                 if is_cancelled(cancel) {
                     return Err("Request canceled.".into());
                 }
-                let t_lower = t.to_string().to_ascii_lowercase();
-                let diag_reason = if t_lower.contains("timed out") || t_lower.contains("timeout") {
+                let diag_reason = if timed_out(&t) {
                     "transport_timeout"
                 } else {
                     "transport_unreachable"
@@ -4110,8 +4151,7 @@ fn cloud_error(provider: PromptProvider, error: ureq::Error) -> String {
             format_cloud_status_error(provider, code, &body, retry_header.as_deref(), wait_hint)
         }
         ureq::Error::Transport(t) => {
-            let lower = t.to_string().to_ascii_lowercase();
-            let reason = if lower.contains("timed out") || lower.contains("timeout") {
+            let reason = if timed_out(&t) {
                 "timed out before responding"
             } else {
                 "could not be reached"
@@ -5648,6 +5688,7 @@ pub(crate) fn ask_screen_assistant_ollama(
     check_local_model(agent, base_url, model, timeout, true)
         .map_err(|e| translate_ollama_vision_error(&e))?;
     let chat_url = format!("{base_url}/api/chat");
+    let line = HangUpOnCancel::new(cancel);
     let send_vision = |disable_think: bool| -> Result<Result<ureq::Response, ureq::Error>, String> {
         if is_cancelled(cancel) {
             return Err("Request canceled.".into());
@@ -5665,14 +5706,7 @@ pub(crate) fn ask_screen_assistant_ollama(
             disable_think,
         );
         let resp = if stream {
-            let scoped;
-            let stream_agent = if remaining < STREAM_READ_TIMEOUT {
-                scoped = local_streaming_builder(remaining).build();
-                &scoped
-            } else {
-                agent
-            };
-            stream_agent.post(&chat_url).send_json(payload)
+            post_to_local_ai(&chat_url, None, payload, remaining.min(STREAM_READ_TIMEOUT), line.as_ref())
         } else {
             agent.post(&chat_url).timeout(remaining).send_json(payload)
         };
@@ -5708,7 +5742,7 @@ pub(crate) fn ask_screen_assistant_ollama(
     let output = if stream {
         let mut reader = BufReader::new(resp.into_reader());
         read_ollama_ndjson_stream(&mut reader, deadline, cancel, on_chunk)
-            .map_err(|e| translate_ollama_vision_error(&e))?
+            .map_err(|e| translate_ollama_vision_error(&or_canceled(e, cancel)))?
     } else {
         let response: Value = resp
             .into_json()
@@ -7420,14 +7454,8 @@ mod local_tests {
                 std::thread::spawn(move || {
                     let mut stream = stream;
                     let mut request = [0u8; 4096];
-                    let n = stream.read(&mut request).unwrap_or(0);
-                    if request[..n].starts_with(b"POST /api/chat") || request[..n].starts_with(b"POST /v1/") {
-                        let _ = stream.write_all(reply);
-                    } else {
-                        let body = r#"{"models":[{"name":"m:latest","model":"m:latest"}],"capabilities":["completion"]}"#;
-                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                        return;
-                    }
+                    let _ = stream.read(&mut request);
+                    let _ = stream.write_all(reply);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
                     let ended = loop {
                         match stream.read(&mut request) {
@@ -7443,26 +7471,53 @@ mod local_tests {
         (addr, calls)
     }
 
+    /// Ask a local AI in one of the ways the app does.
+    fn ask_local_ai(
+        way: &str,
+        addr: std::net::SocketAddr,
+        limit: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<String, String> {
+        let url = format!("http://{addr}");
+        mark_verified(&url, "m", Instant::now());
+        match way {
+            "built-in" => local_openai_compat_stream_with(
+                &url, "key", "m", false, "System", "Prompt", limit, 64, None, limit, cancel, None,
+            ),
+            "Ollama" => ollama_chat_at_base_url(
+                &url, "m", "System", "Prompt", limit, true, None, 64, Some(limit), cancel, None,
+            ),
+            _ => ask_screen_assistant_ollama(&url, "m", "System", "Prompt", "aW1n", limit, true, cancel, None),
+        }
+    }
+
+    /// The start of an answer that never ends.
+    const STARTED_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+        data: {\"choices\":[{\"finish_reason\":null,\"delta\":{}}],\"prompt_progress\":{\"n\":1}}\n\n";
+    const STARTED_OLLAMA_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n\
+        {\"message\":{\"content\":\"One\"},\"done\":false}\n";
+    const LOCAL_AI_ANSWERS: [(&str, &[u8]); 6] = [
+        ("built-in", b""),
+        ("built-in", STARTED_ANSWER),
+        ("Ollama", b""),
+        ("Ollama", STARTED_OLLAMA_ANSWER),
+        ("screen", b""),
+        ("screen", STARTED_OLLAMA_ANSWER),
+    ];
+
     #[test]
     fn a_step_that_runs_out_of_time_is_tried_with_less_text() {
-        let (addr, _calls) = stalling_local_ai(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-              data: {\"choices\":[{\"finish_reason\":null,\"delta\":{}}],\"prompt_progress\":{\"n\":1}}\n\n",
-        );
-        let limit = Duration::from_millis(300);
-        let error = local_openai_compat_stream_with(
-            &format!("http://{addr}"), "key", "m", false, "System", "Prompt",
-            limit, 64, None, limit, None, None,
-        )
-        .unwrap_err();
-        assert!(may_work_with_less(&error), "{error}");
+        for (way, answer) in LOCAL_AI_ANSWERS {
+            let (addr, _calls) = stalling_local_ai(answer);
+            let error = ask_local_ai(way, addr, Duration::from_millis(600), None).unwrap_err();
+            assert!(may_work_with_less(&error), "{way}, {} bytes: {error}", answer.len());
+        }
     }
 
     #[test]
     fn canceling_does_not_wait_for_an_ai_that_is_still_reading() {
-        let (addr, calls) = stalling_local_ai(b"");
-        let patient = Duration::from_secs(60);
-        for ollama in [false, true] {
+        for (way, answer) in LOCAL_AI_ANSWERS {
+            let (addr, calls) = stalling_local_ai(answer);
             let cancel = Arc::new(AtomicBool::new(false));
             let later = cancel.clone();
             std::thread::spawn(move || {
@@ -7470,21 +7525,29 @@ mod local_tests {
                 later.store(true, Ordering::Release);
             });
             let started = Instant::now();
-            let url = format!("http://{addr}");
-            let error = if ollama {
-                ollama_chat_at_base_url(
-                    &url, "m", "System", "Prompt", patient, true, None, 64, Some(patient), Some(&cancel), None,
-                )
-            } else {
-                local_openai_compat_stream_with(
-                    &url, "key", "m", false, "System", "Prompt", patient, 64, None, patient, Some(&cancel), None,
-                )
-            }
-            .unwrap_err();
-            assert_eq!(error, "Request canceled.", "Ollama: {ollama}");
-            assert!(started.elapsed() < Duration::from_secs(2), "Ollama: {ollama}, {:?}", started.elapsed());
+            let error = ask_local_ai(way, addr, Duration::from_secs(60), Some(&cancel)).unwrap_err();
+            let case = format!("{way}, {} bytes", answer.len());
+            assert_eq!(error, "Request canceled.", "{case}");
+            assert!(started.elapsed() < Duration::from_secs(2), "{case}: {:?}", started.elapsed());
             // Otherwise the AI keeps working on it, and the next dictation has to wait.
-            assert_eq!(calls.recv_timeout(Duration::from_secs(6)), Ok(true), "Ollama: {ollama}, still connected");
+            assert_eq!(calls.recv_timeout(Duration::from_secs(6)), Ok(true), "{case}: still connected");
+        }
+    }
+
+    #[test]
+    fn an_ai_that_hangs_up_gets_a_plain_message() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                while stream.read(&mut [0u8; 4096]).is_ok_and(|n| n > 0) {}
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        for way in ["built-in", "Ollama"] {
+            let error = ask_local_ai(way, addr, Duration::from_secs(5), Some(&cancel)).unwrap_err();
+            assert!(!error.contains("://") && !error.contains("Network Error"), "{way}: {error}");
         }
     }
 
@@ -7872,11 +7935,12 @@ mod local_tests {
             PromptProvider::OpenAi,
             Instant::now() + Duration::from_secs(5),
             None,
-            |rem| timeout_agent.post(&format!("http://{addr_to}/slow")).timeout(rem).send_string("{}"),
+            // `.timeout()` would replace the short read timeout.
+            |_| timeout_agent.post(&format!("http://{addr_to}/slow")).send_string("{}"),
         )
         .unwrap_err();
         let _ = h_to.join();
-        assert!(err_to.contains("timed out") || err_to.contains("could not be reached"));
+        assert!(err_to.contains("timed out"), "{err_to}");
         assert_eq!(hits_to.load(Ordering::SeqCst), 1, "must not duplicate paid POST on read timeout");
 
         // 4. Streaming parsers for Ollama NDJSON, OpenAI SSE, Anthropic SSE, Gemini SSE + mid-stream cancel.

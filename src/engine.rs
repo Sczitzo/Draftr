@@ -989,11 +989,24 @@ impl Core {
     }
 
     fn meeting_busy_message(&self) -> &'static str {
-        if self.meeting_needs_audio() {
-            "A meeting recording is already in progress."
-        } else {
+        if self.meeting_only_summarizing() {
             "The last meeting is still being summarized. Wait for it to finish, or cancel the summary."
+        } else {
+            "A meeting recording is already in progress."
         }
+    }
+
+    pub(crate) fn meeting_blocks_import_message(&self) -> &'static str {
+        if self.meeting_only_summarizing() {
+            "Wait for the meeting summary to finish, or cancel it, before transcribing an audio file."
+        } else {
+            "Finish the active meeting before transcribing an audio file."
+        }
+    }
+
+    /// The meeting is over and transcribed. Only its summary is still being written.
+    pub fn meeting_only_summarizing(&self) -> bool {
+        self.meeting_active() && !self.meeting_needs_audio()
     }
 
     /// A meeting is being recorded or transcribed right now.
@@ -1578,7 +1591,7 @@ impl Core {
             return Err("Finish the current dictation before transcribing an audio file.".into());
         }
         if self.meeting_active() {
-            return Err("Finish the active meeting before transcribing an audio file.".into());
+            return Err(self.meeting_blocks_import_message().into());
         }
         if !path.is_file() {
             return Err("The selected audio file could not be found.".into());
@@ -1630,7 +1643,7 @@ impl Core {
         {
             Some("Finish the current dictation before transcribing an audio file.")
         } else if self.meeting_active() {
-            Some("Finish the active meeting before transcribing an audio file.")
+            Some(self.meeting_blocks_import_message())
         } else if self.benchmark_active.load(Ordering::Acquire) {
             Some("Finish the speech benchmark before transcribing an audio file.")
         } else {

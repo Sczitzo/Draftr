@@ -1108,7 +1108,7 @@ pub struct UiView<'a> {
     pub clipboard_recovery: bool,
     pub assistant_reply: Option<&'a crate::engine::AssistantReply>,
     pub assistant_speaking: bool,
-    /// A meeting is being recorded or transcribed, so nothing else can use the speech model.
+    /// A meeting is being recorded or transcribed.
     pub meeting_active: bool,
     /// Only the summary of the last meeting is still running. Dictation works.
     pub meeting_summarizing: bool,

@@ -5098,7 +5098,11 @@ impl DraftrApp {
 
     fn set_dictation_only(&mut self, enabled: bool) {
         if enabled && (self.meeting_ui.active || self.meeting_ui.summarizing) {
-            self.toast("Stop the active meeting recording before switching to Dictation Only.");
+            self.toast(if self.core.meeting_only_summarizing() {
+                "Wait for the meeting summary to finish, or cancel it, before switching to Dictation Only."
+            } else {
+                "Stop the active meeting recording before switching to Dictation Only."
+            });
             return;
         }
         self.flush_all_debounced();
@@ -12284,7 +12288,7 @@ impl DraftrApp {
         } else if self.snap.phase != Phase::Idle {
             Some("Finish the current dictation before transcribing an audio file.")
         } else if self.meeting_ui.active || self.meeting_ui.summarizing {
-            Some("Finish the active meeting before transcribing an audio file.")
+            Some(self.core.meeting_blocks_import_message())
         } else if self.runtime.benchmarker.is_active() {
             Some("Finish or cancel the active benchmark before transcribing an audio file.")
         } else if matches!(self.snap.engine, EngineState::Loading) {
@@ -12561,7 +12565,11 @@ impl DraftrApp {
             return Some("Finish or cancel the recording first.");
         }
         if self.core.meeting_active() || self.meeting_ui.summarizing {
-            return Some("Stop or cancel the active meeting recording first.");
+            return Some(if self.core.meeting_only_summarizing() {
+                "Wait for the meeting summary to finish, or cancel it, first."
+            } else {
+                "Stop or cancel the active meeting recording first."
+            });
         }
         if self.core.file_import_active() {
             return Some("Wait for or cancel the active audio file transcription first.");
@@ -12721,7 +12729,11 @@ impl DraftrApp {
             return reject(&self.core, "Finish or cancel the recording, then close Draftr.");
         }
         if self.core.meeting_active() {
-            return reject(&self.core, "Stop or cancel the active meeting recording, then close Draftr.");
+            return reject(&self.core, if self.core.meeting_only_summarizing() {
+                "Wait for the meeting summary to finish, or cancel it, then close Draftr."
+            } else {
+                "Stop or cancel the active meeting recording, then close Draftr."
+            });
         }
         if self.core.file_import_active() {
             return reject(&self.core, "Wait for or cancel the active audio file transcription, then close Draftr.");
@@ -20327,7 +20339,8 @@ mod close_policy_tests {
                 m.transcribing = true;
                 m.summarizing = summarizing;
             }
-            app.sync_meetings_ui();
+            // The preview keeps its sample meetings, so it is told directly.
+            super::sync_meeting_ui_from_core(&mut app.meeting_ui, &mut app.last_meeting_notes_ver, &app.core);
             let mut drawn = String::new();
             for _ in 0..3 {
                 let input = egui::RawInput {
@@ -20343,6 +20356,12 @@ mod close_policy_tests {
             }
             assert!(drawn.contains("Quiet Mode"), "the Home page was not drawn: {drawn}");
             assert_eq!(drawn.contains("Ask screen"), offered, "summarizing: {summarizing}\n{drawn}");
+            // What still has to wait says what it is waiting for.
+            let waits = [app.file_import_busy_reason(), app.update_restart_block_reason()];
+            assert!(
+                waits.iter().all(|reason| reason.is_some_and(|why| why.contains("summary") == summarizing)),
+                "summarizing: {summarizing}, {waits:?}"
+            );
         }
         remove_test_profile(&path);
     }
