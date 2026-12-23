@@ -3815,28 +3815,31 @@ fn render_general_screen_assistant_card(
         } else {
             super::assistant_capture_disclosure(is_live)
         };
-        setting_status_row(
-            ui,
-            p,
-            "Assistant engine",
-            capture_notice,
-            Some("Choose Gemini Live for instant spoken replies with live transcript (press Esc to stop), or streaming text + TTS."),
-            |ui| {
-                if widgets::styled_combo(
-                    ui,
-                    "settings_assistant_engine",
-                    &mut selected_engine,
-                    engine_lbl,
-                    245.0,
-                    &engine_opts,
-                ) {
-                    actions.push(UiAction::SetAssistantEngine {
-                        provider: selected_engine.0,
-                        live_mode: selected_engine.1,
-                    });
-                }
-            },
-        );
+        let engine_row = ui.scope(|ui| {
+            setting_status_row(
+                ui,
+                p,
+                "Assistant engine",
+                capture_notice,
+                Some("Choose Gemini Live for instant spoken replies with live transcript (press Esc to stop), or streaming text + TTS."),
+                |ui| {
+                    if widgets::styled_combo(
+                        ui,
+                        "settings_assistant_engine",
+                        &mut selected_engine,
+                        engine_lbl,
+                        245.0,
+                        &engine_opts,
+                    ) {
+                        actions.push(UiAction::SetAssistantEngine {
+                            provider: selected_engine.0,
+                            live_mode: selected_engine.1,
+                        });
+                    }
+                },
+            );
+        });
+        view.tour_registry.track("settings.assistant_engine", &engine_row.response);
 
         if view.settings.assistant_provider == PromptProvider::Local {
             ui.add_space(6.0);

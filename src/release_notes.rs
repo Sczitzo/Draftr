@@ -34,6 +34,8 @@ pub enum HighlightVisual {
     ScratchpadSplitAndVoice,
     UnifiedTasksDueAndUndo,
     InsightsAndPrivateAskScreen,
+    AskScreenSendsLast,
+    AskScreenCutOff,
 }
 
 #[allow(dead_code)]
@@ -80,6 +82,21 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.27.4",
+        date: "December 2026",
+        summary: "Ask Screen sends only when you finish, keeps other windows out of the picture, and says when an answer was cut off.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Ask Screen sends only when you finish",
+                detail: "Gemini Live now gets the picture and your voice only after you finish asking. Press Esc before then and nothing is sent. If you switch AI services while asking, or another window would end up in the picture, Draftr stops and tells you why.",
+            },
+            ReleaseHighlight {
+                title: "Cut-off answers say so",
+                detail: "An answer that stops early is marked incomplete, and answers you dismiss stay closed. Hide reply after is now called Close floating bar after, because the answer stays in Draftr until you dismiss it.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.27.3",
         date: "December 2026",
@@ -963,13 +980,23 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.27.4" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.27.4", 0) => HighlightSpotlight {
+            visual: HighlightVisual::AskScreenSendsLast,
+            cta_label: "Show assistant engine",
+            target: HighlightTarget::Feature("settings.assistant_engine"),
+        },
+        ("1.27.4", 1) => HighlightSpotlight {
+            visual: HighlightVisual::AskScreenCutOff,
+            cta_label: "Show the timer",
+            target: HighlightTarget::Feature("settings.reply_delay"),
+        },
         ("1.27.3", 0) => HighlightSpotlight {
             visual: HighlightVisual::AppUpdates,
             cta_label: "Open Voice & AI",
