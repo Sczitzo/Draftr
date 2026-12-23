@@ -155,7 +155,7 @@ const SECRET_TOKEN_REGEX_SOURCES: &[(&str, &str)] = &[
     (r"\bsk-(?:proj-|ant-|svcacct-|admin-|or-v1-)?[A-Za-z0-9_-]{8,}", "[REDACTED]"),
     (r"\bsk_[A-Za-z0-9_-]{16,}", "[REDACTED]"),
     (r"\bAIza[A-Za-z0-9_-]{12,}", "[REDACTED]"),
-    (r"\b(?:gh[pousr]|github_pat|glpat)_[A-Za-z0-9_-]{10,}", "[REDACTED]"),
+    (r"\b(?:(?:gh[pousr]|github_pat)_|glpat[-_])[A-Za-z0-9_-]{10,}", "[REDACTED]"),
     (r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b", "[REDACTED]"),
     (
         r"(?i)\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]+@",
@@ -1814,6 +1814,7 @@ mod tests {
             "my key is sk-proj-1234567890abcdef",
             "google key AIzaSyA123456789012345",
             "token ghp_1234567890abcdef",
+            concat!("gitlab glpat-", "1234567890abcdefABCD"),
             "-----BEGIN PRIVATE KEY-----\nabc",
         ] {
             let err = validate_feedback_payload(secret_note, "1.23.1", "").unwrap_err();

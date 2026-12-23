@@ -9528,7 +9528,8 @@ impl DraftrApp {
                     }
                 }
                 UiAction::VocabTriageUndo => {
-                    if let Some(rec) = self.insights_ui.vocab_undo.take() {
+                    // Keep the record until the undo works, so it can be tried again.
+                    if let Some(rec) = self.insights_ui.vocab_undo.clone() {
                         match rec {
                             crate::ui::VocabTriageUndoRecord::AddedTerm {
                                 entry_id,
@@ -9539,6 +9540,7 @@ impl DraftrApp {
                                     store.remove_entry(entry_id);
                                     Ok(())
                                 }).is_ok() {
+                                    self.insights_ui.vocab_undo = None;
                                     if was_dismissed {
                                         let _ = crate::settings_bridge::dismiss_vocab_word(
                                             &mut self.settings,
@@ -9562,6 +9564,7 @@ impl DraftrApp {
                                     }
                                     Ok(())
                                 }).is_ok() {
+                                    self.insights_ui.vocab_undo = None;
                                     self.insights_ui.vocab_session_reviewed =
                                         self.insights_ui.vocab_session_reviewed.saturating_sub(1);
                                     self.sync_vocab_from_dictionary(true);
@@ -9569,6 +9572,7 @@ impl DraftrApp {
                                 }
                             }
                             crate::ui::VocabTriageUndoRecord::DismissedTerm(term) => {
+                                self.insights_ui.vocab_undo = None;
                                 let term_lower = term.to_lowercase();
                                 self.settings
                                     .vocab_dismissed
@@ -9587,6 +9591,7 @@ impl DraftrApp {
                                     }
                                     Ok(())
                                 }).is_ok() {
+                                    self.insights_ui.vocab_undo = None;
                                     self.insights_ui.vocab_session_reviewed =
                                         self.insights_ui.vocab_session_reviewed.saturating_sub(1);
                                     self.insights_dirty = true;
@@ -9938,7 +9943,8 @@ impl DraftrApp {
                     }
                 }
                 UiAction::DictionaryUndoDelete => {
-                    if let Some(rec) = self.dictionary_ui.last_removed.take() {
+                    // Keep the record until the restore works, so a refused Undo can be tried again.
+                    if let Some(rec) = self.dictionary_ui.last_removed.clone() {
                         match rec {
                             ui::DictionaryUndoRecord::RemovedEntry(entry) => {
                                 if let Some(conflict) = snippet_conflict_for_dict_rule(
@@ -9983,6 +9989,7 @@ impl DraftrApp {
                                                 .vocab_dismissed
                                                 .retain(|w| w.trim().to_lowercase() != right_lower);
                                         }
+                                        self.dictionary_ui.last_removed = None;
                                         self.dictionary_ui.error = None;
                                         self.insights_ui.vocab_undo = None;
                                         self.insights_ui.vocab_session_reviewed = 0;
@@ -10031,6 +10038,7 @@ impl DraftrApp {
                                                 Some(editing + 1);
                                         }
                                     }
+                                    self.dictionary_ui.last_removed = None;
                                     self.dictionary_ui.snippet_error = None;
                                     self.insights_dirty = true;
                                     self.toast("Snippet restored");
@@ -10042,6 +10050,7 @@ impl DraftrApp {
                                     Ok(())
                                 }) {
                                     Ok(()) => {
+                                        self.dictionary_ui.last_removed = None;
                                         self.insights_ui.vocab_undo = None;
                                         self.insights_ui.vocab_session_reviewed = 0;
                                         self.insights_dirty = true;
@@ -10057,6 +10066,7 @@ impl DraftrApp {
                                 self.settings
                                     .dismissed_snippet_phrases
                                     .retain(|fp| fp != &fingerprint);
+                                self.dictionary_ui.last_removed = None;
                                 self.dictionary_ui.cached_phrase_key = Default::default();
                                 self.toast("Phrase suggestion restored");
                             }
@@ -29707,6 +29717,44 @@ mod close_policy_tests {
         assert_eq!(app.settings.snippets[0].trigger, "s1");
         assert_eq!(app.dictionary_ui.editing_snippet_idx, Some(1));
 
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn a_dictionary_undo_that_is_refused_can_be_tried_again() {
+        use crate::ui::UiAction;
+        let path = test_profile("dictionary-undo-retry");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        let add_snippet = |app: &mut super::DraftrApp, trigger: &str| {
+            crate::snippets::add_snippet(
+                &mut app.settings.snippets, trigger, "Text", "", crate::snippets::SnippetFormat::Plain,
+            ).unwrap();
+        };
+
+        // A word rule blocked by a new snippet comes back once that snippet is gone.
+        let rule = app.dictionary
+            .add_entry("k eights", "Kubernetes", false, crate::dictionary::DictSource::Manual)
+            .unwrap();
+        app.handle_actions(&ctx, vec![UiAction::DictRemoveEntry(rule)]);
+        add_snippet(&mut app, "k eights");
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert!(app.dictionary.entries.is_empty());
+        app.settings.snippets.clear();
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert_eq!(app.dictionary.entries.len(), 1, "the removed rule must still be restorable");
+        assert!(app.dictionary_ui.last_removed.is_none());
+
+        // The same for a snippet whose trigger was reused.
+        add_snippet(&mut app, "sign off");
+        app.handle_actions(&ctx, vec![UiAction::DeleteSnippet(0)]);
+        add_snippet(&mut app, "sign off");
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert_eq!(app.settings.snippets.len(), 1);
+        app.settings.snippets.clear();
+        app.handle_actions(&ctx, vec![UiAction::DictionaryUndoDelete]);
+        assert_eq!(app.settings.snippets.len(), 1, "the removed snippet must still be restorable");
+        assert!(app.dictionary_ui.last_removed.is_none());
         remove_test_profile(&path);
     }
 
