@@ -8,6 +8,7 @@
 //!
 //! Drops all audio/COM handles immediately when finished or stopped.
 
+use crate::audio::StreamResampler;
 use regex::Regex;
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
@@ -40,6 +41,10 @@ const MAX_ELEVENLABS_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PREVIEW_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PREVIEW_CACHE_ENTRIES: usize = 16;
 const MIN_SENTENCE_SPLIT_CHARS: usize = 6;
+/// How long the speaker may play nothing at all before playback is given up.
+const PLAYBACK_STALL_LIMIT: Duration = Duration::from_secs(10);
+/// Longer runs of letters are text without spaces, such as Chinese.
+const LONGEST_SPOKEN_WORD: usize = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsVoiceInfo {
@@ -531,54 +536,10 @@ pub(crate) fn align_i16_frame_bytes(
     align_frame_bytes(bytes, 2usize.saturating_mul(channels.max(1)), carry)
 }
 
-fn resample_mono_f32_to_interleaved(
-    mono: &[f32],
-    src_rate: u32,
-    dst_rate: u32,
-    dst_channels: usize,
-) -> Vec<f32> {
-    if mono.is_empty() || src_rate == 0 || dst_rate == 0 || dst_channels == 0 {
-        return Vec::new();
-    }
-    let dst_frames = if src_rate == dst_rate {
-        mono.len()
-    } else {
-        (((mono.len() as u64) * (dst_rate as u64)).div_ceil(src_rate as u64) as usize).max(1)
-    };
-    let mut out = Vec::with_capacity(dst_frames * dst_channels);
-    for frame in 0..dst_frames {
-        let sample = if src_rate == dst_rate {
-            mono[frame]
-        } else {
-            let pos = (frame as f64) * (src_rate as f64) / (dst_rate as f64);
-            let idx = (pos.floor() as usize).min(mono.len() - 1);
-            let frac = (pos - idx as f64) as f32;
-            let a = mono[idx];
-            let b = mono[(idx + 1).min(mono.len() - 1)];
-            a + (b - a) * frac
-        };
-        for _ in 0..dst_channels {
-            out.push(sample);
-        }
-    }
-    out
-}
-
-pub(crate) fn resample_pcm_f32_to_f32(
-    pcm_le_bytes: &[u8],
-    src_rate: u32,
-    src_channels: usize,
-    dst_rate: u32,
-    dst_channels: usize,
-) -> Vec<f32> {
-    let ch = src_channels.max(1);
-    let frame_bytes = 4 * ch;
-    let src_frames = pcm_le_bytes.len() / frame_bytes;
-    if src_frames == 0 || src_rate == 0 || dst_rate == 0 || dst_channels == 0 {
-        return Vec::new();
-    }
-    let mut mono = Vec::with_capacity(src_frames);
-    for frame in pcm_le_bytes.chunks_exact(frame_bytes) {
+fn pcm_f32_to_mono(pcm_le_bytes: &[u8], channels: usize) -> Vec<f32> {
+    let ch = channels.max(1);
+    let mut mono = Vec::with_capacity(pcm_le_bytes.len() / (4 * ch));
+    for frame in pcm_le_bytes.chunks_exact(4 * ch) {
         let mut sum = 0.0f32;
         for sample_bytes in frame.as_chunks::<4>().0 {
             let s = f32::from_le_bytes(*sample_bytes);
@@ -588,7 +549,7 @@ pub(crate) fn resample_pcm_f32_to_f32(
         }
         mono.push((sum / ch as f32).clamp(-1.0, 1.0));
     }
-    resample_mono_f32_to_interleaved(&mono, src_rate, dst_rate, dst_channels)
+    mono
 }
 
 fn decode_whole_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
@@ -1303,22 +1264,35 @@ pub fn sanitize_for_speech(text: &str) -> String {
     }
 
     let collapsed = WHITESPACE.replace_all(plain.trim(), " ").into_owned();
-    if collapsed.chars().count() <= MAX_SPEECH_CHARS {
-        return collapsed;
-    }
+    clip_for_speech(&collapsed, MAX_SPEECH_CHARS).to_owned()
+}
 
-    let mut cut_byte = collapsed
+/// At most `max` characters, ending after a sentence when one ends late enough, else after a word.
+/// Empty when not even the first word fits.
+fn clip_for_speech(text: &str, max: usize) -> &str {
+    let Some((limit, next)) = text.char_indices().nth(max) else {
+        return text;
+    };
+    let head = &text[..limit];
+    let sentence_end = head
         .char_indices()
-        .nth(MAX_SPEECH_CHARS)
-        .map(|(idx, _)| idx)
-        .unwrap_or(collapsed.len());
-    let slice = &collapsed[..cut_byte];
-    if let Some(sent_end) = slice.rfind(['.', '!', '?']).filter(|&p| p >= cut_byte / 2) {
-        cut_byte = sent_end + 1;
-    } else if let Some(space) = slice.rfind(' ').filter(|&p| p >= cut_byte / 2) {
-        cut_byte = space;
-    }
-    collapsed[..cut_byte].trim().to_owned()
+        .rev()
+        .map(|(at, ch)| (at + ch.len_utf8(), ch))
+        .find(|&(end, ch)| {
+            matches!(ch, '\u{3002}' | '\u{ff01}' | '\u{ff1f}')
+                || (matches!(ch, '.' | '!' | '?') && text[end..].starts_with(char::is_whitespace))
+        })
+        .map(|(end, _)| end)
+        .filter(|&end| end >= limit / 2);
+    let cut = sentence_end.unwrap_or_else(|| {
+        let word_start = head.rfind(' ').unwrap_or(0);
+        if next.is_whitespace() || head[word_start..].chars().count() > LONGEST_SPOKEN_WORD {
+            limit
+        } else {
+            word_start
+        }
+    });
+    head[..cut].trim()
 }
 
 fn is_non_sentence_dot(before_dot: &str) -> bool {
@@ -1415,28 +1389,17 @@ pub(crate) fn extract_ready_sentences(buf: &mut String, flush: bool) -> Vec<Stri
     out
 }
 
-pub(crate) fn resample_pcm_i16_to_f32(
-    pcm_le_bytes: &[u8],
-    src_rate: u32,
-    src_channels: usize,
-    dst_rate: u32,
-    dst_channels: usize,
-) -> Vec<f32> {
-    let ch = src_channels.max(1);
-    let frame_bytes = 2 * ch;
-    let src_frames = pcm_le_bytes.len() / frame_bytes;
-    if src_frames == 0 || src_rate == 0 || dst_rate == 0 || dst_channels == 0 {
-        return Vec::new();
-    }
-    let mut mono = Vec::with_capacity(src_frames);
-    for frame in pcm_le_bytes.chunks_exact(frame_bytes) {
+fn pcm_i16_to_mono(pcm_le_bytes: &[u8], channels: usize) -> Vec<f32> {
+    let ch = channels.max(1);
+    let mut mono = Vec::with_capacity(pcm_le_bytes.len() / (2 * ch));
+    for frame in pcm_le_bytes.chunks_exact(2 * ch) {
         let mut sum = 0.0f32;
         for pair in frame.as_chunks::<2>().0 {
             sum += i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
         }
         mono.push((sum / ch as f32).clamp(-1.0, 1.0));
     }
-    resample_mono_f32_to_interleaved(&mono, src_rate, dst_rate, dst_channels)
+    mono
 }
 
 fn build_typed_output_stream<T: cpal::SizedSample + Send + 'static>(
@@ -1478,6 +1441,31 @@ fn build_typed_output_stream<T: cpal::SizedSample + Send + 'static>(
     )
 }
 
+/// Wait until everything queued has been played, however long that takes. False when stopped, or
+/// when nothing at all was played for `stall_limit`.
+fn wait_until_played(
+    queue: &Mutex<VecDeque<f32>>,
+    stop: &AtomicBool,
+    stall_limit: Duration,
+) -> bool {
+    let mut left = usize::MAX;
+    let mut last_played = std::time::Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        let now_left = queue.lock().map(|q| q.len()).unwrap_or(0);
+        if now_left == 0 {
+            return true;
+        }
+        if now_left < left {
+            left = now_left;
+            last_played = std::time::Instant::now();
+        } else if last_played.elapsed() >= stall_limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
 /// Live streaming PCM output player built over `cpal`.
 /// Holds no audio device open before the first chunk arrives and drops `cpal::Stream` on finish/drop.
 pub(crate) struct StreamingPcmPlayer {
@@ -1489,6 +1477,8 @@ pub(crate) struct StreamingPcmPlayer {
     dst_channels: usize,
     carry_i16: Vec<u8>,
     carry_f32: Vec<u8>,
+    /// Source rate and position in the current stream, so its pieces join without clicks.
+    resampler: Option<(u32, StreamResampler)>,
 }
 
 impl StreamingPcmPlayer {
@@ -1502,6 +1492,7 @@ impl StreamingPcmPlayer {
             dst_channels: 2,
             carry_i16: Vec::with_capacity(4),
             carry_f32: Vec::with_capacity(4),
+            resampler: None,
         }
     }
 
@@ -1578,24 +1569,34 @@ impl StreamingPcmPlayer {
             return Ok(());
         }
         self.ensure_stream()?;
-        let floats = resample_pcm_i16_to_f32(
-            &aligned,
-            src_rate.max(1),
-            ch,
-            self.dst_rate,
-            self.dst_channels,
-        );
-        if !floats.is_empty() {
-            if let Ok(mut q) = self.queue.lock() {
-                q.extend(floats);
-            }
+        let out = self.to_output(&pcm_i16_to_mono(&aligned, ch), src_rate);
+        if let Ok(mut q) = self.queue.lock() {
+            q.extend(out);
         }
         Ok(())
     }
 
+    /// Convert one piece of a stream to the speaker's sample rate and channel count.
+    fn to_output(&mut self, mono: &[f32], src_rate: u32) -> Vec<f32> {
+        let src_rate = src_rate.max(1);
+        if self.resampler.as_ref().is_none_or(|(rate, _)| *rate != src_rate) {
+            self.resampler = Some((src_rate, StreamResampler::new(src_rate, self.dst_rate)));
+        }
+        let mut samples = Vec::new();
+        if let Some((_, resampler)) = &mut self.resampler {
+            resampler.push(mono, &mut samples);
+        }
+        samples
+            .iter()
+            .flat_map(|&sample| std::iter::repeat_n(sample, self.dst_channels))
+            .collect()
+    }
+
+    /// Call before each new audio stream. A leftover half sample would turn the next one into noise.
     pub(crate) fn reset_stream_carries(&mut self) {
         self.carry_i16.clear();
         self.carry_f32.clear();
+        self.resampler = None;
     }
 
     pub(crate) fn push_pcm_f32(
@@ -1613,17 +1614,9 @@ impl StreamingPcmPlayer {
             return Ok(());
         }
         self.ensure_stream()?;
-        let floats = resample_pcm_f32_to_f32(
-            &aligned,
-            src_rate.max(1),
-            ch,
-            self.dst_rate,
-            self.dst_channels,
-        );
-        if !floats.is_empty() {
-            if let Ok(mut q) = self.queue.lock() {
-                q.extend(floats);
-            }
+        let out = self.to_output(&pcm_f32_to_mono(&aligned, ch), src_rate);
+        if let Ok(mut q) = self.queue.lock() {
+            q.extend(out);
         }
         Ok(())
     }
@@ -1632,20 +1625,13 @@ impl StreamingPcmPlayer {
         if !self.enabled || self.stream.is_none() {
             return;
         }
-        let max_wait = Duration::from_secs(90);
-        let started = std::time::Instant::now();
-        while !self.stop_flag.load(Ordering::Acquire) && started.elapsed() < max_wait {
-            let empty = self.queue.lock().map(|q| q.is_empty()).unwrap_or(true);
-            if empty {
-                let tail_start = std::time::Instant::now();
-                while !self.stop_flag.load(Ordering::Acquire)
-                    && tail_start.elapsed() < Duration::from_millis(220)
-                {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                break;
+        if wait_until_played(&self.queue, &self.stop_flag, PLAYBACK_STALL_LIMIT) {
+            let tail_start = std::time::Instant::now();
+            while !self.stop_flag.load(Ordering::Acquire)
+                && tail_start.elapsed() < Duration::from_millis(220)
+            {
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(25));
         }
         if let Ok(mut q) = self.queue.lock() {
             q.clear();
@@ -1694,8 +1680,12 @@ impl TtsStreamHandle {
         if clean.is_empty() {
             return;
         }
-        let clipped: String = clean.chars().take(self.remaining_chars).collect();
-        self.remaining_chars = self.remaining_chars.saturating_sub(clipped.chars().count());
+        let clipped = clip_for_speech(&clean, self.remaining_chars).to_owned();
+        self.remaining_chars = if clipped.len() < clean.len() {
+            0 // Stop here. A later, shorter sentence would be read out of order.
+        } else {
+            self.remaining_chars.saturating_sub(clipped.chars().count())
+        };
         if !clipped.is_empty() {
             if let Some(tx) = &self.tx {
                 if let (Some(speaking), Some(active_gen)) = (&self.speaking, &self.active_gen) {
@@ -2696,6 +2686,7 @@ fn stream_elevenlabs_into_player_with_capture(
             (msg, false)
         })?;
 
+    player.reset_stream_carries();
     let mut reader = resp.into_reader().take(MAX_ELEVENLABS_PCM_BYTES + 1);
     let mut chunk = [0u8; 4096];
     let mut total_bytes: u64 = 0;
@@ -3210,8 +3201,9 @@ mod tests {
         for s in [0i16, 16384, -16384, 32767] {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        let out = resample_pcm_i16_to_f32(&bytes, 24_000, 1, 48_000, 2);
-        assert_eq!(out.len(), 16);
+        let mut player = StreamingPcmPlayer::new(Arc::new(AtomicBool::new(false)), false);
+        let out = player.to_output(&pcm_i16_to_mono(&bytes, 1), 24_000);
+        assert!((12..=16).contains(&out.len()), "4 samples at half the speaker rate, in stereo");
         assert_eq!(out[0], out[1]);
         assert!((out[0] - 0.0).abs() < 1e-4);
         assert!(out.iter().all(|v| (-1.0..=1.0).contains(v)));
@@ -3453,8 +3445,9 @@ Bad News            en_GB    # Duplicate id ignored.\n";
         assert_eq!(p2.len(), 12);
         assert!(carry.is_empty());
 
-        let out = resample_pcm_f32_to_f32(&bytes, 44_100, 1, 48_000, 2);
-        assert_eq!(out.len(), 5 * 2);
+        let mut player = StreamingPcmPlayer::new(Arc::new(AtomicBool::new(false)), false);
+        let out = player.to_output(&pcm_f32_to_mono(&bytes, 1), 44_100);
+        assert!((3 * 2..=5 * 2).contains(&out.len()));
         assert_eq!(out[0], out[1]);
         assert!(out.iter().all(|v| (-1.0..=1.0).contains(v)));
     }
@@ -3839,7 +3832,7 @@ Bad News            en_GB    # Duplicate id ignored.\n";
             stereo_bytes.extend_from_slice(&l.to_le_bytes());
             stereo_bytes.extend_from_slice(&r.to_le_bytes());
         }
-        let downmixed = resample_pcm_i16_to_f32(&stereo_bytes, 44_100, 2, 44_100, 1);
+        let downmixed = pcm_i16_to_mono(&stereo_bytes, 2);
         assert_eq!(downmixed.len(), 2);
         assert!((downmixed[0] - 0.25).abs() < 0.01, "got {:?}", downmixed);
         assert!((downmixed[1] + 0.25).abs() < 0.01, "got {:?}", downmixed);
@@ -3874,6 +3867,73 @@ Bad News            en_GB    # Duplicate id ignored.\n";
         tts.stop();
         drop(handle);
         assert!(!tts.is_speaking());
+    }
+
+    /// Network pieces must join without a jump, or a steady voice picks up a faint buzz.
+    #[test]
+    fn audio_pieces_join_without_clicks() {
+        for (src, dst) in [(44_100u32, 48_000u32), (24_000, 44_100), (24_000, 48_000)] {
+            let tone: Vec<f32> = (0..src)
+                .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / src as f32).sin() * 0.5)
+                .collect();
+            let mut player = StreamingPcmPlayer::new(Arc::new(AtomicBool::new(false)), false);
+            player.dst_rate = dst;
+            player.dst_channels = 1;
+            let out: Vec<f32> = tone.chunks(1021).flat_map(|p| player.to_output(p, src)).collect();
+            let worst = out
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let want = (i as f32 * 440.0 * std::f32::consts::TAU / dst as f32).sin() * 0.5;
+                    (v - want).abs()
+                })
+                .fold(0.0f32, f32::max);
+            assert!(worst < 0.01, "{src} Hz to {dst} Hz is off by up to {worst}");
+            assert!(out.len().abs_diff(dst as usize) <= 2, "{} samples for one second", out.len());
+        }
+    }
+
+    #[test]
+    fn long_speech_is_played_to_the_end_but_a_dead_speaker_is_given_up() {
+        let queue = Arc::new(Mutex::new((0..8).map(|i| i as f32).collect::<VecDeque<_>>()));
+        let playing = Arc::clone(&queue);
+        let speaker = std::thread::spawn(move || {
+            while playing.lock().unwrap().pop_front().is_some() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let stop = AtomicBool::new(false);
+        // Longer in total than the limit, but it never stops moving.
+        assert!(wait_until_played(&queue, &stop, Duration::from_millis(400)));
+        speaker.join().unwrap();
+
+        queue.lock().unwrap().push_back(0.0);
+        assert!(!wait_until_played(&queue, &stop, Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn a_long_answer_is_never_cut_off_inside_a_word() {
+        let sentence = "Seventeen elephants wandered slowly through the peaceful valley yesterday evening. ";
+        let words: HashSet<&str> = sentence.split_whitespace().collect();
+        let (tx, rx) = mpsc::channel();
+        let mut handle = TtsStreamHandle {
+            tx: Some(tx),
+            buf: String::new(),
+            remaining_chars: MAX_SPEECH_CHARS,
+            enabled: true,
+            speaking: None,
+            active_gen: None,
+            my_gen: 1,
+        };
+        handle.push_delta(&sentence.repeat(20));
+        handle.push_delta("Yes it is. No it is not. ");
+        handle.finish();
+        let spoken: Vec<String> = rx.iter().collect();
+        assert!(spoken.iter().map(|s| s.chars().count()).sum::<usize>() <= MAX_SPEECH_CHARS);
+        assert!(spoken.len() >= 14, "only {} sentences were read", spoken.len());
+        for word in spoken.iter().flat_map(|s| s.split_whitespace()) {
+            assert!(words.contains(word), "read out a cut-off or out-of-order word: {word}");
+        }
     }
 
     #[test]
