@@ -336,6 +336,19 @@ fn render_assistant_reply_card(
                     }
                 });
             } else {
+                if reply.incomplete {
+                    let warn = Palette::ensure_text_aa(p.amber, p.card_composite_bg(), p.fg);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Stopped early. This answer is incomplete.")
+                                .size(12.5)
+                                .strong()
+                                .color(warn),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                }
                 ui.add(
                     egui::Label::new(RichText::new(&reply.answer).size(14.0).color(p.fg))
                         .wrap()
@@ -358,7 +371,7 @@ fn render_assistant_reply_card(
                         actions.push(UiAction::ReplayAssistantSpeech);
                     }
                     if widgets::secondary_btn(ui, p, "Copy", ready).clicked() {
-                        actions.push(UiAction::CopyText(reply.answer.clone(), "Copied answer"));
+                        actions.push(UiAction::CopyText(reply.labelled_answer(), "Copied answer"));
                     }
                     if widgets::secondary_btn(ui, p, "To Prompt Lab", ready).clicked() {
                         actions.push(UiAction::SendAssistantToLab);
@@ -10090,6 +10103,7 @@ mod tests {
         let model_status = crate::ui::ModelStatusSnapshot::default();
         let update_status = crate::updater::UpdateSnapshot::default();
         let reply = crate::engine::AssistantReply {
+            turn: 0,
             question: "What does this error mean?".into(),
             answer: "The build failed because the port is already in use.".into(),
             app_name: Some("VS Code".into()),
@@ -10098,6 +10112,7 @@ mod tests {
             tts_note: Some("Set ELEVENLABS_API_KEY to use ElevenLabs — spoke with Windows voice.".into()),
             error: None,
             streaming: false,
+            incomplete: false,
         };
         let view = UiView {
             page: Page::Dictate,
@@ -10195,6 +10210,19 @@ mod tests {
         assert!(joined.contains("To Prompt Lab"), "expected To Prompt Lab button");
         assert!(joined.contains("Ask screen"), "expected Ask screen button on Dictate hero");
         assert!(joined.contains("Ask screen - Active window - Local model"), "{joined}");
+        assert!(!joined.contains("incomplete"), "a finished answer must not look cut off");
+        let cut_off = crate::engine::AssistantReply { incomplete: true, ..reply.clone() };
+        let mut cut_actions = Vec::new();
+        let cut_out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_assistant_reply_card(ui, &p, &view, &cut_off, &mut cut_actions);
+            });
+        });
+        let mut cut_texts = Vec::new();
+        for c in &cut_out.shapes {
+            collect(&c.shape, &mut cut_texts);
+        }
+        assert!(cut_texts.iter().any(|t| t == "Stopped early. This answer is incomplete."), "{cut_texts:?}");
         let mut cloud = settings.clone();
         cloud.assistant_capture_full_screen = true;
         cloud.assistant_provider = PromptProvider::Gemini;
@@ -11075,6 +11103,7 @@ mod tests {
             window_title: Some("Team Standup".into()),
         };
         let reply = crate::engine::AssistantReply {
+            turn: 0,
             question: "Summarize this".into(),
             answer: "Hidden reply".into(),
             app_name: Some("Code".into()),
@@ -11083,6 +11112,7 @@ mod tests {
             tts_note: None,
             error: None,
             streaming: false,
+            incomplete: false,
         };
         let history: Vec<crate::storage::HistoryEntry> = (1..=10)
             .map(|i| crate::storage::HistoryEntry {

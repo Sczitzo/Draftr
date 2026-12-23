@@ -724,6 +724,8 @@ pub enum LiveTurnResult {
         answer: String,
         model_label: String,
         tts_note: Option<String>,
+        /// Gemini didn't reach the end of its answer.
+        incomplete: bool,
     },
     Canceled,
     FallbackError(String),
@@ -1344,13 +1346,15 @@ fn run_single_turn(
     };
     let build_ok = |question: &str,
                     answer: &str,
-                    note: Option<String>|
+                    note: Option<String>,
+                    incomplete: bool|
      -> LiveTurnResult {
         LiveTurnResult::Ok {
             question: question.trim().to_owned(),
             answer: answer.trim().to_owned(),
             model_label: format!("Gemini Live ({model})"),
             tts_note: note,
+            incomplete,
         }
     };
 
@@ -1360,7 +1364,7 @@ fn run_single_turn(
         }
         if stop_flag.load(Ordering::Acquire) {
             let res = if audio_started || !answer.trim().is_empty() {
-                build_ok(&question, &answer, playback_note.take())
+                build_ok(&question, &answer, playback_note.take(), true)
             } else {
                 LiveTurnResult::Canceled
             };
@@ -1415,12 +1419,12 @@ fn run_single_turn(
                                     player,
                                 );
                             }
-                            let res = build_ok(&question, &answer, playback_note.take());
+                            let res = build_ok(&question, &answer, playback_note.take(), false);
                             return finalize_reply(res, !closed, player);
                         }
                         LiveServerEvent::Error(err) => {
                             let res = if audio_started || !answer.trim().is_empty() {
-                                build_ok(&question, &answer, playback_note.take().or(Some(err)))
+                                build_ok(&question, &answer, playback_note.take().or(Some(err)), true)
                             } else {
                                 LiveTurnResult::FallbackError(err)
                             };
@@ -1434,6 +1438,7 @@ fn run_single_turn(
                                     playback_note
                                         .take()
                                         .or_else(|| Some("Live reply ended early.".into())),
+                                    true,
                                 )
                             } else {
                                 LiveTurnResult::FallbackError(
@@ -1453,6 +1458,7 @@ fn run_single_turn(
                             playback_note
                                 .take()
                                 .or_else(|| Some("Live reply ended early.".into())),
+                            true,
                         )
                     } else {
                         LiveTurnResult::FallbackError("Gemini Live closed unexpectedly.".into())
@@ -1469,6 +1475,7 @@ fn run_single_turn(
                         playback_note
                             .take()
                             .or_else(|| Some("Live reply ended early.".into())),
+                        true,
                     )
                 } else {
                     LiveTurnResult::FallbackError(err)
@@ -1485,6 +1492,7 @@ fn run_single_turn(
             playback_note
                 .take()
                 .or_else(|| Some("Live reply timed out before finishing.".into())),
+            true,
         )
     } else {
         LiveTurnResult::FallbackError("Gemini Live timed out waiting for a reply.".into())
@@ -1961,6 +1969,7 @@ mod tests {
                     answer: format!("Answer turn {turn_idx}."),
                     model_label: format!("Gemini Live ({DEFAULT_GEMINI_LIVE_MODEL})"),
                     tts_note: None,
+                    incomplete: false,
                 }
             );
             assert!(progress_count.load(Ordering::Relaxed) >= 1);
@@ -2656,6 +2665,7 @@ mod tests {
                 answer: "Full answer.".into(),
                 model_label: format!("Gemini Live ({DEFAULT_GEMINI_LIVE_MODEL})"),
                 tts_note: None,
+                incomplete: false,
             }
         );
 

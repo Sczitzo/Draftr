@@ -5605,9 +5605,8 @@ impl DraftrApp {
                     if let Some(ans) = self
                         .assistant_reply
                         .as_ref()
-                        .filter(|r| !r.streaming)
-                        .map(|r| r.answer.clone())
-                        .filter(|s| !s.trim().is_empty())
+                        .filter(|r| !r.streaming && !r.answer.trim().is_empty())
+                        .map(crate::engine::AssistantReply::labelled_answer)
                     {
                         let _ = self.send_text_to_lab(
                             ans,
@@ -5619,8 +5618,11 @@ impl DraftrApp {
                     }
                 }
                 UiAction::DismissAssistantReply => {
-                    self.core.cancel_assistant_stream();
-                    self.assistant_reply = None;
+                    let shown = self.assistant_reply.take();
+                    // Dismissing an old answer must not stop a question asked since then.
+                    if shown.is_none_or(|r| r.turn == self.core.assistant_turn()) {
+                        self.core.cancel_assistant_stream();
+                    }
                     if self.snap.outcome.as_deref() == Some("Screen Assistant") {
                         self.core.shared.lock().unwrap().outcome = None;
                     }
@@ -10941,6 +10943,7 @@ impl DraftrApp {
                 self.assistant_reply = None;
             } else if let Some(reply) = self.assistant_reply.as_mut() {
                 reply.streaming = false;
+                reply.incomplete = true;
             }
         }
     }
@@ -11159,7 +11162,9 @@ impl DraftrApp {
                     self.invalidate_model_cache();
                 }
                 UiEvent::AssistantReply(reply) => {
-                    if !reply.streaming || self.snap.phase != Phase::Idle {
+                    if reply.turn == self.core.assistant_turn()
+                        && (!reply.streaming || self.snap.phase != Phase::Idle)
+                    {
                         self.assistant_reply = Some(reply);
                     }
                 }
@@ -17420,7 +17425,7 @@ impl DraftrApp {
                 self.assistant_reply
                     .as_ref()
                     .filter(|r| !r.answer.trim().is_empty())
-                    .map(|r| r.answer.clone())
+                    .map(crate::engine::AssistantReply::labelled_answer)
             })
             .flatten();
         let show_reply_card = recovery || assistant_answer.is_some();
@@ -21561,6 +21566,7 @@ mod close_policy_tests {
         // empty-answer cards clear, and partial-answer cards unlock (`streaming = false`).
         app.snap.phase = crate::engine::Phase::Idle;
         app.assistant_reply = Some(crate::engine::AssistantReply {
+            turn: 0,
             question: "What is this?".into(),
             answer: String::new(),
             app_name: Some("Terminal".into()),
@@ -21569,6 +21575,7 @@ mod close_policy_tests {
             tts_note: None,
             error: None,
             streaming: true,
+            incomplete: false,
         });
         app.reconcile_assistant_reply_streaming();
         assert!(
@@ -21577,6 +21584,7 @@ mod close_policy_tests {
         );
 
         app.assistant_reply = Some(crate::engine::AssistantReply {
+            turn: 0,
             question: "What is this?".into(),
             answer: "Partial streamed answer.".into(),
             app_name: Some("Terminal".into()),
@@ -21585,6 +21593,7 @@ mod close_policy_tests {
             tts_note: None,
             error: None,
             streaming: true,
+            incomplete: false,
         });
         app.reconcile_assistant_reply_streaming();
         assert_eq!(
@@ -23540,6 +23549,7 @@ mod close_policy_tests {
         app.lab_ui.draft = "Original Prompt Lab draft".into();
         let _ = app.save_lab_text("Original Prompt Lab draft");
         app.core.emit(crate::engine::UiEvent::AssistantReply(crate::engine::AssistantReply {
+            turn: 0,
             question: "What is failing in the terminal?".into(),
             answer: "Port 8080 is already bound by another process.".into(),
             app_name: Some("Windows Terminal".into()),
@@ -23548,6 +23558,7 @@ mod close_policy_tests {
             tts_note: None,
             error: None,
             streaming: false,
+            incomplete: false,
         }));
         app.drain_events();
 
@@ -23601,58 +23612,90 @@ mod close_policy_tests {
         remove_test_profile(&path);
     }
 
-    fn ask_screen_reply(answer: &str, streaming: bool) -> crate::engine::AssistantReply {
+    fn ask_screen_reply(turn: u64, answer: &str, streaming: bool) -> crate::engine::AssistantReply {
         crate::engine::AssistantReply {
+            turn,
             question: "Is it safe to delete this?".into(),
             answer: answer.into(),
             app_name: Some("File Explorer".into()),
             scope_label: "Active window".into(),
             provider_label: "Local".into(),
-            tts_note: None,
-            error: None,
             streaming,
+            ..Default::default()
         }
     }
 
+    fn shown_answer(app: &super::DraftrApp) -> Option<&str> {
+        app.assistant_reply.as_ref().map(|r| r.answer.as_str())
+    }
+
     #[test]
-    fn ask_screen_red_dismissed_answer_stays_dismissed() {
+    fn ask_screen_dismissed_answer_stays_dismissed() {
         let path = test_profile("ask-dismiss");
         let mut app = make_test_app(&path);
         let ctx = eframe::egui::Context::default();
-        app.assistant_reply = Some(ask_screen_reply("Partial", true));
-        // The worker's final answer is already queued when the user clicks Dismiss.
-        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply("Final", false)));
+        let turn = app.core.assistant_turn();
+        app.assistant_reply = Some(ask_screen_reply(turn, "Partial", true));
+        // The worker's final answer and a failure are already queued when the user clicks Dismiss.
+        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply(turn, "Final", false)));
         app.handle_actions(&ctx, vec![crate::ui::UiAction::DismissAssistantReply]);
+        app.core.emit(crate::engine::UiEvent::AssistantReply(crate::engine::AssistantReply {
+            error: Some("Connection lost".into()),
+            ..ask_screen_reply(turn, "", false)
+        }));
         app.drain_events();
-        let shown = app.assistant_reply.as_ref().map(|r| r.answer.clone());
+        assert_eq!(shown_answer(&app), None, "a dismissed answer came back");
         remove_test_profile(&path);
-        assert_eq!(shown, None, "a dismissed answer came back");
     }
 
     #[test]
-    fn ask_screen_red_older_answer_never_replaces_newer() {
+    fn ask_screen_older_answer_never_replaces_newer() {
         let path = test_profile("ask-order");
         let mut app = make_test_app(&path);
-        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply("Newer question's answer", false)));
-        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply("Older question's answer", false)));
+        let older = app.core.assistant_turn();
+        app.core.cancel_assistant_stream(); // Every new question does this first.
+        let newer = app.core.assistant_turn();
+        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply(newer, "Newer", false)));
+        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply(older, "Older", false)));
         app.drain_events();
-        let shown = app.assistant_reply.as_ref().map(|r| r.answer.clone());
+        assert_eq!(shown_answer(&app), Some("Newer"));
         remove_test_profile(&path);
-        assert_eq!(shown.as_deref(), Some("Newer question's answer"));
     }
 
     #[test]
-    fn ask_screen_red_cut_off_answer_is_labelled_when_sent_on() {
+    fn ask_screen_dismissing_an_old_answer_keeps_the_new_question() {
+        let path = test_profile("ask-dismiss-old");
+        let mut app = make_test_app(&path);
+        let ctx = eframe::egui::Context::default();
+        app.assistant_reply = Some(ask_screen_reply(app.core.assistant_turn(), "Old", false));
+        app.core.cancel_assistant_stream();
+        let asking = app.core.assistant_turn();
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::DismissAssistantReply]);
+        assert_eq!(shown_answer(&app), None);
+        app.core.emit(crate::engine::UiEvent::AssistantReply(ask_screen_reply(asking, "New", false)));
+        app.drain_events();
+        assert_eq!(shown_answer(&app), Some("New"));
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn ask_screen_cut_off_answer_is_labelled_everywhere() {
         let path = test_profile("ask-partial");
         let mut app = make_test_app(&path);
         let ctx = eframe::egui::Context::default();
+        let turn = app.core.assistant_turn();
         app.snap.phase = crate::engine::Phase::Idle;
-        app.assistant_reply = Some(ask_screen_reply("Only proceed if", true));
+        app.assistant_reply = Some(ask_screen_reply(turn, "Only proceed if", true));
         app.reconcile_assistant_reply_streaming();
+        assert!(app.assistant_reply.as_ref().is_some_and(|r| r.incomplete && !r.streaming));
         app.handle_actions(&ctx, vec![crate::ui::UiAction::SendAssistantToLab]);
-        let draft = app.lab_ui.draft.clone();
+        assert_eq!(app.lab_ui.draft, "[Incomplete answer] Only proceed if");
+
+        // A finished answer is passed on exactly as written.
+        app.assistant_reply = Some(ask_screen_reply(turn, "Yes, it is safe.", false));
+        app.handle_actions(&ctx, vec![crate::ui::UiAction::SendAssistantToLab]);
+        assert_eq!(app.lab_ui.draft, "Yes, it is safe.");
         remove_test_profile(&path);
-        assert!(draft.to_lowercase().contains("incomplete"), "sent on with no warning: {draft:?}");
     }
 
     #[test]
@@ -24758,6 +24801,7 @@ mod close_policy_tests {
         app.desk_more_open = true;
         app.compact_more_open = true;
         app.assistant_reply = Some(crate::engine::AssistantReply {
+            turn: 0,
             question: "q".into(),
             answer: "a".into(),
             app_name: None,
@@ -24766,6 +24810,7 @@ mod close_policy_tests {
             tts_note: None,
             error: None,
             streaming: false,
+            incomplete: false,
         });
         app.call_banner.detected = Some(crate::call_detect::DetectedCall {
             app_name: "Zoom".into(),
