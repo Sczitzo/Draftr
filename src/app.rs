@@ -17655,10 +17655,10 @@ impl DraftrApp {
             return;
         }
         // A redesign's bar says "done" for a moment after your words land.
-        let landed = self.snap.phase == Phase::Idle && !show_reply_card && self.just_landed();
+        let landed = self.just_landed().filter(|_| self.snap.phase == Phase::Idle && !show_reply_card).map(str::to_owned);
         if self.preview()
             || !self.settings.floating_card
-            || (self.snap.phase == Phase::Idle && !has_retained_outcome && !recovery && !landed)
+            || (self.snap.phase == Phase::Idle && !has_retained_outcome && !recovery && landed.is_none())
             || (self.snap.phase == Phase::Idle && is_missed_outcome && !recovery)
         {
             self.lantern.clear();
@@ -17687,7 +17687,7 @@ impl DraftrApp {
             (_, Phase::Working) if snap.live_note == "Thinking…" => "Thinking…",
             (_, Phase::Working) if snap.live_note == "Speaking…" => "Speaking…",
             (_, Phase::Working) => "Working…",
-            _ if landed => lantern::LANDED,
+            _ if landed.is_some() => landed.as_deref().unwrap_or_default(),
             _ => snap.outcome.as_deref().unwrap_or("Ready"),
         };
         let t = ctx.input(|i| i.time);
@@ -20536,7 +20536,7 @@ mod close_policy_tests {
         assert!(!SettingsSection::PromptLab.keywords().contains("learned"));
     }
 
-    fn test_profile(label: &str) -> std::path::PathBuf {
+    pub(super) fn test_profile(label: &str) -> std::path::PathBuf {
         let suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -20549,12 +20549,12 @@ mod close_policy_tests {
         path
     }
 
-    fn remove_test_profile(path: &std::path::Path) {
+    pub(super) fn remove_test_profile(path: &std::path::Path) {
         let _ = std::fs::remove_file(path.join("workspace.json"));
         let _ = std::fs::remove_dir(path);
     }
 
-    fn make_test_app(profile: &std::path::Path) -> super::DraftrApp {
+    pub(super) fn make_test_app(profile: &std::path::Path) -> super::DraftrApp {
         make_test_app_on_page(profile, super::Page::Lab)
     }
 

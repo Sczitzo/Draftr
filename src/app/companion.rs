@@ -33,13 +33,23 @@ pub(super) fn mood(recording: bool, working: bool, missed: bool, landed: Option<
     }
 }
 
+/// How soon the main window should draw again for the character. `None` leaves it to the page.
+fn next_step(mode: Mode, motion: Motion, awake: bool) -> Option<Duration> {
+    match (motion, mode) {
+        (Motion::Lively, _) if awake => Some(Duration::from_millis(33)),
+        (_, Mode::Happy) => Some(Duration::from_millis(300)),
+        _ => None,
+    }
+}
+
 /// The character in the main window. The floating bar has its own.
 pub(super) struct Helper {
     lens: Lens,
     ink: Ink,
     last: Option<f64>,
     was_busy: bool,
-    landed: Option<Instant>,
+    /// When your last words reached another app, and what the engine said about it.
+    landed: Option<(Instant, String)>,
 }
 
 impl Default for Helper {
@@ -124,27 +134,34 @@ impl DraftrApp {
         look::paint_frame(&ctx.layer_painter(egui::LayerId::background()), full, look, night, self.look_room);
     }
 
-    /// True for a moment after your words land, while a redesign is on.
-    pub(super) fn just_landed(&self) -> bool {
-        self.look() != Look::Original && self.helper.landed.is_some_and(|t| t.elapsed() < HAPPY_FOR)
+    /// What the engine said, for a moment after your words land while a redesign is on.
+    pub(super) fn just_landed(&self) -> Option<&str> {
+        let (at, said) = self.helper.landed.as_ref()?;
+        (at.elapsed() < HAPPY_FOR).then_some(said)
     }
 
     /// Moves the character. Costs nothing at rest when Windows animations are off, when the window
     /// is out of sight, or when you are working in another app.
     pub(super) fn tick_helper(&mut self, ctx: &egui::Context) {
+        if self.look() == Look::Original {
+            // Nothing shows it here, so it must not cost anything either.
+            self.helper = Helper::default();
+            return;
+        }
         let recording = self.snap.phase == Phase::Recording || self.demo_recording;
         let working = self.snap.phase == Phase::Working || self.file_import.active;
         let outcome = self.snap.outcome.as_deref();
         if recording || working {
             self.helper.landed = None;
-        } else if self.helper.was_busy && matches!(outcome, Some("Text typed" | "Text pasted")) {
-            self.helper.landed = Some(Instant::now());
+        } else if let Some(said) = outcome.filter(|o| self.helper.was_busy && lantern::feeling(o) == Mode::Happy) {
+            self.helper.landed = Some((Instant::now(), said.to_owned()));
         }
         self.helper.was_busy = recording || working;
         let missed = outcome.is_some_and(is_missed_delivery_outcome)
             && !self.dictate_ui.kept.ids.is_empty()
-            && self.dictate_ui.kept.clipboard_hidden_generation != Some(self.snap.generation);
-        let mode = mood(recording, working, missed, self.helper.landed.map(|t| t.elapsed()));
+            && self.dictate_ui.kept.clipboard_hidden_generation != Some(self.snap.generation)
+            || outcome.is_some_and(|o| !is_missed_delivery_outcome(o) && lantern::feeling(o) == Mode::Stuck);
+        let mode = mood(recording, working, missed, self.helper.landed.as_ref().map(|t| t.0.elapsed()));
 
         let now = ctx.input(|i| i.time);
         let dt = self.helper.last.replace(now).map_or(0.0, |t| (now - t) as f32);
@@ -171,11 +188,9 @@ impl DraftrApp {
         h.lens.update(dt, motion, look, false);
         h.ink.update(&h.lens, dt, motion);
 
-        let awake = mode != Mode::Idle || ctx.input(|i| i.focused);
-        if motion == Motion::Lively && awake && ui::main_window_visible(ctx) {
-            ctx.request_repaint_after(Duration::from_millis(33));
-        } else if mode == Mode::Happy {
-            ctx.request_repaint_after(Duration::from_millis(300));
+        let awake = (mode != Mode::Idle || ctx.input(|i| i.focused)) && ui::main_window_visible(ctx);
+        if let Some(wait) = next_step(mode, motion, awake) {
+            ctx.request_repaint_after(wait);
         }
     }
 
@@ -670,6 +685,59 @@ mod tests {
         assert_eq!(mood(false, false, true, ago(1)), Mode::Stuck);
         assert_eq!(mood(false, false, false, ago(100)), Mode::Happy);
         assert_eq!(mood(false, false, false, ago(3000)), Mode::Idle);
+    }
+
+    /// One frame of a focused window. Returns how soon the app wants to draw again.
+    fn tick(app: &mut DraftrApp, ctx: &egui::Context, time: f64) -> Duration {
+        let input = egui::RawInput { time: Some(time), focused: true, ..Default::default() };
+        let out = ctx.run(input, |ctx| app.tick_helper(ctx));
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    #[test]
+    fn original_never_pays_for_a_character_it_does_not_show() {
+        let path = close_policy_tests::test_profile("look-idle-cost");
+        let mut app = close_policy_tests::make_test_app(&path);
+        for (look, runs) in [(Look::Original, false), (Look::CommandDeck, true), (Look::Line, true), (Look::Original, false)] {
+            app.settings.look = look;
+            let ctx = egui::Context::default();
+            let waits = (0..6).map(|i| tick(&mut app, &ctx, f64::from(i))).last().unwrap();
+            assert_eq!(app.helper.last.is_some(), runs, "{look:?}");
+            // Sample mode holds still, so at rest nothing asks for another redraw in any look.
+            assert_eq!(waits, Duration::MAX, "{look:?}");
+        }
+        assert_eq!(next_step(Mode::Idle, Motion::Lively, true), Some(Duration::from_millis(33)));
+        assert_eq!(next_step(Mode::Idle, Motion::Lively, false), None, "out of sight or in another app");
+        assert_eq!(next_step(Mode::Idle, Motion::Still, true), None, "Windows animations are off");
+        assert_eq!(next_step(Mode::Happy, Motion::Still, true), Some(Duration::from_millis(300)), "so it ends");
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+
+    #[test]
+    fn a_real_paste_pleases_the_character_for_a_moment() {
+        use crate::engine::{PASTE_CONFIRMED, TEXT_SENT};
+        let path = close_policy_tests::test_profile("look-landed");
+        let mut app = close_policy_tests::make_test_app(&path);
+        app.settings.look = Look::Line;
+        for (outcome, mode) in [
+            (PASTE_CONFIRMED, Mode::Happy),
+            (TEXT_SENT, Mode::Happy),
+            ("Canceled", Mode::Idle),
+            ("No speech heard", Mode::Idle),
+            ("Copied · Press Ctrl+V", Mode::Stuck),
+        ] {
+            let ctx = egui::Context::default();
+            app.snap.phase = Phase::Working;
+            app.snap.outcome = None;
+            tick(&mut app, &ctx, 0.0);
+            app.snap.phase = Phase::Idle;
+            app.snap.outcome = Some(outcome.into());
+            tick(&mut app, &ctx, 0.1);
+            assert_eq!(app.helper.lens.mode, mode, "{outcome}");
+        }
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
     }
 
     #[test]

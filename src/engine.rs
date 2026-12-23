@@ -188,6 +188,10 @@ pub enum RetainedKind {
     HistorySaveFailed,
 }
 
+/// What the outcome says once your words are in another app: seen there, or sent without proof.
+pub const PASTE_CONFIRMED: &str = "Paste confirmed";
+pub const TEXT_SENT: &str = "Text sent";
+
 pub enum UiEvent {
     #[cfg(windows)]
     QuickMenu(Option<Target>),
@@ -11256,11 +11260,11 @@ fn save_and_deliver_with_store_and_fixes(
         };
         let delivery_outcome = match result.map(|status| status.for_status(paste_telemetry.as_ref())) {
             Ok(Delivery::Confirmed) => {
-                core.set_outcome("Paste confirmed", 1.5);
+                core.set_outcome(PASTE_CONFIRMED, 1.5);
                 "paste confirmed".to_string()
             }
             Ok(Delivery::Sent) => {
-                core.set_outcome("Text sent", 1.5);
+                core.set_outcome(TEXT_SENT, 1.5);
                 "text sent".to_string()
             }
             Err(crate::winput::DeliveryError::Uncertain(reason)) => {

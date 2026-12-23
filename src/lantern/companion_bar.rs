@@ -7,6 +7,7 @@ use super::{
     State, Stroke, Vec2,
 };
 use crate::{
+    engine::{PASTE_CONFIRMED, TEXT_SENT},
     look::{
         self,
         ink::{self, Ink},
@@ -18,8 +19,6 @@ use crate::{
 };
 use eframe::egui::epaint::{PathShape, PathStroke};
 
-/// The status that turns the bar into its short "done" moment after your words land.
-pub const LANDED: &str = "Done";
 pub(super) const DECK_CUT: f32 = 22.0;
 pub(super) const LINE_RADIUS: f32 = 28.0;
 
@@ -49,13 +48,22 @@ impl Companion {
     }
 }
 
+/// How the character takes the message a finished recording leaves behind.
+pub fn feeling(outcome: &str) -> Mode {
+    match outcome {
+        PASTE_CONFIRMED | TEXT_SENT | "Added to Voice test" | "Review in Draftr" => Mode::Happy,
+        _ if outcome.starts_with("Copied · Press ") || crate::app::is_missed_delivery_outcome(outcome) => Mode::Stuck,
+        _ => Mode::Idle,
+    }
+}
+
 fn mode_of(card: &Card<'_>) -> Mode {
     if card.recording {
         Mode::Listening
-    } else if card.status == LANDED {
-        Mode::Happy
-    } else {
+    } else if card.status.ends_with('…') || card.status.ends_with("...") {
         Mode::Thinking
+    } else {
+        feeling(card.status)
     }
 }
 
@@ -66,9 +74,12 @@ fn words<'a>(card: &Card<'a>, polishing: bool) -> (&'a str, &'a str) {
             _ if card.caption == "Tap hotkey to finish" => ("I'm listening", "Tap again to finish"),
             _ => ("I'm listening", "Release to finish"),
         },
-        Mode::Happy => (LANDED, "It's where your cursor was"),
-        _ if polishing || card.status == "Working…" => ("Tidying that up", "Your words are safe"),
-        _ => (card.status, ""),
+        Mode::Thinking if polishing || card.status == "Working…" => ("Tidying that up", "Your words are safe"),
+        _ => match card.status {
+            PASTE_CONFIRMED => ("Done", "It's where your cursor was"),
+            TEXT_SENT => ("Done", "Sent to your app"),
+            other => (other, ""),
+        },
     }
 }
 
@@ -429,7 +440,7 @@ mod tests {
                 let size = s.companion_size(work.size()).unwrap();
                 let mut home = None;
                 for (i, (recording, status, title)) in
-                    [(true, "Listening", "I'm listening"), (false, "Working…", "Tidying that up"), (false, LANDED, "Done")]
+                    [(true, "Listening", "I'm listening"), (false, "Working…", "Tidying that up"), (false, PASTE_CONFIRMED, "Done"), (false, TEXT_SENT, "Done"), (false, "No speech heard", "No speech heard")]
                         .into_iter()
                         .enumerate()
                 {

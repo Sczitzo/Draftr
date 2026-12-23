@@ -16,7 +16,7 @@ pub use action_pill::{
     draw_action_pill_in_ui, draw_action_pill_viewport, ActionPillAction, ActionPillState,
     ACTION_PILL_HEIGHT, ACTION_PILL_WIDTH,
 };
-pub use companion_bar::{companion_bar_size, BarLook, LANDED};
+pub use companion_bar::{companion_bar_size, feeling, BarLook};
 pub use snippet_launcher::{
     draw_snippet_launcher_viewport, SnippetLauncherAction, SnippetLauncherState,
     SNIPPET_LAUNCHER_HEIGHT, SNIPPET_LAUNCHER_WIDTH,
