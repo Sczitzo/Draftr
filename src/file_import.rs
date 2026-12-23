@@ -301,7 +301,11 @@ fn decode_wav_stream(
             found_data = true;
             let pos_now = reader.stream_position().unwrap_or(44);
             let avail_bytes = file_len.saturating_sub(pos_now);
-            let data_bytes = if chunk_size == 0xFFFF_FFFF && avail_bytes > 0 {
+            // A recorder that crashed or streams leaves both sizes unset. The audio is still there.
+            let riff_size = u32::from_le_bytes([riff[4], riff[5], riff[6], riff[7]]) as u64;
+            let never_finished = chunk_size == 0 && riff_size <= pos_now.saturating_sub(8);
+            let unknown_size = chunk_size == 0xFFFF_FFFF || never_finished;
+            let data_bytes = if unknown_size && avail_bytes > 0 {
                 avail_bytes
             } else {
                 chunk_size
@@ -459,6 +463,7 @@ pub fn transcribe_file_streaming(
     let mut last_reported_progress = -1.0f32;
     let mut last_report_at = Instant::now() - Duration::from_secs(1);
     let mut total_samples_16k = 0u64;
+    let mut engine_failed = false;
 
     let append_part = |acc: &mut String, part: &str| {
         let trimmed = part.trim();
@@ -485,7 +490,7 @@ pub fn transcribe_file_streaming(
             carry.drain(..cut);
             let mut text_changed = false;
             if peak_window_rms(&chunk_owned) >= 1e-4 {
-                let text = transcribe_chunk(&chunk_owned)?;
+                let text = transcribe_chunk(&chunk_owned).inspect_err(|_| engine_failed = true)?;
                 let before_len = joined.len();
                 append_part(&mut joined, &text);
                 text_changed = joined.len() != before_len;
@@ -520,7 +525,8 @@ pub fn transcribe_file_streaming(
         Ok(())
     });
 
-    if let Err(err) = decode_res {
+    let mut read_error = None;
+    if let Err(err) = &decode_res {
         if cancel.load(Ordering::Acquire) {
             return Ok(FileTranscribeOutcome {
                 partial: !joined.is_empty(),
@@ -529,7 +535,10 @@ pub fn transcribe_file_streaming(
                 cancelled: true,
             });
         }
-        if !joined.is_empty() {
+        if engine_failed {
+            if joined.is_empty() {
+                return Err(err.clone());
+            }
             return Ok(FileTranscribeOutcome {
                 text: joined,
                 duration_secs: last_duration_secs,
@@ -537,7 +546,9 @@ pub fn transcribe_file_streaming(
                 cancelled: false,
             });
         }
-        return Err(err);
+        // A file that is damaged near its end still has audio in `carry` that was read but not
+        // transcribed yet. Finish that part before reporting the result as partial.
+        read_error = Some(err.clone());
     }
 
     let decoded_secs = decode_res.unwrap_or(0);
@@ -577,7 +588,10 @@ pub fn transcribe_file_streaming(
     }
 
     let cancelled = cancel.load(Ordering::Acquire);
-    let partial = cancelled && !joined.is_empty();
+    if let Some(err) = read_error.as_ref().filter(|_| joined.is_empty() && !cancelled) {
+        return Err(err.clone());
+    }
+    let partial = (cancelled || read_error.is_some()) && !joined.is_empty();
     Ok(FileTranscribeOutcome {
         text: joined,
         duration_secs: final_dur,
@@ -2582,6 +2596,85 @@ mod tests {
         decode_frames_to_mono(&bytes16, SampleEncoding::Pcm16, 2, 4, &mut out);
         assert_eq!(out.len(), 1);
         assert!((out[0] - 0.5).abs() < 1e-3);
+    }
+
+    /// A WAV whose header promises `claimed_secs` of audio but which only holds `held_secs`.
+    fn cut_off_wav(name: &str, held_secs: usize, claimed_secs: usize) -> (PathBuf, TempFileGuard) {
+        let path = temp_wav_path(name);
+        let guard = TempFileGuard(path.clone());
+        let data: Vec<u8> = (0..held_secs * SAMPLE_RATE)
+            .flat_map(|i| (((i as f32 * 0.08).sin() * 0.35 * 32767.0) as i16).to_le_bytes())
+            .collect();
+        write_wav_bytes(&path, 1, 1, 16_000, 16, None, &data);
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[40..44].copy_from_slice(&((claimed_secs * SAMPLE_RATE * 2) as u32).to_le_bytes());
+        std::fs::write(&path, raw).unwrap();
+        (path, guard)
+    }
+
+    #[test]
+    fn a_cut_off_recording_keeps_everything_that_could_be_read() {
+        for (name, held, claimed, chunks) in [("cut_short", 6, 10, 1), ("cut_long", 40, 60, 2)] {
+            let (path, _guard) = cut_off_wav(name, held, claimed);
+            let mut heard = Vec::new();
+            let outcome = transcribe_file_streaming(
+                &path,
+                &AtomicBool::new(false),
+                |chunk| {
+                    heard.push(chunk.len());
+                    Ok(format!("Part {}.", heard.len()))
+                },
+                |_| {},
+            )
+            .expect("the readable part must not be thrown away");
+            assert_eq!(heard.len(), chunks, "{name}");
+            let secs = heard.iter().sum::<usize>() / SAMPLE_RATE;
+            assert!(secs >= held - 1, "{name}: only {secs} of {held} seconds were transcribed");
+            assert!(outcome.text.ends_with(&format!("Part {chunks}.")), "{name}");
+            assert!(outcome.partial && !outcome.cancelled, "{name} must still be marked incomplete");
+        }
+    }
+
+    #[test]
+    fn a_failed_speech_engine_is_not_asked_again_after_a_read_error() {
+        let (path, _guard) = cut_off_wav("engine_down", 40, 40);
+        let mut calls = 0;
+        let result = transcribe_file_streaming(
+            &path,
+            &AtomicBool::new(false),
+            |_| {
+                calls += 1;
+                Err("Speech engine isn't loaded.".into())
+            },
+            |_| {},
+        );
+        assert_eq!(result, Err("Speech engine isn't loaded.".into()));
+        assert_eq!(calls, 1);
+    }
+
+    /// Recorders write the real length when they stop, so a crash leaves zero in the header.
+    #[test]
+    fn a_recording_whose_header_was_never_finished_is_read_to_the_end() {
+        let (path, _guard) = cut_off_wav("unfinished", 6, 0);
+        for riff_size in [0u32, 36] {
+            let mut raw = std::fs::read(&path).unwrap();
+            raw[4..8].copy_from_slice(&riff_size.to_le_bytes());
+            std::fs::write(&path, raw).unwrap();
+            let mut samples = 0;
+            decode_audio_stream(&path, &AtomicBool::new(false), |s, _, _| {
+                samples += s.len();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(samples / SAMPLE_RATE, 6, "header size {riff_size}");
+        }
+
+        // An empty data chunk in a finished file stays empty, whatever follows it.
+        let mut raw = std::fs::read(&path).unwrap();
+        let whole = (raw.len() - 8) as u32;
+        raw[4..8].copy_from_slice(&whole.to_le_bytes());
+        std::fs::write(&path, raw).unwrap();
+        decode_audio_stream(&path, &AtomicBool::new(false), |_, _, _| panic!("no audio here")).unwrap();
     }
 
     #[test]
