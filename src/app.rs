@@ -18,6 +18,8 @@ mod look_lab_tests;
 mod look_meet_tests;
 #[cfg(test)]
 mod look_keep_tests;
+#[cfg(test)]
+mod look_teach_tests;
 mod lantern_preview;
 mod updates;
 
@@ -4204,7 +4206,7 @@ impl DraftrApp {
             &self.meeting_ui.notes,
             Some(&fixes_override),
             insights::InsightsComputeOptions {
-                category_filter: self.insights_ui.category_filter,
+                category_filter: self.insights_ui.category_filter.filter(|_| !(self.page == Page::Dictionary && self.settings.new_pages())),
                 window_days,
                 dictionary: &self.dictionary.entries,
                 snippets: &self.settings.snippets,
@@ -5173,6 +5175,8 @@ impl DraftrApp {
                 self.refresh_unified_tasks();
             }
             self.page = next;
+            // Words asks about every new word, whatever kind of app Insights is showing.
+            self.insights_dirty |= self.settings.new_pages() && self.insights_ui.category_filter.is_some();
         }
     }
 
@@ -11797,6 +11801,14 @@ impl DraftrApp {
             && self.scratchpad_transform.is_none()
     }
 
+    /// The new word that Y and N answer: the one the page shows.
+    fn next_new_word(&self) -> Option<insights::VocabTriageCandidate> {
+        if self.settings.new_pages() {
+            return ui::personalize::to_check(&self.insights_report, &self.dictionary).into_iter().next();
+        }
+        self.insights_report.triage_candidates.first().cloned()
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.page == Page::Dictionary && self.dictionary_ui.presets.is_open() { return; }
         if (self.meeting_approval.is_reviewing() && self.meeting_approval_available())
@@ -11987,6 +11999,17 @@ impl DraftrApp {
         let can_vocab_triage = can_insights_tabs
             && self.insights_ui.tab == InsightsTab::Overview
             && !ctx.wants_keyboard_input();
+        // The new pages ask about new words on Words, and Insights only links there.
+        let can_vocab_triage = if self.settings.new_pages() {
+            self.page == Page::Dictionary
+                && self.dictionary_ui.tab == ui::DictionaryTab::Dictionary
+                && !dict_overlay_open
+                && !overlay_open
+                && !ctx.wants_keyboard_input()
+        } else {
+            can_vocab_triage
+        };
+        let next_word = (can_vocab_triage && !self.insights_dirty).then(|| self.next_new_word()).flatten();
         let (
             p1,
             p2,
@@ -12031,14 +12054,8 @@ impl DraftrApp {
                 can_insights_tabs && i.consume_key(Modifiers::ALT, Key::Num1),
                 can_insights_tabs && i.consume_key(Modifiers::ALT, Key::Num2),
                 can_insights_tabs && i.consume_key(Modifiers::ALT, Key::Num3),
-                can_vocab_triage
-                    && !self.insights_dirty
-                    && !self.insights_report.triage_candidates.is_empty()
-                    && i.consume_key(Modifiers::NONE, Key::Y),
-                can_vocab_triage
-                    && !self.insights_dirty
-                    && !self.insights_report.triage_candidates.is_empty()
-                    && i.consume_key(Modifiers::NONE, Key::N),
+                next_word.is_some() && i.consume_key(Modifiers::NONE, Key::Y),
+                next_word.is_some() && i.consume_key(Modifiers::NONE, Key::N),
                 can_vocab_triage
                     && self.insights_ui.vocab_undo.is_some()
                     && i.consume_key(Modifiers::NONE, Key::Z),
@@ -12103,14 +12120,9 @@ impl DraftrApp {
         if ins_tab_3 {
             self.handle_actions(ctx, vec![UiAction::GoInsightsTab(InsightsTab::History)]);
         }
-        if vocab_yes {
-            if let Some(cand) = self.insights_report.triage_candidates.first().cloned() {
-                self.handle_actions(ctx, vec![UiAction::VocabTriageAccept(cand)]);
-            }
-        } else if vocab_no {
-            if let Some(cand) = self.insights_report.triage_candidates.first().cloned() {
-                self.handle_actions(ctx, vec![UiAction::VocabTriageDismiss(cand)]);
-            }
+        if let Some(cand) = next_word.filter(|_| vocab_yes || vocab_no) {
+            let answer = if vocab_yes { UiAction::VocabTriageAccept(cand) } else { UiAction::VocabTriageDismiss(cand) };
+            self.handle_actions(ctx, vec![answer]);
         } else if vocab_undo {
             self.handle_actions(ctx, vec![UiAction::VocabTriageUndo]);
         }
@@ -15777,6 +15789,7 @@ impl DraftrApp {
         }
         // Prepare cached snapshots for view
         self.ensure_view_caches(ctx);
+        self.dictionary_ui.can_undo_answer = self.insights_ui.vocab_undo.is_some();
         let (hotkey_display, hotkey_parts) = self.hotkey_display_parts();
         let vocab_suggestions = self.cached_vocab_suggestions.as_deref().unwrap_or(&[]);
         let history_stats = &self.cached_history_stats.as_ref().unwrap().1;

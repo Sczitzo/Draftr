@@ -200,10 +200,15 @@ pub(crate) fn head(ui: &mut Ui, p: &Palette, title: &str, plain: &str, buttons: 
 
 /// One of a few to pick from. The one in use is filled.
 pub(crate) fn choice(ui: &mut Ui, p: &Palette, label: &str, on: bool, tip: &str) -> Response {
+    named_choice(ui, p, label, label, on, tip)
+}
+
+/// `name` is what a screen reader says when the words on the button are not enough.
+pub(crate) fn named_choice(ui: &mut Ui, p: &Palette, label: &str, name: &str, on: bool, tip: &str) -> Response {
     let (fill, ink) = if on { (p.fg, p.bg) } else { (quiet(ui, p), p.fg) };
-    let resp = draw_button(ui, p, label, fill, ink, true).on_hover_text(tip);
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), on, label));
-    resp
+    let resp = draw_button(ui, p, label, fill, ink, true);
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), on, name));
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
 /// Rewrite and Prompt Lab, side by side.
@@ -497,6 +502,23 @@ pub(crate) fn tick(ui: &mut Ui, p: &Palette, on: bool, text: &str) -> bool {
     ring(ui, p, rect.expand2(vec2(4.0, 0.0)), &resp);
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, text));
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// A setting to turn on or off: its name, a line that explains it, and the switch on the right.
+/// True when it was changed.
+pub(crate) fn switch(ui: &mut Ui, p: &Palette, name: &str, small: &str, on: &mut bool) -> bool {
+    let mut changed = false;
+    let words = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add(egui::Label::new(RichText::new(name).font(semibold(15.0)).color(p.fg)).wrap());
+        if !small.is_empty() {
+            note(ui, p, small);
+        }
+    };
+    beside(ui, widgets::TOGGLE_WIDTH + 2.0, 100.0, words, |ui| {
+        changed = widgets::pill_toggle_labeled(ui, p, on, name).changed();
+    });
+    changed
 }
 
 /// Says what is being worked on. True when Cancel was pressed.

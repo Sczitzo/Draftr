@@ -1,0 +1,387 @@
+//! Teach as drawn for the two redesigns: words, snippets, style and insights can do all that
+//! Original's can, and nothing overlaps in any window.
+use super::look_home_tests::{Seen, Stage, LOOKS, WINDOWS};
+use super::*;
+use crate::dictionary::DictSource;
+use crate::look_style::{Look, LookPages};
+use crate::snippets::SnippetFormat;
+use crate::storage::HistoryEntry;
+use crate::theme::LayoutId;
+use crate::ui::{presets, DictionarySort, DictionaryTab, FeatureWindow, InsightsTab};
+use eframe::egui::{Event, Key};
+
+fn day(back: i64) -> String {
+    let t = storage::local_today_ymd();
+    let d = crate::insights::civil_from_days(crate::insights::days_from_civil(t.0, t.1, t.2) - back);
+    format!("{:04}-{:02}-{:02}", d.0, d.1, d.2)
+}
+
+fn heard(back: i64, text: &str, app: &str) -> HistoryEntry {
+    HistoryEntry { when: format!("{} 10:15", day(back)), raw: text.into(), cleaned: text.into(), seconds: 6.0, app_name: app.into(), outcome: "paste confirmed".into(), ..Default::default() }
+}
+
+/// Saved words of each kind, one fix and one name to ask about, three snippets, and a sentence said often.
+fn teach(label: &str) -> (std::path::PathBuf, DraftrApp) {
+    let path = close_policy_tests::test_profile(label);
+    let mut app = close_policy_tests::make_test_app(&path);
+    app.dictionary = Default::default();
+    app.dictionary.add_entry("para keet", "Parakeet", false, DictSource::AutoLearned).unwrap();
+    app.dictionary.add_entry("", "Kubernetes", true, DictSource::Manual).unwrap();
+    app.dictionary.entries[0].hits = 6;
+    app.dictionary.record_suggestion("wisper flow", "Wispr Flow", "Outlook", 1_796_000_000);
+    app.settings.snippets.clear();
+    for (say, text, group, format) in [
+        ("my signoff", "Best regards,\nSam", "Email", SnippetFormat::Plain),
+        ("status update", "**Done:** the draft\n- Next step", "", SnippetFormat::RichHtml),
+        ("home address", "12 Example Street", "Personal", SnippetFormat::Plain),
+    ] {
+        crate::snippets::add_snippet(&mut app.settings.snippets, say, text, group, format).unwrap();
+    }
+    app.settings.snippets[2].enabled = false;
+    app.settings.snippets[0].use_count = 3;
+    app.history = vec![
+        heard(2, "Please ask Zanzibar about the invoice.", "Outlook"),
+        heard(1, "I told Zanzibar the plan for Friday.", "Outlook"),
+        heard(0, "Then Zanzibar wrote back.", "Slack"),
+    ];
+    app.history.extend((0..3).map(|n| heard(n, "Thanks for the quick reply, I will take a look today.", "Outlook")));
+    app.insights_dirty = true;
+    (path, app)
+}
+
+fn windows() -> impl Iterator<Item = (LayoutId, bool, f32, f32)> {
+    WINDOWS.into_iter()
+}
+
+#[track_caller]
+fn has(does: &[UiAction], right: impl Fn(&UiAction) -> bool, at: &str) {
+    assert!(does.iter().any(right), "{at} did not do its job. It did: {:?}", does.iter().map(|a| format!("{a:?}").chars().take(60).collect::<String>()).collect::<Vec<_>>());
+}
+
+fn press(key: Key) -> Event {
+    Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+/// Every line of text on the page, one after the other.
+fn words(seen: &Seen) -> String {
+    seen.texts.iter().map(|t| t.0.trim()).collect::<Vec<_>>().join(" ")
+}
+
+fn typed(stage: &Stage, app: &mut DraftrApp, name: &str, words: &str) -> Vec<UiAction> {
+    stage.click(app, name);
+    stage.run(app, vec![Event::Text(words.into())]).actions
+}
+
+fn shortcut(stage: &Stage, app: &mut DraftrApp, key: Key) {
+    let _ = stage.ctx.run(egui::RawInput { events: vec![press(key)], ..Default::default() }, |ctx| app.shortcuts(ctx));
+}
+
+fn on(app: &mut DraftrApp, tab: DictionaryTab) {
+    app.dictionary_ui = Default::default();
+    app.dictionary_ui.tab = tab;
+}
+
+#[test]
+fn words_can_be_added_found_starred_changed_and_removed() {
+    let (path, mut app) = teach("look-teach-words");
+    let bird = app.dictionary.entries[0].id;
+    for look in LOOKS {
+        for window in windows() {
+            let at = format!("{look:?} {window:?}");
+            on(&mut app, DictionaryTab::Dictionary);
+            let stage = Stage::at(&mut app, look, window, Page::Dictionary);
+            let seen = words(&stage.run(&mut app, vec![]));
+            for part in ["Words I should know", "Saved words, 2", "When I hear para keet", "Used 6 times", "Learned from your fix", "A word to listen for", "Capital letters must match", "Learn from my corrections"] {
+                assert!(seen.contains(part), "{at}: {part} is not in {seen}");
+            }
+            has(&stage.click(&mut app, "Dictionary options"), |a| matches!(a, UiAction::OpenFeatureOptions { window: FeatureWindow::Dictionary, .. }), &at);
+            has(&stage.click(&mut app, "Star Parakeet"), |a| matches!(a, UiAction::DictToggleStar(id) if *id == bird), &at);
+            has(&stage.click(&mut app, "Learn from my corrections"), |a| matches!(a, UiAction::SetAutoLearnEdits(_)), &at);
+            assert!(app.tour_registry.rect_of("dictionary.add").is_some(), "{at}");
+
+            // Finding.
+            typed(&stage, &mut app, "Find a word", "kube");
+            let seen = stage.run(&mut app, vec![]);
+            assert!(seen.says("Kubernetes") && !seen.says("Parakeet"), "{at}");
+            app.dictionary_ui.dict_search = "nothing like this".into();
+            stage.click(&mut app, "Clear filters");
+            assert!(app.dictionary_ui.dict_search.is_empty(), "{at}");
+            stage.click(&mut app, "Only starred");
+            assert!(app.dictionary_ui.only_starred && stage.run(&mut app, vec![]).says("No words match."), "{at}");
+            stage.click(&mut app, "Clear filters");
+            stage.click(&mut app, "Sort: Starred first");
+            stage.click(&mut app, "Newest");
+            assert!(app.dictionary_ui.sort == DictionarySort::Newest, "{at}");
+
+            // Adding. Enter saves too.
+            stage.click(&mut app, "Add a word");
+            typed(&stage, &mut app, "Correct spelling", "Draftr");
+            typed(&stage, &mut app, "What I hear instead", "drafter");
+            stage.click(&mut app, "Only when the capital letters match too");
+            let right = |a: &UiAction| matches!(a, UiAction::DictAddEntry { wrong, right, case_sensitive: true } if wrong == "drafter" && right == "Draftr");
+            has(&stage.click(&mut app, "Save word"), right, &at);
+            stage.click(&mut app, "Correct spelling");
+            has(&stage.run(&mut app, vec![press(Key::Enter)]).actions, right, &at);
+            app.dictionary_ui.error = Some("That word is there already.".into());
+            assert!(words(&stage.run(&mut app, vec![])).contains("That word is there already."), "{at}");
+            stage.click(&mut app, "Cancel");
+            assert!(!app.dictionary_ui.dict_composer_open && app.dictionary_ui.right_input.is_empty() && app.dictionary_ui.error.is_none(), "{at}");
+
+            // Changing.
+            stage.click(&mut app, "Edit Parakeet");
+            has(&stage.click(&mut app, "Save word"), |a| matches!(a, UiAction::DictUpdateEntry { id, wrong, right, case_sensitive: false } if *id == bird && wrong == "para keet" && right == "Parakeet"), &at);
+            has(&stage.click(&mut app, "Delete word"), |a| matches!(a, UiAction::DictRemoveEntry(id) if *id == bird), &at);
+            assert!(app.dictionary_ui.editing_entry_id.is_none(), "{at}");
+            stage.click(&mut app, "Edit Parakeet");
+            shortcut(&stage, &mut app, Key::Escape);
+            assert!(app.dictionary_ui.editing_entry_id.is_none(), "{at}: Esc");
+
+            // Undoing.
+            app.dictionary_ui.last_removed = Some(crate::ui::DictionaryUndoRecord::RemovedEntry(app.dictionary.entries[0].clone()));
+            assert!(words(&stage.run(&mut app, vec![])).contains("Removed rule “para keet” → “Parakeet”"), "{at}");
+            has(&stage.click(&mut app, "Undo"), |a| matches!(a, UiAction::DictionaryUndoDelete), &at);
+            has(&stage.click(&mut app, "Dismiss"), |a| matches!(a, UiAction::DictionaryDismissUndo), &at);
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn new_words_are_asked_one_at_a_time_on_words() {
+    let (path, mut app) = teach("look-teach-ask");
+    for look in LOOKS {
+        for window in windows() {
+            let at = format!("{look:?} {window:?}");
+            on(&mut app, DictionaryTab::Dictionary);
+            let stage = Stage::at(&mut app, look, window, Page::Dictionary);
+            let seen = words(&stage.run(&mut app, vec![]));
+            for part in ["wisper flow should be Wispr Flow", "You fixed this 1 time in Outlook. Should I remember it for all apps?", "1 more. Or press Y or N."] {
+                assert!(seen.contains(part), "{at}: {part} is not in {seen}");
+            }
+            assert!(!seen.contains("Zanzibar"), "{at}: only one word at a time");
+            has(&stage.click(&mut app, "Remember it"), |a| matches!(a, UiAction::VocabTriageAccept(c) if c.term == "Wispr Flow"), &at);
+            has(&stage.click(&mut app, "Ignore"), |a| matches!(a, UiAction::VocabTriageDismiss(c) if c.term == "Wispr Flow"), &at);
+            if window.1 {
+                assert!(!stage.run(&mut app, vec![]).named.iter().any(|(n, _)| n == "See uses"), "{at}");
+            } else {
+                has(&stage.click(&mut app, "See uses"), |a| matches!(a, UiAction::InsightsDrillHistory { query: Some(q), .. } if q == "Wispr Flow"), &at);
+            }
+
+            // The keys answer the word on the page, and typing a Y never does.
+            typed(&stage, &mut app, "Find a word", "y");
+            shortcut(&stage, &mut app, Key::Y);
+            assert_eq!((app.dictionary.entries.len(), app.dictionary.suggestions.len()), (2, 1), "{at}: that Y was typed");
+            on(&mut app, DictionaryTab::Dictionary);
+            let stage = Stage::at(&mut app, look, window, Page::Dictionary);
+            shortcut(&stage, &mut app, Key::Y);
+            assert!(app.dictionary.entries.iter().any(|e| e.right == "Wispr Flow") && app.dictionary.suggestions.is_empty(), "{at}");
+            assert!(words(&stage.run(&mut app, vec![])).contains("Zanzibar"), "{at}: the next one");
+            assert!(words(&stage.run(&mut app, vec![])).contains("I heard this 3 times in"), "{at}");
+            has(&stage.click(&mut app, "Undo last answer"), |a| matches!(a, UiAction::VocabTriageUndo), &at);
+            shortcut(&stage, &mut app, Key::N);
+            assert!(app.settings.vocab_dismissed.iter().any(|w| w.eq_ignore_ascii_case("Zanzibar")), "{at}");
+            assert!(words(&stage.run(&mut app, vec![])).contains("No new words to check."), "{at}");
+            has(&stage.click(&mut app, "Bring back 1 ignored"), |a| matches!(a, UiAction::ClearDismissedVocab), &at);
+            shortcut(&stage, &mut app, Key::Z);
+            assert!(!app.settings.vocab_dismissed.iter().any(|w| w.eq_ignore_ascii_case("Zanzibar")), "{at}: Z takes it back");
+
+            // As it was, for the next window.
+            app.dictionary.entries.retain(|e| e.right != "Wispr Flow");
+            app.dictionary.record_suggestion("wisper flow", "Wispr Flow", "Outlook", 1_796_000_000);
+            app.insights_ui.vocab_undo = None;
+            app.toast = None;
+            app.insights_dirty = true;
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn a_filter_on_insights_never_hides_a_new_word() {
+    let (path, mut app) = teach("look-teach-filter");
+    let stage = Stage::at(&mut app, Look::Line, WINDOWS[0], Page::Insights);
+    app.handle_actions(&stage.ctx, vec![UiAction::InsightsSetCategoryFilter(Some(crate::insights::AppCategory::CodeAndTerminal))]);
+    stage.run(&mut app, vec![]);
+    app.handle_actions(&stage.ctx, vec![UiAction::GoDictionaryTab(DictionaryTab::Dictionary)]);
+    assert!(words(&stage.run(&mut app, vec![])).contains("1 more. Or press Y or N."));
+    // And Insights still has it when you go back.
+    app.handle_actions(&stage.ctx, vec![UiAction::GoInsightsTab(InsightsTab::Overview)]);
+    stage.run(&mut app, vec![]);
+    assert!(app.insights_report.active_filter.is_some());
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn snippets_can_be_found_switched_written_and_removed() {
+    let (path, mut app) = teach("look-teach-snippets");
+    for look in LOOKS {
+        for window in windows() {
+            let at = format!("{look:?} {window:?}");
+            on(&mut app, DictionaryTab::Snippets);
+            let stage = Stage::at(&mut app, look, window, Page::Dictionary);
+            let seen = words(&stage.run(&mut app, vec![]));
+            for part in ["Say a little, type a lot", "Say “my signoff”", "Email · Used 3 times", "Rich text", "12 Example Street", "You said this 3 times.", "nothing was sent"] {
+                assert!(seen.contains(part), "{at}: {part} is not in {seen}");
+            }
+            has(&stage.click(&mut app, "Use my signoff"), |a| matches!(a, UiAction::SetSnippetEnabled { index: 0, enabled: false }), &at);
+            has(&stage.click(&mut app, "Use home address"), |a| matches!(a, UiAction::SetSnippetEnabled { index: 2, enabled: true }), &at);
+            has(&stage.click(&mut app, "Quick launcher"), |a| matches!(a, UiAction::OpenSnippetLauncher), &at);
+            typed(&stage, &mut app, "Find a snippet", "address");
+            let found = stage.run(&mut app, vec![]);
+            assert!(found.says("home address") && !found.says("my signoff"), "{at}");
+            app.dictionary_ui.snippet_search = "nothing like this".into();
+            stage.click(&mut app, "Clear filters");
+            assert!(app.dictionary_ui.snippet_search.is_empty(), "{at}");
+
+            // A sentence you say often.
+            has(&stage.click(&mut app, "Save snippet"), |a| matches!(a, UiAction::AcceptLocalPhraseSuggestion { expansion, .. } if expansion.starts_with("Thanks for the quick reply")), &at);
+            has(&stage.click(&mut app, "Ignore"), |a| matches!(a, UiAction::DismissLocalPhraseSuggestion { .. }), &at);
+            stage.click(&mut app, "Change it first");
+            assert!(app.dictionary_ui.snippet_expansion.starts_with("Thanks for the quick reply") && app.dictionary_ui.snippet_category == "Replies", "{at}");
+            stage.click(&mut app, "Cancel");
+            assert!(!app.dictionary_ui.snippet_composer_open && app.dictionary_ui.snippet_expansion.is_empty(), "{at}");
+
+            // Writing a new one.
+            stage.click(&mut app, "New snippet");
+            let empty = stage.run(&mut app, vec![]);
+            assert!(empty.says("New snippet") && empty.says("Your text shows here."), "{at}");
+            stage.click(&mut app, "Email sign-off");
+            assert!(app.dictionary_ui.snippet_trigger == "my signoff" && !app.dictionary_ui.snippet_expansion.is_empty(), "{at}");
+            app.dictionary_ui.clear_snippet_form();
+            typed(&stage, &mut app, "Phrase you say", "meeting intro");
+            typed(&stage, &mut app, "Text I type", "Hello, today is");
+            stage.click(&mut app, "Add a blank: Weekday");
+            stage.run(&mut app, vec![Event::Text(".".into())]);
+            assert_eq!(app.dictionary_ui.snippet_expansion, "Hello, today is{{weekday}}.", "{at}");
+            stage.click(&mut app, "Rich text");
+            typed(&stage, &mut app, "Group", "Work");
+            assert!(words(&stage.run(&mut app, vec![])).contains("start a line with - for a list"), "{at}");
+            has(&stage.click(&mut app, "Save snippet"), |a| matches!(a, UiAction::AddRichSnippet { trigger, expansion, category, format: SnippetFormat::RichHtml } if trigger == "meeting intro" && expansion.contains("weekday") && category == "Work"), &at);
+            app.dictionary_ui.snippet_error = Some("That phrase is taken.".into());
+            assert!(stage.run(&mut app, vec![]).says("That phrase is taken."), "{at}");
+            shortcut(&stage, &mut app, Key::Escape);
+            assert!(!app.dictionary_ui.snippet_composer_open, "{at}: Esc");
+
+            // Changing one keeps it off when it was off.
+            stage.click(&mut app, "Edit home address");
+            assert!(stage.run(&mut app, vec![]).says("Edit snippet"), "{at}");
+            has(&stage.click(&mut app, "Save snippet"), |a| matches!(a, UiAction::UpdateRichSnippet { index: 2, trigger, enabled: false, .. } if trigger == "home address"), &at);
+            has(&stage.click(&mut app, "Delete snippet"), |a| matches!(a, UiAction::DeleteSnippet(2)), &at);
+            stage.click(&mut app, "All snippets");
+            assert!(stage.run(&mut app, vec![]).says("Say “home address”"), "{at}");
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn a_blank_goes_where_you_were_typing() {
+    let (path, mut app) = teach("look-teach-blank");
+    on(&mut app, DictionaryTab::Snippets);
+    let stage = Stage::at(&mut app, Look::CommandDeck, WINDOWS[0], Page::Dictionary);
+    stage.click(&mut app, "New snippet");
+    typed(&stage, &mut app, "Text I type", "Sent on é from here");
+    stage.run(&mut app, vec![press(Key::ArrowLeft); " from here".len()]);
+    stage.click(&mut app, "Add a blank: Long date");
+    stage.run(&mut app, vec![Event::Text("!".into())]);
+    assert_eq!(app.dictionary_ui.snippet_expansion, "Sent on é{{date_long}}! from here");
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn presets_open_from_both_and_can_be_undone() {
+    let (path, mut app) = teach("look-teach-presets");
+    for look in LOOKS {
+        for tab in [DictionaryTab::Dictionary, DictionaryTab::Snippets] {
+            on(&mut app, tab);
+            let stage = Stage::at(&mut app, look, WINDOWS[0], Page::Dictionary);
+            stage.click(&mut app, "Presets");
+            assert!(app.dictionary_ui.presets.is_open(), "{look:?} {tab:?}");
+        }
+        on(&mut app, DictionaryTab::Dictionary);
+        let stage = Stage::at(&mut app, look, WINDOWS[0], Page::Dictionary);
+        app.handle_actions(&stage.ctx, vec![UiAction::Preset(presets::Change::Words { pack: "_word".into(), terms: vec!["PostgreSQL".into()] })]);
+        let seen = words(&stage.run(&mut app, vec![]));
+        assert!(seen.contains("From Presets") && seen.contains("Added 1"), "{seen}");
+        let undo = stage.click(&mut app, "Undo");
+        has(&undo, |a| matches!(a, UiAction::Preset(presets::Change::UndoWords)), "Undo");
+        app.handle_actions(&stage.ctx, undo);
+        assert_eq!(app.dictionary.entries.len(), 2);
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+/// Every way the pages can look, for checks that should hold in all of them.
+fn each_state(app: &mut DraftrApp, mut check: impl FnMut(&mut DraftrApp, &str)) {
+    use DictionaryTab::{Dictionary, Snippets};
+    type Set = fn(&mut DraftrApp);
+    let states: [(&str, DictionaryTab, Set); 6] = [
+        ("words", Dictionary, |_| {}),
+        ("a new word", Dictionary, |a| a.dictionary_ui.dict_composer_open = true),
+        ("an undo", Dictionary, |a| a.dictionary_ui.last_removed = Some(crate::ui::DictionaryUndoRecord::RemovedEntry(a.dictionary.entries[0].clone()))),
+        ("snippets", Snippets, |_| {}),
+        ("a new snippet", Snippets, |a| a.dictionary_ui.snippet_composer_open = true),
+        ("an old snippet", Snippets, |a| {
+            (a.dictionary_ui.snippet_composer_open, a.dictionary_ui.editing_snippet_idx) = (true, Some(1));
+            a.dictionary_ui.snippet_expansion = a.settings.snippets[1].expansion.clone();
+            a.dictionary_ui.snippet_format = SnippetFormat::RichHtml;
+        }),
+    ];
+    for (name, tab, set) in states {
+        on(app, tab);
+        set(app);
+        check(app, name);
+    }
+}
+
+#[test]
+fn nothing_overlaps_on_words_and_snippets() {
+    let (path, mut app) = teach("look-teach-tidy");
+    let mut wrong = Vec::new();
+    for look in LOOKS {
+        for window in windows() {
+            each_state(&mut app, |app, state| {
+                let ui = app.dictionary_ui.clone();
+                let stage = Stage::at(app, look, window, Page::Dictionary);
+                app.dictionary_ui = ui;
+                wrong.extend(stage.run(app, vec![]).untidy(&format!("{look:?} {window:?} {state}")));
+            });
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn original_and_classic_keep_the_old_words_page() {
+    let (path, mut app) = teach("look-teach-classic");
+    for (look, pages) in [(Look::Original, LookPages::New), (Look::Line, LookPages::Classic)] {
+        app.settings.look_pages = pages;
+        on(&mut app, DictionaryTab::Dictionary);
+        let stage = Stage::at(&mut app, look, WINDOWS[0], Page::Dictionary);
+        let seen = stage.run(&mut app, vec![]);
+        assert!(!seen.says("Words I should know"), "{look:?} {pages:?}");
+        shortcut(&stage, &mut app, Key::Y);
+        assert_eq!(app.dictionary.suggestions.len(), 1, "{look:?} {pages:?}: Y belongs to Insights there");
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn the_new_teach_pages_can_do_all_that_the_old_ones_can() {
+    let old = include_str!("../ui/personalize.rs");
+    let old = &old[old.find("fn undo_text(").unwrap()..old.find("fn app_tone_conflicts_with_level(").unwrap()];
+    let new = look_meet_tests::actions_in(include_str!("../ui/personalize/words.rs"));
+    // The two that answer a learned fix: the one place for new words answers those as well.
+    let same = ["DictAcceptSuggestion", "DictDismissSuggestion"];
+    let missing: Vec<_> = look_meet_tests::actions_in(old).into_iter().filter(|a| !new.contains(a) && !same.contains(a)).collect();
+    assert!(missing.is_empty(), "the new Teach pages can't do {missing:?}");
+}

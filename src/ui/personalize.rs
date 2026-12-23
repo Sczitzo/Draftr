@@ -25,6 +25,9 @@ use eframe::egui::{
     Layout, Margin, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 
+mod words;
+pub(crate) use words::to_check;
+
 const TRANSFORMS_BANNER_ID: &str = "transforms.intro";
 
 /// Starter snippet templates shown as 1-click chips on the Snippets tab.
@@ -660,16 +663,8 @@ pub(crate) fn truncate_snippet_preview(text: &str) -> String {
     format!("{}...", clipped.trim_end())
 }
 
-fn render_dictionary_undo_banner(
-    ui: &mut Ui,
-    p: &Palette,
-    state: &DictionaryUiState,
-    actions: &mut Vec<UiAction>,
-) {
-    let Some(ref record) = state.last_removed else {
-        return;
-    };
-    let msg = match record {
+fn undo_text(record: &DictionaryUndoRecord) -> String {
+    match record {
         DictionaryUndoRecord::RemovedEntry(entry) => {
             if entry.wrong.trim().is_empty() {
                 format!("Removed word “{}”", entry.right)
@@ -686,7 +681,19 @@ fn render_dictionary_undo_banner(
         DictionaryUndoRecord::DismissedPhraseSuggestion { label, .. } => {
             format!("Dismissed phrase suggestion “{label}”")
         }
+    }
+}
+
+fn render_dictionary_undo_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &DictionaryUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(ref record) = state.last_removed else {
+        return;
     };
+    let msg = undo_text(record);
     widgets::tinted_action_banner(
         ui,
         p,
@@ -826,7 +833,8 @@ fn append_rich_inline_spans(
     flush_plain(job, plain_start, line.len());
 }
 
-fn render_rich_snippet_preview(ui: &mut Ui, p: &Palette, expansion: &str) {
+/// How a snippet will look, with sample blanks filled in. `None` when there is nothing to show.
+fn preview(ui: &Ui, p: &Palette, expansion: &str, rich: bool, size: f32) -> Option<egui::text::LayoutJob> {
     let preview_ctx = crate::snippets::SnippetContext {
         clipboard: Some("clipboard text".to_owned()),
         app_name: Some("Outlook".to_owned()),
@@ -835,9 +843,9 @@ fn render_rich_snippet_preview(ui: &mut Ui, p: &Palette, expansion: &str) {
     let expanded = crate::snippets::expand_template(expansion, &preview_ctx);
     let has_semi = ui
         .fonts(|f| f.families().contains(&FontFamily::Name("semibold".into())));
-    let base_font = FontId::proportional(12.5);
+    let base_font = FontId::proportional(size);
     let semi_font = if has_semi {
-        FontId::new(12.5, FontFamily::Name("semibold".into()))
+        FontId::new(size, FontFamily::Name("semibold".into()))
     } else {
         base_font.clone()
     };
@@ -859,6 +867,44 @@ fn render_rich_snippet_preview(ui: &mut Ui, p: &Palette, expansion: &str) {
     };
     let bullet_fmt = egui::TextFormat::simple(semi_font, p.accent);
 
+    if expanded.trim().is_empty() {
+        return None;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    let normalized = expanded.replace("\r\n", "\n").replace('\r', "\n");
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            job.append("\n", 0.0, normal_fmt.clone());
+        }
+        if !rich {
+            job.append(line, 0.0, normal_fmt.clone());
+        } else if let Some(item) = line.trim_start().strip_prefix("- ") {
+            job.append("  •  ", 0.0, bullet_fmt.clone());
+            append_rich_inline_spans(
+                item,
+                &mut job,
+                &normal_fmt,
+                &bold_fmt,
+                &italic_fmt,
+                &bold_italic_fmt,
+                &link_fmt,
+            );
+        } else {
+            append_rich_inline_spans(
+                line,
+                &mut job,
+                &normal_fmt,
+                &bold_fmt,
+                &italic_fmt,
+                &bold_italic_fmt,
+                &link_fmt,
+            );
+        }
+    }
+    Some(job)
+}
+
+fn render_rich_snippet_preview(ui: &mut Ui, p: &Palette, expansion: &str) {
     Frame::default()
         .fill(p.bg)
         .stroke(Stroke::new(1.0_f32, p.line_soft()))
@@ -868,43 +914,14 @@ fn render_rich_snippet_preview(ui: &mut Ui, p: &Palette, expansion: &str) {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Live preview").size(11.5).color(p.muted));
             ui.add_space(4.0);
-            if expanded.trim().is_empty() {
+            let Some(job) = preview(ui, p, expansion, true, 12.5) else {
                 ui.label(
                     RichText::new("Type above to preview rich formatting.")
                         .size(12.2)
                         .color(p.faint),
                 );
                 return;
-            }
-            let mut job = egui::text::LayoutJob::default();
-            let normalized = expanded.replace("\r\n", "\n").replace('\r', "\n");
-            for (idx, line) in normalized.split('\n').enumerate() {
-                if idx > 0 {
-                    job.append("\n", 0.0, normal_fmt.clone());
-                }
-                if let Some(item) = line.trim_start().strip_prefix("- ") {
-                    job.append("  •  ", 0.0, bullet_fmt.clone());
-                    append_rich_inline_spans(
-                        item,
-                        &mut job,
-                        &normal_fmt,
-                        &bold_fmt,
-                        &italic_fmt,
-                        &bold_italic_fmt,
-                        &link_fmt,
-                    );
-                } else {
-                    append_rich_inline_spans(
-                        line,
-                        &mut job,
-                        &normal_fmt,
-                        &bold_fmt,
-                        &italic_fmt,
-                        &bold_italic_fmt,
-                        &link_fmt,
-                    );
-                }
-            }
+            };
             ui.add(Label::new(job).wrap());
         });
 }
@@ -917,6 +934,13 @@ pub fn render_dictionary_and_snippets(
     state: &mut DictionaryUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    if state.presets.take_scroll_to_top(ui.ctx()) {
+        let top = egui::Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0));
+        ui.scroll_to_rect_animation(top, Some(Align::TOP), egui::style::ScrollAnimation::none());
+    }
+    if view.settings.new_pages() {
+        return words::render(ui, p, view, state, actions);
+    }
     let compact = ui.available_width() < 720.0;
     let dict_count = view.dictionary.entries.len();
     let snip_count = view.settings.snippets.len();
@@ -941,11 +965,6 @@ pub fn render_dictionary_and_snippets(
             }
         });
     };
-
-    if state.presets.take_scroll_to_top(ui.ctx()) {
-        let top = egui::Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0));
-        ui.scroll_to_rect_animation(top, Some(Align::TOP), egui::style::ScrollAnimation::none());
-    }
 
     if compact {
         ui.horizontal_wrapped(|ui| {
@@ -1681,13 +1700,8 @@ fn render_dictionary_tab(
     });
 }
 
-fn render_snippets_tab(
-    ui: &mut Ui,
-    p: &Palette,
-    view: &UiView<'_>,
-    state: &mut DictionaryUiState,
-    actions: &mut Vec<UiAction>,
-) {
+/// Looks again only when something it depends on has changed.
+fn find_repeated_phrases(view: &UiView<'_>, state: &mut DictionaryUiState) {
     let phrase_key = (
         view.history.len(),
         view.history.last().map_or(0, |h| h.unix),
@@ -1704,6 +1718,16 @@ fn render_snippets_tab(
         );
         state.cached_phrase_key = phrase_key;
     }
+}
+
+fn render_snippets_tab(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &UiView<'_>,
+    state: &mut DictionaryUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    find_repeated_phrases(view, state);
 
     let editing_idx = state
         .editing_snippet_idx

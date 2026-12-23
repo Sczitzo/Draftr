@@ -15,7 +15,7 @@ type Group<'a> = (String, Vec<(usize, &'a HistoryEntry)>);
 
 pub(super) fn render(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut HistoryUiState, actions: &mut Vec<UiAction>) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    look::room_tabs(ui, p, view, crate::app::room_tabs(Page::Insights, InsightsTab::History, DictionaryTab::Dictionary), actions);
+    look::room_tabs(ui, p, view, crate::app::room_tabs(Page::Insights, InsightsTab::History, DictionaryTab::Dictionary, false), actions);
     if look::head(ui, p, "Everything you've said", "History", &[("Options", "History options (Ctrl+,)", Kind::Plain, true)])[0].clicked() {
         look::toggle_options(view, FeatureWindow::Insights, actions);
     }

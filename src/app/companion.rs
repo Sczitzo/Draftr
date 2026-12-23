@@ -669,7 +669,7 @@ impl DraftrApp {
 
     /// The strip above a page: the room's own tabs, and one place to find anything.
     fn render_room_strip(&mut self, ctx: &egui::Context, p: &Palette, max_w: f32, actions: &mut Vec<UiAction>) {
-        let tabs = room_tabs(self.page, self.insights_ui.tab, self.dictionary_ui.tab);
+        let tabs = room_tabs(self.page, self.insights_ui.tab, self.dictionary_ui.tab, self.settings.dictation_only);
         // Line up with the page below, which keeps room for a scroll bar.
         let gutter = if matches!(self.page, Page::Meetings | Page::Scratchpad) { 0.0 } else { 14.0 };
         let mut open_search = false;
@@ -788,7 +788,8 @@ fn room_icon(room: Room) -> ui::widgets::Icon {
 
 pub(crate) type RoomTab = (&'static str, bool, Option<&'static str>, UiAction);
 
-pub(crate) fn room_tabs(page: Page, insights: InsightsTab, words: ui::DictionaryTab) -> Vec<RoomTab> {
+/// `only_talk` leaves out what Dictation Only hides.
+pub(crate) fn room_tabs(page: Page, insights: InsightsTab, words: ui::DictionaryTab, only_talk: bool) -> Vec<RoomTab> {
     use ui::DictionaryTab::{Dictionary, Snippets};
     match Room::of(page, insights) {
         Some(Room::Keep) => vec![
@@ -796,12 +797,15 @@ pub(crate) fn room_tabs(page: Page, insights: InsightsTab, words: ui::Dictionary
             ("Tasks", page == Page::Tasks, Some("nav.tasks"), UiAction::GoPage(Page::Tasks)),
             ("History", page == Page::Insights, None, UiAction::GoInsightsTab(InsightsTab::History)),
         ],
-        Some(Room::Teach) => vec![
+        Some(Room::Teach) => [
             ("Words", page == Page::Dictionary && words == Dictionary, Some("nav.dictionary"), UiAction::GoDictionaryTab(Dictionary)),
             ("Snippets", page == Page::Dictionary && words == Snippets, None, UiAction::GoDictionaryTab(Snippets)),
             ("Style", page == Page::Style, Some("nav.style"), UiAction::OpenWritingPreferences),
             ("Insights", page == Page::Insights, Some("nav.insights"), UiAction::GoInsightsTab(InsightsTab::Overview)),
-        ],
+        ]
+        .into_iter()
+        .take(if only_talk { 2 } else { 4 })
+        .collect(),
         _ => Vec::new(),
     }
 }
@@ -1086,7 +1090,7 @@ mod tests {
         let mut reach: Vec<Page> = Vec::new();
         for room in ink::ROOMS {
             reach.push(room_page(room));
-            for (_, _, _, action) in room_tabs(room_page(room), InsightsTab::Overview, ui::DictionaryTab::Dictionary) {
+            for (_, _, _, action) in room_tabs(room_page(room), InsightsTab::Overview, ui::DictionaryTab::Dictionary, false) {
                 match action {
                     UiAction::GoPage(page) => reach.push(page),
                     UiAction::GoInsightsTab(_) => reach.push(Page::Insights),
@@ -1328,9 +1332,9 @@ mod tests {
             (Page::Insights, InsightsTab::VoiceProfile, ui::DictionaryTab::Dictionary),
             (Page::Dictionary, InsightsTab::Overview, ui::DictionaryTab::Snippets),
         ] {
-            let lit = room_tabs(page, tab, words).iter().filter(|t| t.1).count();
+            let lit = room_tabs(page, tab, words, false).iter().filter(|t| t.1).count();
             assert_eq!(lit, 1, "{page:?}");
         }
-        assert!(room_tabs(Page::Settings, InsightsTab::Overview, ui::DictionaryTab::Dictionary).is_empty());
+        assert!(room_tabs(Page::Settings, InsightsTab::Overview, ui::DictionaryTab::Dictionary, false).is_empty());
     }
 }

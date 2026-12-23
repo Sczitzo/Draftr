@@ -1012,12 +1012,15 @@ impl Picker {
 pub fn trigger(ui: &mut Ui, p: &Palette, state: &mut DictionaryUiState) {
     let r = widgets::secondary_btn(ui, p, "Presets", true);
     if r.clicked() {
-        state.presets.popup = Some(Picker {
-            dict: state.tab == DictionaryTab::Dictionary,
-            focus: true,
-            ..Default::default()
-        });
+        open(state);
     }
+}
+pub fn open(state: &mut DictionaryUiState) {
+    state.presets.popup = Some(Picker {
+        dict: state.tab == DictionaryTab::Dictionary,
+        focus: true,
+        ..Default::default()
+    });
 }
 pub fn show(
     ui: &mut Ui,
@@ -1028,20 +1031,7 @@ pub fn show(
 ) {
     let dict = state.tab == DictionaryTab::Dictionary;
     let st = &mut state.presets;
-    let message = if dict {
-        st.words.as_ref().map(|w| match w {
-            WordUndo::Added(r) => format!("Added {}", count(r.len())),
-            WordUndo::Removed(r) => format!("Removed {}", count(r.len())),
-        })
-    } else {
-        st.snippet.as_ref().map(|(s, old)| {
-            format!(
-                "{} {}",
-                if old.is_some() { "Updated" } else { "Added" },
-                item(&s.preset_id).map_or("snippet", |i| &i.name)
-            )
-        })
-    };
+    let message = st.said(dict);
     if let Some(msg) = message {
         let mut clear_undo = false;
         widgets::tinted_action_banner(
@@ -1078,18 +1068,24 @@ pub fn show(
             },
         );
         if clear_undo {
-            if dict {
-                st.words = None;
-            } else {
-                st.snippet = None;
-            }
-            st.notice = None;
+            st.forget(dict);
         }
         ui.add_space(8.0);
     }
     if let Some(msg) = &st.notice {
         ui.colored_label(p.rec, msg);
     }
+    picker(ui, p, v, state, actions);
+}
+pub fn picker(
+    ui: &mut Ui,
+    p: &Palette,
+    v: &UiView<'_>,
+    state: &mut DictionaryUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let dict = state.tab == DictionaryTab::Dictionary;
+    let st = &mut state.presets;
     let Some(d) = &mut st.popup else { return };
     if d.dict != dict {
         st.popup = None;
@@ -1151,6 +1147,34 @@ pub fn show(
     }
 }
 impl State {
+    /// What was just added or removed.
+    pub fn said(&self, dict: bool) -> Option<String> {
+        if dict {
+            self.words.as_ref().map(|w| match w {
+                WordUndo::Added(r) => format!("Added {}", count(r.len())),
+                WordUndo::Removed(r) => format!("Removed {}", count(r.len())),
+            })
+        } else {
+            self.snippet.as_ref().map(|(s, old)| {
+                format!(
+                    "{} {}",
+                    if old.is_some() { "Updated" } else { "Added" },
+                    item(&s.preset_id).map_or("snippet", |i| &i.name)
+                )
+            })
+        }
+    }
+    pub fn forget(&mut self, dict: bool) {
+        if dict {
+            self.words = None;
+        } else {
+            self.snippet = None;
+        }
+        self.notice = None;
+    }
+    pub fn problem(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
     pub fn mark(
         &self,
         ui: &mut Ui,
@@ -1158,6 +1182,12 @@ impl State {
         entry: Option<&DictionaryEntry>,
         snip: Option<&Snippet>,
     ) {
+        if self.made(entry, snip) {
+            widgets::badge(ui, p, "From presets", Some(p.accent));
+        }
+    }
+    /// Presets made this word or snippet.
+    pub fn made(&self, entry: Option<&DictionaryEntry>, snip: Option<&Snippet>) -> bool {
         let persistent = entry.is_some_and(|e| !e.preset_pack.is_empty())
             || snip.is_some_and(|s| !s.preset_id.is_empty());
         let is_recent = match (entry, snip) {
@@ -1170,9 +1200,7 @@ impl State {
                 .is_some_and(|(x, _)| same_snippet(x, s)),
             _ => false,
         };
-        if persistent || is_recent {
-            widgets::badge(ui, p, "From presets", Some(p.accent));
-        }
+        persistent || is_recent
     }
 }
 

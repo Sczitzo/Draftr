@@ -74,7 +74,7 @@ pub(super) fn notes(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut Scr
 // ---- The list ----
 
 fn top(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &ScratchpadUiState, main: bool, actions: &mut Vec<UiAction>) {
-    look::room_tabs(ui, p, view, crate::app::room_tabs(Page::Scratchpad, InsightsTab::Overview, DictionaryTab::Dictionary), actions);
+    look::room_tabs(ui, p, view, crate::app::room_tabs(Page::Scratchpad, InsightsTab::Overview, DictionaryTab::Dictionary, false), actions);
     let kind = if main { Kind::Main } else { Kind::Plain };
     let keys = look::head(ui, p, "Your notes", "Scratchpad", &[("New note", "New note", kind, true), ("Options", "Notes options (Ctrl+,)", Kind::Plain, true)]);
     view.tour_registry.register("scratchpad.create", keys[0].rect);
@@ -517,7 +517,7 @@ const DUE_TIP: &str = "A date like 2026-12-24, today, tomorrow, or any words, li
 
 pub(super) fn tasks(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut TasksUiState, actions: &mut Vec<UiAction>) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    look::room_tabs(ui, p, view, crate::app::room_tabs(Page::Tasks, InsightsTab::Overview, DictionaryTab::Dictionary), actions);
+    look::room_tabs(ui, p, view, crate::app::room_tabs(Page::Tasks, InsightsTab::Overview, DictionaryTab::Dictionary, false), actions);
     if look::head(ui, p, "Things to do", "Tasks", &[("Options", "Tasks options (Ctrl+,)", Kind::Plain, true)])[0].clicked() {
         look::toggle_options(view, FeatureWindow::Tasks, actions);
     }

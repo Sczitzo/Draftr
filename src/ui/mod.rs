@@ -579,6 +579,9 @@ pub struct DictionaryUiState {
     pub focus_dict_wrong: bool,
     pub focus_snippet_trigger: bool,
     pub scroll_to_snippet_form: bool,
+    /// Set for each redraw: the last yes or no to a new word can be taken back.
+    pub can_undo_answer: bool,
+    pub scroll_to_word_form: bool,
     pub last_removed: Option<DictionaryUndoRecord>,
 }
 
