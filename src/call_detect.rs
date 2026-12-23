@@ -94,7 +94,11 @@ fn is_idle_teams_title(lower: &str) -> bool {
 /// Matches a browser top-level window title against known web conferencing services.
 pub fn match_conferencing_browser_title(title: &str) -> Option<&'static str> {
     let lower = title.to_ascii_lowercase();
-    if lower.contains("google meet") {
+    // A Google Meet tab is titled "Meet - abc-defg-hij" or "Meet - Weekly sync".
+    if lower.contains("google meet")
+        || lower.starts_with("meet - ")
+        || lower.starts_with("meet \u{2013} ")
+    {
         Some("Google Meet")
     } else if lower.contains("zoom meeting") {
         Some("Zoom")
@@ -658,6 +662,15 @@ mod tests {
         .expect("should detect Google Meet");
         assert_eq!(meet.app_name, "Google Meet");
         assert_eq!(meet.pid, 4200);
+
+        // Meet tabs often carry only the short name.
+        for title in ["Meet - abc-defg-hij - Google Chrome", "Meet \u{2013} Weekly sync - Google Chrome"] {
+            let call = classify_audio_session("chrome.exe", &[title.into()], 4207);
+            assert_eq!(call.map(|c| c.app_name).as_deref(), Some("Google Meet"), "{title}");
+        }
+        for title in ["Meet the team - Google Chrome", "Track Meet - Results - Google Chrome"] {
+            assert_eq!(classify_audio_session("chrome.exe", &[title.into()], 4208), None, "{title}");
+        }
 
         let zoom_web = classify_audio_session(
             "msedge.exe",
