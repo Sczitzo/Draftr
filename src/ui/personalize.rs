@@ -25,7 +25,9 @@ use eframe::egui::{
     Layout, Margin, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 
+mod style;
 mod words;
+pub(crate) use style::render as render_style;
 pub(crate) use words::to_check;
 
 const TRANSFORMS_BANNER_ID: &str = "transforms.intro";
@@ -3401,52 +3403,27 @@ pub(super) fn render_app_exceptions_card(
             } else {
                 for (idx, rule) in rules.iter().enumerate() {
                     widgets::hline_soft(ui, p);
-                    let ctx_cat = StyleCategory::from_app(&rule.app, None);
-                    let ctx_level = view.style_profile.config_for(ctx_cat).level;
-                    let default_level = CategoryStyleConfig::default_for(ctx_cat).level;
-                    let overrides_custom_default =
-                        rule.tone == TonePreset::Default && ctx_level != default_level;
-                    let auto_apply_recipe = view.transforms.recipes.iter().find(|r| {
-                        r.auto_apply_apps
-                            .iter()
-                            .any(|app| crate::app_tone::same_app_rule(app, &rule.app))
-                    });
-                    let (sub, sub_col) = if let Some(recipe) =
-                        auto_apply_recipe.filter(|_| view.settings.cleanup)
-                    {
-                        (
-                            format!(
-                                "Overridden by Auto-Apply recipe “{}” when AI cleanup is on.",
-                                recipe.name
-                            ),
+                    let (sub, sub_col) = match rule_note(view, rule) {
+                        RuleNote::Recipe(name) => (
+                            format!("Overridden by Auto-Apply recipe “{name}” when AI cleanup is on."),
                             p.amber,
-                        )
-                    } else if is_browser_app(&rule.app) {
-                        (
+                        ),
+                        RuleNote::Browser => (
                             "Browser-wide rule (overrides web apps across contexts)".to_owned(),
                             p.muted,
-                        )
-                    } else if view.settings.cleanup
-                        && (app_tone_conflicts_with_level(rule.tone, ctx_level)
-                            || overrides_custom_default)
-                    {
-                        (
+                        ),
+                        RuleNote::Instead(cat, level) => (
                             format!(
                                 "{} context · {} — App exception overrides context style when AI cleanup is on.",
-                                ctx_cat.short_label(),
-                                ctx_level.label()
+                                cat.short_label(),
+                                level.label()
                             ),
                             p.amber,
-                        )
-                    } else {
-                        (
-                            format!(
-                                "{} context · {}",
-                                ctx_cat.short_label(),
-                                ctx_level.label()
-                            ),
+                        ),
+                        RuleNote::With(cat, level) => (
+                            format!("{} context · {}", cat.short_label(), level.label()),
                             p.muted,
-                        )
+                        ),
                     };
                     let app_name = &rule.app;
                     widgets::grouped_pref_row(
@@ -3614,12 +3591,54 @@ pub(super) fn render_app_exceptions_card(
     );
 }
 
+/// What an app rule does to the tone the app would have without it.
+enum RuleNote<'a> {
+    Recipe(&'a str),
+    Browser,
+    Instead(StyleCategory, StyleLevel),
+    With(StyleCategory, StyleLevel),
+}
+
+fn rule_note<'a>(view: &UiView<'a>, rule: &crate::app_tone::AppToneRule) -> RuleNote<'a> {
+    let ctx_cat = StyleCategory::from_app(&rule.app, None);
+    let ctx_level = view.style_profile.config_for(ctx_cat).level;
+    let default_level = CategoryStyleConfig::default_for(ctx_cat).level;
+    let overrides_custom_default = rule.tone == TonePreset::Default && ctx_level != default_level;
+    let auto_apply_recipe = view.transforms.recipes.iter().find(|r| {
+        r.auto_apply_apps
+            .iter()
+            .any(|app| crate::app_tone::same_app_rule(app, &rule.app))
+    });
+    if let Some(recipe) = auto_apply_recipe.filter(|_| view.settings.cleanup) {
+        RuleNote::Recipe(&recipe.name)
+    } else if is_browser_app(&rule.app) {
+        RuleNote::Browser
+    } else if view.settings.cleanup
+        && (app_tone_conflicts_with_level(rule.tone, ctx_level) || overrides_custom_default)
+    {
+        RuleNote::Instead(ctx_cat, ctx_level)
+    } else {
+        RuleNote::With(ctx_cat, ctx_level)
+    }
+}
+
 fn find_importable_history_sample(
     view: &UiView<'_>,
     category: StyleCategory,
     existing: &[&crate::style_profile::WritingSample],
 ) -> Option<String> {
-    view.history.iter().rev().take(20).find_map(|entry| {
+    importable_history_samples(view, category, existing, 1).pop()
+}
+
+/// Up to `most` things you said lately in this kind of app, the newest first.
+fn importable_history_samples(
+    view: &UiView<'_>,
+    category: StyleCategory,
+    existing: &[&crate::style_profile::WritingSample],
+    most: usize,
+) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let texts = view.history.iter().rev().take(20).filter_map(|entry| {
         let text = entry.text().trim();
         let chars = text.chars().count();
         if !(16..=MAX_SAMPLE_CHARS).contains(&chars) {
@@ -3631,8 +3650,17 @@ fn find_importable_history_sample(
         if existing.iter().any(|s| s.text.eq_ignore_ascii_case(text)) {
             return None;
         }
-        Some(text.to_owned())
-    })
+        Some(text)
+    });
+    for text in texts {
+        if found.len() == most {
+            break;
+        }
+        if !found.iter().any(|t| t.eq_ignore_ascii_case(text)) {
+            found.push(text.to_owned());
+        }
+    }
+    found
 }
 
 #[cfg(test)]

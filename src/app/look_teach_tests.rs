@@ -2,12 +2,14 @@
 //! Original's can, and nothing overlaps in any window.
 use super::look_home_tests::{Seen, Stage, LOOKS, WINDOWS};
 use super::*;
+use crate::app_tone::TonePreset;
 use crate::dictionary::DictSource;
 use crate::look_style::{Look, LookPages};
 use crate::snippets::SnippetFormat;
 use crate::storage::HistoryEntry;
+use crate::style_profile::{StyleCategory, StyleLevel};
 use crate::theme::LayoutId;
-use crate::ui::{presets, DictionarySort, DictionaryTab, FeatureWindow, InsightsTab};
+use crate::ui::{presets, DictionarySort, DictionaryTab, FeatureWindow, InsightsTab, ToneRuleSource};
 use eframe::egui::{Event, Key};
 
 fn day(back: i64) -> String {
@@ -570,6 +572,222 @@ fn nothing_overlaps_on_insights() {
     close_policy_tests::remove_test_profile(&path);
 }
 
+// ---- Style ----
+
+fn style(label: &str) -> (std::path::PathBuf, DraftrApp) {
+    let (path, mut app) = teach(label);
+    app.settings_ui.style_ui = Default::default();
+    app.settings_ui.style_ui.selected_category = StyleCategory::WorkMessages;
+    app.style_profile_path = Some(path.join("style.json"));
+    app.style_profile = Default::default();
+    app.style_profile.add_sample(StyleCategory::WorkMessages, "Morning all. Quick update on the launch.", 1).unwrap();
+    app.settings.app_tone_rules = vec![crate::app_tone::validate_rule("Slack", TonePreset::Polished).unwrap()];
+    for (n, text) in ["Can we move the sync to three?", "The build is green, shipping now.", "The build is green, shipping now."].iter().enumerate() {
+        app.history.push(heard(n as i64, text, "Slack"));
+    }
+    (path, app)
+}
+
+#[test]
+fn every_style_control_is_on_its_own_page() {
+    let (path, mut app) = style("look-teach-style");
+    let work = StyleCategory::WorkMessages;
+    for look in LOOKS {
+        for window in full() {
+            let at = format!("{look:?} {window:?}");
+            app.settings_ui.style_ui = Default::default();
+            app.settings_ui.style_ui.selected_category = work;
+            app.settings.cleanup = false;
+            let mut stage = Stage::at(&mut app, look, window, Page::Style);
+            stage.size.y = 5000.0;
+            let seen = words(&stage.run(&mut app, vec![]));
+            for part in ["Make me sound like you", "Writing preferences", "How should I sound in work messages?", "Slack, Microsoft Teams and apps like them.", "You said: Sounds like we can't make the um 3pm sync", "I changed:", "Hear all five", "Samples of your writing", "Morning all. Quick update on the launch.", "1 of 5.", "Apps with their own tone", "Apps you used lately"] {
+                assert!(seen.contains(part), "{at}: {part} is not in {seen}");
+            }
+            assert_eq!(app.page, Page::Style, "{at}: it stays a page of its own");
+            for spot in ["style.cards", "settings.dictation_tone", "settings.writing_preferences"] {
+                assert!(app.tour_registry.rect_of(spot).is_some(), "{at}: {spot}");
+            }
+
+            has(&stage.click(&mut app, "Formal"), |a| matches!(a, UiAction::StyleSetLevel { level: StyleLevel::Formal, category } if *category == work), &at);
+            // Pointing at a tone shows the example in it, before anything is saved.
+            let spot = stage.run(&mut app, vec![]).named.iter().find(|(n, _)| n == "Very casual").unwrap().1.center();
+            let seen = words(&stage.run(&mut app, vec![Event::PointerMoved(spot)]));
+            let seen = if seen.contains("Click to use Very casual.") { seen } else { words(&stage.run(&mut app, vec![Event::PointerMoved(spot)])) };
+            assert!(seen.contains("Click to use Very casual.") && seen.contains("sounds like we can't make"), "{at}: {seen}");
+            stage.run(&mut app, vec![Event::PointerGone]);
+
+            stage.click(&mut app, "Fine-tune");
+            has(&stage.click(&mut app, "Start with a small letter"), |a| matches!(a, UiAction::StyleSetFlags { lowercase_start: true, .. }), &at);
+            has(&stage.click(&mut app, "Drop the last period"), |a| matches!(a, UiAction::StyleSetFlags { .. }), &at);
+            has(&stage.click(&mut app, "Keep short forms"), |a| matches!(a, UiAction::StyleSetFlags { keep_contractions: false, .. }), &at);
+            has(&stage.click(&mut app, "Take out filler words"), |a| matches!(a, UiAction::StyleSetAutoCleanup { .. }), &at);
+            stage.click(&mut app, "Change the example");
+            typed(&stage, &mut app, "Example sentence", "We can't go.");
+            assert!(words(&stage.run(&mut app, vec![])).contains("You said: We can't go."), "{at}");
+            stage.click(&mut app, "Reset");
+            assert!(app.settings_ui.style_ui.preview_input.is_empty(), "{at}");
+
+            has(&stage.click(&mut app, "Show all five"), |a| matches!(a, UiAction::StartToneComparison { source } if source.starts_with("I'll send the notes")), &at);
+            app.settings_ui.style_ui.tone_comparison.rows = std::array::from_fn(|i| Some(if i == 4 { Err("Timed out".into()) } else { Ok(crate::engine::TonePreview { text: format!("Version {i}"), warning: (i == 0).then(|| "Check the names".into()) }) }));
+            let seen = words(&stage.run(&mut app, vec![]));
+            for part in ["Version 0", "Version 3", "Very casual. Check the names", "I couldn't write this one", "Excited. Timed out", "In use"] {
+                assert!(seen.contains(part), "{at}: {part} is not in {seen}");
+            }
+            has(&stage.click(&mut app, "Use Formal"), |a| matches!(a, UiAction::StyleSetLevel { level: StyleLevel::Formal, .. }), &at);
+            has(&stage.click(&mut app, "Close the five versions"), |a| matches!(a, UiAction::CancelToneComparison), &at);
+            app.settings_ui.style_ui.tone_comparison.running = true;
+            has(&stage.click(&mut app, "Cancel"), |a| matches!(a, UiAction::CancelToneComparison), &at);
+
+            has(&stage.click(&mut app, "Remove this sample"), |a| matches!(a, UiAction::StyleRemoveSample(_)), &at);
+            app.settings_ui.style_ui.removed = None;
+            typed(&stage, &mut app, "Writing sample", "Thanks, looks good.");
+            has(&stage.click(&mut app, "Add this sample"), |a| matches!(a, UiAction::StyleAddSample { text, .. } if text == "Thanks, looks good."), &at);
+            app.settings_ui.style_ui.new_sample_text = "a".repeat(401);
+            assert!(words(&stage.run(&mut app, vec![])).contains("401 of 400 letters. Make it shorter."), "{at}");
+            assert!(!stage.click(&mut app, "Add this sample").iter().any(|a| matches!(a, UiAction::StyleAddSample { .. })), "{at}");
+            app.settings_ui.style_ui.new_sample_text.clear();
+            stage.click(&mut app, "Pick from History");
+            let seen = stage.run(&mut app, vec![]);
+            assert_eq!(seen.named.iter().filter(|(n, _)| n.starts_with("Add: The build")).count(), 1, "{at}: the same words once");
+            has(&stage.click(&mut app, "Add: Can we move the sync"), |a| matches!(a, UiAction::StyleImportSampleFromHistory { text, .. } if text.starts_with("Can we move")), &at);
+
+            has(&stage.click(&mut app, "Match the tone to the app"), |a| matches!(a, UiAction::SetAutoAppTone(_)), &at);
+            stage.click(&mut app, "Tone in Slack: Polished");
+            has(&stage.click(&mut app, "Technical"), |a| matches!(a, UiAction::UpdateAppToneRule { index: 0, tone: TonePreset::Technical }), &at);
+            has(&stage.click(&mut app, "Remove Slack"), |a| matches!(a, UiAction::DeleteAppToneRule(0)), &at);
+            app.settings_ui.style_ui.removed = None;
+            typed(&stage, &mut app, "App name", "Chrome");
+            assert!(words(&stage.run(&mut app, vec![])).contains("every website in that browser"), "{at}");
+            has(&stage.click(&mut app, "Add app"), |a| matches!(a, UiAction::AddAppToneRule { app, source: ToneRuleSource::Style, .. } if app == "Chrome"), &at);
+
+            has(&stage.click(&mut app, "Email"), |a| matches!(a, UiAction::CancelToneComparison), &at);
+            assert!(words(&stage.run(&mut app, vec![])).contains("How should I sound in email?"), "{at}");
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn style_says_what_a_tone_already_decides() {
+    let (path, mut app) = style("look-teach-style-locks");
+    let work = StyleCategory::WorkMessages;
+    app.settings_ui.style_ui.fine_tune_open = true;
+    for (level, ai, says) in [(StyleLevel::VeryCasual, false, "Very casual always does this"), (StyleLevel::Excited, true, "Excited ends with ! instead")] {
+        app.style_profile.config_for_mut(work).level = level;
+        app.style_profile.config_for_mut(work).normalize_forced_flags();
+        app.settings.cleanup = ai;
+        let stage = Stage::at(&mut app, Look::Line, WINDOWS[0], Page::Style);
+        let seen = words(&stage.run(&mut app, vec![]));
+        assert!(seen.contains(says), "{seen}");
+        assert_eq!(seen.contains("AI cleanup already does this"), ai);
+        assert!(!stage.click(&mut app, "Drop the last period").iter().any(|a| matches!(a, UiAction::StyleSetFlags { .. })), "{level:?}");
+        assert_eq!(stage.click(&mut app, "Take out filler words").iter().any(|a| matches!(a, UiAction::StyleSetAutoCleanup { .. })), !ai);
+    }
+    // Changed switches can go back, from the row or by picking the same tone again.
+    app.style_profile.config_for_mut(work).level = StyleLevel::Neutral;
+    app.style_profile.config_for_mut(work).lowercase_start = true;
+    let stage = Stage::at(&mut app, Look::Line, WINDOWS[0], Page::Style);
+    for button in ["Undo fine-tuning", "Neutral"] {
+        has(&stage.click(&mut app, button), |a| matches!(a, UiAction::StyleSetLevel { level: StyleLevel::Neutral, .. }), button);
+    }
+    // An app that breaks with the tone of its kind says so.
+    app.settings.cleanup = true;
+    app.style_profile.config_for_mut(work).level = StyleLevel::Casual;
+    let stage = Stage::at(&mut app, Look::Line, WINDOWS[0], Page::Style);
+    assert!(words(&stage.run(&mut app, vec![])).contains("Used here instead of Casual for work messages"));
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn what_you_remove_from_style_comes_back() {
+    let (path, mut app) = style("look-teach-style-undo");
+    let stage = Stage::at(&mut app, Look::CommandDeck, WINDOWS[0], Page::Style);
+    for (button, gone) in [("Remove this sample", "Removed that sample"), ("Remove Slack", "Removed Slack")] {
+        let does = stage.click(&mut app, button);
+        app.handle_actions(&stage.ctx, does);
+        assert!(words(&stage.run(&mut app, vec![])).contains(gone), "{gone}");
+        let does = stage.click(&mut app, "Undo");
+        app.handle_actions(&stage.ctx, does);
+        assert!(!words(&stage.run(&mut app, vec![])).contains(gone), "{gone}");
+    }
+    assert_eq!(app.style_profile.samples_for(StyleCategory::WorkMessages)[0].text, "Morning all. Quick update on the launch.");
+    assert_eq!((app.settings.app_tone_rules[0].app.as_str(), app.settings.app_tone_rules[0].tone), ("Slack", TonePreset::Polished));
+    drop(app);
+    std::fs::remove_file(path.join("style.json")).unwrap();
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn every_way_to_style_opens_the_right_place() {
+    let (path, mut app) = style("look-teach-style-ways");
+    let ctx = egui::Context::default();
+    let two = [(Look::CommandDeck, LookPages::New), (Look::Line, LookPages::New), (Look::Line, LookPages::Classic), (Look::Original, LookPages::New)];
+    for (look, pages) in two {
+        (app.settings.look, app.settings.look_pages) = (look, pages);
+        let (page, section) = if app.settings.new_pages() { (Page::Style, None) } else { (Page::Settings, Some(SettingsSection::VoiceAi)) };
+        for way in [UiAction::GoPage(Page::Style), UiAction::OpenWritingPreferences, UiAction::OpenStyleCategory(StyleCategory::Email), UiAction::TourSpotlight("settings.writing_preferences".into())] {
+            let at = format!("{look:?} {pages:?} {way:?}");
+            app.page = Page::Dictate;
+            app.settings_ui.section = SettingsSection::General;
+            app.handle_actions(&ctx, vec![way]);
+            assert_eq!(app.page, page, "{at}");
+            assert!(section.is_none_or(|s| app.settings_ui.section == s), "{at}");
+            app.tour_state.skip();
+        }
+        assert_eq!(app.settings_ui.style_ui.selected_category, StyleCategory::Email);
+        let named = app.build_palette_commands().iter().any(|(_, name, _)| name.contains("Make me sound like you · Writing preferences"));
+        assert_eq!(named, app.settings.new_pages(), "{look:?} {pages:?}: both names find it");
+    }
+
+    // Leaving stops a comparison. Going back to Original opens the same controls in Settings.
+    (app.settings.look, app.settings.look_pages) = (Look::Line, LookPages::New);
+    app.page = Page::Style;
+    app.settings_ui.style_ui.tone_comparison.running = true;
+    app.switch_page(Page::Dictate);
+    assert!(!app.settings_ui.style_ui.tone_comparison.running);
+    let stage = Stage::at(&mut app, Look::Line, WINDOWS[0], Page::Style);
+    app.settings_ui.style_ui.tone_comparison.running = true;
+    shortcut(&stage, &mut app, Key::Escape);
+    assert!(!app.settings_ui.style_ui.tone_comparison.running, "Esc stops it");
+    app.settings.look = Look::Original;
+    app.sync_style_page();
+    assert_eq!((app.page, app.settings_ui.section), (Page::Settings, SettingsSection::VoiceAi));
+    // Dictation Only has no Style at all.
+    app.settings.look = Look::Line;
+    app.page = Page::Style;
+    app.settings.dictation_only = true;
+    app.sync_style_page();
+    assert_eq!(app.page, Page::Dictate);
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn nothing_overlaps_on_style() {
+    let (path, mut app) = style("look-teach-style-tidy");
+    let mut wrong = Vec::new();
+    for look in LOOKS {
+        for window in full() {
+            for busy in [false, true] {
+                let s = &mut app.settings_ui.style_ui;
+                (s.fine_tune_open, s.preview_edit_open, s.paste_open) = (busy, busy, busy);
+                s.tone_comparison.rows = std::array::from_fn(|i| busy.then(|| Ok(crate::engine::TonePreview { text: format!("Version {i} of a sentence that is long enough to need two lines in a small window"), warning: None })));
+                s.exception_app_input = if busy { "Chrome".into() } else { String::new() };
+                let mut stage = Stage::at(&mut app, look, window, Page::Style);
+                stage.size.y = 5000.0;
+                stage.run(&mut app, vec![]);
+                wrong.extend(stage.run(&mut app, vec![]).untidy(&format!("{look:?} {window:?} {busy}")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
 #[test]
 fn original_and_classic_keep_the_old_words_page() {
     let (path, mut app) = teach("look-teach-classic");
@@ -603,4 +821,11 @@ fn the_new_teach_pages_can_do_all_that_the_old_ones_can() {
     let here = look_meet_tests::actions_in(include_str!("../ui/insights_view/page.rs"));
     let missing: Vec<_> = look_meet_tests::actions_in(old).into_iter().filter(|a| !here.contains(a) && !new.contains(a)).collect();
     assert!(missing.is_empty(), "the new Insights page can't do {missing:?}");
+
+    let old = include_str!("../ui/personalize.rs");
+    let old = &old[old.find("pub(super) fn render_style_tone_and_preferences(").unwrap()..old.find("enum RuleNote").unwrap()];
+    let here = look_meet_tests::actions_in(include_str!("../ui/personalize/style.rs"));
+    // Opening the page asks for the AI's state. Original asks when its drawer opens.
+    let missing: Vec<_> = look_meet_tests::actions_in(old).into_iter().filter(|a| !here.contains(a) && *a != "RefreshStyleAiStatus").collect();
+    assert!(missing.is_empty(), "the new Style page can't do {missing:?}");
 }

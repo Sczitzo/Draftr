@@ -198,7 +198,10 @@ impl Page {
     }
 
     fn shell_selected(self, current: Page) -> bool {
-        self == current || (self == Page::Lab && current.is_writing_tool())
+        self == current
+            || (self == Page::Lab && current.is_writing_tool())
+            // Only the new pages have a Style page. It is in the same room.
+            || (self == Page::Dictionary && current == Page::Style)
     }
 
     fn shell_action(self) -> UiAction {
@@ -1733,7 +1736,13 @@ impl DraftrApp {
             self.settings_ui.zonos_paths_open = false;
             self.settings_ui.compact_nav_open = false;
         }
-        if self.page == Page::Style {
+        self.sync_style_page();
+    }
+
+    /// Only the new pages have a Style page. Everywhere else it is a part of Settings.
+    fn sync_style_page(&mut self) {
+        if self.page == Page::Style && (!self.settings.new_pages() || self.settings.dictation_only) {
+            self.page = Page::Dictate;
             self.open_writing_preferences();
         }
     }
@@ -4348,7 +4357,9 @@ impl DraftrApp {
             }
             self.settings_ui.filter.clear();
         }
-        if let Some(pg) = nav.page {
+        if nav.reveal_target == Some("settings.writing_preferences") {
+            self.open_writing_preferences();
+        } else if let Some(pg) = nav.page {
             self.switch_page(pg);
         }
         if let Some(target) = nav.reveal_target {
@@ -5074,6 +5085,10 @@ impl DraftrApp {
         if self.settings.dictation_only {
             return;
         }
+        if self.settings.new_pages() {
+            self.switch_page(Page::Style);
+            return;
+        }
         if self.page != Page::Settings || self.settings_ui.section != SettingsSection::VoiceAi {
             self.cancel_tone_comparison();
         }
@@ -5097,7 +5112,7 @@ impl DraftrApp {
         if self.settings.dictation_only && !Page::DICTATION_ONLY.contains(&next) {
             return;
         }
-        if next == Page::Style {
+        if next == Page::Style && !self.settings.new_pages() {
             self.open_writing_preferences();
             return;
         }
@@ -5136,6 +5151,10 @@ impl DraftrApp {
                 self.lab_ui.floating_annotation = None;
                 self.lab_ui.draft_selection = None;
             }
+            if self.page == Page::Style {
+                self.cancel_tone_comparison();
+                self.settings_ui.style_ui.removed = None;
+            }
             if self.page == Page::Settings {
                 if self.tone_comparison_visible()
                     || self.settings_ui.style_ui.tone_comparison.running
@@ -5149,8 +5168,11 @@ impl DraftrApp {
                 }
                 self.settings_ui.voice_preview_error = None;
             }
-            if matches!(next, Page::Lab | Page::Settings) {
+            if matches!(next, Page::Lab | Page::Settings | Page::Style) {
                 self.refresh_api_keys();
+            }
+            if next == Page::Style {
+                self.refresh_style_ai_status();
             }
             if next == Page::Settings {
                 self.invalidate_model_cache();
@@ -5414,8 +5436,15 @@ impl DraftrApp {
         }
     }
 
+    fn refresh_style_ai_status(&mut self) {
+        self.refresh_local_llm_installed();
+        if !self.preview() {
+            self.refresh_local_models_async();
+        }
+    }
+
     fn tone_comparison_visible(&self) -> bool {
-        self.page == Page::Settings
+        self.page == Page::Style || self.page == Page::Settings
             && ui::settings::writing_settings_visible(
                 self.settings_ui.section,
                 self.settings_ui.voice_modal,
@@ -10397,12 +10426,7 @@ impl DraftrApp {
 
                 // Style & Writing Samples
                 UiAction::OpenStyleCategory(category) => self.open_style_category(category),
-                UiAction::RefreshStyleAiStatus => {
-                    self.refresh_local_llm_installed();
-                    if !self.preview() {
-                        self.refresh_local_models_async();
-                    }
-                }
+                UiAction::RefreshStyleAiStatus => self.refresh_style_ai_status(),
                 UiAction::StartToneComparison { source } => self.start_tone_comparison(ctx, source),
                 UiAction::CancelToneComparison => self.cancel_tone_comparison(),
                 UiAction::StyleSetLevel { category, level } => {
@@ -11600,6 +11624,7 @@ impl DraftrApp {
     }
 
     fn apply_settings(&mut self, ctx: &egui::Context) {
+        self.sync_style_page();
         self.sync_look_room();
         let key = LookKey::of(&self.settings, self.look_room);
         if self.applied != Some(key) {
@@ -11890,6 +11915,7 @@ impl DraftrApp {
                 || self.meeting_ui.ask_drawer_open
                 || self.meeting_ui.compact_detail_open
                 || !self.meeting_ui.filter.is_empty());
+        let five_esc = self.page == Page::Style && !popup_open && self.settings_ui.style_ui.tone_comparison.running;
         let share_esc = self.page == Page::Insights && !popup_open && self.insights_ui.sharing.is_some();
         let narrative_esc_active = full_ws
             && self.page == Page::Insights
@@ -11933,6 +11959,7 @@ impl DraftrApp {
             || confirm_clear_open
             || narrative_esc_active
             || share_esc
+            || five_esc
             || has_lab_overlay
             || (full_ws
                 && self.page == Page::Lab
@@ -12305,6 +12332,8 @@ impl DraftrApp {
                 self.sync_lab_ui();
             } else if confirm_clear_open {
                 self.history_ui.confirm_clear = false;
+            } else if five_esc {
+                self.cancel_tone_comparison();
             } else if share_esc {
                 self.insights_ui.sharing = None;
             } else if narrative_esc_active {
@@ -16252,6 +16281,13 @@ impl DraftrApp {
                                     &mut self.dictionary_ui,
                                     actions,
                                 ),
+                                Page::Style if self.settings.new_pages() => ui::personalize::render_style(
+                                    ui,
+                                    p,
+                                    &view,
+                                    &mut self.settings_ui.style_ui,
+                                    actions,
+                                ),
                                 Page::Settings | Page::Style => {
                                     ui::feature_options::render_slim_app_preferences(
                                         ui,
@@ -16864,23 +16900,23 @@ impl DraftrApp {
         let mut cmds: Vec<(&'static str, String, PCmd)> = vec![
             ("Go", "Home (Dictate)".into(), PCmd::Go(Page::Dictate)),
         ];
+        // The new pages have their own titles, so both names find them.
+        let named = |title: &str, plain: &str| if self.settings.new_pages() { format!("{title} · {plain}") } else { plain.to_owned() };
         if !dict_only {
-            // The new pages have their own titles, so both names find them.
-            let named = |title: &str, plain: &str| if self.settings.new_pages() { format!("{title} · {plain}") } else { plain.to_owned() };
             cmds.push(("Go", named("Make a prompt clearer", "Prompt Lab"), PCmd::Go(Page::Lab)));
             cmds.push(("Go", named("Remember the whole call", "Meetings"), PCmd::Go(Page::Meetings)));
             cmds.push(("Go", named("Your notes", "Scratchpad"), PCmd::Go(Page::Scratchpad)));
             cmds.push(("Go", named("Things to do", "Tasks"), PCmd::Go(Page::Tasks)));
-            cmds.push(("Go", "Insights".into(), PCmd::Go(Page::Insights)));
+            cmds.push(("Go", named("How you talk", "Insights"), PCmd::Go(Page::Insights)));
             cmds.push(("Go", named("Everything you've said", "History (Insights)"), PCmd::GoInsightsTab(InsightsTab::History)));
             cmds.push(("Go", "Voice Profile (Insights)".into(), PCmd::GoInsightsTab(InsightsTab::VoiceProfile)));
             cmds.push(("Go", named("Say it better", "Rewrite text (Transforms)"), PCmd::Go(Page::Transforms)));
         }
-        cmds.push(("Go", "Dictionary & Snippets".into(), PCmd::Go(Page::Dictionary)));
-        cmds.push(("Go", "Voice Snippets (Dictionary)".into(), PCmd::GoDictionaryTab(ui::DictionaryTab::Snippets)));
+        cmds.push(("Go", named("Words I should know", "Dictionary & Snippets"), PCmd::Go(Page::Dictionary)));
+        cmds.push(("Go", named("Say a little, type a lot", "Voice Snippets (Dictionary)"), PCmd::GoDictionaryTab(ui::DictionaryTab::Snippets)));
         cmds.push(("Run", "Quick Snippet Launcher (Ctrl+Shift+S)".into(), PCmd::OpenSnippetLauncher));
         if !dict_only {
-            cmds.push(("Go", "Writing preferences (samples, formatting, cleanup)".into(), PCmd::Go(Page::Style)));
+            cmds.push(("Go", named("Make me sound like you", "Writing preferences (samples, formatting, cleanup)"), PCmd::Go(Page::Style)));
         }
         cmds.push(("Go", "Settings".into(), PCmd::Go(Page::Settings)));
         if let Some(cur_win) = ui::FeatureWindow::from_page(self.page) {

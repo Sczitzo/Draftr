@@ -87,7 +87,7 @@ pub(crate) fn row_width(ui: &Ui, labels: &[&str]) -> f32 {
 
 /// What a button, a dropdown or a text box is filled with. In a box it takes the page's color, so
 /// it still stands out.
-fn quiet(ui: &Ui, p: &Palette) -> Color32 {
+pub(crate) fn quiet(ui: &Ui, p: &Palette) -> Color32 {
     if ui.visuals().panel_fill == p.surface { p.bg } else { p.surface }
 }
 
@@ -192,6 +192,8 @@ pub(crate) fn head(ui: &mut Ui, p: &Palette, title: &str, plain: &str, buttons: 
     if one_row {
         let place = Rect::from_min_max(pos2(rect.right() - keys - 1.0, rect.top()), rect.right_bottom());
         draw(&mut ui.new_child(UiBuilder::new().max_rect(place).layout(Layout::left_to_right(Align::Center))))
+    } else if buttons.is_empty() {
+        Vec::new()
     } else {
         ui.add_space(GAP);
         ui.horizontal_wrapped(draw).inner

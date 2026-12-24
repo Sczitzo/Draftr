@@ -632,6 +632,8 @@ pub struct StyleUiState {
     pub exception_tone: TonePreset,
     pub exception_error: Option<String>,
     pub tone_comparison: ToneComparisonUiState,
+    /// What brings back the sample or app that was just removed.
+    pub removed: Option<UiAction>,
 }
 
 impl StyleUiState {
@@ -641,6 +643,7 @@ impl StyleUiState {
         }
         self.selected_category = cat;
         self.error = None;
+        self.removed = None;
         self.paste_open = false;
         self.new_sample_text.clear();
         self.preview_edit_open = false;
