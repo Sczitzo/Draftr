@@ -9,12 +9,16 @@ use crate::ui::{personalize::to_check, FeatureWindow};
 /// Two charts beside each other need this much.
 const PAIR: f32 = 420.0;
 const NOTHING: &str = "Nothing yet";
+/// The picture you are about to save, and how many dictations there were when it was made.
+type Picture = (usize, egui::TextureHandle);
+const PICTURE: &str = "look-share-picture";
 
 pub(super) fn render(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut InsightsUiState, actions: &mut Vec<UiAction>) {
     if state.sharing == Some(state.tab) {
         return share(ui, p, view, state, actions);
     }
     state.sharing = None;
+    ui.data_mut(|d| d.remove::<Picture>(egui::Id::new(PICTURE)));
     let tabs = crate::app::room_tabs(Page::Insights, state.tab, DictionaryTab::Dictionary, view.settings.dictation_only);
     look::room_tabs(ui, p, view, tabs, actions);
     let keys = [("Share as picture", "Share as picture", Kind::Plain, true), ("Options", "Insights options", Kind::Plain, true)];
@@ -52,22 +56,22 @@ fn saved(ui: &mut Ui, p: &Palette, state: &mut InsightsUiState) {
 
 /// The picture itself, before it is saved.
 fn share(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut InsightsUiState, actions: &mut Vec<UiAction>) {
-    let id = egui::Id::new("look-share-picture");
+    let id = egui::Id::new(PICTURE);
     let done = look::head(ui, p, "Share your stats", "Insights", &[("Back to Insights", "Back to Insights", Kind::Plain, true)]);
     if done[0].clicked() {
         state.sharing = None;
-        ui.data_mut(|d| d.remove::<egui::TextureHandle>(id));
         return;
     }
     ui.add_space(12.0);
     look::note(ui, p, "Only what you see here goes in the picture. It never includes your messages.");
     ui.add_space(12.0);
-    let made = ui.data(|d| d.get_temp::<egui::TextureHandle>(id)).map(Ok).unwrap_or_else(|| {
+    let now = view.history.len();
+    let made = ui.data(|d| d.get_temp::<Picture>(id)).filter(|made| made.0 == now).map(|made| Ok(made.1)).unwrap_or_else(|| {
         let png = crate::insights::render_insights_card_png(view.insights_report, view.voice_profile)?;
         let img = image::load_from_memory(&png).map_err(|e| format!("Could not show the picture: {e}"))?.to_rgba8();
         let pixels = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img);
         let made = ui.ctx().load_texture("share-picture", pixels, egui::TextureOptions::LINEAR);
-        ui.data_mut(|d| d.insert_temp(id, made.clone()));
+        ui.data_mut(|d| d.insert_temp(id, (now, made.clone())));
         Ok::<_, String>(made)
     });
     match made {

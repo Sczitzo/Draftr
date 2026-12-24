@@ -123,6 +123,29 @@ fn every_setting_can_be_shown_and_found_by_its_name() {
             }
         }
     }
+    // Help opens these too, and some only show in a search.
+    app.settings.dictation_only = false;
+    for look in LOOKS {
+        for window in [WIDE, SMALL] {
+            let stage = open(&mut app, look, window);
+            let all: Vec<_> = page::matching("", false).collect();
+            assert!(all.len() > page::places(false).count(), "some only show in a search");
+            for (id, title, _) in all.into_iter().filter(|m| !page::places(false).any(|p| p.0 == m.0)) {
+                app.handle_actions(&stage.ctx, vec![UiAction::GoPage(Page::Help)]);
+                if !show(&stage, &mut app, id).contains(title) {
+                    wrong.push(format!("{look:?} {window:?}: {id} opens, but {title} is not there"));
+                }
+                go(&stage, &mut app, vec![UiAction::GoPage(Page::Settings)]);
+                stage.click(&mut app, "Find a setting");
+                app.settings_ui.filter = title.to_owned();
+                stage.run(&mut app, vec![key(Key::Enter)]);
+                stage.run(&mut app, vec![]);
+                if !words(&stage.run(&mut app, vec![])).contains(title) {
+                    wrong.push(format!("{look:?} {window:?}: Enter on {title} goes somewhere without it"));
+                }
+            }
+        }
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
     drop(app);
     close_policy_tests::remove_test_profile(&path);

@@ -39,9 +39,13 @@ pub(super) fn render(
     let new = view.settings.new_pages();
     let talking = new && talk::render(ui, p, view, dictate_ui, &now, actions);
     let busy = now.working || now.loading;
-    if talking {
+    let trouble = now.unavailable || !busy && mic_trouble(view).is_some();
+    if talking && !(trouble && dictate_ui.landed.is_some()) {
         // Your words have the place of the ready row.
-    } else if now.recording || now.unavailable || !busy && mic_trouble(view).is_some() {
+    } else if now.recording || trouble {
+        if talking {
+            ui.add_space(GAP);
+        }
         widgets::machined_bezel_frame(ui, p, now.recording, false, Margin::symmetric(16, 13), |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 3.0);
@@ -52,7 +56,10 @@ pub(super) fn render(
                         ui, p, view, dictate_ui, now.recording, now.working, now.loading, now.unavailable, now.can_start, show_how, actions,
                     );
                 });
-                options_symbol(ui, p, view, actions);
+                // Your words have it already.
+                if !talking {
+                    options_symbol(ui, p, view, actions);
+                }
             });
         });
     } else {

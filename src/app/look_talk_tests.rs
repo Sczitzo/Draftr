@@ -240,6 +240,19 @@ fn a_failed_paste_keeps_your_words_until_you_put_them_away() {
                 assert!(dashboard(&seen) && app.dictate_ui.kept.open == (how == 1), "{at}: {how} {id}");
             }
 
+            // The microphone or speech can break while they wait here. That is still said, with its ways out.
+            reset(&mut app);
+            miss(&mut app);
+            let mics = std::mem::take(&mut app.mics);
+            let seen = stage.run(&mut app, vec![]);
+            assert!(large(&seen, "Move the review") && seen.says("No microphone found") && seen.says("Refresh mics"), "{at}: {}", words(&seen));
+            seen.assert_tidy(&at);
+            app.mics = mics;
+            assert!(!stage.run(&mut app, vec![]).says("Refresh mics"), "{at}");
+            app.snap.engine = EngineState::Unavailable("The speech model is missing.".into());
+            let seen = stage.run(&mut app, vec![]);
+            assert!(large(&seen, "Move the review") && words(&seen).contains("The speech model is missing."), "{at}: {}", words(&seen));
+
             // The two other ways a paste can fail.
             for (outcome, title, why) in [
                 ("copied to clipboard", "Press Ctrl+V", "I couldn't type it there, so I copied it for you."),

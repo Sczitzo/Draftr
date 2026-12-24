@@ -497,6 +497,22 @@ fn the_picture_is_shown_before_it_is_saved() {
             stage.click(&mut app, "Share as picture");
             app.switch_page(Page::Dictate);
             assert!(app.insights_ui.sharing.is_none(), "{at}");
+
+            // What you see is what is saved: never the picture from before you talked more, or cleared it all.
+            let stage = insights(&mut app, look, window, InsightsTab::Overview);
+            let picture = |app: &mut DraftrApp| {
+                stage.run(app, vec![]);
+                stage.ctx.data(|d| d.get_temp::<(usize, egui::TextureHandle)>(egui::Id::new("look-share-picture"))).map(|t| t.1.id())
+            };
+            stage.click(&mut app, "Share as picture");
+            let first = picture(&mut app);
+            assert!(first.is_some() && first == picture(&mut app), "{at}: made once");
+            app.history.push(heard(1, "One more thing before lunch.", "Slack"));
+            let second = picture(&mut app);
+            assert!(second.is_some() && first != second, "{at}: you talked while it was open");
+            shortcut(&stage, &mut app, Key::Escape);
+            assert!(picture(&mut app).is_none(), "{at}: closed");
+            app.history.pop();
         }
     }
     drop(app);

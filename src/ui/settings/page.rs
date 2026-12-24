@@ -374,14 +374,16 @@ fn land(ctx: &egui::Context, view: &UiView<'_>, st: &mut SettingsUiState) {
     let stop = view.tour_registry.requested_reveal().and_then(|stop| defs().find(|d| d.tour.contains(&stop)));
     if let Some(def) = stop.or(st.page.to.take().and_then(find)).filter(|d| d.seen(only)) {
         let (section, list) = (st.section, st.voice_modal);
-        open(st, Some(def.group));
+        // One that only shows in a search opens the search that shows it.
+        let search = def.shows == Shows::Search;
+        open(st, (!search).then_some(def.group));
         st.page.top = false;
         st.page.more = def.shows == Shows::More;
         if stop.is_some() {
             // The tour stops when this is not what it asked for.
             (st.section, st.voice_modal) = (section, list);
         }
-        st.filter.clear();
+        st.filter = if search { def.title.to_owned() } else { String::new() };
         st.search_highlight_key = Some(def.id.to_owned());
         st.search_highlight_until = ctx.input(|i| i.time) + 2.2;
         st.search_scroll_to_key = Some(def.id.to_owned());
