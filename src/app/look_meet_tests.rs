@@ -361,6 +361,81 @@ fn a_running_call_can_be_stopped_noted_and_thrown_away_only_on_purpose() {
     close_policy_tests::remove_test_profile(&path);
 }
 
+/// The page as it is after the recorder reports this state.
+fn recorder_says(app: &mut DraftrApp, set: impl FnOnce(&mut crate::engine::MeetingState)) {
+    set(&mut app.core.meeting.lock().unwrap());
+    super::sync_meeting_ui_from_core(&mut app.meeting_ui, &mut Some(0), &app.core);
+}
+
+#[test]
+fn a_call_recorded_without_the_computers_sound_says_so() {
+    let (path, mut app) = meet("look-meet-mic-only");
+    for look in LOOKS {
+        for window in windows() {
+            let at = format!("{look:?} {window:?}");
+            recording(&mut app);
+            let stage = Stage::at(&mut app, look, window, Page::Meetings);
+            recorder_says(&mut app, |m| {
+                m.active = true;
+                m.loopback_active = true;
+                m.loopback_warning = None;
+                m.status = crate::audio::meeting_status_text("Desk mic", Some("Speakers"));
+            });
+            let seen = stage.run(&mut app, vec![]);
+            assert!(!seen.says("I can't hear the computer's sound") && !seen.says("Computer sound is off"), "{at}");
+            recorder_says(&mut app, |m| {
+                m.loopback_active = false;
+                m.loopback_warning = Some("system audio loopback unavailable: no device".into());
+                m.status = crate::audio::meeting_status_text("Desk mic", None);
+            });
+            let seen = stage.run(&mut app, vec![]);
+            // In a small window the sentence goes over several lines, and each line is a text of its own.
+            let words = seen.texts.iter().map(|t| t.0.trim()).collect::<Vec<_>>().join(" ");
+            assert!(words.contains("I can't hear the computer's sound, so other people are not being recorded."), "{at}: {words}");
+            assert!(seen.says("Computer sound is off"), "{at}");
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn cancel_asks_first_until_the_whole_call_is_written_down() {
+    let (path, mut app) = meet("look-meet-last-words");
+    for look in LOOKS {
+        for window in windows() {
+            let at = format!("{look:?} {window:?}");
+            recording(&mut app);
+            let stage = Stage::at(&mut app, look, window, Page::Meetings);
+            recorder_says(&mut app, |m| {
+                (m.active, m.transcribing, m.summarizing) = (false, true, false);
+                m.status = "Transcribing remaining audio…".into();
+            });
+            let seen = stage.run(&mut app, vec![]);
+            assert!(seen.says("Writing the last words") && !seen.says("Writing your summary"), "{at}");
+            assert!(!seen.says("Everything that was said is kept"), "{at}: the end isn't kept yet");
+            assert!(stage.click(&mut app, "Stop now").is_empty(), "{at}: Cancel must ask first");
+            assert!(stage.run(&mut app, vec![]).says("The end of the call isn't written down yet."), "{at}");
+            assert!(stage.click(&mut app, "Keep going").is_empty(), "{at}");
+            stage.click(&mut app, "Stop now");
+            has(&stage.click(&mut app, "Stop and lose it"), |a| matches!(a, UiAction::MeetingCancel), &at);
+
+            // Once everything is written down, only the summary can be stopped, and nothing is lost.
+            stage.click(&mut app, "Stop now");
+            recorder_says(&mut app, |m| {
+                m.summarizing = true;
+                m.status = "Summarizing meeting…".into();
+            });
+            let seen = stage.run(&mut app, vec![]);
+            assert!(seen.says("Writing your summary") && seen.says("Everything that was said is kept") && !seen.says("Stop and lose it"), "{at}");
+            has(&stage.click(&mut app, "Stop writing the summary"), |a| matches!(a, UiAction::MeetingCancel), &at);
+            recorder_says(&mut app, |m| (m.transcribing, m.summarizing) = (false, false));
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
 #[test]
 fn a_question_about_throwing_away_never_outlives_the_recording() {
     let (path, mut app) = meet("look-meet-confirm");
@@ -370,6 +445,12 @@ fn a_question_about_throwing_away_never_outlives_the_recording() {
     app.meeting_ui.active = false;
     stage.run(&mut app, vec![]);
     app.meeting_ui.active = true;
+    assert!(!stage.run(&mut app, vec![]).says("Throw this recording away?"));
+
+    // The same when the next recording starts before this page is seen again.
+    stage.click(&mut app, "Cancel this recording");
+    recorder_says(&mut app, |m| m.active = false);
+    recorder_says(&mut app, |m| m.active = true);
     assert!(!stage.run(&mut app, vec![]).says("Throw this recording away?"));
     drop(app);
     close_policy_tests::remove_test_profile(&path);
@@ -454,7 +535,7 @@ fn meet_text_never_runs_into_other_text_or_off_the_window() {
     let mut wrong = Vec::new();
     for look in LOOKS {
         for window in windows() {
-            for state in ["empty", "start", "status", "folder", "summary", "transcript", "voice", "notes", "answer", "made", "make", "templates", "new template", "live", "sure", "writing", "browsing", "none found"] {
+            for state in ["empty", "start", "status", "folder", "summary", "transcript", "voice", "notes", "answer", "made", "make", "templates", "new template", "live", "sure", "mic only", "last words", "lose it", "writing", "browsing", "none found"] {
                 let at = format!("{look:?} {window:?} {state}");
                 fresh(&mut app);
                 app.meeting_ui.notes[0].title = "Weekly planning with the design, sales and support teams".into();
@@ -472,6 +553,14 @@ fn meet_text_never_runs_into_other_text_or_off_the_window() {
                         recording(&mut app);
                         app.meeting_ui.confirm_discard = state == "sure";
                         app.meeting_ui.include_system_audio = state == "sure";
+                    }
+                    "mic only" => {
+                        recording(&mut app);
+                        app.meeting_ui.system_sound_failed = true;
+                    }
+                    "last words" | "lose it" => {
+                        (app.meeting_ui.summarizing, app.meeting_ui.last_words) = (true, true);
+                        app.meeting_ui.confirm_discard = state == "lose it";
                     }
                     "writing" => app.meeting_ui.summarizing = true,
                     "browsing" => {

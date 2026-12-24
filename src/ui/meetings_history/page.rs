@@ -17,7 +17,7 @@ const PLAIN: &str = "Meetings";
 pub(super) fn render(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState, actions: &mut Vec<UiAction>) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let is_live = state.active || state.summarizing;
-    state.confirm_discard &= state.active;
+    state.confirm_discard &= state.active || state.last_words;
     if is_live && !state.browse_archive_during_live {
         state.part = MeetPart::Calls;
         scroll(ui, "look-meet-live", |ui| live(ui, p, view, state, actions));
@@ -178,9 +178,14 @@ fn open_ai_settings(ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
     }
 }
 
+/// What happens after Stop: first the end of the call is written down, then the summary.
+fn finishing(state: &MeetingUiState) -> &'static str {
+    if state.last_words { "Writing the last words" } else { "Writing your summary" }
+}
+
 /// While you look at past calls, the one being recorded stays one click away.
 fn running(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState, actions: &mut Vec<UiAction>) {
-    let says = if state.active { format!("Recording, {}", format_timer(state.elapsed_secs)) } else { "Writing your summary".to_owned() };
+    let says = if state.active { format!("Recording, {}", format_timer(state.elapsed_secs)) } else { finishing(state).to_owned() };
     let row = buttons(ui, |ui| {
         ui.label(RichText::new(says).font(look::semibold(16.0)).color(p.fg));
         if look::button(ui, p, "Back to the recording", Kind::Main, true, "").clicked() {
@@ -985,13 +990,18 @@ fn live(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState,
         keys.push(("Stop and summarize", "Stop and summarize", Kind::Main, true));
     }
     if !state.confirm_discard {
-        keys.push(("Cancel", if state.active { "Cancel this recording" } else { "Stop writing the summary. Your transcript is kept" }, Kind::Plain, true));
+        let tip = match (state.active, state.last_words) {
+            (true, _) => "Cancel this recording",
+            (_, true) => "Stop now. The end of the call would be lost",
+            _ => "Stop writing the summary. Your transcript is kept",
+        };
+        keys.push(("Cancel", tip, Kind::Plain, true));
     }
     if !state.notes.is_empty() && !state.confirm_discard {
         keys.push((past.as_str(), "Look at past calls. This one keeps running", Kind::Plain, true));
     }
     let clock = format_timer(state.elapsed_secs);
-    let (title, plain) = if state.active { (clock.as_str(), "Recording") } else { ("Writing your summary", PLAIN) };
+    let (title, plain) = if state.active { (clock.as_str(), "Recording") } else { (finishing(state), PLAIN) };
     let top = ui.scope(|ui| look::head(ui, p, title, plain, &keys));
     view.tour_registry.track("meetings.record", &top.response);
     view.tour_registry.register("meetings.busy", top.response.rect);
@@ -1000,7 +1010,7 @@ fn live(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState,
         actions.push(UiAction::MeetingStopAndSummarize);
     }
     if hit("Cancel") {
-        if state.active {
+        if state.active || state.last_words {
             state.confirm_discard = true;
         } else {
             actions.push(UiAction::MeetingCancel);
@@ -1012,13 +1022,18 @@ fn live(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState,
     }
     if state.confirm_discard {
         ui.add_space(4.0);
+        let (ask, yes, no) = if state.active {
+            ("Throw this recording away?", "Throw it away", "Keep recording")
+        } else {
+            ("The end of the call isn't written down yet.", "Stop and lose it", "Keep going")
+        };
         buttons(ui, |ui| {
-            ui.label(RichText::new("Throw this recording away?").font(look::semibold(16.0)).color(p.fg));
-            if look::button(ui, p, "Throw it away", Kind::Main, true, "").clicked() {
+            ui.label(RichText::new(ask).font(look::semibold(16.0)).color(p.fg));
+            if look::button(ui, p, yes, Kind::Main, true, "").clicked() {
                 state.confirm_discard = false;
                 actions.push(UiAction::MeetingCancel);
             }
-            if look::button(ui, p, "Keep recording", Kind::Plain, true, "").clicked() {
+            if look::button(ui, p, no, Kind::Plain, true, "").clicked() {
                 state.confirm_discard = false;
             }
         });
@@ -1027,11 +1042,17 @@ fn live(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut MeetingUiState,
     if state.active {
         levels(ui, p, state);
         ui.add_space(10.0);
+        if state.system_sound_failed {
+            look::note(ui, p, "I can't hear the computer's sound, so other people are not being recorded. Check your speaker, then start the meeting again.");
+            ui.add_space(6.0);
+        }
         look::note(ui, p, if state.mic_muted_for_dictation {
             "You're dictating, so I leave your voice out of these notes right now."
         } else {
             "You can still dictate. I leave your voice out of these notes while you do."
         });
+    } else if state.last_words {
+        look::note(ui, p, "Next comes your summary. This can take a moment.");
     } else {
         look::note(ui, p, "Everything that was said is kept. This can take a moment.");
     }
@@ -1072,7 +1093,7 @@ fn levels(ui: &mut Ui, p: &Palette, state: &MeetingUiState) {
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::ProgressIndicator, true, format!("{says}, {:.0} percent", on * 100.0)));
     };
     let w = ui.available_width();
-    let system = state.include_system_audio.then_some(state.system_level);
+    let system = (state.include_system_audio && !state.system_sound_failed).then_some(state.system_level);
     if w >= 460.0 {
         let half = (w - 24.0) * 0.5;
         ui.horizontal(|ui| {

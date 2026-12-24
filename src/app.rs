@@ -20576,6 +20576,8 @@ fn sync_meeting_ui_from_core(
     let snap = core.meeting_typed_snapshot(*last_notes_ver);
     meeting_ui.active = snap.active;
     meeting_ui.summarizing = snap.transcribing;
+    meeting_ui.last_words = snap.last_words;
+    meeting_ui.system_sound_failed = snap.active && !snap.loopback_warning.is_empty();
     meeting_ui.elapsed_secs = snap.elapsed_secs;
     meeting_ui.mic_level = snap.mic_level;
     meeting_ui.system_level = snap.system_level;
@@ -20588,6 +20590,7 @@ fn sync_meeting_ui_from_core(
         meeting_ui.live_notes = snap.live_notes;
         meeting_ui.browse_archive_during_live = false;
         meeting_ui.browsed_other_during_live = false;
+        meeting_ui.confirm_discard = false;
     }
     if meeting_ui.browse_archive_during_live {
         meeting_ui.browsed_other_during_live = true;

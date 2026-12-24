@@ -886,8 +886,12 @@ pub struct MeetingUiState {
     pub undo_speaker_rename: Option<(u64, String, Option<String>)>,
     /// What the new Meet page shows.
     pub part: MeetPart,
-    /// Cancel was pressed on a running recording, and is being asked about.
+    /// Cancel was pressed while it would lose something, and is being asked about.
     pub confirm_discard: bool,
+    /// Stopped, but the end of the call isn't written down yet.
+    pub last_words: bool,
+    /// The computer's sound was wanted, but could not be recorded.
+    pub system_sound_failed: bool,
     /// The answer that was closed, by its version.
     pub closed_answer: Option<u64>,
     /// The side menu already names the microphone.

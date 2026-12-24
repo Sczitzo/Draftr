@@ -373,6 +373,8 @@ impl Default for LiveCache {
 pub struct MeetingSnapshot {
     pub active: bool,
     pub transcribing: bool,
+    /// Stopped, but the end of the call is still only sound. Cancel would lose it.
+    pub last_words: bool,
     pub elapsed_secs: f32,
     pub status: String,
     pub loopback_warning: String,
@@ -1257,6 +1259,7 @@ impl Core {
         MeetingSnapshot {
             active: m.active,
             transcribing: m.transcribing,
+            last_words: m.transcribing && !m.summarizing,
             elapsed_secs,
             status: m.status.clone(),
             loopback_warning: m.loopback_warning.clone().unwrap_or_default(),
