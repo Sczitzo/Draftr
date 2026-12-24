@@ -3611,7 +3611,7 @@ fn render_general_behavior_card(
                         p,
                         "Sound pack",
                         Some(if sound_now == "look" {
-                            "Recorded glass, wood and clay: recording, clicks and moving around."
+                            "Recorded glass, wood and clay: for your microphone and your paste."
                         } else {
                             "Chime profile (default, soft, crisp, or minimal)."
                         }),

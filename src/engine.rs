@@ -2241,7 +2241,7 @@ impl Core {
         };
         if sounds && !self.preview {
             match own {
-                Some((look, night)) => audio::play_look_sound(look, night, c.into()),
+                Some((look, night)) => audio::play_look_sound(look, night, c),
                 None => audio::play_cue_pack(c, &pack),
             }
         }

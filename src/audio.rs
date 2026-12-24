@@ -1,6 +1,6 @@
 //! Microphone capture and the little sound cues.
 
-use crate::look::sounds::{self, Sound};
+use crate::look::sounds;
 use crate::look_style::Look;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -2846,7 +2846,7 @@ pub fn resample(data: &[f32], from: u32, to: u32) -> Vec<f32> {
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cue {
     Start,
     Stop,
@@ -2881,14 +2881,14 @@ pub fn hush_look_sounds() {
 }
 
 /// Plays one of a redesign's own recordings.
-pub fn play_look_sound(look: Look, night: bool, sound: Sound) {
-    if sound == Sound::Start {
+pub fn play_look_sound(look: Look, night: bool, cue: Cue) {
+    if cue == Cue::Start {
         hush_look_sounds();
     }
     let born = MIC_OPENED.load(Ordering::Relaxed);
     std::thread::spawn(move || {
         let _ = play(|rate| {
-            let clip = sounds::render(look, night, sound, rate);
+            let clip = sounds::render(look, night, cue, rate);
             let total = clip.len();
             let hush = move || MIC_OPENED.load(Ordering::Relaxed) != born;
             (total, fade_when(clip, rate, hush))

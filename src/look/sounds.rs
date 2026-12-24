@@ -1,40 +1,12 @@
 //! The two redesigns' own sounds: short recordings of glass, wood and clay (credits in `NOTICE.md`).
 //!
 //! `audio.rs` plays them. Original keeps its four sound packs and never uses these.
-use super::Room;
+//! They only say what the microphone and your text are doing. Clicks and page changes are silent.
 use crate::{audio::Cue, look_style::Look};
 use std::{
     f32::consts::TAU,
     sync::atomic::{AtomicUsize, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Sound {
-    Start,
-    Stop,
-    Cancel,
-    Error,
-    Done,
-    Missed,
-    Tap,
-    Room(Room),
-    /// A new style was picked.
-    Yes,
-}
-
-impl From<Cue> for Sound {
-    fn from(cue: Cue) -> Self {
-        match cue {
-            Cue::Start => Self::Start,
-            Cue::Stop => Self::Stop,
-            Cue::Cancel => Self::Cancel,
-            Cue::Error => Self::Error,
-            Cue::Copied => Self::Done,
-            Cue::DeliveryMissed => Self::Missed,
-        }
-    }
-}
 
 /// Every take of one sound: Command deck's first, then the Line's.
 macro_rules! takes {
@@ -45,17 +17,14 @@ macro_rules! takes {
     }};
 }
 
-fn takes(look: Look, sound: Sound) -> &'static [&'static [u8]] {
-    let both = match sound {
-        Sound::Start => takes!("on"),
-        Sound::Stop => takes!("mic"),
-        Sound::Cancel => takes!("drop"),
-        Sound::Error => takes!("close"),
-        Sound::Done => takes!("done", "done-2"),
-        Sound::Missed => takes!("oops"),
-        Sound::Tap => takes!("tap", "tap-2", "tap-3", "tap-4"),
-        Sound::Room(_) => takes!("room", "room-2", "room-3"),
-        Sound::Yes => takes!("yes"),
+fn takes(look: Look, cue: Cue) -> &'static [&'static [u8]] {
+    let both = match cue {
+        Cue::Start => takes!("on"),
+        Cue::Stop => takes!("mic"),
+        Cue::Cancel => takes!("drop"),
+        Cue::Error => takes!("close"),
+        Cue::Copied => takes!("done", "done-2"),
+        Cue::DeliveryMissed => takes!("oops"),
     };
     both[usize::from(look == Look::Line)]
 }
@@ -63,29 +32,14 @@ fn takes(look: Look, sound: Sound) -> &'static [&'static [u8]] {
 /// The microphone is open by now, so the start sound is as short as Original's.
 const START_SECS: f32 = 0.18;
 
-/// Each room has its own note. All five belong to one scale.
-fn speed(sound: Sound) -> f32 {
-    match sound {
-        Sound::Room(Room::Talk | Room::Meet) => 0.8,
-        Sound::Room(Room::Keep) => 0.889,
-        Sound::Room(Room::Teach) => 1.185,
-        // A click is never exactly the same twice, so it doesn't nag.
-        Sound::Tap => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_micros());
-            0.985 + (now % 1000) as f32 * 0.00003
-        }
-        _ => 1.0,
-    }
-}
-
 /// One sound, ready for a speaker that runs at `rate`. Night plays a little softer and rounder.
-pub fn render(look: Look, night: bool, sound: Sound, rate: f32) -> Vec<[f32; 2]> {
+pub fn render(look: Look, night: bool, cue: Cue, rate: f32) -> Vec<[f32; 2]> {
     static TURN: AtomicUsize = AtomicUsize::new(0);
-    let takes = takes(look, sound);
+    let takes = takes(look, cue);
     let Some((from, clip)) = read(takes[TURN.fetch_add(1, Ordering::Relaxed) % takes.len()]) else {
         return Vec::new();
     };
-    let step = from / rate * speed(sound);
+    let step = from / rate;
     let mut out: Vec<[f32; 2]> = (0..(clip.len() as f32 / step) as usize)
         .map(|i| {
             let at = i as f32 * step;
@@ -98,7 +52,7 @@ pub fn render(look: Look, night: bool, sound: Sound, rate: f32) -> Vec<[f32; 2]>
     if night {
         soften(&mut out, rate);
     }
-    if sound == Sound::Start {
+    if cue == Cue::Start {
         out.truncate((START_SECS * rate) as usize);
         let fade = (0.05 * rate) as usize;
         let len = out.len();
@@ -163,11 +117,7 @@ mod tests {
 
     const LOOKS: [Look; 2] = [Look::CommandDeck, Look::Line];
 
-    fn all() -> Vec<Sound> {
-        let rooms = [Room::Talk, Room::Write, Room::Meet, Room::Keep, Room::Teach].map(Sound::Room);
-        let rest = [Sound::Start, Sound::Stop, Sound::Cancel, Sound::Error, Sound::Done, Sound::Missed, Sound::Tap, Sound::Yes];
-        rooms.into_iter().chain(rest).collect()
-    }
+    const ALL: [Cue; 6] = [Cue::Start, Cue::Stop, Cue::Cancel, Cue::Error, Cue::Copied, Cue::DeliveryMissed];
 
     fn loudest(s: &[[f32; 2]]) -> f32 {
         s.iter().flatten().fold(0.0, |m, v| m.max(v.abs()))
@@ -176,15 +126,15 @@ mod tests {
     #[test]
     fn every_recording_plays_softly_and_ends_in_silence() {
         for look in LOOKS {
-            for sound in all() {
-                for take in takes(look, sound) {
-                    assert_eq!(read(take).expect("a 16-bit stereo WAV").0, 48_000.0, "{look:?} {sound:?}");
+            for cue in ALL {
+                for take in takes(look, cue) {
+                    assert_eq!(read(take).expect("a 16-bit stereo WAV").0, 48_000.0, "{look:?} {cue:?}");
                 }
                 for (night, rate) in [(false, 48_000.0), (true, 48_000.0), (false, 44_100.0), (true, 96_000.0)] {
-                    let s = render(look, night, sound, rate);
+                    let s = render(look, night, cue, rate);
                     let peak = loudest(&s);
-                    assert!((0.03..0.4).contains(&peak), "{look:?} {sound:?} night={night}: {peak}");
-                    assert!(loudest(&s[s.len() - 40..]) < 0.004, "{look:?} {sound:?} ends with a click");
+                    assert!((0.03..0.4).contains(&peak), "{look:?} {cue:?} night={night}: {peak}");
+                    assert!(loudest(&s[s.len() - 40..]) < 0.004, "{look:?} {cue:?} ends with a click");
                     assert!(s.len() as f32 / rate < 2.3);
                 }
             }
@@ -196,25 +146,35 @@ mod tests {
         for rate in [44_100.0, 48_000.0, 96_000.0] {
             let original = crate::audio::cue_samples_for_pack(Cue::Start, "default", rate).0;
             for look in LOOKS {
-                assert!(render(look, false, Sound::Start, rate).len() <= original, "{look:?} at {rate}");
+                assert!(render(look, false, Cue::Start, rate).len() <= original, "{look:?} at {rate}");
             }
         }
     }
 
     #[test]
-    fn night_is_softer_and_every_room_has_a_note() {
+    fn night_is_softer() {
         for look in LOOKS {
-            let power = |night| render(look, night, Sound::Missed, 48_000.0).iter().flatten().map(|v| v * v).sum::<f32>();
+            let power = |night| render(look, night, Cue::DeliveryMissed, 48_000.0).iter().flatten().map(|v| v * v).sum::<f32>();
             assert!(power(true) < power(false) * 0.7 && power(true) > power(false) * 0.2, "{look:?}");
         }
-        assert!(speed(Sound::Room(Room::Meet)) < speed(Sound::Room(Room::Keep)));
-        assert!(speed(Sound::Room(Room::Keep)) < speed(Sound::Room(Room::Write)));
-        assert!(speed(Sound::Room(Room::Write)) < speed(Sound::Room(Room::Teach)));
+    }
+
+    #[test]
+    fn the_styles_only_have_sounds_for_the_microphone_and_the_paste() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/sounds");
+        let mut found: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        found.sort();
+        let kept = ["close", "done-2", "done", "drop", "mic", "on", "oops"];
+        let wanted: Vec<_> = ["deck", "line"].iter().flat_map(|look| kept.map(|name| format!("{look}-{name}.wav"))).collect();
+        assert_eq!(found, wanted, "no clicks, page changes or other extras");
     }
 
     #[test]
     fn a_damaged_file_is_silent_instead_of_crashing() {
-        let good = takes(Look::Line, Sound::Tap)[0];
+        let good = takes(Look::Line, Cue::Start)[0];
         for cut in [0, 3, 11, 20, 40, 60, 90] {
             assert!(read(&good[..cut]).is_none(), "{cut}");
         }

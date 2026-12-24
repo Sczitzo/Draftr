@@ -7,7 +7,6 @@ use crate::look::{
     self,
     ink::{self, Ink},
     lens::{self, Lens, Mode, Motion},
-    sounds::Sound,
     Room,
 };
 use crate::engine::{PasteNote, TEXT_SENT};
@@ -55,11 +54,6 @@ pub(super) struct Helper {
     was_busy: bool,
     /// When your last words reached another app, and what the engine said about it.
     landed: Option<(Instant, String)>,
-    /// Set by the Style card, so picking a style sounds like more than a click.
-    pub(super) picked_look: bool,
-    /// The room whose note played last.
-    heard_room: Option<Room>,
-    tapped: Option<Instant>,
     /// How the last draft or snippet landed, and until when that is news.
     pub(super) note: Option<(PasteNote, Instant)>,
     /// The note it already cheered about.
@@ -76,9 +70,6 @@ impl Default for Helper {
             last: None,
             was_busy: false,
             landed: None,
-            picked_look: false,
-            heard_room: None,
-            tapped: None,
             note: None,
             cheered: None,
             copied: false,
@@ -170,9 +161,9 @@ impl DraftrApp {
     }
 
     /// Plays one of the look's own sounds. Silent in Original, and with sounds switched off.
-    pub(super) fn play_look_sound(&self, sound: Sound) {
+    pub(super) fn play_look_sound(&self, cue: audio::Cue) {
         if let Some((look, night)) = self.sounding_look().filter(|_| !self.preview()) {
-            audio::play_look_sound(look, night, sound);
+            audio::play_look_sound(look, night, cue);
         }
     }
 
@@ -194,45 +185,6 @@ impl DraftrApp {
         self.snap.phase == Phase::Recording || self.meeting_ui.active || self.mic_quiz.sampling
     }
 
-    /// A soft tap for clicks, a note for each room and a chime for a new style. Runs once a frame,
-    /// after the page has acted on what you clicked.
-    pub(super) fn click_sounds(&mut self, ctx: &egui::Context) {
-        if let Some(sound) = self.next_click_sound(ctx) {
-            self.play_look_sound(sound);
-        }
-    }
-
-    fn next_click_sound(&mut self, ctx: &egui::Context) -> Option<Sound> {
-        let picked = std::mem::take(&mut self.helper.picked_look);
-        if self.look() == Look::Original {
-            return None;
-        }
-        let room = Room::of(self.page, self.insights_ui.tab);
-        let moved = match (self.helper.heard_room, room) {
-            (Some(before), Some(now)) if before != now => Some(now),
-            _ => None,
-        };
-        self.helper.heard_room = room.or(self.helper.heard_room);
-        self.sounding_look()?;
-        if picked {
-            return Some(Sound::Yes);
-        }
-        if let Some(room) = moved {
-            return Some(Sound::Room(room));
-        }
-        let clicked = ctx.output(|o| {
-            o.events.iter().any(|e| {
-                matches!(e, egui::output::OutputEvent::Clicked(info)
-                    if !matches!(info.typ, egui::WidgetType::TextEdit | egui::WidgetType::Label))
-            })
-        });
-        let again = self.helper.tapped.is_some_and(|t| t.elapsed() < Duration::from_millis(70));
-        (clicked && !again).then(|| {
-            self.helper.tapped = Some(Instant::now());
-            Sound::Tap
-        })
-    }
-
     /// Moves the character. Costs nothing at rest when Windows animations are off, when the window
     /// is out of sight, or when you are working in another app.
     pub(super) fn tick_helper(&mut self, ctx: &egui::Context) {
@@ -252,10 +204,10 @@ impl DraftrApp {
         } else if let Some((_, until)) = note.filter(|n| n.0 == PasteNote::Landed && self.helper.cheered != Some(n.1)) {
             self.helper.cheered = Some(until);
             self.helper.landed = Some((Instant::now(), TEXT_SENT.to_owned()));
-            self.play_look_sound(Sound::Done);
+            self.play_look_sound(audio::Cue::Copied);
         } else if let Some(said) = outcome.filter(|o| self.helper.was_busy && lantern::feeling(o) == Mode::Happy) {
             self.helper.landed = Some((Instant::now(), said.to_owned()));
-            self.play_look_sound(Sound::Done);
+            self.play_look_sound(audio::Cue::Copied);
         }
         self.helper.was_busy = recording || working;
         self.helper.copied = outcome.is_some_and(lantern::is_copied);
@@ -852,9 +804,9 @@ mod tests {
         // Nor is a new one built for every redraw.
         let ctx = egui::Context::default();
         let mark = Instant::now();
-        app.helper.tapped = Some(mark);
+        app.helper.landed = Some((mark, String::new()));
         tick(&mut app, &ctx, 9.0);
-        assert_eq!(app.helper.tapped, Some(mark), "the character was rebuilt");
+        assert_eq!(app.helper.landed.as_ref().map(|l| l.0), Some(mark), "the character was rebuilt");
         // Changing pages repaints nothing extra.
         let key = |s: &crate::storage::Settings, room| crate::app::LookKey::of(s, room);
         assert_eq!(key(&app.settings, Room::Talk), key(&app.settings, Room::Teach));
@@ -906,6 +858,8 @@ mod tests {
         assert_eq!(app.sounding_look(), None);
         app.snap.phase = Phase::Idle;
         assert!(app.sounding_look().is_some(), "and they come back afterwards");
+        app.settings.sounds = false;
+        assert_eq!(app.sounding_look(), None, "Sounds is off");
         drop(app);
         close_policy_tests::remove_test_profile(&path);
     }
@@ -1021,66 +975,6 @@ mod tests {
         act(&mut app, UiAction::SetLook(Look::Original));
         act(&mut app, UiAction::SetSoundPack("crisp".into()));
         assert_eq!((own(&app), app.settings.sound_pack.as_str(), app.settings.look_sounds), (None, "crisp", true));
-        drop(app);
-        close_policy_tests::remove_test_profile(&path);
-    }
-
-    #[test]
-    fn clicks_and_rooms_sound_only_when_they_should() {
-        let path = close_policy_tests::test_profile("look-click-sounds");
-        let mut app = close_policy_tests::make_test_app(&path);
-        (app.settings.look, app.settings.sounds, app.page) = (Look::Line, true, Page::Dictate);
-        // Clicks one widget, then reports the sound for that frame.
-        fn click(app: &mut DraftrApp, add: impl Fn(&mut Ui) -> egui::Response) -> Option<Sound> {
-            let ctx = egui::Context::default();
-            app.helper.tapped = None;
-            let (mut at, mut sound) = (egui::Pos2::ZERO, None);
-            for step in 0..3 {
-                let button = egui::PointerButton::Primary;
-                let modifiers = egui::Modifiers::NONE;
-                let events = match step {
-                    0 => vec![],
-                    _ => vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button, pressed: step == 1, modifiers }],
-                };
-                let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| at = add(ui).rect.center());
-                    sound = app.next_click_sound(ctx);
-                });
-            }
-            sound
-        }
-        let button = |ui: &mut Ui| ui.button("Save");
-        let field = |ui: &mut Ui| ui.text_edit_singleline(&mut String::new());
-        assert_eq!(click(&mut app, button), Some(Sound::Tap));
-        assert_eq!(click(&mut app, field), None, "a text box is quiet");
-        assert_eq!(click(&mut app, |ui| ui.label("Plain words")), None, "so is text on the page");
-        let once = |app: &mut DraftrApp| {
-            let mut sound = None;
-            let _ = egui::Context::default().run(egui::RawInput::default(), |ctx| sound = app.next_click_sound(ctx));
-            sound
-        };
-        app.page = Page::Scratchpad;
-        assert_eq!(once(&mut app), Some(Sound::Room(Room::Keep)));
-        assert_eq!(once(&mut app), None);
-        app.page = Page::Settings;
-        assert_eq!(once(&mut app), None, "Settings belongs to the room you came from");
-        app.helper.picked_look = true;
-        assert_eq!(once(&mut app), Some(Sound::Yes));
-
-        app.meeting_ui.active = true;
-        assert_eq!(click(&mut app, button), None, "never into a meeting");
-        app.meeting_ui.active = false;
-        app.snap.phase = Phase::Recording;
-        assert_eq!(click(&mut app, button), None, "never into an open microphone");
-        app.snap.phase = Phase::Idle;
-        app.settings.sounds = false;
-        assert_eq!(click(&mut app, button), None);
-        app.settings.sounds = true;
-        app.settings.look_sounds = false;
-        assert_eq!(click(&mut app, button), None, "a sound pack has no clicks");
-        app.settings.look_sounds = true;
-        app.settings.look = Look::Original;
-        assert_eq!(click(&mut app, button), None, "Original stays as it was");
         drop(app);
         close_policy_tests::remove_test_profile(&path);
     }
