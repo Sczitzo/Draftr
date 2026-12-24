@@ -263,7 +263,9 @@ fn home_text_never_runs_into_other_text_or_off_the_window() {
     let (path, mut app) = home("look-home-overlap");
     app.settings.microphone = "Microphone (Yeti Stereo Microphone, front left jack)".into();
     app.mics = vec![app.settings.microphone.clone()];
-    for look in LOOKS {
+    use crate::look_style::LookPages::{Classic, New};
+    for (look, pages) in LOOKS.into_iter().flat_map(|look| [(look, New), (look, Classic)]) {
+        app.settings.look_pages = pages;
         for window in WINDOWS {
             for state in ["ready", "long shortcut", "talking", "tidying", "no microphone", "speech broken", "whole screen"] {
                 app.settings.registered_hotkey = (state == "long shortcut").then(|| "ctrl+shift+arrow_right".to_owned());
@@ -283,8 +285,11 @@ fn home_text_never_runs_into_other_text_or_off_the_window() {
                 let stage = Stage::new(&mut app, look, window);
                 let seen = stage.run(&mut app, vec![]);
                 let texts = &seen.texts;
-                let at = format!("{look:?} {window:?} {state}");
-                assert!(texts.len() > 20, "{at}: only {} texts", texts.len());
+                let at = format!("{look:?} {pages:?} {window:?} {state}");
+                // The new pages put your words in place of the dashboard, so there is less to read.
+                let busy = pages == New && matches!(state, "talking" | "tidying");
+                assert!(texts.len() > if busy { 10 } else { 20 }, "{at}: only {} texts", texts.len());
+                assert_eq!(busy, seen.says("Keep going") || seen.says("One moment"), "{at}");
                 assert!(seen.named.iter().any(|(n, _)| n.starts_with("Home options")), "{at}: options stay in reach");
                 seen.assert_tidy(&at);
             }

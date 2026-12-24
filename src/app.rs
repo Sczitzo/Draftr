@@ -24,6 +24,8 @@ mod look_settings_tests;
 mod look_teach_tests;
 #[cfg(test)]
 mod look_help_tests;
+#[cfg(test)]
+mod look_talk_tests;
 mod lantern_preview;
 mod updates;
 
@@ -3142,6 +3144,7 @@ impl DraftrApp {
         // Deletions can partially succeed. Reconcile with surviving files even
         // on error and never leave a stale narrative or row index on screen.
         self.history = if result.is_err() { reload() } else { Vec::new() };
+        self.dictate_ui.landed = None;
         self.voice_profile_cache = VoiceProfileCache::default();
         self.insights_ui.narrative_error = None;
         self.insights_ui.selected_day = None;
@@ -5646,7 +5649,12 @@ impl DraftrApp {
         for action in actions {
             match action {
                 UiAction::GoPage(Page::Settings) => self.open_settings(),
-                UiAction::GoPage(p) => self.switch_page(p),
+                UiAction::GoPage(p) => {
+                    if self.page == p {
+                        self.dictate_ui.landed = None;
+                    }
+                    self.switch_page(p);
+                }
                 UiAction::OpenWriting => self.switch_page(self.last_writing_page),
                 UiAction::OpenWritingPreferences => self.open_writing_preferences(),
                 UiAction::OpenSettingsSection(section) => {
@@ -11279,6 +11287,16 @@ impl DraftrApp {
         }
     }
 
+    /// The new Home shows the words you just said, large. The tour needs its dashboard.
+    fn land(&mut self, entry: &HistoryEntry) {
+        if self.settings.new_pages() && !self.tour_state.active {
+            self.runtime.sync_retained_ids();
+            let kept = self.runtime.retained_ids.last().zip(self.runtime.retained.last());
+            let kept = kept.filter(|(_, r)| r.0 == entry.text()).map(|(id, r)| (*id, r.1.as_str()));
+            self.dictate_ui.landed = ui::dictate_lab::talk::Landed::new(entry, kept);
+        }
+    }
+
     /// Returns true if a pending clear must be reconfirmed for newly arrived text.
     fn drain_events(&mut self) -> bool {
         let mut new_text = false;
@@ -11320,6 +11338,7 @@ impl DraftrApp {
                     if Self::is_tray_dictation(&e) {
                         self.last_unsaved_dictation = None;
                     }
+                    self.land(&e);
                     self.history.push(e);
                     self.invalidate_history_cache();
                     self.invalidate_vocab_cache();
@@ -11331,6 +11350,9 @@ impl DraftrApp {
                         let id = self.runtime.retained_ids.last().copied();
                         if kind == crate::engine::RetainedKind::HistorySaveFailed {
                             self.last_unsaved_dictation = id;
+                            if let Some((text, why)) = self.runtime.retained.last().filter(|_| self.settings.new_pages()) {
+                                self.dictate_ui.landed = Some(ui::dictate_lab::talk::Landed::unsaved(text, why, id));
+                            }
                         }
                         if kind == crate::engine::RetainedKind::MissedDelivery {
                             if let Some(id) = id {
@@ -11388,6 +11410,8 @@ impl DraftrApp {
                             if last.outcome == "added to Prompt Lab" {
                                 let prev = last.clone();
                                 last.outcome = outcome.to_owned();
+                                let last = last.clone();
+                                self.land(&last);
                                 if !self.core.preview {
                                     crate::storage::update_latest_history_outcome_async(
                                         prev,
@@ -15077,6 +15101,9 @@ impl DraftrApp {
             kept.confirm = false;
             kept.selected.retain(|id| kept.ids.contains(id));
         }
+        if self.tour_state.active {
+            self.dictate_ui.landed = None;
+        }
         self.dictate_ui.hands_free = self.snap_hands_free;
         self.dictate_ui.lively = self.lantern_animation && !self.preview();
         self.dictate_ui.file_picker_open = self.file_picker_rx.is_some();
@@ -17829,6 +17856,7 @@ impl DraftrApp {
     }
 
     fn review_kept(&mut self, open: bool, remove: Option<u64>) {
+        self.dictate_ui.landed = None;
         let kept = &mut self.dictate_ui.kept;
         kept.open = open;
         kept.scroll_to_review = true;

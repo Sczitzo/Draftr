@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 
 mod home;
 mod page;
+pub(crate) mod talk;
 pub(crate) use page::{page_needs_bar, render_page, render_page_bar};
 
 const DEMO_LIVE_TEXT: &str = "Okay so for the release notes I want three short sections, what changed, what got faster, and what people should try first. Keep it friendly and";

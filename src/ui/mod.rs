@@ -744,6 +744,10 @@ pub struct DictateUiState {
     pub live_clean_stream: String,
     /// Off when Windows animations are off, and in saved pictures.
     pub lively: bool,
+    /// The words you just said, shown large on the new Home.
+    pub landed: Option<dictate_lab::talk::Landed>,
+    /// Your words have the place of the dashboard.
+    pub talking: bool,
 }
 
 #[derive(Clone, Debug)]

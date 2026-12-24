@@ -36,8 +36,12 @@ pub(super) fn render(
     let only = view.settings.dictation_only;
     ui.spacing_mut().item_spacing.y = 0.0;
 
+    let new = view.settings.new_pages();
+    let talking = new && talk::render(ui, p, view, dictate_ui, &now, actions);
     let busy = now.working || now.loading;
-    if now.recording || now.unavailable || !busy && mic_trouble(view).is_some() {
+    if talking {
+        // Your words have the place of the ready row.
+    } else if now.recording || now.unavailable || !busy && mic_trouble(view).is_some() {
         widgets::machined_bezel_frame(ui, p, now.recording, false, Margin::symmetric(16, 13), |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 3.0);
@@ -69,13 +73,22 @@ pub(super) fn render(
             render_kept(ui, p, view, &mut dictate_ui.kept, actions);
         });
     }
-    if now.recording || dictate_ui.polishing_active {
+    if !new && (now.recording || dictate_ui.polishing_active) {
         ui.add_space(GAP);
         shared(ui, |ui| render_live_transcript(ui, p, view, dictate_ui, actions));
     }
     if let Some(reply) = view.assistant_reply.filter(|_| !only) {
         ui.add_space(GAP);
         shared(ui, |ui| render_assistant_reply_card(ui, p, view, reply, actions));
+    }
+    if talking {
+        // The words above are not said again below.
+        let above = usize::from(view.history.last().zip(dictate_ui.landed.as_ref()).is_some_and(|(e, l)| e.text().trim() == l.text));
+        if view.history.len() > above {
+            ui.add_space(GAP * 2.0);
+            recent(ui, p, view, above, recent_open, actions);
+        }
+        return;
     }
 
     ui.add_space(GAP);
@@ -112,7 +125,7 @@ pub(super) fn render(
     }
     if !view.history.is_empty() {
         ui.add_space(GAP + 4.0);
-        recent(ui, p, view, recent_open, actions);
+        recent(ui, p, view, 0, recent_open, actions);
     }
     if !only {
         ui.add_space(GAP + 4.0);
@@ -121,7 +134,7 @@ pub(super) fn render(
 }
 
 /// Pieces that come from the shared page expect its normal spacing.
-fn shared(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub(super) fn shared(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         add(ui);
@@ -253,7 +266,7 @@ fn ready_row(ui: &mut Ui, p: &Palette, view: &UiView<'_>, now: &Now, show_how: &
         });
 }
 
-fn options_symbol(ui: &mut Ui, p: &Palette, view: &UiView<'_>, actions: &mut Vec<UiAction>) {
+pub(super) fn options_symbol(ui: &mut Ui, p: &Palette, view: &UiView<'_>, actions: &mut Vec<UiAction>) {
     let window = crate::ui::FeatureWindow::Home;
     let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
     let id = Id::new("look-home-options");
@@ -678,7 +691,8 @@ fn line(ui: &mut Ui, p: &Palette, icon: Icon, head: &str, rest: &str, arrow: Ico
     resp.clicked()
 }
 
-fn recent(ui: &mut Ui, p: &Palette, view: &UiView<'_>, recent_open: &mut bool, actions: &mut Vec<UiAction>) {
+/// Your last words. `skip` leaves out the newest ones.
+fn recent(ui: &mut Ui, p: &Palette, view: &UiView<'_>, skip: usize, recent_open: &mut bool, actions: &mut Vec<UiAction>) {
     let only = view.settings.dictation_only;
     ui.horizontal(|ui| {
         if widgets::disclosure_btn(ui, p, "Recent", *recent_open, 14.5, true, p.fg).clicked() {
@@ -699,7 +713,7 @@ fn recent(ui: &mut Ui, p: &Palette, view: &UiView<'_>, recent_open: &mut bool, a
     let stored = crate::storage::cached_app_icons();
     let icons = widgets::build_app_icon_map(view.history, &stored);
     let max = if only { 8 } else { 6 };
-    for (nth, entry) in view.history.iter().rev().take(max).enumerate() {
+    for (nth, entry) in view.history.iter().rev().skip(skip).take(max).enumerate() {
         let key = entry.app_name.trim().to_ascii_lowercase();
         let app_icon = icons.get(&key).copied().or_else(|| entry.app_icon.as_deref().filter(|s| !s.is_empty()));
         recent_line(ui, p, view, nth, entry, app_icon, actions);
