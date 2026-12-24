@@ -516,7 +516,7 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
     def test_captures_use_curated_midnight_beacon_and_include_mcp_screens(self):
         readme_map = dict(srs.README_CAPTURES)
         pages_map = dict(srs.PAGES_CAPTURES)
-        self.assertEqual(len(readme_map), 15)
+        self.assertEqual(len(readme_map), 16)
         self.assertIn("ask-screen.webp", readme_map)
         self.assertEqual(
             readme_map["ask-screen.webp"],
@@ -534,8 +534,8 @@ class SyncReleaseSurfacesTests(unittest.TestCase):
             self.assertLessEqual(cx + cw, width)
             self.assertLessEqual(cy + ch, height)
         webp_readme = [k for k in readme_map if k.endswith(".webp")]
-        self.assertEqual(len(webp_readme), 14)
-        for style, look in (("style-command-deck.webp", "command_deck"), ("style-the-line.webp", "line")):
+        self.assertEqual(len(webp_readme), 15)
+        for style, look in (("style-command-deck.webp", "command_deck"), ("style-meetings.webp", "command_deck"), ("style-the-line.webp", "line")):
             self.assertIn(look, readme_map[style])
         self.assertIn("lantern.png", readme_map)
         for required_page in (

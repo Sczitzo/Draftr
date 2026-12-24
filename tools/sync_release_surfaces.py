@@ -51,6 +51,7 @@ README_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("prompt-lab.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
     ("scratchpad.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "scratchpad")),
     ("style-command-deck.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "command_deck", "--shade", "night", "--layout", "sidebar", "--page", "home")),
+    ("style-meetings.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "command_deck", "--shade", "night", "--layout", "sidebar", "--page", "meetings")),
     ("style-the-line.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "line", "--shade", "day", "--layout", "sidebar", "--page", "home")),
     ("tasks.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "tasks")),
     ("transforms.webp", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "transforms")),
@@ -72,6 +73,7 @@ PAGES_CAPTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("prompt-lab.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "lab", "--demo-score-tooltip")),
     ("scratchpad.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "scratchpad")),
     ("style-command-deck.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "command_deck", "--shade", "night", "--layout", "sidebar", "--page", "home")),
+    ("style-meetings.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "command_deck", "--shade", "night", "--layout", "sidebar", "--page", "meetings")),
     ("style-the-line.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--look", "line", "--shade", "day", "--layout", "sidebar", "--page", "home")),
     ("tasks.png", ("--screenshot", "{out}", "--theme", "midnight-beacon", "--layout", "sidebar", "--page", "tasks")),
 )
