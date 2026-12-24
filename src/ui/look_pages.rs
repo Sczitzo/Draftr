@@ -493,6 +493,44 @@ pub(crate) fn item(ui: &mut Ui, p: &Palette, first: bool, name: &str, small: &st
     ui.add_space(11.0);
 }
 
+/// A tile that takes you somewhere: its name, a quiet line, and what it is set to now if it is a setting.
+pub(crate) fn door(ui: &mut Ui, p: &Palette, id: Id, name: &str, small: &str, now: &str, width: f32) -> Response {
+    let (_, rect) = ui.allocate_space(vec2(width, if now.is_empty() { 68.0 } else { 88.0 }));
+    let resp = ui.interact(rect, id, Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, ROUND, if resp.hovered() { p.surface2 } else { p.surface });
+    painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), CornerRadius::ZERO, p.accent);
+    let mut at = rect.min + vec2(20.0, 13.0);
+    for (words, font, ink) in [(name, semibold(16.0), p.fg), (small, FontId::proportional(13.5), p.muted), (now, FontId::proportional(13.5), p.fg)] {
+        let text = fit(ui, words, font, ink, width - 34.0);
+        let tall = text.size().y;
+        ui.painter().galley(at, text, ink);
+        at.y += tall + 2.0;
+    }
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, ROUND, Stroke::new(2.0_f32, p.fg), StrokeKind::Inside);
+    }
+    let says = [name, small, now].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(". ");
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &says));
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Tiles in a grid: two across when the page is at least `two_from` wide, with the same room between them each way.
+pub(crate) fn doors(ui: &mut Ui, n: usize, two_from: f32, mut add: impl FnMut(&mut Ui, usize, f32)) {
+    const ROOM: f32 = 10.0;
+    let across = if ui.available_width() >= two_from { 2 } else { 1 };
+    let width = ((ui.available_width() - ROOM * (across as f32 - 1.0)) / across as f32).floor();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(ROOM, ROOM);
+        for first in (0..n).step_by(across) {
+            ui.horizontal(|ui| (first..n.min(first + across)).for_each(|i| add(ui, i, width)));
+        }
+    });
+}
+
 /// A thing to tick: the whole line can be pressed. True when it was.
 pub(crate) fn tick(ui: &mut Ui, p: &Palette, on: bool, text: &str) -> bool {
     let w = ui.available_width();

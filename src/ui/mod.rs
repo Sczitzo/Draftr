@@ -665,6 +665,8 @@ pub struct HelpUiState {
     pub feedback_sending: bool,
     pub feedback_status: Option<Result<String, String>>,
     pub focus_feedback_requested: bool,
+    /// Only the new pages use it.
+    pub page: help::page::PageState,
 }
 
 #[allow(dead_code)]
@@ -1406,6 +1408,10 @@ pub enum UiAction {
     OpenWriting,
     GoInsightsTab(InsightsTab),
     GoDictionaryTab(DictionaryTab),
+    /// Shows the words that are kept because a paste failed.
+    ReviewKept,
+    /// Loads the speech engine again, unless it is busy.
+    RestartListening,
     OpenSettingsSection(SettingsSection),
     OpenScreenAssistantSettings,
     OpenWritingPreferences,

@@ -926,6 +926,27 @@ pub struct TourState {
     pub ad_hoc: Option<AdHocSpotlight>,
     pub completed_once: bool,
     pub release_version: Option<&'static str>,
+    /// The new pages are on, so the words fit what they show.
+    pub new_pages: bool,
+}
+
+/// What a stop says on the new pages, where things have other names.
+fn new_words(target: &str) -> Option<(&'static str, &'static str)> {
+    Some(match target {
+        "dictate.puck" => ("This is me", "Click a text box in any app, hold your talk key, talk, and let go. Your words land at your cursor. Press me to try it right here."),
+        "dictate.info_cards" => ("Tips from me", "Small tips show up here. Put away the ones you know. Quiet Mode, for a soft voice, and audio files are on this page too."),
+        "writing.tabs" => ("Say it better", "Rewrite changes text you have. Prompt Lab shapes a prompt for an AI, and points at what is missing before you send it."),
+        "meetings.record" => ("I take notes on calls", "No bot joins. I write down who said what on this PC, then sum it up."),
+        "scratchpad.editor" => ("Everything you keep", "Your notes are here. Tasks are one tab away, with the ones from your calls and notes in the same list."),
+        "nav.insights" | "insights.overview" => ("See how you talk", "Words spoken, time saved, and a picture of your style. Search finds everything you've said."),
+        "transforms.grid" => ("Pick a recipe", "Paste or say a draft, then pick how to change it. Undo always brings yours back."),
+        "dictionary.add" => ("Teach me your words", "Add names I get wrong. Snippets turn a short phrase into longer text."),
+        "settings.integrations" => ("Let your AI agent help", "Claude, Cursor or Antigravity can look things up in your notes and calls. They can't change anything unless you allow it."),
+        "settings.local_ai" => ("Pick what tidies your words", "The AI I can install runs on this PC. It lets go of graphics memory when it's idle."),
+        "settings.writing_preferences" => ("Sound like you", "Pick where you are writing, then how it should sound. You see the change before you use it."),
+        "sidebar.checklist" => ("Getting started", "Five short steps. Do them in any order, and skip the ones you don't need."),
+        _ => return None,
+    })
 }
 
 impl TourState {
@@ -1183,6 +1204,18 @@ impl TourState {
     }
 
     pub fn active_card(&self) -> Option<ActiveTourCard> {
+        let mut card = self.card()?;
+        if self.new_pages {
+            if self.release_version.is_some() {
+                card.body = card.body.replace("choose Refine", "choose Improve");
+            } else if let Some((title, body)) = new_words(&card.target_id) {
+                (card.title, card.body) = (title.to_owned(), body.to_owned());
+            }
+        }
+        Some(card)
+    }
+
+    fn card(&self) -> Option<ActiveTourCard> {
         if !self.active {
             return None;
         }

@@ -9,6 +9,7 @@ use eframe::egui::Response;
 mod ask;
 mod links;
 mod plain;
+pub(crate) use plain::shortcut_rows;
 mod speech;
 
 /// How many settings a search shows before "Show all".
@@ -462,46 +463,16 @@ fn front(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
     list(ui, cx, BASICS.iter().filter_map(|id| find(id)));
     look::part(ui, p, "Everything else");
     let groups: Vec<Group> = Group::ALL.into_iter().filter(|g| !(only && g.full())).collect();
-    let across = if ui.available_width() >= 560.0 { 2 } else { 1 };
-    let width = ((ui.available_width() - 10.0 * (across as f32 - 1.0)) / across as f32).floor();
-    for row in groups.chunks(across) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for &group in row {
-                if door(ui, cx, group, width).clicked() {
-                    open(cx.st, Some(group));
-                }
-            }
-        });
-        ui.add_space(10.0);
-    }
+    look::doors(ui, groups.len(), 560.0, |ui, i, width| {
+        if door(ui, cx, groups[i], width).clicked() {
+            open(cx.st, Some(groups[i]));
+        }
+    });
 }
 
 /// A tile that opens a group, with what it is set to now.
 fn door(ui: &mut Ui, cx: &Cx<'_, '_>, group: Group, width: f32) -> Response {
-    let p = cx.p;
-    let (_, rect) = ui.allocate_space(vec2(width, 88.0));
-    let resp = ui.interact(rect, group.door(), Sense::click());
-    let now = group.now(cx.view);
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(10), if resp.hovered() { p.surface2 } else { p.surface });
-    painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), CornerRadius::ZERO, p.accent);
-    let room = width - 34.0;
-    let mut at = rect.min + vec2(20.0, 13.0);
-    for (words, font, ink) in [(group.name(), semibold(16.0), p.fg), (group.small(), FontId::proportional(13.5), p.muted), (now.as_str(), FontId::proportional(13.5), p.fg)] {
-        let text = look::fit(ui, words, font, ink, room);
-        let tall = text.size().y;
-        ui.painter().galley(at, text, ink);
-        at.y += tall + 2.0;
-    }
-    if resp.gained_focus() {
-        resp.scroll_to_me(None);
-    }
-    if resp.has_focus() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0_f32, p.fg), StrokeKind::Inside);
-    }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), format!("{}. {}. {now}", group.name(), group.small())));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    look::door(ui, cx.p, group.door(), group.name(), group.small(), &group.now(cx.view), width)
 }
 
 fn one_group(ui: &mut Ui, cx: &mut Cx<'_, '_>, group: Group) {
@@ -548,6 +519,11 @@ fn hits(filter: &str) -> Vec<&'static Def> {
     let named: Vec<Group> = all.iter().filter(|d| has(d.title)).map(|d| d.group).collect();
     all.sort_by_key(|d| (!named.contains(&d.group), Group::ALL.iter().position(|g| *g == d.group), !has(d.title)));
     all
+}
+
+/// The settings that match, with the group they are in. Help finds them too.
+pub(crate) fn matching(filter: &str, dictation_only: bool) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    hits(filter).into_iter().filter(move |d| d.seen(dictation_only)).map(|d| (d.id, d.title, d.group.name()))
 }
 
 fn found(ui: &mut Ui, cx: &mut Cx<'_, '_>, enter: bool) {

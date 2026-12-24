@@ -4,6 +4,8 @@
 //! responsive across Desk, Sidebar, and `480×760` Compact layouts, and strictly using
 //! WCAG-AA `Palette` tokens.
 
+pub(crate) mod page;
+
 use crate::theme::{blend, Palette};
 use crate::tour::CHECKLIST_MILESTONES;
 use crate::ui::widgets::{self, Icon};
@@ -107,6 +109,9 @@ pub fn render_help(
     state: &mut HelpUiState,
     actions: &mut Vec<UiAction>,
 ) {
+    if view.settings.new_pages() {
+        return page::render(ui, p, view, state, actions);
+    }
     let avail_w = ui.available_width().max(220.0);
 
     // Header + search filter (2-slot L->R without Frame inside right_to_left)

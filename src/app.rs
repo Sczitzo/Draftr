@@ -22,6 +22,8 @@ mod look_keep_tests;
 mod look_settings_tests;
 #[cfg(test)]
 mod look_teach_tests;
+#[cfg(test)]
+mod look_help_tests;
 mod lantern_preview;
 mod updates;
 
@@ -8169,6 +8171,12 @@ impl DraftrApp {
                     }
                     self.insights_ui.tab = tab;
                     self.switch_page(Page::Insights);
+                }
+                UiAction::ReviewKept => self.review_kept(true, None),
+                UiAction::RestartListening => {
+                    if self.reload_speech_engine() {
+                        self.toast("Starting my listening again. It takes a few seconds.");
+                    }
                 }
                 UiAction::GoDictionaryTab(tab) => {
                     self.dictionary_ui.tab = tab;
@@ -16435,6 +16443,7 @@ impl DraftrApp {
             let can_load_lab_sample = !self.settings.dictation_only
                 && self.lab_ui.draft.trim().is_empty()
                 && !self.runtime.workspace.is_read_only();
+            self.tour_state.new_pages = self.settings.new_pages();
             ui::tour_overlay::render_tour_overlay(
                 ctx,
                 p,
@@ -17462,17 +17471,7 @@ impl DraftrApp {
                     self.handle_actions(ctx, vec![act]);
                 }
                 PCmd::ReloadEngine => {
-                    if self.core.engine_loading() || matches!(self.snap.engine, EngineState::Loading) {
-                        self.toast("The speech model is already loading.");
-                    } else if self.core.phase() != Phase::Idle
-                        || self.core.meeting_active()
-                        || self.core.file_import_active()
-                        || self.runtime.benchmarker.is_active()
-                    {
-                        self.toast("Finish active dictation, meeting, audio import, or benchmark before reloading the speech engine.");
-                    } else {
-                        self.core.send(Cmd::ReloadEngine);
-                    }
+                    self.reload_speech_engine();
                 }
                 PCmd::CheckUpdates => {
                     if self.preview() {
@@ -17810,6 +17809,23 @@ impl DraftrApp {
                 sh.outcome = None;
             }
         }
+    }
+
+    /// True when it started. Says why not when something else is using it.
+    fn reload_speech_engine(&mut self) -> bool {
+        if self.core.engine_loading() || matches!(self.snap.engine, EngineState::Loading) {
+            self.toast("The speech model is already loading.");
+        } else if self.core.phase() != Phase::Idle
+            || self.core.meeting_active()
+            || self.core.file_import_active()
+            || self.runtime.benchmarker.is_active()
+        {
+            self.toast("Finish active dictation, meeting, audio import, or benchmark before reloading the speech engine.");
+        } else {
+            self.core.send(Cmd::ReloadEngine);
+            return true;
+        }
+        false
     }
 
     fn review_kept(&mut self, open: bool, remove: Option<u64>) {

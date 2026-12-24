@@ -442,8 +442,14 @@ fn shortcuts(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
     ui.add_space(11.0);
     ui.label(RichText::new("All shortcuts").font(semibold(15.0)).color(cx.p.fg));
     ui.add_space(8.0);
-    let s = cx.view.settings;
-    let (talk, command, ask) = (talk_key(cx.view), s.command_hotkey.map_or("Off", Hotkey::label), s.assistant_hotkey.map_or("Off", Hotkey::label));
+    key_list(ui, cx.p, &shortcut_rows(cx.view));
+    ui.add_space(6.0);
+}
+
+/// Every shortcut there is now, and what it does.
+pub(crate) fn shortcut_rows<'a>(view: &'a UiView<'_>) -> Vec<(&'a str, &'static str)> {
+    let s = view.settings;
+    let (talk, command, ask) = (talk_key(view), s.command_hotkey.map_or("Off", Hotkey::label), s.assistant_hotkey.map_or("Off", Hotkey::label));
     let mut rows = vec![(talk, "Talk"), ("Esc", "Throw a recording away, or go back"), ("Ctrl+K", "Find anything"), ("Ctrl+F", "Search this page"), ("Ctrl+,", "Options for this page, then Settings"), ("Ctrl+T", "Day or night"), ("Ctrl+L", "Next window layout"), ("Ctrl+Shift+S", "Quick snippets")];
     if s.dictation_only {
         rows.push(("Ctrl+1 to 3", "Talk, Words and Snippets, Settings"));
@@ -464,8 +470,7 @@ fn shortcuts(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
             ("Ctrl+Shift+Enter", "Paste your prompt from Prompt Lab"),
         ]);
     }
-    key_list(ui, cx.p, &rows);
-    ui.add_space(6.0);
+    rows
 }
 
 fn screen_sharing(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
