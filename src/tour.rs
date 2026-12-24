@@ -405,6 +405,18 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_29_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1290-pages",
+        target_id: "settings.look",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::Appearance),
+        title: "New pages for two styles",
+        body: "Pick Command deck or The Line. Under Pages, Classic brings back the pages you know.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_28_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1280-styles",
@@ -854,6 +866,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.29.0" => Some(RELEASE_1_29_0_TOUR_STEPS),
         "1.28.0" => Some(RELEASE_1_28_0_TOUR_STEPS),
         "1.27.3" => Some(RELEASE_1_27_3_TOUR_STEPS),
         "1.27.2" => Some(RELEASE_1_27_2_TOUR_STEPS),

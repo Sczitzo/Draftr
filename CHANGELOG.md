@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.29.0] - 2026-12-23
+
+### Windows
+
+**Command deck and The Line**
+
+- Every page is now drawn for these two styles: Home, Rewrite, Prompt Lab, Meetings, Notes, Tasks, History, Words, Snippets, Style, Insights, Settings and Help. **Original** looks and works as before.
+- If you already use one of these styles, you see the new pages after updating. To go back to the pages you had, open **Settings → Look → Style** and set **Pages** to **Classic**.
+- While you talk, **Home** shows your words in large text. They stay for a few seconds afterwards with a **Copy** button, and longer if the paste did not work.
+- **Meetings** and **Notes** keep a slim list beside the one you have open. Canceling a live recording asks first.
+- **History** can show one app, or only the entries Draftr fixed. **Help** answers common questions.
+- These styles now make a sound only for your microphone, your text and errors. Clicks, page changes and picking a style are silent.
+
 ## [1.28.0] - 2026-12-23
 
 ### Windows

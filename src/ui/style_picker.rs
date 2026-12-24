@@ -151,6 +151,29 @@ pub(crate) fn three_up(painter: &Painter, p: &Palette, area: Rect, settings: &Se
     }
 }
 
+/// The two redesigns with the switch between their pages, for the What's New card.
+pub(crate) fn new_pages(painter: &Painter, p: &Palette, area: Rect, settings: &Settings, new: bool) {
+    let gap = 12.0;
+    let w = ((area.width() - gap) / 2.0).min(170.0);
+    let left = area.center().x - w - gap / 2.0;
+    for (i, look) in [Look::CommandDeck, Look::Line].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(left + i as f32 * (w + gap), area.top()), vec2(w, area.height() - 30.0));
+        miniature(painter, r, settings, look);
+        painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, p.line), StrokeKind::Outside);
+    }
+    let name = FontId::new(12.0, FontFamily::Name("semibold".into()));
+    let switch = Rect::from_center_size(pos2(area.center().x, area.bottom() - 11.0), vec2(150.0, 22.0));
+    painter.rect_filled(switch, CornerRadius::same(6), p.surface2);
+    for (i, pages) in LookPages::ALL.into_iter().enumerate() {
+        let half = Rect::from_min_size(switch.min + vec2(i as f32 * 75.0, 0.0), vec2(75.0, 22.0));
+        let on = new == (pages == LookPages::New);
+        if on {
+            painter.rect_filled(half, CornerRadius::same(6), p.accent);
+        }
+        painter.text(half.center(), Align2::CENTER_CENTER, pages.label(), name.clone(), if on { p.accent_fg } else { p.fg });
+    }
+}
+
 /// A tiny window in the look's own colors.
 fn miniature(painter: &Painter, r: Rect, settings: &Settings, look: Look) {
     let night = match look {

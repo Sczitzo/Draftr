@@ -14741,6 +14741,29 @@ impl DraftrApp {
                 }
             }
             HighlightVisual::ThreeStyles => ui::style_picker::three_up(&painter, p, inner, settings),
+            HighlightVisual::NewPages => ui::style_picker::new_pages(&painter, p, inner, settings, anim_t < 0.7),
+            HighlightVisual::MicAndPasteSounds => {
+                // What still makes a sound, and what stays quiet.
+                let gap = 10.0;
+                let half_w = (inner.width() - gap) * 0.5;
+                for (i, (head, icon, lines)) in [
+                    ("You hear", ui::widgets::Icon::Sound, ["Microphone", "Paste and copy", "Errors"]),
+                    ("Silent", ui::widgets::Icon::SoundOff, ["Clicks", "Changing pages", "Picking a style"]),
+                ].into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(inner.left() + i as f32 * (half_w + gap), inner.top()), vec2(half_w, inner.height()));
+                    let heard = i == 0;
+                    painter.rect_filled(r, CornerRadius::same(7), p.surface);
+                    let edge = if heard { Stroke::new(1.5_f32, p.accent) } else { Stroke::new(1.0_f32, p.line_soft()) };
+                    painter.rect_stroke(r, CornerRadius::same(7), edge, StrokeKind::Inside);
+                    let at = Rect::from_center_size(pos2(r.left() + 22.0, r.top() + 18.0), vec2(16.0, 16.0));
+                    ui::widgets::draw_icon(&painter, at, icon, if heard { p.accent } else { p.muted });
+                    painter.text(pos2(r.left() + 38.0, at.center().y), Align2::LEFT_CENTER, head, FontId::new(12.0, semibold.clone()), p.fg);
+                    for (n, line) in lines.into_iter().enumerate() {
+                        let y = r.top() + 42.0 + n as f32 * 20.0;
+                        painter.text(pos2(r.left() + 14.0, y), Align2::LEFT_CENTER, line, FontId::proportional(12.0), if heard { p.fg } else { p.muted });
+                    }
+                }
+            }
             HighlightVisual::WholeMeeting => {
                 // A long call read in parts, first to last, while recording survives a new headset.
                 let card = Rect::from_center_size(inner.center(), vec2(inner.width().min(390.0), inner.height()));
@@ -27531,6 +27554,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.look"]);
+        let v1280 = crate::tour::release_tour_steps("1.28.0").unwrap();
+        assert_eq!(v1280.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.look", "meetings.record", "settings.assistant_engine"]);
         let v1273 = crate::tour::release_tour_steps("1.27.3").unwrap();
         assert_eq!(v1273.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -27737,7 +27763,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.assistant_engine")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.look")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -27962,6 +27988,10 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.look");
+        let v1280 = app.tour_state.start_release_tour("1.28.0").unwrap();
+        app.apply_tour_nav(v1280);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.look");
         app.handle_actions(&ctx, vec![UiAction::TourNext]);

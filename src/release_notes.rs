@@ -37,6 +37,8 @@ pub enum HighlightVisual {
     AskScreenSendsLast,
     ThreeStyles,
     WholeMeeting,
+    NewPages,
+    MicAndPasteSounds,
 }
 
 #[allow(dead_code)]
@@ -83,6 +85,21 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.29.0",
+        date: "December 2026",
+        summary: "Command deck and The Line get their own pages, and make a sound only for your microphone and your text.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "New pages for Command deck and The Line",
+                detail: "Every page is now drawn for these two styles, from Home to Settings, and Home shows your words in large text while you talk. Prefer the pages you had? In Settings, go to Style and set Pages to Classic. Original looks and works as before.",
+            },
+            ReleaseHighlight {
+                title: "Sounds only when they tell you something",
+                detail: "Command deck and The Line no longer make a sound when you click, change pages or pick a style. You still hear when the microphone starts or stops, and whether your text was pasted.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.28.0",
         date: "December 2026",
@@ -985,13 +1002,23 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.29.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::NewPages,
+            cta_label: "Choose a style",
+            target: HighlightTarget::Feature("settings.look"),
+        },
+        ("1.29.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::MicAndPasteSounds,
+            cta_label: "Show the styles",
+            target: HighlightTarget::Feature("settings.look"),
+        },
         ("1.28.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::ThreeStyles,
             cta_label: "Choose a style",
