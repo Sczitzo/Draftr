@@ -405,6 +405,18 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_29_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1291-refine",
+        target_id: "lab.engineer",
+        page: Page::Lab,
+        settings_section: None,
+        title: "Improve a prompt",
+        body: "Put a prompt in Draft, then choose Refine. The new Command deck and The Line pages call it Improve.",
+        sample_action: Some(TourSampleAction::LoadLabSamplePrompt),
+    },
+];
+
 const RELEASE_1_29_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1290-pages",
@@ -866,6 +878,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.29.1" => Some(RELEASE_1_29_1_TOUR_STEPS),
         "1.29.0" => Some(RELEASE_1_29_0_TOUR_STEPS),
         "1.28.0" => Some(RELEASE_1_28_0_TOUR_STEPS),
         "1.27.3" => Some(RELEASE_1_27_3_TOUR_STEPS),

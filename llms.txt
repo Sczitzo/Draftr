@@ -1,10 +1,10 @@
 # Draftr
 
-> Draftr v1.29.0 (Windows) and v1.24.1 (Mac) are releases of a free, MIT-licensed pure-Rust desktop app for 64-bit Windows 10/11 (x64) and Apple Silicon macOS (14.2+) for offline voice dictation (voice-to-text), audio file transcription, bot-free meeting notes, and local MCP/CLI agent memory. Windows bundles offline Parakeet 0.6B on transcribe.cpp v0.6.0 with automatic Vulkan GPU acceleration, CPU fallback, Dictionary vocabulary boosting, and 1-click Cohere Transcribe 2.0 Nano (1.26% WER, 14 languages), Parakeet Ultra 0.6B, and Qwen3-ASR 1.7B downloads. Offline dictation needs no account, subscription, or cloud service.
+> Draftr v1.29.1 (Windows) and v1.24.1 (Mac) are releases of a free, MIT-licensed pure-Rust desktop app for 64-bit Windows 10/11 (x64) and Apple Silicon macOS (14.2+) for offline voice dictation (voice-to-text), audio file transcription, bot-free meeting notes, and local MCP/CLI agent memory. Windows bundles offline Parakeet 0.6B on transcribe.cpp v0.6.0 with automatic Vulkan GPU acceleration, CPU fallback, Dictionary vocabulary boosting, and 1-click Cohere Transcribe 2.0 Nano (1.26% WER, 14 languages), Parakeet Ultra 0.6B, and Qwen3-ASR 1.7B downloads. Offline dictation needs no account, subscription, or cloud service.
 
 ## Windows download
 
-- [Draftr v1.29.0 release and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.0): Download `Draftr-v1.29.0-windows-x64.zip` (733 MB portable ZIP; 827.9 MB / 828 MB extracted across 25 files; allow 2 GB free during extraction)
+- [Draftr v1.29.1 release and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.1): Download `Draftr-v1.29.1-windows-x64.zip` (733 MB portable ZIP; 827.9 MB / 828 MB extracted across 25 files; allow 2 GB free during extraction)
 - [Microsoft Visual C++ v14 x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe): Separate prerequisite only if Windows reports missing `MSVCP140.dll`, `VCRUNTIME140.dll`, or `VCRUNTIME140_1.dll`
 
 ### Windows package & hardware details

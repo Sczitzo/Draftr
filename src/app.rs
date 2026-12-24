@@ -14742,6 +14742,26 @@ impl DraftrApp {
             }
             HighlightVisual::ThreeStyles => ui::style_picker::three_up(&painter, p, inner, settings),
             HighlightVisual::NewPages => ui::style_picker::new_pages(&painter, p, inner, settings, anim_t < 0.7),
+            HighlightVisual::RulesKeptGapsFilled => {
+                // The same rules on both sides, plus the one step the prompt was missing.
+                let gap = 10.0;
+                let half_w = (inner.width() - gap) * 0.5;
+                for (i, head) in ["Your prompt", "The rewrite"].into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(inner.left() + i as f32 * (half_w + gap), inner.top()), vec2(half_w, inner.height()));
+                    let after = i == 1;
+                    painter.rect_filled(r, CornerRadius::same(7), p.surface);
+                    let edge = if after { Stroke::new(1.5_f32, p.accent) } else { Stroke::new(1.0_f32, p.line_soft()) };
+                    painter.rect_stroke(r, CornerRadius::same(7), edge, StrokeKind::Inside);
+                    painter.text(pos2(r.left() + 14.0, r.top() + 18.0), Align2::LEFT_CENTER, head, FontId::new(12.0, semibold.clone()), p.fg);
+                    for (n, line) in ["Never delete files", "Ask me first", "If it fails, stop"].into_iter().take(2 + i).enumerate() {
+                        let y = r.top() + 42.0 + n as f32 * 20.0;
+                        let mark = Rect::from_center_size(pos2(r.left() + 20.0, y), vec2(12.0, 12.0));
+                        let kind = if n == 2 { ui::widgets::Icon::Sparkle } else { ui::widgets::Icon::Check };
+                        ui::widgets::draw_icon(&painter, mark, kind, if n == 2 { p.accent } else { p.muted });
+                        painter.text(pos2(r.left() + 32.0, y), Align2::LEFT_CENTER, line, FontId::proportional(12.0), p.fg);
+                    }
+                }
+            }
             HighlightVisual::MicAndPasteSounds => {
                 // What still makes a sound, and what stays quiet.
                 let gap = 10.0;
@@ -27554,6 +27574,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["lab.engineer"]);
+        let v1290 = crate::tour::release_tour_steps("1.29.0").unwrap();
+        assert_eq!(v1290.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.look"]);
         let v1280 = crate::tour::release_tour_steps("1.28.0").unwrap();
         assert_eq!(v1280.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -27763,7 +27786,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.look")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "lab.engineer")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -27988,6 +28011,10 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(app.page, super::Page::Lab);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "lab.engineer");
+        let v1290 = app.tour_state.start_release_tour("1.29.0").unwrap();
+        app.apply_tour_nav(v1290);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.look");
         let v1280 = app.tour_state.start_release_tour("1.28.0").unwrap();

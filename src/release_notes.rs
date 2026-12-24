@@ -39,6 +39,7 @@ pub enum HighlightVisual {
     WholeMeeting,
     NewPages,
     MicAndPasteSounds,
+    RulesKeptGapsFilled,
 }
 
 #[allow(dead_code)]
@@ -85,6 +86,17 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.29.1",
+        date: "December 2026",
+        summary: "Prompt Lab no longer throws away good rewrites, and its rewrites now look for real gaps in your prompt.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Prompt Lab keeps good rewrites",
+                detail: "A rewrite is no longer thrown away because it moved or reworded one of your rules. The AI that scores it checks that rule instead. Rewrites also look for real gaps, like what to do when a step fails. One that plainly breaks a rule is still refused, and your text stays as it was.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.29.0",
         date: "December 2026",
@@ -1002,13 +1014,18 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.29.1", 0) => HighlightSpotlight {
+            visual: HighlightVisual::RulesKeptGapsFilled,
+            cta_label: "Open Prompt Lab",
+            target: HighlightTarget::Feature("lab.engineer"),
+        },
         ("1.29.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::NewPages,
             cta_label: "Choose a style",

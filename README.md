@@ -1,6 +1,6 @@
 # Draftr — Free Offline Voice Dictation, Bot-Free Meeting Notes & Local AI Memory for Windows and Mac
 
-Draftr is a free, MIT open-source, 100% pure-Rust desktop app (no Electron, WebView, Python, or Node.js) for 64-bit Windows 10/11 and Apple Silicon macOS (14.2+). Hold a key for offline voice dictation (voice-to-text / speech-to-text) in any app, transcribe audio files locally, record bot-free meeting notes, and query your meetings, notes, and tasks straight from your AI agent via local MCP or CLI without copy-pasting. Windows `v1.29.0` bundles offline `Parakeet 0.6B` for instant live streaming and adds 1-click **Cohere Transcribe 2.0 Nano** (`503 MiB`, `Apache-2.0`, 14 languages) scoring **1.26% WER** with sharp punctuation at **21× real time** on CPU (**107× real time** on Vulkan GPU).
+Draftr is a free, MIT open-source, 100% pure-Rust desktop app (no Electron, WebView, Python, or Node.js) for 64-bit Windows 10/11 and Apple Silicon macOS (14.2+). Hold a key for offline voice dictation (voice-to-text / speech-to-text) in any app, transcribe audio files locally, record bot-free meeting notes, and query your meetings, notes, and tasks straight from your AI agent via local MCP or CLI without copy-pasting. Windows `v1.29.1` bundles offline `Parakeet 0.6B` for instant live streaming and adds 1-click **Cohere Transcribe 2.0 Nano** (`503 MiB`, `Apache-2.0`, 14 languages) scoring **1.26% WER** with sharp punctuation at **21× real time** on CPU (**107× real time** on Vulkan GPU).
 
 [![CI](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml/badge.svg)](https://github.com/Sczitzo/draftr/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Sczitzo/draftr)](https://github.com/Sczitzo/draftr/releases/latest)
@@ -8,11 +8,13 @@ Draftr is a free, MIT open-source, 100% pure-Rust desktop app (no Electron, WebV
 [![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6.svg)](#windows-download)
 [![macOS](https://img.shields.io/badge/macOS-14.2%2B%20Apple%20Silicon-111111.svg)](#macos-download-apple-silicon)
 
-**[Download for Windows](https://github.com/Sczitzo/Draftr/releases/download/v1.29.0/Draftr-v1.29.0-windows-x64.zip)** · **[Download for Mac v1.24.1](https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg)** · [Windows release notes and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.0)
+**[Download for Windows](https://github.com/Sczitzo/Draftr/releases/download/v1.29.1/Draftr-v1.29.1-windows-x64.zip)** · **[Download for Mac v1.24.1](https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg)** · [Windows release notes and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.1)
 
 **Windows 10/11 x64:** 733 MB portable ZIP, with offline English speech included. **Mac:** 14.7 MB DMG for Apple Silicon on macOS 14.2+, with speech model setup after launch.
 
-**New in Windows v1.29.0:** Every page is now drawn for the two newer styles, **Command deck** and **The Line**, from **Home**, which shows your words in large text while you talk, to **Settings**. If you prefer the pages you had, open **Settings → Look → Style** and set **Pages** to **Classic**. These styles now make a sound only for your microphone, your text and errors, not for clicks or page changes. **Original** stays the default and works as before. [All changes](CHANGELOG.md)
+**New in Windows v1.29.1:** **Prompt Lab** no longer throws away a good rewrite because it moved or reworded one of your rules. The AI that scores the rewrite checks those rules instead, in the same step, so there is no extra AI call. Rewrites that plainly break a rule are still refused. **Refine** and **Rewrite from scratch** now look for real gaps, such as what to do when a step fails. [All changes](CHANGELOG.md)
+
+**Added in Windows v1.29.0:** Every page is now drawn for the two newer styles, **Command deck** and **The Line**, from **Home**, which shows your words in large text while you talk, to **Settings**. If you prefer the pages you had, open **Settings → Look → Style** and set **Pages** to **Classic**. These styles now make a sound only for your microphone, your text and errors, not for clicks or page changes. **Original** stays the default and works as before.
 
 **Added in Windows v1.28.0:** Two new styles, **Command deck** and **The Line**, each with its own character, floating bar, day and night colors, and a Home that shows your week and quick switches. Meeting summaries and action items read the whole transcript, a recording continues when you change headphones or speakers, and you can dictate while a summary is being written. **Ask Screen** with Gemini Live sends the picture and your voice only after you finish asking. OpenAI users move to `gpt-6.1-terra`, because OpenAI switched off the older default.
 
@@ -87,14 +89,14 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 > **Platform note:** Draftr is a native pure-Rust desktop application (`eframe` + Win32/WASAPI on Windows; `eframe` + AppKit/CoreAudio/Metal on Apple Silicon macOS), so it runs directly on Windows or macOS rather than inside Linux browser sandboxes such as GitHub Codespaces or Gitpod.
 
 <details>
-<summary>Verify your Windows v1.29.0 or Mac v1.24.1 download before opening it</summary>
+<summary>Verify your Windows v1.29.1 or Mac v1.24.1 download before opening it</summary>
 
 Run the command for your platform in the folder where you saved the download. If verification fails, stop and leave the file unopened.
 
 **Windows PowerShell**
 
 ```powershell
-$zip = ".\Draftr-v1.29.0-windows-x64.zip"
+$zip = ".\Draftr-v1.29.1-windows-x64.zip"
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "E93BC652D9D8843ADBB5013E594FAF960CB8542D9009D4F5558F83040B33CB0D") { throw "SHA-256 mismatch" }
 ```
 
@@ -108,11 +110,11 @@ echo "2818eb0427fff628234da23870c955d24c25fdb6d1eada6714b1a94c0bd31a3e  Draftr-v
 
 ### Windows download
 
-Download the Windows ZIP from [v1.29.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it.
+Download the Windows ZIP from [v1.29.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.1). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it.
 
-- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.0) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~39.2 MB) verify SHA-256 and Ed25519 signatures before replacing binaries.
+- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.1) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~39.2 MB) verify SHA-256 and Ed25519 signatures before replacing binaries.
 
-| Inside the v1.29.0 Windows ZIP | Extracted size |
+| Inside the v1.29.1 Windows ZIP | Extracted size |
 | --- | ---: |
 | English speech model | 731.4 MB |
 | Desktop app (`Draftr.exe`) | 35.3 MB |
@@ -120,7 +122,7 @@ Download the Windows ZIP from [v1.29.0](https://github.com/Sczitzo/Draftr/releas
 | Speech runtime, setup files and documentation | 57.4 MB |
 | **Total for all 25 files** | **827.9 MB** |
 
-The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~39.2 MB) and reuse your local English speech model (upgrading the local `transcribe.cpp` speech runtime automatically to `v0.6.0` on relaunch). [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.0)
+The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~39.2 MB) and reuse your local English speech model (upgrading the local `transcribe.cpp` speech runtime automatically to `v0.6.0` on relaunch). [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.1)
 
 #### Portable lifecycle, system tray & shortcuts
 
@@ -139,12 +141,12 @@ Download [`Draftr-v1.24.1-macos-arm64.dmg`](https://github.com/Sczitzo/Draftr/re
 <details>
 <summary>Advanced: verify your download manually</summary>
 
-Run the matching command in the folder containing your download. Compare the output with the SHA-256 for that exact filename on the [Mac v1.24.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) or [Windows v1.29.0 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.0). If it does not match, stop. These commands only read the file; they do not install or launch anything.
+Run the matching command in the folder containing your download. Compare the output with the SHA-256 for that exact filename on the [Mac v1.24.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1) or [Windows v1.29.1 release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.1). If it does not match, stop. These commands only read the file; they do not install or launch anything.
 
 **Windows (PowerShell)**
 
 ```powershell
-Get-FileHash .\Draftr-v1.29.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Draftr-v1.29.1-windows-x64.zip -Algorithm SHA256
 ```
 
 **Mac (Terminal)**
@@ -270,7 +272,7 @@ Draftr offers free, open-source Windows dictation, local file transcription and 
 
 ### 2. Open-source peer capability comparison (published repository specs, December 2026)
 
-| Capability | **Draftr (`v1.29.0`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
+| Capability | **Draftr (`v1.29.1`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
 | --- | --- | --- | --- | --- |
 | **Platforms** | Windows 10/11 x64, macOS 14.2+ (Apple Silicon) | Windows, macOS, Linux | Windows, macOS, Linux | Windows 10/11 |
 | **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `35.3 MB` Windows exe, `14.7 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
@@ -361,7 +363,7 @@ draftr/
 ├── scripts/            # macOS arm64 packaging & local signing scripts (build-mac.sh, setup-mac-cert.sh)
 ├── examples/           # 3 self-contained PowerShell CLI & MCP automation examples
 ├── tools/              # Mechanics parity checker, macOS native helpers (tools/macos/), & benchmarks
-├── docs/images/readme/ # v1.29.0 screenshots and earlier animated GIFs
+├── docs/images/readme/ # v1.29.1 screenshots and earlier animated GIFs
 ├── assets/             # App icons and bundled Sora-SemiBold brand font
 └── .github/            # Windows + macOS CI workflow, PR template, and bug/feature issue forms
 ```
@@ -372,7 +374,7 @@ draftr/
 
 [Voice typing & Lantern](#voice-typing--lantern) · [File transcription](#file-transcription) · [Meeting notes](#meeting-notes) · [Prompt Lab](#prompt-lab) · [Rewrite text](#rewrite-text) · [Command Mode](#command-mode) · [Ask Screen](#ask-screen) · [Personalization & Workspace](#personalization-and-workspace) · [CLI & MCP Integrations](#cli--mcp-integrations) · [Themes & Layouts](#themes-and-layouts)
 
-The feature tour includes screenshots from Draftr `v1.29.0` in the **Midnight beacon** theme with sample data. The earlier animated overview GIF, `v1.18.0` MP3 transcription captures, and Apollo 11 Meetings replay retain their original recorded themes.
+The feature tour includes screenshots from Draftr `v1.29.1` in the **Midnight beacon** theme with sample data. The earlier animated overview GIF, `v1.18.0` MP3 transcription captures, and Apollo 11 Meetings replay retain their original recorded themes.
 
 ### Voice typing & Lantern
 
@@ -391,7 +393,7 @@ The compact **Lantern** stays where you put it during recording. Drag the six do
 ![Draftr Home screen recording live provisional dictation in Midnight beacon with the Listening status card and Recording transcript provisional preview.](docs/images/readme/dictation.webp)
 
 <p align="center">
-  <img src="docs/images/readme/lantern.png" alt="Draftr v1.29.0 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="280" />
+  <img src="docs/images/readme/lantern.png" alt="Draftr v1.29.1 recording Lantern in Midnight beacon showing Listening, Release to finish, Finish and Discard buttons, six-dot drag handle, and settings gear." width="280" />
 </p>
 
 ### File transcription
@@ -432,7 +434,7 @@ Open **Meetings** and select **Start meeting** to capture your mic and computer 
 
 **Why it helps:** Turn a rough spoken idea into a high-clarity engineering prompt grounded in your real project files instead of manually pasting folder trees and coding conventions.
 
-Open **Writing → Prompt Lab** to draft, dictate, score, and refine prompts in place. Attach a local repository via **Add project folder** (respecting nested `.gitignore` rules and scrubbing secrets) so **Engineer**, **Refine**, and **Check** ground prompts in real project files, commands, and stack conventions.
+Open **Writing → Prompt Lab** to draft, dictate, score, and refine prompts in place. Attach a local repository via **Add project folder** (respecting nested `.gitignore` rules and scrubbing secrets) so **Refine**, **Rewrite from scratch**, and **Check** ground prompts in real project files, commands, and stack conventions. Each rewrite is scored before you see it. If it moved or reworded one of your rules, the scoring AI checks that rule, and a rewrite that plainly breaks one is refused and your draft stays as it was.
 
 ![Prompt Lab showing a scored 8/10 draft with rubric breakdown popover, Add project folder bar, Saved locally status, Annotations panel, and Copy and Refine buttons.](docs/images/readme/prompt-lab.webp)
 
