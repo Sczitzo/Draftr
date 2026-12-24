@@ -378,8 +378,14 @@ pub(crate) fn pad_room(ui: &Ui, page: f32) -> f32 {
 
 /// A one-line box to type in. `name` is what a screen reader says.
 pub(crate) fn field(ui: &mut Ui, p: &Palette, id: Id, text: &mut String, name: &str, hint: &str, width: f32) -> Response {
+    secret(ui, p, id, text, name, hint, width, false)
+}
+
+/// A box for one line that can hide what you type, for keys.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn secret(ui: &mut Ui, p: &Palette, id: Id, text: &mut String, name: &str, hint: &str, width: f32, hidden: bool) -> Response {
     let resp = framed(ui, |ui| {
-        let edit = TextEdit::singleline(text).id(id).font(FontId::proportional(15.0)).desired_width(width - 24.0);
+        let edit = TextEdit::singleline(text).password(hidden).id(id).font(FontId::proportional(15.0)).desired_width(width - 24.0);
         // As tall as the buttons beside it, whatever the style's letters are.
         let edit = edit.min_size(vec2(0.0, TALL)).vertical_align(Align::Center);
         ui.add(edit.margin(Margin::symmetric(12, 9)).background_color(quiet(ui, p)).hint_text(RichText::new(hint).size(15.0).color(p.muted)))
@@ -602,6 +608,18 @@ pub(crate) fn toggle_options(view: &UiView<'_>, window: FeatureWindow, actions: 
     });
 }
 
+/// Dropdowns drawn after this are as tall as the buttons beside them.
+pub(crate) fn drop_style(ui: &mut Ui, p: &Palette) {
+    ui.spacing_mut().interact_size.y = TALL;
+    ui.spacing_mut().button_padding = vec2(PAD, 8.0);
+    let fill = quiet(ui, p);
+    let w = &mut ui.visuals_mut().widgets;
+    for (state, fill) in [(&mut w.inactive, fill), (&mut w.hovered, p.surface2), (&mut w.active, p.surface2), (&mut w.open, p.surface2)] {
+        (state.weak_bg_fill, state.bg_fill, state.bg_stroke) = (fill, fill, Stroke::NONE);
+        (state.corner_radius, state.expansion, state.fg_stroke.color) = (ROUND, 0.0, p.fg);
+    }
+}
+
 /// A dropdown as tall as the buttons beside it. `name` is what a screen reader says.
 pub(crate) fn pick(ui: &mut Ui, p: &Palette, id: impl std::hash::Hash, name: &str, now: &str, width: f32, list: impl FnOnce(&mut Ui)) -> Response {
     // It may shrink a little to stay on the row, but never to where its words are gone.
@@ -610,14 +628,7 @@ pub(crate) fn pick(ui: &mut Ui, p: &Palette, id: impl std::hash::Hash, name: &st
     }
     let resp = ui
         .scope(|ui| {
-            ui.spacing_mut().interact_size.y = TALL;
-            ui.spacing_mut().button_padding = vec2(PAD, 8.0);
-            let fill = quiet(ui, p);
-            let w = &mut ui.visuals_mut().widgets;
-            for (state, fill) in [(&mut w.inactive, fill), (&mut w.hovered, p.surface2), (&mut w.active, p.surface2), (&mut w.open, p.surface2)] {
-                (state.weak_bg_fill, state.bg_fill, state.bg_stroke) = (fill, fill, Stroke::NONE);
-                (state.corner_radius, state.expansion, state.fg_stroke.color) = (ROUND, 0.0, p.fg);
-            }
+            drop_style(ui, p);
             widgets::bounded_combo(ui, id, RichText::new(now).size(14.5).color(p.fg), Some(name), width, list).response
         })
         .inner;

@@ -1008,6 +1008,8 @@ pub enum ThemeFilter {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct SettingsUiState {
+    /// Which part of the new Settings page is open. Classic pages and Original don't use it.
+    pub page: settings::page::PageState,
     /// Refresh from the saved permission before rendering either settings layout.
     pub mcp_access_warning: Option<&'static str>,
     pub section: SettingsSection,
@@ -1655,6 +1657,8 @@ pub enum UiAction {
         query: Option<String>,
     },
     GoSettingsSection(SettingsSection),
+    /// Shows one setting on the new Settings page, by its id there.
+    ShowSetting(&'static str),
     VocabTriageAccept(crate::insights::VocabTriageCandidate),
     VocabTriageDismiss(crate::insights::VocabTriageCandidate),
     VocabTriageUndo,

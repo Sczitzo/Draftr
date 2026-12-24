@@ -27,6 +27,8 @@ use eframe::egui::{
     StrokeKind, TextEdit, Ui,
 };
 
+pub(crate) mod page;
+
 const WORKBENCH_TWO_COL_MIN_W: f32 = 740.0;
 
 fn workbench_two_col(
@@ -8333,29 +8335,7 @@ pub(crate) fn render_appearance(
                 );
                 ui.add_space(8.0);
             }
-            let animated = crate::lantern::animations_enabled();
-            let now_t = ui.input(|i| i.time);
-            let dt = if state.lantern_preview_t > 0.0 {
-                (now_t - state.lantern_preview_t).clamp(0.0, 0.05) as f32
-            } else {
-                0.016
-            };
-            state.lantern_preview_t = now_t;
-
-            // Simulate speech and pauses without opening the microphone.
-            let cycle = now_t % 3.4;
-            let energy = if cycle < 2.1 {
-                let syl = 0.5 + 0.5 * ((now_t * 13.5).sin() as f32);
-                (0.28 + 0.62 * syl).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            state
-                .lantern_preview
-                .step(cur_style, energy, dt, animated);
-            if animated && crate::ui::main_window_visible(ui.ctx()) {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-            }
+            let (energy, now_t, animated) = lantern_preview_step(ui, state, cur_style);
 
             let mut selected = cur_style;
             let mut style_changed = false;
@@ -8502,38 +8482,7 @@ pub(crate) fn render_appearance(
 
             let in_zone =
                 ui.rect_contains_pointer(preview_rect) || ui.rect_contains_pointer(picker_rect);
-            let popup_open = ui.memory(|m| m.any_popup_open());
-            let (wheel_events, raw_scroll_y, smooth_scroll_y) = ui.input(|i| {
-                let events: Vec<(egui::MouseWheelUnit, egui::Vec2, Modifiers)> = i
-                    .events
-                    .iter()
-                    .filter_map(|ev| match ev {
-                        Event::MouseWheel {
-                            unit,
-                            delta,
-                            modifiers,
-                        } => Some((*unit, *delta, *modifiers)),
-                        _ => None,
-                    })
-                    .collect();
-                (events, i.raw_scroll_delta.y, i.smooth_scroll_delta.y)
-            });
-            let (wheel_step, consume_scroll) = process_lantern_wheel(
-                in_zone,
-                popup_open,
-                now_t,
-                &wheel_events,
-                raw_scroll_y,
-                smooth_scroll_y,
-                &mut state.lantern_scroll_accum,
-                &mut state.lantern_page_scroll_until,
-                &mut state.lantern_wheel_suppress_until,
-            );
-            if consume_scroll {
-                ui.ctx().input_mut(|i| {
-                    i.smooth_scroll_delta = egui::Vec2::ZERO;
-                });
-            }
+            let wheel_step = lantern_wheel_step(ui, state, in_zone, now_t);
 
             let total_step = click_step + wheel_step;
             if total_step != 0 {
@@ -8597,6 +8546,71 @@ fn lantern_stepper_btn(
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip)
+}
+
+/// Moves the voice animation's preview as if someone were talking, without opening the microphone.
+/// Gives how loud that is, the time, and whether things may move.
+fn lantern_preview_step(ui: &Ui, state: &mut SettingsUiState, style: LanternStyle) -> (f32, f64, bool) {
+    let animated = crate::lantern::animations_enabled();
+    let now_t = ui.input(|i| i.time);
+    let dt = if state.lantern_preview_t > 0.0 {
+        (now_t - state.lantern_preview_t).clamp(0.0, 0.05) as f32
+    } else {
+        0.016
+    };
+    state.lantern_preview_t = now_t;
+
+    let cycle = now_t % 3.4;
+    let energy = if cycle < 2.1 {
+        let syl = 0.5 + 0.5 * ((now_t * 13.5).sin() as f32);
+        (0.28 + 0.62 * syl).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    state
+        .lantern_preview
+        .step(style, energy, dt, animated);
+    if animated && crate::ui::main_window_visible(ui.ctx()) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    (energy, now_t, animated)
+}
+
+/// How many voice animations the mouse wheel moves, while the mouse is over the preview.
+fn lantern_wheel_step(ui: &Ui, state: &mut SettingsUiState, in_zone: bool, now_t: f64) -> isize {
+    let popup_open = ui.memory(|m| m.any_popup_open());
+    let (wheel_events, raw_scroll_y, smooth_scroll_y) = ui.input(|i| {
+        let events: Vec<(egui::MouseWheelUnit, egui::Vec2, Modifiers)> = i
+            .events
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } => Some((*unit, *delta, *modifiers)),
+                _ => None,
+            })
+            .collect();
+        (events, i.raw_scroll_delta.y, i.smooth_scroll_delta.y)
+    });
+    let (wheel_step, consume_scroll) = process_lantern_wheel(
+        in_zone,
+        popup_open,
+        now_t,
+        &wheel_events,
+        raw_scroll_y,
+        smooth_scroll_y,
+        &mut state.lantern_scroll_accum,
+        &mut state.lantern_page_scroll_until,
+        &mut state.lantern_wheel_suppress_until,
+    );
+    if consume_scroll {
+        ui.ctx().input_mut(|i| {
+            i.smooth_scroll_delta = egui::Vec2::ZERO;
+        });
+    }
+    wheel_step
 }
 
 #[allow(clippy::too_many_arguments)]

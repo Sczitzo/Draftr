@@ -19,6 +19,8 @@ mod look_meet_tests;
 #[cfg(test)]
 mod look_keep_tests;
 #[cfg(test)]
+mod look_settings_tests;
+#[cfg(test)]
 mod look_teach_tests;
 mod lantern_preview;
 mod updates;
@@ -513,6 +515,7 @@ enum PCmd {
     GoDictionaryTab(ui::DictionaryTab),
     OpenSnippetLauncher,
     SettingsSection(SettingsSection),
+    Setting(&'static str),
     JumpFeatureSetting {
         window: ui::FeatureWindow,
         home_tab: Option<ui::HomeOptionsTab>,
@@ -1736,6 +1739,7 @@ impl DraftrApp {
             self.settings_ui.zonos_paths_open = false;
             self.settings_ui.compact_nav_open = false;
         }
+        self.settings_ui.page.opened = true;
         self.sync_style_page();
     }
 
@@ -1950,7 +1954,9 @@ impl DraftrApp {
 
     fn sync_voice_ai_auto_refresh_with(&mut self, on_trigger: impl FnOnce(&mut Self)) {
         let voice_ai_open =
-            self.page == Page::Settings && self.settings_ui.section == SettingsSection::VoiceAi;
+            self.page == Page::Settings
+                && (self.settings_ui.section == SettingsSection::VoiceAi
+                    || (!self.settings_ui.filter.is_empty() && self.settings_ui.page.draws(SettingsSection::VoiceAi)));
         let modal2_open = voice_ai_open && self.settings_ui.voice_modal == 2;
         let should_trigger =
             (!self.was_voice_ai_open && voice_ai_open) || (!self.was_voice_modal_2_open && modal2_open);
@@ -5081,6 +5087,29 @@ impl DraftrApp {
         }
     }
 
+    /// Checks the connections when Settings shows them, and forgets a key you typed once its box is gone.
+    fn sync_open_settings(&mut self) {
+        let shows = |app: &Self, section| app.page == Page::Settings && (app.settings_ui.section == section || app.settings_ui.page.draws(section));
+        if !shows(self, SettingsSection::Integrations) {
+            self.integrations_status_refreshed = false;
+        } else if !self.integrations_status_refreshed {
+            self.integrations_status_refreshed = true;
+            self.refresh_integrations_status();
+        }
+        if !shows(self, SettingsSection::PromptLab) {
+            self.settings_ui.clear_api_key_drafts();
+        }
+    }
+
+    /// Settings from the menu or a shortcut. On the new pages that is its front page.
+    fn open_settings(&mut self) {
+        if self.settings.new_pages() {
+            ui::settings::page::open(&mut self.settings_ui, None);
+            self.settings_ui.filter.clear();
+        }
+        self.switch_page(Page::Settings);
+    }
+
     fn open_writing_preferences(&mut self) {
         if self.settings.dictation_only {
             return;
@@ -5122,6 +5151,9 @@ impl DraftrApp {
         self.desk_more_open = false;
         self.compact_more_open = false;
         self.feature_options.close_all();
+        if next == Page::Settings {
+            self.settings_ui.page.opened = true;
+        }
         if self.page != next {
             if self.page == Page::Dictate {
                 self.dictate_ui.kept.open = false;
@@ -5611,6 +5643,7 @@ impl DraftrApp {
         let original_note = self.scratchpad_ui.selected_note_id;
         for action in actions {
             match action {
+                UiAction::GoPage(Page::Settings) => self.open_settings(),
                 UiAction::GoPage(p) => self.switch_page(p),
                 UiAction::OpenWriting => self.switch_page(self.last_writing_page),
                 UiAction::OpenWritingPreferences => self.open_writing_preferences(),
@@ -8165,6 +8198,12 @@ impl DraftrApp {
                     }
                     self.switch_page(Page::Settings);
                 }
+                UiAction::ShowSetting(id) => {
+                    self.core.stop_tts();
+                    self.settings_ui.voice_preview_active = None;
+                    self.settings_ui.page.to = Some(id);
+                    self.switch_page(Page::Settings);
+                }
                 UiAction::ToggleSidebarCollapsed => self.toggle_sidebar(ctx),
                 UiAction::SetSidebarCollapsed(collapsed) => self.settings.sidebar_collapsed = collapsed,
                 UiAction::JumpToMeeting {
@@ -10706,6 +10745,7 @@ impl DraftrApp {
                         self.settings_ui.search_highlight_until =
                             ctx.input(|i| i.time) + 2.2;
                         self.settings_ui.search_scroll_to_key = Some("prompt_lab.cloud".into());
+                        self.settings_ui.page.to = Some("keys");
                     }
                 }
                 UiAction::SetExcludeFromCapture(v) => {
@@ -11865,7 +11905,9 @@ impl DraftrApp {
         let on_shortcuts_engines = self.page == Page::Settings
             && ui::feature_options::SlimPrefsTab::from_section(self.settings_ui.section)
                 == ui::feature_options::SlimPrefsTab::ShortcutsEngines;
+        let new_settings = self.page == Page::Settings && self.settings.new_pages();
         let voice_modal_open = on_shortcuts_engines
+            && !new_settings
             && (self.settings_ui.voice_modal != 0
                 || (self.settings_ui.screen_assistant_open && !self.settings.dictation_only));
         let feature_overlay_open = self.feature_options.any_open();
@@ -11893,6 +11935,7 @@ impl DraftrApp {
             && (self.settings_ui.confirm_clear_drafts
                 || self.settings_ui.confirm_clear_logs
                 || self.settings_ui.confirm_clear_history);
+        let settings_step_esc = new_settings && !popup_open && ui::settings::page::can_esc(&self.settings_ui);
         let settings_filter_esc = self.page == Page::Settings
             && !popup_open
             && !self.settings_ui.filter.is_empty();
@@ -11945,6 +11988,7 @@ impl DraftrApp {
             || (voice_modal_open && !popup_open)
             || (compact_settings_nav_open && !popup_open)
             || settings_confirm_clear_open
+            || settings_step_esc
             || settings_filter_esc
             || help_feedback_esc
             || help_search_esc
@@ -12161,7 +12205,7 @@ impl DraftrApp {
             self.switch_page(if full_ws { Page::Lab } else { Page::Dictionary });
         }
         if p3 {
-            self.switch_page(if full_ws { Page::Meetings } else { Page::Settings });
+            if full_ws { self.switch_page(Page::Meetings) } else { self.open_settings() }
         }
         if full_ws {
             if p4 { self.switch_page(Page::Scratchpad); }
@@ -12204,6 +12248,10 @@ impl DraftrApp {
                 })),
                 Page::Settings => {
                     self.settings_ui.compact_search_open = true;
+                    if new_settings {
+                        // Its search is on the front page.
+                        ui::settings::page::open(&mut self.settings_ui, None);
+                    }
                     Some(egui::Id::new(crate::ui::SETTINGS_SEARCH_ID))
                 }
                 Page::Help => Some(egui::Id::new(crate::ui::HELP_SEARCH_ID)),
@@ -12284,13 +12332,13 @@ impl DraftrApp {
             if let Some(win) = ui::FeatureWindow::from_page(self.page) {
                 if self.feature_options.open_window == Some(win) {
                     self.feature_options.close_all();
-                    self.switch_page(Page::Settings);
+                    self.open_settings();
                 } else {
                     self.feature_options.engine_popover_open_for = None;
                     self.feature_options.open_window = Some(win);
                 }
             } else {
-                self.switch_page(Page::Settings);
+                self.open_settings();
             }
         }
         if esc {
@@ -12378,6 +12426,13 @@ impl DraftrApp {
                 self.settings_ui.confirm_clear_drafts = false;
                 self.settings_ui.confirm_clear_logs = false;
                 self.settings_ui.confirm_clear_history = false;
+            } else if settings_step_esc {
+                // The first Esc stops a voice you are trying, like it stops any other.
+                if self.settings_ui.voice_preview_active.take().is_some() {
+                    self.core.stop_tts();
+                } else {
+                    ui::settings::page::esc(ctx, &mut self.settings_ui);
+                }
             } else if settings_filter_esc {
                 self.settings_ui.filter.clear();
             } else if help_feedback_esc {
@@ -12576,7 +12631,7 @@ impl DraftrApp {
                         self.switch_page(Page::Lab);
                     }
                 }
-                TrayAction::Settings => self.switch_page(Page::Settings),
+                TrayAction::Settings => self.open_settings(),
                 TrayAction::CopyLastDictation => self.copy_last_dictation(|text| {
                     arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok()
                 }),
@@ -15847,6 +15902,11 @@ impl DraftrApp {
         }
 
         self.settings_ui.mcp_access_warning = self.mcp_access_warning();
+        if !self.settings.new_pages() {
+            // Original and the Classic pages have their own.
+            self.settings_ui.page = Default::default();
+            self.settings_ui.page.opened = true;
+        }
         let meeting_uses_speech = self.meeting_ui.active || self.core.meeting_transcribing();
         self.meeting_ui.mic_in_menu = self.mic_in_menu(ctx.screen_rect().width());
         let view = UiView {
@@ -16288,6 +16348,9 @@ impl DraftrApp {
                                     &mut self.settings_ui.style_ui,
                                     actions,
                                 ),
+                                Page::Settings if self.settings.new_pages() => {
+                                    ui::settings::page::render(ui, p, &view, &mut self.settings_ui, actions)
+                                }
                                 Page::Settings | Page::Style => {
                                     ui::feature_options::render_slim_app_preferences(
                                         ui,
@@ -17073,12 +17136,18 @@ impl DraftrApp {
                 PCmd::StopAssistantSpeech,
             ));
         }
-        for &sec in SettingsSection::visible_for(dict_only) {
-            cmds.push((
-                "Settings",
-                format!("Settings · {}", sec.label()),
-                PCmd::SettingsSection(sec),
-            ));
+        if self.settings.new_pages() {
+            for (id, title, group) in ui::settings::page::places(dict_only) {
+                cmds.push(("Settings", format!("{title} · {group}"), PCmd::Setting(id)));
+            }
+        } else {
+            for &sec in SettingsSection::visible_for(dict_only) {
+                cmds.push((
+                    "Settings",
+                    format!("Settings · {}", sec.label()),
+                    PCmd::SettingsSection(sec),
+                ));
+            }
         }
         if !dict_only {
             for (idx, fav) in self.favorites.iter().enumerate() {
@@ -17295,7 +17364,8 @@ impl DraftrApp {
 
     fn run_palette_cmd(&mut self, ctx: &egui::Context, cmd: PCmd) {
             match cmd {
-                PCmd::Go(pg) => self.switch_page(pg),
+                PCmd::Go(pg) => self.handle_actions(ctx, vec![UiAction::GoPage(pg)]),
+                PCmd::Setting(id) => self.handle_actions(ctx, vec![UiAction::ShowSetting(id)]),
                 PCmd::GoInsightsTab(tab) => {
                     self.handle_actions(ctx, vec![UiAction::GoInsightsTab(tab)]);
                 }
@@ -18601,6 +18671,7 @@ impl DraftrApp {
             (self.page, self.settings.layout) = (page, lay);
             (self.settings.sidebar_collapsed, self.settings.dictation_only) = (collapsed, dict_only);
             self.settings_ui.section = SettingsSection::Appearance;
+            self.settings_ui.page.opened = true;
             self.tour_state.skip();
             self.ui_check_step_idx += 1;
             return;
@@ -19063,20 +19134,7 @@ impl eframe::App for DraftrApp {
         self.floating_snippet_launcher(ctx);
         self.apply_ready_update_step(ctx);
         self.persist();
-
-        if self.page == Page::Settings
-            && self.settings_ui.section == SettingsSection::Integrations
-        {
-            if !self.integrations_status_refreshed {
-                self.integrations_status_refreshed = true;
-                self.refresh_integrations_status();
-            }
-        } else {
-            self.integrations_status_refreshed = false;
-        }
-        if self.page != Page::Settings || self.settings_ui.section != SettingsSection::PromptLab {
-            self.settings_ui.clear_api_key_drafts();
-        }
+        self.sync_open_settings();
         let busy = self.snap.phase != Phase::Idle
             || self.runtime.workspace.busy()
             || self.meeting_ui.active

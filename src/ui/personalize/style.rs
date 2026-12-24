@@ -199,7 +199,7 @@ fn fine_tune(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut StyleUiSta
     ui.add_space(10.0);
     let (lazy, loud) = (cfg.level == StyleLevel::VeryCasual, cfg.level == StyleLevel::Excited);
     let (mut lower, mut drop, mut keep) = (lazy || cfg.lowercase_start, lazy || (!loud && cfg.drop_trailing_period), cfg.keep_contractions);
-    let mut row = |ui: &mut Ui, on: &mut bool, name: &str, small: &str, open: bool| {
+    let row = |ui: &mut Ui, on: &mut bool, name: &str, small: &str, open: bool| {
         let changed = ui.add_enabled_ui(open, |ui| look::switch(ui, p, name, small, on)).inner;
         ui.add_space(12.0);
         changed && open

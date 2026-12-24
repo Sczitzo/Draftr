@@ -41,19 +41,7 @@ pub(crate) fn render(ui: &mut Ui, p: &Palette, settings: &Settings, actions: &mu
         Some("How Draftr looks and moves. Every feature works in all three, and Original is always here to come back to."),
         false,
         |ui| {
-            let gap = 10.0;
-            let avail = ui.available_width();
-            let across = if avail >= 480.0 { 3 } else { 1 };
-            let w = ((avail - gap * (across as f32 - 1.0)) / across as f32).floor();
-            let tall = if across == 3 { 172.0 } else { 104.0 };
-            ui.spacing_mut().item_spacing = vec2(gap, gap);
-            for row in Look::ALL.chunks(across) {
-                ui.horizontal(|ui| {
-                    for &look in row {
-                        card(ui, p, settings, look, look == current, vec2(w, tall), actions);
-                    }
-                });
-            }
+            cards(ui, p, settings, actions);
             if settings.is_high_contrast() {
                 ui.label(
                     egui::RichText::new("High contrast is on, so Draftr shows Original. Picking Command deck or The Line turns it off.")
@@ -81,6 +69,23 @@ pub(crate) fn render(ui: &mut Ui, p: &Palette, settings: &Settings, actions: &mu
             });
         },
     );
+}
+
+/// The three styles to pick from.
+pub(crate) fn cards(ui: &mut Ui, p: &Palette, settings: &Settings, actions: &mut Vec<UiAction>) {
+    let gap = 10.0;
+    let avail = ui.available_width();
+    let across = if avail >= 480.0 { 3 } else { 1 };
+    let w = ((avail - gap * (across as f32 - 1.0)) / across as f32).floor();
+    let tall = if across == 3 { 172.0 } else { 104.0 };
+    ui.spacing_mut().item_spacing = vec2(gap, gap);
+    for row in Look::ALL.chunks(across) {
+        ui.horizontal(|ui| {
+            for &look in row {
+                card(ui, p, settings, look, look == settings.effective_look(), vec2(w, tall), actions);
+            }
+        });
+    }
 }
 
 fn card(
