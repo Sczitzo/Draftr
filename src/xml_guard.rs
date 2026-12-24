@@ -37,6 +37,7 @@ const BOUNDARY_TAG_LIST: &[&str] = &[
     "edit_request",
     "annotations_to_apply",
     "resolved_annotations",
+    "rules_to_verify",
     "project_context",
     "toolbox_context",
     "transcript",

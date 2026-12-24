@@ -22,6 +22,7 @@ mod gemini_live;
 #[cfg(windows)]
 mod history_icon;
 mod insights;
+mod intent_guard;
 mod lantern;
 #[cfg(all(windows, debug_assertions))]
 mod live_input_trial;

@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Windows
+
+**Prompt Lab**
+
+- Prompt Lab no longer throws away a good rewrite because it moved or reworded one of your rules. If a rule is no longer there word for word, Draftr asks the AI that scores the rewrite to check it. This is part of the normal scoring step, so it adds no extra AI call.
+- Rewrites that plainly break a rule are still refused, such as "do not delete my files" turned into "delete my files", a changed limit, or a made-up file location. Your text stays as it was.
+- **Refine** and **Rewrite from scratch** now look for real gaps: what to check first, what to do when a step fails, when to stop and ask, and what to report back. They keep your bans, limits and approval steps in your own words.
+- A longer version of a prompt that was already ready to use is now kept when it scores higher.
+- Long prompts scored by an AI on your PC fit more often instead of ending with "Input is too long".
+
 ## [1.29.0] - 2026-12-23
 
 ### Windows

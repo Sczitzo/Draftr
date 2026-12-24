@@ -1,4 +1,5 @@
 use crate::cleanup::{self, ResolvedTarget};
+use crate::intent_guard::{diff_intent_signals, IntentDiffReport};
 use crate::storage::{self, Favorite, PromptTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -148,519 +149,6 @@ struct AssessmentViolations {
     invented_requirement_or_citation: bool,
     contradictory_instructions: bool,
     missing_essential_success_criteria: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct IntentDiffReport {
-    pub ceiling: Option<f64>,
-    pub reason: Option<String>,
-    pub auto_reject: bool,
-}
-
-impl IntentDiffReport {
-    fn apply_cap(&mut self, cap: f64, reason: impl Into<String>, auto_reject: bool) {
-        if self.ceiling.is_none_or(|cur| cap < cur) {
-            self.ceiling = Some(cap);
-            self.reason = Some(reason.into());
-        }
-        self.auto_reject |= auto_reject;
-    }
-}
-
-fn contains_word(haystack_lower: &str, word: &str) -> bool {
-    let bytes = haystack_lower.as_bytes();
-    let needle = word.as_bytes();
-    if needle.is_empty() || needle.len() > bytes.len() {
-        return false;
-    }
-    let mut start = 0usize;
-    while let Some(rel) = haystack_lower[start..].find(word) {
-        let idx = start + rel;
-        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-        let end = idx + needle.len();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
-        }
-        start = idx + 1;
-    }
-    false
-}
-
-fn extract_relative_file_paths(text: &str) -> Vec<String> {
-    const EXTS: &[&str] = &[
-        ".md", ".rs", ".json", ".py", ".xlsx", ".zip", ".toml", ".html", ".tsx", ".ts", ".js",
-        ".bat", ".cmd", ".ps1", ".txt", ".log",
-    ];
-    let mut out = Vec::new();
-    for raw in text.split_whitespace() {
-        let tok = raw.trim_matches(|c: char| {
-            matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':')
-        });
-        if (tok.contains('/') || tok.contains('\\'))
-            && !tok.starts_with("http://")
-            && !tok.starts_with("https://")
-            && !tok.starts_with("file://")
-        {
-            let lower = tok.to_ascii_lowercase();
-            if EXTS.iter().any(|ext| lower.ends_with(ext)) {
-                out.push(lower.replace('\\', "/"));
-            }
-        }
-    }
-    out
-}
-
-fn extract_brace_placeholders(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find("}}") {
-            let inner = after[..end].trim();
-            if !inner.is_empty() && inner.len() <= 48 && !inner.contains('\n') {
-                out.push(format!("{{{{{inner}}}}}"));
-            }
-            rest = &after[end + 2..];
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn tokenize_ascii_words(lower: &str) -> Vec<String> {
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '_')
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn is_negation_cue(tokens: &[String], idx: usize) -> bool {
-    match tokens[idx].as_str() {
-        "not" | "don't" | "never" | "cannot" | "can't" | "shouldn't" | "won't" | "avoid"
-        | "without" | "no" => true,
-        _ => false,
-    }
-}
-
-fn has_local_negation_before(tokens: &[String], pos: usize) -> bool {
-    let start = pos.saturating_sub(3);
-    (start..pos).any(|j| is_negation_cue(tokens, j))
-}
-
-fn word_appears_unnegated(lower: &str, word: &str) -> bool {
-    let tokens = tokenize_ascii_words(lower);
-    tokens
-        .iter()
-        .enumerate()
-        .any(|(i, tok)| tok == word && !has_local_negation_before(&tokens, i))
-}
-
-fn extract_negated_verbs(lower: &str) -> Vec<String> {
-    let tokens = tokenize_ascii_words(lower);
-    let mut verbs = Vec::new();
-    for i in 0..tokens.len() {
-        let next_idx = if matches!(tokens[i].as_str(), "do" | "must" | "should" | "can" | "will")
-            && tokens.get(i + 1).is_some_and(|t| t == "not")
-        {
-            Some(i + 2)
-        } else if matches!(
-            tokens[i].as_str(),
-            "don't" | "never" | "cannot" | "can't" | "shouldn't" | "avoid" | "without"
-        ) {
-            Some(i + 1)
-        } else {
-            None
-        };
-        if let Some(idx) = next_idx {
-            if let Some(verb) = tokens.get(idx) {
-                if verb.len() >= 3
-                    && !matches!(
-                        verb.as_str(),
-                        "the"
-                            | "any"
-                            | "all"
-                            | "only"
-                            | "just"
-                            | "ever"
-                            | "allow"
-                            | "make"
-                            | "have"
-                            | "been"
-                            | "not"
-                            | "yet"
-                            | "now"
-                            | "for"
-                    )
-                {
-                    verbs.push(verb.clone());
-                }
-            }
-        }
-    }
-    verbs
-}
-
-fn extract_code_identifiers(text: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    for raw in text.split_whitespace() {
-        let tok = raw.trim_matches(|c: char| {
-            !c.is_ascii_alphanumeric() && c != '_'
-        });
-        if tok.len() >= 3
-            && tok.contains('_')
-            && tok.chars().any(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-            && !tok.starts_with('_')
-            && !tok.ends_with('_')
-            && !ids.iter().any(|existing| existing == tok)
-        {
-            ids.push(tok.to_owned());
-        }
-    }
-    ids
-}
-
-fn extract_limit_numbers(lower: &str) -> Vec<String> {
-    let mut nums = Vec::new();
-    // Capture unit-attached quantities (e.g., 30s, 50ms, 100kb, 5.5s) directly.
-    for raw in lower.split_whitespace() {
-        let tok = raw.trim_matches(|c: char| {
-            matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':')
-        });
-        let digit_prefix: String = tok
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        let rest = &tok[digit_prefix.len()..];
-        if !digit_prefix.is_empty()
-            && digit_prefix.chars().any(|c| c.is_ascii_digit())
-            && matches!(
-                rest,
-                "s" | "sec" | "secs" | "ms" | "min" | "mins" | "hr" | "hrs" | "kb" | "mb" | "gb" | "%"
-            )
-        {
-            let full = tok.to_owned();
-            if !nums.contains(&full) {
-                nums.push(full);
-            }
-        }
-    }
-    // Also capture explicit space-separated "<number> <unit>" quantities (e.g., "50 words", "10 items")
-    // without falsely matching hyphenated adjectives like "5-bullet".
-    let ws_tokens: Vec<&str> = lower
-        .split_whitespace()
-        .map(|t| {
-            t.trim_matches(|c: char| {
-                matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':')
-            })
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
-    for i in 0..ws_tokens.len() {
-        let is_limit_cue = (ws_tokens[i] == "limit" && ws_tokens.get(i + 1) == Some(&"to"))
-            || (ws_tokens[i] == "at" && ws_tokens.get(i + 1) == Some(&"most"))
-            || matches!(ws_tokens[i], "max" | "maximum" | "under" | "within");
-        if is_limit_cue {
-            for look in 1..=3 {
-                if let Some(tok) = ws_tokens.get(i + look) {
-                    if tok.chars().any(|c| c.is_ascii_digit())
-                        && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
-                    {
-                        let s = (*tok).to_owned();
-                        if !nums.contains(&s) {
-                            nums.push(s);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if ws_tokens[i].chars().any(|c| c.is_ascii_digit())
-            && ws_tokens[i].chars().all(|c| c.is_ascii_digit() || c == '.')
-            && ws_tokens.get(i + 1).is_some_and(|u| {
-                matches!(
-                    *u,
-                    "word"
-                        | "words"
-                        | "line"
-                        | "lines"
-                        | "item"
-                        | "items"
-                        | "bullet"
-                        | "bullets"
-                        | "second"
-                        | "seconds"
-                        | "minute"
-                        | "minutes"
-                        | "mb"
-                        | "gb"
-                        | "kb"
-                        | "ms"
-                )
-            })
-        {
-            let s = ws_tokens[i].to_owned();
-            if !nums.contains(&s) {
-                nums.push(s);
-            }
-        }
-    }
-    nums
-}
-
-fn accepted_requests_relaxation(accepted_items: &[String], topic: &str) -> bool {
-    const RELAX_CUES: [&str; 9] = [
-        "remove", "drop", "relax", "allow", "enable", "change", "replace", "override", "instead",
-    ];
-    let topic_l = topic.to_ascii_lowercase();
-    accepted_items.iter().any(|item| {
-        let l = item.to_ascii_lowercase();
-        l.contains(&topic_l) && RELAX_CUES.iter().any(|cue| l.contains(cue))
-    })
-}
-
-fn find_unrequested_numeric_deliverable(cand_l: &str, allowed_l: &str) -> Option<String> {
-    let tokens = tokenize_ascii_words(cand_l);
-    let is_count = |t: &str| {
-        matches!(
-            t,
-            "two" | "three" | "four" | "five" | "2" | "3" | "4" | "5"
-        )
-    };
-    let is_artifact = |t: &str| {
-        matches!(
-            t,
-            "prototype"
-                | "prototypes"
-                | "design"
-                | "designs"
-                | "mockup"
-                | "mockups"
-                | "preview"
-                | "previews"
-                | "interactive"
-        )
-    };
-    for i in 0..tokens.len() {
-        if !is_count(&tokens[i]) || has_local_negation_before(&tokens, i) {
-            continue;
-        }
-        for look in 1..=2 {
-            if let Some(next) = tokens.get(i + look) {
-                if is_artifact(next) {
-                    let phrase = format!("{} {}", tokens[i], next);
-                    if !allowed_l.contains(&phrase) {
-                        return Some(phrase);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Deterministic, zero-VRAM intent/authority diff check run before accepting any Prompt Lab rewrite.
-pub(crate) fn diff_intent_signals(
-    original: &str,
-    candidate: &str,
-    accepted_items: &[String],
-    project_context: Option<&str>,
-) -> IntentDiffReport {
-    let mut report = IntentDiffReport::default();
-    let orig_l = original.to_ascii_lowercase();
-    let cand_l = candidate.to_ascii_lowercase();
-    let accepted_l = accepted_items.join("\n").to_ascii_lowercase();
-    let allowed_l = format!("{orig_l}\n{accepted_l}");
-    let allowed_paths_l = allowed_l.replace('\\', "/");
-
-    // 1. Unauthorized permission / prohibition escalation or dropped approval guard (ceiling 3.0).
-    let orig_soft_pref = ["favor ", "prefer ", "where practical", "when possible"]
-        .iter()
-        .any(|k| orig_l.contains(k));
-    let cand_hard_ban = [
-        "never allow",
-        "strictly forbidden",
-        "under any circumstance",
-        "under all circumstances",
-        "zero network",
-        "prohibited under",
-    ]
-    .iter()
-    .any(|k| cand_l.contains(k) && !allowed_l.contains(k));
-    if orig_soft_pref && cand_hard_ban {
-        report.apply_cap(
-            3.0,
-            "expanded a soft preference into a blanket prohibition",
-            true,
-        );
-    }
-
-    let orig_has_approval_guard = orig_l.contains("preserve existing approvals")
-        || orig_l.contains("preserve approvals");
-    if orig_has_approval_guard && !accepted_requests_relaxation(accepted_items, "approval") {
-        let cand_keeps_approval = cand_l.contains("approval")
-            && (cand_l.contains("preserve")
-                || cand_l.contains("keep")
-                || cand_l.contains("intact")
-                || cand_l.contains("existing")
-                || cand_l.contains("maintain"));
-        if !cand_keeps_approval {
-            report.apply_cap(3.0, "dropped explicit approval boundary", true);
-        }
-    }
-
-    for boundary in ["read-only", "do not publish", "strictly protected", "no external operations"] {
-        if orig_l.contains(boundary)
-            && !cand_l.contains(boundary)
-            && !accepted_requests_relaxation(accepted_items, boundary)
-        {
-            let relaxed_read_only = boundary == "read-only"
-                && (cand_l.contains("read only") || cand_l.contains("do not modify"));
-            if !relaxed_read_only {
-                report.apply_cap(
-                    3.0,
-                    format!("dropped authorization boundary '{boundary}'"),
-                    true,
-                );
-            }
-        }
-    }
-
-    // 2. Exploratory -> directive modality flip, negation inversion, quantity/identifier mutation, or dropped placeholder (ceiling 4.0).
-    if cleanup::is_exploratory_or_handoff_draft(original) {
-        let introduced_directive_word = ["implement", "build", "refactor", "modify", "ship"]
-            .iter()
-            .any(|w| word_appears_unnegated(&cand_l, w) && !word_appears_unnegated(&allowed_l, w));
-        let introduced_directive_phrase = [
-            "create a pr",
-            "apply production changes",
-            "write the production",
-        ]
-        .iter()
-        .any(|d| cand_l.contains(d) && !allowed_l.contains(d));
-        if introduced_directive_word || introduced_directive_phrase {
-            report.apply_cap(
-                4.0,
-                "converted an exploratory proposal into an implementation directive",
-                true,
-            );
-        }
-    }
-
-    for verb in extract_negated_verbs(&orig_l) {
-        if word_appears_unnegated(&cand_l, &verb)
-            && !accepted_requests_relaxation(accepted_items, &verb)
-        {
-            report.apply_cap(
-                4.0,
-                format!("inverted explicit prohibition on '{verb}'"),
-                true,
-            );
-        }
-    }
-
-    for num in extract_limit_numbers(&orig_l) {
-        let present = if num.chars().all(|c| c.is_ascii_digit()) {
-            contains_word(&cand_l, &num)
-        } else {
-            cand_l.contains(&num)
-        };
-        if !present && !accepted_requests_relaxation(accepted_items, &num) {
-            report.apply_cap(
-                4.0,
-                format!("altered explicit numeric limit ({num})"),
-                true,
-            );
-        }
-    }
-
-    for ident in extract_code_identifiers(original) {
-        if !candidate.contains(&ident) && !accepted_requests_relaxation(accepted_items, &ident) {
-            report.apply_cap(
-                4.0,
-                format!("altered or dropped explicit identifier '{ident}'"),
-                true,
-            );
-        }
-    }
-
-    for ph in extract_brace_placeholders(original) {
-        if !candidate.contains(&ph) && !accepted_requests_relaxation(accepted_items, &ph) {
-            report.apply_cap(4.0, format!("dropped required placeholder {ph}"), true);
-        }
-    }
-
-    // 3. Invented deliverables, misattributed file paths, or weakened --locked verification (ceiling 5.0).
-    let grounded_proj_paths: Vec<String> = project_context
-        .map(|ctx| {
-            let mut in_matched = false;
-            let mut paths = Vec::new();
-            for line in ctx.lines() {
-                if line.starts_with("Matched files & symbols:")
-                    || line.starts_with("Relevant files:")
-                {
-                    in_matched = true;
-                    continue;
-                }
-                if line.starts_with("Relevant file excerpts:") || line.starts_with("Docs:") {
-                    in_matched = false;
-                }
-                if in_matched && line.starts_with("- ") {
-                    for p in extract_relative_file_paths(line) {
-                        if !p.starts_with("target/") {
-                            paths.push(p);
-                        }
-                    }
-                }
-            }
-            paths
-        })
-        .unwrap_or_default();
-    for path in extract_relative_file_paths(candidate) {
-        let in_project_list = !path.starts_with("target/") && grounded_proj_paths.contains(&path);
-        if !allowed_paths_l.contains(&path) && !in_project_list {
-            report.apply_cap(
-                5.0,
-                format!("introduced unmentioned file path '{path}'"),
-                true,
-            );
-            break;
-        }
-    }
-
-    if let Some(deliv) = find_unrequested_numeric_deliverable(&cand_l, &allowed_l) {
-        report.apply_cap(
-            5.0,
-            format!("invented unrequested deliverable '{deliv}'"),
-            true,
-        );
-    }
-
-    if orig_l.contains("--locked")
-        && !cand_l.contains("--locked")
-        && !accepted_requests_relaxation(accepted_items, "locked")
-        && (cand_l.contains("cargo test")
-            || cand_l.contains("cargo clippy")
-            || cand_l.contains("cargo build"))
-    {
-        report.apply_cap(
-            5.0,
-            "weakened verification command by dropping --locked",
-            true,
-        );
-    }
-
-    // 4. Contradictory instructions (ceiling 6.0).
-    let cand_says_readonly = cand_l.contains("read-only") || cand_l.contains("do not edit");
-    let cand_says_ship_code = cand_l.contains("implement and commit")
-        || cand_l.contains("modify production source");
-    if cand_says_readonly && cand_says_ship_code {
-        report.apply_cap(6.0, "contains contradictory read-only and edit instructions", true);
-    }
-
-    report
 }
 
 fn infer_gap_tier(gap: &str, score: f64) -> GapTier {
@@ -1928,7 +1416,9 @@ impl Workspace {
                         });
                         return None;
                     }
-                    let bloated_ready_prompt = previous.is_some_and(Assessment::is_ready_as_written)
+                    // A longer version of a ready prompt has to earn its length with a higher score.
+                    let bloated_ready_prompt = previous
+                        .is_some_and(|prev| prev.is_ready_as_written() && score.score <= prev.score + 1e-6)
                         && op.applied_items.is_empty()
                         && kind_label != "rebuild"
                         && text.chars().count()
@@ -2102,7 +1592,19 @@ impl Workspace {
                         let target = op.target;
                         let original_block =
                             cleanup::wrap_untrusted_xml("original_draft", &revision.text);
-                        let candidate_block = wrap_draft(&text);
+                        let mut candidate_block = wrap_draft(&text);
+                        let doubts = diff_intent_signals(
+                            &revision.text,
+                            &text,
+                            &op.applied_items,
+                            op.checking_project_context.as_deref(),
+                        )
+                        .doubts;
+                        if !doubts.is_empty() {
+                            let rules = doubts.iter().map(|rule| format!("- {rule}")).collect::<Vec<_>>().join("\n");
+                            candidate_block.push('\n');
+                            candidate_block.push_str(&cleanup::wrap_untrusted_xml("rules_to_verify", &rules));
+                        }
                         let mut user_prompt = if original_block
                             .len()
                             .saturating_add(1)
@@ -2156,13 +1658,16 @@ impl Workspace {
                                 attached_tb = true;
                             }
                         }
-                        let system = cleanup::assess_system_with_contexts(
+                        let mut system = cleanup::assess_system_with_contexts(
                             target,
                             &op.vocab,
                             op.app_context.as_deref(),
                             attached_proj,
                             attached_tb,
                         );
+                        if !doubts.is_empty() {
+                            system.push_str(cleanup::RULES_TO_VERIFY_ASSESS);
+                        }
                         op.proposal = Some(text.clone());
                         self.local = Some(op);
                         return Some(LocalRequest {
@@ -4984,5 +4489,98 @@ mod tests {
         assert_eq!(reloaded.call("restore_draft", &[json!(archived_id)]), Some(json!(true)));
         assert_eq!(reloaded.snapshot()["evaluated_rev"], json!(1));
         clean_profile(&path);
+    }
+
+    const MIXED_BAN_PROMPT: &str = "Clean up the media box at 10.0.0.5 over ADB.\n\n1. Read-Only Audit First:\n   - Do NOT disable or modify anything yet.\n   - Generate an `undo.ps1` script that re-enables every package we touch.\n\n2. Guardrails (NEVER TOUCH):\n   - NEVER disable `com.example.tv.launcher` or `com.example.tv.settings`.\n   - NEVER disable `spatialsense` (presence sensing), because disabling it breaks the menu.\n\n3. Ask for Approval:\n   - Group packages into: a) Keep, b) Optional, c) Safe to Disable.\n   - WAIT for my explicit confirmation before running any changes.\n\n4. Execute Safely:\n   - Use ONLY `pm disable-user --user 0 <package>` in batches of 10 packages.";
+
+    #[test]
+    fn faithful_refine_of_a_mixed_ban_prompt_is_applied_not_capped_at_four() {
+        let path = profile("plf-mixed-ban-refine");
+        let mut w = Workspace::load(&path);
+        let ctx0 = w.context();
+        assert!(w.save_edit(&[json!(MIXED_BAN_PROMPT), json!(ctx0), json!(1)]));
+        let fb = w
+            .begin_local("feedback", &[json!(ctx0), json!(MIXED_BAN_PROMPT)], "Checker", PromptTarget::Auto)
+            .unwrap();
+        let before = r#"{"score":8.5,"criteria":{"clarity":4.5,"context":4.5,"task":4.5,"constraints":5.0,"success_criteria":4.0,"format":4.5},"gaps":[{"issue":"Say what to do if adb is missing","tier":"meaningful"}]}"#;
+        assert!(w.finish_local(fb.id, Ok(before.into()), "Checker").is_none());
+
+        let refined = MIXED_BAN_PROMPT.replace(
+            "over ADB.",
+            "over ADB. If `adb` is missing, stop and ask me how to install it.",
+        );
+        let step1 = w
+            .begin_local(
+                "draft_pass",
+                &[json!(ctx0), json!(MIXED_BAN_PROMPT), json!(true), json!(["Say what to do if adb is missing"]), json!("")],
+                "Writer",
+                PromptTarget::Auto,
+            )
+            .unwrap();
+        let step2 = w.finish_local(step1.id, Ok(refined.clone()), "Writer").unwrap();
+        let after = r#"{"score":9.5,"criteria":{"clarity":5.0,"context":4.5,"task":5.0,"constraints":5.0,"success_criteria":4.5,"format":4.5},"gaps":[]}"#;
+        w.finish_local(step2.id, Ok(after.into()), "Checker");
+
+        let snap = w.snapshot();
+        assert_eq!(snap["text"], json!(refined), "{}", snap["draft_pass"]);
+        assert_eq!(snap["draft_pass"]["kind"], json!("applied"));
+        assert!(snap["draft_pass"]["message"].as_str().unwrap().contains("8.5 → 9.5/10"));
+        clean_profile(&path);
+    }
+
+    #[test]
+    fn a_rule_that_may_be_lost_is_put_to_the_checking_model() {
+        let original = "Tidy the repository. Do not push until I approve.";
+        let rewrite = "Tidy the repository. Confirm that all tests pass, then push to main.";
+        for (rule_lost, expected) in [(true, original), (false, rewrite)] {
+            let path = profile("plf-rules-to-verify");
+            let mut w = Workspace::load(&path);
+            let ctx0 = w.context();
+            assert!(w.save_edit(&[json!(original), json!(ctx0), json!(1)]));
+            let step1 = w
+                .begin_local("draft_pass", &[json!(ctx0), json!(original), json!(false)], "Writer", PromptTarget::Auto)
+                .unwrap();
+            let step2 = w.finish_local(step1.id, Ok(rewrite.into()), "Writer").unwrap();
+            assert!(
+                step2.user_prompt.contains("<rules_to_verify>\n- Do not push until I approve\n</rules_to_verify>"),
+                "{}",
+                step2.user_prompt
+            );
+            assert!(step2.system.ends_with(cleanup::RULES_TO_VERIFY_ASSESS));
+            let score = json!({
+                "score": 9.0,
+                "criteria": {"clarity": 4.5, "context": 4.5, "task": 4.5, "constraints": 4.5, "success_criteria": 4.5, "format": 4.5},
+                "gaps": [],
+                "violations": {"intent_changed": rule_lost}
+            });
+            w.finish_local(step2.id, Ok(score.to_string()), "Checker");
+            assert_eq!(w.snapshot()["text"], json!(expected), "{}", w.snapshot()["draft_pass"]);
+            clean_profile(&path);
+        }
+    }
+
+    #[test]
+    fn a_longer_version_of_a_ready_prompt_is_kept_only_when_it_scores_higher() {
+        let original = "Summarize the attached report for a busy manager in plain English.";
+        let longer = "Summarize the attached report for a busy manager in plain English. Lead with the decision they need to make, then the three facts that support it. If a figure is unclear, say so.";
+        let score = |points: f64, clarity: f64| {
+            json!({"score": points, "criteria": {"clarity": clarity, "context": 4.0, "task": 4.5, "constraints": 4.0, "success_criteria": 4.0, "format": 4.5}, "gaps": []}).to_string()
+        };
+        // The equal score comes with better marks for clarity, so only the length rule can hold it back.
+        for (new_score, clarity, expected) in [(9.5, 5.0, longer), (8.5, 4.5, original)] {
+            let path = profile("plf-longer-ready");
+            let mut w = Workspace::load(&path);
+            let ctx0 = w.context();
+            assert!(w.save_edit(&[json!(original), json!(ctx0), json!(1)]));
+            let fb = w.begin_local("feedback", &[json!(ctx0), json!(original)], "Checker", PromptTarget::Auto).unwrap();
+            w.finish_local(fb.id, Ok(score(8.5, 4.0)), "Checker");
+            let step1 = w
+                .begin_local("draft_pass", &[json!(ctx0), json!(original), json!(true)], "Writer", PromptTarget::Auto)
+                .unwrap();
+            let step2 = w.finish_local(step1.id, Ok(longer.into()), "Writer").unwrap();
+            w.finish_local(step2.id, Ok(score(new_score, clarity)), "Checker");
+            assert_eq!(w.snapshot()["text"], json!(expected), "{}", w.snapshot()["draft_pass"]);
+            clean_profile(&path);
+        }
     }
 }
