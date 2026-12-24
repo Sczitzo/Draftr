@@ -5115,6 +5115,7 @@ impl DraftrApp {
             }
             if self.page == Page::Insights {
                 self.insights_ui.vocab_session_reviewed = 0;
+                self.insights_ui.sharing = None;
             }
             self.scratchpad_transform = None;
             self.settings_ui.voice_modal = 0;
@@ -11889,6 +11890,7 @@ impl DraftrApp {
                 || self.meeting_ui.ask_drawer_open
                 || self.meeting_ui.compact_detail_open
                 || !self.meeting_ui.filter.is_empty());
+        let share_esc = self.page == Page::Insights && !popup_open && self.insights_ui.sharing.is_some();
         let narrative_esc_active = full_ws
             && self.page == Page::Insights
             && self.insights_ui.tab == InsightsTab::VoiceProfile
@@ -11930,6 +11932,7 @@ impl DraftrApp {
             || self.core.tts_speaking()
             || confirm_clear_open
             || narrative_esc_active
+            || share_esc
             || has_lab_overlay
             || (full_ws
                 && self.page == Page::Lab
@@ -12302,6 +12305,8 @@ impl DraftrApp {
                 self.sync_lab_ui();
             } else if confirm_clear_open {
                 self.history_ui.confirm_clear = false;
+            } else if share_esc {
+                self.insights_ui.sharing = None;
             } else if narrative_esc_active {
                 self.cancel_narrative_job();
             } else if voice_modal_open && !popup_open {

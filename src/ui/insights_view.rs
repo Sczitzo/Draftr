@@ -25,6 +25,8 @@ use eframe::egui::{
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
+mod page;
+
 const COMPACT_BREAKPOINT: f32 = 560.0;
 const WIDE_KPI_BREAKPOINT: f32 = 670.0;
 const TWO_COL_KPI_BREAKPOINT: f32 = 400.0;
@@ -45,6 +47,11 @@ pub struct HeatmapLayout {
 /// Compute responsive, non-overflowing pixel geometry for the 7×N activity heatmap
 /// inside `avail_w` logical pixels.
 pub fn compute_heatmap_layout(avail_w: f32, cols: usize, rows: usize) -> HeatmapLayout {
+    heatmap_layout_up_to(avail_w, cols, rows, 15.0)
+}
+
+/// `most` is how large a day may get.
+fn heatmap_layout_up_to(avail_w: f32, cols: usize, rows: usize, most: f32) -> HeatmapLayout {
     let cols = cols.max(1);
     let rows = rows.max(1);
     let safe_w = avail_w.max(140.0);
@@ -53,7 +60,7 @@ pub fn compute_heatmap_layout(avail_w: f32, cols: usize, rows: usize) -> Heatmap
     let gap = if safe_w < 320.0 { 2.0 } else { 3.0 };
     let grid_budget = (safe_w - label_w - 4.0).max(cols as f32 * 4.0);
     let raw_cell = (grid_budget - gap * cols.saturating_sub(1) as f32) / cols as f32;
-    let cell_size = raw_cell.floor().clamp(4.0, 15.0);
+    let cell_size = raw_cell.floor().clamp(4.0, most);
     let grid_w = cols as f32 * cell_size + cols.saturating_sub(1) as f32 * gap;
     let grid_h = rows as f32 * cell_size + rows.saturating_sub(1) as f32 * gap;
     HeatmapLayout {
@@ -77,8 +84,12 @@ pub fn render_insights(
     history_ui: &mut HistoryUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    if view.settings.new_pages() && insights_ui.tab == InsightsTab::History {
-        return crate::ui::meetings_history::render_history(ui, p, view, history_ui, actions);
+    if view.settings.new_pages() {
+        if insights_ui.tab == InsightsTab::History {
+            insights_ui.sharing = None;
+            return crate::ui::meetings_history::render_history(ui, p, view, history_ui, actions);
+        }
+        return page::render(ui, p, view, insights_ui, actions);
     }
     let avail_w = ui.available_width();
     let compact = avail_w < COMPACT_BREAKPOINT;
@@ -1877,6 +1888,36 @@ fn paint_checkmark(painter: &egui::Painter, center: Pos2, r: f32, color: Color32
     painter.line_segment([p1, p2], st);
 }
 
+fn apps_used(rep: &InsightsSnapshot) -> u32 {
+    if rep.all_total_apps_used > 0 || rep.active_filter.is_some() {
+        rep.all_total_apps_used
+    } else {
+        rep.total_apps_used
+    }
+}
+
+/// All 7 kinds of apps with their words, dictations and share, the most words first.
+fn usage_rows(rep: &InsightsSnapshot) -> Vec<(AppCategory, u64, u64, f32)> {
+    let source_cats = if !rep.all_app_categories.is_empty() {
+        &rep.all_app_categories
+    } else {
+        &rep.app_categories
+    };
+    let mut by_cat: HashMap<AppCategory, (u64, u64, f32)> = HashMap::new();
+    for c in source_cats {
+        by_cat.insert(c.category, (c.words, c.dictations, c.share_pct));
+    }
+    let mut rows: Vec<(AppCategory, u64, u64, f32)> = AppCategory::ALL
+        .iter()
+        .map(|&cat| {
+            let (w, d, pct) = by_cat.get(&cat).copied().unwrap_or((0, 0, 0.0));
+            (cat, w, d, pct)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows
+}
+
 fn render_desktop_usage_card(
     ui: &mut Ui,
     p: &Palette,
@@ -1884,11 +1925,7 @@ fn render_desktop_usage_card(
     insights_ui: &mut InsightsUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let apps_count = if rep.all_total_apps_used > 0 || rep.active_filter.is_some() {
-        rep.all_total_apps_used
-    } else {
-        rep.total_apps_used
-    };
+    let apps_count = apps_used(rep);
     widgets::elevated_card(ui, p, false, Margin::symmetric(14, 12), |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Desktop usage").size(14.5).strong().color(p.fg));
@@ -1903,25 +1940,7 @@ fn render_desktop_usage_card(
         });
         ui.add_space(8.0);
 
-        let source_cats = if !rep.all_app_categories.is_empty() {
-            &rep.all_app_categories
-        } else {
-            &rep.app_categories
-        };
-
-        // Build full 7-category list ordered by word volume descending, keeping all 7 labels visible.
-        let mut by_cat: HashMap<AppCategory, (u64, u64, f32)> = HashMap::new();
-        for c in source_cats {
-            by_cat.insert(c.category, (c.words, c.dictations, c.share_pct));
-        }
-        let mut rows: Vec<(AppCategory, u64, u64, f32)> = AppCategory::ALL
-            .iter()
-            .map(|&cat| {
-                let (w, d, pct) = by_cat.get(&cat).copied().unwrap_or((0, 0, 0.0));
-                (cat, w, d, pct)
-            })
-            .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let rows = usage_rows(rep);
 
         let max_pct = rows
             .iter()
@@ -2003,6 +2022,229 @@ fn render_desktop_usage_card(
     });
 }
 
+/// The last 16 weeks, one square a day. `most` is how large a square may get.
+fn heatmap_grid(
+    ui: &mut Ui,
+    p: &Palette,
+    rep: &InsightsSnapshot,
+    insights_ui: &mut InsightsUiState,
+    actions: &mut Vec<UiAction>,
+    most: f32,
+) {
+    let cells = &rep.heatmap_16w;
+    let first_weekday = cells
+        .first()
+        .and_then(|c| weekday_from_ymd(&c.date))
+        .unwrap_or(0) as usize;
+    let total_slots = if cells.is_empty() {
+        16 * 7
+    } else {
+        first_weekday + cells.len()
+    };
+    let cols = total_slots.div_ceil(7).max(16);
+    let layout = heatmap_layout_up_to(ui.available_width(), cols, 7, most);
+
+    let (grid_rect, _) =
+        ui.allocate_exact_size(vec2(layout.total_w, layout.total_h), Sense::hover());
+
+    // Weekday labels on the left (Sun, Tue, Thu, Sat to keep crisp vertical rhythm)
+    let day_labels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    for (row, lbl) in day_labels.iter().enumerate() {
+        if row % 2 == 0 {
+            let cy = grid_rect.top()
+                + layout.top_header_h
+                + row as f32 * (layout.cell_size + layout.gap)
+                + layout.cell_size * 0.5;
+            ui.painter().text(
+                pos2(grid_rect.left(), cy),
+                Align2::LEFT_CENTER,
+                *lbl,
+                FontId::proportional(10.5),
+                p.faint,
+            );
+        }
+    }
+
+    // Month labels along the top
+    let mut last_month: Option<u32> = None;
+    let mut last_label_x = f32::NEG_INFINITY;
+    for col in 0..layout.cols {
+        let col_start_slot = col * 7;
+        let sample_cell = (0..7).find_map(|r| {
+            let slot = col_start_slot + r;
+            slot.checked_sub(first_weekday).and_then(|i| cells.get(i))
+        });
+        if let Some(cell) = sample_cell {
+            if let Some((_, m, _)) = parse_ymd(&cell.date) {
+                if last_month != Some(m) {
+                    let x = grid_rect.left()
+                        + layout.label_w
+                        + col as f32 * (layout.cell_size + layout.gap);
+                    if x >= last_label_x + 26.0 {
+                        if let Some(mon) = month_short(m) {
+                            ui.painter().text(
+                                pos2(x, grid_rect.top() + 6.0),
+                                Align2::LEFT_CENTER,
+                                mon,
+                                FontId::proportional(10.5),
+                                p.faint,
+                            );
+                            last_label_x = x;
+                        }
+                    }
+                    last_month = Some(m);
+                }
+            }
+        }
+    }
+
+    // Paint interactive 7xN rounded heatmap cells
+    let cell_radius = (layout.cell_size * 0.25).round().clamp(2.0, 4.0) as u8;
+    let mut clicked_date: Option<String> = None;
+    for (i, cell) in cells.iter().enumerate() {
+        let slot = first_weekday + i;
+        let col = slot / 7;
+        let row = slot % 7;
+        if col >= layout.cols || row >= layout.rows {
+            continue;
+        }
+        let x = grid_rect.left()
+            + layout.label_w
+            + col as f32 * (layout.cell_size + layout.gap);
+        let y = grid_rect.top()
+            + layout.top_header_h
+            + row as f32 * (layout.cell_size + layout.gap);
+        let cell_rect =
+            Rect::from_min_size(pos2(x, y), vec2(layout.cell_size, layout.cell_size));
+        let cid = ui.make_persistent_id(("heatmap_cell", i));
+        let resp = ui.interact(cell_rect, cid, Sense::click());
+        let is_selected = insights_ui.selected_day.as_deref() == Some(cell.date.as_str());
+        let is_today = i + 1 == cells.len();
+        let fill = p.heatmap_color(cell.level);
+        if is_today {
+            if cell.level > 0 && layout.cell_size >= 10.0 {
+                let inner_r = cell_radius.saturating_sub(1).max(1);
+                ui.painter().rect_filled(
+                    cell_rect.shrink(2.5),
+                    CornerRadius::same(inner_r),
+                    fill,
+                );
+            } else {
+                ui.painter()
+                    .rect_filled(cell_rect, CornerRadius::same(cell_radius), fill);
+            }
+            ui.painter().rect_stroke(
+                cell_rect,
+                CornerRadius::same(cell_radius),
+                Stroke::new(1.5_f32, p.heatmap_today_ring()),
+                StrokeKind::Inside,
+            );
+            if is_selected || resp.hovered() {
+                ui.painter().rect_stroke(
+                    cell_rect.expand(0.5),
+                    CornerRadius::same(cell_radius),
+                    Stroke::new(1.25_f32, p.accent),
+                    StrokeKind::Outside,
+                );
+            }
+        } else {
+            ui.painter()
+                .rect_filled(cell_rect, CornerRadius::same(cell_radius), fill);
+            if is_selected || resp.hovered() {
+                ui.painter().rect_stroke(
+                    cell_rect,
+                    CornerRadius::same(cell_radius),
+                    Stroke::new(1.5_f32, if is_selected { p.fg } else { p.accent }),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+        let tip = format_heatmap_tooltip(cell, is_today);
+        if most > 15.0 {
+            // The new page: the keyboard and a screen reader can pick a day too.
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, is_selected, &tip));
+            if resp.has_focus() {
+                ui.painter().rect_stroke(cell_rect.expand(1.0), CornerRadius::same(cell_radius), Stroke::new(2.0_f32, p.fg), StrokeKind::Outside);
+            }
+        }
+        let resp = resp
+            .on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            clicked_date = Some(cell.date.clone());
+        }
+    }
+
+    // Subtle hollow placeholders for remaining upcoming days of the current week
+    // so all 7 rows stay aligned across both left and right edges.
+    if !cells.is_empty() {
+        if let Some((y, m, d)) = cells.last().and_then(|c| parse_ymd(&c.date)) {
+            let today_days = crate::insights::days_from_civil(y, m, d);
+            let total_grid_slots = layout.cols * layout.rows;
+            let end_slot = first_weekday + cells.len();
+            for (offset, slot) in (end_slot..total_grid_slots).enumerate() {
+                let col = slot / 7;
+                let row = slot % 7;
+                let x = grid_rect.left()
+                    + layout.label_w
+                    + col as f32 * (layout.cell_size + layout.gap);
+                let y_pos = grid_rect.top()
+                    + layout.top_header_h
+                    + row as f32 * (layout.cell_size + layout.gap);
+                let cell_rect =
+                    Rect::from_min_size(pos2(x, y_pos), vec2(layout.cell_size, layout.cell_size));
+                ui.painter().rect_stroke(
+                    cell_rect,
+                    CornerRadius::same(cell_radius),
+                    Stroke::new(1.0_f32, p.heatmap_future_stroke()),
+                    StrokeKind::Inside,
+                );
+                let future_date =
+                    crate::insights::format_civil_date(today_days + offset as i64 + 1);
+                let fid = ui.make_persistent_id(("heatmap_future_cell", slot));
+                ui.interact(cell_rect, fid, Sense::hover())
+                    .on_hover_text(format!("{future_date} - Upcoming"));
+            }
+        }
+    }
+
+    // Empty-cell placeholders if heatmap_16w wasn't populated yet
+    if cells.is_empty() {
+        for col in 0..layout.cols {
+            for row in 0..layout.rows {
+                let x = grid_rect.left()
+                    + layout.label_w
+                    + col as f32 * (layout.cell_size + layout.gap);
+                let y = grid_rect.top()
+                    + layout.top_header_h
+                    + row as f32 * (layout.cell_size + layout.gap);
+                let r = Rect::from_min_size(pos2(x, y), vec2(layout.cell_size, layout.cell_size));
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(cell_radius), p.heatmap_color(0));
+            }
+        }
+    }
+
+    if let Some(date) = clicked_date {
+        if insights_ui.selected_day.as_deref() == Some(date.as_str()) {
+            insights_ui.selected_day = None;
+        } else {
+            insights_ui.selected_day = Some(date.clone());
+        }
+        if cells
+            .iter()
+            .any(|c| c.date == date && (c.words > 0 || c.dictations > 0))
+        {
+            actions.push(UiAction::InsightsDrillHistory {
+                day: Some(date),
+                category: insights_ui.category_filter,
+                fixes_only: false,
+                query: None,
+            });
+        }
+    }
+}
+
 fn render_streak_heatmap_card(
     ui: &mut Ui,
     p: &Palette,
@@ -2054,211 +2296,8 @@ fn render_streak_heatmap_card(
 
         ui.add_space(10.0);
 
+        heatmap_grid(ui, p, rep, insights_ui, actions, 15.0);
         let cells = &rep.heatmap_16w;
-        let first_weekday = cells
-            .first()
-            .and_then(|c| weekday_from_ymd(&c.date))
-            .unwrap_or(0) as usize;
-        let total_slots = if cells.is_empty() {
-            16 * 7
-        } else {
-            first_weekday + cells.len()
-        };
-        let cols = total_slots.div_ceil(7).max(16);
-        let layout = compute_heatmap_layout(ui.available_width(), cols, 7);
-
-        let (grid_rect, _) =
-            ui.allocate_exact_size(vec2(layout.total_w, layout.total_h), Sense::hover());
-
-        // Weekday labels on the left (Sun, Tue, Thu, Sat to keep crisp vertical rhythm)
-        let day_labels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        for (row, lbl) in day_labels.iter().enumerate() {
-            if row % 2 == 0 {
-                let cy = grid_rect.top()
-                    + layout.top_header_h
-                    + row as f32 * (layout.cell_size + layout.gap)
-                    + layout.cell_size * 0.5;
-                ui.painter().text(
-                    pos2(grid_rect.left(), cy),
-                    Align2::LEFT_CENTER,
-                    *lbl,
-                    FontId::proportional(10.5),
-                    p.faint,
-                );
-            }
-        }
-
-        // Month labels along the top
-        let mut last_month: Option<u32> = None;
-        let mut last_label_x = f32::NEG_INFINITY;
-        for col in 0..layout.cols {
-            let col_start_slot = col * 7;
-            let sample_cell = (0..7).find_map(|r| {
-                let slot = col_start_slot + r;
-                slot.checked_sub(first_weekday).and_then(|i| cells.get(i))
-            });
-            if let Some(cell) = sample_cell {
-                if let Some((_, m, _)) = parse_ymd(&cell.date) {
-                    if last_month != Some(m) {
-                        let x = grid_rect.left()
-                            + layout.label_w
-                            + col as f32 * (layout.cell_size + layout.gap);
-                        if x >= last_label_x + 26.0 {
-                            if let Some(mon) = month_short(m) {
-                                ui.painter().text(
-                                    pos2(x, grid_rect.top() + 6.0),
-                                    Align2::LEFT_CENTER,
-                                    mon,
-                                    FontId::proportional(10.5),
-                                    p.faint,
-                                );
-                                last_label_x = x;
-                            }
-                        }
-                        last_month = Some(m);
-                    }
-                }
-            }
-        }
-
-        // Paint interactive 7xN rounded heatmap cells
-        let cell_radius = (layout.cell_size * 0.25).round().clamp(2.0, 4.0) as u8;
-        let mut clicked_date: Option<String> = None;
-        for (i, cell) in cells.iter().enumerate() {
-            let slot = first_weekday + i;
-            let col = slot / 7;
-            let row = slot % 7;
-            if col >= layout.cols || row >= layout.rows {
-                continue;
-            }
-            let x = grid_rect.left()
-                + layout.label_w
-                + col as f32 * (layout.cell_size + layout.gap);
-            let y = grid_rect.top()
-                + layout.top_header_h
-                + row as f32 * (layout.cell_size + layout.gap);
-            let cell_rect =
-                Rect::from_min_size(pos2(x, y), vec2(layout.cell_size, layout.cell_size));
-            let cid = ui.make_persistent_id(("heatmap_cell", i));
-            let resp = ui.interact(cell_rect, cid, Sense::click());
-            let is_selected = insights_ui.selected_day.as_deref() == Some(cell.date.as_str());
-            let is_today = i + 1 == cells.len();
-            let fill = p.heatmap_color(cell.level);
-            if is_today {
-                if cell.level > 0 && layout.cell_size >= 10.0 {
-                    let inner_r = cell_radius.saturating_sub(1).max(1);
-                    ui.painter().rect_filled(
-                        cell_rect.shrink(2.5),
-                        CornerRadius::same(inner_r),
-                        fill,
-                    );
-                } else {
-                    ui.painter()
-                        .rect_filled(cell_rect, CornerRadius::same(cell_radius), fill);
-                }
-                ui.painter().rect_stroke(
-                    cell_rect,
-                    CornerRadius::same(cell_radius),
-                    Stroke::new(1.5_f32, p.heatmap_today_ring()),
-                    StrokeKind::Inside,
-                );
-                if is_selected || resp.hovered() {
-                    ui.painter().rect_stroke(
-                        cell_rect.expand(0.5),
-                        CornerRadius::same(cell_radius),
-                        Stroke::new(1.25_f32, p.accent),
-                        StrokeKind::Outside,
-                    );
-                }
-            } else {
-                ui.painter()
-                    .rect_filled(cell_rect, CornerRadius::same(cell_radius), fill);
-                if is_selected || resp.hovered() {
-                    ui.painter().rect_stroke(
-                        cell_rect,
-                        CornerRadius::same(cell_radius),
-                        Stroke::new(1.5_f32, if is_selected { p.fg } else { p.accent }),
-                        StrokeKind::Outside,
-                    );
-                }
-            }
-            let tip = format_heatmap_tooltip(cell, is_today);
-            let resp = resp
-                .on_hover_text(tip)
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if resp.clicked() {
-                clicked_date = Some(cell.date.clone());
-            }
-        }
-
-        // Subtle hollow placeholders for remaining upcoming days of the current week
-        // so all 7 rows stay aligned across both left and right edges.
-        if !cells.is_empty() {
-            if let Some((y, m, d)) = cells.last().and_then(|c| parse_ymd(&c.date)) {
-                let today_days = crate::insights::days_from_civil(y, m, d);
-                let total_grid_slots = layout.cols * layout.rows;
-                let end_slot = first_weekday + cells.len();
-                for (offset, slot) in (end_slot..total_grid_slots).enumerate() {
-                    let col = slot / 7;
-                    let row = slot % 7;
-                    let x = grid_rect.left()
-                        + layout.label_w
-                        + col as f32 * (layout.cell_size + layout.gap);
-                    let y_pos = grid_rect.top()
-                        + layout.top_header_h
-                        + row as f32 * (layout.cell_size + layout.gap);
-                    let cell_rect =
-                        Rect::from_min_size(pos2(x, y_pos), vec2(layout.cell_size, layout.cell_size));
-                    ui.painter().rect_stroke(
-                        cell_rect,
-                        CornerRadius::same(cell_radius),
-                        Stroke::new(1.0_f32, p.heatmap_future_stroke()),
-                        StrokeKind::Inside,
-                    );
-                    let future_date =
-                        crate::insights::format_civil_date(today_days + offset as i64 + 1);
-                    let fid = ui.make_persistent_id(("heatmap_future_cell", slot));
-                    ui.interact(cell_rect, fid, Sense::hover())
-                        .on_hover_text(format!("{future_date} - Upcoming"));
-                }
-            }
-        }
-
-        // Empty-cell placeholders if heatmap_16w wasn't populated yet
-        if cells.is_empty() {
-            for col in 0..layout.cols {
-                for row in 0..layout.rows {
-                    let x = grid_rect.left()
-                        + layout.label_w
-                        + col as f32 * (layout.cell_size + layout.gap);
-                    let y = grid_rect.top()
-                        + layout.top_header_h
-                        + row as f32 * (layout.cell_size + layout.gap);
-                    let r = Rect::from_min_size(pos2(x, y), vec2(layout.cell_size, layout.cell_size));
-                    ui.painter()
-                        .rect_filled(r, CornerRadius::same(cell_radius), p.heatmap_color(0));
-                }
-            }
-        }
-
-        if let Some(date) = clicked_date {
-            if insights_ui.selected_day.as_deref() == Some(date.as_str()) {
-                insights_ui.selected_day = None;
-            } else {
-                insights_ui.selected_day = Some(date.clone());
-            }
-            if cells
-                .iter()
-                .any(|c| c.date == date && (c.words > 0 || c.dictations > 0))
-            {
-                actions.push(UiAction::InsightsDrillHistory {
-                    day: Some(date),
-                    category: insights_ui.category_filter,
-                    fixes_only: false,
-                    query: None,
-                });
-            }
-        }
 
         ui.add_space(8.0);
         // Legend row (`Less [5 Painter swatches] More`) + selected day summary

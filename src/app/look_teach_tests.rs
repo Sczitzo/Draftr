@@ -359,6 +359,217 @@ fn nothing_overlaps_on_words_and_snippets() {
     close_policy_tests::remove_test_profile(&path);
 }
 
+/// Two weeks of talking in two apps, with fixes, snippets and one call.
+fn talked(label: &str) -> (std::path::PathBuf, DraftrApp) {
+    let (path, mut app) = teach(label);
+    for n in 0..14 {
+        let mut e = heard(n, "Let's move the launch to Friday, sounds good to me. The launch plan is ready.", if n % 3 == 0 { "Slack" } else { "Outlook" });
+        e.fixes.dictionary = u32::from(n % 2 == 0);
+        app.history.push(e);
+    }
+    let call = crate::meeting::MeetingNote { id: 7, ts: format!("{} 09:00:00", day(1)), title: "Weekly".into(), duration_secs: 3900, ..Default::default() };
+    app.meeting_ui.notes = vec![call];
+    app.insights_ui = Default::default();
+    app.insights_ui.range_days = 7;
+    (app.insights_dirty, app.voice_profile_dirty) = (true, true);
+    (path, app)
+}
+
+fn insights(app: &mut DraftrApp, look: Look, window: (LayoutId, bool, f32, f32), tab: InsightsTab) -> Stage {
+    app.insights_ui.tab = tab;
+    (app.insights_dirty, app.voice_profile_dirty) = (true, true);
+    let mut stage = Stage::at(app, look, window, Page::Insights);
+    // One column of everything is long.
+    stage.size.y = 5000.0;
+    stage.run(app, vec![]);
+    stage
+}
+
+/// Dictation Only has no Insights.
+fn full() -> impl Iterator<Item = (LayoutId, bool, f32, f32)> {
+    windows().filter(|w| !w.1)
+}
+
+#[test]
+fn insights_shows_every_number_and_opens_what_is_behind_it() {
+    let (path, mut app) = talked("look-teach-insights");
+    let today = day(0);
+    for look in LOOKS {
+        for window in full() {
+            let at = format!("{look:?} {window:?}");
+            app.insights_ui.show_all_kpis = false;
+            let stage = insights(&mut app, look, window, InsightsTab::Overview);
+            let seen = words(&stage.run(&mut app, vec![]));
+            for part in ["How you talk", "Total words", "Time saved", "Talking speed", "Clean rate", "Last 16 weeks", "Where you talk", "Your calls", "1 call, 1 h 5 min in total", "days in a row now", "In 2 apps"] {
+                assert!(seen.contains(part), "{at}: {part} is not in {seen}");
+            }
+            assert!(!seen.contains("Space used by AI") && !seen.contains("Milestones"), "{at}: the rest waits behind a button");
+            assert!(seen.contains("than the 7 days before"), "{at}: {seen}");
+            for spot in ["insights.overview", "insights.vocabulary"] {
+                assert!(app.tour_registry.rect_of(spot).is_some(), "{at}: {spot}");
+            }
+
+            has(&stage.click(&mut app, "Insights options"), |a| matches!(a, UiAction::OpenFeatureOptions { window: FeatureWindow::Insights, .. }), &at);
+            has(&stage.click(&mut app, "Voice Profile"), |a| matches!(a, UiAction::GoInsightsTab(InsightsTab::VoiceProfile)), &at);
+            has(&stage.click(&mut app, "The last 30 days"), |a| matches!(a, UiAction::InsightsSetWindowDays(30)), &at);
+            has(&stage.click(&mut app, "All time"), |a| matches!(a, UiAction::InsightsSetWindowDays(0)), &at);
+            stage.click(&mut app, "Kind of writing: All kinds");
+            has(&stage.click(&mut app, "Documents"), |a| matches!(a, UiAction::InsightsSetCategoryFilter(Some(crate::insights::AppCategory::Documents))), &at);
+            has(&stage.click(&mut app, "Email: "), |a| matches!(a, UiAction::InsightsSetCategoryFilter(Some(crate::insights::AppCategory::Email))), &at);
+            has(&stage.click(&mut app, "See what I fixed"), |a| matches!(a, UiAction::InsightsDrillHistory { day: None, fixes_only: true, .. }), &at);
+            has(&stage.click(&mut app, "Open Meet"), |a| matches!(a, UiAction::GoPage(Page::Meetings)), &at);
+            has(&stage.click(&mut app, &format!("{today} (Today)")), |a| matches!(a, UiAction::InsightsDrillHistory { day: Some(d), fixes_only: false, .. } if *d == today), &at);
+            app.insights_ui.selected_day = None;
+
+            // The number on the button is the number of questions on Words.
+            let waiting = crate::ui::personalize::to_check(&app.insights_report, &app.dictionary).len();
+            assert!(waiting > 1, "{at}");
+            has(&stage.click(&mut app, &format!("{waiting} words to check")), |a| matches!(a, UiAction::GoDictionaryTab(DictionaryTab::Dictionary)), &at);
+
+            // The last bar of a chart is today.
+            for (name, fixes) in [("Total words chart", false), ("Clean rate chart", true)] {
+                let seen = stage.run(&mut app, vec![]);
+                let r = seen.named.iter().find(|(n, _)| n.starts_with(name)).unwrap_or_else(|| panic!("{at}: no {name}")).1;
+                has(&stage.press(&mut app, r.right_center() - vec2(6.0, 0.0)), |a| matches!(a, UiAction::InsightsDrillHistory { day: Some(d), fixes_only, .. } if *d == today && *fixes_only == fixes), &at);
+            }
+
+            stage.click(&mut app, "Show all charts");
+            let seen = words(&stage.run(&mut app, vec![]));
+            for part in ["Snippets used", "2 snippets are on", "Wait after you stop", "Active days", "Space used by AI", "Milestones", "Busiest hours", "Show 4 charts"] {
+                assert!(seen.contains(part), "{at}: {part} is not in {seen}");
+            }
+            has(&stage.click(&mut app, "Open Snippets"), |a| matches!(a, UiAction::GoDictionaryTab(DictionaryTab::Snippets)), &at);
+            has(&stage.click(&mut app, "Open Speech and AI"), |a| matches!(a, UiAction::GoSettingsSection(SettingsSection::VoiceAi)), &at);
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn numbers_for_one_kind_or_all_time_never_say_too_much() {
+    let (path, mut app) = talked("look-teach-scope");
+    app.insights_ui.range_days = 0;
+    let stage = insights(&mut app, Look::Line, WINDOWS[0], InsightsTab::Overview);
+    let seen = words(&stage.run(&mut app, vec![]));
+    assert!(!seen.contains("days before"), "nothing comes before all time: {seen}");
+    app.insights_ui.category_filter = Some(crate::insights::AppCategory::Email);
+    let stage = insights(&mut app, Look::Line, WINDOWS[0], InsightsTab::Overview);
+    let seen = words(&stage.run(&mut app, vec![]));
+    assert!(seen.contains("New words to check") && !seen.contains(" 1 word to check") && !seen.contains("2 words to check"), "that count is for one kind only: {seen}");
+    // Picking the same kind again shows all of them.
+    has(&stage.click(&mut app, "Email: "), |a| matches!(a, UiAction::InsightsSetCategoryFilter(None)), "email");
+
+    app.history.clear();
+    app.meeting_ui.notes = Default::default();
+    app.insights_ui.category_filter = None;
+    for (tab, says) in [(InsightsTab::Overview, "Nothing to show yet"), (InsightsTab::VoiceProfile, "Nothing yet")] {
+        let stage = insights(&mut app, Look::Line, WINDOWS[0], tab);
+        assert!(words(&stage.run(&mut app, vec![])).contains(says), "{tab:?}");
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn the_picture_is_shown_before_it_is_saved() {
+    let (path, mut app) = talked("look-teach-share");
+    for look in LOOKS {
+        for window in full() {
+            let at = format!("{look:?} {window:?}");
+            let stage = insights(&mut app, look, window, InsightsTab::Overview);
+            assert!(!has_any(&stage.click(&mut app, "Share as picture")), "{at}: looking saves nothing");
+            let seen = stage.run(&mut app, vec![]);
+            assert!(words(&seen).contains("It never includes your messages."), "{at}");
+            seen.assert_tidy(&at);
+            has(&stage.click(&mut app, "Save picture"), |a| matches!(a, UiAction::InsightsExportCardPng), &at);
+            app.insights_ui.export_status = Some("Saved to your Draftr folder".into());
+            stage.click(&mut app, "Dismiss");
+            assert!(app.insights_ui.export_status.is_none(), "{at}");
+            shortcut(&stage, &mut app, Key::Escape);
+            assert!(words(&stage.run(&mut app, vec![])).contains("Last 16 weeks"), "{at}: Esc goes back");
+            stage.click(&mut app, "Share as picture");
+            stage.click(&mut app, "Back to Insights");
+            assert!(app.insights_ui.sharing.is_none(), "{at}");
+            // Another page does not leave it open.
+            stage.click(&mut app, "Share as picture");
+            app.switch_page(Page::Dictate);
+            assert!(app.insights_ui.sharing.is_none(), "{at}");
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+fn has_any(does: &[UiAction]) -> bool {
+    does.iter().any(|a| matches!(a, UiAction::InsightsExportCardPng))
+}
+
+#[test]
+fn voice_profile_says_what_it_knows_and_can_write_a_summary() {
+    let (path, mut app) = talked("look-teach-voice");
+    for look in LOOKS {
+        for window in full() {
+            let at = format!("{look:?} {window:?}");
+            app.voice_profile_cache = Default::default();
+            app.insights_ui.generating_narrative = false;
+            app.insights_ui.narrative_error = None;
+            let stage = insights(&mut app, look, window, InsightsTab::VoiceProfile);
+            let seen = words(&stage.run(&mut app, vec![]));
+            let kind = app.voice_profile.archetype.label();
+            for part in ["Your voice", kind, "Busiest time and place", "Mostly in Outlook", "Most used word", "launch", "Catchphrase", "Most corrected word", "Your week", "Monday", "Sunday", "The AI on this PC can describe how you talk."] {
+                assert!(seen.contains(part), "{at}: {part} is not in {seen}");
+            }
+            let who = &app.voice_profile;
+            for why in who.evidence.iter().filter(|why| !why.contains(&who.peak_label)) {
+                assert!(seen.contains(why.split(' ').next().unwrap()), "{at}: {why}");
+            }
+            assert_eq!(seen.matches(&who.peak_label).count(), 1, "{at}: said once");
+            assert!(app.tour_registry.rect_of("insights.voice").is_some(), "{at}");
+            has(&stage.click(&mut app, "See uses"), |a| matches!(a, UiAction::InsightsDrillHistory { day: None, query: Some(q), .. } if q == "launch"), &at);
+            has(&stage.click(&mut app, "Open Words"), |a| matches!(a, UiAction::GoDictionaryTab(DictionaryTab::Dictionary)), &at);
+            has(&stage.click(&mut app, "Write my summary"), |a| matches!(a, UiAction::VoiceProfileGenerateNarrative), &at);
+            app.insights_ui.generating_narrative = true;
+            has(&stage.click(&mut app, "Cancel"), |a| matches!(a, UiAction::VoiceProfileCancelNarrative), &at);
+            app.insights_ui.generating_narrative = false;
+            app.insights_ui.narrative_error = Some("The writing model is not installed.".into());
+            app.voice_profile_cache = crate::voice_profile::VoiceProfileCache {
+                narrative: "You keep it short.".into(),
+                model_used: "Gemma".into(),
+                generated_unix: 1,
+                archetype_id: app.voice_profile.archetype.id().into(),
+                ..Default::default()
+            };
+            let seen = words(&stage.run(&mut app, vec![]));
+            for part in ["You keep it short.", "Written on this PC with Gemma.", "You talked more since then.", "The writing model is not installed."] {
+                assert!(seen.contains(part), "{at}: {part} is not in {seen}");
+            }
+            has(&stage.click(&mut app, "Write it again"), |a| matches!(a, UiAction::VoiceProfileGenerateNarrative), &at);
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn nothing_overlaps_on_insights() {
+    let (path, mut app) = talked("look-teach-insights-tidy");
+    let mut wrong = Vec::new();
+    for look in LOOKS {
+        for window in full() {
+            for (days, all, tab) in [(7, true, InsightsTab::Overview), (0, false, InsightsTab::Overview), (7, false, InsightsTab::VoiceProfile)] {
+                (app.insights_ui.range_days, app.insights_ui.show_all_kpis) = (days, all);
+                app.insights_ui.export_status = Some("Saved to your Draftr folder".into());
+                let stage = insights(&mut app, look, window, tab);
+                wrong.extend(stage.run(&mut app, vec![]).untidy(&format!("{look:?} {window:?} {days} {tab:?}")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
 #[test]
 fn original_and_classic_keep_the_old_words_page() {
     let (path, mut app) = teach("look-teach-classic");
@@ -370,6 +581,8 @@ fn original_and_classic_keep_the_old_words_page() {
         assert!(!seen.says("Words I should know"), "{look:?} {pages:?}");
         shortcut(&stage, &mut app, Key::Y);
         assert_eq!(app.dictionary.suggestions.len(), 1, "{look:?} {pages:?}: Y belongs to Insights there");
+        let stage = insights(&mut app, look, WINDOWS[0], InsightsTab::Overview);
+        assert!(!stage.run(&mut app, vec![]).says("How you talk"), "{look:?} {pages:?}");
     }
     drop(app);
     close_policy_tests::remove_test_profile(&path);
@@ -384,4 +597,10 @@ fn the_new_teach_pages_can_do_all_that_the_old_ones_can() {
     let same = ["DictAcceptSuggestion", "DictDismissSuggestion"];
     let missing: Vec<_> = look_meet_tests::actions_in(old).into_iter().filter(|a| !new.contains(a) && !same.contains(a)).collect();
     assert!(missing.is_empty(), "the new Teach pages can't do {missing:?}");
+
+    let old = include_str!("../ui/insights_view.rs");
+    let old = &old[old.find("pub fn render_insights(").unwrap()..old.find("mod tests {").unwrap()];
+    let here = look_meet_tests::actions_in(include_str!("../ui/insights_view/page.rs"));
+    let missing: Vec<_> = look_meet_tests::actions_in(old).into_iter().filter(|a| !here.contains(a) && !new.contains(a)).collect();
+    assert!(missing.is_empty(), "the new Insights page can't do {missing:?}");
 }

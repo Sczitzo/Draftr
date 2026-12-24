@@ -332,6 +332,8 @@ pub struct InsightsUiState {
     pub show_all_kpis: bool,
     pub vocab_undo: Option<VocabTriageUndoRecord>,
     pub vocab_session_reviewed: usize,
+    /// The part of Insights whose picture is being looked at, before it is saved.
+    pub sharing: Option<InsightsTab>,
 }
 
 impl Default for InsightsUiState {
@@ -347,6 +349,7 @@ impl Default for InsightsUiState {
             show_all_kpis: false,
             vocab_undo: None,
             vocab_session_reviewed: 0,
+            sharing: None,
         }
     }
 }

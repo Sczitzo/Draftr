@@ -570,7 +570,7 @@ pub(crate) fn undo_bar(ui: &mut Ui, p: &Palette, said: &str) -> Option<bool> {
     said_bar(ui, p, said, "Undo")
 }
 
-/// One line of news with a thing to do about it. `Some(true)` does it, `Some(false)` hides the bar.
+/// One line of news with a thing to do about it, if there is one. `Some(true)` does it, `Some(false)` hides the bar.
 pub(crate) fn said_bar(ui: &mut Ui, p: &Palette, said: &str, does: &str) -> Option<bool> {
     let mut pick = None;
     egui::Frame::default().fill(p.surface).corner_radius(CornerRadius::same(12)).inner_margin(Margin { left: 16, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
@@ -579,7 +579,7 @@ pub(crate) fn said_bar(ui: &mut Ui, p: &Palette, said: &str, does: &str) -> Opti
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, 4.0);
             ui.label(RichText::new(said).size(14.5).color(p.fg));
-            if button(ui, p, does, Kind::Main, true, "").clicked() {
+            if !does.is_empty() && button(ui, p, does, Kind::Main, true, "").clicked() {
                 pick = Some(true);
             }
             if button(ui, p, "Dismiss", Kind::Plain, true, "").clicked() {
