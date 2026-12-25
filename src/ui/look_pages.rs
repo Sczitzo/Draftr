@@ -156,14 +156,23 @@ fn fill_star(ui: &Ui, mid: egui::Pos2, size: f32, ink: Color32) {
     ui.painter().add(Shape::mesh(star));
 }
 
+/// A page's big title. One that is too wide gets smaller before it loses any words, because each
+/// computer has its own fonts.
+fn title_line(ui: &Ui, title: &str, color: Color32, room: f32) -> Arc<Galley> {
+    let mut font = FontId::new(if room < 520.0 { 27.0 } else { 34.0 }, FontFamily::Name("brand".into()));
+    while font.size > 18.0 && ui.fonts(|f| f.layout_no_wrap(title.to_owned(), font.clone(), color)).size().x > room {
+        font.size -= 1.0;
+    }
+    fit(ui, title, font, color, room)
+}
+
 /// A button in a page's title row: its label, what a screen reader says, its kind and if it works now.
 pub(crate) type HeadButton<'a> = (&'a str, &'a str, Kind, bool);
 
 /// The page's big title with its plain name small beside it, and its buttons on the right.
 pub(crate) fn head(ui: &mut Ui, p: &Palette, title: &str, plain: &str, buttons: &[HeadButton<'_>]) -> Vec<Response> {
     let w = ui.available_width();
-    let big = FontId::new(if w < 520.0 { 27.0 } else { 34.0 }, FontFamily::Name("brand".into()));
-    let title_text = fit(ui, title, big, p.fg, w);
+    let title_text = title_line(ui, title, p.fg, w);
     let plain_text = fit(ui, plain, FontId::proportional(14.0), p.muted, w);
     let labels: Vec<&str> = buttons.iter().map(|b| b.0).collect();
     let keys = row_width(ui, &labels);
@@ -728,7 +737,41 @@ fn friendly_time_on(when: &str, today: (i32, u32, u32)) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::friendly_time_on;
+    use super::*;
+
+    /// Draws one page title in a space this wide: the words you can read, and how wide and tall they are.
+    fn title_in(ctx: &egui::Context, room: f32, title: &str) -> (String, egui::Vec2) {
+        let p = crate::look::palette(crate::look_style::Look::CommandDeck, true, crate::look::Room::Talk).unwrap();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                column(ui, room, 100.0, |ui| _ = head(ui, &p, title, "", &[]));
+            });
+        });
+        let title = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if !t.galley.text().is_empty() => Some(&t.galley),
+            _ => None,
+        });
+        let title = title.expect("a title");
+        (title.rows.iter().flat_map(|r| &r.glyphs).map(|g| g.chr).collect(), title.size())
+    }
+
+    /// Macs have no Bahnschrift, and the font they use instead is much wider.
+    #[test]
+    fn a_title_gets_smaller_before_it_loses_words() {
+        let ctx = egui::Context::default();
+        crate::app::install_look_fonts(&ctx, crate::look_style::Look::CommandDeck);
+        let title = "What should I change?";
+        let (_, full) = title_in(&ctx, 500.0, title);
+        for room in (full.x * 0.75) as u32..full.x as u32 {
+            let (words, size) = title_in(&ctx, room as f32, title);
+            assert_eq!(words, title, "in {room} of {}", full.x);
+            assert!(size.x <= room as f32 && size.y < full.y, "in {room}: {size:?}");
+        }
+        // With room to spare nothing changes, and a title never gets too small to read.
+        assert_eq!(title_in(&ctx, 515.0, title), (title.to_owned(), full));
+        let (words, size) = title_in(&ctx, 300.0, &title.repeat(5));
+        assert!(words.ends_with('…') && size.x <= 300.0 && size.y > full.y * 0.6, "{words}: {size:?}");
+    }
 
     #[test]
     fn dates_read_like_a_person_says_them() {
