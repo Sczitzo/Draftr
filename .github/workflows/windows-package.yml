@@ -1,0 +1,101 @@
+name: Windows package
+
+# Builds the whole Windows download from this repository, on GitHub's own computers.
+# It only saves the result on the run's page. It never publishes a release.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-package.yml
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - package.bat
+      - tools/version_resource.rs
+      - tools/verify_package.ps1
+      - tools/try_packaged_speech.py
+      - tools/benchmark/**
+      - licenses/**
+      - src/models.rs
+      - src/speech.rs
+      - src/storage.rs
+      - tools/live-input-setup/**
+      - tools/live-input-service/**
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUNTIME_URL: https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz
+      RUNTIME_SHA256: d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f
+      MODEL_URL: https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf
+      MODEL_SHA256: 2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content -Raw Cargo.toml), '(?ms)^\[package\].*?^version = "([^"]+)"').Groups[1].Value
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Tag $env:GITHUB_REF_NAME does not match version $version" }
+
+      # No build cache here: a release is compiled from the source alone.
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download the speech runtime and model
+        shell: pwsh
+        run: |
+          function Get-Checked($Url, $Path, $Sha256) {
+            curl.exe --fail --location --silent --show-error --retry 5 --retry-all-errors --output $Path $Url
+            if ($LASTEXITCODE -ne 0) { throw "Could not download $Url" }
+            $hash = (Get-FileHash -Algorithm SHA256 $Path).Hash
+            if ($hash -ne $Sha256) { throw "$Url has SHA-256 $hash, expected $Sha256" }
+          }
+          $runtime = Join-Path $env:LOCALAPPDATA 'Draftr\runtimes\transcribe-0.6.0-cpu-vulkan'
+          New-Item -ItemType Directory -Force $runtime, 'dist\Draftr\models' | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP 'runtime.tar.gz'
+          Get-Checked $env:RUNTIME_URL $archive $env:RUNTIME_SHA256
+          & "$env:SystemRoot\System32\tar.exe" -xzf $archive -C $runtime --strip-components=1
+          if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the speech runtime' }
+          Get-Checked $env:MODEL_URL 'dist\Draftr\models\cohere-transcribe-2.0-nano-Q8_0.gguf' $env:MODEL_SHA256
+
+      # Runs without the update signing key, so package.bat skips update-manifest.json.
+      # Windows signing isn't set up. When it is, sign the two live dictation helpers first, then
+      # build Draftr.exe around them, then sign it and draftr-cli.exe, then sign the manifest.
+      - name: Build and package
+        shell: cmd
+        run: call package.bat
+
+      - name: Check the package
+        shell: pwsh
+        run: ./tools/verify_package.ps1
+
+      - name: Check that the packaged app understands speech
+        run: python tools/try_packaged_speech.py dist/Draftr
+
+      - name: Record what was built
+        shell: pwsh
+        run: |
+          $lines = @("Built from commit ``$env:GITHUB_SHA``", '', '| File | SHA-256 |', '| --- | --- |')
+          $lines += Get-ChildItem dist\Draftr -File | ForEach-Object { "| $($_.Name) | ``$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)`` |" }
+          $lines | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Save the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Draftr-windows-x64-unsigned
+          path: dist/Draftr
+          if-no-files-found: error
+          retention-days: 7

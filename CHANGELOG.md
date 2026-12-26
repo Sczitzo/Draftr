@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- New Windows downloads come with Cohere Transcribe 2.0 Nano for speech, which made fewer mistakes than Parakeet in our test and knows 14 languages. It doesn't show words while you speak. Updating inside Draftr keeps the model you have. If you unpack the new download somewhere else and delete the old folder, you get Cohere. Parakeet is now an optional download in the speech settings.
+- New installations first show what Draftr sends, and when. Nothing is sent until you choose **Continue**, and you can turn off the launch update check there.
+- On Windows, the live dictation setup now says that it adds an input method and asks for administrator approval.
+- All four Draftr files for Windows show the product name and version in their properties.
+- Added a [privacy policy](PRIVACY.md), a [code signing policy](CODE_SIGNING.md) and steps for removing Draftr from Windows.
+
 ## [1.29.1] - 2026-12-24
 
 ### Windows

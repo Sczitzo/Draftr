@@ -10,6 +10,28 @@ permissions:
   contents: read
 
 jobs:
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test the build and licence helpers
+        run: |
+          python3 tools/test_check_licenses.py
+          rustc --edition 2021 --test tools/version_resource.rs -o "$RUNNER_TEMP/version_resource"
+          "$RUNNER_TEMP/version_resource"
+
+      - name: Check the licence of every package, font and sound
+        run: |
+          status=0
+          python3 tools/check_licenses.py --report "$RUNNER_TEMP/licences.md" || status=$?
+          cat "$RUNNER_TEMP/licences.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
   windows-test-and-build:
     runs-on: windows-latest
     steps:

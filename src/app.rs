@@ -467,6 +467,16 @@ fn update_lantern_deadline(
     }
 }
 
+/// Delay and silence for the launch update check, or `None` when nothing may be sent yet.
+/// `held` covers preview runs and a new user who hasn't continued past the privacy notice.
+fn launch_update_check(held: bool, requested: bool, automatic: bool) -> Option<(Duration, bool)> {
+    match (held, requested, automatic) {
+        (true, _, _) | (_, false, false) => None,
+        (_, true, _) => Some((Duration::ZERO, false)),
+        (_, false, true) => Some((Duration::from_secs(3), true)),
+    }
+}
+
 pub(crate) fn is_missed_delivery_outcome(outcome: &str) -> bool {
     matches!(
         outcome.trim(),
@@ -899,6 +909,8 @@ pub struct DraftrApp {
     quitting: bool,
     hide_test: Option<(Instant, u32)>,
     show_mode_picker: bool,
+    /// The first-launch privacy notice, shown before the mode picker.
+    show_privacy_notice: bool,
     show_whats_new: bool,
     whats_new_slide: usize,
     updates: updates::Library,
@@ -989,7 +1001,10 @@ impl DraftrApp {
 
         let profile = opts.preview_profile().unwrap_or_else(storage::data_dir);
 
-        let (core, rx) = Core::new(settings.clone(), preview);
+        // The engine thread starts before the rest of the app, so it needs to know now.
+        let mut core_settings = settings.clone();
+        core_settings.privacy_notice_pending |= opts.is_fresh_install && !preview;
+        let (core, rx) = Core::new(core_settings, preview);
         let engine_ctx = cc.egui_ctx.clone();
         core.set_ui_wake(Arc::new(move || engine_ctx.request_repaint()));
         if opts.screenshot.is_some() && opts.demo_recording {
@@ -1388,10 +1403,15 @@ impl DraftrApp {
         let updater = Arc::new(updater::UpdateManager::new());
         let update_ctx = cc.egui_ctx.clone();
         updater.set_ui_wake(Arc::new(move || update_ctx.request_repaint_of(egui::ViewportId::ROOT)));
-        if !preview && opts.check_updates_on_start {
-            updater.check_async(Duration::ZERO, false);
-        } else if !preview && settings.auto_check_updates {
-            updater.check_async(Duration::from_secs(3), true);
+        let show_privacy_notice = !preview
+            && opts.hardware_trial.is_none()
+            && (opts.is_fresh_install || settings.privacy_notice_pending);
+        if let Some((delay, silent)) = launch_update_check(
+            preview || show_privacy_notice,
+            opts.check_updates_on_start,
+            settings.auto_check_updates,
+        ) {
+            updater.check_async(delay, silent);
         }
 
         let call_detect_shared = Arc::new(Mutex::new(CallDetectShared {
@@ -1421,16 +1441,18 @@ impl DraftrApp {
         lantern_state.set_demo_mode(preview);
         lantern_state.set_exclude_from_capture(settings.exclude_from_capture);
 
-        let show_mode_picker = opts.is_fresh_install
+        // Someone who quit at the privacy notice hasn't picked a mode yet either.
+        let show_mode_picker = (opts.is_fresh_install || settings.privacy_notice_pending)
             && !settings.mode_chosen
             && !preview
             && opts.hardware_trial.is_none();
-        if show_mode_picker {
+        if show_mode_picker || show_privacy_notice {
             core.capture_paused.store(true, Ordering::Relaxed);
         }
         let show_whats_new = (!preview || (opts.screenshot.is_some() && opts.after_update))
             && opts.hardware_trial.is_none()
             && !show_mode_picker
+            && !show_privacy_notice
             && crate::release_notes::should_show_whats_new(
                 opts.is_fresh_install,
                 opts.after_update,
@@ -1442,6 +1464,7 @@ impl DraftrApp {
         let pending_start_hidden = !preview
             && opts.hardware_trial.is_none()
             && !show_mode_picker
+            && !show_privacy_notice
             && !opts.after_update
             && settings.start_minimized_to_tray
             && tray.is_some()
@@ -1641,6 +1664,7 @@ impl DraftrApp {
             quitting: false,
             hide_test: None,
             show_mode_picker,
+            show_privacy_notice,
             show_whats_new,
             whats_new_slide: 0,
             updates: Default::default(),
@@ -1686,7 +1710,8 @@ impl DraftrApp {
             cfg!(windows),
             storage::transcribe_v060_installed(&app.settings),
             storage::is_legacy_or_default_transcribe_dir(Path::new(&app.settings.transcribe_dir)),
-        ) {
+        ) && !show_privacy_notice
+        {
             let _ = app.runtime.installer.start(
                 "speech_runtime",
                 "transcribe-0.6.0",
@@ -3616,7 +3641,7 @@ impl DraftrApp {
             Some("speech") => {
                 let no_err = install["error"].as_str().unwrap_or("").is_empty();
                 let id = install["id"].as_str().unwrap_or("");
-                if no_err && id.starts_with("transcribe:") {
+                if no_err && (id.starts_with("transcribe:") || id == models::PARAKEET_ID) {
                     self.finish_transcribe_runtime_sync(false);
                 }
             }
@@ -3664,7 +3689,7 @@ impl DraftrApp {
             }
             #[cfg(not(target_os = "macos"))]
             if !self.preview() {
-                for entry in models::installed_managed_transcribe_models(&models::speech_models_dir()) {
+                for entry in models::installed_transcribe_models() {
                     installed_speech_ids.insert(entry.id.to_owned());
                 }
             }
@@ -3953,6 +3978,7 @@ impl DraftrApp {
     fn sync_capture_paused(&mut self, ctx: &egui::Context) {
         let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let should_pause_capture = self.show_mode_picker
+            || self.show_privacy_notice
             || (self.hotkey_modal.open && (window_focused || self.hotkey_modal.controller_mode));
         self.core
             .capture_paused
@@ -11893,6 +11919,7 @@ impl DraftrApp {
             && !self.hotkey_modal.open
             && !self.tour_state.active
             && !self.show_mode_picker
+            && !self.show_privacy_notice
             && !self.show_whats_new
             && !self.mic_quiz.open
             && self.scratchpad_transform.is_none()
@@ -11912,6 +11939,7 @@ impl DraftrApp {
             || self.hotkey_modal.open
             || self.report_modal.open
             || self.show_mode_picker
+            || self.show_privacy_notice
             || self.show_whats_new
             || self.scratchpad_transform.is_some()
         {
@@ -12650,6 +12678,11 @@ impl DraftrApp {
         }
         let Some(actions) = self.runtime.poll_tray() else { return };
         for a in actions {
+            // Nothing else may start, or open above the notice, before the reader continues.
+            if self.show_privacy_notice && !matches!(a, TrayAction::Quit) {
+                winput::show_window(self.hwnd);
+                continue;
+            }
             if matches!(a, TrayAction::Open | TrayAction::Settings | TrayAction::ReportProblem)
                 || (matches!(a, TrayAction::PromptLab) && !self.settings.dictation_only)
             {
@@ -13490,8 +13523,37 @@ impl DraftrApp {
         actions
     }
 
+    fn render_privacy_notice(&mut self, ctx: &egui::Context, p: &Palette) {
+        use ui::first_run_privacy::{render, Choice, POLICY_URL};
+        if !self.show_privacy_notice {
+            return;
+        }
+        match render(ctx, p, &mut self.settings.auto_check_updates) {
+            Some(Choice::ReadPolicy) => {
+                if let Err(err) = crate::diagnostics::open_approved_github_url(POLICY_URL) {
+                    self.toast(err);
+                }
+            }
+            Some(Choice::Continue) => {
+                self.show_privacy_notice = false;
+                self.settings.privacy_notice_pending = false;
+                self.persist();
+                if cfg!(target_os = "macos") {
+                    // Held back at launch, because it can fetch Apple's speech files.
+                    self.core.send(Cmd::ReloadEngine);
+                }
+                if let Some((delay, silent)) =
+                    launch_update_check(self.preview(), false, self.settings.auto_check_updates)
+                {
+                    self.runtime.updater.check_async(delay, silent);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn render_mode_picker_modal(&mut self, ctx: &egui::Context, p: &Palette) {
-        if !self.show_mode_picker {
+        if !self.show_mode_picker || self.show_privacy_notice {
             return;
         }
         let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape));
@@ -16524,6 +16586,7 @@ impl DraftrApp {
             );
         }
 
+        self.render_privacy_notice(ctx, p);
         self.render_mode_picker_modal(ctx, p);
         self.render_whats_new_modal(ctx, p, actions);
 
@@ -21289,6 +21352,7 @@ mod close_policy_tests {
             quitting: false,
             hide_test: None,
             show_mode_picker: false,
+            show_privacy_notice: false,
             show_whats_new: false,
             whats_new_slide: 0,
             updates: Default::default(),
@@ -27111,6 +27175,136 @@ mod close_policy_tests {
         assert_eq!(app.dictionary_ui.tab, crate::ui::DictionaryTab::Snippets);
 
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn launch_update_check_waits_for_the_privacy_notice() {
+        use super::launch_update_check;
+        use std::time::Duration;
+        for requested in [false, true] {
+            for automatic in [false, true] {
+                assert_eq!(launch_update_check(true, requested, automatic), None);
+            }
+        }
+        assert_eq!(launch_update_check(false, false, false), None);
+        assert_eq!(launch_update_check(false, true, false), Some((Duration::ZERO, false)));
+        assert_eq!(launch_update_check(false, false, true), Some((Duration::from_secs(3), true)));
+    }
+
+    #[test]
+    fn privacy_notice_comes_before_the_mode_picker_and_only_continue_closes_it() {
+        use crate::ui::first_run_privacy::{TITLE, UPDATE_TOGGLE};
+        use eframe::egui::{self, vec2, Event, Pos2, Rect, Vec2};
+
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_owned(),
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+
+        let path = test_profile("privacy-notice");
+        let mut app = make_test_app(&path);
+        // No update check may start from this test.
+        app.settings.auto_check_updates = false;
+        app.settings.privacy_notice_pending = true;
+        app.show_privacy_notice = true;
+        app.show_mode_picker = true;
+        let p = app.settings.theme.palette();
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let run = |app: &mut super::DraftrApp, size: Vec2, events: Vec<Event>| {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.render_shell(ctx, &p);
+                },
+            );
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut texts);
+            }
+            texts
+        };
+
+        let looks = crate::look_style::Look::ALL;
+        let sizes = [vec2(920.0, 720.0), vec2(480.0, 760.0)];
+        for (look, size) in looks.into_iter().flat_map(|l| sizes.map(|s| (l, s))) {
+            app.settings.look = look;
+            for _ in 0..3 {
+                run(&mut app, size, vec![]);
+            }
+            let texts = run(&mut app, size, vec![]);
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            for wanted in [TITLE, UPDATE_TOGGLE, "Continue", "Read the privacy policy"] {
+                let found = texts.iter().find(|(t, _)| t == wanted);
+                let (_, rect) = found.unwrap_or_else(|| panic!("{wanted} missing at {size:?}: {texts:?}"));
+                assert!(screen.contains_rect(*rect), "{wanted} is cut off at {size:?}: {rect:?}");
+            }
+            assert!(
+                !texts.iter().any(|(t, _)| t == "Choose your Draftr mode"),
+                "the mode picker must wait for the privacy notice"
+            );
+        }
+
+        app.settings.look = crate::look_style::Look::Original;
+        let size = vec2(920.0, 720.0);
+        run(
+            &mut app,
+            size,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.show_privacy_notice && app.show_mode_picker, "Escape is not a choice");
+
+        for _ in 0..3 {
+            run(&mut app, size, vec![]);
+        }
+        let texts = run(&mut app, size, vec![]);
+        let at = texts.iter().find(|(t, _)| t == "Continue").unwrap().1.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut app, size, vec![Event::PointerMoved(at), button(true), button(false)]);
+        assert!(!app.show_privacy_notice);
+        assert!(!app.settings.privacy_notice_pending);
+        assert!(!app.settings.auto_check_updates, "Continue keeps the reader's choice");
+        for _ in 0..2 {
+            run(&mut app, size, vec![]);
+        }
+        let texts = run(&mut app, size, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == "Choose your Draftr mode"));
+    }
+
+    #[test]
+    fn a_new_user_who_quits_early_sees_the_privacy_notice_again() {
+        let mut fresh = crate::storage::Settings::default();
+        let baseline = super::prepare_startup_settings_baseline(&mut fresh, true, false);
+        assert!(!baseline.privacy_notice_pending && fresh.privacy_notice_pending);
+        let json = serde_json::to_string(&fresh).unwrap();
+        let reloaded: crate::storage::Settings = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.privacy_notice_pending);
+
+        // People who already use Draftr aren't stopped by it.
+        let mut existing: crate::storage::Settings = serde_json::from_str("{}").unwrap();
+        super::prepare_startup_settings_baseline(&mut existing, false, false);
+        assert!(!existing.privacy_notice_pending);
     }
 
     #[test]

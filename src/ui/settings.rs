@@ -3543,7 +3543,7 @@ fn render_general_behavior_card(
             ui,
             p,
             "Live preview",
-            Some("Show partial words in the Dictate workspace while speaking."),
+            Some(models::no_live_words_note(&view.model_status.active_speech_id).unwrap_or("Show partial words in the Dictate workspace while speaking.")),
             &mut live_preview,
         ) {
             actions.push(UiAction::SetLivePreview(live_preview));
@@ -5835,7 +5835,7 @@ pub(crate) fn render_voice_ai(
                 let speech_name = active_speech_short_label(view);
                 let speech_rec = if matches!(
                     ms.active_speech_id.as_str(),
-                    PARAKEET_ID | APPLE_SPEECH_ID | "whisper:ggml-large-v3-turbo-q5_0.bin"
+                    models::COHERE_NANO_ID | APPLE_SPEECH_ID | "whisper:ggml-large-v3-turbo-q5_0.bin"
                 ) {
                     " (Recommended)"
                 } else {
@@ -6474,7 +6474,8 @@ fn render_voice_drilldown(
                                     && ms.benchmark_target_id == entry.id;
                                 let is_top = top_speech == Some(entry.id);
                                 let rec = match entry.id {
-                                    PARAKEET_ID => Some("Recommended for English"),
+                                    models::COHERE_NANO_ID => Some("Recommended"),
+                                    PARAKEET_ID => Some("Shows words while you speak"),
                                     APPLE_SPEECH_ID => Some("Recommended on macOS"),
                                     "whisper:ggml-large-v3-turbo-q5_0.bin" => {
                                         Some("Recommended for other languages")
@@ -6498,10 +6499,8 @@ fn render_voice_drilldown(
                                                     .color(p.fg),
                                             );
                                             let (badge_label, badge_color) = match entry.backend {
-                                                models::SpeechBackendKind::BuiltinParakeet => {
-                                                    ("Built-in", p.green)
-                                                }
-                                                models::SpeechBackendKind::TranscribeGguf => {
+                                                models::SpeechBackendKind::BuiltinParakeet
+                                                | models::SpeechBackendKind::TranscribeGguf => {
                                                     ("transcribe.cpp", p.accent)
                                                 }
                                                 models::SpeechBackendKind::MacosNative => match entry.id {
@@ -6547,18 +6546,6 @@ fn render_voice_drilldown(
                                                 p,
                                                 saved_rec,
                                                 "Not benchmarked yet — click Benchmark to measure word accuracy & speed",
-                                            );
-                                        } else if entry.id == PARAKEET_ID {
-                                            ui.add_space(4.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(
-                                                        "Included in the full offline Windows ZIP release — extract the full ZIP or install a Whisper model below.",
-                                                    )
-                                                    .size(12.0)
-                                                    .color(p.muted),
-                                                )
-                                                .wrap(),
                                             );
                                         } else if entry.id == APPLE_SPEECH_ID {
                                             ui.add_space(4.0);
@@ -6672,13 +6659,6 @@ fn render_voice_drilldown(
                                                     ));
                                                 }
                                             }
-                                        } else if entry.id == PARAKEET_ID {
-                                            widgets::badge(
-                                                ui,
-                                                p,
-                                                "In full ZIP",
-                                                Some(p.amber),
-                                            );
                                         } else if entry.id == APPLE_SPEECH_ID {
                                             widgets::badge(
                                                 ui,
@@ -6730,7 +6710,13 @@ fn render_voice_drilldown(
                                 ui,
                                 p,
                                 "Speech language",
-                                Some("Used by multilingual Whisper, Parakeet Ultra, Cohere, and Qwen3 models — English is fastest; Auto-detect runs slower"),
+                                Some(if ms.active_speech_id != PARAKEET_ID
+                                    && !models::knows_language(&ms.active_speech_id, &crate::storage::normalize_speech_language(&view.settings.speech_language))
+                                {
+                                    "Your speech model doesn't know this language, so it guesses. Choose another model above."
+                                } else {
+                                    "Used by multilingual Whisper, Parakeet Ultra, Cohere, and Qwen3 models — English is fastest; Auto-detect runs slower"
+                                }),
                                 |ui| {
                                     let normalized = crate::storage::normalize_speech_language(
                                         &view.settings.speech_language,
@@ -9655,6 +9641,10 @@ pub(crate) fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiVi
     view.tour_registry.track("settings.system_shortcuts", &card.response);
 }
 
+/// Shown beside the button that adds Draftr's Windows input method.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const LIVE_SETUP_NOTICE: &str = "This adds a Draftr input method to Windows and asks for administrator approval. Removing it asks for approval again.";
+
 #[cfg(windows)]
 pub(crate) fn render_codex_live_setup(
     ui: &mut Ui,
@@ -9683,6 +9673,8 @@ pub(crate) fn render_codex_live_setup(
                     ("Remove setup", "Choose Draftr Live Dictation with Windows + Space, then use either dictation shortcut in a supported text field.")
                 } else if !configured {
                     ("Set up", "Choose a keyboard combination for either dictation shortcut first.")
+                } else if !models::shows_live_words(&view.model_status.active_speech_id) {
+                    ("Set up", "Your speech model shows words when you finish. To see them as you speak in supported text fields, choose Parakeet under Voice recognition.")
                 } else {
                     ("Set up", "Shows words as you speak in supported text fields. Your cleanup shortcut also revises the text there.")
                 };
@@ -9691,6 +9683,7 @@ pub(crate) fn render_codex_live_setup(
                         actions.push(UiAction::RequestCodexLiveSetup(!installed));
                     }
                 });
+                ui.add(egui::Label::new(RichText::new(LIVE_SETUP_NOTICE).size(12.5).color(p.muted)).wrap());
                 if failed {
                     ui.label("Windows input setup didn’t finish. You can try again.");
                 }
@@ -16648,8 +16641,8 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn pareto_missing_parakeet_hides_broken_install_and_updates_disclose_model_reuse() {
-        use crate::models::{InstallManager, PARAKEET_ID, SPEECH_CATALOG};
+    fn pareto_missing_parakeet_offers_install_and_updates_disclose_model_reuse() {
+        use crate::models::{PARAKEET_ID, SPEECH_CATALOG};
 
         let (ctx, p) = init_modal_test_ctx();
         let settings = Settings::default();
@@ -16690,22 +16683,21 @@ mod tests {
             .for_each(|c| collect_modal_texts(&c.shape, &mut texts));
         let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
 
-        assert!(
-            joined.contains("In full ZIP"),
-            "Missing Parakeet row must show 'In full ZIP' badge instead of a dead Install button; got:\n{joined}"
-        );
+        assert!(!joined.contains("full ZIP"), "Parakeet no longer comes with the download; got:\n{joined}");
         let downloadable = |backend| {
             SPEECH_CATALOG.iter().filter(|e| !e.filename.is_empty() && e.backend == backend).count()
         };
         let whisper = downloadable(crate::models::SpeechBackendKind::WhisperCpp);
         let newer = downloadable(crate::models::SpeechBackendKind::TranscribeGguf);
         assert!(whisper > 0 && newer > 0);
+        let parakeet = downloadable(crate::models::SpeechBackendKind::BuiltinParakeet);
+        assert_eq!(parakeet, 1);
         let count = |texts: &[(String, egui::Rect)], label: &str| texts.iter().filter(|(t, _)| t == label).count();
         // An older speech engine can't run the newer models, so they say so instead of offering Install.
         assert_eq!(
             (count(&texts, "Install"), count(&texts, "Needs v0.6.0")),
-            (whisper, newer),
-            "old speech engine: only Whisper models can be installed"
+            (whisper + parakeet, newer),
+            "old speech engine: only Whisper and Parakeet can be installed"
         );
         let ready_status = ModelStatusSnapshot {
             transcribe_v060_ready: true,
@@ -16727,53 +16719,8 @@ mod tests {
         ready_out.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut ready_texts));
         assert_eq!(
             (count(&ready_texts, "Install"), count(&ready_texts, "Needs v0.6.0")),
-            (whisper + newer, 0),
+            (whisper + parakeet + newer, 0),
             "current speech engine: every downloadable model can be installed"
-        );
-
-        // Clicking the Parakeet card area must never emit InstallSpeechModel(PARAKEET_ID).
-        let parakeet_y = texts
-            .iter()
-            .find(|(t, _)| t.contains("Parakeet"))
-            .map(|(_, r)| r.center())
-            .expect("Parakeet row must render");
-        for pressed in [true, false] {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events: vec![
-                        Event::PointerMoved(parakeet_y),
-                        Event::PointerButton {
-                            pos: parakeet_y,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        render_voice_ai(ui, &p, &view, &mut ui_state, &mut actions);
-                    });
-                },
-            );
-        }
-        assert!(
-            !actions
-                .iter()
-                .any(|a| matches!(a, UiAction::InstallSpeechModel(id) if id == PARAKEET_ID)),
-            "Parakeet must never emit InstallSpeechModel when not downloadable: {actions:?}"
-        );
-
-        // Defensive InstallManager fallback message also explains where Parakeet lives.
-        let mgr = std::sync::Arc::new(InstallManager::new());
-        let resp = mgr.start("speech", PARAKEET_ID, String::new(), false);
-        assert_eq!(resp["ok"], false);
-        let msg = resp["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains("full offline Windows ZIP"),
-            "Defensive Parakeet install rejection must mention full offline Windows ZIP; got: {msg:?}"
         );
 
         // System -> App updates idle subtitle discloses speech model reuse (R01) across Desk and Compact 480x760.
@@ -16806,7 +16753,7 @@ mod tests {
             );
         }
 
-        // Also verify missing Parakeet modal renders cleanly at Compact 480x760 without a dead Install button.
+        // Also verify missing Parakeet modal renders cleanly at Compact 480x760 with its Install button.
         let compact_screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 760.0));
         let mut compact_out = egui::FullOutput::default();
         for _ in 0..2 {
@@ -16834,8 +16781,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            compact_joined.contains("In full ZIP"),
-            "Compact 480x760 missing Parakeet row must show 'In full ZIP'; got:\n{compact_joined}"
+            compact_joined.contains("Parakeet Unified English 0.6B") && compact_joined.contains("Install"),
+            "Compact 480x760 missing Parakeet row must offer Install; got:\n{compact_joined}"
         );
     }
 

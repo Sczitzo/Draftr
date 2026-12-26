@@ -6,7 +6,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+#[path = "tools/version_resource.rs"]
+mod version_resource;
+
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=tools/version_resource.rs");
     println!("cargo:rerun-if-changed=assets/draftr-icon.png");
     println!("cargo:rerun-if-changed=assets/draftr-icon-small.png");
     let hero_src = image::open("assets/draftr-icon.png")
@@ -33,7 +39,7 @@ fn main() {
 
     #[cfg(windows)]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_windows_icon(&hero_src, &small_src, &output);
+        embed_windows_resources(&hero_src, &small_src, &output);
     }
 }
 
@@ -70,13 +76,13 @@ fn stage_live_input_payload(output: &Path) {
 }
 
 #[cfg(windows)]
-fn embed_windows_icon(
+fn embed_windows_resources(
     hero_src: &image::RgbaImage,
     small_src: &image::RgbaImage,
     output: &std::path::Path,
 ) {
     use image::codecs::ico::{IcoEncoder, IcoFrame};
-    use std::{fs, process::Command};
+    use version_resource::{compile, script, Kind};
 
     let frames = [16, 24, 32, 48, 64, 128, 256].map(|size| {
         let src = if size <= 32 { small_src } else { hero_src };
@@ -93,32 +99,14 @@ fn embed_windows_icon(
     IcoEncoder::new(icon)
         .encode_images(&frames)
         .expect("write Windows icon");
-    fs::write(
-        output.join("draftr.rc"),
-        "1 ICON \"draftr.ico\"\n",
-    )
-    .expect("write Windows icon resource script");
-
-    let sdk = find_msvc_tools::find_windows_sdk(env::consts::ARCH);
-    let rc = sdk
-        .as_ref()
-        .and_then(|sdk| {
-            sdk.path()
-                .map(|bin| bin.join("rc.exe"))
-                .find(|path| path.is_file())
-        })
-        .unwrap_or_else(|| PathBuf::from("rc.exe"));
-    let status = Command::new(rc)
-        .current_dir(output)
-        .args(["/nologo", "/fo", "draftr.res", "draftr.rc"])
-        .status()
-        .expect("run the Windows SDK resource compiler (rc.exe)");
-    assert!(
-        status.success(),
-        "could not compile the Windows icon resource"
-    );
-    println!(
-        "cargo:rustc-link-arg-bin=draftr={}",
-        output.join("draftr.res").display()
-    );
+    let version = env::var("CARGO_PKG_VERSION").expect("package version");
+    let icon = "1 ICON \"draftr.ico\"\n";
+    for (bin, file_name, description, icon) in [
+        ("draftr", "Draftr.exe", "Draftr voice dictation", icon),
+        ("draftr-cli", "draftr-cli.exe", "Draftr command line", ""),
+    ] {
+        let details = script(Kind::App, file_name, description, &version);
+        let resource = compile(output, bin, &format!("{icon}{details}"));
+        println!("cargo:rustc-link-arg-bin={bin}={}", resource.display());
+    }
 }

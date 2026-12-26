@@ -439,6 +439,8 @@ fn live_typing(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
         SetupStatus::Ready { installed, failed } => {
             let small = if installed {
                 "Press Windows + Space and choose Draftr Live Dictation, then talk"
+            } else if keys && !crate::models::shows_live_words(&view.model_status.active_speech_id) {
+                "Your speech model shows words when you finish. To see them as you speak, choose Parakeet under What listens"
             } else if keys {
                 "Your words appear in the box as you speak"
             } else {
@@ -461,6 +463,8 @@ fn live_typing(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
                     }
                 }
             });
+            note(ui, cx.p, crate::ui::settings::LIVE_SETUP_NOTICE);
+            ui.add_space(8.0);
             if failed {
                 cx.warn(ui, "Windows didn't finish the setup. You can try again.");
             }

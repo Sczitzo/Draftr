@@ -112,7 +112,7 @@ echo "2818eb0427fff628234da23870c955d24c25fdb6d1eada6714b1a94c0bd31a3e  Draftr-v
 
 Download the Windows ZIP from [v1.29.1](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.1). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it.
 
-- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.1) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~39.4 MB) verify SHA-256 and Ed25519 signatures before replacing binaries.
+- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.29.1) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~39.4 MB) verify SHA-256 and Ed25519 signatures before replacing binaries. See the [Code signing policy](CODE_SIGNING.md).
 
 | Inside the v1.29.1 Windows ZIP | Extracted size |
 | --- | ---: |
@@ -129,6 +129,15 @@ The desktop app needs the model and runtime alongside it. Normal in-app updates 
 - **Portable app + `%APPDATA%\Draftr` user data:** `Draftr.exe`, `draftr-cli.exe`, and the `731.4 MB` English speech model run portably from the extracted folder, while settings, history, dictionary, notes, and optional downloaded models live in `%APPDATA%\Draftr` (with optional `whisper-cpp` runtimes in `%APPDATA%\Draftr\runtimes` and `llama-cpp` runtimes in `%LOCALAPPDATA%\Draftr\runtimes`), so updates keep your workspace intact.
 - **System tray & Windows startup:** Clicking the window close button (`×`) hides Draftr to the system tray (right-click the tray icon and choose **Quit** to exit completely). Enable **Start minimized to tray** in **App Preferences → Look & Mode**. Draftr never writes silent Windows registry auto-run entries; to launch at login, drop a shortcut to `Draftr.exe` into `shell:startup`.
 - **`Right Ctrl` & VirtualBox/VMware shortcuts:** Default `Right Ctrl` uses a non-blocking observer that cancels recording immediately if you press another key chord (`Ctrl+C`, etc.). If `Right Ctrl` is your VirtualBox/VMware Host key or a terminal shortcut, rebind dictation in **App Preferences → Shortcuts & Engines** to a chord (`Ctrl + Left`), mouse button, or Xbox-compatible controller.
+
+#### Remove Draftr from Windows
+
+1. If you saved cloud AI keys in Draftr, clear them in its settings. Skip this if another app uses the same keys, because they are shared.
+2. If you turned on `draftr://` links, choose **Unregister draftr:// protocol** in the Integrations settings. In the Command deck and The Line styles, turn off **Open draftr:// links** under Connections.
+3. If you set up live dictation in text fields, open its setting and choose **Remove setup** (**Remove it** in the Command deck and The Line styles).
+4. Right-click the Draftr tray icon and choose **Quit**. If you did step 3, restart Windows now.
+5. Delete the folder you extracted, and any startup shortcut you made.
+6. To erase your notes, history, settings and downloaded models too, delete `%APPDATA%\Draftr` and `%LOCALAPPDATA%\Draftr`. This cannot be undone.
 
 ### macOS download (Apple Silicon)
 
@@ -519,6 +528,8 @@ In **Original**, choose from **8 WCAG AA-verified themes** (4 Dark + 4 Light Tac
 ---
 
 ## Limitations and Privacy
+
+[Privacy policy](PRIVACY.md) · [Code signing policy](CODE_SIGNING.md) · [Security policy](SECURITY.md)
 
 - **Platforms & languages:** Prebuilt downloads cover **64-bit Windows 10/11 (x64)** (with bundled English `Parakeet 0.6B` on `transcribe.cpp v0.6.0` plus optional in-app downloads for **Cohere Transcribe 2.0 Nano**, **Parakeet Ultra 0.6B**, **Qwen3-ASR 1.7B**, and multilingual Whisper models) and **Apple Silicon macOS 14.2+ (`arm64`)** (`Draftr-v1.24.1-macos-arm64.dmg`, using downloadable Metal-accelerated Whisper models or Apple `SpeechAnalyzer` on macOS 26+). Download an optional multilingual model in **App Preferences → Shortcuts & Engines** for up to `99+` languages.
 - **macOS parity status:** Core dictation, native `NSPanel` Lantern, Menu Bar/Smart Dock, Command Mode, bot-free Meetings (mic + macOS 14.2+ CoreAudio Process Tap system audio), 7-format `AVAssetReader` file import, Built-in Metal `llama-server` / Ollama / Cloud BYOK, Writing/Prompt Lab/Tasks/Scratchpad/Insights, and local CLI/MCP all run natively on Apple Silicon macOS. **Currently Windows-only (coming to macOS next):** **Ask Screen** screenshot capture, **Media Auto-Pause** during dictation, **`draftr://` deep links**, `.wma` file decoding, and in-place binary self-updating (macOS performs a read-only GitHub Release check and opens the Releases page to download the latest `.dmg`).
