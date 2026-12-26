@@ -359,7 +359,7 @@ impl SpeechChoice {
     pub fn label(self) -> &'static str {
         match self {
             SpeechChoice::Auto => "Automatic",
-            SpeechChoice::Transcribe => "Parakeet (transcribe runtime)",
+            SpeechChoice::Transcribe => "transcribe.cpp speech engine",
             SpeechChoice::WhisperCli => "whisper.cpp program",
             SpeechChoice::AppleSpeech => "Apple SpeechAnalyzer",
             SpeechChoice::Qwen3Asr => "Qwen3-ASR 0.6B",
@@ -937,10 +937,66 @@ pub fn resolve_effective_transcribe_dir(
         .unwrap_or_else(managed_transcribe_runtime_dir)
 }
 
-/// The model packaged beside the program: `<exe>\models\parakeet-unified-en-0.6b-Q8_0.gguf`.
-pub fn bundled_speech_model() -> Option<PathBuf> {
-    let f = exe_dir()?.join("models").join("parakeet-unified-en-0.6b-Q8_0.gguf");
-    f.is_file().then_some(f)
+/// The speech model packaged with new Windows downloads.
+pub const COHERE_FILE: &str = "cohere-transcribe-2.0-nano-Q8_0.gguf";
+/// The speech model packaged up to 1.29.1, now an optional download.
+pub const PARAKEET_FILE: &str = "parakeet-unified-en-0.6b-Q8_0.gguf";
+
+/// `<exe>\models`, where the packaged speech model lives.
+pub fn packaged_models_dir() -> Option<PathBuf> {
+    exe_dir().map(|dir| dir.join("models"))
+}
+
+fn downloaded_speech_models_dir() -> PathBuf {
+    data_dir().join("models").join("speech")
+}
+
+/// The file the person chose, when it is there and safe to open.
+fn chosen_speech_model(configured: &str, cached: &Path) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() || is_disallowed_network_or_device_path(trimmed) {
+        return None;
+    }
+    let chosen = PathBuf::from(trimmed);
+    (!same_path(&chosen, cached) && chosen.is_file()).then_some(chosen)
+}
+
+/// Parakeet comes before Cohere, so a folder that already has it keeps working as before an
+/// update, and choosing Parakeet in Settings (which clears `configured`) finds it.
+fn pick_speech_model(configured: &str, packaged: Option<&Path>, downloaded: &Path, cached: &Path) -> PathBuf {
+    if let Some(chosen) = chosen_speech_model(configured, cached) {
+        return chosen;
+    }
+    let folders = || packaged.into_iter().chain([downloaded]);
+    let found = |dir: &Path, name: &str| Some(dir.join(name)).filter(|file| file.is_file());
+    let trimmed = configured.trim();
+    if !is_disallowed_network_or_device_path(trimmed) {
+        // The app folder may have moved. Look for the same model before choosing another.
+        let name = trimmed.rsplit(['\\', '/']).next().unwrap_or("");
+        if name.to_ascii_lowercase().ends_with(".gguf") {
+            if let Some(file) = folders().find_map(|dir| found(dir, name)) {
+                return file;
+            }
+        }
+    }
+    folders()
+        .find_map(|dir| found(dir, PARAKEET_FILE))
+        .or_else(|| packaged.and_then(|dir| found(dir, COHERE_FILE)))
+        .unwrap_or_else(|| cached.to_path_buf())
+}
+
+/// Where Parakeet itself is: a Parakeet file the person chose, else a packaged, downloaded or
+/// cached copy. The result may not exist.
+pub fn parakeet_model(custom: &str) -> PathBuf {
+    let cached = PathBuf::from(cached_speech_model());
+    chosen_speech_model(custom, &cached).unwrap_or_else(|| {
+        packaged_models_dir()
+            .into_iter()
+            .chain([downloaded_speech_models_dir()])
+            .map(|dir| dir.join(PARAKEET_FILE))
+            .find(|file| file.is_file())
+            .unwrap_or(cached)
+    })
 }
 
 /// Returns `true` for UNC network shares (`\\server\share`, `//server/share`, `\/...`, `/\...`,
@@ -971,17 +1027,14 @@ pub fn effective_transcribe_dir(configured: &str) -> PathBuf {
     resolve_effective_transcribe_dir(configured, exe.as_deref(), local.as_deref())
 }
 
-/// The model file to use: one the person chose, else the packaged copy, else the cache.
+/// The model file to use: one the person chose, else a packaged or downloaded copy, else the cache.
 pub fn effective_speech_model(configured: &str) -> PathBuf {
-    let trimmed = configured.trim();
-    if !trimmed.is_empty() && !is_disallowed_network_or_device_path(trimmed) {
-        let c = PathBuf::from(trimmed);
-        let chosen = !same_path(&c, &PathBuf::from(cached_speech_model()));
-        if chosen && c.is_file() {
-            return c;
-        }
-    }
-    bundled_speech_model().unwrap_or_else(|| PathBuf::from(cached_speech_model()))
+    pick_speech_model(
+        configured,
+        packaged_models_dir().as_deref(),
+        &downloaded_speech_models_dir(),
+        &PathBuf::from(cached_speech_model()),
+    )
 }
 
 fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -998,7 +1051,7 @@ pub fn default_transcribe_dir() -> String {
 }
 
 pub fn default_speech_model() -> String {
-    bundled_speech_model().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(cached_speech_model)
+    effective_speech_model("").to_string_lossy().into_owned()
 }
 
 fn cached_speech_model() -> String {
@@ -1012,7 +1065,7 @@ fn cached_speech_model() -> String {
         .join("models--handy-computer--parakeet-unified-en-0.6b-gguf")
         .join("snapshots")
         .join(PARAKEET_REVISION)
-        .join("parakeet-unified-en-0.6b-Q8_0.gguf")
+        .join(PARAKEET_FILE)
         .to_string_lossy()
         .into_owned()
 }
@@ -3450,6 +3503,43 @@ mod tests {
             overrides.lantern_style,
             crate::lantern_style::LanternStyle::Lorenz
         );
+    }
+
+    #[test]
+    fn speech_model_choice_keeps_existing_people_on_parakeet() {
+        let base = std::env::temp_dir().join(format!("draftr-pick-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (app, downloads) = (base.join("app"), base.join("downloads"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&downloads).unwrap();
+        let cached = base.join("cache").join(PARAKEET_FILE);
+        let pick = |configured: &str| pick_speech_model(configured, Some(&app), &downloads, &cached);
+        let put = |dir: &Path, name: &str| {
+            std::fs::write(dir.join(name), b"GGUF").unwrap();
+            dir.join(name)
+        };
+
+        // Nothing installed: the old cache path, as before.
+        assert_eq!(pick(""), cached);
+        // A new download has only Cohere.
+        let cohere = put(&app, COHERE_FILE);
+        assert_eq!(pick(""), cohere);
+        // Someone whose old folder is gone still gets a working model.
+        assert_eq!(pick(r"C:\Old Draftr\models\parakeet-unified-en-0.6b-Q8_0.gguf"), cohere);
+        // Downloading Parakeet doesn't switch anyone who is on Cohere, even after a move.
+        let downloaded = put(&downloads, PARAKEET_FILE);
+        assert_eq!(pick(&cohere.to_string_lossy()), cohere);
+        assert_eq!(pick(r"C:\Old Draftr\models\cohere-transcribe-2.0-nano-Q8_0.gguf"), cohere);
+        // Choosing Parakeet clears the setting.
+        assert_eq!(pick(""), downloaded);
+        // An existing folder that also received the new files keeps Parakeet.
+        let packaged = put(&app, PARAKEET_FILE);
+        assert_eq!(pick(""), packaged);
+        // A file the person picked always wins, and network paths never do.
+        let custom = put(&base, "my-model.gguf");
+        assert_eq!(pick(&custom.to_string_lossy()), custom);
+        assert_eq!(pick(r"\\server\share\cohere-transcribe-2.0-nano-Q8_0.gguf"), packaged);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

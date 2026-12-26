@@ -273,6 +273,8 @@ fn words(
         }
         None if live.is_empty() => Some(if now.working {
             "Turning your speech into text."
+        } else if view.settings.live_preview && !crate::models::shows_live_words(&view.model_status.active_speech_id) {
+            "Your words appear when you finish, or in parts if you talk for longer."
         } else if view.settings.live_preview {
             "Your words appear here a couple of seconds after you start."
         } else {

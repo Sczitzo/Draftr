@@ -529,7 +529,7 @@ pub fn probe(s: &Settings) -> Result<String, String> {
             }
             let model = crate::storage::effective_speech_model(&s.speech_model);
             if !model.is_file() {
-                return Err("the Parakeet model file wasn't found".into());
+                return Err("the speech model file wasn't found".into());
             }
             let profile = dll_model_profile(&model);
             if profile.requires_v060 && !crate::storage::is_verified_v060_transcribe_dir(&dir) {
@@ -722,11 +722,10 @@ pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech
         }
     }
     if speech_id == crate::models::PARAKEET_ID {
-        let model = if crate::models::is_managed_transcribe_gguf_path(&settings.speech_model) {
-            crate::storage::effective_speech_model("")
-        } else {
-            crate::storage::effective_speech_model(&settings.speech_model)
-        };
+        let model = crate::models::parakeet_path(settings);
+        if !model.is_file() {
+            return Err("Parakeet Unified English 0.6B is not installed.".into());
+        }
         return DllEngine::load_with_language(
             &crate::storage::effective_transcribe_dir(&settings.transcribe_dir),
             &model,
@@ -738,7 +737,9 @@ pub fn load_for_speech_id(settings: &Settings, speech_id: &str) -> Result<Speech
     let Some(entry) = crate::models::find_speech_entry(speech_id) else {
         return Err(format!("Unknown speech model: {speech_id}"));
     };
-    let Some(model) = crate::models::managed_speech_model_path(entry) else {
+    let Some(model) = crate::models::installed_transcribe_model_path(entry)
+        .or_else(|| crate::models::managed_speech_model_path(entry))
+    else {
         return Err(format!("{} has no managed model file.", entry.name));
     };
     if !model.is_file() {

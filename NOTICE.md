@@ -4,9 +4,12 @@ The full terms appear in LICENSE.
 A packaged copy (package.bat) also carries `transcribe.dll` v0.6.0 from handy-computer/transcribe.cpp
 (https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0, MIT License; its ggml libraries
 and licenses are in `runtime\transcribe-0.6.0-cpu-vulkan\licenses`, with backward-compatible `0.4.2`
-fallback) and the Parakeet Unified 0.6B Q8_0 model file; their own licenses apply to them.
+fallback) and the speech model `cohere-transcribe-2.0-nano-Q8_0.gguf` (https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf,
+revision `e964315c3683c5c767418452ccce0819f455ac11`, upstream `CohereLabs/cohere-transcribe-2.0-nano`, Apache-2.0 License). Windows
+downloads up to 1.29.1 came with the Parakeet Unified 0.6B Q8_0 model file instead.
 
 Optional on-demand `transcribe.cpp` speech GGUF model catalog on Windows (downloaded only if requested by the user into `%APPDATA%\Draftr\models\speech\`):
+- parakeet-unified-en-0.6b-Q8_0.gguf (https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf, revision `7e948f21b7bdbac698d3318db9d350f1096f3b6c`, upstream `nvidia/parakeet-unified-en-0.6b`, NVIDIA Open Model License — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)
 - parakeet-ultra-Q8_0.gguf (https://huggingface.co/handy-computer/parakeet-ultra-gguf, revision `a1539be1b849ea7463b88343e5277b373d0c4ea9`, converted to GGUF and Q8_0-quantized without retraining by handy-computer from upstream `moondream/parakeet-ultra` commit `73175eb`, CC-BY-4.0 License — https://creativecommons.org/licenses/by/4.0/)
 - cohere-transcribe-2.0-nano-Q8_0.gguf (https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf, revision `e964315c3683c5c767418452ccce0819f455ac11`, upstream `CohereLabs/cohere-transcribe-2.0-nano`, Apache-2.0 License)
 - Qwen3-ASR-1.7B-Q5_K_M.gguf (https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf, revision `0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f`, upstream `Qwen/Qwen3-ASR-1.7B`, Apache-2.0 License)

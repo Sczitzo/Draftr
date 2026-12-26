@@ -67,9 +67,12 @@ class AssetTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
-    def test_the_bundled_model_is_never_hidden(self):
+    def test_everything_packaged_is_open_source_and_optional_models_are_named(self):
+        self.assertTrue(all(open_source for _, _, open_source in cl.BUNDLED))
         text = cl.report([], [], [])
-        self.assertIn("NVIDIA Open Model License (not an OSI-approved", text)
+        packaged, optional = text.split("## Optional speech downloads")
+        self.assertNotIn("not an OSI-approved", packaged)
+        self.assertIn("NVIDIA Open Model License (not an OSI-approved", optional)
 
 
 if __name__ == "__main__":

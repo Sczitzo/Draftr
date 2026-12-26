@@ -168,7 +168,10 @@ def resolve_runtime_dir(bundle: Path, explicit: Path | None) -> Path:
 def resolve_model_path(bundle: Path, explicit: Path | None) -> Path:
     if explicit is not None:
         return explicit.resolve()
-    return bundle / "models" / "parakeet-unified-en-0.6b-Q8_0.gguf"
+    models = bundle / "models"
+    parakeet = models / "parakeet-unified-en-0.6b-Q8_0.gguf"
+    cohere = models / "cohere-transcribe-2.0-nano-Q8_0.gguf"
+    return cohere if cohere.is_file() and not parakeet.is_file() else parakeet
 
 
 def _read_exact(stream, count: int) -> bytes:

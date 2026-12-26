@@ -12,10 +12,15 @@ if not exist "%RUNTIME%\transcribe.dll" (
   )
 )
 
-set "MODEL=%USERPROFILE%\.cache\huggingface\hub\models--handy-computer--parakeet-unified-en-0.6b-gguf\snapshots\7e948f21b7bdbac698d3318db9d350f1096f3b6c\parakeet-unified-en-0.6b-Q8_0.gguf"
+set "MODEL=%USERPROFILE%\.cache\huggingface\hub\models--handy-computer--cohere-transcribe-2.0-nano-gguf\snapshots\e964315c3683c5c767418452ccce0819f455ac11\cohere-transcribe-2.0-nano-Q8_0.gguf"
 if not exist "%MODEL%" (
-  if exist "%OUT%\models\parakeet-unified-en-0.6b-Q8_0.gguf" (
-    set "MODEL=%CD%\%OUT%\models\parakeet-unified-en-0.6b-Q8_0.gguf"
+  if exist "%OUT%\models\cohere-transcribe-2.0-nano-Q8_0.gguf" (
+    set "MODEL=%CD%\%OUT%\models\cohere-transcribe-2.0-nano-Q8_0.gguf"
+  )
+)
+if not exist "%MODEL%" (
+  if exist "%APPDATA%\Draftr\models\speech\cohere-transcribe-2.0-nano-Q8_0.gguf" (
+    set "MODEL=%APPDATA%\Draftr\models\speech\cohere-transcribe-2.0-nano-Q8_0.gguf"
   )
 )
 
@@ -27,9 +32,10 @@ if not exist "%RUNTIME%\transcribe.dll" (
 powershell -NoProfile -Command "$p = Join-Path $env:RUNTIME 'contract.json'; if (-not (Test-Path $p)) { Write-Error 'Missing contract.json in speech runtime'; exit 1 }; $c = Get-Content -Raw $p | ConvertFrom-Json; if ($c.version -ne '0.6.0' -or $c.header_hash -ne 'bbf5386cbd965136') { Write-Error ('Unexpected transcribe.cpp contract: version=' + $c.version + ' header_hash=' + $c.header_hash); exit 1 }" || exit /b 1
 if not exist "%MODEL%" (
   echo Speech model not found at "%MODEL%".
-  echo Download parakeet-unified-en-0.6b-Q8_0.gguf into dist\Draftr\models\ or HuggingFace cache.
+  echo Install Cohere Transcribe 2.0 Nano in Draftr's settings, or download cohere-transcribe-2.0-nano-Q8_0.gguf into dist\Draftr\models\.
   exit /b 1
 )
+powershell -NoProfile -Command "if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:MODEL).Hash -ne '2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89') { Write-Error 'The speech model is not the expected file'; exit 1 }" || exit /b 1
 
 cargo build --release --locked --manifest-path tools\live-input-service\Cargo.toml --target-dir target || exit /b 1
 cargo build --release --locked --manifest-path tools\live-input-setup\Cargo.toml --target-dir target || exit /b 1

@@ -16,6 +16,9 @@ on:
       - package.bat
       - tools/version_resource.rs
       - tools/verify_package.ps1
+      - tools/try_packaged_speech.py
+      - src/speech.rs
+      - src/storage.rs
       - tools/live-input-setup/**
       - tools/live-input-service/**
 
@@ -29,8 +32,8 @@ jobs:
     env:
       RUNTIME_URL: https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz
       RUNTIME_SHA256: d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f
-      MODEL_URL: https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf
-      MODEL_SHA256: 4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795
+      MODEL_URL: https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf
+      MODEL_SHA256: 2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -63,7 +66,7 @@ jobs:
           Get-Checked $env:RUNTIME_URL $archive $env:RUNTIME_SHA256
           & "$env:SystemRoot\System32\tar.exe" -xzf $archive -C $runtime --strip-components=1
           if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the speech runtime' }
-          Get-Checked $env:MODEL_URL 'dist\Draftr\models\parakeet-unified-en-0.6b-Q8_0.gguf' $env:MODEL_SHA256
+          Get-Checked $env:MODEL_URL 'dist\Draftr\models\cohere-transcribe-2.0-nano-Q8_0.gguf' $env:MODEL_SHA256
 
       # Runs without the update signing key, so package.bat skips update-manifest.json.
       # Windows signing isn't set up. When it is, sign the two live dictation helpers first, then
@@ -75,6 +78,9 @@ jobs:
       - name: Check the package
         shell: pwsh
         run: ./tools/verify_package.ps1
+
+      - name: Check that the packaged app understands speech
+        run: python tools/try_packaged_speech.py dist/Draftr
 
       - name: Record what was built
         shell: pwsh

@@ -203,11 +203,7 @@ fn is_valid_speech_model(settings: &Settings, preview: bool, id: &str) -> bool {
     if id == PARAKEET {
         let probe_parakeet = Settings {
             speech_engine: SpeechChoice::Transcribe,
-            speech_model: if models::is_managed_transcribe_gguf_path(&settings.speech_model) {
-                String::new()
-            } else {
-                settings.speech_model.clone()
-            },
+            speech_model: models::parakeet_path(settings).to_string_lossy().into_owned(),
             ..settings.clone()
         };
         return speech::probe(&probe_parakeet).is_ok();
@@ -215,7 +211,7 @@ fn is_valid_speech_model(settings: &Settings, preview: bool, id: &str) -> bool {
     #[cfg(not(target_os = "macos"))]
     if id.starts_with("transcribe:") {
         return storage::transcribe_v060_installed(settings)
-            && models::installed_managed_transcribe_models(&models::speech_models_dir())
+            && models::installed_transcribe_models()
                 .into_iter()
                 .any(|entry| entry.id == id);
     }
@@ -269,13 +265,10 @@ pub fn set_speech_model(core: &Core, id: &str) -> bool {
                 let Some(entry) = models::find_speech_entry(id) else {
                     return false;
                 };
-                if entry.backend != models::SpeechBackendKind::TranscribeGguf {
-                    return false;
-                }
-                let Some(model_path) = models::managed_speech_model_path(entry) else {
+                let Some(model_path) = models::installed_transcribe_model_path(entry) else {
                     return false;
                 };
-                if !model_path.is_file() || !storage::transcribe_v060_installed(s) {
+                if !storage::transcribe_v060_installed(s) {
                     return false;
                 }
                 apply_transcribe_speech_selection(s, id, Some(&model_path))

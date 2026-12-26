@@ -57,7 +57,13 @@ ASSET_ENDINGS = {".ttf", ".otf", ".ttc", ".woff", ".woff2", ".wav", ".mp3", ".og
 # Shipped next to the app without being a Rust package. Reported, never hidden.
 BUNDLED = (
     ("transcribe.cpp 0.6.0 speech runtime", "MIT", True),
+    ("Cohere Transcribe 2.0 Nano speech model", "Apache-2.0", True),
+)
+# Speech and AI models that people can choose to download in the app.
+OPTIONAL = (
     ("Parakeet Unified 0.6B speech model", "NVIDIA Open Model License", False),
+    ("Parakeet Ultra 0.6B speech model", "CC-BY-4.0", False),
+    ("Qwen3-ASR 1.7B speech model", "Apache-2.0", True),
 )
 
 
@@ -184,10 +190,11 @@ def report(packages, assets, problems):
     lines = ["# Draftr licence check", ""]
     lines.append("Every package, font and sound passed." if not problems else "Needs a decision:")
     lines += [f"- {problem}" for problem in problems]
-    lines += ["", "## Shipped beside the app", ""]
-    for name, license_name, open_source in BUNDLED:
-        note = "" if open_source else " (not an OSI-approved open source licence)"
-        lines.append(f"- {name}: {license_name}{note}")
+    for title, parts in (("Shipped beside the app", BUNDLED), ("Optional speech downloads", OPTIONAL)):
+        lines += ["", f"## {title}", ""]
+        for name, license_name, open_source in parts:
+            note = "" if open_source else " (not an OSI-approved open source licence)"
+            lines.append(f"- {name}: {license_name}{note}")
     lines += ["", "## Fonts and sounds", ""]
     lines += [f"- {folder} ({count} files): {name}, from {credit}" for folder, count, name, credit in assets]
     lines += ["", f"## Rust packages ({len(packages)})", "", "| Package | Version | Licence | Exception |", "| --- | --- | --- | --- |"]

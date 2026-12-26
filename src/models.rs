@@ -77,14 +77,14 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     SpeechCatalogEntry {
         id: PARAKEET_ID,
         backend: SpeechBackendKind::BuiltinParakeet,
-        filename: "",
-        download_url: "",
-        sha256: "",
+        filename: storage::PARAKEET_FILE,
+        download_url: "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf",
+        sha256: "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
         name: "Parakeet Unified English 0.6B",
-        tag: "Built-in · Fastest English",
-        size_mb: 640,
+        tag: "Live words · English",
+        size_mb: 698,
         ram_note: "GPU memory use varies",
-        note: "English only. Automatic GPU selection with CPU fallback and custom Dictionary boosting (v0.6.0).",
+        note: "English only, and shows words while you speak. Automatic GPU selection with CPU fallback and custom Dictionary boosting (v0.6.0).",
     },
     #[cfg(not(target_os = "macos"))]
     SpeechCatalogEntry {
@@ -103,7 +103,7 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
     SpeechCatalogEntry {
         id: COHERE_NANO_ID,
         backend: SpeechBackendKind::TranscribeGguf,
-        filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        filename: storage::COHERE_FILE,
         download_url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf",
         sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
         name: "Cohere Transcribe 2.0 Nano (Q8_0)",
@@ -369,6 +369,24 @@ pub fn managed_speech_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> 
     Some(speech_models_dir().join(entry.filename))
 }
 
+/// Whether words appear while someone is still speaking. The newer transcribe.cpp models show
+/// them after the recording, or in parts during a long one (see `speech::dll_model_profile`).
+pub fn shows_live_words(speech_id: &str) -> bool {
+    find_speech_entry(speech_id).is_none_or(|entry| entry.backend != SpeechBackendKind::TranscribeGguf)
+}
+
+/// A model for the bundled speech engine, downloaded or packaged beside the program.
+pub fn installed_transcribe_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> {
+    if entry.backend != SpeechBackendKind::TranscribeGguf || entry.filename.is_empty() {
+        return None;
+    }
+    [Some(speech_models_dir()), storage::packaged_models_dir()]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(entry.filename))
+        .find(|file| is_installed_transcribe_gguf_file(file))
+}
+
 pub fn managed_whisper_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> {
     managed_speech_model_path(entry)
 }
@@ -418,6 +436,15 @@ pub fn installed_managed_whisper_models(dir: &Path) -> Vec<&'static SpeechCatalo
         .collect()
 }
 
+/// Every downloaded or packaged model for the bundled speech engine, apart from Parakeet.
+pub fn installed_transcribe_models() -> Vec<&'static SpeechCatalogEntry> {
+    SPEECH_CATALOG
+        .iter()
+        .filter(|entry| installed_transcribe_model_path(entry).is_some())
+        .collect()
+}
+
+#[cfg(test)]
 pub fn installed_managed_transcribe_models(dir: &Path) -> Vec<&'static SpeechCatalogEntry> {
     SPEECH_CATALOG
         .iter()
@@ -499,6 +526,18 @@ fn resolve_active_speech_id(
 }
 
 pub fn active_speech_id(settings: &Settings) -> String {
+    // Name the model that really loads, which can differ from a saved path that is gone.
+    let effective = storage::effective_speech_model(&settings.speech_model);
+    let on_disk;
+    let settings = if effective.is_file() {
+        on_disk = Settings {
+            speech_model: effective.to_string_lossy().into_owned(),
+            ..settings.clone()
+        };
+        &on_disk
+    } else {
+        settings
+    };
     let parakeet_ok = parakeet_installed(settings)
         || (is_managed_transcribe_gguf_path(&settings.speech_model)
             && Path::new(settings.speech_model.trim()).is_file()
@@ -551,14 +590,15 @@ pub fn qwen3_asr_installed() -> bool {
     }
 }
 
+/// The Parakeet file these settings would use. It may not exist.
+pub fn parakeet_path(settings: &Settings) -> PathBuf {
+    let custom = &settings.speech_model;
+    storage::parakeet_model(if is_managed_transcribe_gguf_path(custom) { "" } else { custom })
+}
+
 pub fn parakeet_installed(settings: &Settings) -> bool {
     let dir = storage::effective_transcribe_dir(&settings.transcribe_dir);
-    let model = if is_managed_transcribe_gguf_path(&settings.speech_model) {
-        storage::effective_speech_model("")
-    } else {
-        storage::effective_speech_model(&settings.speech_model)
-    };
-    dir.join("transcribe.dll").is_file() && model.is_file()
+    dir.join("transcribe.dll").is_file() && parakeet_path(settings).is_file()
 }
 
 pub use crate::insights::{measure_local_model_storage_in_dirs, ModelStorageSummary};
@@ -628,15 +668,14 @@ pub fn measure_local_model_storage(settings: &Settings, preview: bool) -> ModelS
     }
 
     let speech_dir = speech_models_dir();
-    let parakeet_file = if is_managed_transcribe_gguf_path(&settings.speech_model) {
-        storage::effective_speech_model("")
-    } else {
-        storage::effective_speech_model(&settings.speech_model)
-    };
+    // Files outside the download folder: packaged with the app, or the person's own.
+    let mut other_files = vec![storage::effective_speech_model(&settings.speech_model), parakeet_path(settings)];
+    other_files.extend(SPEECH_CATALOG.iter().filter_map(installed_transcribe_model_path));
+    other_files.retain(|file| file.is_file() && !file.starts_with(&speech_dir));
+    other_files.sort();
+    other_files.dedup();
     let mut speech_paths: Vec<&Path> = vec![speech_dir.as_path()];
-    if parakeet_file.is_file() {
-        speech_paths.push(parakeet_file.as_path());
-    }
+    speech_paths.extend(other_files.iter().map(PathBuf::as_path));
 
     let llm_models = local_llm::models_dir();
     let whisper_rt = whisper_runtime_dir();
@@ -771,9 +810,6 @@ impl InstallManager {
             },
             "speech" => match find_speech_entry(id) {
                 Some(entry) if !entry.filename.is_empty() => (id.to_owned(), entry.name.to_owned()),
-                Some(entry) if entry.id == PARAKEET_ID => {
-                    return json!({"ok": false, "message": "Parakeet is included in the full offline Windows ZIP release. Extract the full ZIP or install a Whisper model instead."})
-                }
                 _ => {
                     return json!({"ok": false, "message": "That speech model cannot be downloaded."})
                 }
@@ -947,7 +983,7 @@ impl InstallManager {
             return Err("This native macOS speech helper must be built or bundled cleanly inside Draftr.app.".into());
         }
         let entry = find_speech_entry(id).ok_or_else(|| "Unknown speech model.".to_string())?;
-        if entry.backend == SpeechBackendKind::TranscribeGguf {
+        if matches!(entry.backend, SpeechBackendKind::TranscribeGguf | SpeechBackendKind::BuiltinParakeet) {
             if !cfg!(windows) {
                 return Err("This speech model requires the Windows transcribe.cpp engine.".into());
             }
@@ -3247,7 +3283,7 @@ pub fn catalog_snapshot(
                 },
                 SpeechBackendKind::TranscribeGguf => {
                     storage::transcribe_v060_installed(settings)
-                        && is_installed_transcribe_gguf_file(&models_dir.join(entry.filename))
+                        && installed_transcribe_model_path(entry).is_some()
                 }
                 SpeechBackendKind::WhisperCpp => {
                     has_whisper_cli && is_installed_whisper_file(&models_dir.join(entry.filename))
@@ -4124,8 +4160,18 @@ mod tests {
         let ultra = find_speech_entry(PARAKEET_ULTRA_ID).expect("Parakeet Ultra entry missing");
         let cohere = find_speech_entry(COHERE_NANO_ID).expect("Cohere Nano entry missing");
         let qwen = find_speech_entry(QWEN3_ASR_1_7B_ID).expect("Qwen3-ASR 1.7B entry missing");
+        let parakeet = find_speech_entry(PARAKEET_ID).expect("Parakeet entry missing");
+        assert_eq!(parakeet.backend, SpeechBackendKind::BuiltinParakeet);
+        assert!(parakeet.download_url.contains(storage::PARAKEET_REVISION));
         for entry in [ultra, cohere, qwen] {
             assert_eq!(entry.backend, SpeechBackendKind::TranscribeGguf);
+        }
+        assert!(shows_live_words(PARAKEET_ID) && shows_live_words("whisper-cpp"));
+        for entry in [ultra, cohere, qwen] {
+            assert!(!shows_live_words(entry.id), "{}", entry.id);
+        }
+        for entry in [parakeet, ultra, cohere, qwen] {
+            assert!(entry.download_url.ends_with(entry.filename));
             assert_eq!(entry.sha256.len(), 64);
             assert!(entry.sha256.chars().all(|c| c.is_ascii_hexdigit()));
             assert!(entry.download_url.starts_with("https://huggingface.co/"));

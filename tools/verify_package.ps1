@@ -34,8 +34,8 @@ foreach ($name in $ours.Keys) {
 }
 
 # Everything else must be the model, the speech runtime or the licence texts.
-$model = 'models\parakeet-unified-en-0.6b-Q8_0.gguf'
-$modelHash = '4B50B6DD862BF6E346929AAF4F5EAACEC003BFA3F56462D6C874B41EF2F38795'
+$model = 'models\cohere-transcribe-2.0-nano-Q8_0.gguf'
+$modelHash = '2AFB16BCE03E75F2C25AEFC3DBC0EABA8734A98A6DDB3BBA50147D6B6FCBCD89'
 $runtime = 'runtime\transcribe-0.6.0-cpu-vulkan\'
 $required = @($model, "${runtime}transcribe.dll", "${runtime}contract.json", 'LICENSE', 'NOTICE.md')
 $files = @(Get-ChildItem -Recurse -File $Package | ForEach-Object { $_.FullName.Substring($Package.Length + 1) })

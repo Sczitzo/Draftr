@@ -3689,7 +3689,7 @@ impl DraftrApp {
             }
             #[cfg(not(target_os = "macos"))]
             if !self.preview() {
-                for entry in models::installed_managed_transcribe_models(&models::speech_models_dir()) {
+                for entry in models::installed_transcribe_models() {
                     installed_speech_ids.insert(entry.id.to_owned());
                 }
             }

@@ -663,7 +663,7 @@ fn render_privacy_architecture_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<
                 ),
                 (
                     "Graphics memory use",
-                    "On Windows, Parakeet automatically tries the GPU and falls back to the CPU. Speech recognition can keep graphics memory in use while ready. Built-in AI cleanup releases its own graphics memory after idle timeout or when a fullscreen 3D game starts.",
+                    "On Windows, speech recognition automatically tries the GPU and falls back to the CPU. It can keep graphics memory in use while ready. Built-in AI cleanup releases its own graphics memory after idle timeout or when a fullscreen 3D game starts.",
                 ),
                 (
                     "Pure Rust + MIT / Apache-2.0 open source",
