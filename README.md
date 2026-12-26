@@ -133,9 +133,9 @@ The desktop app needs the model and runtime alongside it. Normal in-app updates 
 #### Remove Draftr from Windows
 
 1. If you saved cloud AI keys in Draftr, clear them in its settings. Skip this if another app uses the same keys, because they are shared.
-2. If you set up live dictation in text fields, open its setting and choose **Remove setup** (**Remove it** in the Command deck and The Line styles). Then restart Windows.
-3. If you turned on `draftr://` links, choose **Unregister draftr:// protocol** in the Integrations settings.
-4. Right-click the Draftr tray icon and choose **Quit**.
+2. If you turned on `draftr://` links, choose **Unregister draftr:// protocol** in the Integrations settings. In the Command deck and The Line styles, turn off **Open draftr:// links** under Connections.
+3. If you set up live dictation in text fields, open its setting and choose **Remove setup** (**Remove it** in the Command deck and The Line styles).
+4. Right-click the Draftr tray icon and choose **Quit**. If you did step 3, restart Windows now.
 5. Delete the folder you extracted, and any startup shortcut you made.
 6. To erase your notes, history, settings and downloaded models too, delete `%APPDATA%\Draftr` and `%LOCALAPPDATA%\Draftr`. This cannot be undone.
 

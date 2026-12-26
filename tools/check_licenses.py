@@ -33,6 +33,10 @@ EXCEPTIONS = {
         {"CDLA-Permissive-2.0"},
         "Mozilla's list of certificate authorities. This is data under an open data licence.",
     ),
+    "hexf-parse": (
+        {"CC0-1.0"},
+        "Public domain number parser used by the wgpu graphics library. The OSI has not reviewed CC0.",
+    ),
     "epaint_default_fonts": (
         {"LicenseRef-UFL-1.0", "UFL-1.0", "Ubuntu-font-1.0"},
         "The Ubuntu font that egui embeds. Its licence allows free use and bundling.",
@@ -46,6 +50,9 @@ ASSETS = {
     "assets/fonts": ("OFL-1.1", ("Sora",), r"Sora-SemiBold\.ttf"),
     "assets/sounds": ("CC0-1.0", (VCSL, FANTASY), r"(deck|line)-[a-z]+(-2)?\.wav"),
 }
+
+# Nothing with these endings may sit outside the folders above.
+ASSET_ENDINGS = {".ttf", ".otf", ".ttc", ".woff", ".woff2", ".wav", ".mp3", ".ogg", ".flac", ".m4a"}
 
 # Shipped next to the app without being a Rust package. Reported, never hidden.
 BUNDLED = (
@@ -132,6 +139,15 @@ def check_packages(packages):
     return rows, problems
 
 
+def tracked_files(root):
+    if not (root / ".git").exists():
+        return sorted(p for p in root.rglob("*") if p.is_file())
+    names = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z"], check=True, stdout=subprocess.PIPE,
+    ).stdout.decode("utf-8")
+    return [root / name for name in names.split("\0") if name]
+
+
 def check_assets(root):
     rows, problems = [], []
     notice = (root / "NOTICE.md").read_text(encoding="utf-8")
@@ -147,6 +163,10 @@ def check_assets(root):
             if credit not in notice:
                 problems.append(f"{folder}: NOTICE.md no longer credits {credit}")
         rows.append((folder, len(files), license_name, ", ".join(credits)))
+    known = [root / folder for folder in ASSETS]
+    for path in tracked_files(root):
+        if path.suffix.lower() in ASSET_ENDINGS and not any(k in path.parents for k in known):
+            problems.append(f"{path.relative_to(root).as_posix()}: no source is recorded for this file")
     return rows, problems
 
 
@@ -155,8 +175,9 @@ def shipped_packages(manifest):
         ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(manifest)],
         check=True, stdout=subprocess.PIPE,
     ).stdout
-    # A package without a source is Draftr's own code.
-    return [p for p in json.loads(output)["packages"] if p["source"]]
+    # Only Draftr's own package is skipped. A copied-in package still needs a licence.
+    own = str(manifest.resolve())
+    return [p for p in json.loads(output)["packages"] if str(Path(p["manifest_path"]).resolve()) != own]
 
 
 def report(packages, assets, problems):

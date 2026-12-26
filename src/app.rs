@@ -1001,7 +1001,10 @@ impl DraftrApp {
 
         let profile = opts.preview_profile().unwrap_or_else(storage::data_dir);
 
-        let (core, rx) = Core::new(settings.clone(), preview);
+        // The engine thread starts before the rest of the app, so it needs to know now.
+        let mut core_settings = settings.clone();
+        core_settings.privacy_notice_pending |= opts.is_fresh_install && !preview;
+        let (core, rx) = Core::new(core_settings, preview);
         let engine_ctx = cc.egui_ctx.clone();
         core.set_ui_wake(Arc::new(move || engine_ctx.request_repaint()));
         if opts.screenshot.is_some() && opts.demo_recording {
@@ -1438,7 +1441,8 @@ impl DraftrApp {
         lantern_state.set_demo_mode(preview);
         lantern_state.set_exclude_from_capture(settings.exclude_from_capture);
 
-        let show_mode_picker = opts.is_fresh_install
+        // Someone who quit at the privacy notice hasn't picked a mode yet either.
+        let show_mode_picker = (opts.is_fresh_install || settings.privacy_notice_pending)
             && !settings.mode_chosen
             && !preview
             && opts.hardware_trial.is_none();
@@ -1706,7 +1710,8 @@ impl DraftrApp {
             cfg!(windows),
             storage::transcribe_v060_installed(&app.settings),
             storage::is_legacy_or_default_transcribe_dir(Path::new(&app.settings.transcribe_dir)),
-        ) {
+        ) && !show_privacy_notice
+        {
             let _ = app.runtime.installer.start(
                 "speech_runtime",
                 "transcribe-0.6.0",
@@ -12673,6 +12678,11 @@ impl DraftrApp {
         }
         let Some(actions) = self.runtime.poll_tray() else { return };
         for a in actions {
+            // Nothing else may start, or open above the notice, before the reader continues.
+            if self.show_privacy_notice && !matches!(a, TrayAction::Quit) {
+                winput::show_window(self.hwnd);
+                continue;
+            }
             if matches!(a, TrayAction::Open | TrayAction::Settings | TrayAction::ReportProblem)
                 || (matches!(a, TrayAction::PromptLab) && !self.settings.dictation_only)
             {
@@ -13527,10 +13537,10 @@ impl DraftrApp {
             Some(Choice::Continue) => {
                 self.show_privacy_notice = false;
                 self.settings.privacy_notice_pending = false;
-                // The mode picker saves when it closes. Saving here would make a new user who
-                // quits at the picker look like a returning one.
-                if !self.show_mode_picker {
-                    self.persist();
+                self.persist();
+                if cfg!(target_os = "macos") {
+                    // Held back at launch, because it can fetch Apple's speech files.
+                    self.core.send(Cmd::ReloadEngine);
                 }
                 if let Some((delay, silent)) =
                     launch_update_check(self.preview(), false, self.settings.auto_check_updates)
@@ -27225,7 +27235,10 @@ mod close_policy_tests {
             texts
         };
 
-        for size in [vec2(920.0, 720.0), vec2(480.0, 760.0)] {
+        let looks = crate::look_style::Look::ALL;
+        let sizes = [vec2(920.0, 720.0), vec2(480.0, 760.0)];
+        for (look, size) in looks.into_iter().flat_map(|l| sizes.map(|s| (l, s))) {
+            app.settings.look = look;
             for _ in 0..3 {
                 run(&mut app, size, vec![]);
             }
@@ -27242,6 +27255,7 @@ mod close_policy_tests {
             );
         }
 
+        app.settings.look = crate::look_style::Look::Original;
         let size = vec2(920.0, 720.0);
         run(
             &mut app,

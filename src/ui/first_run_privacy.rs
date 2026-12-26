@@ -20,7 +20,7 @@ const POINTS: [(&str, &str); 5] = [
     ),
     (
         "Downloads",
-        "Speech and AI models come from GitHub, Hugging Face or Ollama when you ask for them.",
+        "Speech and AI models come from GitHub, Hugging Face, Ollama or Apple when you need them. After an update, Draftr may fetch a matching speech engine by itself.",
     ),
     (
         "Paid AI",
@@ -28,7 +28,7 @@ const POINTS: [(&str, &str); 5] = [
     ),
     (
         "AI assistants",
-        "An assistant that you connect can read your meetings, notes and tasks.",
+        "An assistant that you connect can read your dictations, meetings, notes, tasks, words and insights.",
     ),
     (
         "Comments and reports",

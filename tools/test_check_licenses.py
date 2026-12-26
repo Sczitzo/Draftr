@@ -56,11 +56,14 @@ class AssetTests(unittest.TestCase):
             (root / "assets/sounds").mkdir()
             (root / "assets/fonts/Sora-SemiBold.ttf").touch()
             (root / "assets/sounds/borrowed.wav").touch()
+            (root / "src").mkdir()
+            (root / "src/stray.MP3").touch()
             (root / "NOTICE.md").write_text(f"Sora, {cl.VCSL}", encoding="utf-8")
             problems = cl.check_assets(root)[1]
-        self.assertEqual(len(problems), 2)
+        self.assertEqual(len(problems), 3)
         self.assertIn("borrowed.wav", problems[0])
         self.assertIn(cl.FANTASY, problems[1])
+        self.assertIn("src/stray.MP3", problems[2])
 
 
 class ReportTests(unittest.TestCase):

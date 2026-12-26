@@ -6,11 +6,11 @@ Draftr has no accounts, ads or usage tracking. Speech recognition runs on your c
 
 On a new installation, Draftr shows a summary of this list first and sends nothing until you choose **Continue**. This applies to versions after 1.29.1.
 
-- **Update check:** on launch, Draftr asks GitHub whether a newer version exists. Turn this off in the first-launch summary, or later in **App Preferences → System & Connections → Check for updates on launch**.
+- **Update check:** on launch, Draftr asks GitHub whether a newer version exists. Turn this off in the first-launch summary, or later in **App Preferences → System & Connections → Check for updates on launch** (called **Look for updates when I start** in the Command deck and The Line styles).
 - **Downloads:** when you choose to install an update, a speech model or an AI model, Draftr downloads it from GitHub or Hugging Face, or through Ollama if you use it. After an update, Draftr may download a matching speech engine from GitHub by itself. On a Mac, Apple's speech files come from Apple.
-- **Paid cloud AI, off by default:** only after you turn on **Paid cloud AI**, and a key for Anthropic, OpenAI, Google Gemini or ElevenLabs is present, Draftr sends that service the text, audio or screenshot needed for the feature you use. Keys already saved in your Windows user settings count.
-- **AI assistants you connect:** if you connect an AI assistant to Draftr, it can read your meetings, notes and tasks, and may send them to its own provider.
-- **Comments and problem reports:** only when you press send. We receive your message, the app version, any contact details you type, and, for problem reports, technical details you can view first. We also store a scrambled form of your internet address to limit spam, not the address itself. Cloudflare hosts this service.
+- **Paid cloud AI, off by default:** only after you turn on **Allow paid cloud APIs** (called **Allow paid AI** in the Command deck and The Line styles), and a key for Anthropic, OpenAI, Google Gemini or ElevenLabs is present, Draftr sends that service the text, audio or screenshot needed for the feature you use. Samples of ElevenLabs voices come from Google's storage servers. Keys already saved in your Windows user settings count.
+- **AI assistants you connect:** if you connect an AI assistant to Draftr, it can read your dictation history, meetings, notes, tasks, dictionary, snippets and insights, and may send them to its own provider.
+- **Comments and problem reports:** only when you press send. We receive your message, the app version, any contact details you type, and, for problem reports, technical details you can view first. We store a scrambled form of your internet address with it to limit spam. Cloudflare hosts this service, and its short-term request logs can hold the address itself for up to 7 days.
 - **Open on GitHub:** this passes your app version and system details to GitHub. Anything you post there is public.
 
 ## Other companies' policies
