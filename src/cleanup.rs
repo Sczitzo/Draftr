@@ -6062,6 +6062,16 @@ pub fn ask_screen_assistant(
 mod local_tests {
     use super::*;
 
+    /// Ends a test server's reply, then reads until the app hangs up. The app sends a request in two
+    /// parts. Hanging up before the second one arrives resets the connection and can lose the reply.
+    fn finish_reply(stream: &mut std::net::TcpStream) {
+        use std::io::{Read, Write};
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        while matches!(stream.read(&mut [0u8; 2048]), Ok(n) if n > 0) {}
+    }
+
     #[test]
     fn cleanup_preserves_content_but_allows_presentation() {
         for (raw, formatted) in [
@@ -9474,8 +9484,7 @@ mod local_tests {
                 let _ = stream.read(&mut req);
                 let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-                let _ = stream.shutdown(std::net::Shutdown::Write);
+                finish_reply(&mut stream);
             }
         });
         let t0 = Instant::now();
@@ -9648,9 +9657,7 @@ mod local_tests {
                     let _ = stream.write_all(hdr.as_bytes());
                     let _ = stream.write_all(big_body.as_bytes());
                 }
-                let _ = stream.flush();
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                std::thread::sleep(Duration::from_millis(20));
+                finish_reply(&mut stream);
             }
         });
         let url = format!("http://{err_addr}");

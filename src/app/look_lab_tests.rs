@@ -10,6 +10,9 @@ use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{Key, Modifiers};
 
 const PROMPT: &str = "Update the Settings page so new people can find their hotkey.";
+/// Folders as this computer writes them. A Mac doesn't split a folder's name at a backslash.
+const SITE: &str = if cfg!(windows) { r"C:\code\website" } else { "/Users/me/code/website" };
+const TOOLS: &str = if cfg!(windows) { r"C:\code\tools" } else { "/Users/me/code/tools" };
 const HELP: [&str; 2] = ["Say how you'll know it worked", "Say which files may change"];
 
 fn assessment(score: f32) -> LabAssessmentView {
@@ -47,8 +50,8 @@ fn lab(label: &str) -> (std::path::PathBuf, DraftrApp) {
     app.runtime.retained = vec![("A rescued rewrite.".into(), "You cancelled this rewrite".into())];
     app.runtime.sync_retained_ids();
     app.favorites = vec![Favorite { name: "Stand-up".into(), text: "Summarize the stand-up.".into(), uses: 3, ..Default::default() }];
-    app.settings.lab_recent_folders = vec![r"C:\code\website".into()];
-    app.settings.vibe_coding_roots = vec![r"C:\code\tools".into()];
+    app.settings.lab_recent_folders = vec![SITE.into()];
+    app.settings.vibe_coding_roots = vec![TOOLS.into()];
     fill(&mut app);
     (path, app)
 }
@@ -209,13 +212,13 @@ fn a_project_folder_shows_what_is_shared_before_anything_is_sent() {
                 assert!(does.iter().any(right), "{at}: {name} did not do its job");
             };
             expect(&mut app, "Choose a folder", &|a| matches!(a, UiAction::LabBrowseProjectFolder));
-            expect(&mut app, "Use website", &|a| matches!(a, UiAction::LabSetProjectFolder(Some(f)) if f == r"C:\code\website"));
-            expect(&mut app, "Use tools", &|a| matches!(a, UiAction::LabSetProjectFolder(Some(f)) if f == r"C:\code\tools"));
+            expect(&mut app, "Use website", &|a| matches!(a, UiAction::LabSetProjectFolder(Some(f)) if f == SITE));
+            expect(&mut app, "Use tools", &|a| matches!(a, UiAction::LabSetProjectFolder(Some(f)) if f == TOOLS));
             expect(&mut app, "Clear recent folders", &|a| matches!(a, UiAction::LabClearRecentFolders));
             app.lab_ui.project_path_input = r"D:\work".into();
             expect(&mut app, "Use this path", &|a| matches!(a, UiAction::LabSetProjectFolder(Some(f)) if f == r"D:\work"));
 
-            (app.lab_ui.project_folder, app.lab_ui.project_preview) = (Some(r"C:\code\website".into()), Some(preview()));
+            (app.lab_ui.project_folder, app.lab_ui.project_preview) = (Some(SITE.into()), Some(preview()));
             let seen = stage.run(&mut app, vec![]);
             let all: String = seen.texts.iter().map(|t| t.0.trim()).collect::<Vec<_>>().join(" ");
             for words in ["Sent to Built-in AI on this PC", ".env/key files skipped", "settings.js", "npm test"] {
@@ -322,7 +325,7 @@ fn the_page_says_how_the_project_folder_is_doing() {
     let (path, mut app) = lab("look-lab-folder-state");
     for look in LOOKS {
         fill(&mut app);
-        app.lab_ui.project_folder = Some(r"C:\code\website".into());
+        app.lab_ui.project_folder = Some(SITE.into());
         app.lab_ui.project_scanning = true;
         let stage = Stage::at(&mut app, look, WINDOWS[1], Page::Lab);
         assert!(stage.run(&mut app, vec![]).says("Reading the folder"), "{look:?}");
@@ -441,9 +444,9 @@ fn assert_all_states_are_tidy(look: Look, label: &str) {
                 "folder" => (lab.show_project_popover, lab.project_error) = (true, Some("That folder could not be opened.".into())),
                 "shared" => {
                     (lab.show_project_popover, lab.show_project_context_preview) = (true, true);
-                    (lab.project_folder, lab.project_preview) = (Some(r"C:\code\website".into()), Some(preview()));
+                    (lab.project_folder, lab.project_preview) = (Some(SITE.into()), Some(preview()));
                 }
-                "reading" => (lab.project_folder, lab.project_scanning) = (Some(r"C:\code\website".into()), true),
+                "reading" => (lab.project_folder, lab.project_scanning) = (Some(SITE.into()), true),
                 _ => {}
             }
             app.lab_ui.show_library = state.ends_with("library");
