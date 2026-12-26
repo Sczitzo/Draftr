@@ -55,7 +55,7 @@ cargo build --release --locked
 ## Project Guardrails
 
 - **100% Pure Rust UI & Runtime:** Keep `draftr` pure Rust with zero WebView2, Electron, Tauri, Node.js, or Python runtime dependencies.
-- **Permissive Licenses Only:** New crates or adapted code must use permissive licenses (`MIT`, `Apache-2.0`, or `BSD` — never `GPL`, `AGPL`, or `MPL-2.0`) and be recorded in [`NOTICE.md`](NOTICE.md).
+- **Permissive Licenses Only:** New crates or adapted code must use permissive licenses (`MIT`, `Apache-2.0`, or `BSD` — never `GPL`, `AGPL`, or `MPL-2.0`) and be recorded in [`NOTICE.md`](NOTICE.md). GitHub checks this with `python tools/check_licenses.py`.
 - **Privacy & Zero Telemetry:** Never store API keys on disk or log draft/user prose into `diagnostics-log.txt`.
 - **Keep `src/` Formatting Clean:** Do not run `cargo fmt` across unrelated files; keep diffs focused on your change.
 

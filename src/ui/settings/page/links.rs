@@ -461,6 +461,8 @@ fn live_typing(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
                     }
                 }
             });
+            note(ui, cx.p, crate::ui::settings::LIVE_SETUP_NOTICE);
+            ui.add_space(8.0);
             if failed {
                 cx.warn(ui, "Windows didn't finish the setup. You can try again.");
             }

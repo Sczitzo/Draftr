@@ -9655,6 +9655,10 @@ pub(crate) fn render_system_shortcuts_card(ui: &mut Ui, p: &Palette, view: &UiVi
     view.tour_registry.track("settings.system_shortcuts", &card.response);
 }
 
+/// Shown beside the button that adds Draftr's Windows input method.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const LIVE_SETUP_NOTICE: &str = "This adds a Draftr input method to Windows and asks for administrator approval. Removing it asks for approval again.";
+
 #[cfg(windows)]
 pub(crate) fn render_codex_live_setup(
     ui: &mut Ui,
@@ -9691,6 +9695,7 @@ pub(crate) fn render_codex_live_setup(
                         actions.push(UiAction::RequestCodexLiveSetup(!installed));
                     }
                 });
+                ui.add(egui::Label::new(RichText::new(LIVE_SETUP_NOTICE).size(12.5).color(p.muted)).wrap());
                 if failed {
                     ui.label("Windows input setup didn’t finish. You can try again.");
                 }
