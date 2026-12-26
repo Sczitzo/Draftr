@@ -1054,7 +1054,7 @@ fn render_window_options_body(
                             ui,
                             p,
                             "Live word preview",
-                            Some("Show partial words inside Draftr while speaking."),
+                            Some(crate::models::no_live_words_note(&view.model_status.active_speech_id).unwrap_or("Show partial words inside Draftr while speaking.")),
                             &mut live,
                         )
                         .0

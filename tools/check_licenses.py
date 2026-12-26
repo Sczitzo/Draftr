@@ -64,6 +64,7 @@ OPTIONAL = (
     ("Parakeet Unified 0.6B speech model", "NVIDIA Open Model License", False),
     ("Parakeet Ultra 0.6B speech model", "CC-BY-4.0", False),
     ("Qwen3-ASR 1.7B speech model", "Apache-2.0", True),
+    ("Whisper speech models", "MIT", True),
 )
 
 

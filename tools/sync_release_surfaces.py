@@ -881,8 +881,8 @@ def build_reddit_brief(
             f"({dist_metrics.file_count} files)"
         )
         if dist_metrics.model_mb_1dp:
-            lines.append(f"- Bundled offline CPU English speech model: **{dist_metrics.model_mb_1dp} MB** (no dedicated GPU needed)")
-    lines.append(f"- In-app updates: **~{update_mb} MB** executables only (reuses your local English speech model)")
+            lines.append(f"- Bundled offline CPU speech model: **{dist_metrics.model_mb_1dp} MB** (no dedicated GPU needed)")
+    lines.append(f"- In-app updates: **~{update_mb} MB** executables only (reuses your local speech model)")
     lines.extend(["", "## Latest Release Highlights", f"- Summary: {summary}"])
     for title, detail in highlights:
         lines.append(f"- **{title}:** {detail}")

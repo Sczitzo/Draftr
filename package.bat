@@ -54,6 +54,8 @@ xcopy /e /i /q /y "%RUNTIME%" "%STAGE%\runtime\transcribe-0.6.0-cpu-vulkan" >nul
 copy /y "%MODEL%" "%STAGE%\models\" >nul || exit /b 1
 copy /y NOTICE.md "%STAGE%\" >nul || exit /b 1
 copy /y LICENSE "%STAGE%\" >nul || exit /b 1
+rem The speech model's own licence travels with it.
+copy /y licenses\Apache-2.0.txt "%STAGE%\models\LICENSE-cohere-transcribe.txt" >nul || exit /b 1
 powershell -NoProfile -Command "foreach ($name in @('draftr-live-input-setup.exe','draftr_live_input_service.dll')) { if ((Get-FileHash ('target\release\' + $name)).Hash -ne (Get-FileHash ('%STAGE%\' + $name)).Hash) { throw ('Windows input package hash mismatch: ' + $name) } }" || exit /b 1
 
 set "OLD_OUT=dist\_old_Draftr"

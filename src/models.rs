@@ -84,7 +84,7 @@ pub const SPEECH_CATALOG: &[SpeechCatalogEntry] = &[
         tag: "Live words · English",
         size_mb: 698,
         ram_note: "GPU memory use varies",
-        note: "English only, and shows words while you speak. Automatic GPU selection with CPU fallback and custom Dictionary boosting (v0.6.0).",
+        note: "English only. Automatic GPU selection with CPU fallback and custom Dictionary boosting (v0.6.0).",
     },
     #[cfg(not(target_os = "macos"))]
     SpeechCatalogEntry {
@@ -369,10 +369,34 @@ pub fn managed_speech_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> 
     Some(speech_models_dir().join(entry.filename))
 }
 
-/// Whether words appear while someone is still speaking. The newer transcribe.cpp models show
-/// them after the recording, or in parts during a long one (see `speech::dll_model_profile`).
+/// Whether words appear while someone is still speaking. Other models show them after the
+/// recording, or in parts during a long one (see `Speech::supports_speculative_tail`).
 pub fn shows_live_words(speech_id: &str) -> bool {
-    find_speech_entry(speech_id).is_none_or(|entry| entry.backend != SpeechBackendKind::TranscribeGguf)
+    match find_speech_entry(speech_id).map(|entry| entry.backend) {
+        Some(SpeechBackendKind::TranscribeGguf) => false,
+        Some(SpeechBackendKind::WhisperCpp) => cfg!(target_os = "macos"),
+        _ => cfg!(target_os = "macos") || speech_id != "whisper-cpp",
+    }
+}
+
+/// Shown in place of a live words description when the model can't do it.
+pub fn no_live_words_note(speech_id: &str) -> Option<&'static str> {
+    (!shows_live_words(speech_id)).then_some(
+        "Your speech model shows words when you finish, or in parts if you speak for longer. Parakeet shows them as you speak.",
+    )
+}
+
+/// Whether a model knows the chosen speech language. `auto` always counts.
+pub fn knows_language(speech_id: &str, language: &str) -> bool {
+    let arch = match speech_id {
+        COHERE_NANO_ID => "cohere",
+        PARAKEET_ID => "parakeet",
+        PARAKEET_ULTRA_ID => "",
+        _ => return true,
+    };
+    language.eq_ignore_ascii_case("auto")
+        || crate::speech::filter_transcribe_language_for_model(arch, speech_id == PARAKEET_ULTRA_ID, language)
+            .is_some()
 }
 
 /// A model for the bundled speech engine, downloaded or packaged beside the program.
@@ -4166,7 +4190,11 @@ mod tests {
         for entry in [ultra, cohere, qwen] {
             assert_eq!(entry.backend, SpeechBackendKind::TranscribeGguf);
         }
-        assert!(shows_live_words(PARAKEET_ID) && shows_live_words("whisper-cpp"));
+        assert!(shows_live_words(PARAKEET_ID) && !shows_live_words("whisper-cpp"));
+        assert!(no_live_words_note(COHERE_NANO_ID).is_some() && no_live_words_note(PARAKEET_ID).is_none());
+        assert!(knows_language(COHERE_NANO_ID, "ja") && knows_language(COHERE_NANO_ID, "auto"));
+        assert!(!knows_language(COHERE_NANO_ID, "hi") && !knows_language(PARAKEET_ID, "fr"));
+        assert!(knows_language(PARAKEET_ULTRA_ID, "ru") && knows_language(QWEN3_ASR_1_7B_ID, "hi"));
         for entry in [ultra, cohere, qwen] {
             assert!(!shows_live_words(entry.id), "{}", entry.id);
         }

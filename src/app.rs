@@ -3641,7 +3641,7 @@ impl DraftrApp {
             Some("speech") => {
                 let no_err = install["error"].as_str().unwrap_or("").is_empty();
                 let id = install["id"].as_str().unwrap_or("");
-                if no_err && id.starts_with("transcribe:") {
+                if no_err && (id.starts_with("transcribe:") || id == models::PARAKEET_ID) {
                     self.finish_transcribe_runtime_sync(false);
                 }
             }

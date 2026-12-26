@@ -981,6 +981,7 @@ fn pick_speech_model(configured: &str, packaged: Option<&Path>, downloaded: &Pat
     }
     folders()
         .find_map(|dir| found(dir, PARAKEET_FILE))
+        .or_else(|| (same_path(Path::new(trimmed), cached) && cached.is_file()).then(|| cached.to_path_buf()))
         .or_else(|| packaged.and_then(|dir| found(dir, COHERE_FILE)))
         .unwrap_or_else(|| cached.to_path_buf())
 }
@@ -3526,6 +3527,10 @@ mod tests {
         assert_eq!(pick(""), cohere);
         // Someone whose old folder is gone still gets a working model.
         assert_eq!(pick(r"C:\Old Draftr\models\parakeet-unified-en-0.6b-Q8_0.gguf"), cohere);
+        // A copy in the Hugging Face cache counts once someone chose it.
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, b"GGUF").unwrap();
+        assert_eq!((pick(""), pick(&cached.to_string_lossy())), (cohere.clone(), cached.clone()));
         // Downloading Parakeet doesn't switch anyone who is on Cohere, even after a move.
         let downloaded = put(&downloads, PARAKEET_FILE);
         assert_eq!(pick(&cohere.to_string_lossy()), cohere);

@@ -226,7 +226,7 @@ fn language(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
             }
         });
     }
-    let small = if model == PARAKEET_ID || model.contains(".en") { "The model you use only knows English. Pick another one under What listens" } else { "English is the fastest. Auto-detect is slower" };
+    let small = if model == PARAKEET_ID || model.contains(".en") { "The model you use only knows English. Pick another one under What listens" } else if !models::knows_language(model, &english) { "The model you use doesn't know this language, so it guesses. Pick another one under What listens" } else { "English is the fastest. Auto-detect is slower" };
     if let Some(code) = cx.drop(ui, "Language I speak", small, 200.0, crate::storage::SPEECH_LANGUAGE_OPTIONS, english.as_str()) {
         cx.out.push(UiAction::SetSpeechLanguage(code.to_owned()));
     }

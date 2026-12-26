@@ -5,8 +5,8 @@ A packaged copy (package.bat) also carries `transcribe.dll` v0.6.0 from handy-co
 (https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0, MIT License; its ggml libraries
 and licenses are in `runtime\transcribe-0.6.0-cpu-vulkan\licenses`, with backward-compatible `0.4.2`
 fallback) and the speech model `cohere-transcribe-2.0-nano-Q8_0.gguf` (https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf,
-revision `e964315c3683c5c767418452ccce0819f455ac11`, upstream `CohereLabs/cohere-transcribe-2.0-nano`, Apache-2.0 License). Windows
-downloads up to 1.29.1 came with the Parakeet Unified 0.6B Q8_0 model file instead.
+revision `e964315c3683c5c767418452ccce0819f455ac11`, upstream `CohereLabs/cohere-transcribe-2.0-nano`, Apache-2.0 License, full text
+in `models\LICENSE-cohere-transcribe.txt`). Windows downloads up to 1.29.1 came with the Parakeet Unified 0.6B Q8_0 model file instead.
 
 Optional on-demand `transcribe.cpp` speech GGUF model catalog on Windows (downloaded only if requested by the user into `%APPDATA%\Draftr\models\speech\`):
 - parakeet-unified-en-0.6b-Q8_0.gguf (https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf, revision `7e948f21b7bdbac698d3318db9d350f1096f3b6c`, upstream `nvidia/parakeet-unified-en-0.6b`, NVIDIA Open Model License — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)

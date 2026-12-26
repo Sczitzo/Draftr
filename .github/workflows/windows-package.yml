@@ -17,6 +17,9 @@ on:
       - tools/version_resource.rs
       - tools/verify_package.ps1
       - tools/try_packaged_speech.py
+      - tools/benchmark/**
+      - licenses/**
+      - src/models.rs
       - src/speech.rs
       - src/storage.rs
       - tools/live-input-setup/**

@@ -831,6 +831,9 @@ def synthesize_audio_clips(
             "foreach ($item in $items) {\n"
             "  $ssml = Get-Content -LiteralPath $item.ssml -Raw -Encoding UTF8\n"
             "  $stream = New-Object -ComObject SAPI.SpFileStream\n"
+            # Without ffmpeg to convert it, ask Windows for 16 kHz mono PCM16.
+            + ("" if ffmpeg_bin else "  $stream.Format.Type = 18\n")
+            +
             "  $stream.Open($item.wav, 3)\n"
             "  $voice.AudioOutputStream = $stream\n"
             "  $voice.Speak($ssml, 8) | Out-Null\n"

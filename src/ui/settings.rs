@@ -3543,7 +3543,7 @@ fn render_general_behavior_card(
             ui,
             p,
             "Live preview",
-            Some("Show partial words in the Dictate workspace while speaking."),
+            Some(models::no_live_words_note(&view.model_status.active_speech_id).unwrap_or("Show partial words in the Dictate workspace while speaking.")),
             &mut live_preview,
         ) {
             actions.push(UiAction::SetLivePreview(live_preview));
@@ -6710,7 +6710,13 @@ fn render_voice_drilldown(
                                 ui,
                                 p,
                                 "Speech language",
-                                Some("Used by multilingual Whisper, Parakeet Ultra, Cohere, and Qwen3 models — English is fastest; Auto-detect runs slower"),
+                                Some(if ms.active_speech_id != PARAKEET_ID
+                                    && !models::knows_language(&ms.active_speech_id, &crate::storage::normalize_speech_language(&view.settings.speech_language))
+                                {
+                                    "Your speech model doesn't know this language, so it guesses. Choose another model above."
+                                } else {
+                                    "Used by multilingual Whisper, Parakeet Ultra, Cohere, and Qwen3 models — English is fastest; Auto-detect runs slower"
+                                }),
                                 |ui| {
                                     let normalized = crate::storage::normalize_speech_language(
                                         &view.settings.speech_language,

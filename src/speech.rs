@@ -938,7 +938,7 @@ fn parse_priority_vocab_cstrings(vocab: &str) -> Vec<CString> {
     out
 }
 
-fn filter_transcribe_language_for_model<'a>(
+pub(crate) fn filter_transcribe_language_for_model<'a>(
     arch: &str,
     is_parakeet_ultra: bool,
     lang: &'a str,

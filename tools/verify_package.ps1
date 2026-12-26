@@ -37,13 +37,13 @@ foreach ($name in $ours.Keys) {
 $model = 'models\cohere-transcribe-2.0-nano-Q8_0.gguf'
 $modelHash = '2AFB16BCE03E75F2C25AEFC3DBC0EABA8734A98A6DDB3BBA50147D6B6FCBCD89'
 $runtime = 'runtime\transcribe-0.6.0-cpu-vulkan\'
-$required = @($model, "${runtime}transcribe.dll", "${runtime}contract.json", 'LICENSE', 'NOTICE.md')
+$required = @($model, 'models\LICENSE-cohere-transcribe.txt', "${runtime}transcribe.dll", "${runtime}contract.json", 'LICENSE', 'NOTICE.md')
 $files = @(Get-ChildItem -Recurse -File $Package | ForEach-Object { $_.FullName.Substring($Package.Length + 1) })
 foreach ($name in $required) { if ($files -notcontains $name) { $problems += "$name is missing" } }
 foreach ($name in $files) {
   if (-not ($ours.Contains($name) -or $required -contains $name -or $name.StartsWith($runtime))) { $problems += "$name is unexpected" }
 }
-if ($files.Count -ne 25) { $problems += "$($files.Count) files, expected 25" }
+if ($files.Count -ne 26) { $problems += "$($files.Count) files, expected 26" }
 if ($files -contains $model) {
   if ((Get-FileHash -Algorithm SHA256 (Join-Path $Package $model)).Hash -ne $modelHash) { $problems += 'the speech model is not the expected file' }
 }

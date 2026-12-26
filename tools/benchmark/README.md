@@ -13,11 +13,11 @@ python -m unittest tools/benchmark/test_worker_bench.py
 python tools/benchmark/bench.py --self-test
 python tools/benchmark/bench.py --synthesize
 
-# Bundled Parakeet Unified 0.6B (CPU 8 threads & Vulkan GPU)
+# The packaged model: Cohere Transcribe 2.0 Nano, or Parakeet Unified 0.6B up to v1.29.1 (CPU 8 threads & Vulkan GPU)
 python tools/benchmark/worker_bench.py C:\Bench\Draftr --device cpu --threads 8 --live-stop
 python tools/benchmark/worker_bench.py C:\Bench\Draftr --device gpu --threads 6 --live-stop
 
-# Optional Cohere Transcribe 2.0 Nano Q8_0 (CPU 8 threads & Vulkan GPU)
+# A downloaded Cohere Transcribe 2.0 Nano Q8_0 (CPU 8 threads & Vulkan GPU)
 python tools/benchmark/worker_bench.py C:\Bench\Draftr --model "$env:APPDATA\Draftr\models\speech\cohere-transcribe-2.0-nano-Q8_0.gguf" --device cpu --threads 8 --live-stop
 python tools/benchmark/worker_bench.py C:\Bench\Draftr --model "$env:APPDATA\Draftr\models\speech\cohere-transcribe-2.0-nano-Q8_0.gguf" --device gpu --threads 6 --live-stop
 ```
