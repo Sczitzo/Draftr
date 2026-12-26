@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import worker from "./worker.mjs";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import worker, * as workerModule from "./worker.mjs";
 
 function makeMockDb() {
   const rows = [];
@@ -179,4 +181,44 @@ test("rejects secret tokens in diagnostics and enforces diagnostics size cap and
     env,
   );
   assert.equal(rateLimited.status, 429);
+});
+
+// Uses a real SQLite database with the live schema, so the SQL itself is tested.
+function makeRealDb() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
+  return {
+    db,
+    prepare: (sql) => ({
+      bind: (...args) => ({
+        run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...args).changes) } }),
+      }),
+    }),
+  };
+}
+
+test("daily clean-up deletes only comments past the promised time", async () => {
+  const DB = makeRealDb();
+  const now = Date.UTC(2027, 11, 26);
+  const limit = now / 1000 - 364 * 86_400;
+  const add = DB.db.prepare(
+    "INSERT INTO feedback (created_unix, created_iso, version, comment, contact, ip_hash, triage_status) VALUES (?, '', '1', ?, 'me@example.com', 'h', ?)",
+  );
+  add.run(limit - 1, "too old", "new");
+  add.run(limit - 1, "too old and sorted", "triaged");
+  add.run(limit, "just inside", "triaged");
+  add.run(now / 1000, "new", "new");
+
+  await worker.scheduled({ scheduledTime: now }, { DB });
+
+  const left = DB.db.prepare("SELECT comment FROM feedback ORDER BY id").all();
+  assert.deepEqual(left.map((row) => row.comment), ["just inside", "new"]);
+});
+
+test("daily clean-up fails loudly without a database", async () => {
+  await assert.rejects(worker.scheduled({ scheduledTime: Date.now() }, {}));
+});
+
+test("the module exports only its handler, because Cloudflare refuses a worker that also exports plain values", () => {
+  assert.deepEqual(Object.keys(workerModule), ["default"]);
 });

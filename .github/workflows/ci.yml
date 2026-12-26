@@ -25,6 +25,16 @@ jobs:
           rustc --edition 2021 --test tools/version_resource.rs -o "$RUNNER_TEMP/version_resource"
           "$RUNNER_TEMP/version_resource"
 
+      - name: Install Node.js for the comments service tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test the comments service and its clean-up
+        run: |
+          node --test tools/feedback-worker/test_worker.mjs
+          python3 tools/test_triage_reports.py
+
       - name: Check the licence of every package, font and sound
         run: |
           status=0

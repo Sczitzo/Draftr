@@ -19,7 +19,9 @@ When you use one of the options above, that company's own policy also applies: [
 
 ## How long comments are kept
 
-**TO BE FILLED IN BY THE OWNER BEFORE THIS IS MERGED:** how long comments and problem reports are kept, and how someone can ask for theirs to be deleted.
+We delete comments and problem reports, with any contact details in them, 12 months after we receive them. We may copy the text of a report, without its contact field, to a private board where we track fixes, and we delete that copy by the same date. We may use an AI assistant to help sort reports, without the contact field, and its provider's own policy decides how long it keeps what it reads. Our database host's backups can hold deleted entries for up to 30 more days.
+
+To have yours deleted sooner, contact us as described below and say roughly when you sent it and what it said.
 
 ## Contact
 

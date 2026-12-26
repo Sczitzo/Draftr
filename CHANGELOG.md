@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - New installations first show what Draftr sends, and when. Nothing is sent until you choose **Continue**, and you can turn off the launch update check there.
 - On Windows, the live dictation setup now says that it adds an input method and asks for administrator approval.
 - All four Draftr files for Windows show the product name and version in their properties.
+- Comments and problem reports that you send are deleted after 12 months.
 - Added a [privacy policy](PRIVACY.md), a [code signing policy](CODE_SIGNING.md) and steps for removing Draftr from Windows.
 
 ## [1.29.1] - 2026-12-24
