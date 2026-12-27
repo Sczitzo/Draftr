@@ -659,7 +659,7 @@ fn render_privacy_architecture_card(ui: &mut Ui, p: &Palette, actions: &mut Vec<
             let items: [(&str, &str); 3] = [
                 (
                     "Plain local storage (%APPDATA%\\Draftr)",
-                    "Dictation history, meetings, Scratchpad notes, tasks, and custom dictionaries stay in transparent JSON/JSONL files on your PC. Cloud API keys are read strictly from environment variables and never saved to disk or logs.",
+                    "Dictation history, meetings, Scratchpad notes, tasks, and custom dictionaries stay in transparent JSON/JSONL files on your PC. Cloud API keys are kept in your computer's user settings (environment variables), never in Draftr's settings or logs.",
                 ),
                 (
                     "Graphics memory use",

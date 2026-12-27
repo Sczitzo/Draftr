@@ -91,7 +91,7 @@ fn questions(view: &UiView<'_>) -> Vec<Row> {
         row("People can hear me", "Quiet Mode picks up soft speech. I can check your room first.", "whisper office quiet calibrate", "Set it up", UiAction::MicQuizOpen),
         row(
             "What leaves my PC?",
-            "Your words stay here unless you turn on paid AI. I go online to look for updates, to download what you install, and to send a report or a comment when you choose to.",
+            "Your words stay here unless you turn on paid AI, or connect an AI assistant that sends what it reads to its maker. I also go online to look for updates, to download speech and AI parts, and to send a report or a comment when you choose to.",
             "privacy private cloud internet local telemetry safe",
             "See paid AI",
             UiAction::ShowSetting("cloud"),

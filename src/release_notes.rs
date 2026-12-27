@@ -40,6 +40,8 @@ pub enum HighlightVisual {
     NewPages,
     MicAndPasteSounds,
     RulesKeptGapsFilled,
+    SpeechPicks,
+    ScheduledTime,
 }
 
 #[allow(dead_code)]
@@ -86,6 +88,25 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.30.0",
+        date: "December 2026",
+        summary: "Draftr recommends a speech model for the language you speak, new downloads come with an open-source one, and a privacy policy lists what is sent.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Find the speech model that suits you",
+                detail: "On Windows, the speech model list now opens with a recommendation for your language, next to the model you use. It says when to keep yours. The scores come with Draftr, so nothing is sent, and nothing downloads or switches by itself. Updating keeps the model you have. New downloads come with Cohere, which is open source.",
+            },
+            ReleaseHighlight {
+                title: "Long dictations keep more of your words",
+                detail: "With Cohere, Draftr listens in longer pieces and tries again when a part comes back blank. If it still can't make out part of a dictation, you see Check for missing words. Times after a day or an event are written like 3:45, and AM or PM is only there if you say it.",
+            },
+            ReleaseHighlight {
+                title: "See what Draftr sends, and when",
+                detail: "The new privacy policy on Draftr's GitHub page lists everything Draftr sends. New installations show a summary first and send nothing until you choose Continue. Draftr looks for a new version when it opens, and you can turn that off.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.29.1",
         date: "December 2026",
@@ -1014,13 +1035,28 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.30.0" | "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.30.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::SpeechPicks,
+            cta_label: "Show speech models",
+            target: HighlightTarget::Feature("settings.voice_recognition"),
+        },
+        ("1.30.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::ScheduledTime,
+            cta_label: "Show voice settings",
+            target: HighlightTarget::Feature("settings.voice_recognition"),
+        },
+        ("1.30.0", 2) => HighlightSpotlight {
+            visual: HighlightVisual::AppUpdates,
+            cta_label: "Show update settings",
+            target: HighlightTarget::Feature("settings.updates"),
+        },
         ("1.29.1", 0) => HighlightSpotlight {
             visual: HighlightVisual::RulesKeptGapsFilled,
             cta_label: "Open Prompt Lab",

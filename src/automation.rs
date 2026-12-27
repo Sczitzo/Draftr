@@ -1856,7 +1856,10 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             let dict = load_dictionary_in(&ctx.data_dir)?;
             let effective_vocab = merge_automation_vocab(&settings.vocab, &dict.entries);
             let result = if ctx.allow_local_llm {
-                let (sys, usr) = transforms::build_transform_prompt(recipe, text);
+                let (mut sys, usr) = transforms::build_transform_prompt(recipe, text);
+                if crate::formatting::um_must_stay(text, &settings.speech_language) {
+                    sys.push_str(crate::formatting::KEEP_UM);
+                }
                 match try_local_ai_chat_with_limit(
                     ctx,
                     &settings,
@@ -1869,10 +1872,10 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                         tier: TransformTier::Tier1Llm,
                         note: None,
                     },
-                    Ok(None) => transforms::run_tier0_fallback(recipe, text, &effective_vocab),
+                    Ok(None) => transforms::run_tier0_fallback_in(recipe, text, &effective_vocab, &settings.speech_language),
                     Err(reason) => {
                         let mut fallback =
-                            transforms::run_tier0_fallback(recipe, text, &effective_vocab);
+                            transforms::run_tier0_fallback_in(recipe, text, &effective_vocab, &settings.speech_language);
                         let outcome = if fallback.output == text {
                             "left text unchanged."
                         } else {
@@ -1883,7 +1886,7 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                     }
                 }
             } else {
-                transforms::run_tier0_fallback(recipe, text, &effective_vocab)
+                transforms::run_tier0_fallback_in(recipe, text, &effective_vocab, &settings.speech_language)
             };
 
             Ok(json!({

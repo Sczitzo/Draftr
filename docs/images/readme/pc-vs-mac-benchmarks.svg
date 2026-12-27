@@ -141,7 +141,7 @@
     <g transform="translate(18, 158)">
       <rect x="0" y="-11" width="48" height="15" rx="4" fill="#3a86e2" fill-opacity="0.2" stroke="#6eb2fb" stroke-opacity="0.5" stroke-width="0.9"/>
       <text x="24" y="0" text-anchor="middle" class="tag-pc">WIN PC</text>
-      <text x="55" y="0" class="model">Parakeet 0.6B (bundled live)</text>
+      <text x="55" y="0" class="model">Parakeet 0.6B (live words)</text>
       <text x="408" y="0" text-anchor="end" class="val">16.5× <tspan class="unit">RT</tspan></text>
       <rect x="0" y="7" width="408" height="12" rx="6" fill="url(#bg-well)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.8"/>
       <g filter="url(#shadow-bar)">

@@ -3060,8 +3060,7 @@ fn live_preview(
                                 // Listen again with the piece before it. Then move on, so noise
                                 // cannot force a long recording to be recognized again.
                                 let end = committed_upto + rel_cut;
-                                let audio = tap.range_16k(0, end);
-                                match blank_long_piece(&audio, end, voiced, &earlier,
+                                match blank_long_piece(end, voiced, &earlier, |from, to| tap.range_16k(from, to),
                                     &mut |clip| eng.transcribe(&smart_audio(clip), &vocab)) {
                                     Some(found) => (piece_text, piece_missed) = found,
                                     None => break,
@@ -7935,6 +7934,9 @@ fn clean_dictation_streaming(
 ) -> Result<String, String> {
     seed_live_clean_stream_for_gen(core, gen, stream_prefix);
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
+    if crate::formatting::um_must_stay(raw, &s.speech_language) {
+        system.push_str(crate::formatting::KEEP_UM);
+    }
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
         system.push('\n');
         system.push_str(block);
@@ -8016,6 +8018,9 @@ fn clean_dictation_with_resolver_and_timeout(
     resolve: impl FnOnce() -> cleanup::ResolvedLocalEndpoint + Send + 'static,
 ) -> Result<String, String> {
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
+    if crate::formatting::um_must_stay(raw, &s.speech_language) {
+        system.push_str(crate::formatting::KEEP_UM);
+    }
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
         system.push('\n');
         system.push_str(block);
@@ -8063,9 +8068,12 @@ fn run_transform_resolved(
     }
     let resolved = resolve_local_endpoint_for_settings(s);
     if matches!(resolved, cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }) {
-        return Ok(crate::transforms::run_tier0_fallback(recipe, input, vocab));
+        return Ok(crate::transforms::run_tier0_fallback_in(recipe, input, vocab, &s.speech_language));
     }
-    let (system, user) = crate::transforms::build_transform_prompt(recipe, input);
+    let (mut system, user) = crate::transforms::build_transform_prompt(recipe, input);
+    if crate::formatting::um_must_stay(input, &s.speech_language) {
+        system.push_str(crate::formatting::KEEP_UM);
+    }
     let raw_out = cleanup::run_resolved_local_chat(
         &resolved,
         &system,
@@ -8113,12 +8121,14 @@ fn auto_apply_transform_with_runner(
     recipe: &crate::transforms::TransformRecipe,
     text: &str,
     eff_vocab: &str,
+    language: &str,
     run: impl FnOnce() -> Result<crate::transforms::TransformResult, String>,
 ) -> crate::transforms::TransformResult {
+    let keep_um = crate::formatting::um_is_a_word(text, language);
     match run() {
         Ok(tr) => {
             if tr.tier == crate::transforms::TransformTier::Tier0Fallback && tr.output == text {
-                let (cleaned, _) = crate::formatting::strip_vocal_fillers(text, eff_vocab);
+                let (cleaned, _) = crate::formatting::strip_vocal_fillers(text, eff_vocab, keep_um);
                 crate::transforms::TransformResult {
                     output: cleaned,
                     tier: crate::transforms::TransformTier::Tier0Fallback,
@@ -8129,7 +8139,7 @@ fn auto_apply_transform_with_runner(
             }
         }
         Err(reason) => {
-            let (cleaned, _) = crate::formatting::strip_vocal_fillers(text, eff_vocab);
+            let (cleaned, _) = crate::formatting::strip_vocal_fillers(text, eff_vocab, keep_um);
             crate::transforms::TransformResult {
                 output: cleaned,
                 tier: crate::transforms::TransformTier::Tier0Fallback,
@@ -8152,7 +8162,7 @@ fn auto_apply_transform_with(
     let recipe_owned = recipe.clone();
     let text_owned = text.to_owned();
     let vocab_owned = eff_vocab.to_owned();
-    auto_apply_transform_with_runner(recipe, text, eff_vocab, move || {
+    auto_apply_transform_with_runner(recipe, text, eff_vocab, &s.speech_language, move || {
         run_bounded_work(
             cleanup::CLEANUP_TIMEOUT,
             Arc::new(AtomicBool::new(false)),
@@ -8680,6 +8690,7 @@ fn run_dictation_pipeline_full(
     if prepared.discarded {
         return PipelineOutcome::Discarded;
     }
+    prepared.set_um(&after_dict, &settings.speech_language);
 
     let mut current_text: String;
     let mut note = String::new();
@@ -8786,7 +8797,7 @@ fn run_dictation_pipeline_full(
                     ) =>
                 {
                     let (stripped, did_strip) =
-                        crate::formatting::strip_vocal_fillers(&text, &effective_vocab);
+                        crate::formatting::strip_vocal_fillers(&text, &effective_vocab, prepared.keep_um);
                     current_text = if did_strip
                         && prepared.is_safe_output_for_style(
                             &stripped,
@@ -8804,7 +8815,7 @@ fn run_dictation_pipeline_full(
                         " Formatting changed too much, so your exact words were used.".to_owned();
                     let fallback_base = prepared.local_fallback().unwrap_or(&prepared.corrected);
                     let (stripped, did_strip) =
-                        crate::formatting::strip_vocal_fillers(fallback_base, &effective_vocab);
+                        crate::formatting::strip_vocal_fillers(fallback_base, &effective_vocab, prepared.keep_um);
                     current_text = if did_strip {
                         stripped
                     } else {
@@ -8820,7 +8831,7 @@ fn run_dictation_pipeline_full(
                     let fallback_note = format!(" Formatting skipped ({error}).");
                     let fallback_base = prepared.local_fallback().unwrap_or(&prepared.corrected);
                     let (stripped, did_strip) =
-                        crate::formatting::strip_vocal_fillers(fallback_base, &effective_vocab);
+                        crate::formatting::strip_vocal_fillers(fallback_base, &effective_vocab, prepared.keep_um);
                     current_text = if did_strip {
                         stripped
                     } else {
@@ -8860,6 +8871,7 @@ fn run_dictation_pipeline_full(
                     cfg,
                     &effective_vocab,
                     false,
+                    prepared.keep_um,
                 )
             };
             if !styled.is_empty() {
@@ -8988,11 +9000,12 @@ fn clean_transcript_outcome_with_exclusions(
     exclusions: &[String],
     clean: impl FnOnce(&str) -> Result<String, String>,
 ) -> TranscriptResult {
-    let prepared =
+    let mut prepared =
         crate::formatting::prepare_dictation_for_delivery(raw, vocab, exclusions, settings.cleanup);
     if prepared.discarded {
         return TranscriptResult::Discarded;
     }
+    prepared.set_um(raw, &settings.speech_language);
     if !settings.cleanup {
         let cleaned = if prepared.locally_edited {
             prepared.corrected
@@ -9020,7 +9033,7 @@ fn clean_transcript_outcome_with_exclusions(
             if prepared.is_safe_output_for_style(&text, settings.style, &preserved_triggers) =>
         {
             let (stripped, did_strip) =
-                crate::formatting::strip_vocal_fillers(&text, vocab);
+                crate::formatting::strip_vocal_fillers(&text, vocab, prepared.keep_um);
             let final_text = if did_strip
                 && prepared.is_safe_output_for_style(&stripped, settings.style, &preserved_triggers)
             {
@@ -9040,7 +9053,7 @@ fn clean_transcript_outcome_with_exclusions(
         .local_fallback()
         .unwrap_or(&prepared.corrected);
     let (stripped_fallback, stripped_changed) =
-        crate::formatting::strip_vocal_fillers(fallback_base, vocab);
+        crate::formatting::strip_vocal_fillers(fallback_base, vocab, prepared.keep_um);
     if stripped_changed {
         let fallback_note = if prepared.local_list.is_some() {
             " List formatted on this computer.".into()
@@ -9502,23 +9515,34 @@ const RECOVER_MAX: usize = 30 * speech::SAMPLE_RATE;
 const GAP_RETRY_MAX: usize = 60 * speech::SAMPLE_RATE;
 
 /// Text for a long live piece that the model left blank, and whether speech is still missing.
-/// `audio` runs from the start of the recording to `end`. None means the recording stopped
+/// `clip` copies part of the recording, which ends at `end`. None means the recording stopped
 /// meanwhile and its audio is gone, so Finish has to recognize this piece.
 fn blank_long_piece(
-    audio: &[f32], end: usize, voiced: usize, committed: &[CommittedPiece],
+    end: usize, voiced: usize, committed: &[CommittedPiece], clip: impl FnOnce(usize, usize) -> Vec<f32>,
     transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
 ) -> Option<(String, bool)> {
     if voiced < speech::RETRY_VOICED {
         return Some((String::new(), false));
     }
+    // The microphone waits while audio is copied, so never copy more than recovery can use.
+    let start = recover_start(committed).filter(|start| end - start <= RECOVER_MAX);
+    let from = start.unwrap_or(end.saturating_sub(2 * PREVIEW_WIN));
+    let audio = clip(from, end);
     // Resampling can round the length by a few samples.
-    if audio.len() + PREVIEW_WIN < end {
+    if audio.len() + PREVIEW_WIN < end - from {
         return None;
     }
-    Some(match recover_blank_ending(audio, committed, transcribe) {
+    let found = start.and(committed.last()).and_then(|last| recover_after(&audio, last, transcribe));
+    Some(match found {
         Some(text) => (text, false),
         None => (String::new(), voiced >= speech::MISSED_VOICED),
     })
+}
+
+/// Where the last recognized piece starts. None when nothing was recognized yet.
+fn recover_start(committed: &[CommittedPiece]) -> Option<usize> {
+    let (_, earlier) = committed.split_last()?;
+    Some(earlier.last().map_or(0, |piece| piece.sample_end))
 }
 
 // The model returned nothing for the last words. Listen again together with the
@@ -9527,13 +9551,18 @@ fn blank_long_piece(
 fn recover_blank_ending(
     samples: &[f32], committed: &[CommittedPiece], transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
 ) -> Option<String> {
-    let (last, earlier) = committed.split_last()?;
-    let start = earlier.last().map_or(0, |piece| piece.sample_end);
-    let span = samples.get(start..)?;
+    let span = samples.get(recover_start(committed)?..)?;
     // Noise long after the last words must not decode everything in between again.
     if span.len() > RECOVER_MAX {
         return None;
     }
+    recover_after(span, committed.last()?, transcribe)
+}
+
+/// `span` holds the audio of `last` and the blank audio after it.
+fn recover_after(
+    span: &[f32], last: &CommittedPiece, transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
+) -> Option<String> {
     let plain = |word: &str| word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
     let kept: Vec<_> = last.raw.split_whitespace().map(plain).collect();
     let known = &kept[kept.len().saturating_sub(3)..];
@@ -9809,7 +9838,8 @@ fn assemble_precleaned_with_exclusions(
     exclusions: &[String],
     clean_tail: impl FnOnce(&str) -> Result<String, String>,
 ) -> Option<(String, String)> {
-    let prepared = crate::formatting::prepare_dictation_for_delivery(raw, vocab, exclusions, settings.cleanup);
+    let mut prepared = crate::formatting::prepare_dictation_for_delivery(raw, vocab, exclusions, settings.cleanup);
+    prepared.set_um(raw, &settings.speech_language);
     if !settings.cleanup
         || committed.is_empty()
         || prepared.discarded
@@ -12916,7 +12946,8 @@ mod offline_flow {
         let audio = vec![0.05; 26 * sr];
         let words = [CommittedPiece { raw: "Seven eight.".into(), cleaned: PieceClean::Pending, sample_end: 13 * sr }];
         let mut calls = 0;
-        let mut run = |audio: &[f32], voiced, committed: &[CommittedPiece]| blank_long_piece(audio, 26 * sr, voiced, committed,
+        let mut run = |audio: &[f32], voiced, committed: &[CommittedPiece]| blank_long_piece(26 * sr, voiced, committed,
+            |from, to| audio.get(from..to).unwrap_or_default().to_vec(),
             &mut |_| { calls += 1; Ok("Seven, eight, nine.".into()) });
         assert_eq!(run(&audio, 2 * sr, &words), Some(("nine.".into(), false)));
         // Nothing before it to listen to: report the gap and keep going.
@@ -12926,6 +12957,25 @@ mod offline_flow {
         // The recording stopped during recognition, so Finish must handle this piece.
         assert_eq!(run(&[], sr / 2, &words), None);
         assert_eq!(calls, 1);
+        // The microphone waits during a copy, so an hour of recording must not be copied for one pause.
+        let piece = |seconds: usize| CommittedPiece {
+            raw: "Seven eight.".into(), cleaned: PieceClean::Pending, sample_end: seconds * sr,
+        };
+        let hour = 3600 * sr;
+        for (voiced, committed, longest) in [
+            (sr / 10, vec![piece(3574), piece(3587)], 0),
+            (2 * sr, vec![piece(3574), piece(3587)], 26 * sr),
+            (2 * sr, vec![piece(10), piece(3587)], 2 * PREVIEW_WIN),
+            (2 * sr, vec![], 2 * PREVIEW_WIN),
+        ] {
+            let mut copied = 0;
+            let found = blank_long_piece(hour, voiced, &committed,
+                |from, to| { copied = to - from; vec![0.05; to - from] },
+                &mut |clip| { assert_eq!(clip.len(), 26 * sr); Ok("Seven, eight, nine.".into()) });
+            assert_eq!(copied, longest);
+            let recovered = longest == 26 * sr;
+            assert_eq!(found, Some((if recovered { "nine.".into() } else { String::new() }, voiced > sr && !recovered)));
+        }
         // A gap in a reused ending is reported.
         let cache = LiveCache {
             gen: 8, committed_upto: 13 * sr, tail_end: 26 * sr, tail_text: "Nine.".into(), tail_missed: true,
@@ -14583,6 +14633,30 @@ mod offline_flow {
             ..Settings::default()
         };
         assert!(!is_already_clean_short(&clean_style, "Run uhhh the tests.", &clean_style.vocab));
+    }
+
+    #[test]
+    fn german_and_portuguese_dictations_keep_um_through_cleanup() {
+        use crate::app_tone::TonePreset;
+        for (language, raw, without_um) in [
+            ("de", "Wir treffen uns uh morgen um drei Uhr am Bahnhof.", "Wir treffen uns morgen drei Uhr am Bahnhof."),
+            ("pt", "Ela comprou uh ontem um carro novo para viajar.", "Ela comprou ontem carro novo para viajar."),
+            ("auto", "Wir treffen uns uh morgen um drei Uhr am Bahnhof.", "Wir treffen uns morgen drei Uhr am Bahnhof."),
+        ] {
+            let settings = Settings {
+                cleanup: true, style: crate::storage::Style::Tighten, speech_language: language.into(), ..Settings::default()
+            };
+            let kept = raw.replace("uh ", "");
+            let run = |answer: Result<String, String>| {
+                clean_transcript_with_tone(&settings, raw, TonePreset::Default, |_| answer).0
+            };
+            assert_eq!(run(Ok(kept.clone())), kept, "{language}");
+            let stutter = raw.replace("uh ", "").replace(" um ", " um um ");
+            let fixed = clean_transcript_with_tone(&settings, &stutter, TonePreset::Default, |_| Ok(kept.clone())).0;
+            assert_eq!(fixed, kept, "{language}: a repeated um can go");
+            assert_eq!(run(Ok(without_um.into())), kept, "{language}: a lost um is refused");
+            assert_eq!(run(Err("the model took too long".into())), kept, "{language}: no model");
+        }
     }
 
     #[test]
@@ -17193,6 +17267,7 @@ mod tests {
             email_recipe,
             "Um, can you send the report?",
             "",
+            "en",
             || Err("timed out".into()),
         );
         assert_eq!(err_res.output, "Can you send the report?");

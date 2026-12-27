@@ -405,6 +405,27 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_30_0_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1300-speech-picks",
+        target_id: "settings.voice_recognition",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::VoiceAi),
+        title: "See which speech model fits",
+        body: "On Windows, open the model list for advice on the language you speak. Your model stays until you pick another.",
+        sample_action: None,
+    },
+    TourStep {
+        id: "v1300-updates",
+        target_id: "settings.updates",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "Choose when Draftr looks for updates",
+        body: "Draftr looks for a new version when it opens. You can turn that off here and check yourself instead.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_29_1_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1291-refine",
@@ -878,6 +899,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.30.0" => Some(RELEASE_1_30_0_TOUR_STEPS),
         "1.29.1" => Some(RELEASE_1_29_1_TOUR_STEPS),
         "1.29.0" => Some(RELEASE_1_29_0_TOUR_STEPS),
         "1.28.0" => Some(RELEASE_1_28_0_TOUR_STEPS),

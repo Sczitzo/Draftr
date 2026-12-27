@@ -457,7 +457,7 @@ impl StyleProfileStore {
 /// - Drop trailing period (`drop_trailing_period` or `VeryCasual`) preserving `...` / `?` / `!` / abbreviations / protected spans
 /// - Exclamation tone for `StyleLevel::Excited`
 pub fn apply_deterministic_style(text: &str, config: &CategoryStyleConfig) -> String {
-    apply_deterministic_style_with_vocab(text, config, "", true)
+    apply_deterministic_style_with_vocab(text, config, "", true, false)
 }
 
 /// Apply deterministic Tier-0 styling with explicit saved `vocabulary` protection and
@@ -467,6 +467,7 @@ pub fn apply_deterministic_style_with_vocab(
     config: &CategoryStyleConfig,
     vocabulary: &str,
     run_self_corrections: bool,
+    keep_um: bool,
 ) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -476,13 +477,13 @@ pub fn apply_deterministic_style_with_vocab(
     // 1. Optional auto-cleanup pass
     let out = match config.auto_cleanup {
         AutoCleanupLevel::None => trimmed.to_owned(),
-        AutoCleanupLevel::Light => formatting::strip_vocal_fillers(trimmed, vocabulary).0,
+        AutoCleanupLevel::Light => formatting::strip_vocal_fillers(trimmed, vocabulary, keep_um).0,
         AutoCleanupLevel::Medium => {
             if run_self_corrections {
                 let sc = formatting::apply_self_corrections(trimmed);
-                formatting::strip_vocal_fillers(&sc, vocabulary).0
+                formatting::strip_vocal_fillers(&sc, vocabulary, keep_um).0
             } else {
-                formatting::strip_vocal_fillers(trimmed, vocabulary).0
+                formatting::strip_vocal_fillers(trimmed, vocabulary, keep_um).0
             }
         }
     };
@@ -1501,7 +1502,7 @@ mod tests {
             "Logs, metrics, etc."
         );
         assert_eq!(
-            apply_deterministic_style_with_vocab("at 3 p.m.", &casual_drop, "", true),
+            apply_deterministic_style_with_vocab("at 3 p.m.", &casual_drop, "", true, false),
             "at 3 p.m."
         );
         assert_eq!(
@@ -1554,34 +1555,34 @@ mod tests {
             keep_contractions: true,
         };
         assert_eq!(
-            apply_deterministic_style_with_vocab("Draftr is fast.", &very_casual, "Draftr", true),
+            apply_deterministic_style_with_vocab("Draftr is fast.", &very_casual, "Draftr", true, false),
             "Draftr is fast"
         );
         assert_eq!(
-            apply_deterministic_style_with_vocab("GitHub is green.", &very_casual, "", true),
+            apply_deterministic_style_with_vocab("GitHub is green.", &very_casual, "", true, false),
             "GitHub is green"
         );
         assert_eq!(
-            apply_deterministic_style_with_vocab("iPhone builds pass.", &formal_email, "", true),
+            apply_deterministic_style_with_vocab("iPhone builds pass.", &formal_email, "", true, false),
             "iPhone builds pass."
         );
         assert_eq!(
-            apply_deterministic_style_with_vocab("macOS builds pass.", &formal_email, "", true),
+            apply_deterministic_style_with_vocab("macOS builds pass.", &formal_email, "", true, false),
             "macOS builds pass."
         );
         // Case-insensitive vocab match must NOT suppress capitalizing lowercase prose "draftr" when "Draftr" is saved
         assert_eq!(
-            apply_deterministic_style_with_vocab("draftr is fast.", &formal_email, "Draftr", true),
+            apply_deterministic_style_with_vocab("draftr is fast.", &formal_email, "Draftr", true, false),
             "Draftr is fast."
         );
         // Lowercase-saved "draftr" IS preserved
         assert_eq!(
-            apply_deterministic_style_with_vocab("draftr is fast.", &formal_email, "draftr", true),
+            apply_deterministic_style_with_vocab("draftr is fast.", &formal_email, "draftr", true, false),
             "draftr is fast."
         );
         // Saved filler word "um" is preserved in deterministic cleanup, while "uh" is stripped
         assert_eq!(
-            apply_deterministic_style_with_vocab("Uh, keep um in this note.", &formal_email, "um", true),
+            apply_deterministic_style_with_vocab("Uh, keep um in this note.", &formal_email, "um", true, false),
             "Keep um in this note."
         );
         // run_self_corrections = false skips duplicate self-corrections
@@ -1590,7 +1591,7 @@ mod tests {
             ..formal_email.clone()
         };
         assert_eq!(
-            apply_deterministic_style_with_vocab("Keep this no wait that.", &medium_cfg, "", false),
+            apply_deterministic_style_with_vocab("Keep this no wait that.", &medium_cfg, "", false, false),
             "Keep this no wait that."
         );
     }

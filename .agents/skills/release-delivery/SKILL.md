@@ -25,7 +25,7 @@ Follow this 7-step workflow for every owner-approved Draftr release so GitHub, t
   py tools/sync_release_surfaces.py capture-screens --exe dist\Draftr\Draftr.exe --readme-dir docs\images\readme
   ```
 - Update `README.md` (download sizes/counts, feature tour, screenshot version label), `CHANGELOG.md`, `SECURITY.md`, and `llms.txt`. Preserve hand-recorded GIFs, crops, historical benchmark labels, and the voluntary-support taco link.
-- Run `py tools/sync_release_surfaces.py verify --main-root . --dist dist` and expect `OK`.
+- Run `py tools/sync_release_surfaces.py verify --main-root . --mac-version 1.24.1 --dist dist` and expect `OK`.
 
 ## 5. Publish & Verify GitHub Release + About
 - Confirm explicit owner approval before pushing or publishing. Verify `git config user.email` and `git log --format="%ae|%ce" origin/main..HEAD` all use `46541128+Sczitzo@users.noreply.github.com`. Commit, tag `vX.Y.Z`, and push `main` + tag.
@@ -39,7 +39,7 @@ Follow this 7-step workflow for every owner-approved Draftr release so GitHub, t
   py tools/sync_release_surfaces.py capture-screens --exe dist\Draftr\Draftr.exe --pages-dir target\wt-gh-pages\images
   ```
 - Update `index.html`, `guides/*.html`, copy `llms.txt`, and update `sitemap.xml` `<lastmod>`.
-- Pass `py tools/sync_release_surfaces.py verify --main-root . --pages-root target\wt-gh-pages --dist dist`, commit and push `gh-pages`, verify HTTP `200` + `vX.Y.Z` on `https://sczitzo.github.io/Draftr/` and `https://sczitzo.github.io/Draftr/llms.txt` (case-sensitive `/Draftr/`), and remove `target\wt-gh-pages`.
+- Pass `py tools/sync_release_surfaces.py verify --main-root . --pages-root target\wt-gh-pages --mac-version 1.24.1 --dist dist`, commit and push `gh-pages`, verify HTTP `200` + `vX.Y.Z` on `https://sczitzo.github.io/Draftr/` and `https://sczitzo.github.io/Draftr/llms.txt` (case-sensitive `/Draftr/`), and remove `target\wt-gh-pages`.
 
 ## 7. Owner-Approved Reddit Post Updates
 - Run `py tools/sync_release_surfaces.py reddit-brief --main-root . --dist dist`.

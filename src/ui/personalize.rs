@@ -2530,7 +2530,7 @@ pub(super) fn render_style_tone_and_preferences(
         };
         let original_line = format!("Original: {input}");
         let output =
-            apply_deterministic_style_with_vocab(input, &cfg_preview, &view.settings.vocab, true);
+            apply_deterministic_style_with_vocab(input, &cfg_preview, &view.settings.vocab, true, crate::formatting::um_is_a_word(input, &view.settings.speech_language));
         let diff = compute_proof_diff(input, &output);
         let compact = ui.available_width() < 540.0;
 
@@ -2853,6 +2853,7 @@ pub(super) fn render_style_tone_and_preferences(
                         &preset_cfg,
                         &view.settings.vocab,
                         true,
+                        crate::formatting::um_is_a_word(drawer_source, &view.settings.speech_language),
                     );
 
                     Frame::default()

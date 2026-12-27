@@ -446,6 +446,97 @@ fn is_negative_word(word: &str) -> bool {
     ) || word.ends_with("n't")
 }
 
+/// Added to an AI instruction when the text is in a language where "um" is a word, such as German or Portuguese.
+pub const KEEP_UM: &str = " In this text, \"um\" is a word and not a filler, so keep it.";
+
+/// Everyday words of the two languages in Draftr's menu where "um" is a word: German ("um drei Uhr")
+/// and Portuguese ("um carro"). Words that English also uses, such as "die" and "as", are left out.
+const UM_LANGUAGE_WORDS: &[&str] = &[
+    "aber", "amanhã", "auch", "auf", "bitte", "das", "dass", "dem", "der", "ein", "eine", "einem", "einen",
+    "einer", "ela", "ele", "em", "está", "eu", "foi", "für", "haben", "heute", "hoje", "ich", "isso", "ist",
+    "minha", "morgen", "na", "nicht", "não", "para", "que", "sich", "sie", "sind", "sua", "uhr", "uma", "und",
+    "uns", "von", "você", "wie", "wir", "zu", "é",
+];
+
+/// English stopwords that say nothing here, because German or Portuguese has them or borrows them.
+const SHARED_WITH_UM_LANGUAGES: &[&str] = &[
+    "a", "all", "am", "an", "as", "do", "for", "her", "i", "in", "just", "like", "me", "more", "most", "no",
+    "not", "now", "off", "ok", "okay", "over", "same", "so", "still", "uh", "um", "up", "us", "was", "will",
+];
+
+/// Whether "um" is a word in this text and not a hesitation. `language` is the chosen speech language.
+/// With Auto-detect the model doesn't report what it heard, so the words around "um" decide, and
+/// "um" stays when they don't. Someone set to English can still paste or dictate German.
+pub(crate) fn um_is_a_word(text: &str, language: &str) -> bool {
+    judge_um(text, language) != Um::Filler
+}
+
+/// Like [`um_is_a_word`], but false when the text gives no hint. Then AI cleanup may decide,
+/// because it can tell "Great job um everyone" from "Bleib still um acht".
+pub(crate) fn um_must_stay(text: &str, language: &str) -> bool {
+    judge_um(text, language) == Um::Word
+}
+
+#[derive(PartialEq)]
+enum Um { Filler, Unsure, Word }
+
+fn judge_um(text: &str, language: &str) -> Um {
+    if !plain_words(text).any(|word| word == "um") {
+        return Um::Filler;
+    }
+    let auto = match language.to_ascii_lowercase().as_str() {
+        "de" | "pt" => return Um::Word,
+        "auto" => true,
+        "en" => false,
+        _ => return Um::Filler,
+    };
+    let (mut english, mut other) = (0, 0);
+    for word in text.split_whitespace() {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        // "EU", "NA" and "FOI" are abbreviations.
+        if word.chars().count() > 1 && word.chars().all(char::is_uppercase) {
+            continue;
+        }
+        let word = word.to_lowercase().replace('’', "'");
+        if UM_LANGUAGE_WORDS.contains(&word.as_str()) {
+            other += 1;
+        } else if is_english_stopword(&word) && !SHARED_WITH_UM_LANGUAGES.contains(&word.as_str()) {
+            english += 1;
+        }
+    }
+    let is_word = if auto {
+        // "Um, sounds good." starts with a hesitation. ", um," does not tell: "Três, dois, um, zero."
+        let hesitates = text.trim_start().to_lowercase().starts_with("um,");
+        english + i32::from(hesitates) <= other
+    } else {
+        // One German name or article in an English sentence is not enough.
+        english + 2 <= other
+    };
+    match (is_word, other) {
+        (false, _) => Um::Filler,
+        (true, 0) => Um::Unsure,
+        (true, _) => Um::Word,
+    }
+}
+
+fn plain_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase)
+}
+
+/// Whether `after` lost an "um" that `before` had. An "um" may go together with the word it belongs
+/// to, or when it was said twice.
+fn loses_um(before: &str, after: &str) -> bool {
+    let (before, after): (Vec<_>, Vec<_>) = (plain_words(before).collect(), plain_words(after).collect());
+    let pair_kept = |a: &str, b: &str| after.windows(2).any(|pair| pair[0] == a && pair[1] == b);
+    before.iter().enumerate().filter(|(_, word)| *word == "um").any(|(at, _)| {
+        match before[at + 1..].iter().find(|word| *word != "um") {
+            Some(next) => after.contains(next) && !pair_kept("um", next),
+            None => before[..at].iter().rev().find(|word| *word != "um")
+                .is_some_and(|previous| after.contains(previous) && !pair_kept(previous, "um")),
+        }
+    })
+}
+
 pub(crate) fn is_vocal_filler_word(word: &str) -> bool {
     NAMED_FILLER.is_match(word)
 }
@@ -3782,9 +3873,19 @@ pub(crate) struct PreparedDictation {
     /// Telemetry counts of deterministic fixes applied during preparation.
     pub(crate) fixes: crate::storage::FixCounts,
     vocabulary: String,
+    /// "um" may be a word here, so it isn't deleted as a filler.
+    pub keep_um: bool,
+    /// Cleanup that loses an "um" is refused. The caller sets both with [`Self::set_um`].
+    pub um_must_stay: bool,
 }
 
 impl PreparedDictation {
+    /// Decides what "um" is in `text`, for the chosen speech language.
+    pub(crate) fn set_um(&mut self, text: &str, language: &str) {
+        self.keep_um = um_is_a_word(text, language);
+        self.um_must_stay = um_must_stay(text, language);
+    }
+
     /// Text to pass into the AI cleanup model.
     pub fn model_input(&self) -> &str {
         self.local_list.as_deref().unwrap_or(&self.corrected)
@@ -3811,7 +3912,7 @@ impl PreparedDictation {
         style: crate::storage::Style,
         preserved_triggers: &[&str],
     ) -> bool {
-        if self.discarded {
+        if self.discarded || self.um_must_stay && loses_um(&self.corrected, formatted) {
             return false;
         }
         is_safe_for_style(
@@ -3846,8 +3947,8 @@ impl PreparedDictation {
     #[allow(dead_code)]
     pub fn fixes_after_cleanup(&self, final_text: &str) -> crate::storage::FixCounts {
         let mut out = self.fixes;
-        let (_, before_fillers) = strip_vocal_fillers_counted(&self.corrected, &self.vocabulary);
-        let (_, after_fillers) = strip_vocal_fillers_counted(final_text, &self.vocabulary);
+        let (_, before_fillers) = strip_vocal_fillers_counted(&self.corrected, &self.vocabulary, self.keep_um);
+        let (_, after_fillers) = strip_vocal_fillers_counted(final_text, &self.vocabulary, self.keep_um);
         out.fillers = out
             .fillers
             .saturating_add(before_fillers.saturating_sub(after_fillers));
@@ -3895,14 +3996,14 @@ pub(crate) fn is_english_stopword(word: &str) -> bool {
 /// Deterministically removes spoken vocal hesitation fillers (`um`, `umm`, `uh`, `uhh`,
 /// `erm`, `hmm`, etc.) outside quotes, backticks, URLs, emails, technical literals, and
 /// configured vocabulary entries, repairing surrounding punctuation, whitespace, and sentence
-/// capitalization. Returns `(text, changed)`.
-pub(crate) fn strip_vocal_fillers(text: &str, vocabulary: &str) -> (String, bool) {
-    let (out, count) = strip_vocal_fillers_counted(text, vocabulary);
+/// capitalization. `keep_um` comes from [`um_is_a_word`]. Returns `(text, changed)`.
+pub(crate) fn strip_vocal_fillers(text: &str, vocabulary: &str, keep_um: bool) -> (String, bool) {
+    let (out, count) = strip_vocal_fillers_counted(text, vocabulary, keep_um);
     (out, count > 0)
 }
 
 /// Same as [`strip_vocal_fillers`], returning `(text, removed_filler_count)` for fix telemetry.
-fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32) {
+fn strip_vocal_fillers_counted(text: &str, vocabulary: &str, keep_um: bool) -> (String, u32) {
     if text.is_empty() || text.len() > 2_000_000 || !VOCAL_FILLER.is_match(text) {
         return (text.to_owned(), 0);
     }
@@ -3937,7 +4038,7 @@ fn strip_vocal_fillers_counted(text: &str, vocabulary: &str) -> (String, u32) {
         let target = VOCAL_FILLER.find_iter(&current).find_map(|m| {
             let (s, e) = (m.start(), m.end());
             let matched = &current[s..e];
-            if matched.chars().all(|c| c.is_ascii_uppercase()) {
+            if matched.chars().all(|c| c.is_ascii_uppercase()) || keep_um && matched.eq_ignore_ascii_case("um") {
                 return None;
             }
             if current[..s].ends_with('-')
@@ -4222,6 +4323,8 @@ pub(crate) fn prepare_dictation_for_delivery(
                 snippets: 0,
             },
             vocabulary: vocabulary.to_owned(),
+            keep_um: false,
+            um_must_stay: false,
         };
     }
     let ids = if resolve_restarted_schedules {
@@ -4257,6 +4360,8 @@ pub(crate) fn prepare_dictation_for_delivery(
         list_formatted,
         fixes,
         vocabulary: vocabulary.to_owned(),
+        keep_um: false,
+        um_must_stay: false,
     }
 }
 
@@ -8197,8 +8302,10 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
                     | "closed" | "gas" | "sold" | "bought" | "cost" | "costs" | "paid" | "bid" | "benched"
                     | "weigh" | "weighed" | "weight" | "measured" | "tested" | "scored" | "score"
                     | "temperature" | "fever" | "pressure" | "sugar" | "ratio" | "budget" | "valued"
+                    | "glucose" | "cholesterol" | "pulse" | "bpm" | "oxygen" | "rates" | "bitcoin" | "peaked"
+                    | "deadlifted" | "squatted" | "weighs" | "weighing"
             )
-        });
+        }) || clause.contains("heart rate");
         if amount
             || !ends_a_spoken_time(&text[e..])
             || is_protected_span(text, &protected, s, e)
@@ -8950,7 +9057,7 @@ mod list_tests {
         );
         assert!(prep.self_corrected);
         assert_eq!(
-            strip_vocal_fillers(&prep.corrected, "").0,
+            strip_vocal_fillers(&prep.corrected, "", false).0,
             "Let's text Sarah at 4 PM. So everyone has the notes."
         );
         assert!(prep.is_safe_output_for_style(
@@ -8967,7 +9074,7 @@ mod list_tests {
         );
         assert!(prep_period.self_corrected);
         assert_eq!(
-            strip_vocal_fillers(&prep_period.corrected, "").0,
+            strip_vocal_fillers(&prep_period.corrected, "", false).0,
             "Let's text Sarah at 4 PM so everyone has the notes."
         );
         assert!(prep_period.is_safe_output_for_style(
@@ -9112,7 +9219,7 @@ mod list_tests {
         );
         assert!(prep_day.self_corrected);
         assert_eq!(
-            strip_vocal_fillers(&prep_day.corrected, "").0,
+            strip_vocal_fillers(&prep_day.corrected, "", false).0,
             "Book the flight for Wednesday afternoon instead."
         );
         assert!(prep_day.is_safe_output_for_style(
@@ -9129,7 +9236,7 @@ mod list_tests {
         );
         assert!(prep_qty.self_corrected);
         assert_eq!(
-            strip_vocal_fillers(&prep_qty.corrected, "").0,
+            strip_vocal_fillers(&prep_qty.corrected, "", false).0,
             "Order sixteen wireless headsets for the new team."
         );
         assert!(prep_qty.is_safe_output_for_style(
@@ -9694,6 +9801,54 @@ mod tests {
     }
 
     #[test]
+    fn um_stays_where_it_is_a_word_and_goes_in_english() {
+        let strip = |text: &str, language| strip_vocal_fillers(text, "", um_is_a_word(text, language)).0;
+        for (language, text) in [
+            ("de", "Wir treffen uns um drei Uhr."), ("de", "Um drei Uhr."), ("de", "Es geht um the budget."),
+            ("pt", "Eu tenho um carro."), ("pt", "Um café, por favor."), ("auto", "Wir treffen uns um drei Uhr."),
+            ("auto", "Ela comprou um carro novo."), ("auto", "Um acht?"), ("en", "Wir treffen uns um drei Uhr."),
+            ("auto", "Se for um problema, me avisa."), ("auto", "Bleib still um acht."),
+        ] {
+            assert_eq!(strip(text, language), text, "{language}");
+        }
+        assert_eq!(strip("Wir uh treffen uns um drei Uhr, hmm, morgen.", "de"), "Wir treffen uns um drei Uhr morgen.");
+        for (language, text, expected) in [
+            ("en", "Um, let's meet at three.", "Let's meet at three."), ("en", "Um, ship now.", "Ship now."),
+            ("en", "Um, EU tariffs.", "EU tariffs."), ("en", "Um, call von Braun.", "Call von Braun."),
+            ("es", "Um, necesito el informe.", "Necesito el informe."), ("auto", "Um, sounds good.", "Sounds good."),
+            ("en", "Um das Auto and um the van are with them.", "Das Auto and the van are with them."),
+            ("auto", "I think um we should go.", "I think we should go."),
+            ("auto", "Um, can you send it to the team?", "Can you send it to the team?"),
+        ] {
+            assert_eq!(strip(text, language), expected, "{language}");
+        }
+        // Without a hint, "um" stays, but AI cleanup may take it out.
+        for (text, stays) in [("Great job um everyone.", false), ("Três, dois, um, zero.", false), ("Bleib still um acht.", false), ("Um drei Uhr.", true)] {
+            assert!(um_is_a_word(text, "auto"));
+            assert_eq!(um_must_stay(text, "auto"), stays, "{text}");
+        }
+        assert!(um_must_stay("Um acht?", "de"));
+        assert!(UM_LANGUAGE_WORDS.iter().all(|word| !is_english_stopword(word)));
+        assert!(SHARED_WITH_UM_LANGUAGES.iter().all(|word| *word == "okay" || is_english_stopword(word)));
+    }
+
+    #[test]
+    fn cleanup_that_loses_a_real_um_is_refused() {
+        for style in [crate::storage::Style::Clean, crate::storage::Style::Tighten] {
+            let mut prepared = prepare_dictation("wir treffen uns um drei Uhr", "");
+            assert!(prepared.is_safe_output_for_style("Wir treffen uns drei Uhr.", style, &[]));
+            prepared.set_um("wir treffen uns um drei Uhr", "de");
+            assert!(!prepared.is_safe_output_for_style("Wir treffen uns drei Uhr.", style, &[]));
+            assert!(prepared.is_safe_output_for_style("Wir treffen uns um drei Uhr.", style, &[]));
+        }
+        assert!(!loses_um("eu tenho um um carro", "Eu tenho um carro."));
+        assert!(!loses_um("um carro, um carro novo", "Um carro novo."));
+        assert!(!loses_um("um drei, nein, um vier", "Um vier."));
+        assert!(loses_um("ich drehe mich um", "Ich drehe mich."));
+        assert!(!loses_um("ich drehe mich um", "Ich drehe mich um."));
+    }
+
+    #[test]
     fn strip_vocal_fillers_cleans_hesitations_and_preserves_protected_spans() {
         for (raw, expected) in [
             (
@@ -9710,7 +9865,7 @@ mod tests {
             ("1. um apples\n2. uh pears", "1. apples\n2. pears"),
             ("Wait uhhh, let's ermm check hmmm this.", "Wait let's check this."),
         ] {
-            let (out, changed) = strip_vocal_fillers(raw, "");
+            let (out, changed) = strip_vocal_fillers(raw, "", false);
             assert!(changed, "expected filler removal for: {raw}");
             assert_eq!(out, expected, "raw={raw}");
         }
@@ -9725,7 +9880,7 @@ mod tests {
             "Check UM campus alerts.",
             "Um.",
         ] {
-            let (out, changed) = strip_vocal_fillers(untouched, "");
+            let (out, changed) = strip_vocal_fillers(untouched, "", false);
             assert!(!changed, "must not modify: {untouched}");
             assert_eq!(out, untouched);
         }
@@ -9829,21 +9984,21 @@ mod tests {
 
         // Stripper preserves closing-quote spacing, abbreviations, possessive suffixes, and punctuation-only utterances.
         assert_eq!(
-            strip_vocal_fillers(r#"He said "hello" um world."#, ""),
+            strip_vocal_fillers(r#"He said "hello" um world."#, "", false),
             (r#"He said "hello" world."#.into(), true)
         );
         assert_eq!(
-            strip_vocal_fillers("apples, etc. uh and pears.", ""),
+            strip_vocal_fillers("apples, etc. uh and pears.", "", false),
             ("apples, etc. and pears.".into(), true)
         );
-        assert_eq!(strip_vocal_fillers("Um!", ""), ("Um!".into(), false));
-        assert_eq!(strip_vocal_fillers("um's", ""), ("um's".into(), false));
+        assert_eq!(strip_vocal_fillers("Um!", "", false), ("Um!".into(), false));
+        assert_eq!(strip_vocal_fillers("um's", "", false), ("um's".into(), false));
     }
 
     #[test]
     fn fix_counts_telemetry_tracks_fillers_corrections_dictionary_and_lists() {
         let (stripped, filler_count) =
-            strip_vocal_fillers_counted("Um, let's uh check erm the logs.", "");
+            strip_vocal_fillers_counted("Um, let's uh check erm the logs.", "", false);
         assert_eq!(stripped, "Let's check the logs.");
         assert_eq!(filler_count, 3);
 
@@ -9898,6 +10053,10 @@ mod tests {
             ("Dinner is tonight at seven thirty", "Dinner is tonight at 7:30"),
             ("Please share the deck Thursday at three forty-five.", "Please share the deck Thursday at 3:45."),
             ("Thursday at three thirty works for me.", "Thursday at 3:30 works for me."),
+            ("At any rate, let's meet Thursday at three thirty.", "At any rate, let's meet Thursday at 3:30."),
+            ("The reading group meets Thursday at seven thirty.", "The reading group meets Thursday at 7:30."),
+            ("Let's meet Thursday at three thirty on Main Street.", "Let's meet Thursday at 3:30 on Main Street."),
+            ("The store opens Monday at nine thirty.", "The store opens Monday at 9:30."),
             ("Tomorrow at nine fifteen is fine.", "Tomorrow at 9:15 is fine."),
             ("Thursday at three thirty pm works.", "Thursday at 3:30 PM works."),
         ] {
@@ -9911,6 +10070,8 @@ mod tests {
             "He wrote \"Thursday at three thirty\" there.", "Thursday at 3 45-8791.", "Thursday at three 45.5",
             "The stock closed Thursday at three forty.", "I weighed in this morning at one fifty-five.",
             "Gas is today at three forty.", "I benched this morning at two twenty-five.",
+            "My glucose this morning at one forty is better.", "Her pulse this morning at one ten, so we called.",
+            "My heart rate was up this morning at one twenty.", "Mortgage rates are today at six forty-five.",
             "Shares traded on Monday at two ten, up from one fifty.", "The fever was high tonight at one oh two.",
             "Meet Thursday at three.", "Meet Thursday\nat three\nthirty.",
         ] {
