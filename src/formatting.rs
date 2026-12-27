@@ -468,14 +468,27 @@ const SHARED_WITH_UM_LANGUAGES: &[&str] = &[
 /// With Auto-detect the model doesn't report what it heard, so the words around "um" decide, and
 /// "um" stays when they don't. Someone set to English can still paste or dictate German.
 pub(crate) fn um_is_a_word(text: &str, language: &str) -> bool {
+    judge_um(text, language) != Um::Filler
+}
+
+/// Like [`um_is_a_word`], but false when the text gives no hint. Then AI cleanup may decide,
+/// because it can tell "Great job um everyone" from "Bleib still um acht".
+pub(crate) fn um_must_stay(text: &str, language: &str) -> bool {
+    judge_um(text, language) == Um::Word
+}
+
+#[derive(PartialEq)]
+enum Um { Filler, Unsure, Word }
+
+fn judge_um(text: &str, language: &str) -> Um {
     if !plain_words(text).any(|word| word == "um") {
-        return false;
+        return Um::Filler;
     }
     let auto = match language.to_ascii_lowercase().as_str() {
-        "de" | "pt" => return true,
+        "de" | "pt" => return Um::Word,
         "auto" => true,
         "en" => false,
-        _ => return false,
+        _ => return Um::Filler,
     };
     let (mut english, mut other) = (0, 0);
     for word in text.split_whitespace() {
@@ -491,13 +504,19 @@ pub(crate) fn um_is_a_word(text: &str, language: &str) -> bool {
             english += 1;
         }
     }
-    if auto {
-        // "Um, sounds good." starts with a hesitation.
-        let hesitates = text.trim_start().to_lowercase().starts_with("um,");
+    let is_word = if auto {
+        // "Um, sounds good." and "Buy milk, um, eggs." hesitate.
+        let lower = text.trim_start().to_lowercase();
+        let hesitates = lower.starts_with("um,") || lower.contains(", um,");
         english + i32::from(hesitates) <= other
     } else {
         // One German name or article in an English sentence is not enough.
         english + 2 <= other
+    };
+    match (is_word, other) {
+        (false, _) => Um::Filler,
+        (true, 0) => Um::Unsure,
+        (true, _) => Um::Word,
     }
 }
 
@@ -3855,11 +3874,19 @@ pub(crate) struct PreparedDictation {
     /// Telemetry counts of deterministic fixes applied during preparation.
     pub(crate) fixes: crate::storage::FixCounts,
     vocabulary: String,
-    /// "um" is a word here, so cleanup must not lose it. The caller sets it from [`um_is_a_word`].
+    /// "um" may be a word here, so it isn't deleted as a filler.
     pub keep_um: bool,
+    /// Cleanup that loses an "um" is refused. The caller sets both with [`Self::set_um`].
+    pub um_must_stay: bool,
 }
 
 impl PreparedDictation {
+    /// Decides what "um" is in `text`, for the chosen speech language.
+    pub(crate) fn set_um(&mut self, text: &str, language: &str) {
+        self.keep_um = um_is_a_word(text, language);
+        self.um_must_stay = um_must_stay(text, language);
+    }
+
     /// Text to pass into the AI cleanup model.
     pub fn model_input(&self) -> &str {
         self.local_list.as_deref().unwrap_or(&self.corrected)
@@ -3886,7 +3913,7 @@ impl PreparedDictation {
         style: crate::storage::Style,
         preserved_triggers: &[&str],
     ) -> bool {
-        if self.discarded || self.keep_um && loses_um(&self.corrected, formatted) {
+        if self.discarded || self.um_must_stay && loses_um(&self.corrected, formatted) {
             return false;
         }
         is_safe_for_style(
@@ -4298,6 +4325,7 @@ pub(crate) fn prepare_dictation_for_delivery(
             },
             vocabulary: vocabulary.to_owned(),
             keep_um: false,
+            um_must_stay: false,
         };
     }
     let ids = if resolve_restarted_schedules {
@@ -4334,6 +4362,7 @@ pub(crate) fn prepare_dictation_for_delivery(
         fixes,
         vocabulary: vocabulary.to_owned(),
         keep_um: false,
+        um_must_stay: false,
     }
 }
 
@@ -7734,6 +7763,11 @@ static SCHEDULED_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// "Meet me at five fifty on Main Street" gives an address.
+static STREET_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[ \t]+on[ \t]+(?:[\w'.-]+[ \t]+){1,3}(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|lane)\b").unwrap()
+});
+
 /// The time must end the clause or be followed by a word that cannot be counted or named by it.
 /// "at three twenty people", "at 3 45 Main Street" and "at 3 45-8791" are not times.
 fn ends_a_spoken_time(after: &str) -> bool {
@@ -8274,9 +8308,13 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
                     | "closed" | "gas" | "sold" | "bought" | "cost" | "costs" | "paid" | "bid" | "benched"
                     | "weigh" | "weighed" | "weight" | "measured" | "tested" | "scored" | "score"
                     | "temperature" | "fever" | "pressure" | "sugar" | "ratio" | "budget" | "valued"
+                    | "glucose" | "insulin" | "cholesterol" | "pulse" | "bpm" | "oxygen" | "level" | "levels"
+                    | "reading" | "readings" | "rate" | "rates" | "mortgage" | "bitcoin" | "opened" | "peaked"
+                    | "attendance" | "enrollment" | "deadlifted" | "squatted" | "weighs" | "weighing"
             )
         });
         if amount
+            || STREET_AFTER_RE.is_match(&text[e..])
             || !ends_a_spoken_time(&text[e..])
             || is_protected_span(text, &protected, s, e)
             || overlaps_existing(&replacements, s, e)
@@ -9786,12 +9824,19 @@ mod tests {
             ("en", "Um, let's meet at three.", "Let's meet at three."), ("en", "Um, ship now.", "Ship now."),
             ("en", "Um, EU tariffs.", "EU tariffs."), ("en", "Um, call von Braun.", "Call von Braun."),
             ("es", "Um, necesito el informe.", "Necesito el informe."), ("auto", "Um, sounds good.", "Sounds good."),
+            ("auto", "Buy milk, um, eggs, um, bread.", "Buy milk, eggs, bread."),
             ("en", "Um das Auto and um the van are with them.", "Das Auto and the van are with them."),
             ("auto", "I think um we should go.", "I think we should go."),
             ("auto", "Um, can you send it to the team?", "Can you send it to the team?"),
         ] {
             assert_eq!(strip(text, language), expected, "{language}");
         }
+        // Without a hint, "um" stays, but AI cleanup may take it out.
+        for (text, stays) in [("Great job um everyone.", false), ("Bleib still um acht.", false), ("Um drei Uhr.", true)] {
+            assert!(um_is_a_word(text, "auto"));
+            assert_eq!(um_must_stay(text, "auto"), stays, "{text}");
+        }
+        assert!(um_must_stay("Um acht?", "de"));
         assert!(UM_LANGUAGE_WORDS.iter().all(|word| !is_english_stopword(word)));
         assert!(SHARED_WITH_UM_LANGUAGES.iter().all(|word| *word == "okay" || is_english_stopword(word)));
     }
@@ -9801,7 +9846,7 @@ mod tests {
         for style in [crate::storage::Style::Clean, crate::storage::Style::Tighten] {
             let mut prepared = prepare_dictation("wir treffen uns um drei Uhr", "");
             assert!(prepared.is_safe_output_for_style("Wir treffen uns drei Uhr.", style, &[]));
-            prepared.keep_um = true;
+            prepared.set_um("wir treffen uns um drei Uhr", "de");
             assert!(!prepared.is_safe_output_for_style("Wir treffen uns drei Uhr.", style, &[]));
             assert!(prepared.is_safe_output_for_style("Wir treffen uns um drei Uhr.", style, &[]));
         }
@@ -10017,6 +10062,8 @@ mod tests {
             ("Dinner is tonight at seven thirty", "Dinner is tonight at 7:30"),
             ("Please share the deck Thursday at three forty-five.", "Please share the deck Thursday at 3:45."),
             ("Thursday at three thirty works for me.", "Thursday at 3:30 works for me."),
+            ("Meet me at five fifty on Thursday.", "Meet me at 5:50 on Thursday."),
+            ("The store opens Monday at nine thirty.", "The store opens Monday at 9:30."),
             ("Tomorrow at nine fifteen is fine.", "Tomorrow at 9:15 is fine."),
             ("Thursday at three thirty pm works.", "Thursday at 3:30 PM works."),
         ] {
@@ -10030,6 +10077,9 @@ mod tests {
             "He wrote \"Thursday at three thirty\" there.", "Thursday at 3 45-8791.", "Thursday at three 45.5",
             "The stock closed Thursday at three forty.", "I weighed in this morning at one fifty-five.",
             "Gas is today at three forty.", "I benched this morning at two twenty-five.",
+            "My glucose this morning at one forty is better.", "Her pulse this morning at one ten, so we called.",
+            "My heart rate was up this morning at one twenty.", "Mortgage rates are today at six forty-five.",
+            "Meet me at five fifty on Main Street.", "Meet me at five fifty on East 3rd St.",
             "Shares traded on Monday at two ten, up from one fifty.", "The fever was high tonight at one oh two.",
             "Meet Thursday at three.", "Meet Thursday\nat three\nthirty.",
         ] {

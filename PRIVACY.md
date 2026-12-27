@@ -25,4 +25,4 @@ To have yours deleted sooner, contact us as described below and say roughly when
 
 ## Contact
 
-Ask a privacy question in Draftr under **Help & Tour → Leave a comment**, or open a [GitHub issue](https://github.com/Sczitzo/draftr/issues). GitHub issues are public, so leave out anything private.
+Ask a privacy question in Draftr under **Help & Tour → Leave a comment**, or with **Report a bug** (or **Report a problem**) in the settings. You can also open a [GitHub issue](https://github.com/Sczitzo/draftr/issues). GitHub issues are public, so leave out anything private.

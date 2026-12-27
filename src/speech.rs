@@ -264,7 +264,11 @@ fn transcribe_chunks(
                 if is_canceled() {
                     return Err("Cancelled.".into());
                 }
-                let t = run(part)?;
+                // This second try is a bonus, so a failure here must not cost the words already heard.
+                let t = match run(part) {
+                    Err(e) if parts.is_empty() || is_canceled() => return Err(e),
+                    t => t.unwrap_or_default(),
+                };
                 if t.is_empty() {
                     lost += voiced_samples(part, silence_rms);
                 } else {
@@ -3959,6 +3963,17 @@ mod tests {
             Ok(if c[0] > 0.055 { "second".into() } else { String::new() })
         }).unwrap();
         assert_eq!((text.as_str(), missed, calls), ("second", true, 4));
+        // A failed retry keeps the words before it, unless there are none or the user cancelled.
+        for (heard, canceled) in [(true, false), (false, false), (true, true)] {
+            let stop = std::cell::Cell::new(false);
+            let result = transcribe_chunks(&[&second, &first], 0.004, || stop.get(), |c| match c {
+                c if c[0] > 0.055 => Ok(if heard { "second".into() } else { String::new() }),
+                c if c.len() == 18 * sr => Ok(String::new()),
+                _ => { stop.set(canceled); Err("status 7".into()) }
+            });
+            let expected = if heard && !canceled { Ok(("second".into(), true)) } else { Err("status 7".into()) };
+            assert_eq!(result, expected);
+        }
         // One recovered half must not hide the other.
         let mut ramp = vec![0.05; 18 * sr];
         ramp[7 * sr..].fill(0.07);

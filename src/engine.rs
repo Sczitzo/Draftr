@@ -3060,8 +3060,7 @@ fn live_preview(
                                 // Listen again with the piece before it. Then move on, so noise
                                 // cannot force a long recording to be recognized again.
                                 let end = committed_upto + rel_cut;
-                                let audio = tap.range_16k(0, end);
-                                match blank_long_piece(&audio, end, voiced, &earlier,
+                                match blank_long_piece(end, voiced, &earlier, |from, to| tap.range_16k(from, to),
                                     &mut |clip| eng.transcribe(&smart_audio(clip), &vocab)) {
                                     Some(found) => (piece_text, piece_missed) = found,
                                     None => break,
@@ -7935,7 +7934,7 @@ fn clean_dictation_streaming(
 ) -> Result<String, String> {
     seed_live_clean_stream_for_gen(core, gen, stream_prefix);
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
-    if crate::formatting::um_is_a_word(raw, &s.speech_language) {
+    if crate::formatting::um_must_stay(raw, &s.speech_language) {
         system.push_str(crate::formatting::KEEP_UM);
     }
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
@@ -8019,7 +8018,7 @@ fn clean_dictation_with_resolver_and_timeout(
     resolve: impl FnOnce() -> cleanup::ResolvedLocalEndpoint + Send + 'static,
 ) -> Result<String, String> {
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
-    if crate::formatting::um_is_a_word(raw, &s.speech_language) {
+    if crate::formatting::um_must_stay(raw, &s.speech_language) {
         system.push_str(crate::formatting::KEEP_UM);
     }
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
@@ -8072,7 +8071,7 @@ fn run_transform_resolved(
         return Ok(crate::transforms::run_tier0_fallback_in(recipe, input, vocab, &s.speech_language));
     }
     let (mut system, user) = crate::transforms::build_transform_prompt(recipe, input);
-    if crate::formatting::um_is_a_word(input, &s.speech_language) {
+    if crate::formatting::um_must_stay(input, &s.speech_language) {
         system.push_str(crate::formatting::KEEP_UM);
     }
     let raw_out = cleanup::run_resolved_local_chat(
@@ -8691,7 +8690,7 @@ fn run_dictation_pipeline_full(
     if prepared.discarded {
         return PipelineOutcome::Discarded;
     }
-    prepared.keep_um = crate::formatting::um_is_a_word(&after_dict, &settings.speech_language);
+    prepared.set_um(&after_dict, &settings.speech_language);
 
     let mut current_text: String;
     let mut note = String::new();
@@ -9006,7 +9005,7 @@ fn clean_transcript_outcome_with_exclusions(
     if prepared.discarded {
         return TranscriptResult::Discarded;
     }
-    prepared.keep_um = crate::formatting::um_is_a_word(raw, &settings.speech_language);
+    prepared.set_um(raw, &settings.speech_language);
     if !settings.cleanup {
         let cleaned = if prepared.locally_edited {
             prepared.corrected
@@ -9516,23 +9515,34 @@ const RECOVER_MAX: usize = 30 * speech::SAMPLE_RATE;
 const GAP_RETRY_MAX: usize = 60 * speech::SAMPLE_RATE;
 
 /// Text for a long live piece that the model left blank, and whether speech is still missing.
-/// `audio` runs from the start of the recording to `end`. None means the recording stopped
+/// `clip` copies part of the recording, which ends at `end`. None means the recording stopped
 /// meanwhile and its audio is gone, so Finish has to recognize this piece.
 fn blank_long_piece(
-    audio: &[f32], end: usize, voiced: usize, committed: &[CommittedPiece],
+    end: usize, voiced: usize, committed: &[CommittedPiece], clip: impl FnOnce(usize, usize) -> Vec<f32>,
     transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
 ) -> Option<(String, bool)> {
     if voiced < speech::RETRY_VOICED {
         return Some((String::new(), false));
     }
+    // The microphone waits while audio is copied, so never copy more than recovery can use.
+    let start = recover_start(committed).filter(|start| end - start <= RECOVER_MAX);
+    let from = start.unwrap_or(end.saturating_sub(2 * PREVIEW_WIN));
+    let audio = clip(from, end);
     // Resampling can round the length by a few samples.
-    if audio.len() + PREVIEW_WIN < end {
+    if audio.len() + PREVIEW_WIN < end - from {
         return None;
     }
-    Some(match recover_blank_ending(audio, committed, transcribe) {
+    let found = start.and(committed.last()).and_then(|last| recover_after(&audio, last, transcribe));
+    Some(match found {
         Some(text) => (text, false),
         None => (String::new(), voiced >= speech::MISSED_VOICED),
     })
+}
+
+/// Where the last recognized piece starts. None when nothing was recognized yet.
+fn recover_start(committed: &[CommittedPiece]) -> Option<usize> {
+    let (_, earlier) = committed.split_last()?;
+    Some(earlier.last().map_or(0, |piece| piece.sample_end))
 }
 
 // The model returned nothing for the last words. Listen again together with the
@@ -9541,13 +9551,18 @@ fn blank_long_piece(
 fn recover_blank_ending(
     samples: &[f32], committed: &[CommittedPiece], transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
 ) -> Option<String> {
-    let (last, earlier) = committed.split_last()?;
-    let start = earlier.last().map_or(0, |piece| piece.sample_end);
-    let span = samples.get(start..)?;
+    let span = samples.get(recover_start(committed)?..)?;
     // Noise long after the last words must not decode everything in between again.
     if span.len() > RECOVER_MAX {
         return None;
     }
+    recover_after(span, committed.last()?, transcribe)
+}
+
+/// `span` holds the audio of `last` and the blank audio after it.
+fn recover_after(
+    span: &[f32], last: &CommittedPiece, transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
+) -> Option<String> {
     let plain = |word: &str| word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
     let kept: Vec<_> = last.raw.split_whitespace().map(plain).collect();
     let known = &kept[kept.len().saturating_sub(3)..];
@@ -9824,7 +9839,7 @@ fn assemble_precleaned_with_exclusions(
     clean_tail: impl FnOnce(&str) -> Result<String, String>,
 ) -> Option<(String, String)> {
     let mut prepared = crate::formatting::prepare_dictation_for_delivery(raw, vocab, exclusions, settings.cleanup);
-    prepared.keep_um = crate::formatting::um_is_a_word(raw, &settings.speech_language);
+    prepared.set_um(raw, &settings.speech_language);
     if !settings.cleanup
         || committed.is_empty()
         || prepared.discarded
@@ -12931,7 +12946,8 @@ mod offline_flow {
         let audio = vec![0.05; 26 * sr];
         let words = [CommittedPiece { raw: "Seven eight.".into(), cleaned: PieceClean::Pending, sample_end: 13 * sr }];
         let mut calls = 0;
-        let mut run = |audio: &[f32], voiced, committed: &[CommittedPiece]| blank_long_piece(audio, 26 * sr, voiced, committed,
+        let mut run = |audio: &[f32], voiced, committed: &[CommittedPiece]| blank_long_piece(26 * sr, voiced, committed,
+            |from, to| audio.get(from..to).unwrap_or_default().to_vec(),
             &mut |_| { calls += 1; Ok("Seven, eight, nine.".into()) });
         assert_eq!(run(&audio, 2 * sr, &words), Some(("nine.".into(), false)));
         // Nothing before it to listen to: report the gap and keep going.
@@ -12941,6 +12957,25 @@ mod offline_flow {
         // The recording stopped during recognition, so Finish must handle this piece.
         assert_eq!(run(&[], sr / 2, &words), None);
         assert_eq!(calls, 1);
+        // The microphone waits during a copy, so an hour of recording must not be copied for one pause.
+        let piece = |seconds: usize| CommittedPiece {
+            raw: "Seven eight.".into(), cleaned: PieceClean::Pending, sample_end: seconds * sr,
+        };
+        let hour = 3600 * sr;
+        for (voiced, committed, longest) in [
+            (sr / 10, vec![piece(3574), piece(3587)], 0),
+            (2 * sr, vec![piece(3574), piece(3587)], 26 * sr),
+            (2 * sr, vec![piece(10), piece(3587)], 2 * PREVIEW_WIN),
+            (2 * sr, vec![], 2 * PREVIEW_WIN),
+        ] {
+            let mut copied = 0;
+            let found = blank_long_piece(hour, voiced, &committed,
+                |from, to| { copied = to - from; vec![0.05; to - from] },
+                &mut |clip| { assert_eq!(clip.len(), 26 * sr); Ok("Seven, eight, nine.".into()) });
+            assert_eq!(copied, longest);
+            let recovered = longest == 26 * sr;
+            assert_eq!(found, Some((if recovered { "nine.".into() } else { String::new() }, voiced > sr && !recovered)));
+        }
         // A gap in a reused ending is reported.
         let cache = LiveCache {
             gen: 8, committed_upto: 13 * sr, tail_end: 26 * sr, tail_text: "Nine.".into(), tail_missed: true,
