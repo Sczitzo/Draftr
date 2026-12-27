@@ -446,8 +446,15 @@ fn is_negative_word(word: &str) -> bool {
     ) || word.ends_with("n't")
 }
 
-/// Added to an AI instruction when the text is in a language where "um" is a word, such as German or Portuguese.
-pub const KEEP_UM: &str = " In this text, \"um\" is a word and not a filler, so keep it.";
+/// Added to an AI instruction when the text is in a language where "um" or "er" is a word, such as
+/// German ("er" means "he"). Empty when the AI may treat both as hesitations.
+pub(crate) fn keep_words_instruction(text: &str, language: &str) -> String {
+    [("um", um_must_stay(text, language)), ("er", er_must_stay(text, language))]
+        .into_iter()
+        .filter(|(_, stays)| *stays)
+        .map(|(word, _)| format!(" In this text, \"{word}\" is a word and not a filler, so keep it."))
+        .collect()
+}
 
 /// Everyday words of the two languages in Draftr's menu where "um" is a word: German ("um drei Uhr")
 /// and Portuguese ("um carro"). Words that English also uses, such as "die" and "as", are left out.
@@ -456,6 +463,14 @@ const UM_LANGUAGE_WORDS: &[&str] = &[
     "einer", "ela", "ele", "em", "está", "eu", "foi", "für", "haben", "heute", "hoje", "ich", "isso", "ist",
     "minha", "morgen", "na", "nicht", "não", "para", "que", "sich", "sie", "sind", "sua", "uhr", "uma", "und",
     "uns", "von", "você", "wie", "wir", "zu", "é",
+];
+
+/// Everyday words of German ("er kommt", he comes) and Dutch ("er is", there is), where "er" is a word.
+const ER_LANGUAGE_WORDS: &[&str] = &[
+    "aber", "auch", "auf", "bitte", "das", "dass", "dem", "der", "dit", "een", "ein", "eine", "einem", "einen",
+    "einer", "en", "für", "geen", "geht", "hat", "heeft", "het", "heute", "hier", "ich", "ist", "je", "kann",
+    "kommt", "maar", "macht", "mit", "morgen", "naar", "nicht", "niet", "nog", "ook", "sagt", "sagte", "sich",
+    "sie", "sind", "staat", "und", "van", "voor", "von", "wie", "wir", "wird", "zijn", "zu",
 ];
 
 /// English stopwords that say nothing here, because German or Portuguese has them or borrows them.
@@ -468,24 +483,29 @@ const SHARED_WITH_UM_LANGUAGES: &[&str] = &[
 /// With Auto-detect the model doesn't report what it heard, so the words around "um" decide, and
 /// "um" stays when they don't. Someone set to English can still paste or dictate German.
 pub(crate) fn um_is_a_word(text: &str, language: &str) -> bool {
-    judge_um(text, language) != Um::Filler
+    judge(text, language, "um", &["de", "pt"], UM_LANGUAGE_WORDS) != Um::Filler
 }
 
 /// Like [`um_is_a_word`], but false when the text gives no hint. Then AI cleanup may decide,
 /// because it can tell "Great job um everyone" from "Bleib still um acht".
 pub(crate) fn um_must_stay(text: &str, language: &str) -> bool {
-    judge_um(text, language) == Um::Word
+    judge(text, language, "um", &["de", "pt"], UM_LANGUAGE_WORDS) == Um::Word
+}
+
+/// The same for "er": "he" in German and "there" in Dutch. Only AI cleanup ever takes "er" out.
+pub(crate) fn er_must_stay(text: &str, language: &str) -> bool {
+    judge(text, language, "er", &["de", "nl", "da", "no", "nb", "sv"], ER_LANGUAGE_WORDS) == Um::Word
 }
 
 #[derive(PartialEq)]
 enum Um { Filler, Unsure, Word }
 
-fn judge_um(text: &str, language: &str) -> Um {
-    if !plain_words(text).any(|word| word == "um") {
+fn judge(text: &str, language: &str, target: &str, languages: &[&str], language_words: &[&str]) -> Um {
+    if !plain_words(text).any(|word| word == target) {
         return Um::Filler;
     }
     let auto = match language.to_ascii_lowercase().as_str() {
-        "de" | "pt" => return Um::Word,
+        code if languages.contains(&code) => return Um::Word,
         "auto" => true,
         "en" => false,
         _ => return Um::Filler,
@@ -498,7 +518,7 @@ fn judge_um(text: &str, language: &str) -> Um {
             continue;
         }
         let word = word.to_lowercase().replace('’', "'");
-        if UM_LANGUAGE_WORDS.contains(&word.as_str()) {
+        if language_words.contains(&word.as_str()) {
             other += 1;
         } else if is_english_stopword(&word) && !SHARED_WITH_UM_LANGUAGES.contains(&word.as_str()) {
             english += 1;
@@ -506,7 +526,7 @@ fn judge_um(text: &str, language: &str) -> Um {
     }
     let is_word = if auto {
         // "Um, sounds good." starts with a hesitation. ", um," does not tell: "Três, dois, um, zero."
-        let hesitates = text.trim_start().to_lowercase().starts_with("um,");
+        let hesitates = text.trim_start().to_lowercase().starts_with(&format!("{target},"));
         english + i32::from(hesitates) <= other
     } else {
         // One German name or article in an English sentence is not enough.
@@ -523,16 +543,16 @@ fn plain_words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase)
 }
 
-/// Whether `after` lost an "um" that `before` had. An "um" may go together with the word it belongs
+/// Whether `after` lost a `target` ("um" or "er") that `before` had. It may go together with the word it belongs
 /// to, or when it was said twice.
-fn loses_um(before: &str, after: &str) -> bool {
+fn loses_word(before: &str, after: &str, target: &str) -> bool {
     let (before, after): (Vec<_>, Vec<_>) = (plain_words(before).collect(), plain_words(after).collect());
     let pair_kept = |a: &str, b: &str| after.windows(2).any(|pair| pair[0] == a && pair[1] == b);
-    before.iter().enumerate().filter(|(_, word)| *word == "um").any(|(at, _)| {
-        match before[at + 1..].iter().find(|word| *word != "um") {
-            Some(next) => after.contains(next) && !pair_kept("um", next),
-            None => before[..at].iter().rev().find(|word| *word != "um")
-                .is_some_and(|previous| after.contains(previous) && !pair_kept(previous, "um")),
+    before.iter().enumerate().filter(|(_, word)| *word == target).any(|(at, _)| {
+        match before[at + 1..].iter().find(|word| *word != target) {
+            Some(next) => after.contains(next) && !pair_kept(target, next),
+            None => before[..at].iter().rev().find(|word| *word != target)
+                .is_some_and(|previous| after.contains(previous) && !pair_kept(previous, target)),
         }
     })
 }
@@ -3875,15 +3895,18 @@ pub(crate) struct PreparedDictation {
     vocabulary: String,
     /// "um" may be a word here, so it isn't deleted as a filler.
     pub keep_um: bool,
-    /// Cleanup that loses an "um" is refused. The caller sets both with [`Self::set_um`].
+    /// Cleanup that loses an "um" is refused. The caller sets all three with [`Self::set_language`].
     pub um_must_stay: bool,
+    /// Cleanup that loses an "er" is refused.
+    pub er_must_stay: bool,
 }
 
 impl PreparedDictation {
-    /// Decides what "um" is in `text`, for the chosen speech language.
-    pub(crate) fn set_um(&mut self, text: &str, language: &str) {
+    /// Decides what "um" and "er" are in `text`, for the chosen speech language.
+    pub(crate) fn set_language(&mut self, text: &str, language: &str) {
         self.keep_um = um_is_a_word(text, language);
         self.um_must_stay = um_must_stay(text, language);
+        self.er_must_stay = er_must_stay(text, language);
     }
 
     /// Text to pass into the AI cleanup model.
@@ -3912,7 +3935,10 @@ impl PreparedDictation {
         style: crate::storage::Style,
         preserved_triggers: &[&str],
     ) -> bool {
-        if self.discarded || self.um_must_stay && loses_um(&self.corrected, formatted) {
+        if self.discarded
+            || self.um_must_stay && loses_word(&self.corrected, formatted, "um")
+            || self.er_must_stay && loses_word(&self.corrected, formatted, "er")
+        {
             return false;
         }
         is_safe_for_style(
@@ -4325,6 +4351,7 @@ pub(crate) fn prepare_dictation_for_delivery(
             vocabulary: vocabulary.to_owned(),
             keep_um: false,
             um_must_stay: false,
+            er_must_stay: false,
         };
     }
     let ids = if resolve_restarted_schedules {
@@ -4362,6 +4389,7 @@ pub(crate) fn prepare_dictation_for_delivery(
         vocabulary: vocabulary.to_owned(),
         keep_um: false,
         um_must_stay: false,
+        er_must_stay: false,
     }
 }
 
@@ -9833,19 +9861,44 @@ mod tests {
     }
 
     #[test]
+    fn er_stays_where_it_is_a_word() {
+        for (language, text, stays) in [
+            ("de", "Er kommt um drei.", true), ("nl", "Er is een probleem.", true), ("auto", "Er kommt morgen.", true),
+            ("auto", "Ich glaube, er hat das Auto.", true), ("en", "Er hat das Auto und wir warten.", true),
+            ("en", "Er, let's meet at three.", false), ("auto", "Er, sounds good.", false),
+            ("auto", "I think er we should go.", false), ("en", "I er like das Auto.", false),
+            ("pt", "Er, eu tenho um carro.", false), ("de", "Wir warten.", false),
+        ] {
+            assert_eq!(er_must_stay(text, language), stays, "{language}: {text}");
+            assert_eq!(keep_words_instruction(text, language).contains("\"er\""), stays, "{language}: {text}");
+        }
+        assert_eq!(keep_words_instruction("Um, er, let's go.", "en"), "");
+        assert!(ER_LANGUAGE_WORDS.iter().all(|word| !is_english_stopword(word)));
+        for style in [crate::storage::Style::Clean, crate::storage::Style::Tighten] {
+            let mut prepared = prepare_dictation("ich glaube er kommt morgen", "");
+            prepared.set_language("ich glaube er kommt morgen", "de");
+            assert!(!prepared.is_safe_output_for_style("Ich glaube, kommt morgen.", style, &[]));
+            assert!(prepared.is_safe_output_for_style("Ich glaube, er kommt morgen.", style, &[]));
+            let mut english = prepare_dictation("I think er we should go", "");
+            english.set_language("I think er we should go", "en");
+            assert!(style == crate::storage::Style::Clean || english.is_safe_output_for_style("I think we should go.", style, &[]));
+        }
+    }
+
+    #[test]
     fn cleanup_that_loses_a_real_um_is_refused() {
         for style in [crate::storage::Style::Clean, crate::storage::Style::Tighten] {
             let mut prepared = prepare_dictation("wir treffen uns um drei Uhr", "");
             assert!(prepared.is_safe_output_for_style("Wir treffen uns drei Uhr.", style, &[]));
-            prepared.set_um("wir treffen uns um drei Uhr", "de");
+            prepared.set_language("wir treffen uns um drei Uhr", "de");
             assert!(!prepared.is_safe_output_for_style("Wir treffen uns drei Uhr.", style, &[]));
             assert!(prepared.is_safe_output_for_style("Wir treffen uns um drei Uhr.", style, &[]));
         }
-        assert!(!loses_um("eu tenho um um carro", "Eu tenho um carro."));
-        assert!(!loses_um("um carro, um carro novo", "Um carro novo."));
-        assert!(!loses_um("um drei, nein, um vier", "Um vier."));
-        assert!(loses_um("ich drehe mich um", "Ich drehe mich."));
-        assert!(!loses_um("ich drehe mich um", "Ich drehe mich um."));
+        assert!(!loses_word("eu tenho um um carro", "Eu tenho um carro.", "um"));
+        assert!(!loses_word("um carro, um carro novo", "Um carro novo.", "um"));
+        assert!(!loses_word("um drei, nein, um vier", "Um vier.", "um"));
+        assert!(loses_word("ich drehe mich um", "Ich drehe mich.", "um"));
+        assert!(!loses_word("ich drehe mich um", "Ich drehe mich um.", "um"));
     }
 
     #[test]

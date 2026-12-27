@@ -14872,7 +14872,8 @@ impl DraftrApp {
             HighlightVisual::ScheduledTime
             | HighlightVisual::DownloadCarriesOn
             | HighlightVisual::SpeechSetup
-            | HighlightVisual::OwnScript => {
+            | HighlightVisual::OwnScript
+            | HighlightVisual::KeepsEr => {
                 use ui::widgets::Icon;
                 // Before on the left, after on the right.
                 let panels = match visual {
@@ -14887,6 +14888,10 @@ impl DraftrApp {
                     HighlightVisual::OwnScript => [
                         ("You speak", Icon::Mic, ["Japanese, Chinese", "or Korean"]),
                         ("Draftr shows", Icon::Check, ["Your words", "No empty boxes"]),
+                    ],
+                    HighlightVisual::KeepsEr => [
+                        ("You say", Icon::Mic, ["Ich glaube, er", "kommt morgen."]),
+                        ("Draftr keeps", Icon::Check, ["\"er\" (he)", ""]),
                     ],
                     _ => [
                         ("You say", Icon::Mic, ["Thursday at three", "forty-five"]),
@@ -27922,6 +27927,9 @@ mod close_policy_tests {
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.voice_recognition"]);
+        let v1310 = crate::tour::release_tour_steps("1.31.0").unwrap();
+        assert_eq!(v1310.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.voice_recognition"]);
         let v1300 = crate::tour::release_tour_steps("1.30.0").unwrap();
         assert_eq!(v1300.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.voice_recognition", "settings.updates"]);
@@ -28346,6 +28354,9 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.voice_recognition");
+        let v1310 = app.tour_state.start_release_tour("1.31.0").unwrap();
+        app.apply_tour_nav(v1310);
+        assert_eq!(app.page, super::Page::Settings);
         let v1300 = app.tour_state.start_release_tour("1.30.0").unwrap();
         app.apply_tour_nav(v1300);
         assert_eq!(app.page, super::Page::Settings);

@@ -7937,9 +7937,7 @@ fn clean_dictation_streaming(
 ) -> Result<String, String> {
     seed_live_clean_stream_for_gen(core, gen, stream_prefix);
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
-    if crate::formatting::um_must_stay(raw, &s.speech_language) {
-        system.push_str(crate::formatting::KEEP_UM);
-    }
+    system.push_str(&crate::formatting::keep_words_instruction(raw, &s.speech_language));
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
         system.push('\n');
         system.push_str(block);
@@ -8021,9 +8019,7 @@ fn clean_dictation_with_resolver_and_timeout(
     resolve: impl FnOnce() -> cleanup::ResolvedLocalEndpoint + Send + 'static,
 ) -> Result<String, String> {
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
-    if crate::formatting::um_must_stay(raw, &s.speech_language) {
-        system.push_str(crate::formatting::KEEP_UM);
-    }
+    system.push_str(&crate::formatting::keep_words_instruction(raw, &s.speech_language));
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
         system.push('\n');
         system.push_str(block);
@@ -8074,9 +8070,7 @@ fn run_transform_resolved(
         return Ok(crate::transforms::run_tier0_fallback_in(recipe, input, vocab, &s.speech_language));
     }
     let (mut system, user) = crate::transforms::build_transform_prompt(recipe, input);
-    if crate::formatting::um_must_stay(input, &s.speech_language) {
-        system.push_str(crate::formatting::KEEP_UM);
-    }
+    system.push_str(&crate::formatting::keep_words_instruction(input, &s.speech_language));
     let raw_out = cleanup::run_resolved_local_chat(
         &resolved,
         &system,
@@ -8693,7 +8687,7 @@ fn run_dictation_pipeline_full(
     if prepared.discarded {
         return PipelineOutcome::Discarded;
     }
-    prepared.set_um(&after_dict, &settings.speech_language);
+    prepared.set_language(&after_dict, &settings.speech_language);
 
     let mut current_text: String;
     let mut note = String::new();
@@ -9008,7 +9002,7 @@ fn clean_transcript_outcome_with_exclusions(
     if prepared.discarded {
         return TranscriptResult::Discarded;
     }
-    prepared.set_um(raw, &settings.speech_language);
+    prepared.set_language(raw, &settings.speech_language);
     if !settings.cleanup {
         let cleaned = if prepared.locally_edited {
             prepared.corrected
@@ -9842,7 +9836,7 @@ fn assemble_precleaned_with_exclusions(
     clean_tail: impl FnOnce(&str) -> Result<String, String>,
 ) -> Option<(String, String)> {
     let mut prepared = crate::formatting::prepare_dictation_for_delivery(raw, vocab, exclusions, settings.cleanup);
-    prepared.set_um(raw, &settings.speech_language);
+    prepared.set_language(raw, &settings.speech_language);
     if !settings.cleanup
         || committed.is_empty()
         || prepared.discarded
@@ -14659,6 +14653,19 @@ mod offline_flow {
             assert_eq!(fixed, kept, "{language}: a repeated um can go");
             assert_eq!(run(Ok(without_um.into())), kept, "{language}: a lost um is refused");
             assert_eq!(run(Err("the model took too long".into())), kept, "{language}: no model");
+        }
+    }
+
+    #[test]
+    fn german_dictations_keep_er_through_cleanup() {
+        use crate::app_tone::TonePreset;
+        for style in [crate::storage::Style::Clean, crate::storage::Style::Tighten] {
+            let settings = Settings { cleanup: true, style, speech_language: "de".into(), ..Settings::default() };
+            let raw = "Ich glaube uh er kommt morgen mit dem Auto.";
+            let kept = "Ich glaube er kommt morgen mit dem Auto.";
+            for answer in [Ok(kept.to_owned()), Ok("Ich glaube kommt morgen mit dem Auto.".to_owned()), Err("the model took too long".into())] {
+                assert_eq!(clean_transcript_with_tone(&settings, raw, TonePreset::Default, |_| answer).0, kept);
+            }
         }
     }
 

@@ -405,6 +405,18 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_31_1_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1311-language",
+        target_id: "settings.voice_recognition",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::VoiceAi),
+        title: "Choose the language you speak",
+        body: "Draftr uses this to tell a word from a hesitation. With German chosen, \"er\" and \"um\" always stay.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_31_0_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1310-downloads",
@@ -911,6 +923,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.31.1" => Some(RELEASE_1_31_1_TOUR_STEPS),
         "1.31.0" => Some(RELEASE_1_31_0_TOUR_STEPS),
         "1.30.0" => Some(RELEASE_1_30_0_TOUR_STEPS),
         "1.29.1" => Some(RELEASE_1_29_1_TOUR_STEPS),
