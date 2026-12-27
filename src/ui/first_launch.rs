@@ -345,7 +345,7 @@ impl FirstLaunch {
         // Escape must not count as a choice here.
         ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape));
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
-        let still = self.lines.is_still(view.animate);
+        let still = view.high_contrast.is_some() || self.lines.is_still(view.animate);
         self.down_since = match self.down_since {
             _ if view.engine_error.is_none() || view.arrival.active => None,
             since => since.or_else(|| Some(Instant::now())),
@@ -1298,6 +1298,22 @@ mod tests {
         assert_eq!(down(&screens, &mut check), None);
         screens.down_since = Instant::now().checked_sub(Duration::from_secs(3));
         assert_eq!(down(&screens, &mut check), Some(Trouble::Engine));
+    }
+
+    #[test]
+    fn high_contrast_shows_the_next_page_at_once() {
+        // It draws no lines, so nothing asks for the next picture while the page would turn.
+        let ctx = egui::Context::default();
+        crate::app::install_fonts(&ctx);
+        let mut screens = FirstLaunch::new(true, "en");
+        screens.go(Moment::Clean);
+        let mut check = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut v = view(&mut check, None, Arrival::default());
+            (v.high_contrast, v.animate) = (Some(crate::theme::ThemeId::HighContrast.palette()), true);
+            screens.show(ctx, v);
+        });
+        assert_eq!(screens.turned, 1.0);
     }
 
     #[test]
