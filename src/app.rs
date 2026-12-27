@@ -616,6 +616,20 @@ pub(crate) fn effective_sidebar_collapsed_for_page(
     saved_collapsed
 }
 
+/// Where a window has to go, and how large it can be there, so that all of it can be seen.
+/// None if it already can.
+fn fit_window(work: egui::Rect, outer: egui::Rect, inner: egui::Vec2) -> Option<(egui::Pos2, egui::Vec2)> {
+    // Windows counts an invisible border of a few points around a window.
+    if !work.is_positive() || work.expand(9.0).contains_rect(outer) {
+        return None;
+    }
+    let frame = (outer.size() - inner).max(egui::Vec2::ZERO);
+    let size = inner.min(work.size() - frame).max(vec2(320.0, 320.0));
+    let last = work.max - size - frame;
+    let at = pos2(outer.min.x.min(last.x).max(work.min.x), outer.min.y.min(last.y).max(work.min.y));
+    Some((at, size))
+}
+
 pub(crate) fn effective_min_inner_size(
     layout: LayoutId,
     monitor_size: Option<egui::Vec2>,
@@ -916,6 +930,8 @@ pub struct DraftrApp {
     first_launch_model: Option<String>,
     /// Why a download didn't start.
     first_launch_refusal: String,
+    /// The window was already moved clear of the taskbar.
+    first_launch_fitted: bool,
     /// The model the first launch wants next. It waits while another download finishes.
     first_launch_queue: Option<String>,
     /// The lines of a finished first launch, until the graphics card has given back their memory.
@@ -1456,8 +1472,6 @@ impl DraftrApp {
         let no_speech = !preview && models::no_speech_model(&settings);
         let show_first_launch = !preview && opts.hardware_trial.is_none() && (newcomer || no_speech);
         let first_launch_model = (show_first_launch && !no_speech).then(|| models::active_speech_id(&settings));
-        // Also for someone who left 1.30.0 at its privacy notice, so quitting now doesn't lose the rest.
-        settings.first_launch_pending |= show_privacy_notice;
         let first_launch = show_first_launch.then(|| {
             let mut screens = ui::first_launch::FirstLaunch::new(newcomer, &settings.speech_language);
             if settings.mode_chosen {
@@ -1688,6 +1702,7 @@ impl DraftrApp {
             first_launch_model,
             first_launch_refusal: String::new(),
             first_launch_queue: None,
+            first_launch_fitted: false,
             retired_first_launch: None,
             show_whats_new,
             whats_new_slide: 0,
@@ -13620,6 +13635,27 @@ impl DraftrApp {
         winput::show_window(self.hwnd);
     }
 
+    /// On a small screen the window can open partly behind the taskbar, with the buttons under it.
+    fn fit_first_launch(&mut self, ctx: &egui::Context) {
+        let (outer, inner, maximized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.maximized == Some(true) || v.fullscreen == Some(true))
+        });
+        let (true, Some(outer), Some(inner)) = (cfg!(windows) && !self.first_launch_fitted, outer, inner) else {
+            return;
+        };
+        self.first_launch_fitted = true;
+        if maximized || winput::is_parked() {
+            return;
+        }
+        if let Some((at, size)) = fit_window(lantern::work_area_rect(ctx, self.hwnd), outer, inner.size()) {
+            let min = effective_min_inner_size(LayoutId::Compact, None);
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min.min(size)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(at));
+        }
+    }
+
     fn render_first_launch(&mut self, ctx: &egui::Context, p: &Palette) {
         use ui::first_launch::{Arrival, Moment, View};
         if self.first_launch.is_some() {
@@ -15237,6 +15273,13 @@ impl DraftrApp {
         self.dictate_ui.hands_free = self.snap_hands_free;
         self.dictate_ui.lively = self.lantern_animation && !self.preview();
         self.dictate_ui.file_picker_open = self.file_picker_rx.is_some();
+        if self.first_launch.is_some() {
+            // Nothing lies behind these screens, so a screen reader hears only them.
+            self.fit_first_launch(ctx);
+            self.render_first_launch(ctx, p);
+            self.render_toast(ctx, p);
+            return Vec::new();
+        }
         if self.settings.dictation_only {
             return self.render_dictation_only_shell(ctx, p);
         }
@@ -16612,11 +16655,13 @@ impl DraftrApp {
             );
         }
 
-        self.render_first_launch(ctx, p);
         self.render_whats_new_modal(ctx, p, actions);
+        self.render_toast(ctx, p);
+    }
 
-        // Toast pill at bottom-right
-        if let Some(msg) = toast_owned.as_deref() {
+    /// Toast pill at bottom-right
+    fn render_toast(&self, ctx: &egui::Context, p: &Palette) {
+        if let Some((msg, _)) = self.toast.as_ref() {
             let max_w = (ctx.screen_rect().width() - 36.0).clamp(180.0, 420.0);
             egui::Area::new(egui::Id::new("draftr-toast"))
                 .order(egui::Order::Foreground)
@@ -16631,7 +16676,7 @@ impl DraftrApp {
                         .show(ui, |ui| {
                             let text_w = ui.fonts(|f| {
                                 f.layout_no_wrap(
-                                    msg.to_owned(),
+                                    msg.clone(),
                                     FontId::proportional(13.0),
                                     p.fg,
                                 )
@@ -21428,6 +21473,7 @@ mod close_policy_tests {
             first_launch_model: None,
             first_launch_refusal: String::new(),
             first_launch_queue: None,
+            first_launch_fitted: false,
             retired_first_launch: None,
             show_whats_new: false,
             whats_new_slide: 0,
@@ -27510,6 +27556,22 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn a_window_behind_the_taskbar_moves_clear_of_it() {
+        use eframe::egui::{pos2, vec2, Rect};
+        let work = Rect::from_min_max(pos2(0.0, 0.0), pos2(1024.0, 720.0));
+        let inner = vec2(960.0, 720.0);
+        let outer = Rect::from_min_size(pos2(40.0, 26.0), inner + vec2(16.0, 39.0));
+        let (at, size) = super::fit_window(work, outer, inner).unwrap();
+        assert_eq!((at, size), (pos2(40.0, 0.0), vec2(960.0, 681.0)));
+        let moved = Rect::from_min_size(at, size + vec2(16.0, 39.0));
+        assert!(work.contains_rect(moved) && super::fit_window(work, moved, size).is_none());
+        // One that is only too far down keeps its size.
+        let large = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1032.0));
+        let low = Rect::from_min_size(pos2(900.0, 600.0), inner + vec2(16.0, 39.0));
+        assert_eq!(super::fit_window(large, low, inner), Some((pos2(900.0, 273.0), inner)));
+    }
+
+    #[test]
     fn a_new_user_who_quits_early_sees_the_privacy_notice_again() {
         let mut fresh = crate::storage::Settings::default();
         let baseline = super::prepare_startup_settings_baseline(&mut fresh, true, false);
@@ -27523,6 +27585,11 @@ mod close_policy_tests {
         let mut existing: crate::storage::Settings = serde_json::from_str("{}").unwrap();
         super::prepare_startup_settings_baseline(&mut existing, false, false);
         assert!(!existing.privacy_notice_pending && !existing.first_launch_pending);
+
+        // Someone who left 1.30.0 at its notice gets all of it. Only a change from the baseline is saved.
+        let mut left: crate::storage::Settings = serde_json::from_str(r#"{"privacy_notice_pending": true}"#).unwrap();
+        let baseline = super::prepare_startup_settings_baseline(&mut left, false, false);
+        assert!(!baseline.first_launch_pending && left.first_launch_pending);
     }
 
     #[test]
