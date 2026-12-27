@@ -133,7 +133,7 @@ def pack(root, commit, run_url):
     notes = release_notes(version, changelog, files, commit, run_url)
     (dist / "release-notes.md").write_text(notes, encoding="utf-8", newline="\n")
     for path in files:
-        print(f"{sha256(path)}  {path.name}")
+        print(f"{sha256(path)}  {path.name}  {path.stat().st_size:,} bytes")
 
 
 def check_draft(release, version, with_manifest=False):
