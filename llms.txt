@@ -67,6 +67,8 @@
 - [About Cam (@Sczitzo)](https://sczitzo.github.io/Draftr/about.html): Creator profile and verified project milestones
 - [GitHub repository and README](https://github.com/Sczitzo/Draftr): Source code, architecture, and full documentation
 - [Security and privacy](https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md): Threat model, Ed25519 update verification, and vulnerability reporting
+- [Privacy policy](https://github.com/Sczitzo/Draftr/blob/main/PRIVACY.md): What Draftr sends and when, and how long comments are kept
+- [Code signing policy](https://github.com/Sczitzo/Draftr/blob/main/CODE_SIGNING.md): Signing status, team roles, and which files will be signed
 
 ## Optional
 
