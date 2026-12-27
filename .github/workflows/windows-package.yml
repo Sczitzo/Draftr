@@ -1,7 +1,8 @@
 name: Windows package
 
 # Builds the whole Windows download from this repository, on GitHub's own computers.
-# It only saves the result on the run's page. It never publishes a release.
+# For a version tag it also makes a draft release with the finished files, which only the owner sees.
+# It never publishes a release: the owner signs the update manifest and publishes by hand.
 on:
   workflow_dispatch:
   push:
@@ -16,6 +17,7 @@ on:
       - package.bat
       - tools/version_resource.rs
       - tools/verify_package.ps1
+      - tools/release_files.py
       - tools/try_packaged_speech.py
       - tools/benchmark/**
       - licenses/**
@@ -85,11 +87,15 @@ jobs:
       - name: Check that the packaged app understands speech
         run: python tools/try_packaged_speech.py dist/Draftr
 
+      - name: Make the release files
+        run: python tools/release_files.py pack
+
       - name: Record what was built
         shell: pwsh
         run: |
           $lines = @("Built from commit ``$env:GITHUB_SHA``", '', '| File | SHA-256 |', '| --- | --- |')
           $lines += Get-ChildItem dist\Draftr -File | ForEach-Object { "| $($_.Name) | ``$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)`` |" }
+          $lines += Get-Item dist\Draftr-v*-windows-x64.zip | ForEach-Object { "| $($_.Name) | ``$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)`` |" }
           $lines | Add-Content $env:GITHUB_STEP_SUMMARY
 
       - name: Save the package
@@ -99,3 +105,48 @@ jobs:
           path: dist/Draftr
           if-no-files-found: error
           retention-days: 7
+
+      - name: Save the release files
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Draftr-release-files
+          path: |
+            dist/Draftr-v*-windows-x64.zip
+            dist/Draftr.exe
+            dist/draftr-cli.exe
+            dist/release-notes.md
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # The only job that may write to the repository. It downloads the finished files and runs none of them.
+  draft-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Get the release files
+        uses: actions/download-artifact@v4
+        with:
+          name: Draftr-release-files
+          path: files
+
+      - name: Make a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          place=$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA" --jq .status)
+          if [ "$place" != identical ] && [ "$place" != behind ]; then
+            echo "::error::$TAG is not on main"; exit 1
+          fi
+          tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$tags"; then
+            echo "::error::$TAG already has a release. If it is a draft, delete the draft and run this job again."; exit 1
+          fi
+          gh release create "$TAG" --draft --verify-tag --title "Draftr $TAG for Windows" --notes-file files/release-notes.md \
+            "files/Draftr-$TAG-windows-x64.zip" files/Draftr.exe files/draftr-cli.exe
