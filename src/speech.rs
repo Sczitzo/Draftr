@@ -90,6 +90,27 @@ impl Speech {
         }
     }
 
+    /// Whether live dictation should wait for longer pieces with this model.
+    pub fn prefers_long_pieces(&self) -> bool {
+        matches!(self, Speech::Dll(e) if e.profile.long_pieces)
+    }
+
+    /// Forgets earlier gaps and sets how loud speech is in the current recording.
+    pub fn start_speech_check(&mut self, silence_rms: f32) {
+        if let Speech::Dll(e) = self {
+            e.missed_speech = false;
+            e.silence_rms = silence_rms;
+        }
+    }
+
+    /// True once if speech in a recognized recording stayed blank even after a retry.
+    pub fn take_missed_speech(&mut self) -> bool {
+        match self {
+            Speech::Dll(e) => std::mem::take(&mut e.missed_speech),
+            _ => false,
+        }
+    }
+
     /// `(max_chunk_samples, search_min_samples)` used by `live_preview` commit cuts.
     pub fn live_chunk_bounds(&self) -> (usize, usize) {
         match self {
@@ -163,20 +184,10 @@ impl Speech {
         let is_canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         match self {
             Speech::Dll(e) => {
-                let mut parts = Vec::new();
-                for chunk in split_chunks(samples) {
-                    if is_canceled() {
-                        return Err("Cancelled.".into());
-                    }
-                    if rms(chunk) < 1e-4 {
-                        continue;
-                    }
-                    let t = e.run(chunk, vocab, finishing)?;
-                    if !t.is_empty() {
-                        parts.push(t);
-                    }
-                }
-                Ok(parts.join(" "))
+                let chunks = if e.profile.long_pieces { split_long_chunks(samples) } else { split_chunks(samples) };
+                let (text, missed) = transcribe_chunks(&chunks, e.silence_rms, is_canceled, |chunk| e.run(chunk, vocab, finishing))?;
+                e.missed_speech |= missed;
+                Ok(text)
             }
             Speech::WhisperServer(srv) => srv.transcribe_cancelable(samples, vocab, cancel),
             Speech::Cli { exe, model, threads, language } => {
@@ -218,6 +229,64 @@ impl Speech {
             }
         }
     }
+}
+
+/// Recognizes each chunk in order. The flag is true when part of the speech
+/// stayed blank although other parts were recognized.
+fn transcribe_chunks(
+    chunks: &[&[f32]],
+    silence_rms: f32,
+    is_canceled: impl Fn() -> bool,
+    mut run: impl FnMut(&[f32]) -> Result<String, String>,
+) -> Result<(String, bool), String> {
+    let mut parts = Vec::new();
+    let mut missed = false;
+    for chunk in chunks {
+        if is_canceled() {
+            return Err("Cancelled.".into());
+        }
+        if rms(chunk) < 1e-4 {
+            continue;
+        }
+        let t = run(chunk)?;
+        if !t.is_empty() {
+            parts.push(t);
+            continue;
+        }
+        let mut lost = voiced_samples(chunk, silence_rms);
+        if lost < RETRY_VOICED {
+            continue;
+        }
+        // The same audio gives the same blank, so listen once more in two parts.
+        if chunk.len() >= 4 * SAMPLE_RATE {
+            lost = 0;
+            for part in split_chunks_max(chunk, chunk.len() * 6 / 10, chunk.len() * 4 / 10) {
+                if is_canceled() {
+                    return Err("Cancelled.".into());
+                }
+                let t = run(part)?;
+                if t.is_empty() {
+                    lost += voiced_samples(part, silence_rms);
+                } else {
+                    parts.push(t);
+                }
+            }
+        }
+        missed |= lost >= MISSED_VOICED;
+    }
+    // A fully blank result is the caller's to report.
+    let missed = missed && !parts.is_empty();
+    Ok((parts.join(" "), missed))
+}
+
+/// Enough sound for a short word: worth asking the model again when it returned nothing.
+pub(crate) const RETRY_VOICED: usize = SAMPLE_RATE / 4;
+/// Enough sound to tell the user that words may be missing. A click or cough is shorter.
+pub(crate) const MISSED_VOICED: usize = SAMPLE_RATE;
+
+/// How many samples sit in 10 ms frames at or above `threshold`.
+pub(crate) fn voiced_samples(s: &[f32], threshold: f32) -> usize {
+    s.chunks(160).filter(|w| rms(w) >= threshold).map(<[f32]>::len).sum()
 }
 
 pub fn rms(s: &[f32]) -> f32 {
@@ -267,6 +336,24 @@ pub fn split_chunks_max(s: &[f32], max_samples: usize, search_min_samples: usize
 /// 100 ms window in the last 3 s before the limit, with no overlap.
 pub fn split_chunks(s: &[f32]) -> Vec<&[f32]> {
     split_chunks_max(s, 20 * SAMPLE_RATE, 15 * SAMPLE_RATE)
+}
+
+/// Like `split_chunks`, for models that guess when they hear only a word or two.
+/// The last chunk is at least 4 s long, unless the whole recording is shorter.
+fn split_long_chunks(s: &[f32]) -> Vec<&[f32]> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while rest.len() > 20 * SAMPLE_RATE {
+        let max = (20 * SAMPLE_RATE).min(rest.len() - 4 * SAMPLE_RATE);
+        // One extra sample makes `split_chunks_max` choose its quietest cut before `max`.
+        let cut = split_chunks_max(&rest[..=max], max, 0)[0].len();
+        out.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    if !rest.is_empty() {
+        out.push(rest);
+    }
+    out
 }
 
 fn find_pause_spans(
@@ -855,6 +942,8 @@ const MAX_CHUNK_SAMPLES: usize = SAMPLE_RATE * 120;
 struct DllModelProfile {
     label: String,
     speculative_tail: bool,
+    /// Guesses at very short clips, so live dictation should send longer pieces.
+    long_pieces: bool,
     idle_unload_gpu: bool,
     requires_v060: bool,
 }
@@ -869,6 +958,7 @@ fn dll_model_profile(model: &Path) -> DllModelProfile {
         DllModelProfile {
             label: "Cohere Transcribe 2.0 Nano".into(),
             speculative_tail: false,
+            long_pieces: true,
             idle_unload_gpu: false,
             requires_v060: true,
         }
@@ -876,6 +966,7 @@ fn dll_model_profile(model: &Path) -> DllModelProfile {
         DllModelProfile {
             label: "Qwen3-ASR 1.7B".into(),
             speculative_tail: false,
+            long_pieces: false,
             idle_unload_gpu: true,
             requires_v060: true,
         }
@@ -883,6 +974,7 @@ fn dll_model_profile(model: &Path) -> DllModelProfile {
         DllModelProfile {
             label: "Qwen3-ASR".into(),
             speculative_tail: false,
+            long_pieces: false,
             idle_unload_gpu: true,
             requires_v060: true,
         }
@@ -890,6 +982,7 @@ fn dll_model_profile(model: &Path) -> DllModelProfile {
         DllModelProfile {
             label: "Parakeet Ultra 0.6B".into(),
             speculative_tail: false,
+            long_pieces: false,
             idle_unload_gpu: false,
             requires_v060: true,
         }
@@ -897,6 +990,7 @@ fn dll_model_profile(model: &Path) -> DllModelProfile {
         DllModelProfile {
             label: "Parakeet 0.6B".into(),
             speculative_tail: true,
+            long_pieces: false,
             idle_unload_gpu: false,
             requires_v060: false,
         }
@@ -910,6 +1004,7 @@ fn dll_model_profile(model: &Path) -> DllModelProfile {
         DllModelProfile {
             label,
             speculative_tail: false,
+            long_pieces: false,
             idle_unload_gpu: false,
             requires_v060: false,
         }
@@ -1023,6 +1118,8 @@ pub struct DllEngine {
     profile: DllModelProfile,
     last_used: Instant,
     backend: Option<DllBackend>,
+    missed_speech: bool,
+    silence_rms: f32,
 }
 
 enum DllBackend {
@@ -1161,6 +1258,8 @@ impl DllEngine {
             language: crate::storage::normalize_speech_language(language),
             profile,
             last_used: Instant::now(),
+            missed_speech: false,
+            silence_rms: crate::audio::NORMAL_SILENCE_RMS,
             backend: Some(backend),
         })
     }
@@ -3837,6 +3936,73 @@ mod tests {
             "per-request audio_ctx corrupts reused whisper-server contexts"
         );
         assert!(text.ends_with("--BOUNDARY123--\r\n"));
+    }
+
+    #[test]
+    fn blank_long_chunk_is_retried_in_two_parts_and_never_lost_silently() {
+        let sr = SAMPLE_RATE;
+        let first = vec![0.05; 18 * sr];
+        let second = vec![0.06; 10 * sr];
+        let chunks = [&first[..], &second[..]];
+        // The first chunk comes back blank as a whole, but not in parts.
+        let (text, missed) = transcribe_chunks(&chunks, 0.004, || false, |c| Ok(match c {
+            c if c[0] > 0.055 => "second".into(),
+            c if c.len() == 18 * sr => String::new(),
+            c => { assert!(c.len() >= 6 * sr); "part".into() }
+        })).unwrap();
+        assert_eq!(text, "part part second");
+        assert!(!missed);
+        // Still blank after one retry: keep the rest and report the gap.
+        let mut calls = 0;
+        let (text, missed) = transcribe_chunks(&chunks, 0.004, || false, |c| {
+            calls += 1;
+            Ok(if c[0] > 0.055 { "second".into() } else { String::new() })
+        }).unwrap();
+        assert_eq!((text.as_str(), missed, calls), ("second", true, 4));
+        // One recovered half must not hide the other.
+        let mut ramp = vec![0.05; 18 * sr];
+        ramp[7 * sr..].fill(0.07);
+        let (text, missed) = transcribe_chunks(&[&ramp, &second], 0.004, || false,
+            |c| Ok(match c {
+                c if c.len() == 18 * sr || c[0] > 0.065 => String::new(),
+                c if c[0] > 0.055 => "second".into(),
+                _ => "first".into(),
+            })).unwrap();
+        assert_eq!((text.as_str(), missed), ("first second", true));
+        // Quiet mode uses a lower threshold, so soft speech is retried there.
+        let soft = vec![0.002; 18 * sr];
+        for (threshold, expected) in [(0.0012, true), (0.004, false)] {
+            let (_, missed) = transcribe_chunks(&[&soft, &second], threshold, || false,
+                |c| Ok(if c[0] > 0.055 { "second".into() } else { String::new() })).unwrap();
+            assert_eq!(missed, expected);
+        }
+        // Room noise or a click is not lost speech and costs no extra request.
+        let mut quiet = vec![0.002; 18 * sr];
+        quiet[sr..sr + 1600].fill(0.1);
+        let mut calls = 0;
+        let (text, missed) = transcribe_chunks(&[&quiet, &second], 0.004, || false, |c| {
+            calls += 1;
+            Ok(if c[0] > 0.055 { "second".into() } else { String::new() })
+        }).unwrap();
+        assert_eq!((text.as_str(), missed, calls), ("second", false, 2));
+        assert!(transcribe_chunks(&chunks, 0.004, || true, |_| Ok("x".into())).is_err());
+    }
+
+    #[test]
+    fn long_piece_models_never_get_a_tiny_last_chunk() {
+        let sr = SAMPLE_RATE;
+        for tenths in (10..900).step_by(7) {
+            let audio = vec![0.05; tenths * sr / 10];
+            let chunks = split_long_chunks(&audio);
+            assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), audio.len());
+            assert!(chunks.iter().all(|c| c.len() <= 20 * sr));
+            if chunks.len() > 1 {
+                assert!(chunks.iter().all(|c| c.len() >= 4 * sr), "{tenths}");
+            }
+        }
+        let profile = |name: &str| dll_model_profile(Path::new(name));
+        assert!(profile("cohere-transcribe-2.0-nano-Q8_0.gguf").long_pieces);
+        assert!(!profile("parakeet-unified-en-0.6b-Q8_0.gguf").long_pieces);
     }
 
     #[test]
