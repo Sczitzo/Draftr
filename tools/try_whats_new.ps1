@@ -82,6 +82,7 @@ try {
   $p = Start-Draftr; Start-Sleep 5
   Save-Names $p '1-whats-new' | Out-Null; Save-Shot '1-whats-new'
   Click-Part $p 'Next'; Save-Names $p '2-second' | Out-Null; Save-Shot '2-second'
+  Click-Part $p 'Next'; Save-Names $p '2-third' | Out-Null; Save-Shot '2-third'
   Click-Part $p 'Walk me through it'; Start-Sleep 2; Save-Names $p '3-walk-speech' | Out-Null; Save-Shot '3-walk-speech'
   Click-Part $p 'Next'; Save-Names $p '4-walk-updates' | Out-Null; Save-Shot '4-walk-updates'
   Stop-Process $p -Force
