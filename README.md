@@ -190,7 +190,7 @@ Draftr also compares these models for your language, using public test scores th
 
 1. Open **Notepad** / **Notes** (or any text box), hold **Right Ctrl** (Windows) or **Right Option (`⌥`)** (macOS), and say: *"This is my first dictation."* Release the key to paste.
 2. **Pre-populated out-of-the-box tools:**
-   - **Bundled speech model:** Speech recognition in 14 languages (`Cohere Transcribe 2.0 Nano`) works offline with automatic GPU selection and CPU fallback.
+   - **Bundled speech model:** Speech recognition in 14 languages, 12 of them in Draftr's language menu (`Cohere Transcribe 2.0 Nano`), works offline with automatic GPU selection and CPU fallback.
    - **Voice test monitor:** Click the microphone on **Home** to run a local voice test without leaving Draftr (choose **Finish** to save the test in History or **Discard** to cancel it). To dictate into another app, hold your global hotkey (`Right Ctrl`) while focused in that app.
    - **Sample drafts & CLI fixtures:** Click **Try sample** in **Writing → Rewrite text** or **Try a sample prompt** in **Writing → Prompt Lab** to test formatting and rewrites immediately, or run [`examples/`](examples/README.md) from a Git checkout against sample JSON/JSONL data.
 
@@ -242,7 +242,7 @@ Measured on Windows 11 (Intel Core i5-14400F, 32 GB RAM, 8 GB RTX 4060) across *
 
 *Why `34 ms` here differs from `363 ms` above:* Draftr transcribes while you speak. This automated stopwatch held **Right Ctrl** for `350 ms` *after* audio playback ended before releasing, whereas the `v1.23.1` live-microphone test (`363 ms` median) measures natural human key release right after finishing a sentence.
 
-**Draftr v1.20.1 on Windows 11, December 11, 2026.** We played five synthetic English clips three times through a virtual microphone on an Intel Core i5-14400F with 32 GB RAM. Draftr used the bundled CPU speech model with live preview on and AI cleanup off.
+**Draftr v1.20.1 on Windows 11, December 11, 2026.** We played five synthetic English clips three times through a virtual microphone on an Intel Core i5-14400F with 32 GB RAM. Draftr used Parakeet, the bundled model at the time, on the CPU with live preview on and AI cleanup off.
 
 | What we measured | Result |
 | --- | ---: |
@@ -370,7 +370,7 @@ Draftr isolates native C/C++ speech libraries (`transcribe.dll` / `whisper-serve
 
 ```mermaid
 flowchart LR
-    U["Global Hotkey & Audio Capture (winput.rs, macos/, cpal)"] --> SW["Isolated Speech Worker (Parakeet / Whisper Metal-CPU / Apple Speech)"]
+    U["Global Hotkey & Audio Capture (winput.rs, macos/, cpal)"] --> SW["Isolated Speech Worker (Cohere / Parakeet / Whisper Metal-CPU / Apple Speech)"]
     SW --> AI["Optional Cleanup & Rewrites (llama-server / Ollama / Cloud)"]
     AI --> PASTE["Target Paste & Recovery (clipboard_paste.rs, macos/paste.rs)"]
     SW --> STORE["Local Storage (%APPDATA%\\Draftr or ~/Library/Application Support/Draftr)"]
@@ -407,7 +407,7 @@ The feature tour includes screenshots from Draftr `v1.30.0` in the **Midnight be
 
 **Why it helps:** Speak messy first drafts into any Windows app faster than typing, without losing your clipboard or fighting a cursor-chasing popup.
 
-Hold **Right Ctrl** to speak. Supported text fields can show words as you speak. Other compatible fields receive the text when you release the key. Switch hotkeys (including mouse buttons or Xbox-compatible controllers), toggle **Quiet Mode** for soft speech, or enable media auto-pause while talking. Turn on clipboard restoration to keep your previous clipboard text after a paste.
+Hold **Right Ctrl** to speak. With Parakeet and live dictation set up, supported text fields show words as you speak. Other compatible fields receive the text when you release the key. Switch hotkeys (including mouse buttons or Xbox-compatible controllers), toggle **Quiet Mode** for soft speech, or enable media auto-pause while talking. Turn on clipboard restoration to keep your previous clipboard text after a paste.
 
 Tap your shortcut to start hands-free recording and tap again to finish. You can also choose **Finish** or **Discard** on Home or the Lantern. Press **Esc** to discard while recording. With AI cleanup on, custom dictionary rules pre-clean sentence-by-sentence while you speak, live edits animate in place beside the **Amber Spark** jewel on the Lantern and Home with zero paste delay, and natural spoken self-corrections such as *"I need to text Jose at 3 PM — uh, actually, that's Sarah at 4 PM"* resolve automatically while preserving negations, questions, and numeric IDs.
 
@@ -555,7 +555,7 @@ In **Original**, choose from **8 WCAG AA-verified themes** (4 Dark + 4 Light Tac
 - **UIPI & permissions:** Windows blocks automated pasting into apps running as Administrator unless Draftr matches elevation; macOS requires **Microphone** and **Accessibility** permissions (plus **System Audio Recording** for Meetings). Blocked text stays safe in **Recovery**.
 - **Local AI setup:** Optional AI Cleanup, Rewrite text, Command Mode, Prompt Lab, and meeting summaries require either the built-in `llama-server` model download, local Ollama, or your own API key. Review AI rewrites before sending.
 - **Meeting audio:** System audio mixes remote participants on one track (Windows WASAPI loopback or macOS 14.2+ CoreAudio Process Tap); verify speaker labels before sharing notes and inform participants when recording.
-- **Zero-telemetry guarantee:** Speech, transcription, recordings, history, drafts, and notes stay locally in `%APPDATA%\Draftr` (Windows) or `~/Library/Application Support/Draftr` (macOS). Outbound requests run only when you explicitly configure a cloud provider with environment-variable API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`), download an optional model, check GitHub Releases for updates (verifying `SHA-256` + `Ed25519` signatures before replacing Windows binaries; read-only tag check on macOS), or explicitly submit a voluntary note via **Help & Tour → Leave a comment** or **Report a problem** (Tray, History, Help & Tour, or `Ctrl+K` — inspectable scrubbed Flight Recorder receipts with zero dictated words, audio, or clipboard text ever recorded).
+- **Zero-telemetry guarantee:** Speech, transcription, recordings, history, drafts, and notes stay locally in `%APPDATA%\Draftr` (Windows) or `~/Library/Application Support/Draftr` (macOS). Outbound requests run only when you explicitly configure a cloud provider with environment-variable API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`), download an optional model, check GitHub Releases for updates (verifying `SHA-256` + `Ed25519` signatures before replacing Windows binaries; read-only tag check on macOS), or explicitly submit a voluntary note via **Help & Tour → Leave a comment** or **Report a problem** (Tray, History, Help & Tour, or `Ctrl+K` — inspectable scrubbed Flight Recorder receipts with zero dictated words, audio, or clipboard text ever recorded). After an update, Draftr may also download a matching speech engine from GitHub by itself.
 
 ---
 
