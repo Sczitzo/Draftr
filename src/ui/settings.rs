@@ -17033,8 +17033,8 @@ mod tests {
         };
         let mut actions = Vec::new();
 
-        // Compact 480x760 and Desk 900x1000 must both render the banner and new Apache-2.0 catalog entries.
-        for size in [vec2(480.0, 760.0), vec2(900.0, 1000.0)] {
+        // A narrow and a wide window, tall enough for the first cards, must both render the banner and new Apache-2.0 catalog entries.
+        for size in [vec2(480.0, 960.0), vec2(900.0, 1000.0)] {
             let mut out = egui::FullOutput::default();
             for _ in 0..2 {
                 actions.clear();

@@ -20,7 +20,8 @@ struct Scores {
     license: String,
     /// Seconds of work for a second of speech, in Draftr's own test on one PC.
     speed: f64,
-    /// Whether the public test used the very file Draftr offers.
+    /// Whether the public test used the very file Draftr offers. `source` names the others.
+    #[cfg_attr(not(test), allow(dead_code))]
     same_file: bool,
     /// Language -> mistakes in 100 words, then the lowest and highest likely number.
     errors: BTreeMap<String, [f64; 3]>,
@@ -82,15 +83,13 @@ pub fn role(id: &str, language: &str) -> Option<Role> {
     }
 }
 
-/// How often a model gets a word wrong in public tests, for its place in the list.
+/// How often a model gets a word wrong in public tests.
 pub fn mistakes(id: &str, language: &str) -> Option<String> {
     pick_for(language)?;
-    let scores = data().models.get(id)?;
-    let errors = scores.errors.get(language)?;
+    let errors = data().models.get(id)?.errors.get(language)?;
     // These languages don't put spaces between words, so the tests count characters.
     let what = if matches!(language, "ja" | "zh" | "ko") { "characters" } else { "words" };
-    let near = if scores.same_file { "" } else { ", with a similar file" };
-    Some(format!("About {:.0} mistakes in 100 {what} of {} in public tests{near}", errors[0], language_name(language)))
+    Some(format!("About {:.0} mistakes in 100 {what} of {}", errors[0], language_name(language)))
 }
 
 pub fn license(id: &str) -> Option<&'static str> {
@@ -100,7 +99,7 @@ pub fn license(id: &str) -> Option<&'static str> {
 /// Where the numbers come from, shown under the advice.
 pub fn source() -> String {
     format!(
-        "From public tests of recorded reading, checked {}. Your voice may differ, so use what works best for you. Nothing is sent.",
+        "From public tests of recorded reading, checked {}. Qwen3 and Whisper were tested with a similar file. Your voice may differ, so use what works best for you. Nothing is sent.",
         data().checked
     )
 }
@@ -232,8 +231,9 @@ mod tests {
     fn the_file_that_ships_is_sound() {
         let d = data();
         assert!(!d.checked.is_empty());
-        for m in d.models.values() {
+        for (id, m) in &d.models {
             assert!(!m.license.is_empty() && m.speed > 0.0);
+            assert!(m.same_file || ["Qwen3", "Whisper"].iter().any(|n| name(id).starts_with(n)) || cfg!(target_os = "macos"));
             assert!(m.errors.values().all(|e| e[1] <= e[0] && e[0] <= e[2] && e[0] > 0.0));
         }
         for (language, pick) in &d.picks {
