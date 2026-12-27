@@ -12,36 +12,42 @@ Follow this 7-step workflow for every owner-approved Draftr release so GitHub, t
 - Verify new UI controls across all 10 curated themes (and legacy saved palettes) and `480×760` Compact layout, plus isolated live-mic checks when speech or capture changes.
 
 ## 2. Version Bump
-- Update `Cargo.toml`, `Cargo.lock`, `src/release_notes.rs` (prepend `RELEASES[0]` with custom visuals), `src/tour.rs`, and `src/app.rs`.
+- Update `Cargo.toml`, `Cargo.lock`, `src/release_notes.rs` (prepend `RELEASES[0]` with custom visuals), `src/tour.rs`, `src/app.rs`, and the version's section in `CHANGELOG.md`. GitHub copies that section onto the draft release, and the package build stops without it.
 
-## 3. Package, Sign & Smoke-Check
-- Run `package.bat` to stage `dist\Draftr\`, sign `dist\update-manifest.json`, and verify with `draftr-sign.exe verify`.
-- Run `$p = Start-Process -Wait -PassThru -FilePath .\dist\Draftr\Draftr.exe -ArgumentList "--ui-check", "$env:TEMP\draftr-ui-check"`, assert `$p.ExitCode -eq 0`, and remove the temp folder.
-- Build `dist\Draftr-vX.Y.Z-windows-x64.zip` (clamping pre-1980 timestamps if needed) and verify every entry and SHA-256 checksum.
+## 3. Let GitHub Build, Then Sign
+The files people download are always the ones GitHub built. `package.bat` on the PC is only for trying things out. Never put its files on a release, and never sign them with the release key.
+- Open the version bump as a pull request. Changing `Cargo.toml` makes the **Windows package** workflow build and check the whole package. Try that run's `Draftr-windows-x64-unsigned` download before merging, including live-mic checks when speech or capture changed.
+- After merging, get the owner's explicit yes, then tag that commit on `main` as `vX.Y.Z` and push only the tag. GitHub builds it again and makes a **draft** release with the ZIP, `Draftr.exe`, `draftr-cli.exe` and the changelog. Only the owner can see a draft.
+- On the PC, check out the tag and run `py tools/release_files.py sign vX.Y.Z`. It refuses files that GitHub's build didn't add, signs `update-manifest.json` with the key that stays on the PC, and adds only that file to the draft. The checked files are in `dist\release-vX.Y.Z`.
+- Run `$p = Start-Process -Wait -PassThru -FilePath .\dist\release-vX.Y.Z\Draftr\Draftr.exe -ArgumentList "--ui-check", "$env:TEMP\draftr-ui-check"`, assert `$p.ExitCode -eq 0`, and remove the temp folder.
+- When speech or capture changed, repeat the live-mic check with `dist\release-vX.Y.Z\Draftr\Draftr.exe`, because that is the build people get.
+- If `sign` stopped after it added the manifest, run `py tools/release_files.py check vX.Y.Z` instead of signing again.
+- If a fault turns up now, delete the draft and fix it in the next patch version. Never move a tag, and never swap a file on the draft.
 
 ## 4. Refresh Screenshots & Sync GitHub Docs
+Work on a new branch from `main`, not on the checked-out tag. The tag itself keeps the previous version's sizes and checksum in its README. That's expected.
 - Capture native `Classic blueprint` screenshots (isolating `.profile` sidecars in temp):
   ```powershell
-  py tools/sync_release_surfaces.py capture-screens --exe dist\Draftr\Draftr.exe --readme-dir docs\images\readme
+  py tools/sync_release_surfaces.py capture-screens --exe dist\release-vX.Y.Z\Draftr\Draftr.exe --readme-dir docs\images\readme
   ```
-- Update `README.md` (download sizes/counts, feature tour, screenshot version label), `CHANGELOG.md`, `SECURITY.md`, and `llms.txt`. Preserve hand-recorded GIFs, crops, historical benchmark labels, and the voluntary-support taco link.
-- Run `py tools/sync_release_surfaces.py verify --main-root . --mac-version 1.24.1 --dist dist` and expect `OK`.
+- Update `README.md` (download sizes/counts, feature tour, screenshot version label), `SECURITY.md`, and `llms.txt`. Preserve hand-recorded GIFs, crops, historical benchmark labels, and the voluntary-support taco link.
+- Run `py tools/sync_release_surfaces.py verify --main-root . --mac-version 1.24.1 --dist dist\release-vX.Y.Z` and expect `OK`.
 
 ## 5. Publish & Verify GitHub Release + About
-- Confirm explicit owner approval before pushing or publishing. Verify `git config user.email` and `git log --format="%ae|%ce" origin/main..HEAD` all use `46541128+Sczitzo@users.noreply.github.com`. Commit, tag `vX.Y.Z`, and push `main` + tag.
-- Publish `gh release create vX.Y.Z` with `Draftr-vX.Y.Z-windows-x64.zip`, `Draftr.exe`, `draftr-cli.exe`, and `update-manifest.json`.
+- Finish the draft's title and text with `gh release edit vX.Y.Z --title ... --notes-file ...`. Keep the checksum table and the line that names GitHub's run.
+- Confirm explicit owner approval before publishing. Verify `git config user.email` and `git log --format="%ae|%ce" origin/main..HEAD` all use `46541128+Sczitzo@users.noreply.github.com`. The README changes from step 4 come after the tag, because they need the size and checksum of GitHub's ZIP. Merge them, run `py tools/release_files.py check vX.Y.Z`, and only if it passes publish right away with `gh release edit vX.Y.Z --draft=false --latest --verify-tag`.
 - Verify the public ZIP **once** via `python -I -B "G:\Apps\Listen\.ai-context\downloads\fetch_zip.py" vX.Y.Z --by <tool> --output "<fresh.zip>"` (never bypass with a direct ZIP download or record a duplicate receipt), verify the public `update-manifest.json` Ed25519 signature, and update GitHub About (`gh repo edit --description`).
 
 ## 6. Sync & Verify `gh-pages` Website
 - Attach an isolated worktree under `target\wt-gh-pages` tracking `origin/gh-pages`.
 - Regenerate `Atelier obsidian` site screenshots + `dictation.webp`:
   ```powershell
-  py tools/sync_release_surfaces.py capture-screens --exe dist\Draftr\Draftr.exe --pages-dir target\wt-gh-pages\images
+  py tools/sync_release_surfaces.py capture-screens --exe dist\release-vX.Y.Z\Draftr\Draftr.exe --pages-dir target\wt-gh-pages\images
   ```
 - Update `index.html`, `guides/*.html`, copy `llms.txt`, and update `sitemap.xml` `<lastmod>`.
-- Pass `py tools/sync_release_surfaces.py verify --main-root . --pages-root target\wt-gh-pages --mac-version 1.24.1 --dist dist`, commit and push `gh-pages`, verify HTTP `200` + `vX.Y.Z` on `https://sczitzo.github.io/Draftr/` and `https://sczitzo.github.io/Draftr/llms.txt` (case-sensitive `/Draftr/`), and remove `target\wt-gh-pages`.
+- Pass `py tools/sync_release_surfaces.py verify --main-root . --pages-root target\wt-gh-pages --mac-version 1.24.1 --dist dist\release-vX.Y.Z`, commit and push `gh-pages`, verify HTTP `200` + `vX.Y.Z` on `https://sczitzo.github.io/Draftr/` and `https://sczitzo.github.io/Draftr/llms.txt` (case-sensitive `/Draftr/`), and remove `target\wt-gh-pages`.
 
 ## 7. Owner-Approved Reddit Post Updates
-- Run `py tools/sync_release_surfaces.py reddit-brief --main-root . --dist dist`.
+- Run `py tools/sync_release_surfaces.py reddit-brief --main-root . --dist dist\release-vX.Y.Z`.
 - Present exact **Before** and **After** drafts for each watched post in `.ai-context/REDDIT-FEEDBACK.md` (keeping benchmark version labels tied to the measured build; use a short owner update comment if Reddit locks body edits on link/image posts).
 - **STOP and wait for explicit owner `"yes"`** before posting or editing Reddit. Never bypass Reddit anti-bot or CAPTCHA gates.

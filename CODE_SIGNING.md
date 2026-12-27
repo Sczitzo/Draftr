@@ -25,6 +25,10 @@ Once signing starts, we will sign only files that GitHub Actions built from this
 
 Each one carries the product name Draftr and the version of the release. Third-party files, such as the speech runtime, stay as their makers published them.
 
+## Where the files come from
+
+Up to 1.30.0, the Windows downloads were packaged on the developer's PC. From the next version on, GitHub Actions builds Draftr's own Windows programs and the ZIP from the tagged source, and each release page links to the run that built them. The developer's PC adds only `update-manifest.json`, which holds the separate signature that Draftr checks before it installs an update.
+
 ## Privacy policy
 
 See [PRIVACY.md](PRIVACY.md).
