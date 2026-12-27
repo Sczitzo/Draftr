@@ -92,16 +92,48 @@ jobs:
         run: |
           python tools/fake_version.py
           public=$(cargo run --release --locked --bin draftr-sign -- keygen throwaway.b64 | sed -n 's/^PUBLIC_KEY_B64=//p' | tr -d '\r')
-          python tools/release_files.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"
+          # The real command first: there is no such tag, so it has to refuse.
+          if python tools/release_files.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"; then echo "FAILED: no tag"; exit 1; fi
+          # v1.30.0 is a real tag here and on GitHub, but this copy isn't checked out at it.
+          git fetch -q --depth 1 origin tag v1.30.0
+          if python tools/release_files.py sign v1.30.0 --key throwaway.b64; then echo "FAILED: wrong source"; exit 1; fi
+          git status --short
+          cat > trial.py <<'P'
+          import sys
+          sys.path.insert(0, "tools")
+          import release_files as rf
+          real = rf.run
+          def run(*command, capture=False):
+              if command[0] == "git" or "/commits/v0.0.1" in str(command):
+                  return "" if command[1] == "status" else "made-up commit"
+              return real(*command, capture=capture)
+          rf.run = run
+          rf.main()
+          P
+          python trial.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"
+          python trial.py check v0.0.1 --pubkey "$public"
+          if python trial.py check v0.0.1; then echo "FAILED: accepted a throwaway key"; exit 1; fi
           ls -l dist/release-v0.0.1
-          if python tools/release_files.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"; then echo "FAILED: signed twice"; exit 1; fi
+          if python trial.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"; then echo "FAILED: signed twice"; exit 1; fi
           gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[]|select(.tag_name=="v0.0.1")|"draft=\(.draft) by \(.author.login)", (.assets[]|"\(.name) \(.size) \(.uploader.login) \(.digest)")'
           gh api "repos/$GH_REPO/releases/latest" --jq '"latest is still \(.tag_name)"'
+      - name: Add a software graphics driver, because this machine has no graphics card
+        shell: pwsh
+        run: |
+          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa"
+          if ($LASTEXITCODE -ne 0) { throw 'No graphics driver' }
       - name: Check the interface in the signed files
         shell: pwsh
         run: |
-          $p = Start-Process -Wait -PassThru -FilePath .\dist\release-v0.0.1\Draftr\Draftr.exe -ArgumentList '--ui-check', "$env:TEMP\draftr-ui-check"
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          $dir = '.\dist\release-v0.0.1\Draftr'
+          Copy-Item C:\msys64\ucrt64\bin\opengl32.dll $dir
+          Get-ChildItem C:\msys64\ucrt64\bin\libgallium* | Copy-Item -Destination $dir
+          $p = Start-Process -Wait -PassThru -FilePath "$dir\Draftr.exe" -ArgumentList '--ui-check', "$env:TEMP\draftr-ui-check"
           "ui-check exit code $($p.ExitCode)"
+          Get-ChildItem -Recurse "$env:TEMP\draftr-ui-check" -ErrorAction SilentlyContinue | Select-Object -First 60 Name, Length
+          Get-ChildItem -Recurse "$env:TEMP\draftr-ui-check" -Include *.txt,*.log,*.json -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.Name)"; Get-Content $_ -TotalCount 60 }
+          if ($p.ExitCode -ne 0) { exit 1 }
 
   clean-up:
     if: always()
