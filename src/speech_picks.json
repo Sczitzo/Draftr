@@ -297,7 +297,7 @@
    }
   },
   "whisper:ggml-medium.en-q5_0.bin": {
-   "license": "Apache-2.0",
+   "license": "MIT",
    "speed": 0.472,
    "same_file": false,
    "errors": {
@@ -309,7 +309,7 @@
    }
   },
   "whisper:ggml-small.en-q5_1.bin": {
-   "license": "Apache-2.0",
+   "license": "MIT",
    "speed": 0.137,
    "same_file": false,
    "errors": {

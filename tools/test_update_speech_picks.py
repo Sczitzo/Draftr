@@ -46,6 +46,12 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(usp.errors(entry("a", 4.0, quant="F16")), {})
         self.assertEqual(usp.errors({}), {})
 
+    def test_whisper_shows_the_license_of_the_file_draftr_downloads(self):
+        catalog = {variant: entry(variant, 4.0, spdx="apache-2.0") for variant, _, _ in usp.MODELS.values()}
+        models = usp.build(catalog, "today")["models"]
+        self.assertEqual({m["license"] for n, m in models.items() if n.startswith("whisper:")}, {"MIT"})
+        self.assertEqual(models[LIVE]["license"], "apache-2.0")
+
     def test_only_a_better_model_that_may_ship_is_worth_a_look(self):
         data = {"models": {LIVE: model(0.05, en=[4.0, 3.6, 4.4])}, "picks": {"en": {"everyday": LIVE}}}
         catalog = {e["variant"]: e for e in (

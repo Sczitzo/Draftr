@@ -31,6 +31,9 @@ MODELS = {
     "whisper:ggml-medium.en-q5_0.bin": ("whisper-medium.en", 0.472, False),
     "whisper:ggml-small.en-q5_1.bin": ("whisper-small.en", 0.137, False),
 }
+# The catalog names the license of the copy it tested. Draftr downloads these from whisper.cpp, under
+# OpenAI's own MIT license, as in tools/check_licenses.py.
+LICENSES = {name: "MIT" for name in MODELS if name.startswith("whisper:")}
 # The only one that shows words while someone is still speaking.
 LIVE = "parakeet-unified-en-0.6b"
 # The languages in Draftr's list (SPEECH_LANGUAGE_OPTIONS in src/storage.rs).
@@ -83,7 +86,7 @@ def build(catalog, checked):
     for name, (variant, speed, same_file) in MODELS.items():
         entry = catalog[variant]
         models[name] = {
-            "license": entry["license"]["display"],
+            "license": LICENSES.get(name, entry["license"]["display"]),
             "speed": speed,
             "same_file": same_file,
             "errors": errors(entry),

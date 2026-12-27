@@ -15,7 +15,7 @@ Optional on-demand `transcribe.cpp` speech GGUF model catalog on Windows (downlo
 - Qwen3-ASR-1.7B-Q5_K_M.gguf (https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf, revision `0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f`, upstream `Qwen/Qwen3-ASR-1.7B`, Apache-2.0 License)
 
 Speech model test scores (`src/speech_picks.json`, made by `tools/update_speech_picks.py`):
-- transcribe.cpp model catalog (https://github.com/handy-computer/transcribe.cpp, folder `catalog`, commit `fcdf11ce393741db1bf7a84c9d3b6d74c6684866`, MIT License): published accuracy on the FLEURS recordings, and license names
+- transcribe.cpp model catalog (https://github.com/handy-computer/transcribe.cpp, folder `catalog`, commit `fcdf11ce393741db1bf7a84c9d3b6d74c6684866`, MIT License): published accuracy on the FLEURS recordings, and license names except for the Whisper models, which Draftr downloads from whisper.cpp under the MIT License
 
 Third-party Rust TLS & WebSocket transport:
 - tungstenite v0.30.0 (https://github.com/snapview/tungstenite-rs, MIT OR Apache-2.0 License)
