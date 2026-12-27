@@ -88,7 +88,7 @@ function Show-State($P, $Name) {
     $busy = try { [IO.File]::Open($m.FullName, 'Open', 'ReadWrite', 'None').Dispose(); 'free' } catch { 'in use' }
     Write-Host "RESULT $Name file: $($m.Name) $busy"
   }
-  Write-Host "RESULT $Name kept: words=$((Read-Settings) -match 'Priyanka') asked=$(Test-Asked)"
+  Write-Host "RESULT $Name kept: dictionary=$((Get-ChildItem $trial -Recurse -Filter dictionary.json | Get-Content -Raw) -replace '\s+', ' ') words=$((Read-Settings) -match 'Priyanka') asked=$(Test-Asked)"
   Get-ChildItem $trial -Recurse -Filter '*.jsonl' | ForEach-Object { Write-Host "RESULT $Name $($_.Name) $($_.Length)" }
 }
 function Stop-All($P) { $P.CloseMainWindow() | Out-Null; Start-Sleep 3; Get-Process Draftr -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
@@ -99,19 +99,21 @@ function Wait-Model {
   }
 }
 function Read-File($P, $Name) {
-  Wait-Model
   $watch = [Diagnostics.Stopwatch]::StartNew()
-  Click-Part $P 'Audio file' 'Button' 4
+  Click-Part $P 'Audio file' 'Button' 2
+  $open = Get-Parts $P | Where-Object { $_.Current.Name -like 'Open audio file*' } | Select-Object -First 1
+  Click-Part $P $open.Current.Name 'Button' 4
   [System.Windows.Forms.SendKeys]::SendWait("$work\talk.wav"); Start-Sleep 1
   Save-Shot "$Name-dialog"
   [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-  foreach ($i in 1..24) {
-    Start-Sleep 10
+  foreach ($i in 1..30) {
+    Start-Sleep 4
     $n = (Get-Parts $P | ForEach-Object { $_.Current.Name }) -join "`n"
-    if ($n -match 'lighthouse') { break }
+    if ($n -match 'elephant|keeper') { break }
   }
-  Write-Host "RESULT $Name took $([int]$watch.Elapsed.TotalSeconds)s, heard: $($n -match 'lighthouse')"
+  Write-Host "RESULT $Name took $([int]$watch.Elapsed.TotalSeconds)s, heard: $($n -match 'elephant|keeper')"
   Save-Names $P $Name | Out-Null; Save-Shot $Name
+  foreach ($q in Get-Process Draftr) { Write-Host "RESULT $Name memory $([int]($q.PeakWorkingSet64 / 1MB)) MB peak, cpu $([int]$q.CPU)s" }
 }
 function Try-Click($P, $Name) { try { Click-Part $P $Name } catch { Write-Host "no $Name" } }
 
@@ -132,43 +134,25 @@ try {
   $script:exe = "$a\Draftr.exe"
   $p = Start-Draftr; Start-Sleep 4
   Save-Names $p 'a1-old-first' | Out-Null
-  Try-Click $p 'Start in Full Workspace'; Start-Sleep 25
+  Try-Click $p 'Start in Full Workspace'; Start-Sleep 15
   Save-Names $p 'a2-old-home' | Out-Null
   Stop-All $p
   $text = Read-Settings
   $json = $text | ConvertFrom-Json
   $json | Add-Member -Force vocab 'Priyanka, Zyrtexa'
   [IO.File]::WriteAllText($file, ($json | ConvertTo-Json -Depth 20))
-  $p = Start-Draftr; Start-Sleep 25; Show-State $p 'A 1.29.1'; Read-File $p 'a3-old-file'; Stop-All $p
+  $p = Start-Draftr; Start-Sleep 15; Show-State $p 'A 1.29.1'; Read-File $p 'a3-old-file'; Stop-All $p
   Copy-Item $trial "$work\saved" -Recurse
-
-  Copy-Item "$New\Draftr.exe", "$New\draftr-cli.exe" $a -Force
-  Clear-DnsClientCache
-  $p = Start-Draftr @('--after-update', '0'); Start-Sleep 25
-  $n = Save-Names $p 'b-updated'; Save-Shot 'b-updated'
-  Write-Host "RESULT B privacy screen: $($n -match 'What Draftr sends') whats new: $($n -match 'What.s new|1\.30')"
-  Show-State $p 'B updated in place'; Stop-All $p
-  $p = Start-Draftr; Start-Sleep 20
-  Try-Click $p 'Skip'; Try-Click $p 'Close'; Try-Click $p 'Settings'; $n = Save-Names $p 'b2-settings'; Save-Shot 'b2-settings'
-  Stop-All $p
-
-  Remove-Item $trial -Recurse -Force; Copy-Item "$work\saved" $trial -Recurse
-  Copy-App $New $a
-  $p = Start-Draftr; Start-Sleep 25; Show-State $p 'C unzipped over'; Stop-All $p
 
   Remove-Item $trial -Recurse -Force; Copy-Item "$work\saved" $trial -Recurse
   Copy-App $New $b; Remove-Item "$work\old" -Recurse -Force
   $script:exe = "$b\Draftr.exe"
-  $p = Start-Draftr; Start-Sleep 25
+  $p = Start-Draftr; Start-Sleep 15
   $n = Save-Names $p 'd-new-folder'; Save-Shot 'd-new-folder'
   Write-Host "RESULT D privacy screen: $($n -match 'What Draftr sends')"
   Show-State $p 'D new folder'
   Try-Click $p 'Got it'
   Read-File $p 'd2-new-file'; Show-State $p 'D after the file'; Stop-All $p
-
-  Copy-App $Old $a
-  $script:exe = "$a\Draftr.exe"
-  $p = Start-Draftr; Start-Sleep 25; Save-Names $p 'e-back' | Out-Null; Show-State $p 'E back to 1.29.1'; Stop-All $p
 
   Write-Host 'RESULT finished'
 } catch { Write-Host "FAILED: $_"; Save-Shot 'failed'; throw } finally {

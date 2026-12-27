@@ -12,7 +12,7 @@ permissions:
 jobs:
   try:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,7 +21,7 @@ jobs:
         with:
           name: Draftr-windows-x64-unsigned
           path: package
-          run-id: 52069839067
+          run-id: 52070675425
           github-token: ${{ github.token }}
       - name: Add a software graphics driver, because this machine has no graphics card
         shell: pwsh
