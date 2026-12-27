@@ -14,6 +14,10 @@ const RATE_LIMIT_24H_MAX = 10;
 const GLOBAL_1H_WINDOW_SECS = 3_600;
 const GLOBAL_1H_MAX = 200;
 
+// PRIVACY.md promises that comments and reports go after 12 months, so change both together.
+// One day short of a year, because the clean-up runs only once a day.
+const KEEP_DAYS = 364;
+
 const SECRET_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i,
@@ -143,7 +147,24 @@ async function hashIp(salt, ip) {
   return hex;
 }
 
+// Deletes everything older than KEEP_DAYS, contact details included.
+async function deleteOldFeedback(env, nowMs) {
+  if (!env.DB) throw new Error("Feedback clean-up has no database.");
+  const cutoff = Math.floor(nowMs / 1000) - KEEP_DAYS * 86_400;
+  const result = await env.DB.prepare("DELETE FROM feedback WHERE created_unix < ?1")
+    .bind(cutoff)
+    .run();
+  const deleted = Number(result?.meta?.changes || 0);
+  console.log(JSON.stringify({ event: "feedback_cleanup", deleted }));
+  return deleted;
+}
+
 export default {
+  // Runs once a day (see "triggers" in wrangler.jsonc). An error is left to fail the run so it shows in Cloudflare.
+  async scheduled(controller, env) {
+    await deleteOldFeedback(env, controller.scheduledTime);
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
 

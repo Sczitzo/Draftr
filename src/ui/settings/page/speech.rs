@@ -194,7 +194,6 @@ fn speech_model(ui: &mut Ui, cx: &mut Cx<'_, '_>, entry: &models::SpeechCatalogE
         (Ok(("Use this", free, UiAction::SelectSpeechModel(entry.id.to_owned()))), None)
     } else {
         match entry.id {
-            PARAKEET_ID => (Err("Not here"), Some("It comes with the full Draftr download for Windows. Get that one, or install one of the Whisper models")),
             APPLE_SPEECH_ID => (Err("macOS 26+"), Some("Built into macOS 26 and newer when bundled with scripts/build-mac.sh")),
             QWEN3_ASR_ID => (Err("By hand"), Some("Install draftr-qwen3-asr-server and its model files to use it")),
             _ => (Ok(("Install", free, UiAction::InstallSpeechModel(entry.id.to_owned()))), None),
@@ -203,7 +202,7 @@ fn speech_model(ui: &mut Ui, cx: &mut Cx<'_, '_>, entry: &models::SpeechCatalogE
     let tested = ms.saved_benchmarks.results.get(&models::benchmark_key_speech(entry.id)).filter(|_| installed);
     let good_for = match entry.id {
         _ if best_benchmarked_speech(cx.view) == Some(entry.id) => "Best in your speed tests. ",
-        PARAKEET_ID => "Best for English. ",
+        models::COHERE_NANO_ID => "Best for most people. ",
         APPLE_SPEECH_ID => "Best on a Mac. ",
         "whisper:ggml-large-v3-turbo-q5_0.bin" => "Best for other languages. ",
         _ => "",
@@ -227,7 +226,7 @@ fn language(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
             }
         });
     }
-    let small = if model == PARAKEET_ID || model.contains(".en") { "The model you use only knows English. Pick another one under What listens" } else { "English is the fastest. Auto-detect is slower" };
+    let small = if model == PARAKEET_ID || model.contains(".en") { "The model you use only knows English. Pick another one under What listens" } else if !models::knows_language(model, &english) { "The model you use doesn't know this language, so it guesses. Pick another one under What listens" } else { "English is the fastest. Auto-detect is slower" };
     if let Some(code) = cx.drop(ui, "Language I speak", small, 200.0, crate::storage::SPEECH_LANGUAGE_OPTIONS, english.as_str()) {
         cx.out.push(UiAction::SetSpeechLanguage(code.to_owned()));
     }

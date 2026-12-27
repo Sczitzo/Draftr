@@ -17,12 +17,15 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKER_DIR = REPO_ROOT / "tools" / "feedback-worker"
 D1_DATABASE_NAME = "draftr-feedback"
+# PRIVACY.md promises that copies on the board go within 12 months too. The worker's KEEP_DAYS matches this.
+KEEP_DAYS = 364
 
 CRASH_SOURCE_RE = re.compile(r"(?:^|\n)\s*Source:\s*(src[/\\][A-Za-z0-9_/\\-]+\.rs:\d+)", re.IGNORECASE)
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9_.:/#-]{1,80}$")
@@ -78,6 +81,7 @@ class ReportCluster:
     issue_tags: list[str] = field(default_factory=list)
     versions: list[str] = field(default_factory=list)
     row_ids: list[int] = field(default_factory=list)
+    oldest_unix: int = 0
     latest_unix: int = 0
     latest_iso: str = ""
     sample_diagnostics: str = ""
@@ -104,6 +108,11 @@ def deduplicate_reports(rows: list[dict[str, Any]], include_triaged: bool = Fals
         tag = str(row.get("issue_tag") or "").strip()
         unix = int(row.get("created_unix") or 0)
         iso = str(row.get("created_iso") or "").strip()
+        if not unix and iso:
+            try:
+                unix = int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                pass
         diag = str(row.get("diagnostics") or "").strip()
         comment = str(row.get("comment") or "").strip()
         contact = str(row.get("contact") or "").strip()
@@ -123,6 +132,8 @@ def deduplicate_reports(rows: list[dict[str, Any]], include_triaged: bool = Fals
             cluster.issue_tags.append(tag)
         if version and version not in cluster.versions:
             cluster.versions.append(version)
+        if unix and (not cluster.oldest_unix or unix < cluster.oldest_unix):
+            cluster.oldest_unix = unix
         if unix >= cluster.latest_unix:
             cluster.latest_unix = unix
             cluster.latest_iso = iso
@@ -193,8 +204,8 @@ def render_triage_brief(clusters: list[ReportCluster]) -> str:
         for rid, comment, contact in c.comments:
             lines.append(f"- row #{rid}:")
             if contact:
-                safe_contact = " ".join(contact.splitlines()).strip()
-                lines.append(wrap_untrusted_report_xml("untrusted_contact", safe_contact))
+                # The brief goes to an AI assistant, and PRIVACY.md says contact details don't.
+                lines.append(f"- contact given: ask the owner to look up row {rid} in the database")
             lines.append(wrap_untrusted_report_xml("untrusted_user_report", comment))
         lines.append("")
 
@@ -206,8 +217,17 @@ def format_board_card_title(cluster: ReportCluster) -> str:
     return f"[{cluster.kind}] {tag} ({cluster.key}, x{cluster.count})"
 
 
+def delete_card_by(cluster: ReportCluster) -> str:
+    """The date the oldest report on a card reaches the limit that PRIVACY.md promises."""
+    if not cluster.oldest_unix:
+        return "within 12 months of the oldest report"
+    limit = datetime.fromtimestamp(cluster.oldest_unix, timezone.utc) + timedelta(days=KEEP_DAYS)
+    return f"by {limit:%Y-%m-%d}"
+
+
 def format_board_card_body(cluster: ReportCluster) -> str:
     parts = [
+        f"Delete this card {delete_card_by(cluster)} (privacy policy).",
         f"Fingerprint: `{cluster.key}`",
         f"D1 row IDs: {', '.join(str(i) for i in cluster.row_ids)}",
         f"Versions: {', '.join(cluster.versions)}",

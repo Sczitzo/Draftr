@@ -2734,7 +2734,11 @@ fn render_live_transcript(
                                 }
                             } else {
                                 ui.label(
-                                    RichText::new("Words appear here a couple of seconds after you start speaking…")
+                                    RichText::new(if crate::models::shows_live_words(&view.model_status.active_speech_id) {
+                                        "Words appear here a couple of seconds after you start speaking…"
+                                    } else {
+                                        "Words appear when you finish, or in parts if you speak for longer."
+                                    })
                                         .italics()
                                         .size(15.0)
                                         .color(p.faint),

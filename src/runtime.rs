@@ -393,6 +393,9 @@ pub(crate) fn prepare_startup_settings_baseline(
     if !preview && settings.pending_first_gui_launch {
         settings.pending_first_gui_launch = false;
     }
+    if is_fresh_install && !preview {
+        settings.privacy_notice_pending = true;
+    }
     saved_baseline
 }
 

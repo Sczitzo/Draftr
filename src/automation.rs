@@ -1435,6 +1435,10 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
     } else {
         ctx.data_dir.join("runtimes").join("llama-cpp")
     };
+    // Name the model that really loads, which can differ from a saved path that is gone.
+    let loaded_model = Some(storage::effective_speech_model(&settings.speech_model))
+        .filter(|file| is_live_data_dir && file.is_file())
+        .unwrap_or_else(|| PathBuf::from(settings.speech_model.trim()));
     let active_speech_label = match settings.speech_engine {
         storage::SpeechChoice::WhisperCli => {
             let file = Path::new(&settings.whisper_model)
@@ -1448,7 +1452,7 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             }
         }
         storage::SpeechChoice::Transcribe => {
-            let file = Path::new(settings.speech_model.trim())
+            let file = loaded_model
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
@@ -1476,7 +1480,7 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             } else if cfg!(target_os = "macos") {
                 "Apple SpeechAnalyzer".into()
             } else {
-                let file = Path::new(settings.speech_model.trim())
+                let file = loaded_model
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
@@ -1502,29 +1506,19 @@ fn tool_get_insights(ctx: &AutomationContext, args: &Value) -> Result<Value, Too
             (!id.is_empty()).then(|| id.to_owned())
         }
     };
-    let parakeet_file = if is_live_data_dir {
-        let leaf = Path::new(settings.speech_model.trim())
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        let is_managed_gguf = leaf.eq_ignore_ascii_case("parakeet-ultra-Q8_0.gguf")
-            || leaf.eq_ignore_ascii_case("cohere-transcribe-2.0-nano-Q8_0.gguf")
-            || leaf.eq_ignore_ascii_case("Qwen3-ASR-1.7B-Q5_K_M.gguf");
-        let model = if is_managed_gguf {
-            storage::effective_speech_model("")
-        } else {
-            storage::effective_speech_model(&settings.speech_model)
-        };
-        Some(model)
-    } else {
-        None
-    };
-    let mut speech_paths: Vec<&Path> = vec![speech_dir.as_path()];
-    if let Some(ref pf) = parakeet_file {
-        if pf.is_file() {
-            speech_paths.push(pf.as_path());
-        }
+    // Files outside the download folder: packaged with the app, or the person's own.
+    let mut other_files = Vec::new();
+    if is_live_data_dir {
+        other_files.push(loaded_model.clone());
+        other_files.extend(storage::packaged_models_dir().into_iter().flat_map(|dir| {
+            [storage::PARAKEET_FILE, storage::COHERE_FILE].map(|name| dir.join(name))
+        }));
+        other_files.retain(|file| file.is_file() && !file.starts_with(&speech_dir));
+        other_files.sort();
+        other_files.dedup();
     }
+    let mut speech_paths: Vec<&Path> = vec![speech_dir.as_path()];
+    speech_paths.extend(other_files.iter().map(PathBuf::as_path));
     let mut model_storage = measure_local_model_storage_in_dirs(
         &speech_paths,
         &[llm_dir.as_path()],

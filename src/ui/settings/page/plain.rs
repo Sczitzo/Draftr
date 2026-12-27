@@ -288,7 +288,7 @@ fn clipboard(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
 }
 
 fn live_words(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
-    if let Some(on) = cx.toggle(ui, "Show words while I talk", "Off means your text appears when you finish", cx.view.settings.live_preview) {
+    if let Some(on) = cx.toggle(ui, "Show words while I talk", crate::models::no_live_words_note(&cx.view.model_status.active_speech_id).unwrap_or("Off means your text appears when you finish"), cx.view.settings.live_preview) {
         cx.out.push(UiAction::SetLivePreview(on));
     }
 }

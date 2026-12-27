@@ -4975,8 +4975,21 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// On a Mac, loading Apple's speech engine can download its files, so a new user's first load
+/// waits for the privacy notice. Windows only loads files that are already on the computer.
+fn first_load_waits_for_privacy_notice(mac: bool, settings: &Settings) -> bool {
+    mac && settings.privacy_notice_pending
+}
+
 fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
-    if let Some(claim) = core.begin_engine_reload() {
+    if first_load_waits_for_privacy_notice(cfg!(target_os = "macos"), &core.settings()) {
+        let msg = "Speech starts after you choose Continue.".to_owned();
+        let mut sh = core.shared.lock().unwrap();
+        sh.engine = EngineState::Unavailable(msg.clone());
+        sh.status = msg;
+        drop(sh);
+        core.repaint();
+    } else if let Some(claim) = core.begin_engine_reload() {
         std::thread::spawn(move || run_claimed_engine_load(claim, || {}, speech::load));
     } else if !core.engine_loading() {
         let mut sh = core.shared.lock().unwrap();
@@ -14333,6 +14346,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_a_mac_waits_for_the_privacy_notice_before_loading_speech() {
+        let mut settings = Settings::default();
+        assert!(!first_load_waits_for_privacy_notice(true, &settings));
+        settings.privacy_notice_pending = true;
+        assert!(first_load_waits_for_privacy_notice(true, &settings));
+        assert!(!first_load_waits_for_privacy_notice(false, &settings));
+    }
 
     #[test]
     fn repeated_transform_runs_publish_only_the_current_completion() {

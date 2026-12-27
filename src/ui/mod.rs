@@ -9,6 +9,7 @@
 
 pub mod dictate_lab;
 pub mod feature_options;
+pub(crate) mod first_run_privacy;
 pub mod help;
 pub mod insights_view;
 pub(crate) mod look_pages;
