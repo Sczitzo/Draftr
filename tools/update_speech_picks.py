@@ -40,17 +40,27 @@ MAX_BYTES = 2500 * 1024 * 1024  # MAX_SPEECH_MODEL_BYTES in src/models.rs.
 OPEN = {"apache-2.0", "mit", "cc-by-4.0", "bsd-3-clause"}
 
 
-def errors(entry):
-    """Language -> [mistakes in 100, lowest likely, highest likely] on the FLEURS recordings."""
+def errors(entry, dataset="fleurs"):
+    """Language -> [mistakes in 100, lowest likely, highest likely]. FLEURS covers every language."""
     found = {}
     for row in entry.get("accuracy_benchmarks", []):
-        if row["dataset"] == "fleurs" and row.get("quant") == "Q8_0" and row["language"] in LANGUAGES and None not in (row.get("ci95") or [None]):
+        if row["dataset"] == dataset and row.get("quant") == "Q8_0" and row["language"] in LANGUAGES and None not in (row.get("ci95") or [None]):
             found[row["language"]] = [row["err_pct"], *row["ci95"]]
     return found
 
 
-def choose(models, language):
-    """The everyday pick, and others only where they are clearly better at something."""
+def beats(new, old):
+    """Better by more than chance, in every test that both took."""
+    shared = [(new[d], old[d]) for d in new if new[d] and old.get(d)]
+    return bool(shared) and all(n[2] < o[0] for n, o in shared)
+
+
+def choose(models, language, second=None):
+    """The everyday pick, and others only where they are clearly better at something.
+
+    `second` holds the scores of a larger test, LibriSpeech, which exists for English only.
+    """
+    second = second or {}
     scored = {name: m["errors"][language] for name, m in models.items() if language in m["errors"]}
     if not scored:
         return None
@@ -61,9 +71,10 @@ def choose(models, language):
     pick = {"everyday": everyday}
     if LIVE != everyday and LIVE in scored and scored[LIVE][0] <= scored[everyday][2]:
         pick["live"] = LIVE
-    best = min(scored, key=lambda n: scored[n][0])
-    if scored[best][2] < scored[everyday][0]:
-        pick["accurate"] = best
+    both = {n: {"fleurs": e, "librispeech": second.get(n)} for n, e in scored.items()}
+    better = [n for n in scored if beats(both[n], both[everyday])]
+    if better:
+        pick["accurate"] = min(better, key=lambda n: scored[n][0])
     return pick
 
 
@@ -77,8 +88,14 @@ def build(catalog, checked):
             "same_file": same_file,
             "errors": errors(entry),
         }
-    picks = {language: choose(models, language) for language in LANGUAGES}
+    second = {name: errors(catalog[MODELS[name][0]], "librispeech").get("en") for name in models}
+    picks = {language: choose(models, language, second if language == "en" else None) for language in LANGUAGES}
     return {"checked": checked, "models": models, "picks": {k: v for k, v in picks.items() if v}}
+
+
+def tested(catalog, data, name, language):
+    libri = errors(catalog.get(MODELS[name][0], {}), "librispeech").get("en") if language == "en" else None
+    return {"fleurs": data["models"][name]["errors"][language], "librispeech": libri}
 
 
 def worth_a_look(catalog, data):
@@ -90,9 +107,10 @@ def worth_a_look(catalog, data):
         if variant in known or entry["license"]["spdx"] not in OPEN or not size or size > MAX_BYTES:
             continue
         better = []
-        for language, (_, _, high) in errors(entry).items():
+        for language, scores in errors(entry).items():
+            tests = {"fleurs": scores, "librispeech": errors(entry, "librispeech").get("en") if language == "en" else None}
             pick = data["picks"].get(language)
-            if pick and all(high < data["models"][m]["errors"][language][0] for m in pick.values()):
+            if pick and all(beats(tests, tested(catalog, data, name, language)) for name in pick.values()):
                 better.append(language)
         # Half the languages or English: one lucky language isn't news.
         if better and ("en" in better or len(better) * 2 >= len(errors(entry))):

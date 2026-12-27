@@ -324,8 +324,7 @@
  "picks": {
   "en": {
    "everyday": "transcribe:cohere-transcribe-2.0-nano",
-   "live": "parakeet-unified-en-0.6b",
-   "accurate": "transcribe:qwen3-asr-1.7b"
+   "live": "parakeet-unified-en-0.6b"
   },
   "es": {
    "everyday": "transcribe:cohere-transcribe-2.0-nano"

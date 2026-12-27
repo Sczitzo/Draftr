@@ -27,6 +27,9 @@ class ChooseTests(unittest.TestCase):
     def test_only_a_clearly_better_model_is_the_accurate_one(self):
         models = {"fast": model(0.05, en=[4.1, 3.7, 4.5]), "slow": model(0.5, en=[3.0, 2.7, 3.3])}
         self.assertEqual(usp.choose(models, "en")["accurate"], "slow")
+        # The larger English test has to agree.
+        self.assertNotIn("accurate", usp.choose(models, "en", {"fast": [1.6, 1.5, 1.7], "slow": [1.6, 1.5, 1.7]}))
+        self.assertIn("accurate", usp.choose(models, "en", {"fast": [1.6, 1.5, 1.7], "slow": [1.3, 1.2, 1.4]}))
         models["slow"]["errors"]["en"] = [3.9, 3.5, 4.3]
         self.assertNotIn("accurate", usp.choose(models, "en"))
 
@@ -44,7 +47,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(usp.errors({}), {})
 
     def test_only_a_better_model_that_may_ship_is_worth_a_look(self):
-        data = {"models": {"mine": model(0.05, en=[4.0, 3.6, 4.4])}, "picks": {"en": {"everyday": "mine"}}}
+        data = {"models": {LIVE: model(0.05, en=[4.0, 3.6, 4.4])}, "picks": {"en": {"everyday": LIVE}}}
         catalog = {e["variant"]: e for e in (
             entry("good", 2.0), entry("same", 3.9), entry("closed", 2.0, spdx="other"),
             entry("not-for-business", 2.0, spdx="cc-by-nc-4.0"), entry("huge", 2.0, size=usp.MAX_BYTES + 1))}
