@@ -35022,9 +35022,9 @@ mod close_policy_tests {
         );
         // A model that arrives while none works is used by itself. Nobody else is switched.
         for (run_id, engine, picked) in [
-            (100, EngineState::Ready("Parakeet".into()), None),
-            (101, EngineState::Loading, None),
-            (102, EngineState::Unavailable("missing".into()), Some(super::models::COHERE_NANO_ID)),
+            (100, super::EngineState::Ready("Parakeet".into()), None),
+            (101, super::EngineState::Loading, None),
+            (102, super::EngineState::Unavailable("missing".into()), Some(super::models::COHERE_NANO_ID)),
         ] {
             app.pending_first_model = None;
             app.snap.engine = engine;
