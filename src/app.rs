@@ -916,6 +916,8 @@ pub struct DraftrApp {
     first_launch_model: Option<String>,
     /// Why a download didn't start.
     first_launch_refusal: String,
+    /// The model the first launch wants next. It waits while another download finishes.
+    first_launch_queue: Option<String>,
     /// The lines of a finished first launch, until the graphics card has given back their memory.
     retired_first_launch: Option<ui::first_lines::Lines>,
     show_whats_new: bool,
@@ -1453,8 +1455,13 @@ impl DraftrApp {
         let no_speech = !preview && models::no_speech_model(&settings);
         let show_first_launch = !preview && opts.hardware_trial.is_none() && (newcomer || no_speech);
         let first_launch_model = (show_first_launch && !no_speech).then(|| models::active_speech_id(&settings));
+        // Also for someone who left 1.30.0 at its privacy notice, so quitting now doesn't lose the rest.
+        settings.first_launch_pending |= show_privacy_notice;
         let first_launch = show_first_launch.then(|| {
             let mut screens = ui::first_launch::FirstLaunch::new(newcomer, &settings.speech_language);
+            if settings.mode_chosen {
+                screens.dictation_only = settings.dictation_only;
+            }
             if !show_privacy_notice {
                 screens.moment = ui::first_launch::Moment::Language;
             }
@@ -1679,6 +1686,7 @@ impl DraftrApp {
             first_launch,
             first_launch_model,
             first_launch_refusal: String::new(),
+            first_launch_queue: None,
             retired_first_launch: None,
             show_whats_new,
             whats_new_slide: 0,
@@ -3597,6 +3605,7 @@ impl DraftrApp {
         self.pending_first_model = None;
         let name = models::find_speech_entry(&id).map_or("The speech model", |entry| entry.name);
         if self.select_speech_model(&id) {
+            self.first_launch_model = Some(id);
             if self.first_launch.is_none() {
                 self.toast(format!("Draftr now uses {name}"));
             }
@@ -4040,7 +4049,12 @@ impl DraftrApp {
     fn sync_capture_paused(&mut self, ctx: &egui::Context) {
         let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         // Nothing listens during the first launch, except for its own first try.
-        let should_pause_capture = self.first_launch.as_ref().is_some_and(|f| !f.wants_voice())
+        // With the window closed, the talk key works again, or brings these screens back.
+        let away = winput::is_parked();
+        let should_pause_capture = self
+            .first_launch
+            .as_ref()
+            .is_some_and(|f| !f.wants_voice() && !(away && f.moment != ui::first_launch::Moment::Privacy))
             || (self.hotkey_modal.open && (window_focused || self.hotkey_modal.controller_mode));
         self.core
             .capture_paused
@@ -13585,26 +13599,40 @@ impl DraftrApp {
 
     /// Opens the speech part of the first launch again, for someone without a speech model.
     fn open_speech_setup(&mut self) {
-        if self.first_launch.is_some() || self.preview() || !models::no_speech_model(&self.settings) {
+        if self.first_launch.is_some() {
+            if winput::is_parked() {
+                winput::show_window(self.hwnd);
+            }
+            return;
+        }
+        if self.preview() || !models::no_speech_model(&self.settings) {
             return;
         }
         self.first_launch_model = None;
         self.first_launch_refusal.clear();
-        let screens = ui::first_launch::FirstLaunch::new(false, &self.settings.speech_language);
+        let mut screens = ui::first_launch::FirstLaunch::new(false, &self.settings.speech_language);
+        let status = self.runtime.installer.status();
+        if status["active"].as_bool() == Some(true) && status["kind"].as_str() == Some("speech") {
+            screens.join(status["id"].as_str().unwrap_or(""));
+        }
         self.first_launch = Some(Box::new(screens));
         winput::show_window(self.hwnd);
     }
 
     fn render_first_launch(&mut self, ctx: &egui::Context, p: &Palette) {
-        use ui::first_launch::{Arrival, View};
+        use ui::first_launch::{Arrival, Moment, View};
+        if self.first_launch.is_some() {
+            // Before the screens are taken out: a finished download is chosen because they are open.
+            self.model_status_cached();
+            self.start_queued_model();
+        }
         // Taken out while it draws, because the choices change the rest of the app.
         let Some(mut screens) = self.first_launch.take() else {
             return;
         };
-        self.model_status_cached();
         let status = self.runtime.installer.status();
         let text = |key: &str| status[key].as_str().unwrap_or("").to_owned();
-        let speech = status["kind"].as_str() == Some("speech");
+        let speech = status["kind"].as_str() == Some("speech") && status["id"].as_str() == screens.fetching();
         let mut arrival = Arrival::default();
         if speech {
             arrival = Arrival {
@@ -13618,12 +13646,16 @@ impl DraftrApp {
         if !self.first_launch_refusal.is_empty() {
             arrival = Arrival { error: self.first_launch_refusal.clone(), ..Arrival::default() };
         }
+        if self.first_launch_queue.is_some() {
+            arrival = Arrival { active: true, status: "Another download has to finish first.".into(), ..Arrival::default() };
+        }
         let waiting = self.pending_first_model.is_some() || self.core.engine_loading();
         let engine_error = match &self.snap.engine {
             EngineState::Unavailable(why) if !waiting => Some(why.clone()),
             _ => None,
         };
-        let talk_key = self.settings.hotkey.label();
+        let talk_key = self.hotkey_display_parts().0;
+        let (hidden, was) = (winput::is_parked(), screens.moment);
         let acts = screens.show(
             ctx,
             View {
@@ -13639,8 +13671,12 @@ impl DraftrApp {
                 working: self.snap.phase == Phase::Working,
                 level: self.core.level(),
                 recording_error: &self.snap.recording_error,
+                hidden,
             },
         );
+        if hidden && was == Moment::Arriving && screens.moment == Moment::Clean {
+            self.core.set_outcome("Speech is ready", 5.0);
+        }
         self.first_launch = Some(screens);
         for act in acts {
             self.first_launch_act(ctx, act);
@@ -13671,17 +13707,20 @@ impl DraftrApp {
             }
             Act::SetLanguage(code) => self.handle_actions(ctx, vec![UiAction::SetSpeechLanguage(code)]),
             Act::Download(id) => {
-                let url = self.settings.ollama_url.clone();
-                let started = self.runtime.installer.start("speech", &id, url, self.preview());
-                self.invalidate_model_cache();
-                self.first_launch_refusal = if started["ok"].as_bool() == Some(true) {
-                    String::new()
-                } else {
-                    started["message"].as_str().unwrap_or("The download could not start.").to_owned()
-                };
+                self.first_launch_refusal.clear();
+                self.first_launch_queue = Some(id);
+                self.start_queued_model();
             }
+            Act::SetMode { dictation_only } => {
+                self.set_dictation_only(dictation_only);
+                self.persist();
+            }
+            Act::RestartEngine => self.core.send(Cmd::ReloadEngine),
             Act::CancelDownload => {
-                self.runtime.installer.cancel();
+                // While it waits its turn, the running download is someone else's.
+                if self.first_launch_queue.take().is_none() {
+                    self.runtime.installer.cancel();
+                }
             }
             Act::Talk => {
                 if !self.preview() && self.mics.is_empty() {
@@ -13701,6 +13740,29 @@ impl DraftrApp {
         }
     }
 
+    /// Starts the model the first launch asked for, once no other download is running. One that is
+    /// already on its way is simply followed.
+    fn start_queued_model(&mut self) {
+        let Some(id) = self.first_launch_queue.clone() else {
+            return;
+        };
+        let status = self.runtime.installer.status();
+        if status["active"].as_bool() == Some(true) {
+            let same = status["kind"].as_str() == Some("speech") && status["id"].as_str() == Some(id.as_str());
+            if same && !self.runtime.installer.is_stopping() {
+                self.first_launch_queue = None;
+            }
+            return;
+        }
+        self.first_launch_queue = None;
+        let url = self.settings.ollama_url.clone();
+        let started = self.runtime.installer.start("speech", &id, url, self.preview());
+        self.invalidate_model_cache();
+        if started["ok"].as_bool() != Some(true) {
+            self.first_launch_refusal = started["message"].as_str().unwrap_or("The download could not start.").to_owned();
+        }
+    }
+
     fn finish_first_launch(&mut self) {
         let Some(screens) = self.first_launch.take() else {
             return;
@@ -13708,6 +13770,7 @@ impl DraftrApp {
         let (newcomer, dictation_only) = (screens.newcomer, screens.dictation_only);
         self.retired_first_launch = Some(screens.lines());
         self.first_launch_refusal.clear();
+        self.first_launch_queue = None;
         self.core.capture_paused.store(false, Ordering::Relaxed);
         if newcomer {
             self.set_dictation_only(dictation_only);
@@ -21329,6 +21392,7 @@ mod close_policy_tests {
             first_launch: None,
             first_launch_model: None,
             first_launch_refusal: String::new(),
+            first_launch_queue: None,
             retired_first_launch: None,
             show_whats_new: false,
             whats_new_slide: 0,
@@ -27327,6 +27391,27 @@ mod close_policy_tests {
     }
 
     #[test]
+    fn a_model_chosen_in_the_first_launch_replaces_one_that_works() {
+        let path = test_profile("first-launch-choice");
+        let mut app = make_test_app(&path);
+        app.snap.engine = super::EngineState::Ready("Cohere".into());
+        let done = |run_id: u64| {
+            serde_json::json!({"done": true, "run_id": run_id, "kind": "speech", "id": "transcribe:parakeet-ultra-0.6b", "error": ""})
+        };
+        app.apply_model_install_completion(&done(1));
+        assert_eq!(app.pending_first_model, None, "in Settings, a working model stays until someone presses Use");
+        open_first_launch(&mut app, Some(crate::models::COHERE_NANO_ID));
+        app.apply_model_install_completion(&done(2));
+        assert_eq!(app.pending_first_model.as_deref(), Some("transcribe:parakeet-ultra-0.6b"));
+        // The screens draw while they are taken out of the app, so the check has to come first.
+        let source = include_str!("app.rs");
+        let body = &source[source.find("fn render_first_launch(").unwrap()..];
+        assert!(body.find("self.model_status_cached()").unwrap() < body.find("self.first_launch.take()").unwrap());
+        drop(app);
+        remove_test_profile(&path);
+    }
+
+    #[test]
     #[cfg(not(target_os = "macos"))]
     fn first_launch_without_a_model_offers_one_that_knows_the_language() {
         use crate::ui::first_launch::Moment;
@@ -27355,6 +27440,8 @@ mod close_policy_tests {
             }
             first_launch_click(&mut app, &ctx, size, "Not now");
             assert_eq!(app.first_launch.as_ref().unwrap().moment, Moment::End(false));
+            first_launch_click(&mut app, &ctx, size, "Full Workspace");
+            assert!(app.settings.mode_chosen && !app.settings.dictation_only, "the choice counts at once");
         }
         first_launch_click(&mut app, &ctx, vec2(960.0, 720.0), "Open Draftr");
         assert!(app.first_launch.is_none() && !app.settings.first_launch_pending);

@@ -2278,7 +2278,7 @@ impl Core {
     }
 
     /// Show how the recording ended on the floating card for `secs` seconds.
-    fn set_outcome(&self, text: &str, secs: f32) {
+    pub(crate) fn set_outcome(&self, text: &str, secs: f32) {
         let mut sh = self.shared.lock().unwrap();
         sh.outcome = Some((text.to_string(), Instant::now() + Duration::from_secs_f32(secs)));
         sh.live_note.clear();

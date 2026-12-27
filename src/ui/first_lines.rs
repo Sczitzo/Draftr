@@ -459,7 +459,7 @@ void main(){
  float e=abs(p.y/S.y-0.32)+0.015*n(vec2(p.x*0.01,3.0)),wp=1.0-smoothstep(W*1.05-0.05,W*1.05,e);
  if(W<=0.0)wp=0.0;
  vec3 col=mix(dk,lt,wp);
- float edge=exp(-pow((e-W*1.05+0.02)*60.0,2.0))*step(0.001,W)*step(W,0.98);
+ float q=(e-W*1.05+0.02)*60.0,edge=exp(-q*q)*step(0.001,W)*step(W,0.98);
  col+=vec3(0.93,0.69,0.27)*edge*mix(0.7,0.12,wp);
  OUT=vec4(col,1.0);
 }";
@@ -482,6 +482,11 @@ impl Card {
         let pretend = ["llvmpipe", "softpipe", "swiftshader", "basic render", "gdi generic"];
         let forced = cfg!(debug_assertions) && std::env::var_os("DRAFTR_FORCE_LINES").is_some();
         if !forced && pretend.iter().any(|name| renderer.contains(name)) {
+            return None;
+        }
+        // Very old drivers can't keep a vertex array, and asking them for one stops the app.
+        let arrays = ["GL_ARB_vertex_array_object", "GL_OES_vertex_array_object", "GL_APPLE_vertex_array_object"];
+        if gl.version().major < 3 && !arrays.iter().any(|name| gl.supported_extensions().contains(*name)) {
             return None;
         }
         let modern = version.is_new_shader_interface();

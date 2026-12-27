@@ -10,6 +10,8 @@ use crate::models;
 use crate::speech_picks;
 use crate::models::{COHERE_NANO_ID, PARAKEET_ID, PARAKEET_ULTRA_ID, QWEN3_ASR_1_7B_ID};
 use crate::theme::{Palette, ThemeId};
+use std::time::{Duration, Instant};
+
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Modifiers, Rect,
     Response, RichText, Sense, Stroke, TextFormat, Ui,
@@ -128,6 +130,8 @@ pub(crate) enum Moment {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Act {
+    SetMode { dictation_only: bool },
+    RestartEngine,
     ReadPolicy,
     /// The privacy screen's Continue. Nothing may be sent before it.
     AcceptPrivacy,
@@ -150,6 +154,18 @@ pub(crate) struct Arrival {
     pub error: String,
 }
 
+/// What went wrong, which decides what the person can do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trouble {
+    /// The drive is full.
+    Room,
+    /// It broke off, and what arrived is kept.
+    Dropped,
+    Offline,
+    /// The model is here, but it won't run.
+    Engine,
+}
+
 /// What the screens need to know about the rest of Draftr this frame.
 pub(crate) struct View<'a> {
     pub high_contrast: Option<Palette>,
@@ -167,6 +183,8 @@ pub(crate) struct View<'a> {
     pub working: bool,
     pub level: f32,
     pub recording_error: &'a str,
+    /// The window is closed to the tray, so nothing has to be drawn.
+    pub hidden: bool,
 }
 
 pub(crate) struct FirstLaunch {
@@ -184,8 +202,8 @@ pub(crate) struct FirstLaunch {
     turned: f32,
     heard: Option<(Vec<(String, Part)>, String)>,
     heard_for: f32,
-    /// How long the engine has been down, so a restart doesn't look like a fault.
-    down_for: f32,
+    /// Since when the engine has been down, so a restart doesn't look like a fault.
+    down_since: Option<Instant>,
     lines: Lines,
 }
 
@@ -239,7 +257,7 @@ impl FirstLaunch {
             turned: 0.0,
             heard: None,
             heard_for: 0.0,
-            down_for: 0.0,
+            down_since: None,
             lines: Lines::new(),
         }
     }
@@ -285,26 +303,40 @@ impl FirstLaunch {
     /// Whether the model Draftr already has suits the chosen language.
     fn suits(&self, view: &View<'_>) -> bool {
         cfg!(target_os = "macos")
-            || view.installed.is_some_and(|id| models::knows_language(id, &self.language) && self.language != "auto")
+            || view.installed.is_some_and(|id| {
+                // Any language at all needs a model that knows many.
+                let many = id == WHISPER_TURBO || id == QWEN3_ASR_1_7B_ID;
+                models::knows_language(id, &self.language) && (self.language != "auto" || many)
+            })
     }
 
-    fn trouble(&self, view: &View<'_>) -> Option<(&'static str, &'static str, String)> {
+    fn trouble(&self, view: &View<'_>) -> Option<Trouble> {
         if self.moment != Moment::Arriving || view.arrival.active {
             return None;
         }
         if self.fetching.is_some() && !view.arrival.error.is_empty() {
-            let error = &view.arrival.error;
-            return Some(if error.contains("enough room") {
-                ("Not enough room", "yet", error.clone())
+            return Some(if view.arrival.error.contains("enough room") {
+                Trouble::Room
             } else if view.arrival.got > 0 {
-                ("The line", "went quiet", format!("{error} It carries on from there, not from the start."))
+                Trouble::Dropped
             } else {
-                ("No connection", "yet", format!("{error} Speech needs one download."))
+                Trouble::Offline
             });
         }
-        let error = view.engine_error.filter(|_| self.down_for > 1.5)?;
-        (self.settled >= 1.0 || self.fetching.is_some())
-            .then(|| ("Speech", "didn't start", format!("{error} Draftr opens without it, and Settings can try again.")))
+        let down = self.down_since.is_some_and(|since| since.elapsed() > Duration::from_millis(1500));
+        (down && (self.settled >= 1.0 || self.fetching.is_some())).then_some(Trouble::Engine)
+    }
+
+    /// The model these screens are getting, or have just got.
+    pub(crate) fn fetching(&self) -> Option<&str> {
+        self.fetching.as_deref()
+    }
+
+    /// Joins a download that was started in Settings.
+    pub(crate) fn join(&mut self, id: &str) {
+        self.model = id.to_owned();
+        self.fetching = Some(id.to_owned());
+        self.go(Moment::Arriving);
     }
 
     /// Draws the screens over the whole window and returns what the person chose.
@@ -314,11 +346,14 @@ impl FirstLaunch {
         ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape));
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let still = self.lines.is_still(view.animate);
-        self.down_for = if view.engine_error.is_some() && !view.arrival.active { self.down_for + dt } else { 0.0 };
+        self.down_since = match self.down_since {
+            _ if view.engine_error.is_none() || view.arrival.active => None,
+            since => since.or_else(|| Some(Instant::now())),
+        };
         self.move_on(&view, if still { f32::INFINITY } else { dt });
-        if still {
+        if still || view.hidden {
             // Nothing moves by itself, but the download and the engine still do.
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
         let trouble = self.trouble(&view);
         let paper = match self.moment {
@@ -341,7 +376,7 @@ impl FirstLaunch {
             ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
             ui.set_min_size(screen.size());
             ui.interact(screen, ui.id().with("sheet"), Sense::click());
-            if view.high_contrast.is_some() {
+            if view.high_contrast.is_some() || view.hidden {
                 ui.painter().rect_filled(screen, CornerRadius::ZERO, p.bg);
             } else {
                 let mut mood = self.mood(&view, small, trouble.is_some(), paper);
@@ -383,7 +418,7 @@ impl FirstLaunch {
             };
             let mut state = (self, view, &mut acts);
             settle(ui, body, side, key, &mut state, |(me, view, acts), ui| match (&trouble, me.moment) {
-                (Some(t), _) => me.trouble_page(ui, &p, view, t, acts),
+                (Some(t), _) => me.trouble_page(ui, &p, view, *t, acts),
                 (None, Moment::Privacy) => me.privacy_page(ui, &p, view, acts),
                 (None, Moment::Language) => me.language_page(ui, &p, view, acts),
                 (None, Moment::Arriving) => me.arriving_page(ui, &p, view, small, acts),
@@ -540,7 +575,7 @@ impl FirstLaunch {
             ui.add_space(8.0);
             let name = spoken(&self.language).name;
             let line = if cfg!(target_os = "macos") {
-                "Your Mac's own speech is ready to use. Settings has other models.".to_owned()
+                "Draftr uses your Mac's own speech. If it doesn't know your language, Settings has other models.".to_owned()
             } else if self.language == "auto" {
                 "Speech is already here, and nothing has to be downloaded.".to_owned()
             } else {
@@ -600,7 +635,11 @@ impl FirstLaunch {
             }
         });
         ui.add_space(4.0);
-        body(ui, p, "It comes from Hugging Face, which sees your internet address.", 13.0, p.muted);
+        body(ui, p, if self.model.starts_with("whisper:") {
+            "It comes from Hugging Face and GitHub, which see your internet address."
+        } else {
+            "It comes from Hugging Face, which sees your internet address."
+        }, 13.0, p.muted);
     }
 
     fn fetch(&mut self, acts: &mut Vec<Act>) {
@@ -644,23 +683,12 @@ impl FirstLaunch {
                 }
             }
         };
-        let modes = |me: &mut Self, ui: &mut Ui| {
-            for (only, name, text) in [
-                (true, "Dictation Only", "Speak into a text box in another app."),
-                (false, "Full Workspace", "Dictate, edit drafts and take meeting notes."),
-            ] {
-                if mode_btn(ui, p, name, text, me.dictation_only == only).clicked() {
-                    me.dictation_only = only;
-                }
-                ui.add_space(8.0);
-            }
-        };
         if !self.newcomer {
             words(self, ui, acts);
         } else if small {
             words(self, ui, acts);
             ui.add_space(12.0);
-            modes(self, ui);
+            self.modes(ui, p, acts);
         } else {
             let width = ui.available_width();
             ui.horizontal_top(|ui| {
@@ -671,9 +699,23 @@ impl FirstLaunch {
                 ui.add_space(width * 0.06);
                 ui.allocate_ui_with_layout(vec2(width * 0.44, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(width * 0.44);
-                    modes(self, ui);
+                    self.modes(ui, p, acts);
                 });
             });
+        }
+    }
+
+    /// Draftr's two sizes. The choice counts at once, so quitting doesn't lose it.
+    fn modes(&mut self, ui: &mut Ui, p: &Palette, acts: &mut Vec<Act>) {
+        for (only, name, text) in [
+            (true, "Dictation Only", "Speak into a text box in another app."),
+            (false, "Full Workspace", "Dictate, edit drafts and take meeting notes."),
+        ] {
+            if mode_btn(ui, p, name, text, self.dictation_only == only).clicked() {
+                self.dictation_only = only;
+                acts.push(Act::SetMode { dictation_only: only });
+            }
+            ui.add_space(8.0);
         }
     }
 
@@ -768,8 +810,18 @@ impl FirstLaunch {
                 acts.push(Act::Finish);
             }
         } else {
-            heading(ui, p, "Speech ", "can wait", 40.0);
-            body(ui, p, &format!("Draftr opens without it. Press {key} any time, and this comes back."), 16.0, p.fg);
+            let line = if let Some(id) = view.installed {
+                heading(ui, p, "You can change ", "this later", 40.0);
+                format!("Draftr keeps using {} for now. Settings has the other models.", about(id).0)
+            } else {
+                heading(ui, p, "Speech ", "can wait", 40.0);
+                format!("Draftr opens without it. Press {key} any time, and this comes back.")
+            };
+            body(ui, p, &line, 16.0, p.fg);
+            if self.newcomer {
+                ui.add_space(12.0);
+                self.modes(ui, p, acts);
+            }
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
                 if go_btn(ui, p, "Open Draftr").clicked() {
@@ -782,50 +834,54 @@ impl FirstLaunch {
         }
     }
 
-    fn trouble_page(
-        &mut self,
-        ui: &mut Ui,
-        p: &Palette,
-        view: &View<'_>,
-        (start, end, text): &(&'static str, &'static str, String),
-        acts: &mut Vec<Act>,
-    ) {
-        heading(ui, p, &format!("{start} "), end, 40.0);
+    fn trouble_page(&mut self, ui: &mut Ui, p: &Palette, view: &View<'_>, trouble: Trouble, acts: &mut Vec<Act>) {
+        let error = view.arrival.error.as_str();
+        let (start, end, text) = match trouble {
+            Trouble::Room => ("Not enough room ", "yet", error.to_owned()),
+            Trouble::Dropped => ("The line ", "went quiet", format!("{error} It carries on from there, not from the start.")),
+            Trouble::Offline => ("No connection ", "yet", format!("{error} Speech needs one download.")),
+            Trouble::Engine => (
+                "Speech ",
+                "didn't start",
+                format!("{} The model is here, so nothing has to be downloaded again.", view.engine_error.unwrap_or_default()),
+            ),
+        };
+        heading(ui, p, start, end, 40.0);
         ui.set_max_width(620.0);
-        body(ui, p, text, 15.5, p.fg);
-        let room = text.contains("enough room");
-        let network = self.fetching.is_some() && !room;
+        body(ui, p, text.trim(), 15.5, p.fg);
+        let network = matches!(trouble, Trouble::Dropped | Trouble::Offline);
         if network {
             let hint = "On a work network, your browser often gets through when Draftr can't. The full download has speech inside.";
             body(ui, p, hint, 14.0, p.muted);
         }
         ui.add_space(14.0);
         ui.horizontal_wrapped(|ui| {
-            if self.fetching.is_some() {
-                let label = if room {
-                    "Check again"
-                } else if view.arrival.got > 0 {
-                    "Carry on"
+            let label = match trouble {
+                Trouble::Room => "Check again",
+                Trouble::Dropped => "Carry on",
+                Trouble::Offline | Trouble::Engine => "Try again",
+            };
+            if go_btn(ui, p, label).clicked() {
+                if trouble == Trouble::Engine {
+                    self.down_since = None;
+                    acts.push(Act::RestartEngine);
                 } else {
-                    "Try again"
-                };
-                if go_btn(ui, p, label).clicked() {
-                    self.fetch(acts);
-                }
-                if network && alt_btn(ui, p, "Get the full download").clicked() {
-                    acts.push(Act::GetFullDownload);
-                }
-                if room && self.english() && self.model != WHISPER_SMALL && alt_btn(ui, p, "Take the smallest one, 190 MB").clicked() {
-                    self.model = WHISPER_SMALL.to_owned();
                     self.fetch(acts);
                 }
             }
-            let later = if self.fetching.is_some() { alt_btn(ui, p, "Not now") } else { go_btn(ui, p, "Open Draftr") };
-            if later.clicked() {
-                if self.fetching.is_some() {
-                    self.go(Moment::End(false));
-                } else {
+            if network && alt_btn(ui, p, "Get the full download").clicked() {
+                acts.push(Act::GetFullDownload);
+            }
+            let smaller = trouble == Trouble::Room && self.english() && self.model != WHISPER_SMALL;
+            if smaller && alt_btn(ui, p, "Take the smallest one, 190 MB").clicked() {
+                self.model = WHISPER_SMALL.to_owned();
+                self.fetch(acts);
+            }
+            if alt_btn(ui, p, if trouble == Trouble::Engine { "Open Draftr" } else { "Not now" }).clicked() {
+                if trouble == Trouble::Engine {
                     acts.push(Act::Finish);
+                } else {
+                    self.go(Moment::End(false));
                 }
             }
         });
@@ -1188,6 +1244,60 @@ mod tests {
         assert_eq!(marked("one two", "One new two"), "");
         assert_eq!(marked("so it is", ""), "so it is");
         assert_eq!(marked("the the end", "The end"), "the");
+    }
+
+    fn view<'a>(check: &'a mut bool, installed: Option<&'a str>, arrival: Arrival) -> View<'a> {
+        View {
+            high_contrast: None,
+            animate: false,
+            auto_check: check,
+            ready: false,
+            engine_error: None,
+            installed,
+            arrival,
+            talk_key: "Right Ctrl",
+            recording: false,
+            working: false,
+            level: 0.0,
+            recording_error: "",
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn each_kind_of_trouble_gets_its_own_way_out() {
+        let mut check = false;
+        let mut screens = FirstLaunch::new(true, "en");
+        screens.join(COHERE_NANO_ID);
+        let failed = |error: &str, got| Arrival { error: error.into(), got, total: 100, ..Arrival::default() };
+        let mut kind = |arrival: Arrival| screens.trouble(&view(&mut check, None, arrival));
+        assert_eq!(kind(Arrival { active: true, ..failed("old", 0) }), None);
+        assert_eq!(kind(failed("There isn't enough room on drive C.", 0)), Some(Trouble::Room));
+        assert_eq!(kind(failed("The connection dropped.", 40)), Some(Trouble::Dropped));
+        assert_eq!(kind(failed("Draftr could not reach the download site.", 0)), Some(Trouble::Offline));
+        // An engine that is only starting is no trouble. One that stays down is, and needs no download.
+        let down = |screens: &FirstLaunch, check: &mut bool| {
+            let mut v = view(check, None, Arrival::default());
+            v.engine_error = Some("no runtime");
+            screens.trouble(&v)
+        };
+        screens.down_since = Some(Instant::now());
+        assert_eq!(down(&screens, &mut check), None);
+        screens.down_since = Instant::now().checked_sub(Duration::from_secs(3));
+        assert_eq!(down(&screens, &mut check), Some(Trouble::Engine));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn only_a_model_that_knows_the_language_saves_the_download() {
+        let mut check = false;
+        let mut suits = |language: &str, installed| {
+            FirstLaunch::new(true, language).suits(&view(&mut check, installed, Arrival::default()))
+        };
+        assert!(!suits("en", None));
+        assert!(suits("en", Some(COHERE_NANO_ID)) && !suits("tr", Some(COHERE_NANO_ID)));
+        assert!(suits("en", Some(WHISPER_SMALL)) && !suits("es", Some(WHISPER_SMALL)));
+        assert!(suits("auto", Some(WHISPER_TURBO)) && !suits("auto", Some(COHERE_NANO_ID)));
     }
 
     #[test]
