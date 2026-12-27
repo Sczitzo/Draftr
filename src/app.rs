@@ -3791,6 +3791,7 @@ impl DraftrApp {
                         ));
                     (ready, upgrade_avail)
                 };
+            self.dictate_ui.speech_missing = !self.preview() && models::no_speech_model(&self.settings);
             let model_storage = models::measure_local_model_storage(&self.settings, self.preview());
             if self
                 .cached_disk_models
@@ -8476,6 +8477,7 @@ impl DraftrApp {
                     self.refresh_mics();
                     self.mic_quiz.open_with_mic(self.settings.microphone.clone());
                 }
+                UiAction::SetUpSpeech => self.open_speech_setup(),
                 UiAction::RefreshMics => {
                     self.refresh_mics();
                     if !self.active_mic_missing() {
@@ -13809,6 +13811,9 @@ impl DraftrApp {
         self.first_launch_refusal.clear();
         self.first_launch_queue = None;
         self.core.capture_paused.store(false, Ordering::Relaxed);
+        // The first try already showed what went wrong with it.
+        self.core.shared.lock().unwrap().recording_error.clear();
+        self.snap.recording_error.clear();
         if newcomer {
             self.set_dictation_only(dictation_only);
         }
