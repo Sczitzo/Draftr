@@ -1,0 +1,46 @@
+name: Try the speech picks
+# Temporary, for pull request 12: opens the app on Windows and takes pictures of the new advice.
+on:
+  push:
+    branches: [try-speech-picks]
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --bin draftr
+      - name: New tests
+        shell: pwsh
+        run: cargo test --locked --bin draftr -- speech_picks look_settings speech_advice model_modals pareto_missing compact_parakeet
+      - name: Speech model, speech engine and a software graphics driver
+        shell: pwsh
+        run: |
+          $models = Get-Content src/models.rs -Raw
+          function Get-One($Name) { [regex]::Match($models, "pub const ${Name}: &str\s*=\s*`"([^`"]+)`"").Groups[1].Value }
+          New-Item -ItemType Directory -Force app/models | Out-Null
+          Copy-Item target/debug/draftr.exe app/Draftr.exe
+          curl.exe --fail -L -sS --retry 5 -o app/models/cohere-transcribe-2.0-nano-Q8_0.gguf "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf"
+          if ($LASTEXITCODE -ne 0) { throw 'No model' }
+          curl.exe --fail -L -sS --retry 5 -o runtime.tar.gz (Get-One 'TRANSCRIBE_CPP_WIN_X64_URL')
+          if ((Get-FileHash runtime.tar.gz).Hash -ne (Get-One 'TRANSCRIBE_CPP_WIN_X64_SHA256')) { throw 'Wrong engine file' }
+          $to = 'app/runtime/transcribe-0.6.0-cpu-vulkan'
+          New-Item -ItemType Directory -Force $to | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xzf runtime.tar.gz -C $to --strip-components=1
+          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa"
+          Copy-Item C:\msys64\ucrt64\bin\opengl32.dll app\
+          Get-ChildItem C:\msys64\ucrt64\bin\libgallium* | Copy-Item -Destination app\
+      - name: Open it and take pictures
+        shell: pwsh
+        run: ./tools/try_speech_picks.ps1 -App app -Out shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: shots
+          retention-days: 3
