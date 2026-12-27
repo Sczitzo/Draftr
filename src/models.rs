@@ -9,8 +9,8 @@ use crate::storage::{self, lock_unpoisoned, Settings, SpeechChoice, Style};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -897,11 +897,7 @@ impl InstallManager {
                     _ => mgr.run_speech_install(&id_owned),
                 };
                 if result.is_err() && mgr.discard.load(Ordering::Relaxed) {
-                    match kind_owned.as_str() {
-                        "speech" => download::discard_kept(&speech_models_dir()),
-                        "local_llm" => download::discard_kept(&local_llm::models_dir()),
-                        _ => {}
-                    }
+                    mgr.discard_unfinished(&kind_owned, &id_owned);
                 }
                 let mut st = lock_unpoisoned(&mgr.state);
                 st.active = false;
@@ -926,6 +922,15 @@ impl InstallManager {
             return json!({"ok": false, "message": st.error});
         }
         json!({"ok": true, "run_id": run_id, "message": format!("Downloading {label}…")})
+    }
+
+    /// Only the model that was canceled. Another one may have a saved part to come back to.
+    fn discard_unfinished(&self, kind: &str, id: &str) {
+        if let Some(entry) = find_speech_entry(id).filter(|_| kind == "speech") {
+            download::discard_kept(&speech_models_dir().join(entry.filename), entry.sha256);
+        } else if let Some(entry) = local_llm::find_catalog_entry(id).filter(|_| kind == "local_llm") {
+            download::discard_kept(&local_llm::models_dir().join(entry.filename), entry.sha256);
+        }
     }
 
     fn update_progress(&self, status: impl Into<String>, downloaded: u64, total: u64) {
@@ -3497,6 +3502,19 @@ mod tests {
         assert_eq!(validate_ollama_model_id("gemma3").unwrap(), "gemma3");
         for bad in ["", "   ", "../evil", "bad model", "qwen3.5:cloud", "my-model-cloud", "/leading", "trailing:", "bad?name"] {
             assert!(validate_ollama_model_id(bad).is_err(), "expected err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn quitting_keeps_an_unfinished_model_and_cancel_removes_it() {
+        let mgr = InstallManager::new();
+        mgr.stop_for_exit();
+        assert!(mgr.cancel.load(Ordering::Relaxed) && !mgr.discard.load(Ordering::Relaxed));
+        mgr.cancel();
+        assert!(mgr.discard.load(Ordering::Relaxed));
+        // Only the Cancel button may remove it. Quitting and updating use `stop_for_exit`.
+        for (name, source, cancels) in [("app.rs", include_str!("app.rs"), 1), ("runtime.rs", include_str!("runtime.rs"), 0)] {
+            assert_eq!(source.matches("installer.cancel()").count(), cancels, "{name}");
         }
     }
 
