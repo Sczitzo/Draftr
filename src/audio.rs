@@ -116,6 +116,15 @@ struct LiveTapState {
 pub struct LiveTap(Arc<Mutex<Option<LiveTapState>>>);
 
 impl LiveTap {
+    /// A tap whose 16 kHz audio the test appends itself.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, Arc<Mutex<Vec<f32>>>) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let tap = Self::default();
+        tap.set(Some(LiveTapState { buf: buf.clone(), rate: 16_000, quiet_mode: false }));
+        (tap, buf)
+    }
+
     /// How many 16 kHz samples have been captured so far (0 when not recording).
     pub fn len_16k(&self) -> usize {
         let g = self.0.lock().unwrap();

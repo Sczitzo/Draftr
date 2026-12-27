@@ -330,6 +330,10 @@ struct LiveCache {
     tail_end: usize,
     tail_text: String,
     failed: bool,
+    /// A committed part of the recording had speech the model could not read.
+    missed_speech: bool,
+    /// The same, for the audio that `tail_text` covers.
+    tail_missed: bool,
     sealed: bool,
     abandoned: bool,
     preclean_active: bool,
@@ -361,6 +365,8 @@ impl Default for LiveCache {
             tail_end: 0,
             tail_text: String::new(),
             failed: false,
+            missed_speech: false,
+            tail_missed: false,
             sealed: false,
             abandoned: false,
             preclean_active: false,
@@ -656,6 +662,7 @@ struct QueuedDelivery {
     destination: Destination,
     capture: CapturedDictation,
     editor: EditorDelivery,
+    missed_speech: bool,
 }
 
 pub struct Core {
@@ -1731,7 +1738,10 @@ impl Core {
                     |chunk| {
                         let mut eng_guard = core.engine.lock().unwrap();
                         match eng_guard.as_mut() {
-                            Some(eng) => eng.transcribe_cancelable(chunk, &vocab, Some(&cancel)),
+                            Some(eng) => {
+                                eng.start_speech_check(audio::NORMAL_SILENCE_RMS);
+                                eng.transcribe_cancelable(chunk, &vocab, Some(&cancel))
+                            }
                             None => Err("Speech engine isn't loaded.".into()),
                         }
                     },
@@ -2420,6 +2430,11 @@ const PAUSE_COMMIT_MIN: usize = 4 * speech::SAMPLE_RATE;
 const PAUSE_LOOKAHEAD: usize = 5600; // 350 ms lookahead margin from live edge
 const PAUSE_MIN_CHUNK: usize = 2 * speech::SAMPLE_RATE;
 const SMART_PAUSE: usize = 6 * PREVIEW_WIN;
+// Cut long pieces between 11 and 14 s, and only once 18 s are waiting, so the
+// words left for the end always have at least 4 s of context.
+const LONG_PIECE_MIN: usize = 11 * speech::SAMPLE_RATE;
+const LONG_PIECE_MAX: usize = 14 * speech::SAMPLE_RATE;
+const LONG_PIECE_TRIGGER: usize = 18 * speech::SAMPLE_RATE;
 const TRAILING_SILENCE_WIN: usize = 5; // 500 ms quiet at live edge -> commit tail
 #[cfg_attr(not(test), allow(dead_code))]
 const MAX_LIVE_CHUNK: usize = 18 * speech::SAMPLE_RATE;
@@ -2455,6 +2470,32 @@ fn confirm_preview_period(text: &mut String, check: &str) -> bool {
 fn preview_piece_text(text: &str, smart_dll: bool) -> Option<String> {
     let text = text.trim();
     (!smart_dll || !text.is_empty()).then(|| text.to_owned())
+}
+
+/// Live cut for models that need more context than the words between two pauses.
+fn find_long_cut(chunk: &[f32], silence_rms: f32, max_chunk: usize, search_min: usize) -> Option<usize> {
+    if chunk.len() < LONG_PIECE_TRIGGER {
+        return None;
+    }
+    let frame = PREVIEW_WIN / 10;
+    let (mut best, mut run) = (0..0, search_min..search_min);
+    for at in (search_min..max_chunk).step_by(frame) {
+        if speech::rms(&chunk[at..at + frame]) < silence_rms {
+            run.end = at + frame;
+            if run.len() > best.len() {
+                best = run.clone();
+            }
+        } else {
+            run = at + frame..at + frame;
+        }
+    }
+    if best.len() >= PREVIEW_WIN {
+        return Some(best.start + best.len() / 2);
+    }
+    // Nonstop speech: cut in the middle of the quietest 100 ms.
+    (search_min..=max_chunk - PREVIEW_WIN).step_by(frame)
+        .min_by(|a, b| speech::rms(&chunk[*a..*a + PREVIEW_WIN]).total_cmp(&speech::rms(&chunk[*b..*b + PREVIEW_WIN])))
+        .map(|at| at + PREVIEW_WIN / 2)
 }
 
 fn find_live_cut(
@@ -2921,7 +2962,11 @@ fn live_preview(
                 let tail = tap.range_16k(n - window, n);
                 due |= pause.commit_due(n - committed_upto, &tail, silence_rms);
             }
-            prepare = (SmartPause::eligible(n) || pending) && pause.prepare(due, quiet);
+            // Long pieces leave more audio to recognize, so wait for a real pause first.
+            let settled = quiet && (pending || n >= SMART_PAUSE && (
+                !matches!(core.engine.try_lock().as_deref(), Ok(Some(e)) if e.prefers_long_pieces())
+                || !tail_has_speech(&tap.range_16k(n - SMART_PAUSE, n), silence_rms, true)));
+            prepare = (SmartPause::eligible(n) || pending) && pause.prepare(due, settled);
         }
         if !due && !prepare {
             continue;
@@ -2948,11 +2993,12 @@ fn live_preview(
             if snapshot.prepared_for(&audio, silence_rms).is_some() {
                 continue;
             }
-            if !snapshot.failed && quiet_finish(&audio, n, silence_rms)
+            if !snapshot.failed && !snapshot.missed_speech && quiet_finish(&audio, n, silence_rms)
                 && speech::peak_window_rms(&audio) >= silence_rms
             {
                 let mut last_decode = None;
-                if let Ok(transcript) = resolve_incremental_transcript(
+                eng.start_speech_check(silence_rms);
+                if let Ok(mut transcript) = resolve_incremental_transcript(
                     &audio, &snapshot, gen, &vocab, &snapshot.speech_language, silence_rms,
                     true, |chunk| {
                         let text = eng.transcribe_smart(&smart_audio(chunk), &vocab, pending)?;
@@ -2962,6 +3008,7 @@ fn live_preview(
                         Ok(text)
                     },
                 ) {
+                    transcript.missed_speech |= eng.take_missed_speech();
                     if !transcript.raw.is_empty() {
                         let mut cache = core.live_cache.0.lock().unwrap();
                         if cache.gen == gen && !cache.abandoned && !cache.sealed {
@@ -2981,30 +3028,50 @@ fn live_preview(
             continue;
         }
         let speculative_tail = eng.supports_speculative_tail();
+        let long_pieces = eng.prefers_long_pieces();
+        let is_dll = matches!(eng, Speech::Dll(_));
         let (max_chunk, search_min) = eng.live_chunk_bounds();
         let t0 = Instant::now();
         let mut failed = false;
+        eng.start_speech_check(silence_rms);
         let uncommitted = tap.range_16k(committed_upto, n);
         let actual_end = committed_upto + uncommitted.len();
         let mut local_off = 0usize;
         while alive(&core) {
-            let Some(rel_cut) = find_live_cut(
-                &uncommitted[local_off..],
-                silence_rms,
-                max_chunk,
-                search_min,
-                smart_dll,
-            ) else {
-                break;
+            let waiting = &uncommitted[local_off..];
+            let cut = if long_pieces {
+                find_long_cut(waiting, silence_rms, LONG_PIECE_MAX, LONG_PIECE_MIN)
+            } else {
+                find_live_cut(waiting, silence_rms, max_chunk, search_min, smart_dll)
             };
+            let Some(rel_cut) = cut else { break };
             let piece = &uncommitted[local_off..local_off + rel_cut];
             let mut piece_text = String::new();
+            let mut piece_missed = false;
             if tail_has_speech(piece, silence_rms, smart) {
                 let input = if smart_dll { smart_audio(piece) } else { Cow::Borrowed(piece) };
                 match eng.transcribe(&input, &vocab) {
-                    Ok(t) => match preview_piece_text(&t, smart_dll) {
+                    Ok(t) => match preview_piece_text(&t, is_dll) {
                         Some(text) => piece_text = text,
-                        None => failed = true,
+                        None => {
+                            let voiced = speech::voiced_samples(piece, silence_rms);
+                            let earlier = core.live_cache.0.lock().unwrap().committed.clone();
+                            if long_pieces {
+                                // Listen again with the piece before it. Then move on, so noise
+                                // cannot force a long recording to be recognized again.
+                                let end = committed_upto + rel_cut;
+                                let audio = tap.range_16k(0, end);
+                                match blank_long_piece(&audio, end, voiced, &earlier,
+                                    &mut |clip| eng.transcribe(&smart_audio(clip), &vocab)) {
+                                    Some(found) => (piece_text, piece_missed) = found,
+                                    None => break,
+                                }
+                            } else if smart_dll {
+                                failed = true;
+                            } else {
+                                piece_missed = voiced >= speech::MISSED_VOICED;
+                            }
+                        }
                     },
                     Err(_) => failed = true,
                 }
@@ -3012,6 +3079,7 @@ fn live_preview(
             if failed {
                 break;
             }
+            piece_missed |= eng.take_missed_speech();
             let mut inferred_period = false;
             if smart_dll && (SMART_PAUSE..=8 * SR).contains(&rel_cut)
                 && !tail_has_speech(&piece[rel_cut - SMART_PAUSE..], silence_rms, true)
@@ -3031,6 +3099,7 @@ fn live_preview(
             let (lock, cvar) = &core.live_cache;
             let mut cache = lock.lock().unwrap();
             if cache.gen == gen {
+                cache.missed_speech |= piece_missed;
                 cache.committed_upto = committed_upto;
                 if !piece_text.is_empty() {
                     committed_raws.push(piece_text.clone());
@@ -3046,6 +3115,7 @@ fn live_preview(
                 }
                 cache.tail_end = committed_upto;
                 cache.tail_text.clear();
+                cache.tail_missed = false;
                 cvar.notify_all();
             }
         }
@@ -3069,6 +3139,7 @@ fn live_preview(
                 } else {
                     cache.tail_end = actual_end;
                     cache.tail_text = tail_text.clone();
+                    cache.tail_missed = eng.take_missed_speech();
                 }
             }
         } else if failed {
@@ -3084,7 +3155,12 @@ fn live_preview(
         next_at = Instant::now() + Duration::from_secs_f32(BASE_S.max(1.5 * took));
         let text = join_non_empty(&committed_raws, &tail_text);
         let show_indicator = core.settings.lock().unwrap().live_preview;
+        // Finish recognizes the whole recording now. Decoding this piece again would only delay it.
+        let stop = failed && long_pieces;
         if !show_indicator && editor.is_none() {
+            if stop {
+                return;
+            }
             continue;
         }
         let mut sh = core.shared.lock().unwrap();
@@ -3106,6 +3182,9 @@ fn live_preview(
         if let Some((editor, text)) = editor_update {
             editor.preview(&text);
             last_editor_text = text;
+        }
+        if stop {
+            return;
         }
     }
 }
@@ -3962,7 +4041,10 @@ fn transcribe_meeting_tracks(
         |chunk| {
             let mut eng_guard = core.engine.lock().unwrap();
             let raw = match eng_guard.as_mut() {
-                Some(eng) => eng.transcribe_cancelable(chunk, &effective_vocab, cancel),
+                Some(eng) => {
+                    eng.start_speech_check(audio::NORMAL_SILENCE_RMS);
+                    eng.transcribe_cancelable(chunk, &effective_vocab, cancel)
+                }
                 None => Err("speech engine isn't loaded".into()),
             }?;
             Ok(apply_meeting_dictionary_postpass(
@@ -9321,6 +9403,8 @@ struct IncrementalTranscript {
     committed_count: usize,
     preclean_eligible: bool,
     repaired_question_pause: bool,
+    /// Speech was heard here, but the model returned no words for it.
+    missed_speech: bool,
 }
 
 // The live splitter can commit before the pause is over. Find the actual
@@ -9408,7 +9492,66 @@ fn finish_cached_transcript(
         committed_count: if repaired || restored { 0 } else { pieces.len() },
         preclean_eligible: !repaired && !restored,
         repaired_question_pause: repaired,
+        missed_speech: false,
     }
+}
+
+/// Longest audio decoded again to recover one blank piece: two full pieces and a pause.
+const RECOVER_MAX: usize = 30 * speech::SAMPLE_RATE;
+/// Up to this length, a recording with a known gap is recognized again as a whole at Finish.
+const GAP_RETRY_MAX: usize = 60 * speech::SAMPLE_RATE;
+
+/// Text for a long live piece that the model left blank, and whether speech is still missing.
+/// `audio` runs from the start of the recording to `end`. None means the recording stopped
+/// meanwhile and its audio is gone, so Finish has to recognize this piece.
+fn blank_long_piece(
+    audio: &[f32], end: usize, voiced: usize, committed: &[CommittedPiece],
+    transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
+) -> Option<(String, bool)> {
+    if voiced < speech::RETRY_VOICED {
+        return Some((String::new(), false));
+    }
+    // Resampling can round the length by a few samples.
+    if audio.len() + PREVIEW_WIN < end {
+        return None;
+    }
+    Some(match recover_blank_ending(audio, committed, transcribe) {
+        Some(text) => (text, false),
+        None => (String::new(), voiced >= speech::MISSED_VOICED),
+    })
+}
+
+// The model returned nothing for the last words. Listen again together with the
+// piece before them, and keep only what follows the words already recognized.
+// `samples` ends where the blank audio ends.
+fn recover_blank_ending(
+    samples: &[f32], committed: &[CommittedPiece], transcribe: &mut impl FnMut(&[f32]) -> Result<String, String>,
+) -> Option<String> {
+    let (last, earlier) = committed.split_last()?;
+    let start = earlier.last().map_or(0, |piece| piece.sample_end);
+    let span = samples.get(start..)?;
+    // Noise long after the last words must not decode everything in between again.
+    if span.len() > RECOVER_MAX {
+        return None;
+    }
+    let plain = |word: &str| word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let kept: Vec<_> = last.raw.split_whitespace().map(plain).collect();
+    let known = &kept[kept.len().saturating_sub(3)..];
+    if known.is_empty() || kept.windows(known.len()).filter(|w| *w == known).count() > 1 {
+        return None;
+    }
+    let context = transcribe(span).ok()?;
+    let words: Vec<_> = context.split_whitespace().collect();
+    let heard: Vec<_> = words.iter().map(|word| plain(word)).collect();
+    // Repeated words leave the join in doubt, and a wrong guess would drop words unnoticed.
+    let mut joins = heard.windows(known.len()).enumerate().filter(|(_, w)| *w == known);
+    let (Some((at, _)), None) = (joins.next(), joins.next()) else { return None };
+    let after = at + known.len();
+    let rest = words[after..].join(" ");
+    // "You can scratch that" is not a command, but "You can. scratch that." would be.
+    let command = crate::formatting::starts_spoken_deletion(std::slice::from_ref(&rest))
+        && !words[after - 1].ends_with(['.', '?', '!']);
+    (!rest.is_empty() && !command).then_some(rest)
 }
 
 // A short ending heard alone can lose a word or become a deletion command.
@@ -9517,7 +9660,9 @@ fn resolve_incremental_transcript(
     can_reuse_engine: bool,
     mut transcribe: impl FnMut(&[f32]) -> Result<String, String>,
 ) -> Result<IncrementalTranscript, String> {
-    let can_reuse = can_reuse_engine && cache.matches_audio(gen, vocab, speech_language, samples.len());
+    // Hearing a short recording again as a whole is the best chance to fill a gap.
+    let retry_gap = cache.missed_speech && samples.len() <= GAP_RETRY_MAX;
+    let can_reuse = !retry_gap && can_reuse_engine && cache.matches_audio(gen, vocab, speech_language, samples.len());
 
     if can_reuse && cache.smart {
         if let Some(ready) = cache.prepared_for(samples, silence_rms) {
@@ -9565,7 +9710,7 @@ fn resolve_incremental_transcript(
             && tail_has_speech(&samples[cache.committed_upto..cache.tail_end], silence_rms, true))
         && !tail_has_speech(&samples[cache.tail_end..], silence_rms, cache.smart);
     if reuse_tail || (can_reuse && cache.committed_upto > 0) {
-        let (tail_raw, end) = if reuse_tail {
+        let (mut tail_raw, mut end) = if reuse_tail {
             (cache.tail_text.trim().to_owned(), cache.tail_end)
         } else {
             let tail = &samples[cache.committed_upto..];
@@ -9580,13 +9725,26 @@ fn resolve_incremental_transcript(
             if let Some(raw) = short_pause_context(samples, cache, &tail_raw, silence_rms, &mut transcribe) {
                 return Ok(IncrementalTranscript {
                     tail_raw: raw.clone(), raw, committed_count: 0, preclean_eligible: false,
-                    repaired_question_pause: false,
+                    repaired_question_pause: false, missed_speech: false,
                 });
             }
         }
-        return Ok(finish_cached_transcript(
+        let mut missed_speech = cache.missed_speech || reuse_tail && cache.tail_missed;
+        if tail_raw.is_empty() {
+            let voiced = speech::voiced_samples(&samples[cache.committed_upto..], silence_rms);
+            if voiced >= speech::RETRY_VOICED {
+                if let Some(text) = recover_blank_ending(samples, &cache.committed, &mut transcribe) {
+                    (tail_raw, end) = (text, samples.len());
+                } else {
+                    missed_speech |= voiced >= speech::MISSED_VOICED;
+                }
+            }
+        }
+        let mut result = finish_cached_transcript(
             samples, &cache.committed, &cache.inferred_periods, tail_raw, end, speech_language, &mut transcribe,
-        ));
+        );
+        result.missed_speech = missed_speech;
+        return Ok(result);
     }
 
     let raw = transcribe(samples)?.trim().to_string();
@@ -9595,7 +9753,7 @@ fn resolve_incremental_transcript(
         tail_raw: raw,
         committed_count: 0,
         preclean_eligible: false,
-        repaired_question_pause: false,
+        repaired_question_pause: false, missed_speech: false,
     })
 }
 
@@ -9948,7 +10106,10 @@ fn process_command(
     let voice_command = {
         let mut g = core.engine.lock().unwrap();
         match g.as_mut() {
-            Some(e) => e.transcribe(&samples, &effective_vocab),
+            Some(e) => {
+                e.start_speech_check(silence_rms);
+                e.transcribe(&samples, &effective_vocab)
+            }
             None => Err("the speech engine isn't loaded".into()),
         }
     };
@@ -10244,7 +10405,10 @@ fn process_assistant_streaming(
     let question = {
         let mut g = core.engine.lock().unwrap();
         match g.as_mut() {
-            Some(e) => e.transcribe_cancelable(&samples, &effective_vocab, Some(cancel.as_ref())),
+            Some(e) => {
+                e.start_speech_check(audio::NORMAL_SILENCE_RMS);
+                e.transcribe_cancelable(&samples, &effective_vocab, Some(cancel.as_ref()))
+            }
             None => Err("the speech engine isn't loaded".into()),
         }
     };
@@ -10549,7 +10713,8 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
         resolve_delivery_target(job.target, crate::winput::capture_target())
     };
     let tx = core.tx.clone();
-    apply_pipeline_outcome(
+    let missed_speech = job.missed_speech;
+    let delivered = apply_pipeline_outcome(
         core,
         job.raw,
         job.outcome,
@@ -10629,6 +10794,25 @@ fn deliver_queued_dictation(core: &Core, mut job: QueuedDelivery) {
         },
         copy,
     );
+    if missed_speech && delivered.is_some() {
+        warn_missed_speech(core);
+    }
+}
+
+const MISSING_WORDS: &str = "Check for missing words";
+
+/// Never let a gap in the text pass without a word. Keeps any delivery message already shown.
+fn warn_missed_speech(core: &Core) {
+    let mut sh = core.shared.lock().unwrap();
+    sh.status.push_str(" Part of your speech wasn't recognised, so check the text for missing words.");
+    // "Copied" and recovery messages tell the user what to do next, so they stay.
+    if sh.outcome.as_ref().is_none_or(|(text, _)| {
+        matches!(text.as_str(), PASTE_CONFIRMED | TEXT_SENT | "Review in Draftr" | "Added to Voice test")
+    }) {
+        sh.outcome = Some((MISSING_WORDS.into(), Instant::now() + Duration::from_secs(6)));
+    }
+    drop(sh);
+    core.repaint();
 }
 
 pub(crate) fn should_persist_autolearn_candidates(
@@ -10840,6 +11024,9 @@ fn process_dictation_into_delivery(
             cache.clone()
         };
         let can_reuse_engine = g.as_ref().is_some_and(Speech::supports_live_preview);
+        if let Some(e) = g.as_mut() {
+            e.start_speech_check(silence_rms);
+        }
         let mut result = resolve_incremental_transcript(
             &samples,
             &cache_snapshot,
@@ -10856,6 +11043,9 @@ fn process_dictation_into_delivery(
                 None => Err("the speech engine isn't loaded".into()),
             },
         );
+        if let (Ok(t), Some(e)) = (&mut result, g.as_mut()) {
+            t.missed_speech |= e.take_missed_speech();
+        }
         if can_reuse_engine && cache_snapshot.smart && s.speech_language == "en"
             && cache_snapshot.matches_audio(gen, &effective_vocab, &s.speech_language, samples.len())
         {
@@ -10891,6 +11081,7 @@ fn process_dictation_into_delivery(
         }
     };
     let raw = transcript.raw;
+    let missed_speech = transcript.missed_speech;
     if raw.is_empty() {
         core.set_status("No words were recognised.");
         core.set_outcome("No speech heard", 3.0);
@@ -10912,6 +11103,7 @@ fn process_dictation_into_delivery(
         destination: s.effective_destination(),
         capture,
         editor,
+        missed_speech,
     });
     if capture.smart_plain {
         let outcome = smart_plain_outcome(&raw);
@@ -12545,6 +12737,205 @@ mod offline_flow {
     }
 
     #[test]
+    fn long_piece_models_wait_for_context_and_keep_a_usable_ending() {
+        let sr = speech::SAMPLE_RATE;
+        // One word a second, like counting aloud: a pause after every word.
+        let mut audio = vec![0.; 60 * sr];
+        for second in 0..60 {
+            audio[second * sr..second * sr + sr * 2 / 5].fill(0.05);
+        }
+        audio[12 * sr..13 * sr].fill(0.);
+        let cut = |data: &[f32]| find_long_cut(data, 0.004, LONG_PIECE_MAX, LONG_PIECE_MIN);
+        for n in (sr..LONG_PIECE_TRIGGER).step_by(4000) {
+            assert_eq!(cut(&audio[..n]), None, "{n}");
+        }
+        let first = cut(&audio[..LONG_PIECE_TRIGGER]).unwrap();
+        // The longest pause wins, at its middle, whenever the check runs.
+        assert!((12 * sr..13 * sr).contains(&first), "{first}");
+        assert_eq!(cut(&audio), Some(first));
+        assert!(LONG_PIECE_TRIGGER - LONG_PIECE_MAX >= 4 * sr);
+        // Nonstop speech still gets a bounded cut at its quietest moment.
+        let mut nonstop = vec![0.05; 30 * sr];
+        nonstop[13 * sr..13 * sr + 1600].fill(0.01);
+        let forced = cut(&nonstop).unwrap();
+        assert!((13 * sr..=13 * sr + 1600).contains(&forced), "{forced}");
+    }
+
+    #[test]
+    fn missing_words_warning_replaces_success_but_not_recovery_messages() {
+        let (core, _) = Core::new(Settings { sounds: false, ..Settings::default() }, true);
+        let shown = |before: &str| {
+            core.set_outcome(before, 1.5);
+            warn_missed_speech(&core);
+            let sh = core.shared.lock().unwrap();
+            assert!(sh.status.contains("missing words"));
+            sh.outcome.as_ref().unwrap().0.clone()
+        };
+        for success in [PASTE_CONFIRMED, TEXT_SENT, "Review in Draftr"] {
+            assert_eq!(shown(success), MISSING_WORDS);
+        }
+        for action in ["Copied · Press Ctrl+V", "Check the original app first"] {
+            assert_eq!(shown(action), action);
+        }
+    }
+
+    /// Plays a recording into the real live path at normal speed, then finishes it.
+    #[test]
+    #[ignore = "requires a local runtime/model and 16 kHz mono i16 audio via DRAFTR_TEST_PCM; runs in real time"]
+    fn real_recording_through_live_dictation() {
+        let sr = speech::SAMPLE_RATE;
+        let var = |name: &str| std::env::var(name).unwrap();
+        let samples: Vec<f32> = std::fs::read(var("DRAFTR_TEST_PCM")).unwrap().chunks_exact(2)
+            .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect();
+        let (core, _) = Core::new(Settings { sounds: false, live_preview: true, ..Settings::default() }, true);
+        let model = speech::DllEngine::load(
+            std::path::Path::new(&var("DRAFTR_TEST_RUNTIME")), std::path::Path::new(&var("DRAFTR_TEST_MODEL")), 8,
+        ).unwrap();
+        let model = Speech::Dll(model);
+        let long = model.prefers_long_pieces();
+        *core.engine.lock().unwrap() = Some(model);
+        let mut capture = lock_dictation_start_state(&core, DictationCleanupMode::Smart, None, true);
+        core.set_phase(Phase::Recording);
+        let generation = core.smart_generation().unwrap();
+        let (tap, buffer) = audio::LiveTap::for_test();
+        let live = std::thread::spawn({
+            let core = Arc::clone(&core);
+            move || live_preview(core, tap, generation, false, None)
+        });
+        let start = Instant::now();
+        for (i, part) in samples.chunks(sr / 50).enumerate() {
+            std::thread::sleep((start + Duration::from_millis(20 * i as u64)).saturating_duration_since(Instant::now()));
+            buffer.lock().unwrap().extend_from_slice(part);
+        }
+        capture.smart_plain = true;
+        {
+            let mut state = core.shared.lock().unwrap();
+            assert!(select_finish(&mut state, &Cmd::FinishSmart { generation, plain: true }));
+            state.phase = Phase::Working;
+        }
+        let ends: Vec<_> = core.live_cache.0.lock().unwrap().committed.iter().map(|p| p.sample_end).collect();
+        let stop = Instant::now();
+        let job = process_dictation_into_delivery(
+            &core, generation, audio::Recording { samples: samples.clone(), quiet_mode: false },
+            stop - start, None, None, capture, EditorDelivery::default(),
+        ).expect("one delivery");
+        println!("finish took {:.2} s, pieces end at {:?} s", stop.elapsed().as_secs_f32(),
+            ends.iter().map(|&e| e as f32 / sr as f32).collect::<Vec<_>>());
+        println!("missed speech: {}\ntext: {}", job.missed_speech, job.raw);
+        live.join().unwrap();
+        if long {
+            assert_eq!(ends.is_empty(), samples.len() < LONG_PIECE_TRIGGER);
+            assert!(ends.iter().scan(0, |last, &end| Some(end - std::mem::replace(last, end)))
+                .all(|len| len >= LONG_PIECE_MIN), "{ends:?}");
+        }
+        let heard = job.raw.to_lowercase();
+        let mut from = 0;
+        for word in std::env::var("DRAFTR_TEST_WORDS").unwrap_or_default().split(',').filter(|w| !w.is_empty()) {
+            from += heard[from..].find(word).unwrap_or_else(|| panic!("missing or out of order: {word}")) + word.len();
+        }
+    }
+
+    #[test]
+    fn blank_ending_is_recovered_with_the_audio_before_it() {
+        let sr = speech::SAMPLE_RATE;
+        let mut samples = vec![0.05; 10 * sr];
+        samples[5 * sr..6 * sr].fill(0.);
+        for smart in [false, true] {
+            let cache = LiveCache {
+                gen: 8, smart, committed_upto: 6 * sr, tail_end: 6 * sr,
+                committed: vec![CommittedPiece {
+                    raw: "Eighteen. Nineteen.".into(), cleaned: PieceClean::Skipped, sample_end: 6 * sr,
+                }],
+                ..LiveCache::default()
+            };
+            let resolve = |context: &str| resolve_incremental_transcript(
+                &samples, &cache, 8, "", "en", 0.004, true,
+                |clip| Ok(if clip.len() == samples.len() { context.into() } else { String::new() }),
+            ).unwrap();
+            let found = resolve("Eighteen, nineteen, twenty, twenty-one.");
+            assert_eq!(found.raw, "Eighteen. Nineteen. twenty, twenty-one.");
+            assert!(!found.missed_speech);
+            // Never replace recognized words or invent a match; report the gap instead.
+            for unrelated in ["", "Eighteen, nineteen.", "Something else entirely."] {
+                let kept = resolve(unrelated);
+                assert_eq!(kept.raw, "Eighteen. Nineteen.", "{unrelated}");
+                assert!(kept.missed_speech, "{unrelated}");
+            }
+        }
+        // Repeated words make the join ambiguous, and a recovered ending must not
+        // turn into a delete command because of the pause before it.
+        let cache = |raw: &str| LiveCache {
+            gen: 8, committed_upto: 6 * sr, tail_end: 6 * sr,
+            committed: vec![CommittedPiece { raw: raw.into(), cleaned: PieceClean::Skipped, sample_end: 6 * sr }],
+            ..LiveCache::default()
+        };
+        for (raw, context) in [("Okay.", "Okay, that is okay with me."), ("You can.", "You can scratch that.")] {
+            let result = resolve_incremental_transcript(&samples, &cache(raw), 8, "", "en", 0.004, true,
+                |clip| Ok(if clip.len() == samples.len() { context.into() } else { String::new() })).unwrap();
+            assert_eq!((result.raw.as_str(), result.missed_speech), (raw, true));
+        }
+        // The last known words must be unique in the text already kept, too.
+        let twice = cache("Call me at one two three, then again at one two three.");
+        let result = resolve_incremental_transcript(&samples, &twice, 8, "", "en", 0.004, true, |clip| Ok(
+            if clip.len() == samples.len() { "Call me at one two three, then again at one two tree now.".into() }
+            else { String::new() })).unwrap();
+        assert_eq!((result.raw.as_str(), result.missed_speech), (twice.committed[0].raw.as_str(), true));
+        // Noise long after the last words must not decode all the audio in between.
+        let mut late = vec![0.; 90 * sr];
+        late[..5 * sr].fill(0.05);
+        late[88 * sr..].fill(0.05);
+        let mut longest = 0;
+        let noisy = LiveCache { committed_upto: 80 * sr, tail_end: 80 * sr, ..cache("Done.") };
+        let result = resolve_incremental_transcript(&late, &noisy, 8, "", "en", 0.004, true,
+            |clip| { longest = longest.max(clip.len()); Ok(String::new()) }).unwrap();
+        assert_eq!((result.raw.as_str(), result.missed_speech), ("Done.", true));
+        assert!(longest <= 30 * sr, "{} s decoded at once", longest / sr);
+        // A short recording with a known gap is recognized again as a whole.
+        let gap = LiveCache { missed_speech: true, ..cache("Second half.") };
+        let result = resolve_incremental_transcript(&samples, &gap, 8, "", "en", 0.004, true,
+            |clip| Ok(if clip.len() == samples.len() { "First half. Second half.".into() } else { String::new() })).unwrap();
+        assert_eq!((result.raw.as_str(), result.missed_speech), ("First half. Second half.", false));
+        // A key click after the last word is neither retried nor reported.
+        let mut click = vec![0.05; 8 * sr];
+        click[5 * sr..].fill(0.);
+        click[7 * sr..7 * sr + 1600].fill(0.05);
+        let cache = LiveCache {
+            gen: 8, committed_upto: 6 * sr, tail_end: 6 * sr,
+            committed: vec![CommittedPiece { raw: "Done.".into(), cleaned: PieceClean::Skipped, sample_end: 6 * sr }],
+            ..LiveCache::default()
+        };
+        let mut calls = 0;
+        let result = resolve_incremental_transcript(&click, &cache, 8, "", "en", 0.004, true,
+            |_| { calls += 1; Ok(String::new()) }).unwrap();
+        assert_eq!((result.raw.as_str(), result.missed_speech, calls), ("Done.", false, 1));
+    }
+
+    #[test]
+    fn blank_long_pieces_move_on_unless_their_audio_is_gone() {
+        let sr = speech::SAMPLE_RATE;
+        let audio = vec![0.05; 26 * sr];
+        let words = [CommittedPiece { raw: "Seven eight.".into(), cleaned: PieceClean::Pending, sample_end: 13 * sr }];
+        let mut calls = 0;
+        let mut run = |audio: &[f32], voiced, committed: &[CommittedPiece]| blank_long_piece(audio, 26 * sr, voiced, committed,
+            &mut |_| { calls += 1; Ok("Seven, eight, nine.".into()) });
+        assert_eq!(run(&audio, 2 * sr, &words), Some(("nine.".into(), false)));
+        // Nothing before it to listen to: report the gap and keep going.
+        assert_eq!(run(&audio, 2 * sr, &[]), Some((String::new(), true)));
+        // A click is not speech.
+        assert_eq!(run(&audio, sr / 10, &words), Some((String::new(), false)));
+        // The recording stopped during recognition, so Finish must handle this piece.
+        assert_eq!(run(&[], sr / 2, &words), None);
+        assert_eq!(calls, 1);
+        // A gap in a reused ending is reported.
+        let cache = LiveCache {
+            gen: 8, committed_upto: 13 * sr, tail_end: 26 * sr, tail_text: "Nine.".into(), tail_missed: true,
+            committed: words.to_vec(), ..LiveCache::default()
+        };
+        let result = resolve_incremental_transcript(&audio, &cache, 8, "", "en", 0.004, true, |_| Ok(String::new())).unwrap();
+        assert_eq!((result.raw.as_str(), result.missed_speech), ("Seven eight. Nine.", true));
+    }
+
+    #[test]
     fn smart_preview_retries_speech_when_the_decoder_returns_blank() {
         assert_eq!(preview_piece_text("  ", true), None);
         assert_eq!(preview_piece_text(" yes ", true).as_deref(), Some("yes"));
@@ -12644,7 +13035,7 @@ mod offline_flow {
                 committed: 0,
                 transcript: IncrementalTranscript {
                     raw: "Don't send it.".into(), tail_raw: "Don't send it.".into(),
-                    committed_count: 0, preclean_eligible: false, repaired_question_pause: false,
+                    committed_count: 0, preclean_eligible: false, repaired_question_pause: false, missed_speech: false,
                 },
             }),
             ..LiveCache::default()
@@ -12771,7 +13162,7 @@ mod offline_flow {
                 end: 39_680, committed: 0,
                 transcript: IncrementalTranscript {
                     raw: raw.into(), tail_raw: raw.into(), committed_count: 0,
-                    preclean_eligible: true, repaired_question_pause: false,
+                    preclean_eligible: true, repaired_question_pause: false, missed_speech: false,
                 },
             }),
             ..LiveCache::default()
@@ -12847,7 +13238,7 @@ mod offline_flow {
                     end: 39_680, committed: 0,
                     transcript: IncrementalTranscript {
                         raw: text.into(), tail_raw: text.into(), committed_count: 0,
-                        preclean_eligible: true, repaired_question_pause: false,
+                        preclean_eligible: true, repaired_question_pause: false, missed_speech: false,
                     },
                 }),
                 ..LiveCache::default()
@@ -12885,7 +13276,7 @@ mod offline_flow {
                     end: 39_680, committed: 0,
                     transcript: IncrementalTranscript {
                         raw: text.into(), tail_raw: text.into(), committed_count: 0,
-                        preclean_eligible: true, repaired_question_pause: false,
+                        preclean_eligible: true, repaired_question_pause: false, missed_speech: false,
                     },
                 }),
                 ..LiveCache::default()

@@ -7643,6 +7643,38 @@ static SPOKEN_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+// A day or a scheduled event directly before "at", so "at three thirty" can only be a time.
+static SCHEDULED_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&concat!(
+        r"(?i)\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|today|tomorrow|tonight|morning|afternoon|evening",
+        r"|meet(?:\s+(?:me|us))?|(?:meeting|appointment|train|flight|class|event)",
+        r"(?:\s+(?:is|starts|begins|leaves|arrives|is\s+scheduled))?)\s+at\s+",
+        r"(?P<time>(?P<hour>1[0-2]|0?[1-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)",
+        r"\s+(?P<min>(?:oh|o)[\s-]+(?:one|two|three|four|five|six|seven|eight|nine|[1-9])|",
+        r"(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
+        r"twenty|thirty|forty|fifty)(?:[\s-]+(?:one|two|three|four|five|six|seven|eight|nine))?|[0-5]\d))\b"
+    ).replace(r"\s", SAME_LINE_SPACE))
+    .unwrap()
+});
+
+/// The time must end the clause or be followed by a word that cannot be counted or named by it.
+/// "at three twenty people", "at 3 45 Main Street" and "at 3 45-8791" are not times.
+fn ends_a_spoken_time(after: &str) -> bool {
+    let mut chars = after.chars();
+    match chars.next() {
+        None | Some('\r' | '\n') => true,
+        Some('.' | ',' | ';' | '!' | '?') => chars.next().is_none_or(char::is_whitespace),
+        Some(' ' | '\t') => next_immediate_word(after).is_some_and(|word| {
+            matches!(
+                word.as_str(),
+                "and" | "or" | "but" | "so" | "to" | "for" | "with" | "in" | "on" | "if" | "when" | "then"
+                    | "because" | "instead" | "please" | "sharp" | "works" | "is" | "today" | "tomorrow" | "tonight"
+            )
+        }),
+        _ => false,
+    }
+}
+
 static SPOKEN_PERCENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&concat!(
         r"(?i)\b(?P<num>(?:\d+(?:,\d{3})*(?:\.\d+)?|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|",
@@ -8147,6 +8179,35 @@ fn normalize_spoken_numbers_and_currency(text: &str) -> (String, bool) {
         };
         if formatted != &text[s..e] {
             replacements.push((s, e, formatted));
+        }
+    }
+
+    // 3b. Scheduled times without AM or PM ("Thursday at three forty-five" -> "Thursday at 3:45").
+    for caps in SCHEDULED_TIME_RE.captures_iter(text) {
+        let (Some(time), Some(hour), Some(min)) = (caps.name("time"), caps.name("hour"), caps.name("min")) else {
+            continue;
+        };
+        let (s, e) = (time.start(), time.end());
+        // "Closed Thursday at three forty" and "weighed in this morning at one fifty-five" are amounts.
+        let clause = text[..s].rsplit(['.', '!', '?', '\n']).next().unwrap_or_default().to_lowercase();
+        let amount = clause.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            matches!(
+                word,
+                "price" | "prices" | "priced" | "stock" | "stocks" | "shares" | "traded" | "trading"
+                    | "closed" | "gas" | "sold" | "bought" | "cost" | "costs" | "paid" | "bid" | "benched"
+                    | "weigh" | "weighed" | "weight" | "measured" | "tested" | "scored" | "score"
+                    | "temperature" | "fever" | "pressure" | "sugar" | "ratio" | "budget" | "valued"
+            )
+        });
+        if amount
+            || !ends_a_spoken_time(&text[e..])
+            || is_protected_span(text, &protected, s, e)
+            || overlaps_existing(&replacements, s, e)
+        {
+            continue;
+        }
+        if let (Some(hour), Some(min)) = (parse_spoken_integer(hour.as_str()), parse_spoken_minute(min.as_str())) {
+            replacements.push((s, e, format!("{hour}:{min:02}")));
         }
     }
 
@@ -9822,6 +9883,39 @@ mod tests {
             assert_eq!(corrected_clock(raw), None, "{raw}");
             let text = prepare_dictation_for_delivery(raw, "", &[], true).corrected;
             assert!(!text.contains("4:15"), "{raw} -> {text}");
+        }
+    }
+
+    #[test]
+    fn scheduled_times_without_am_or_pm_get_a_colon() {
+        for (raw, expected) in [
+            ("Please move the dentist appointment to Thursday at three forty-five. And remind me to bring $20.",
+             "Please move the dentist appointment to Thursday at 3:45. And remind me to bring $20."),
+            ("Please move the dentist appointment to Thursday at 3 45 and remind me to bring $20.",
+             "Please move the dentist appointment to Thursday at 3:45 and remind me to bring $20."),
+            ("Call Sam tomorrow at ten oh five.", "Call Sam tomorrow at 10:05."),
+            ("The meeting starts at two fifteen, so hurry.", "The meeting starts at 2:15, so hurry."),
+            ("Dinner is tonight at seven thirty", "Dinner is tonight at 7:30"),
+            ("Please share the deck Thursday at three forty-five.", "Please share the deck Thursday at 3:45."),
+            ("Thursday at three thirty works for me.", "Thursday at 3:30 works for me."),
+            ("Tomorrow at nine fifteen is fine.", "Tomorrow at 9:15 is fine."),
+            ("Thursday at three thirty pm works.", "Thursday at 3:30 PM works."),
+        ] {
+            assert_eq!(prepare_dictation(raw, "").corrected, expected, "{raw}");
+        }
+        for untouched in [
+            "Section three thirty has details.", "Prices start at three thirty.", "Look at three forty five.",
+            "It sold on Thursday at three forty five dollars.", "Meet on Thursday at 3 45 Main Street.",
+            "On Thursday at three twenty people arrived.", "Thursday at three forty five hundred units shipped.",
+            "On Thursday at 3 45 units shipped.", "The price on Thursday is at three thirty.",
+            "He wrote \"Thursday at three thirty\" there.", "Thursday at 3 45-8791.", "Thursday at three 45.5",
+            "The stock closed Thursday at three forty.", "I weighed in this morning at one fifty-five.",
+            "Gas is today at three forty.", "I benched this morning at two twenty-five.",
+            "Shares traded on Monday at two ten, up from one fifty.", "The fever was high tonight at one oh two.",
+            "Meet Thursday at three.", "Meet Thursday\nat three\nthirty.",
+        ] {
+            let text = prepare_dictation(untouched, "").corrected;
+            assert!(!text.contains(':'), "{untouched} -> {text}");
         }
     }
 
