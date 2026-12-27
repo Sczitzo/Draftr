@@ -100,7 +100,7 @@ function Show-List($Name, $Button, [hashtable]$New, [string]$Expect) {
   if ($New.look -eq 'command_deck') { Click-Part $p 'Speech and AI' }
   Save-Shot "$Name-closed"
   Click-Part $p $Button
-  $names = Save-Names $p $Name; Scroll-Down 12; Save-Shot $Name
+  $names = Save-Names $p $Name; Scroll-Down $(if ($New.look -eq "command_deck") { 5 } else { 12 }); Save-Shot $Name
   Write-Host "RESULT ${Name}: expected words shown: $($names.Contains($Expect))"
   $p
 }
