@@ -1,6 +1,6 @@
 @echo off
 rem Package Draftr (Rust build) with its speech runtime and model into dist\Draftr,
-rem ready to run locally or zip for GitHub Releases.
+rem ready to run locally. GitHub runs this same script to build the public release.
 setlocal
 cd /d "%~dp0"
 
@@ -70,22 +70,12 @@ if exist "%OUT%" (
 move /y "%STAGE%" "%OUT%" >nul || exit /b 1
 if exist "%OLD_OUT%" rmdir /s /q "%OLD_OUT%" >nul 2>nul
 
-rem Also copy standalone Draftr.exe and draftr-cli.exe, verify SHA-256 against target\release,
-rem and sign update-manifest.json for GitHub Releases when a release signing key is available.
+rem Also copy standalone Draftr.exe and draftr-cli.exe and verify SHA-256 against target\release.
+rem Nothing is signed here: releases use the files that GitHub builds (see tools\release_files.py).
+if exist "dist\update-manifest.json" del "dist\update-manifest.json"
 copy /y "%OUT%\Draftr.exe" "dist\Draftr.exe" >nul || exit /b 1
 copy /y "%OUT%\draftr-cli.exe" "dist\draftr-cli.exe" >nul || exit /b 1
 powershell -NoProfile -Command "$src = (Get-FileHash -Algorithm SHA256 'target\release\draftr.exe').Hash; $pkg = (Get-FileHash -Algorithm SHA256 '%OUT%\Draftr.exe').Hash; $standalone = (Get-FileHash -Algorithm SHA256 'dist\Draftr.exe').Hash; $cliSrc = (Get-FileHash -Algorithm SHA256 'target\release\draftr-cli.exe').Hash; $cliPkg = (Get-FileHash -Algorithm SHA256 '%OUT%\draftr-cli.exe').Hash; $cliStandalone = (Get-FileHash -Algorithm SHA256 'dist\draftr-cli.exe').Hash; if ($src -ne $pkg -or $src -ne $standalone -or $cliSrc -ne $cliPkg -or $cliSrc -ne $cliStandalone) { Write-Error 'SHA-256 mismatch against target\release binaries'; exit 1 }" || exit /b 1
-
-set "KEY_FILE=%USERPROFILE%\.draftr-release-key.b64"
-if defined DRAFTR_UPDATE_SIGNING_KEY (
-  "target\release\draftr-sign.exe" sign --asset Draftr.exe --exe "dist\Draftr.exe" --cli-exe "dist\draftr-cli.exe" --out "dist\update-manifest.json" || exit /b 1
-  "target\release\draftr-sign.exe" verify --manifest "dist\update-manifest.json" --exe "dist\Draftr.exe" --cli-exe "dist\draftr-cli.exe" || exit /b 1
-) else if exist "%KEY_FILE%" (
-  "target\release\draftr-sign.exe" sign --key "%KEY_FILE%" --asset Draftr.exe --exe "dist\Draftr.exe" --cli-exe "dist\draftr-cli.exe" --out "dist\update-manifest.json" || exit /b 1
-  "target\release\draftr-sign.exe" verify --manifest "dist\update-manifest.json" --exe "dist\Draftr.exe" --cli-exe "dist\draftr-cli.exe" || exit /b 1
-) else (
-  echo Note: no release signing key found; skipped dist\update-manifest.json.
-)
 
 echo Packaged into %CD%\%OUT%
 dir /s "%OUT%" | findstr /r /c:"File(s)"

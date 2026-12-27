@@ -3,10 +3,11 @@
 On GitHub, after package.bat:  python tools/release_files.py pack
 On the owner's PC, for the draft release that GitHub made:
                                py tools/release_files.py sign vX.Y.Z
+Right before publishing it:    py tools/release_files.py check vX.Y.Z
 
 `pack` puts the ZIP and the release notes next to the two programs in dist.
 `sign` downloads GitHub's files, checks them, signs the update manifest with the key that stays on
-the PC and adds only that manifest to the draft. Neither command publishes anything.
+the PC and adds only that manifest to the draft. `check` changes nothing. No command publishes.
 """
 
 import argparse
@@ -148,10 +149,31 @@ def find_release(tag):
     return found[0]
 
 
+def tagged_commit(tag):
+    """The commit that the tag names, which has to be the same here and on GitHub."""
+    here = run("git", "rev-parse", f"{tag}^{{commit}}", capture=True).strip()
+    if run("gh", "api", f"repos/{{owner}}/{{repo}}/commits/{tag}", "--jq", ".sha", capture=True).strip() != here:
+        raise SystemExit(f"{tag} names another commit on GitHub than here. Don't sign or publish it.")
+    return here
+
+
+def signer(*command):
+    run("cargo", "run", "--release", "--locked", "--bin", "draftr-sign", "--", *command)
+
+
+def programs_in(folder):
+    return ("--exe", folder / PROGRAMS[0], "--cli-exe", folder / PROGRAMS[1])
+
+
 def sign(tag, key, pubkey=None):
+    # The signing tool and the update's short description come from this copy of the project.
+    if run("git", "rev-parse", "HEAD", capture=True).strip() != tagged_commit(tag):
+        raise SystemExit(f"Check out {tag} first")
+    if run("git", "status", "--porcelain", "--untracked-files=no", capture=True).strip():
+        raise SystemExit("This copy of the project has changes that aren't in the tag")
     version = version_of(ROOT)
     if tag != f"v{version}":
-        raise SystemExit(f"This copy of the project is version {version}. Check out {tag} first.")
+        raise SystemExit(f"{tag} holds version {version}")
     digests = check_draft(find_release(tag), version)
 
     folder = ROOT / "dist" / f"release-{tag}"
@@ -168,35 +190,43 @@ def sign(tag, key, pubkey=None):
         if sha256(folder / "Draftr" / name) != digests[name]:
             raise SystemExit(f"{name} in the ZIP isn't the one on the release")
 
-    signer = ("cargo", "run", "--release", "--locked", "--bin", "draftr-sign", "--")
-    programs = ("--exe", folder / PROGRAMS[0], "--cli-exe", folder / PROGRAMS[1])
-    manifest = folder / MANIFEST
     keys = () if os.environ.get("DRAFTR_UPDATE_SIGNING_KEY") else ("--key", key)
-    run(*signer, "sign", *keys, *programs, "--out", manifest)
-    run(*signer, "verify", "--manifest", manifest, *programs, "--version", version,
-        *(("--pubkey", pubkey) if pubkey else ()))
+    signer("sign", *keys, *programs_in(folder), "--out", folder / MANIFEST)
+    run("gh", "release", "upload", tag, folder / MANIFEST)
+    check(tag, pubkey)
 
-    run("gh", "release", "upload", tag, manifest)
-    after = check_draft(find_release(tag), version, with_manifest=True)
-    if after != {**digests, MANIFEST: sha256(manifest)}:
-        raise SystemExit("The draft changed while it was being signed. Don't publish it.")
-    print(f"{tag} is signed and still a draft. Its files are in {folder}")
+
+def check(tag, pubkey=None):
+    """Run this again right before publishing: the draft must still be exactly what was signed."""
+    tagged_commit(tag)
+    version = tag.removeprefix("v")
+    folder = ROOT / "dist" / f"release-{tag}"
+    digests = check_draft(find_release(tag), version, with_manifest=True)
+    for name, digest in digests.items():
+        if not (folder / name).is_file() or sha256(folder / name) != digest:
+            raise SystemExit(f"{name} on the draft isn't the one in {folder}. Don't publish it.")
+    signer("verify", "--manifest", folder / MANIFEST, *programs_in(folder), "--version", version,
+           *(("--pubkey", pubkey) if pubkey else ()))
+    print(f"{tag} is signed, complete and still a draft. Its files are in {folder}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("pack")
-    signing = commands.add_parser("sign")
-    signing.add_argument("tag")
+    signing, checking = commands.add_parser("sign"), commands.add_parser("check")
     signing.add_argument("--key", type=Path, default=KEY_FILE)
-    signing.add_argument("--pubkey", help="only for a test key")
+    for command in (signing, checking):
+        command.add_argument("tag")
+        command.add_argument("--pubkey", help="only for a test key")
     args = parser.parse_args()
     if args.command == "pack":
         env = os.environ
         pack(ROOT, env["GITHUB_SHA"], f"{REPO_URL}/actions/runs/{env['GITHUB_RUN_ID']}")
-    else:
+    elif args.command == "sign":
         sign(args.tag, args.key, args.pubkey)
+    else:
+        check(args.tag, args.pubkey)
 
 
 if __name__ == "__main__":
