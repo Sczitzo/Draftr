@@ -44,7 +44,7 @@ along with the command; 'new paragraph' becomes a paragraph break; 'new line' be
 Output only the edited transcript, nothing else. Do not output <transcript> tags.";
 
 /// Added when the dictation is in a language where "um" is a word, such as German or Portuguese.
-pub const KEEP_UM: &str = " In this transcript, \"um\" is a word and not a filler, so keep it.";
+pub const KEEP_UM: &str = " In this text, \"um\" is a word and not a filler, so keep it.";
 
 const STYLE_CLEAN: &str = " Keep the wording as spoken; never add new words or missing words, and do not rephrase, paraphrase, or shorten.";
 const STYLE_TIGHTEN: &str = " Where the speech rambles, stumbles, or restarts mid-thought (even without saying 'scratch that'), tighten rambling phrasing without \

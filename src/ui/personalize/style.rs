@@ -126,7 +126,7 @@ fn tone(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut StyleUiState, k
         if view.settings.cleanup {
             cfg.auto_cleanup = AutoCleanupLevel::Light;
         }
-        apply_deterministic_style_with_vocab(input, &cfg, &view.settings.vocab, true)
+        apply_deterministic_style_with_vocab(input, &cfg, &view.settings.vocab, true, crate::formatting::um_is_a_word(input, &view.settings.speech_language))
     };
     let trying = trying.filter(|l| *l != cfg.level);
     let output = say(trying.unwrap_or(cfg.level));

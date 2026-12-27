@@ -8071,7 +8071,10 @@ fn run_transform_resolved(
     if matches!(resolved, cleanup::ResolvedLocalEndpoint::DeterministicFallback { .. }) {
         return Ok(crate::transforms::run_tier0_fallback_in(recipe, input, vocab, &s.speech_language));
     }
-    let (system, user) = crate::transforms::build_transform_prompt(recipe, input);
+    let (mut system, user) = crate::transforms::build_transform_prompt(recipe, input);
+    if crate::formatting::um_is_a_word(input, &s.speech_language) {
+        system.push_str(cleanup::KEEP_UM);
+    }
     let raw_out = cleanup::run_resolved_local_chat(
         &resolved,
         &system,
@@ -14613,6 +14616,9 @@ mod offline_flow {
                 clean_transcript_with_tone(&settings, raw, TonePreset::Default, |_| answer).0
             };
             assert_eq!(run(Ok(kept.clone())), kept, "{language}");
+            let stutter = raw.replace("uh ", "").replace(" um ", " um um ");
+            let fixed = clean_transcript_with_tone(&settings, &stutter, TonePreset::Default, |_| Ok(kept.clone())).0;
+            assert_eq!(fixed, kept, "{language}: a repeated um can go");
             assert_eq!(run(Ok(without_um.into())), kept, "{language}: a lost um is refused");
             assert_eq!(run(Err("the model took too long".into())), kept, "{language}: no model");
         }

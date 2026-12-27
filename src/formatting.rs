@@ -455,35 +455,65 @@ const UM_LANGUAGE_WORDS: &[&str] = &[
     "uns", "von", "você", "wie", "wir", "zu", "é",
 ];
 
-/// English stopwords that say nothing here, because German or Portuguese has them too.
-const SHARED_WITH_UM_LANGUAGES: &[&str] =
-    &["a", "all", "am", "an", "as", "do", "her", "i", "in", "me", "no", "not", "ok", "okay", "over", "so", "uh", "um", "us", "was", "will"];
+/// English stopwords that say nothing here, because German or Portuguese has them or borrows them.
+const SHARED_WITH_UM_LANGUAGES: &[&str] = &[
+    "a", "all", "am", "an", "as", "do", "for", "her", "i", "in", "just", "like", "me", "more", "most", "no",
+    "not", "now", "off", "ok", "okay", "over", "same", "so", "still", "uh", "um", "up", "us", "was", "will",
+];
 
 /// Whether "um" is a word in this text and not a hesitation. `language` is the chosen speech language.
 /// With Auto-detect the model doesn't report what it heard, so the words around "um" decide, and
 /// "um" stays when they don't. Someone set to English can still paste or dictate German.
 pub(crate) fn um_is_a_word(text: &str, language: &str) -> bool {
-    if count_um(text) == 0 {
+    if !plain_words(text).any(|word| word == "um") {
         return false;
     }
-    let auto = language.eq_ignore_ascii_case("auto");
-    if !auto && !language.eq_ignore_ascii_case("en") {
-        return true;
-    }
+    let auto = match language.to_ascii_lowercase().as_str() {
+        "de" | "pt" => return true,
+        "auto" => true,
+        "en" => false,
+        _ => return false,
+    };
     let (mut english, mut other) = (0, 0);
     for word in text.split_whitespace() {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().replace('’', "'");
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        // "EU", "NA" and "FOI" are abbreviations.
+        if word.chars().count() > 1 && word.chars().all(char::is_uppercase) {
+            continue;
+        }
+        let word = word.to_lowercase().replace('’', "'");
         if UM_LANGUAGE_WORDS.contains(&word.as_str()) {
             other += 1;
         } else if is_english_stopword(&word) && !SHARED_WITH_UM_LANGUAGES.contains(&word.as_str()) {
             english += 1;
         }
     }
-    if auto { english <= other } else { english < other }
+    if auto {
+        // "Um, sounds good." starts with a hesitation.
+        let hesitates = text.trim_start().to_lowercase().starts_with("um,");
+        english + i32::from(hesitates) <= other
+    } else {
+        // One German name or article in an English sentence is not enough.
+        english + 2 <= other
+    }
 }
 
-fn count_um(text: &str) -> usize {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.eq_ignore_ascii_case("um")).count()
+fn plain_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase)
+}
+
+/// Whether `after` lost an "um" that `before` had. An "um" may go together with the word it belongs
+/// to, or when it was said twice.
+fn loses_um(before: &str, after: &str) -> bool {
+    let (before, after): (Vec<_>, Vec<_>) = (plain_words(before).collect(), plain_words(after).collect());
+    let pair_kept = |a: &str, b: &str| after.windows(2).any(|pair| pair[0] == a && pair[1] == b);
+    before.iter().enumerate().filter(|(_, word)| *word == "um").any(|(at, _)| {
+        match before[at + 1..].iter().find(|word| *word != "um") {
+            Some(next) => after.contains(next) && !pair_kept("um", next),
+            None => before[..at].iter().rev().find(|word| *word != "um")
+                .is_some_and(|previous| after.contains(previous) && !pair_kept(previous, "um")),
+        }
+    })
 }
 
 pub(crate) fn is_vocal_filler_word(word: &str) -> bool {
@@ -3853,7 +3883,7 @@ impl PreparedDictation {
         style: crate::storage::Style,
         preserved_triggers: &[&str],
     ) -> bool {
-        if self.discarded || self.keep_um && count_um(formatted) < count_um(&self.corrected) {
+        if self.discarded || self.keep_um && loses_um(&self.corrected, formatted) {
             return false;
         }
         is_safe_for_style(
@@ -9744,12 +9774,15 @@ mod tests {
             ("de", "Wir treffen uns um drei Uhr."), ("de", "Um drei Uhr."), ("de", "Es geht um the budget."),
             ("pt", "Eu tenho um carro."), ("pt", "Um café, por favor."), ("auto", "Wir treffen uns um drei Uhr."),
             ("auto", "Ela comprou um carro novo."), ("auto", "Um acht?"), ("en", "Wir treffen uns um drei Uhr."),
+            ("auto", "Se for um problema, me avisa."), ("auto", "Bleib still um acht."),
         ] {
             assert_eq!(strip(text, language), text, "{language}");
         }
         assert_eq!(strip("Wir uh treffen uns um drei Uhr, hmm, morgen.", "de"), "Wir treffen uns um drei Uhr morgen.");
         for (language, text, expected) in [
             ("en", "Um, let's meet at three.", "Let's meet at three."), ("en", "Um, ship now.", "Ship now."),
+            ("en", "Um, EU tariffs.", "EU tariffs."), ("en", "Um, call von Braun.", "Call von Braun."),
+            ("es", "Um, necesito el informe.", "Necesito el informe."), ("auto", "Um, sounds good.", "Sounds good."),
             ("en", "Um das Auto and um the van are with them.", "Das Auto and the van are with them."),
             ("auto", "I think um we should go.", "I think we should go."),
             ("auto", "Um, can you send it to the team?", "Can you send it to the team?"),
@@ -9769,6 +9802,11 @@ mod tests {
             assert!(!prepared.is_safe_output_for_style("Wir treffen uns drei Uhr.", style, &[]));
             assert!(prepared.is_safe_output_for_style("Wir treffen uns um drei Uhr.", style, &[]));
         }
+        assert!(!loses_um("eu tenho um um carro", "Eu tenho um carro."));
+        assert!(!loses_um("um carro, um carro novo", "Um carro novo."));
+        assert!(!loses_um("um drei, nein, um vier", "Um vier."));
+        assert!(loses_um("ich drehe mich um", "Ich drehe mich."));
+        assert!(!loses_um("ich drehe mich um", "Ich drehe mich um."));
     }
 
     #[test]
