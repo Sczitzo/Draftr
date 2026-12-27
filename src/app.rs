@@ -910,9 +910,14 @@ pub struct DraftrApp {
     windows_icon: Option<crate::windows_icon::WindowIcon>,
     quitting: bool,
     hide_test: Option<(Instant, u32)>,
-    show_mode_picker: bool,
-    /// The first-launch privacy notice, shown before the mode picker.
-    show_privacy_notice: bool,
+    /// Privacy, language, speech model and first try. Also opens when no speech model is found.
+    first_launch: Option<Box<ui::first_launch::FirstLaunch>>,
+    /// The model the first launch can use as it is, looked up when it opens.
+    first_launch_model: Option<String>,
+    /// Why a download didn't start.
+    first_launch_refusal: String,
+    /// The lines of a finished first launch, until the graphics card has given back their memory.
+    retired_first_launch: Option<ui::first_lines::Lines>,
     show_whats_new: bool,
     whats_new_slide: usize,
     updates: updates::Library,
@@ -1443,18 +1448,24 @@ impl DraftrApp {
         lantern_state.set_demo_mode(preview);
         lantern_state.set_exclude_from_capture(settings.exclude_from_capture);
 
-        // Someone who quit at the privacy notice hasn't picked a mode yet either.
-        let show_mode_picker = (opts.is_fresh_install || settings.privacy_notice_pending)
-            && !settings.mode_chosen
-            && !preview
-            && opts.hardware_trial.is_none();
-        if show_mode_picker || show_privacy_notice {
+        // Someone who quit early carries on where they were.
+        let newcomer = show_privacy_notice || settings.first_launch_pending;
+        let no_speech = !preview && models::no_speech_model(&settings);
+        let show_first_launch = !preview && opts.hardware_trial.is_none() && (newcomer || no_speech);
+        let first_launch_model = (show_first_launch && !no_speech).then(|| models::active_speech_id(&settings));
+        let first_launch = show_first_launch.then(|| {
+            let mut screens = ui::first_launch::FirstLaunch::new(newcomer, &settings.speech_language);
+            if !show_privacy_notice {
+                screens.moment = ui::first_launch::Moment::Language;
+            }
+            Box::new(screens)
+        });
+        if show_first_launch {
             core.capture_paused.store(true, Ordering::Relaxed);
         }
         let show_whats_new = (!preview || (opts.screenshot.is_some() && opts.after_update))
             && opts.hardware_trial.is_none()
-            && !show_mode_picker
-            && !show_privacy_notice
+            && !show_first_launch
             && crate::release_notes::should_show_whats_new(
                 opts.is_fresh_install,
                 opts.after_update,
@@ -1465,8 +1476,7 @@ impl DraftrApp {
             prepare_startup_settings_baseline(&mut settings, opts.is_fresh_install, preview);
         let pending_start_hidden = !preview
             && opts.hardware_trial.is_none()
-            && !show_mode_picker
-            && !show_privacy_notice
+            && !show_first_launch
             && !opts.after_update
             && settings.start_minimized_to_tray
             && tray.is_some()
@@ -1666,8 +1676,10 @@ impl DraftrApp {
             windows_icon,
             quitting: false,
             hide_test: None,
-            show_mode_picker,
-            show_privacy_notice,
+            first_launch,
+            first_launch_model,
+            first_launch_refusal: String::new(),
+            retired_first_launch: None,
             show_whats_new,
             whats_new_slide: 0,
             updates: Default::default(),
@@ -1702,7 +1714,7 @@ impl DraftrApp {
                 app.handle_deeplink_target(target);
             }
         }
-        if !preview && !show_mode_picker && opts.hardware_trial.is_none() && app.settings != app.saved
+        if !preview && !newcomer && opts.hardware_trial.is_none() && app.settings != app.saved
         {
             app.persist();
         }
@@ -3585,7 +3597,9 @@ impl DraftrApp {
         self.pending_first_model = None;
         let name = models::find_speech_entry(&id).map_or("The speech model", |entry| entry.name);
         if self.select_speech_model(&id) {
-            self.toast(format!("Draftr now uses {name}"));
+            if self.first_launch.is_none() {
+                self.toast(format!("Draftr now uses {name}"));
+            }
         } else {
             self.toast(format!("{name} is installed. Choose it in Settings → Voice & AI."));
         }
@@ -3682,7 +3696,10 @@ impl DraftrApp {
             Some("speech") => {
                 let no_err = install["error"].as_str().unwrap_or("").is_empty();
                 let id = install["id"].as_str().unwrap_or("");
-                if no_err && !id.is_empty() && matches!(self.snap.engine, EngineState::Unavailable(_)) {
+                if no_err && !id.is_empty()
+                    // In the first launch, downloading a model is choosing it.
+                    && (self.first_launch.is_some() || matches!(self.snap.engine, EngineState::Unavailable(_)))
+                {
                     // Choosing it also loads the engine, so nothing is reloaded here.
                     self.follow_managed_transcribe_runtime();
                     self.pending_first_model = Some(id.to_owned());
@@ -4022,8 +4039,8 @@ impl DraftrApp {
 
     fn sync_capture_paused(&mut self, ctx: &egui::Context) {
         let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        let should_pause_capture = self.show_mode_picker
-            || self.show_privacy_notice
+        // Nothing listens during the first launch, except for its own first try.
+        let should_pause_capture = self.first_launch.as_ref().is_some_and(|f| !f.wants_voice())
             || (self.hotkey_modal.open && (window_focused || self.hotkey_modal.controller_mode));
         self.core
             .capture_paused
@@ -11405,6 +11422,9 @@ impl DraftrApp {
                         self.last_unsaved_dictation = None;
                     }
                     self.land(&e);
+                    if let Some(screens) = self.first_launch.as_mut().filter(|_| e.kind == "voice_test") {
+                        screens.hear(&e.raw, e.text());
+                    }
                     self.history.push(e);
                     self.invalidate_history_cache();
                     self.invalidate_vocab_cache();
@@ -11430,9 +11450,10 @@ impl DraftrApp {
                         self.dictate_ui.kept.more = None;
                     }
                 }
+                UiEvent::SpeechMissing => self.open_speech_setup(),
                 UiEvent::HomeSandbox(t) => {
                     let trimmed = t.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() && self.first_launch.is_none() {
                         self.dictate_ui.active_drawer = crate::ui::HomeDrawer::VoiceTest;
                         append_block_text(&mut self.dictate_ui.sandbox_text, trimmed);
                     }
@@ -11959,8 +11980,7 @@ impl DraftrApp {
             && !self.report_modal.open
             && !self.hotkey_modal.open
             && !self.tour_state.active
-            && !self.show_mode_picker
-            && !self.show_privacy_notice
+            && self.first_launch.is_none()
             && !self.show_whats_new
             && !self.mic_quiz.open
             && self.scratchpad_transform.is_none()
@@ -11979,8 +11999,7 @@ impl DraftrApp {
         if (self.meeting_approval.is_reviewing() && self.meeting_approval_available())
             || self.hotkey_modal.open
             || self.report_modal.open
-            || self.show_mode_picker
-            || self.show_privacy_notice
+            || self.first_launch.is_some()
             || self.show_whats_new
             || self.scratchpad_transform.is_some()
         {
@@ -12720,7 +12739,7 @@ impl DraftrApp {
         let Some(actions) = self.runtime.poll_tray() else { return };
         for a in actions {
             // Nothing else may start, or open above the notice, before the reader continues.
-            if self.show_privacy_notice && !matches!(a, TrayAction::Quit) {
+            if self.first_launch.is_some() && !matches!(a, TrayAction::Quit) {
                 winput::show_window(self.hwnd);
                 continue;
             }
@@ -13564,19 +13583,80 @@ impl DraftrApp {
         actions
     }
 
-    fn render_privacy_notice(&mut self, ctx: &egui::Context, p: &Palette) {
-        use ui::first_run_privacy::{render, Choice, POLICY_URL};
-        if !self.show_privacy_notice {
+    /// Opens the speech part of the first launch again, for someone without a speech model.
+    fn open_speech_setup(&mut self) {
+        if self.first_launch.is_some() || self.preview() || !models::no_speech_model(&self.settings) {
             return;
         }
-        match render(ctx, p, &mut self.settings.auto_check_updates) {
-            Some(Choice::ReadPolicy) => {
-                if let Err(err) = crate::diagnostics::open_approved_github_url(POLICY_URL) {
+        self.first_launch_model = None;
+        self.first_launch_refusal.clear();
+        let screens = ui::first_launch::FirstLaunch::new(false, &self.settings.speech_language);
+        self.first_launch = Some(Box::new(screens));
+        winput::show_window(self.hwnd);
+    }
+
+    fn render_first_launch(&mut self, ctx: &egui::Context, p: &Palette) {
+        use ui::first_launch::{Arrival, View};
+        // Taken out while it draws, because the choices change the rest of the app.
+        let Some(mut screens) = self.first_launch.take() else {
+            return;
+        };
+        self.model_status_cached();
+        let status = self.runtime.installer.status();
+        let text = |key: &str| status[key].as_str().unwrap_or("").to_owned();
+        let speech = status["kind"].as_str() == Some("speech");
+        let mut arrival = Arrival::default();
+        if speech {
+            arrival = Arrival {
+                active: status["active"].as_bool() == Some(true),
+                got: status["downloaded"].as_u64().unwrap_or(0),
+                total: status["total"].as_u64().unwrap_or(0),
+                status: text("status"),
+                error: text("error"),
+            };
+        }
+        if !self.first_launch_refusal.is_empty() {
+            arrival = Arrival { error: self.first_launch_refusal.clone(), ..Arrival::default() };
+        }
+        let waiting = self.pending_first_model.is_some() || self.core.engine_loading();
+        let engine_error = match &self.snap.engine {
+            EngineState::Unavailable(why) if !waiting => Some(why.clone()),
+            _ => None,
+        };
+        let talk_key = self.settings.hotkey.label();
+        let acts = screens.show(
+            ctx,
+            View {
+                high_contrast: self.settings.is_high_contrast().then_some(*p),
+                animate: self.lantern_animation,
+                auto_check: &mut self.settings.auto_check_updates,
+                ready: !waiting && matches!(self.snap.engine, EngineState::Ready(_)),
+                engine_error: engine_error.as_deref(),
+                installed: self.first_launch_model.as_deref(),
+                arrival,
+                talk_key: &talk_key,
+                recording: self.snap.phase == Phase::Recording,
+                working: self.snap.phase == Phase::Working,
+                level: self.core.level(),
+                recording_error: &self.snap.recording_error,
+            },
+        );
+        self.first_launch = Some(screens);
+        for act in acts {
+            self.first_launch_act(ctx, act);
+        }
+    }
+
+    fn first_launch_act(&mut self, ctx: &egui::Context, act: ui::first_launch::Act) {
+        use ui::first_launch::{Act, POLICY_URL, RELEASE_URL};
+        match act {
+            Act::ReadPolicy | Act::GetFullDownload => {
+                let url = if act == Act::ReadPolicy { POLICY_URL } else { RELEASE_URL };
+                if let Err(err) = crate::diagnostics::open_approved_github_url(url) {
                     self.toast(err);
                 }
             }
-            Some(Choice::Continue) => {
-                self.show_privacy_notice = false;
+            Act::AcceptPrivacy => {
                 self.settings.privacy_notice_pending = false;
                 self.persist();
                 if cfg!(target_os = "macos") {
@@ -13589,254 +13669,51 @@ impl DraftrApp {
                     self.runtime.updater.check_async(delay, silent);
                 }
             }
-            None => {}
+            Act::SetLanguage(code) => self.handle_actions(ctx, vec![UiAction::SetSpeechLanguage(code)]),
+            Act::Download(id) => {
+                let url = self.settings.ollama_url.clone();
+                let started = self.runtime.installer.start("speech", &id, url, self.preview());
+                self.invalidate_model_cache();
+                self.first_launch_refusal = if started["ok"].as_bool() == Some(true) {
+                    String::new()
+                } else {
+                    started["message"].as_str().unwrap_or("The download could not start.").to_owned()
+                };
+            }
+            Act::CancelDownload => {
+                self.runtime.installer.cancel();
+            }
+            Act::Talk => {
+                if !self.preview() && self.mics.is_empty() {
+                    self.refresh_mics();
+                }
+                if self.mics.is_empty() {
+                    let msg = "No microphone found. Connect one, then try again.".to_owned();
+                    self.core.shared.lock().unwrap().recording_error = msg.clone();
+                    self.snap.recording_error = msg;
+                    return;
+                }
+                self.core.set_in_app_dictation_kind(crate::engine::InAppDictationKind::HomeSandbox);
+                self.core.send(Cmd::Start { target: winput::capture_target(), hands_free: true });
+            }
+            Act::StopTalking => self.core.send(Cmd::FinishRecording { generation: self.snap.generation }),
+            Act::Finish => self.finish_first_launch(),
         }
     }
 
-    fn render_mode_picker_modal(&mut self, ctx: &egui::Context, p: &Palette) {
-        if !self.show_mode_picker || self.show_privacy_notice {
+    fn finish_first_launch(&mut self) {
+        let Some(screens) = self.first_launch.take() else {
             return;
-        }
-        let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape));
-        let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("draftr_mode_picker_backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(bg_rect, CornerRadius::ZERO, p.spotlight_scrim());
-            });
-
-        let mut picked: Option<bool> = esc_pressed.then_some(false);
-        let win_w = (screen.width() - 32.0).clamp(280.0, 640.0);
-        let stacked = screen.width() < 560.0;
-        let scroll_max_h = (screen.height() - 64.0).clamp(220.0, 520.0);
-
-        egui::Window::new("Choose your workspace")
-            .id(egui::Id::new("draftr_mode_picker_modal"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(640.0)
-            .max_width(680.0)
-            .default_height(380.0)
-            .max_height(560.0)
-            .frame(
-                Frame::default()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.5_f32, p.accent))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(16)),
-            )
-            .show(ctx, |ui| {
-                ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
-                let inner_w = (win_w - 32.0).max(240.0);
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                egui::ScrollArea::vertical()
-                    .max_height(scroll_max_h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.horizontal(|ui| {
-                            ui::widgets::brand_mark(ui, p, 24.0);
-                            ui.add_space(6.0);
-                            ui::widgets::page_title(ui, p, "Choose your Draftr mode");
-                        });
-                        ui.add_space(2.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("You can change this later in Settings.")
-                                    .size(12.5)
-                                    .color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(10.0);
-
-                        let gap = 12.0;
-                        let card_w = if stacked {
-                            inner_w
-                        } else {
-                            ((inner_w - gap) * 0.5).floor().max(220.0)
-                        };
-                        let card_min_h = if stacked { 0.0 } else { 176.0 };
-
-                        let draw_card = |ui: &mut Ui,
-                                         dictation_only: bool,
-                                         icon: ui::widgets::Icon,
-                                         title: &str,
-                                         desc: &str,
-                                         bullets: &[&str],
-                                         cta: &str,
-                                         primary: bool,
-                                         picked: &mut Option<bool>| {
-                            Frame::default()
-                                .fill(p.card_fill())
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if primary {
-                                        blend(p.line, p.accent, 0.45)
-                                    } else {
-                                        p.line_soft()
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(Margin::same(12))
-                                .show(ui, |ui| {
-                                    let body_w = (card_w - 24.0).max(160.0);
-                                    ui.allocate_ui_with_layout(
-                                        vec2(body_w, card_min_h),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            ui.set_width(body_w);
-                                            ui.set_max_width(body_w);
-                                            ui.horizontal(|ui| {
-                                                let (icon_r, _) =
-                                                    ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                                                ui.painter().rect_filled(
-                                                    icon_r,
-                                                    CornerRadius::same(7),
-                                                    blend(p.surface, p.accent, if p.dark { 0.20 } else { 0.14 }),
-                                                );
-                                                ui::widgets::draw_icon(
-                                                    ui.painter(),
-                                                    icon_r.shrink(5.5),
-                                                    icon,
-                                                    p.accent,
-                                                );
-                                                ui.add_space(6.0);
-                                                ui.label(
-                                                    RichText::new(title).size(15.0).strong().color(p.fg),
-                                                );
-                                            });
-                                            ui.add_space(6.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(desc).size(12.2).color(p.muted),
-                                                )
-                                                .wrap(),
-                                            );
-                                            ui.add_space(8.0);
-                                            for b in bullets {
-                                                ui.horizontal_top(|ui| {
-                                                    let (cr, _) = ui.allocate_exact_size(
-                                                        vec2(14.0, 15.0),
-                                                        Sense::hover(),
-                                                    );
-                                                    let icon_r = egui::Rect::from_center_size(
-                                                        cr.center(),
-                                                        vec2(10.5, 10.5),
-                                                    );
-                                                    ui::widgets::draw_icon(
-                                                        ui.painter(),
-                                                        icon_r,
-                                                        ui::widgets::Icon::Check,
-                                                        p.green,
-                                                    );
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(*b).size(11.8).color(p.fg),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                });
-                                                ui.add_space(2.0);
-                                            }
-                                            ui.add_space(8.0);
-                                            let btn = if primary {
-                                                ui::widgets::primary_btn(ui, p, cta, true)
-                                            } else {
-                                                ui::widgets::secondary_btn(ui, p, cta, true)
-                                            };
-                                            if btn.clicked() {
-                                                *picked = Some(dictation_only);
-                                            }
-                                        },
-                                    );
-                                });
-                        };
-
-                        let cards = [
-                            (
-                                true,
-                                ui::widgets::Icon::Mic,
-                                "Dictation Only",
-                                "Speak into a text box in another app.",
-                                [
-                                    "Global hotkey dictation & live preview",
-                                    "Dictionary, voice snippets & AI cleanup",
-                                    "Practice and review on Home",
-                                ],
-                                "Start in Dictation Only",
-                                true,
-                            ),
-                            (
-                                false,
-                                ui::widgets::Icon::Lab,
-                                "Full Workspace",
-                                "Dictate, edit drafts and take meeting notes.",
-                                [
-                                    "Prompt Lab, Command Mode & Ask Screen",
-                                    "Local Meeting notes, Scratchpad & Tasks",
-                                    "Insights, Transforms, Style & Integrations",
-                                ],
-                                "Start in Full Workspace",
-                                false,
-                            ),
-                        ];
-                        let mut render_cards = |ui: &mut Ui| {
-                            for (idx, (dictation_only, icon, title, desc, bullets, cta, primary)) in
-                                cards.iter().enumerate()
-                            {
-                                if stacked && idx > 0 {
-                                    ui.add_space(gap);
-                                }
-                                draw_card(
-                                    ui,
-                                    *dictation_only,
-                                    *icon,
-                                    title,
-                                    desc,
-                                    bullets,
-                                    cta,
-                                    *primary,
-                                    &mut picked,
-                                );
-                            }
-                        };
-                        if stacked {
-                            render_cards(ui);
-                        } else {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                render_cards(ui);
-                            });
-                        }
-
-                        ui.add_space(8.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "You can switch between modes anytime in one click without losing any data.",
-                                )
-                                .size(11.8)
-                                .color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                    });
-            });
-
-        if let Some(dictation_only) = picked {
-            self.show_mode_picker = false;
-            self.core.capture_paused.store(false, Ordering::Relaxed);
+        };
+        let (newcomer, dictation_only) = (screens.newcomer, screens.dictation_only);
+        self.retired_first_launch = Some(screens.lines());
+        self.first_launch_refusal.clear();
+        self.core.capture_paused.store(false, Ordering::Relaxed);
+        if newcomer {
             self.set_dictation_only(dictation_only);
-            self.persist();
         }
+        self.settings.first_launch_pending = false;
+        self.persist();
     }
 
     fn dismiss_whats_new(&mut self) {
@@ -16671,8 +16548,7 @@ impl DraftrApp {
             );
         }
 
-        self.render_privacy_notice(ctx, p);
-        self.render_mode_picker_modal(ctx, p);
+        self.render_first_launch(ctx, p);
         self.render_whats_new_modal(ctx, p, actions);
 
         // Toast pill at bottom-right
@@ -16734,6 +16610,12 @@ impl DraftrApp {
         {
             self.focused_draftr_field = FocusedDraftrField::None;
             self.core.set_in_app_dictation_target(false);
+            return;
+        }
+        if self.first_launch.is_some() {
+            // Whatever page lies behind it, a first try stays in the first launch.
+            self.focused_draftr_field = FocusedDraftrField::None;
+            self.core.set_in_app_dictation_kind(crate::engine::InAppDictationKind::HomeSandbox);
             return;
         }
         if self.report_modal.open {
@@ -18995,8 +18877,11 @@ impl DraftrApp {
 }
 
 impl eframe::App for DraftrApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _ak_focus_guard = ui::AccessKitFocusGuard::new(ctx);
+        if let Some(lines) = self.retired_first_launch.take() {
+            lines.free(frame.gl().map(AsRef::as_ref));
+        }
         if self.lantern_preview.is_some() {
             self.render_lantern_preview(ctx);
             return;
@@ -19410,7 +19295,10 @@ impl eframe::App for DraftrApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(screens) = self.first_launch.take() {
+            screens.lines().free(gl);
+        }
         if self.lantern_preview.is_some() {
             return;
         }
@@ -21438,8 +21326,10 @@ mod close_policy_tests {
             windows_icon: None,
             quitting: false,
             hide_test: None,
-            show_mode_picker: false,
-            show_privacy_notice: false,
+            first_launch: None,
+            first_launch_model: None,
+            first_launch_refusal: String::new(),
+            retired_first_launch: None,
             show_whats_new: false,
             whats_new_slide: 0,
             updates: Default::default(),
@@ -27164,15 +27054,15 @@ mod close_policy_tests {
             );
         };
 
-        // Mode picker blocks all shortcuts.
-        app.show_mode_picker = true;
+        // The first launch blocks all shortcuts.
+        app.first_launch = Some(Box::new(crate::ui::first_launch::FirstLaunch::new(true, "en")));
         press(&mut app, Key::Num2, Modifiers::COMMAND);
         press(&mut app, Key::K, Modifiers::COMMAND);
         assert_eq!(app.page, super::Page::Dictate);
         assert!(!app.palette_open);
 
         // Ctrl+1..3 map to Dictate, Dictionary, Settings; Ctrl+4..9 & Ctrl+B are disabled.
-        app.show_mode_picker = false;
+        app.first_launch = None;
         press(&mut app, Key::Num2, Modifiers::COMMAND);
         assert_eq!(app.page, super::Page::Dictionary);
         press(&mut app, Key::Num3, Modifiers::COMMAND);
@@ -27278,105 +27168,198 @@ mod close_policy_tests {
         assert_eq!(launch_update_check(false, false, true), Some((Duration::from_secs(3), true)));
     }
 
-    #[test]
-    fn privacy_notice_comes_before_the_mode_picker_and_only_continue_closes_it() {
-        use crate::ui::first_run_privacy::{TITLE, UPDATE_TOGGLE};
-        use eframe::egui::{self, vec2, Event, Pos2, Rect, Vec2};
-
+    /// Draws the app and returns every text with its place on screen.
+    fn first_launch_frame(
+        app: &mut super::DraftrApp,
+        ctx: &eframe::egui::Context,
+        size: eframe::egui::Vec2,
+        events: Vec<eframe::egui::Event>,
+    ) -> Vec<(String, eframe::egui::Rect)> {
+        use eframe::egui::{self, Pos2, Rect};
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
             match shape {
-                egui::Shape::Text(t) => out.push((
-                    t.galley.text().to_owned(),
-                    Rect::from_min_size(t.pos, t.galley.size()),
-                )),
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2())));
+                }
                 egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
                 _ => {}
             }
         }
+        let p = app.settings.theme.palette();
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
+        let out = ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| {
+            let _ = app.render_shell(ctx, &p);
+        });
+        let mut texts = Vec::new();
+        for c in out.shapes.iter().filter(|c| c.clip_rect.is_positive()) {
+            walk(&c.shape, &mut texts);
+        }
+        texts
+    }
 
-        let path = test_profile("privacy-notice");
-        let mut app = make_test_app(&path);
-        // No update check may start from this test.
+    fn first_launch_click(app: &mut super::DraftrApp, ctx: &eframe::egui::Context, size: eframe::egui::Vec2, text: &str) {
+        use eframe::egui::{Event, Modifiers, PointerButton};
+        for _ in 0..4 {
+            first_launch_frame(app, ctx, size, vec![]);
+        }
+        let texts = first_launch_frame(app, ctx, size, vec![]);
+        let found = texts.iter().rev().find(|(t, _)| t == text);
+        let at = found.unwrap_or_else(|| panic!("{text} missing at {size:?}: {texts:?}")).1.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        first_launch_frame(app, ctx, size, vec![Event::PointerMoved(at)]);
+        first_launch_frame(app, ctx, size, vec![button(true)]);
+        first_launch_frame(app, ctx, size, vec![button(false)]);
+    }
+
+    fn open_first_launch(app: &mut super::DraftrApp, installed: Option<&str>) {
+        // No update check may start from a test.
         app.settings.auto_check_updates = false;
         app.settings.privacy_notice_pending = true;
-        app.show_privacy_notice = true;
-        app.show_mode_picker = true;
-        let p = app.settings.theme.palette();
+        app.settings.first_launch_pending = true;
+        app.first_launch_model = installed.map(str::to_owned);
+        app.first_launch = Some(Box::new(crate::ui::first_launch::FirstLaunch::new(true, "en")));
+    }
+
+    #[test]
+    fn first_launch_starts_with_privacy_and_only_continue_leaves_it() {
+        use crate::ui::first_launch::{Moment, PRIVACY_TITLE};
+        use eframe::egui::{self, vec2, Event, Pos2, Rect};
+
+        let path = test_profile("first-launch-privacy");
+        let mut app = make_test_app(&path);
+        open_first_launch(&mut app, None);
         let ctx = egui::Context::default();
         super::install_fonts(&ctx);
-        let run = |app: &mut super::DraftrApp, size: Vec2, events: Vec<Event>| {
-            let out = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    let _ = app.render_shell(ctx, &p);
-                },
-            );
-            let mut texts = Vec::new();
-            for c in &out.shapes {
-                walk(&c.shape, &mut texts);
-            }
-            texts
-        };
-
         let looks = crate::look_style::Look::ALL;
-        let sizes = [vec2(920.0, 720.0), vec2(480.0, 760.0)];
+        let sizes = [vec2(920.0, 720.0), vec2(480.0, 760.0), vec2(480.0, 560.0)];
         for (look, size) in looks.into_iter().flat_map(|l| sizes.map(|s| (l, s))) {
             app.settings.look = look;
-            for _ in 0..3 {
-                run(&mut app, size, vec![]);
+            for _ in 0..4 {
+                first_launch_frame(&mut app, &ctx, size, vec![]);
             }
-            let texts = run(&mut app, size, vec![]);
+            let texts = first_launch_frame(&mut app, &ctx, size, vec![]);
             let screen = Rect::from_min_size(Pos2::ZERO, size);
-            for wanted in [TITLE, UPDATE_TOGGLE, "Continue", "Read the privacy policy"] {
+            for wanted in [PRIVACY_TITLE, "Updates", "Continue", "Read the privacy policy"] {
                 let found = texts.iter().find(|(t, _)| t == wanted);
                 let (_, rect) = found.unwrap_or_else(|| panic!("{wanted} missing at {size:?}: {texts:?}"));
                 assert!(screen.contains_rect(*rect), "{wanted} is cut off at {size:?}: {rect:?}");
             }
-            assert!(
-                !texts.iter().any(|(t, _)| t == "Choose your Draftr mode"),
-                "the mode picker must wait for the privacy notice"
-            );
+            assert!(!texts.iter().any(|(t, _)| t.starts_with("Say hello")), "the rest must wait for Continue");
         }
-
         app.settings.look = crate::look_style::Look::Original;
-        let size = vec2(920.0, 720.0);
-        run(
-            &mut app,
-            size,
-            vec![Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-        );
-        assert!(app.show_privacy_notice && app.show_mode_picker, "Escape is not a choice");
-
-        for _ in 0..3 {
-            run(&mut app, size, vec![]);
-        }
-        let texts = run(&mut app, size, vec![]);
-        let at = texts.iter().find(|(t, _)| t == "Continue").unwrap().1.center();
-        let button = |pressed| Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
+        let size = sizes[0];
+        let escape = Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        run(&mut app, size, vec![Event::PointerMoved(at), button(true), button(false)]);
-        assert!(!app.show_privacy_notice);
+        first_launch_frame(&mut app, &ctx, size, vec![escape]);
+        assert_eq!(app.first_launch.as_ref().unwrap().moment, Moment::Privacy, "Escape is not a choice");
+        app.sync_capture_paused(&ctx);
+        assert!(app.core.capture_paused.load(std::sync::atomic::Ordering::Relaxed));
+
+        first_launch_click(&mut app, &ctx, size, "Continue");
+        assert_eq!(app.first_launch.as_ref().unwrap().moment, Moment::Language);
         assert!(!app.settings.privacy_notice_pending);
+        assert!(app.settings.first_launch_pending, "quitting now must bring the rest back");
         assert!(!app.settings.auto_check_updates, "Continue keeps the reader's choice");
-        for _ in 0..2 {
-            run(&mut app, size, vec![]);
+        drop(app);
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    fn first_launch_with_speech_inside_goes_from_language_to_the_first_try() {
+        use crate::ui::first_launch::Moment;
+        use eframe::egui::{self, vec2};
+
+        let path = test_profile("first-launch-full");
+        let mut app = make_test_app(&path);
+        open_first_launch(&mut app, Some(crate::models::COHERE_NANO_ID));
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let size = vec2(960.0, 720.0);
+        let moment = |app: &super::DraftrApp| app.first_launch.as_ref().map(|f| f.moment);
+        app.snap.engine = super::EngineState::Ready("test".into());
+        first_launch_click(&mut app, &ctx, size, "Continue");
+        for _ in 0..4 {
+            first_launch_frame(&mut app, &ctx, size, vec![]);
         }
-        let texts = run(&mut app, size, vec![]);
-        assert!(texts.iter().any(|(t, _)| t == "Choose your Draftr mode"));
+        let texts = first_launch_frame(&mut app, &ctx, size, vec![]);
+        if !cfg!(target_os = "macos") {
+            assert!(texts.iter().any(|(t, _)| t == "Speech for English is already here. Nothing has to be downloaded."));
+        }
+        assert!(!texts.iter().any(|(t, _)| t.starts_with("Download ")));
+        first_launch_click(&mut app, &ctx, size, "Continue");
+        assert_eq!(moment(&app), Some(Moment::Arriving));
+        first_launch_click(&mut app, &ctx, size, "Full Workspace");
+        first_launch_click(&mut app, &ctx, size, "Continue");
+        assert_eq!(moment(&app), Some(Moment::Clean));
+        app.first_launch.as_mut().unwrap().finish_turn();
+        first_launch_click(&mut app, &ctx, size, "Try it with your voice");
+        assert_eq!(moment(&app), Some(Moment::Voice));
+        app.sync_capture_paused(&ctx);
+        assert!(!app.core.capture_paused.load(std::sync::atomic::Ordering::Relaxed), "the first try listens");
+
+        app.core.emit(crate::engine::UiEvent::HomeSandbox("Let's meet Tuesday.".into()));
+        app.core.emit(crate::engine::UiEvent::History(crate::storage::HistoryEntry {
+            raw: "Um, let's meet Monday, sorry, Tuesday.".into(),
+            cleaned: "Let's meet Tuesday.".into(),
+            outcome: "voice test".into(),
+            kind: "voice_test".into(),
+            ..Default::default()
+        }));
+        app.drain_events();
+        assert!(app.dictate_ui.sandbox_text.is_empty(), "the first try stays in the first launch");
+        first_launch_click(&mut app, &ctx, size, "Finish");
+        assert_eq!(moment(&app), Some(Moment::End(true)));
+        first_launch_click(&mut app, &ctx, size, "Open Draftr");
+        assert!(app.first_launch.is_none());
+        assert!(app.settings.mode_chosen && !app.settings.dictation_only && !app.settings.first_launch_pending);
+        drop(app);
+        remove_test_profile(&path);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn first_launch_without_a_model_offers_one_that_knows_the_language() {
+        use crate::ui::first_launch::Moment;
+        use eframe::egui::{self, vec2};
+
+        let path = test_profile("first-launch-small");
+        let mut app = make_test_app(&path);
+        open_first_launch(&mut app, None);
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        for size in [vec2(960.0, 720.0), vec2(480.0, 760.0), vec2(480.0, 560.0)] {
+            let mut screens = crate::ui::first_launch::FirstLaunch::new(true, "en");
+            screens.moment = Moment::Language;
+            app.first_launch = Some(Box::new(screens));
+            app.settings.speech_language = "en".into();
+            for (hello, code, button) in
+                [("Hola", "es", "Download 528 MB"), ("Merhaba", "tr", "Download 583 MB"), ("Another", "auto", "Download 583 MB")]
+            {
+                first_launch_click(&mut app, &ctx, size, hello);
+                assert_eq!(app.settings.speech_language, code);
+                for _ in 0..4 {
+                    first_launch_frame(&mut app, &ctx, size, vec![]);
+                }
+                let texts = first_launch_frame(&mut app, &ctx, size, vec![]);
+                assert!(texts.iter().any(|(t, _)| t == button), "{button} missing for {code} at {size:?}: {texts:?}");
+            }
+            first_launch_click(&mut app, &ctx, size, "Not now");
+            assert_eq!(app.first_launch.as_ref().unwrap().moment, Moment::End(false));
+        }
+        first_launch_click(&mut app, &ctx, vec2(960.0, 720.0), "Open Draftr");
+        assert!(app.first_launch.is_none() && !app.settings.first_launch_pending);
+        drop(app);
+        remove_test_profile(&path);
     }
 
     #[test]
@@ -27384,6 +27367,7 @@ mod close_policy_tests {
         let mut fresh = crate::storage::Settings::default();
         let baseline = super::prepare_startup_settings_baseline(&mut fresh, true, false);
         assert!(!baseline.privacy_notice_pending && fresh.privacy_notice_pending);
+        assert!(!baseline.first_launch_pending && fresh.first_launch_pending);
         let json = serde_json::to_string(&fresh).unwrap();
         let reloaded: crate::storage::Settings = serde_json::from_str(&json).unwrap();
         assert!(reloaded.privacy_notice_pending);
@@ -27391,11 +27375,11 @@ mod close_policy_tests {
         // People who already use Draftr aren't stopped by it.
         let mut existing: crate::storage::Settings = serde_json::from_str("{}").unwrap();
         super::prepare_startup_settings_baseline(&mut existing, false, false);
-        assert!(!existing.privacy_notice_pending);
+        assert!(!existing.privacy_notice_pending && !existing.first_launch_pending);
     }
 
     #[test]
-    fn dictation_only_first_run_picker_and_shell_render_cleanly() {
+    fn dictation_only_shell_renders_cleanly() {
         use eframe::egui::{self, vec2, Pos2, Rect, ViewportCommand, ViewportId};
 
         fn gather_texts(shape: &egui::Shape, out: &mut Vec<(Pos2, String)>) {
@@ -27428,166 +27412,10 @@ mod close_policy_tests {
 
         let p = app.settings.theme.palette();
 
-        // 1. First-run mode picker renders both cards at 920x720 (side-by-side) and 480x760 (stacked).
-        app.show_mode_picker = true;
-        for size in [vec2(920.0, 720.0), vec2(480.0, 760.0)] {
-            let mut texts = Vec::new();
-            for _ in 0..2 {
-                let out = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        let _ = app.render_shell(ctx, &p);
-                    },
-                );
-                texts.clear();
-                for c in &out.shapes {
-                    gather_texts(&c.shape, &mut texts);
-                }
-            }
-            if size.x < 560.0 {
-                // Scroll inside the 380px-tall modal ScrollArea so the second stacked card & footer render into view.
-                let mut scrolled_texts = texts.clone();
-                let mut sim_time = 1.0_f64;
-                for frame in 0..5 {
-                    let mut events = vec![egui::Event::PointerMoved(egui::pos2(240.0, 380.0))];
-                    if frame < 3 {
-                        events.push(egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: vec2(0.0, -240.0),
-                            modifiers: egui::Modifiers::NONE,
-                        });
-                    }
-                    let out = ctx.run(
-                        egui::RawInput {
-                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                            time: Some(sim_time),
-                            events,
-                            ..Default::default()
-                        },
-                        |ctx| {
-                            let _ = app.render_shell(ctx, &p);
-                        },
-                    );
-                    sim_time += 0.15;
-                    for c in &out.shapes {
-                        gather_texts(&c.shape, &mut scrolled_texts);
-                    }
-                }
-                for expected in [
-                    "Choose your Draftr mode",
-                    "Dictation Only",
-                    "Full Workspace",
-                    "Start in Dictation Only",
-                    "Start in Full Workspace",
-                    "You can switch between modes anytime in one click without losing any data.",
-                ] {
-                    assert!(
-                        scrolled_texts.iter().any(|(_, t)| t.contains(expected)),
-                        "mode picker at {size:?} missing '{expected}'"
-                    );
-                }
-                let d_y = scrolled_texts
-                    .iter()
-                    .find(|(_, t)| t == "Dictation Only")
-                    .map(|(pos, _)| pos.y)
-                    .unwrap();
-                let f_y = scrolled_texts
-                    .iter()
-                    .find(|(_, t)| t == "Full Workspace")
-                    .map(|(pos, _)| pos.y)
-                    .unwrap();
-                assert!(
-                    f_y > d_y + 80.0,
-                    "cards should stack vertically at {size:?}: d_y={d_y}, f_y={f_y}"
-                );
-                continue;
-            }
-            for expected in [
-                "Choose your Draftr mode",
-                "Dictation Only",
-                "Full Workspace",
-                "Start in Dictation Only",
-                "Start in Full Workspace",
-                "You can switch between modes anytime in one click without losing any data.",
-            ] {
-                assert!(
-                    texts.iter().any(|(_, t)| t.contains(expected)),
-                    "mode picker at {size:?} missing '{expected}'; got texts={texts:?}"
-                );
-            }
-            for (_, txt) in &texts {
-                assert!(
-                    !txt.contains('\u{2713}') && !txt.contains('\u{25be}'),
-                    "mode picker at {size:?} has tofu glyph in {txt:?}"
-                );
-            }
-            let d_pos = texts
-                .iter()
-                .find(|(_, t)| t == "Start in Dictation Only")
-                .map(|(pos, _)| *pos)
-                .unwrap();
-            let f_pos = texts
-                .iter()
-                .find(|(_, t)| t == "Start in Full Workspace")
-                .map(|(pos, _)| *pos)
-                .unwrap();
-            assert!(
-                (d_pos.y - f_pos.y).abs() < 40.0 && f_pos.x > d_pos.x + 120.0,
-                "cards should sit side-by-side at {size:?}: d={d_pos:?}, f={f_pos:?}"
-            );
-        }
-
-        // Clicking "Start in Dictation Only" selects Dictation Only and clears show_mode_picker.
-        let mut click_pos = None;
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = app.render_shell(ctx, &p);
-            },
-        );
-        let mut texts = Vec::new();
-        for c in &out.shapes {
-            gather_texts(&c.shape, &mut texts);
-        }
-        if let Some((pos, _)) = texts.iter().find(|(_, t)| t == "Start in Dictation Only") {
-            click_pos = Some(egui::pos2(pos.x + 16.0, pos.y + 6.0));
-        }
-        let cp = click_pos.expect("Start in Dictation Only CTA position");
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 720.0))),
-                events: vec![
-                    egui::Event::PointerMoved(cp),
-                    egui::Event::PointerButton {
-                        pos: cp,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: cp,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = app.render_shell(ctx, &p);
-            },
-        );
-        assert!(!app.show_mode_picker);
-        assert!(app.settings.dictation_only);
+        app.set_dictation_only(true);
         assert!(app.settings.mode_chosen);
 
-        // 2. Dictation Only shell renders cleanly at 920x720 and 480x760 Compact.
+        // Dictation Only shell renders cleanly at 920x720 and 480x760 Compact.
         for size in [vec2(920.0, 720.0), vec2(480.0, 760.0)] {
             app.page = super::Page::Dictate;
             let mut texts = Vec::new();
@@ -28219,28 +28047,8 @@ mod close_policy_tests {
             "Dictation Only must hide Full Workspace CTAs and walkthrough button"
         );
 
-        // Mode Picker Esc defaults to Full Workspace and ChecklistReset clears all milestones atomically.
-        app.show_mode_picker = true;
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 760.0))),
-                events: vec![egui::Event::Key {
-                    key: egui::Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = app.render_shell(ctx, &p);
-            },
-        );
-        assert!(!app.show_mode_picker);
-        assert!(!app.settings.dictation_only);
-        assert!(app.settings.mode_chosen);
-
+        // ChecklistReset clears all milestones at once.
+        app.set_dictation_only(false);
         app.checklist.mark_done("first_dictation");
         app.checklist.dismiss();
         app.handle_actions(&ctx, vec![UiAction::ChecklistReset]);
@@ -33010,7 +32818,7 @@ mod close_policy_tests {
         app.settings.dictation_only = false;
         app.settings.mode_chosen = false;
         app.saved.mode_chosen = false;
-        app.show_mode_picker = true;
+        open_first_launch(&mut app, None);
         app.show_whats_new = false;
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -33058,24 +32866,17 @@ mod close_policy_tests {
             v
         };
 
-        // 1. Fresh profile Mode Picker renders without What's New colliding and persists chosen mode.
-        let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        // 1. The first launch renders without What's New colliding and persists the chosen mode.
+        for _ in 0..3 {
+            let _ = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
+        }
         let out = run_shell(&mut app, vec2(960.0, 720.0), vec![]);
         let texts = collect_texts(&out);
-        assert!(texts.iter().any(|(t, _)| t == "Choose your Draftr mode"));
+        assert!(texts.iter().any(|(t, _)| t == crate::ui::first_launch::PRIVACY_TITLE));
         assert!(!app.show_whats_new);
-        let _ = run_shell(
-            &mut app,
-            vec2(960.0, 720.0),
-            vec![Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-        );
-        assert!(!app.show_mode_picker && app.settings.mode_chosen && !app.settings.dictation_only);
+        app.first_launch.as_mut().unwrap().dictation_only = false;
+        app.finish_first_launch();
+        assert!(app.first_launch.is_none() && app.settings.mode_chosen && !app.settings.dictation_only);
         let m2_settings_path = path.join("settings.json");
         let mut pre_choice_saved = crate::storage::Settings {
             mode_chosen: false,

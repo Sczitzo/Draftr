@@ -211,6 +211,8 @@ pub enum UiEvent {
     History(HistoryEntry),
     Retained { text: String, reason: String, kind: RetainedKind },
     HomeSandbox(String),
+    /// Someone tried to dictate while speech isn't available.
+    SpeechMissing,
     ToWorkspace {
         text: String,
         draft: Option<(u64, u64)>,
@@ -4849,6 +4851,7 @@ fn handle_dictation_start(
         EngineState::Unavailable(e) => {
             core.set_status(format!("Can't record: speech isn't available ({e})."));
             core.cue(Cue::Error);
+            core.emit(UiEvent::SpeechMissing);
             return;
         }
     }

@@ -368,6 +368,15 @@ pub fn managed_speech_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> 
     Some(speech_models_dir().join(entry.filename))
 }
 
+/// True when Draftr has no speech model at all, as after the small download.
+pub fn no_speech_model(settings: &Settings) -> bool {
+    !cfg!(target_os = "macos")
+        && !storage::effective_speech_model(&settings.speech_model).is_file()
+        && installed_transcribe_models().is_empty()
+        && installed_managed_whisper_models(&speech_models_dir()).is_empty()
+        && !Path::new(settings.whisper_model.trim()).is_file()
+}
+
 /// Whether words appear while someone is still speaking. Other models show them after the
 /// recording, or in parts during a long one (see `Speech::supports_speculative_tail`).
 pub fn shows_live_words(speech_id: &str) -> bool {
@@ -3512,8 +3521,9 @@ mod tests {
         assert!(mgr.cancel.load(Ordering::Relaxed) && !mgr.discard.load(Ordering::Relaxed));
         mgr.cancel();
         assert!(mgr.discard.load(Ordering::Relaxed));
-        // Only the Cancel button may remove it. Quitting and updating use `stop_for_exit`.
-        for (name, source, cancels) in [("app.rs", include_str!("app.rs"), 1), ("runtime.rs", include_str!("runtime.rs"), 0)] {
+        // Only the two buttons that stop a download may remove it, in Settings and in the first
+        // launch. Quitting and updating use `stop_for_exit`.
+        for (name, source, cancels) in [("app.rs", include_str!("app.rs"), 2), ("runtime.rs", include_str!("runtime.rs"), 0)] {
             assert_eq!(source.matches("installer.cancel()").count(), cancels, "{name}");
         }
     }

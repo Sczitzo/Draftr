@@ -48,6 +48,7 @@ FANTASY = "Fantasy Accessory SFX Library"
 # Asset folder -> (licence, names that NOTICE.md must credit). Every file must match a pattern.
 ASSETS = {
     "assets/fonts": ("OFL-1.1", ("Sora",), r"Sora-SemiBold\.ttf"),
+    "assets/first-launch": ("OFL-1.1", ("Noto Sans",), r"(ja|zh|ko|ar|ru|hi)-(hello|sentence)\.png"),
     "assets/sounds": ("CC0-1.0", (VCSL, FANTASY), r"(deck|line)-[a-z]+(-2)?\.wav"),
 }
 

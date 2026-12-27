@@ -395,6 +395,7 @@ pub(crate) fn prepare_startup_settings_baseline(
     }
     if is_fresh_install && !preview {
         settings.privacy_notice_pending = true;
+        settings.first_launch_pending = true;
     }
     saved_baseline
 }

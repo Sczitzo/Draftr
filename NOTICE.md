@@ -32,6 +32,10 @@ Windows tray icon:
 Embedded brand font (`assets/fonts/Sora-SemiBold.ttf`, converted to static SemiBold from Google Fonts):
 - Sora (https://github.com/sora-xor/sora-font, commit `7f9a9c5d0ccd1c099cfac420aa27133df1c5fdc4`, SIL Open Font License 1.1)
 
+First launch:
+- ab_glyph v0.2.32 (https://github.com/alexheretic/ab-glyph, Apache-2.0 License) draws the words in the ruled lines. egui already used it.
+- Greetings and sentences in six scripts (`assets/first-launch/*.png`), drawn as pictures from Noto Sans, Noto Sans Arabic, Devanagari, JP, KR and SC (https://github.com/google/fonts, commit `d50d12f162efc7bde4ce60f64b03949c56c9f317`, folder `ofl`, SIL Open Font License 1.1). The fonts themselves don't ship.
+
 Embedded sound recordings for the Command deck and The Line styles (`assets/sounds/*.wav`, cut, tuned and mixed for Draftr; both sources are public domain under CC0 1.0):
 - Versilian Community Sample Library (https://github.com/sgossner/VCSL, commit `c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e`, CC0 1.0): hand chimes, wine glasses, marimba, ocarina
 - Fantasy Accessory SFX Library by janschupke (https://opengameart.org/content/fantasy-accessory-sfx-library, `accessory.zip`, SHA-256 `1d1166b2469be771d8894cd77ffcd6d500bcb676e2b6cb1c9cecacf97e957217`, CC0 1.0): glass vials, glass and clay bottles, wooden bowl
