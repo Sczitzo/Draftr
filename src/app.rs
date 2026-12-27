@@ -1028,7 +1028,8 @@ impl DraftrApp {
             winput::spawn_hotkey_thread(core.clone());
         }
         let icon_accent = crate::look::icon_accent(&settings);
-        install_look_fonts(&cc.egui_ctx, settings.effective_look());
+        let look = LookKey::of(&settings, crate::look::Room::Talk);
+        install_look_fonts(&cc.egui_ctx, look.look, look.script);
         theme::apply(
             &cc.egui_ctx,
             &crate::look::active_palette(&settings, crate::look::Room::Talk),
@@ -11801,8 +11802,8 @@ impl DraftrApp {
         self.sync_look_room();
         let key = LookKey::of(&self.settings, self.look_room);
         if self.applied != Some(key) {
-            if self.applied.map(|k| k.look) != Some(key.look) {
-                install_look_fonts(ctx, key.look);
+            if self.applied.map(|k| (k.look, k.script)) != Some((key.look, key.script)) {
+                install_look_fonts(ctx, key.look, key.script);
             }
             theme::apply(ctx, &self.palette(), self.settings.zoom);
             if self.applied.map(|k| (k.theme, k.look, k.night)) != Some((key.theme, key.look, key.night)) {
@@ -20568,6 +20569,8 @@ struct LookKey {
     night: bool,
     room: crate::look::Room,
     zoom: u32,
+    /// Japanese, Chinese or Korean dictations need one more of the computer's fonts.
+    script: Option<&'static str>,
 }
 
 impl LookKey {
@@ -20580,17 +20583,43 @@ impl LookKey {
             // Only the Line changes color between rooms.
             room: if look == crate::look_style::Look::Line { room } else { crate::look::Room::Talk },
             zoom: s.zoom.to_bits(),
+            script: ["ja", "zh", "ko"].into_iter().find(|code| *code == s.speech_language),
         }
     }
 }
 
 pub(crate) fn install_fonts(ctx: &egui::Context) {
-    install_look_fonts(ctx, crate::look_style::Look::Original);
+    install_look_fonts(ctx, crate::look_style::Look::Original, None);
+}
+
+/// The computer's own font for a script that Draftr's usual fonts don't have. These files are large,
+/// so only the one for the chosen speech language is read.
+fn script_font(script: &str) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        let names: &[&str] = match script {
+            "ja" => &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"],
+            "zh" => &["msyh.ttc", "simsun.ttc"],
+            _ => &["malgun.ttf", "gulim.ttc"],
+        };
+        let dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+        names.iter().find_map(|name| std::fs::read(dir.join(name)).ok())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = script;
+        std::fs::read("/System/Library/Fonts/Supplemental/Arial Unicode.ttf").ok()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = script;
+        None
+    }
 }
 
 /// Command deck reads in Bahnschrift, which comes with Windows. The Line keeps Segoe for reading and
 /// uses Draftr's own Sora for headings.
-pub(crate) fn install_look_fonts(ctx: &egui::Context, look: crate::look_style::Look) {
+pub(crate) fn install_look_fonts(ctx: &egui::Context, look: crate::look_style::Look, script: Option<&str>) {
     let mut fonts = FontDefinitions::default();
     let base: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut prop = base.clone();
@@ -20700,6 +20729,12 @@ pub(crate) fn install_look_fonts(ctx: &egui::Context, look: crate::look_style::L
     if look == crate::look_style::Look::Line {
         humanist.insert(0, "sora-semibold".into());
         serif.insert(0, "sora-semibold".into());
+    }
+    if let Some(font) = script.and_then(script_font) {
+        fonts.font_data.insert("script".into(), Arc::new(FontData::from_owned(font)));
+        for family in [&mut prop, &mut semi, &mut humanist, &mut serif, &mut transcript, &mut brand] {
+            family.push("script".into());
+        }
     }
     fonts.families.insert(FontFamily::Name("lantern-transcript".into()), transcript);
     fonts.families.insert(FontFamily::Proportional, prop);
@@ -27388,6 +27423,31 @@ mod close_policy_tests {
         assert!(app.settings.mode_chosen && !app.settings.dictation_only && !app.settings.first_launch_pending);
         drop(app);
         remove_test_profile(&path);
+    }
+
+    #[test]
+    fn a_dictation_shows_in_its_own_script() {
+        use eframe::egui;
+        for (script, words) in [("ja", "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}"), ("zh", "\u{4f60}\u{597d}"), ("ko", "\u{c548}\u{b155}")] {
+            let mut settings = crate::storage::Settings { speech_language: script.into(), ..Default::default() };
+            let key = super::LookKey::of(&settings, crate::look::Room::Talk);
+            assert_eq!(key.script, Some(script));
+            settings.speech_language = "en".into();
+            assert_ne!(key, super::LookKey::of(&settings, crate::look::Room::Talk), "a new language brings its font");
+            if super::script_font(script).is_none() {
+                eprintln!("this computer has no font for {script}");
+                continue;
+            }
+            for look in [crate::look_style::Look::Original, crate::look_style::Look::CommandDeck, crate::look_style::Look::Line] {
+                let ctx = egui::Context::default();
+                super::install_look_fonts(&ctx, look, Some(script));
+                let _ = ctx.run(egui::RawInput::default(), |_| {});
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Name("lantern-transcript".into())] {
+                    let font = egui::FontId::new(16.0, family);
+                    assert!(ctx.fonts(|f| f.has_glyphs(&font, words)), "{script} in {look:?}");
+                }
+            }
+        }
     }
 
     #[test]

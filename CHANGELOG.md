@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - When a download fails, the message says what went wrong and how much is saved.
 - New first launch. After the privacy summary, Draftr asks which language you speak, gets a speech model that knows it if it needs one, and lets you try your voice before you start. It keeps going if you close the window, and carries on if you quit. On a PC without a graphics card, or with Windows animations off, the picture stays still.
 - If Draftr finds no speech model, as after deleting the folder it was in, it offers to download one instead of only saying that speech is unavailable.
+- When you speak Japanese, Chinese or Korean, Draftr's own windows show your words with your computer's font for it. They used to show empty boxes.
 - If no speech model works yet, Draftr uses the one you download as soon as it arrives. If one already works, you still choose when to switch.
 
 ## [1.30.0] - 2026-12-27

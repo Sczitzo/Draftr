@@ -83,7 +83,7 @@ impl Stage {
         app.sync_look_room();
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        install_look_fonts(&ctx, look);
+        install_look_fonts(&ctx, look, None);
         // Tall enough that nothing has to scroll into view first.
         let stage = Self { ctx, size: vec2(window.2, window.3.max(1700.0)) };
         stage.run(app, vec![]);
