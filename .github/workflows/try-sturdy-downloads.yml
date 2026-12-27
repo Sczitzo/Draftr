@@ -18,4 +18,4 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --bin draftr download:: -- --include-ignored --nocapture
+      - run: 'cargo test --locked --bin draftr download:: -- --include-ignored --nocapture'
