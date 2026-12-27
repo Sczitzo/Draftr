@@ -15,6 +15,7 @@ mod dashboard_state;
 mod deeplink;
 mod diagnostics;
 mod dictionary;
+mod download;
 mod engine;
 mod file_import;
 mod formatting;

@@ -102,7 +102,7 @@ mod tests {
                         *secured += 1;
                     } else if !rest[..end].contains("try_proxy_from_env(false)") {
                         // Updates and model downloads.
-                        assert!(["updater.rs", "models.rs"].contains(&name), "{name}:{line}");
+                        assert!(["updater.rs", "download.rs"].contains(&name), "{name}:{line}");
                     }
                 }
                 for default in ["ureq::get(", "ureq::post(", "ureq::agent()", "ClientConfig::builder()", "tls_with_config(req, tcp, None, None)"] {

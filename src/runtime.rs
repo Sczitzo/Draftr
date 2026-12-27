@@ -213,7 +213,7 @@ impl DraftrRuntime {
 
     // Final exit is separate from a refused quit and a pending updater restart.
     pub(crate) fn cancel_exit_jobs(&self, feedback: Option<Arc<AtomicBool>>) {
-        self.installer.cancel();
+        self.installer.stop_for_exit();
         self.benchmarker.cancel();
         if let Some(cancel) = feedback {
             cancel.store(true, Ordering::Release);

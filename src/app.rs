@@ -13007,7 +13007,7 @@ impl DraftrApp {
                 self.core
                     .benchmark_active
                     .store(self.runtime.benchmarker.is_active(), Ordering::Relaxed);
-                self.runtime.installer.cancel();
+                self.runtime.installer.stop_for_exit();
                 self.runtime.tray = None;
                 winput::shutdown_clipboard();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -13072,7 +13072,7 @@ impl DraftrApp {
         self.core
             .benchmark_active
             .store(self.runtime.benchmarker.is_active(), Ordering::Relaxed);
-        self.runtime.installer.cancel();
+        self.runtime.installer.stop_for_exit();
         self.runtime.updater.cancel_or_postpone();
         storage::flush_history_updates();
         winput::shutdown_clipboard();
