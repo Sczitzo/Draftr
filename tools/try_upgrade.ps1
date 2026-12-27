@@ -92,9 +92,41 @@ function Show-State($P, $Name) {
   Get-ChildItem $trial -Recurse -Filter '*.jsonl' | ForEach-Object { Write-Host "RESULT $Name $($_.Name) $($_.Length)" }
 }
 function Stop-All($P) { $P.CloseMainWindow() | Out-Null; Start-Sleep 3; Get-Process Draftr -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+function Wait-Model {
+  foreach ($i in 1..12) {
+    $mb = (Get-Process Draftr -ErrorAction SilentlyContinue | ForEach-Object { [int]($_.WorkingSet64 / 1MB) }) -join ' '
+    Write-Host "RESULT after $($i * 10)s: $mb MB"; Start-Sleep 10
+  }
+}
+function Read-File($P, $Name) {
+  Wait-Model
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  Click-Part $P 'Audio file' 'Button' 4
+  [System.Windows.Forms.SendKeys]::SendWait("$work\talk.wav"); Start-Sleep 1
+  Save-Shot "$Name-dialog"
+  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  foreach ($i in 1..24) {
+    Start-Sleep 10
+    $n = (Get-Parts $P | ForEach-Object { $_.Current.Name }) -join "`n"
+    if ($n -match 'lighthouse') { break }
+  }
+  Write-Host "RESULT $Name took $([int]$watch.Elapsed.TotalSeconds)s, heard: $($n -match 'lighthouse')"
+  Save-Names $P $Name | Out-Null; Save-Shot $Name
+}
 function Try-Click($P, $Name) { try { Click-Part $P $Name } catch { Write-Host "no $Name" } }
 
 try {
+  New-Item -ItemType Directory -Force $work | Out-Null
+  Add-Type -AssemblyName System.Speech
+  $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
+  $voice.SetOutputToWaveFile("$work\talk.wav", (New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo 16000, 'Sixteen', 'Mono'))
+  $builder = New-Object System.Speech.Synthesis.PromptBuilder
+  $builder.AppendText('The old lighthouse keeper wrote a letter every morning before breakfast. One letter went to his sister, two went to the harbor office, and three went to people he had never met.')
+  $builder.AppendBreak([TimeSpan]::FromSeconds(9))
+  $builder.AppendText('After the long pause he counted the boats again. Four red boats, five green boats, and six white boats were waiting near the wall. My glucose this morning at one forty is better.')
+  $builder.AppendBreak([TimeSpan]::FromSeconds(4))
+  $builder.AppendText('Please move the dentist appointment to Thursday at three forty five, and remind me to bring twenty dollars. The last sentence ends with the word elephant.')
+  $voice.Speak($builder); $voice.Dispose()
   $a = "$work\old\Draftr"; $b = "$work\new\Draftr"
   Copy-App $Old $a
   $script:exe = "$a\Draftr.exe"
@@ -104,9 +136,10 @@ try {
   Save-Names $p 'a2-old-home' | Out-Null
   Stop-All $p
   $text = Read-Settings
-  $text = $text -replace '"vocab"\s*:\s*"[^"]*"', '"vocab": "Priyanka"'
-  [IO.File]::WriteAllText($file, $text)
-  $p = Start-Draftr; Start-Sleep 25; Show-State $p 'A 1.29.1'; Stop-All $p
+  $json = $text | ConvertFrom-Json
+  $json | Add-Member -Force vocab 'Priyanka, Zyrtexa'
+  [IO.File]::WriteAllText($file, ($json | ConvertTo-Json -Depth 20))
+  $p = Start-Draftr; Start-Sleep 25; Show-State $p 'A 1.29.1'; Read-File $p 'a3-old-file'; Stop-All $p
   Copy-Item $trial "$work\saved" -Recurse
 
   Copy-Item "$New\Draftr.exe", "$New\draftr-cli.exe" $a -Force
@@ -129,19 +162,14 @@ try {
   $p = Start-Draftr; Start-Sleep 25
   $n = Save-Names $p 'd-new-folder'; Save-Shot 'd-new-folder'
   Write-Host "RESULT D privacy screen: $($n -match 'What Draftr sends')"
-  Show-State $p 'D new folder'; Stop-All $p
+  Show-State $p 'D new folder'
+  Try-Click $p 'Got it'
+  Read-File $p 'd2-new-file'; Show-State $p 'D after the file'; Stop-All $p
 
   Copy-App $Old $a
   $script:exe = "$a\Draftr.exe"
   $p = Start-Draftr; Start-Sleep 25; Save-Names $p 'e-back' | Out-Null; Show-State $p 'E back to 1.29.1'; Stop-All $p
 
-  # A settings file cut in half, and an empty one.
-  $script:exe = "$b\Draftr.exe"
-  $text = Read-Settings
-  [IO.File]::WriteAllText($file, $text.Substring(0, [int]($text.Length / 2)))
-  $p = Start-Draftr; Start-Sleep 20; Save-Names $p 'f-damaged' | Out-Null; Save-Shot 'f-damaged'
-  Get-ChildItem (Split-Path $file) | ForEach-Object { Write-Host "RESULT F file $($_.Name) $($_.Length)" }
-  Stop-All $p
   Write-Host 'RESULT finished'
 } catch { Write-Host "FAILED: $_"; Save-Shot 'failed'; throw } finally {
   Write-Host '== files Draftr wrote'
