@@ -248,6 +248,7 @@ fn transcribe_chunks(
         if rms(chunk) < 1e-4 {
             continue;
         }
+        let heard_before = !parts.is_empty();
         let t = run(chunk)?;
         if !t.is_empty() {
             parts.push(t);
@@ -264,10 +265,15 @@ fn transcribe_chunks(
                 if is_canceled() {
                     return Err("Cancelled.".into());
                 }
-                // This second try is a bonus, so a failure here must not cost the words already heard.
+                // This second try is a bonus, so a failure here must not cost the chunks before it.
+                // A live piece is one chunk, and there the error makes Finish listen to it all again.
                 let t = match run(part) {
-                    Err(e) if parts.is_empty() || is_canceled() => return Err(e),
-                    t => t.unwrap_or_default(),
+                    Err(e) if !heard_before || is_canceled() => return Err(e),
+                    Err(_) => {
+                        missed = true;
+                        String::new()
+                    }
+                    Ok(t) => t,
                 };
                 if t.is_empty() {
                     lost += voiced_samples(part, silence_rms);
