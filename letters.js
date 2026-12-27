@@ -27,7 +27,7 @@ const SHAPES = {
   raven: { w: 400, h: 400, draw(c) { c.fillStyle = '#d9702a'; c.beginPath(); c.arc(200, 200, 182, 0, 7); c.fill(); raven(c); },
     under(c) { const g = c.createRadialGradient(200, 200, 10, 200, 200, 190); g.addColorStop(0, '#fff0c2'); g.addColorStop(.62, '#ffcf80'); g.addColorStop(1, '#ffa45c'); c.fillStyle = g; c.beginPath(); c.arc(200, 200, 190, 0, 7); c.fill();
       const b = document.createElement('canvas'); b.width = b.height = 800; const d = b.getContext('2d'); d.scale(2, 2); raven(d); c.globalAlpha = .74; c.drawImage(b, 0, 0, 400, 400); c.globalAlpha = 1; },
-    birds: [[-.02, .1, 20], [.05, .03, 16], [1.0, .16, 15]] },
+    birds: [[-.02, .1, 20], [.05, .03, 16], [.93, .07, 15]] },
   wave: { w: 480, h: 340, draw(c, row) {
     [34, 74, 128, 210, 160, 268, 120, 232, 96, 60].forEach((h, i) => { c.fillStyle = i % 3 === 1 ? AMBER : BLUE; c.beginPath(); c.roundRect(4 + i * 25, 170 - h / 2, 17, h, 8); c.fill(); });
     c.fillStyle = INK; const mid = Math.round(170 / row), step = Math.max(2, Math.round(34 / row)); [206, 172, 206, 142, 196, 206, 118].forEach((w, i) => c.fillRect(272, (mid + (i - 3) * step) * row, w, row * .9)); } },
@@ -36,7 +36,7 @@ const SHAPES = {
 const shape = SHAPES[box.dataset.shape]; if (!shape) return;
 let seed = 11; const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
 const ease = x => { x = Math.max(0, Math.min(1, x)); return x * x * x * (x * (6 * x - 15) + 10); };
-const cv = document.createElement('canvas'), ctx = cv.getContext('2d'); if (!ctx || !ctx.roundRect) return;
+const cv = document.createElement('canvas'), ctx = cv.getContext('2d'); if (!ctx || !ctx.roundRect) { box.innerHTML = box.textContent; return; } /* an older browser gets the still picture */
 cv.className = 'letters'; cv.setAttribute('aria-hidden', 'true');
 let set = [], W, H, size, solid, spot;
 

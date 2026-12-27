@@ -4,18 +4,18 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Draftr benchmarks: offline dictation speed and accuracy</title>
-  <meta name="description" content="How fast and accurate Draftr is on Windows and Mac, with dates, versions, machines and raw data, and timed side by side with Wispr Flow and Superwhisper.">
+  <meta name="description" content="How fast and accurate Draftr is on Windows and Mac, with dates, versions, computers and full reports, and timed side by side with Wispr Flow and Superwhisper.">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <link rel="canonical" href="https://sczitzo.github.io/Draftr/benchmarks.html">
   <link rel="icon" type="image/png" href="favicon.png">
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Draftr">
   <meta property="og:title" content="Draftr benchmarks: offline dictation speed and accuracy">
-  <meta property="og:description" content="How fast and accurate Draftr is on Windows and Mac, with dates, versions, machines and raw data, and timed side by side with Wispr Flow and Superwhisper.">
+  <meta property="og:description" content="How fast and accurate Draftr is on Windows and Mac, with dates, versions, computers and full reports, and timed side by side with Wispr Flow and Superwhisper.">
   <meta property="og:url" content="https://sczitzo.github.io/Draftr/benchmarks.html">
   <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
   <script type="application/ld+json">
-  {"@context":"https://schema.org","@type":"TechArticle","headline":"Draftr benchmarks: offline dictation speed and accuracy","description":"How fast and accurate Draftr is on Windows and Mac, with dates, versions, machines and raw data, and timed side by side with Wispr Flow and Superwhisper.","url":"https://sczitzo.github.io/Draftr/benchmarks.html","dateModified":"2026-12-27","author":{"@type":"Person","name":"Cam","url":"https://sczitzo.github.io/Draftr/about.html"},"about":{"@type":"SoftwareApplication","name":"Draftr","url":"https://sczitzo.github.io/Draftr/"}}
+  {"@context":"https://schema.org","@type":"TechArticle","headline":"Draftr benchmarks: offline dictation speed and accuracy","description":"How fast and accurate Draftr is on Windows and Mac, with dates, versions, computers and full reports, and timed side by side with Wispr Flow and Superwhisper.","url":"https://sczitzo.github.io/Draftr/benchmarks.html","dateModified":"2026-12-27","author":{"@type":"Person","name":"Cam","url":"https://sczitzo.github.io/Draftr/about.html"},"about":{"@type":"SoftwareApplication","name":"Draftr","url":"https://sczitzo.github.io/Draftr/"}}
   </script>
   <meta name="theme-color" content="#143b86">
   <link rel="preload" href="fonts/sora.woff2" as="font" type="font/woff2" crossorigin>
@@ -42,8 +42,8 @@
     <div class="sky noon" data-tone="dark">
       <div class="in">
         <div>
-          <h1>Every test, with the stopwatch shown.</h1>
-          <p class="sub">Draftr benchmarks for Windows and Mac: speed, accuracy and memory, with the date, the version and the computer beside each number.</p>
+          <h1>Draftr benchmarks, stopwatch and all.</h1>
+          <p class="sub">Speed, accuracy and memory on Windows and Mac, with dates, versions and the computers we used.</p>
         </div>
         <div class="shape" data-shape="watch"><noscript><img src="images/letters-watch.webp" alt="" width="400" height="400"></noscript></div>
       </div>
@@ -63,12 +63,12 @@
         <dl class="figures">
           <div><dt>From letting go of the key to pasted text</dt><dd>363 <small>ms</small></dd><dd class="how">Middle result of 5 live sentences, no graphics card used. Parakeet 0.6B speech model, now a free extra download. Draftr 1.23.1, December 14, 2026.</dd></div>
           <div><dt>The same, with ums and corrections cleaned up by local AI</dt><dd>502 <small>ms</small></dd><dd class="how">Middle result of 5 messy sentences, heard by the same Parakeet model and cleaned by Qwen3 4B on an RTX 4060. Draftr 1.23.1, December 14, 2026.</dd></div>
-          <div><dt>Words wrong with the speech model included today</dt><dd>3 <small>in 239</small></dd><dd class="how">1.26%, on 6 short computer-voiced clips. Cohere Transcribe 2.0 Nano, Draftr 1.27.3, December 22, 2026.</dd></div>
+          <div><dt>Words wrong with the speech model included today</dt><dd>3 <small>in 239</small></dd><dd class="how">1.26%, on 239 words in 4 computer-voiced clips. Cohere Transcribe 2.0 Nano, Draftr 1.27.3, December 22, 2026.</dd></div>
         </dl>
         <p class="sub-note top-note">Windows figures on this page: one Windows 11 PC with an Intel Core i5-14400F, 32 GB of memory and an 8 GB RTX 4060. Your computer will differ.</p>
 
         <h2 id="speech-models" class="sub-heading first">Windows 11 speech model benchmark: Parakeet 0.6B vs. Cohere Transcribe 2.0 Nano (v1.27.3, December 22, 2026)</h2>
-        <p class="plain">The speech model in today’s Windows download got 3 of 239 words wrong. Parakeet, a free extra, got 9 wrong and shows English words while you talk.</p>
+        <p class="plain">The speech model in today’s full Windows download got 3 of 239 words wrong. Parakeet, a free extra, got 9 wrong and shows English words while you talk.</p>
         <p class="sub-note">Measured through Draftr <code>v1.27.3</code>&rsquo;s isolated <code>--speech-worker</code> (<code>transcribe.cpp v0.6.0</code>) across 6 synthetic 16 kHz WAV clips (101.81 s scored audio, 239 scored words; 5 warm runs after 1 cold run per default config, 3 warm runs for Dictionary vocabulary boosting; no LLM cleanup).</p>
         <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Windows 11 speech model benchmark: Parakeet 0.6B vs. Cohere Transcribe 2.0 Nano">
           <table class="compare-table">
@@ -298,7 +298,7 @@
                   <div class="bench3d-val">50.3x<span class="bench3d-unit">RT</span></div>
                 </div>
                 <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 91.4%;"></div></div>
-                <div class="bench3d-meta">macOS Neural Engine · 3.8% WER · 14 MiB helper</div>
+                <div class="bench3d-meta">macOS Neural Engine · 8.79% WER · 14 MiB helper</div>
               </div>
               <div class="bench3d-row">
                 <div class="bench3d-row-top">
@@ -441,12 +441,12 @@
                 <td><strong>Whisper Large v3 Turbo (Q5_0, CPU-only 4t)</strong></td>
                 <td class="num">3.78x real time (23.92 s)</td>
                 <td class="num">2.93% WER (7/239)</td>
-                <td class="num">818.6 MiB</td>
+                <td class="num">807.9 MiB</td>
               </tr>
               <tr>
                 <td><strong>Apple SpeechAnalyzer (OS reference)</strong></td>
                 <td class="num"><span class="benchmark-value">50.29x real time</span> (1.80 s)</td>
-                <td class="num">3.77% WER (synthetic TTS)</td>
+                <td class="num">8.79% WER (21/239)</td>
                 <td class="num">13.8 MiB helper</td>
               </tr>
               <tr>
@@ -466,7 +466,7 @@
         </div>
 
         <h2 id="compared" class="sub-heading">Directly tested desktop dictation comparison: Draftr vs. Wispr Flow &amp; Superwhisper (November 30 to December 1, 2026)</h2>
-        <p class="plain">Three apps, one PC, the same five recordings. Draftr was at version 1.4.3 then.</p>
+        <p class="plain">Three apps, one PC, the same five recordings. Draftr was at version 1.4.3 then. AI editing can change wording, cloud timing includes network delays, and Superwhisper used a toggle shortcut.</p>
         <p class="sub-note">Same PC and same 5 synthetic clips with a 350 ms post-audio hold. Wispr Flow and Superwhisper have not been retested since December 1, 2026.</p>
         <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Directly tested desktop dictation comparison: Draftr vs. Wispr Flow &amp; Superwhisper">
           <table class="compare-table">
@@ -513,7 +513,7 @@
         </div>
 
         <h2 id="open-source" class="sub-heading">Open-source offline voice dictation comparison: Draftr vs. Handy, OpenWhispr &amp; PipeVoice (published repo specs, December 2026)</h2>
-        <p class="plain">What each project says about itself. Nobody put a stopwatch on the other three.</p>
+        <p class="plain">What each project says about itself. We haven’t timed the other three.</p>
         <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Open-source offline voice dictation comparison: Draftr vs. Handy, OpenWhispr &amp; PipeVoice">
           <table class="compare-table">
             <thead>
