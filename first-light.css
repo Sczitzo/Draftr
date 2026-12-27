@@ -46,7 +46,7 @@ a:hover{text-decoration-thickness:2px}
 .scene[data-tone=light]{color:var(--ink)}
 .pin{position:relative;min-height:var(--h);overflow:clip}
 .still{position:absolute;inset:0}.still img,img.still{width:100%;height:100%;object-fit:cover;object-position:50% 62%;display:block}
-.hero .still::after,.end .still::after{content:"";position:absolute;inset:0;background:linear-gradient(rgba(10,19,48,.5),rgba(10,19,48,.34) 50%,rgba(10,19,48,.12))}
+.hero .still::after,.end .still::after{content:"";position:absolute;inset:0;background:linear-gradient(rgba(10,19,48,.5),rgba(10,19,48,.42) 34%,rgba(10,19,48,0) 52%)}
 .hero,.end{background:linear-gradient(#0e1a45,#5a4a86 45%,#f0a37e 62%,#1a2a63 63%,#0b1535)}
 [data-scene=page]{background:linear-gradient(#9cc3ec,#dcebf7 60%,#fff0d8)}
 [data-scene=talk]{background:linear-gradient(#232a63,#5b3f78 60%,#b4637a)}
