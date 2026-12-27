@@ -103,15 +103,17 @@ function Read-File($P, $Name) {
   Click-Part $P 'Audio file' 'Button' 2
   $open = Get-Parts $P | Where-Object { $_.Current.Name -like 'Open audio file*' } | Select-Object -First 1
   Click-Part $P $open.Current.Name 'Button' 4
-  [System.Windows.Forms.SendKeys]::SendWait("$work\talk.wav"); Start-Sleep 1
+  Set-Clipboard "$work\talk.wav"; [System.Windows.Forms.SendKeys]::SendWait('^a'); Start-Sleep -Milliseconds 300
+  [System.Windows.Forms.SendKeys]::SendWait('^v'); Start-Sleep 1
   Save-Shot "$Name-dialog"
   [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-  foreach ($i in 1..30) {
+  foreach ($i in 1..20) {
     Start-Sleep 4
     $n = (Get-Parts $P | ForEach-Object { $_.Current.Name }) -join "`n"
-    if ($n -match 'elephant|keeper') { break }
+    if ($n -match 'elephant') { break }
   }
-  Write-Host "RESULT $Name took $([int]$watch.Elapsed.TotalSeconds)s, heard: $($n -match 'elephant|keeper')"
+  Write-Host "RESULT $Name took $([int]$watch.Elapsed.TotalSeconds)s, heard: $($n -match 'elephant')"
+  $n -split "`n" | Where-Object { $_ -match 'lighthouse|boats|dentist|fail|error|unavailable|missing' } | ForEach-Object { Write-Host "RESULT $Name text: $_" }
   Save-Names $P $Name | Out-Null; Save-Shot $Name
   foreach ($q in Get-Process Draftr) { Write-Host "RESULT $Name memory $([int]($q.PeakWorkingSet64 / 1MB)) MB peak, cpu $([int]$q.CPU)s" }
 }
