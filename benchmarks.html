@@ -1,0 +1,704 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Draftr benchmarks: offline dictation speed and accuracy</title>
+  <meta name="description" content="How fast and accurate Draftr is on Windows and Mac, with dates, versions, machines and raw data, and timed side by side with Wispr Flow and Superwhisper.">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+  <link rel="canonical" href="https://sczitzo.github.io/Draftr/benchmarks.html">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Draftr">
+  <meta property="og:title" content="Draftr benchmarks: offline dictation speed and accuracy">
+  <meta property="og:description" content="How fast and accurate Draftr is on Windows and Mac, with dates, versions, machines and raw data, and timed side by side with Wispr Flow and Superwhisper.">
+  <meta property="og:url" content="https://sczitzo.github.io/Draftr/benchmarks.html">
+  <meta property="og:image" content="https://sczitzo.github.io/Draftr/og-card.png">
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"TechArticle","headline":"Draftr benchmarks: offline dictation speed and accuracy","description":"How fast and accurate Draftr is on Windows and Mac, with dates, versions, machines and raw data, and timed side by side with Wispr Flow and Superwhisper.","url":"https://sczitzo.github.io/Draftr/benchmarks.html","dateModified":"2026-12-22","author":{"@type":"Person","name":"Cam","url":"https://sczitzo.github.io/Draftr/about.html"},"about":{"@type":"SoftwareApplication","name":"Draftr","url":"https://sczitzo.github.io/Draftr/"}}
+  </script>
+  <link rel="stylesheet" href="style.css?v=trailer-card-1">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="./" class="brand-link" aria-label="Draftr home">
+        <img src="images/draftr-icon.png" alt="" width="30" height="30">
+        <span>Draft<span class="brand-accent">r</span></span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="./#ai-memory">AI and MCP</a>
+        <a href="./#features">Workflows</a>
+        <a href="./#benchmarks">Benchmarks</a>
+        <a href="./#windows-download-status">Download</a>
+        <a href="about.html" aria-current="page">About</a>
+        <a href="faq.html">FAQ</a>
+        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="section-space-lg" id="benchmarks" aria-labelledby="benchmarks-title">
+      <div class="container">
+        <div class="section-head">
+          <h1 id="benchmarks-title">Draftr benchmarks: measured from key release to paste</h1>
+          <p class="lead">Live-microphone and synthetic Windows 11 timings on Intel Core i5-14400F, 32 GB RAM, and 8 GB RTX 4060.</p>
+        </div>
+
+        <div class="stats-strip" aria-label="Measured v1.23.1 and v1.20.1 figures">
+          <div class="stat-item">
+            <span class="stat-num">363 ms</span>
+            <span class="stat-caption">Live CPU warm median (v1.23.1)</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-num">502 ms</span>
+            <span class="stat-caption">Clean Qwen3-4B GPU median (v1.23.1)</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-num">2.9%</span>
+            <span class="stat-caption">Synthetic word error rate (v1.20.1)</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-num">0 MB</span>
+            <span class="stat-caption">Idle Built-in AI LLM VRAM</span>
+          </div>
+        </div>
+
+        <h2 class="sub-heading first">Windows 11 speech model benchmark: Parakeet 0.6B vs. Cohere Transcribe 2.0 Nano (v1.27.3, December 22, 2026)</h2>
+        <p class="sub-note">Measured through Draftr <code>v1.27.3</code>&rsquo;s isolated <code>--speech-worker</code> (<code>transcribe.cpp v0.6.0</code>) across 6 synthetic 16 kHz WAV clips (101.81 s scored audio, 239 scored words; 5 warm runs after 1 cold run per default config, 3 warm runs for Dictionary vocabulary boosting; no LLM cleanup).</p>
+        <div class="table-scroll">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>Speech model and size</th>
+                <th>Device</th>
+                <th>Warm ready</th>
+                <th>101.81 s batch</th>
+                <th>Speed</th>
+                <th>5.2 s reply</th>
+                <th>Word error rate</th>
+                <th>Periods</th>
+                <th>Private RAM</th>
+                <th>Working Set RSS</th>
+                <th>GPU VRAM</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Cohere Transcribe 2.0 Nano</strong> (Q8_0, 503 MiB, 14 langs)</td>
+                <td>CPU (8t)</td>
+                <td class="num"><span class="benchmark-value">97.7 ms</span></td>
+                <td class="num"><span class="benchmark-value">4.84 s</span></td>
+                <td class="num"><span class="benchmark-value">21.05x RT</span></td>
+                <td class="num"><span class="benchmark-value">245.5 ms</span></td>
+                <td class="num"><span class="benchmark-value">1.26%</span> (3/239)</td>
+                <td class="num">4/4</td>
+                <td class="num"><span class="benchmark-value">27.0 MiB</span></td>
+                <td class="num"><span class="benchmark-value">540.6 MiB</span></td>
+                <td class="num">0 MiB</td>
+              </tr>
+              <tr>
+                <td><strong>Parakeet Unified 0.6B</strong> (Q8_0, 698 MiB, EN)</td>
+                <td>CPU (8t)</td>
+                <td class="num">264.4 ms</td>
+                <td class="num">6.18 s</td>
+                <td class="num">16.47x RT</td>
+                <td class="num">304.2 ms</td>
+                <td class="num">3.77% (9/239)</td>
+                <td class="num">2/4</td>
+                <td class="num">350.0 MiB</td>
+                <td class="num">1,057.5 MiB</td>
+                <td class="num">0 MiB</td>
+              </tr>
+              <tr>
+                <td><strong>Cohere Transcribe 2.0 Nano</strong> (Q8_0, 503 MiB, 14 langs)</td>
+                <td>Vulkan GPU</td>
+                <td class="num"><span class="benchmark-value">697.4 ms</span></td>
+                <td class="num">0.95 s</td>
+                <td class="num">107.30x RT</td>
+                <td class="num"><span class="benchmark-value">62.5 ms</span></td>
+                <td class="num"><span class="benchmark-value">1.26%</span> (3/239)</td>
+                <td class="num">4/4</td>
+                <td class="num"><span class="benchmark-value">846.7 MiB</span></td>
+                <td class="num"><span class="benchmark-value">104.0 MiB</span></td>
+                <td class="num"><span class="benchmark-value">549 MiB</span></td>
+              </tr>
+              <tr>
+                <td><strong>Parakeet Unified 0.6B</strong> (Q8_0, 698 MiB, EN)</td>
+                <td>Vulkan GPU</td>
+                <td class="num">803.3 ms</td>
+                <td class="num"><span class="benchmark-value">0.87 s</span></td>
+                <td class="num"><span class="benchmark-value">116.46x RT</span></td>
+                <td class="num">67.4 ms</td>
+                <td class="num">3.77% (9/239)</td>
+                <td class="num">2/4</td>
+                <td class="num">958.0 MiB</td>
+                <td class="num">123.5 MiB</td>
+                <td class="num">718 MiB</td>
+              </tr>
+              <tr>
+                <td><strong>Parakeet Unified 0.6B + Dictionary Vocab</strong> (v0.6.0)</td>
+                <td>Vulkan GPU</td>
+                <td class="num">787.4 ms</td>
+                <td class="num">0.92 s</td>
+                <td class="num">111.10x RT</td>
+                <td class="num">65.2 ms</td>
+                <td class="num"><span class="benchmark-value">2.09%</span> (5/239)</td>
+                <td class="num">2/4</td>
+                <td class="num">957.3 MiB</td>
+                <td class="num">125.0 MiB</td>
+                <td class="num">708 MiB</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="method-note"><strong>Choosing a model:</strong> Bundled <strong>Cohere Transcribe 2.0 Nano</strong> (<code>Apache-2.0</code>, 14 languages) works offline immediately. In this short test of 239 words it made nearly 3x fewer errors than Parakeet 0.6B (<strong>1.26%</strong> WER against 3.77%), with 4/4 sentence periods, 2.7x faster CPU ready, and 23.5% less GPU VRAM. In <a href="https://github.com/handy-computer/transcribe.cpp/tree/main/catalog">much larger public tests</a>, the two make about the same number of mistakes. Cohere shows no words while you speak and decodes on key release (62.5 ms GPU / 245.5 ms CPU for a 5.2 s reply). One-click <strong>Parakeet 0.6B</strong> (in <strong>App Preferences, Shortcuts &amp; Engines</strong>) shows English words while you speak (<code>speculative_tail: true</code>) and adds <code>v0.6.0</code> Dictionary phrase boosting. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.27.3-speech-models.md">Full v1.27.3 speech model report</a>.</p>
+
+        <h2 class="sub-heading">Live microphone warm latency and local AI cleanup (v1.23.1, December 14, 2026)</h2>
+        <p class="sub-note">Measured across 10 unique live spoken sentences (5 Plain CPU, 5 messy sentences with fillers and spoken self-corrections, after 1 warm-up per mode) from physical key release to confirmed paste.</p>
+        <div class="table-scroll">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>Live dictation mode (warm)</th>
+                <th>Mean</th>
+                <th>Median</th>
+                <th>Range</th>
+                <th>Delivered</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Plain Dictation</strong> (Parakeet 0.6B on CPU)</td>
+                <td class="num"><span class="benchmark-value">362 ms</span></td>
+                <td class="num"><span class="benchmark-value">363 ms</span></td>
+                <td class="num">277 to 411 ms</td>
+                <td class="num">5/5</td>
+              </tr>
+              <tr>
+                <td><strong>Clean Dictation and Self-Correction</strong> (Parakeet 0.6B CPU plus Built-in Qwen3-4B Q4_K_M GPU)</td>
+                <td class="num"><span class="benchmark-value">503 ms</span></td>
+                <td class="num"><span class="benchmark-value">502 ms</span></td>
+                <td class="num">358 to 674 ms</td>
+                <td class="num">5/5</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="method-note"><strong>Cold start versus warm:</strong> In this test, <code>Parakeet 0.6B</code> (bundled up to v1.29.1) warmed automatically at launch in <strong>~1.1 s cold</strong> (<code>0.27 to 0.29 s</code> cached). Built-in <code>Qwen3-4B</code> stays at <strong>0 MB</strong> startup VRAM, loads on first AI use in <strong>~4.3 s</strong> (falling back to deterministic cleanup if released early), and unloads back to 0 MB after 3 minutes idle or during fullscreen 3D games.</p>
+
+        <div class="proof-stack">
+          <div class="proof-item">
+            <div class="proof-header">
+              <div class="proof-metric">
+                <span class="proof-ms">422 ms</span>
+                <span class="proof-unit">Key release to pasted text</span>
+              </div>
+              <div class="proof-summary">
+                <h3>Plain Dictation on offline CPU</h3>
+                <p><strong>Parakeet 0.6B</strong> (a free one-click download) transcribes live speech on CPU with zero GPU VRAM and pastes cleanly in <strong>422 ms</strong> after key release.</p>
+              </div>
+            </div>
+            <figure class="frame-media">
+              <img src="images/proof-plain-speed.gif" alt="Draftr uncut 1.0x live microphone capture showing Ctrl + Left release pasting offline CPU speech into a target editor in 422 ms." width="960" height="440" loading="lazy">
+              <figcaption class="frame-caption">Uncut 1.0x live microphone capture (zero mid-take edits): <strong>422 ms</strong> from key release to pasted text on CPU.</figcaption>
+            </figure>
+          </div>
+
+          <div class="proof-item">
+            <div class="proof-header">
+              <div class="proof-metric">
+                <span class="proof-ms">545 ms</span>
+                <span class="proof-unit">Cleaned and pasted locally</span>
+              </div>
+              <div class="proof-summary">
+                <h3>Clean Dictation and Self-Correction with Built-in Qwen3-4B</h3>
+                <p>Spoken: “Um, let’s text Jose at 3 PM, uh, actually, that’s Sarah at 4 PM so everyone has the notes.” Pasted in <strong>545 ms</strong>: <strong>“Let’s text Sarah at 4 PM. So everyone has the notes.”</strong></p>
+              </div>
+            </div>
+            <figure class="frame-media">
+              <img src="images/proof-clean-self-correction.gif" alt="Draftr uncut 1.0x live microphone capture showing Built-in Qwen3-4B local AI stripping fillers and resolving a spoken self-correction in 545 ms." width="960" height="440" loading="lazy">
+              <figcaption class="frame-caption">Uncut 1.0x live microphone capture (zero mid-take edits): Built-in <strong>Qwen3-4B</strong> resolves fillers and self-correction in <strong>545 ms</strong>.</figcaption>
+            </figure>
+          </div>
+        </div>
+
+        <h2 class="sub-heading">Synthetic virtual-microphone benchmark (v1.20.1, December 11, 2026)</h2>
+        <p class="sub-note">Why <code>34 ms</code> differs from <code>363 ms</code> above: Draftr transcribes while you speak, and this automated stopwatch held <code>Right Ctrl</code> for <code>350 ms</code> after playback ended before releasing, whereas the live-mic test measures natural human key release.</p>
+        <div class="table-scroll">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>What we measured (5 synthetic clips across 3 rounds, AI cleanup off)</th>
+                <th>Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Right Ctrl release to final text</td>
+                <td class="num"><span class="benchmark-value">34 ms median</span> (15 to 356 ms)</td>
+              </tr>
+              <tr>
+                <td>Text reached the test box and clipboard text restored</td>
+                <td class="num">15/15 delivered, 15/15 restored</td>
+              </tr>
+              <tr>
+                <td>Word error rate (717 scored words; all 21 edits in technical prompt)</td>
+                <td class="num"><span class="benchmark-value">2.9%</span></td>
+              </tr>
+              <tr>
+                <td>Private committed memory at idle and after the long clip</td>
+                <td class="num">458.1 / 483.4 MiB</td>
+              </tr>
+              <tr>
+                <td>Offline batch speech engine throughput (101.81 s audio, 5 runs)</td>
+                <td class="num"><span class="benchmark-value">16.2x real time</span> (6.30 s median)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 class="sub-heading">Apple M2 MacBook Pro (8 GB unified RAM) CPU-only benchmark (December 15, 2026)</h2>
+        <p class="sub-note">Measured across 5 synthetic clips totaling 90.47 s (3 rounds for speech; 1 timed pass after warmup for local AI) with GPU offload disabled (<code>-ng</code> / <code>--n-gpu-layers 0</code>). Normal macOS <code>Draftr.app</code> builds also enable Apple Metal GPU acceleration. 4 Performance-core threads beat 8 threads (4P+4E) by 1.25 to 1.73x on Whisper and 1.86 to 2.34x on <code>llama-server</code>.</p>
+
+        <div class="bench3d-board" id="pc-vs-mac-chart" aria-labelledby="bench3d-title">
+          <div class="bench3d-head">
+            <div>
+              <h3 class="bench3d-title" id="bench3d-title">Offline Speech Speed</h3>
+              <p class="bench3d-sub" id="bench3d-sub">Times faster than real speech — longer bar is faster</p>
+            </div>
+            <div class="bench3d-rocker" role="tablist" aria-label="Windows PC vs. Apple M2 Mac benchmark view">
+              <button type="button" class="bench3d-tab" role="tab" id="tab-speech" aria-controls="panel-speech" aria-selected="true"
+                data-title="Offline Speech Speed" data-sub="Times faster than real speech — longer bar is faster">Speech</button>
+              <button type="button" class="bench3d-tab" role="tab" id="tab-ai" aria-controls="panel-ai" aria-selected="false" tabindex="-1"
+                data-title="AI Cleanup Wait Time" data-sub="Wait on a short reply with AI cleanup on — shorter bar is faster">AI Wait</button>
+              <button type="button" class="bench3d-tab" role="tab" id="tab-ram" aria-controls="panel-ram" aria-selected="false" tabindex="-1"
+                data-title="Peak Memory Footprint" data-sub="RAM used by the speech or AI model — shorter bar is lighter on 8 GB Mac">Memory</button>
+            </div>
+          </div>
+
+          <div class="bench3d-legend">
+            <span class="bench3d-legend-item"><span class="bench3d-swatch bench3d-swatch--pc" aria-hidden="true"></span><span><strong>Windows 11 PC</strong> (32 GB · RTX 4060)</span></span>
+            <span class="bench3d-legend-item"><span class="bench3d-swatch bench3d-swatch--mac" aria-hidden="true"></span><span><strong>8 GB M2 Mac</strong> (CPU-only test)</span></span>
+            <span class="bench3d-legend-item"><span class="bench3d-swatch bench3d-swatch--strained" aria-hidden="true"></span><span>Heavy on 8 GB CPU</span></span>
+          </div>
+
+          <div class="bench3d-panel" id="panel-speech" role="tabpanel" aria-labelledby="tab-speech">
+            <div class="bench3d-rows">
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Apple SpeechAnalyzer</span></div>
+                  <div class="bench3d-val">50.3x<span class="bench3d-unit">RT</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 91.4%;"></div></div>
+                <div class="bench3d-meta">macOS Neural Engine · 3.8% WER · 14 MiB helper</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--pc">WIN PC</span><span class="bench3d-model">Cohere Transcribe 2.0 Nano</span><span class="bench3d-pill">Best accuracy</span></div>
+                  <div class="bench3d-val">21.1x<span class="bench3d-unit">RT</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--pc" style="width: 38.3%;"></div></div>
+                <div class="bench3d-meta">8 CPU threads · 1.26% WER · 107x RT on RTX 4060 GPU</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--pc">WIN PC</span><span class="bench3d-model">Parakeet 0.6B</span><span class="bench3d-pill">Live words</span></div>
+                  <div class="bench3d-val">16.5x<span class="bench3d-unit">RT</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--pc" style="width: 29.9%;"></div></div>
+                <div class="bench3d-meta">8 CPU threads · 2.09–3.77% WER · 116x RT on RTX 4060 GPU</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Whisper Small.en</span><span class="bench3d-pill">Best Mac pick</span></div>
+                  <div class="bench3d-val">12.9x<span class="bench3d-unit">RT</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 23.4%;"></div></div>
+                <div class="bench3d-meta">4 P-cores (GPU off) · 2.51% WER · 417 MiB RSS</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bench3d-panel" id="panel-ai" role="tabpanel" aria-labelledby="tab-ai" hidden>
+            <div class="bench3d-rows">
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--pc">WIN PC</span><span class="bench3d-model">Qwen 3 4B</span><span class="bench3d-pill">Fastest overall</span></div>
+                  <div class="bench3d-val">0.50<span class="bench3d-unit">s</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--pc" style="width: 11.4%;"></div></div>
+                <div class="bench3d-meta">RTX 4060 8 GB GPU · 502 ms live key-release to paste</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 2.5 1.5B</span><span class="bench3d-pill">Fastest Mac AI</span></div>
+                  <div class="bench3d-val">0.77<span class="bench3d-unit">s</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 17.5%;"></div></div>
+                <div class="bench3d-meta">4 P-cores (GPU off) · 37.7 tok/s · fillers removed cleanly</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 3.5 2B</span></div>
+                  <div class="bench3d-val">0.96<span class="bench3d-unit">s</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 21.9%;"></div></div>
+                <div class="bench3d-meta">4 P-cores (GPU off) · 31.5 tok/s · best balance on 8 GB</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 3 4B (CPU-only)</span></div>
+                  <div class="bench3d-val">4.03<span class="bench3d-unit">s</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--strained" style="width: 91.5%;"></div></div>
+                <div class="bench3d-meta">4 P-cores (GPU off) · 6.4 tok/s · too heavy for 8 GB CPU-only</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bench3d-panel" id="panel-ram" role="tabpanel" aria-labelledby="tab-ram" hidden>
+            <div class="bench3d-rows">
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Apple SpeechAnalyzer helper</span></div>
+                  <div class="bench3d-val">14<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 3%;"></div></div>
+                <div class="bench3d-meta">Uses built-in macOS speech framework</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Whisper Small.en (speech)</span><span class="bench3d-pill">Lightest offline</span></div>
+                  <div class="bench3d-val">417<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 11.9%;"></div></div>
+                <div class="bench3d-meta">~5% of 8 GB unified Mac RAM</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--pc">WIN PC</span><span class="bench3d-model">Parakeet 0.6B (app+worker private, CPU)</span></div>
+                  <div class="bench3d-val">483<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--pc" style="width: 13.8%;"></div></div>
+                <div class="bench3d-meta">Windows CPU Private Commit (0 MB VRAM; Mac bars show Peak RSS)</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--pc">WIN PC</span><span class="bench3d-model">Cohere Transcribe 2.0 Nano (CPU worker RSS)</span></div>
+                  <div class="bench3d-val">541<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--pc" style="width: 15.5%;"></div></div>
+                <div class="bench3d-meta">27 MiB Private Commit · 0 MB VRAM in CPU mode (549 MiB on Vulkan GPU)</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 2.5 1.5B (AI cleanup)</span></div>
+                  <div class="bench3d-val">2,158<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--mac" style="width: 61.6%;"></div></div>
+                <div class="bench3d-meta">~2.1 GB · comfortable on 8 GB Mac</div>
+              </div>
+              <div class="bench3d-row">
+                <div class="bench3d-row-top">
+                  <div class="bench3d-label-group"><span class="bench3d-tag bench3d-tag--mac">M2 MAC</span><span class="bench3d-model">Qwen 3 4B (AI cleanup)</span></div>
+                  <div class="bench3d-val">3,238<span class="bench3d-unit">MiB</span></div>
+                </div>
+                <div class="bench3d-well"><div class="bench3d-fill bench3d-fill--strained" style="width: 92.5%;"></div></div>
+                <div class="bench3d-meta">~3.2 GB · tight alongside browser on 8 GB Mac</div>
+              </div>
+            </div>
+          </div>
+
+          <p class="bench3d-foot">Speech bars show CPU baselines (RTX 4060 Vulkan GPU reaches 107.3x RT on Cohere Nano and 116.5x RT on Parakeet 0.6B); normal <code>Draftr.app</code> on macOS also enables Apple Metal GPU.</p>
+        </div>
+
+        <div class="table-scroll">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>Model and mode (Apple M2 8 GB, 4 P-core threads)</th>
+                <th>Speed</th>
+                <th>Accuracy / Quality</th>
+                <th>Peak RSS</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Whisper Small.en (Q5_1, CPU-only 4t)</strong></td>
+                <td class="num"><span class="benchmark-value">12.88x real time</span> (7.02 s)</td>
+                <td class="num"><span class="benchmark-value">2.51% WER</span> (6/239)</td>
+                <td class="num">416.5 MiB</td>
+              </tr>
+              <tr>
+                <td><strong>Whisper Large v3 Turbo (Q5_0, CPU-only 4t)</strong></td>
+                <td class="num">3.78x real time (23.92 s)</td>
+                <td class="num">2.93% WER (7/239)</td>
+                <td class="num">818.6 MiB</td>
+              </tr>
+              <tr>
+                <td><strong>Apple SpeechAnalyzer (OS reference)</strong></td>
+                <td class="num"><span class="benchmark-value">50.29x real time</span> (1.80 s)</td>
+                <td class="num">3.77% WER (synthetic TTS)</td>
+                <td class="num">13.8 MiB helper</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen 2.5 1.5B (Q4_K_M, CPU-only 4t Clean)</strong></td>
+                <td class="num"><span class="benchmark-value">37.7 tok/s</span> (771 ms quick)</td>
+                <td class="num">Fillers removed, 6/6 jargon</td>
+                <td class="num">2,157.8 MiB</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen 3.5 2B (Q4_K_M, CPU-only 4t Clean)</strong></td>
+                <td class="num"><span class="benchmark-value">31.5 tok/s</span> (963 ms quick)</td>
+                <td class="num">Fillers removed, 6/6 jargon</td>
+                <td class="num">2,340.4 MiB</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="compared" class="sub-heading">Directly tested desktop dictation comparison: Draftr vs. Wispr Flow &amp; Superwhisper (November 30 to December 1, 2026)</h2>
+        <p class="sub-note">Same PC and same 5 synthetic clips with a 350 ms post-audio hold. Wispr Flow and Superwhisper have not been retested since December 1, 2026.</p>
+        <div class="table-scroll">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>App and mode at the time</th>
+                <th>Median delay</th>
+                <th>Word error rate</th>
+                <th>Clipboard restored</th>
+                <th>Post-run memory</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Draftr v1.4.3, local CPU</strong></td>
+                <td class="num"><span class="benchmark-value">36 ms</span></td>
+                <td class="num">3.8%</td>
+                <td class="num">15/15</td>
+                <td class="num">497.7 MiB</td>
+              </tr>
+              <tr>
+                <td>Wispr Flow, free cloud with AI editing</td>
+                <td class="num">1,398 ms</td>
+                <td class="num">5.9%</td>
+                <td class="num">15/15</td>
+                <td class="num">921.2 MiB</td>
+              </tr>
+              <tr>
+                <td>Superwhisper v1.7.7, local Turbo</td>
+                <td class="num">318 ms</td>
+                <td class="num">3.6%</td>
+                <td class="num">0/15</td>
+                <td class="num">2,911.4 MiB</td>
+              </tr>
+              <tr>
+                <td>Superwhisper v1.7.7, S1-Voice cloud</td>
+                <td class="num">120 ms</td>
+                <td class="num">1.3%</td>
+                <td class="num">0/15</td>
+                <td class="num">1,232.7 MiB</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 class="sub-heading">Open-source offline voice dictation comparison: Draftr vs. Handy, OpenWhispr &amp; PipeVoice (published repo specs, December 2026)</h2>
+        <div class="table-scroll">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th>Draftr (v1.31.1)</th>
+                <th><a href="https://github.com/cjpais/Handy">Handy</a></th>
+                <th><a href="https://github.com/OpenWhispr/openwhispr">OpenWhispr</a></th>
+                <th><a href="https://github.com/SignalEngine/PipeVoice">PipeVoice</a></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Platforms</strong></td>
+                <td>Windows 10/11 x64, macOS 14.2+ (Apple Silicon)</td>
+                <td>Windows, macOS, Linux</td>
+                <td>Windows, macOS, Linux</td>
+                <td>Windows 10/11</td>
+              </tr>
+              <tr>
+                <td><strong>Desktop runtime</strong></td>
+                <td>100% Pure Rust (<code>eframe</code> + Win32 / AppKit-Metal; 35.7 MB Windows exe, 14.7 MB macOS DMG)</td>
+                <td>Tauri v2, Rust, and React</td>
+                <td>Electron, React, and TypeScript</td>
+                <td>Native Windows tray utility</td>
+              </tr>
+              <tr>
+                <td><strong>Offline speech</strong></td>
+                <td>Bundled Cohere Transcribe 2.0 Nano (<code>transcribe.cpp v0.6.0</code>, Vulkan GPU + CPU fallback, 625 MB extracted, 1.26% WER, 14 langs) + 1-click Parakeet 0.6B (698 MiB, 2.09–3.77% WER), Parakeet Ultra, Qwen3-ASR 1.7B, Whisper (99+ langs), and Apple SpeechAnalyzer (macOS 26+)</td>
+                <td>Local Parakeet and Whisper (downloaded on setup)</td>
+                <td>Local Whisper and Parakeet plus Cloud BYOK</td>
+                <td>Local Whisper (~150 MB) plus Deepgram / OpenAI BYOK</td>
+              </tr>
+              <tr>
+                <td><strong>AI cleanup and rewrites</strong></td>
+                <td>Built-in <code>llama.cpp</code> (Vulkan/Metal + CPU fallback), Ollama, Cloud BYOK, Command Mode, and Prompt Lab</td>
+                <td>Focused on raw speech-to-text</td>
+                <td>Local and Cloud BYOK cleanup, assistant, and translation</td>
+                <td>Ollama or Gemini / OpenAI cleanup</td>
+              </tr>
+              <tr>
+                <td><strong>Bot-free meetings</strong></td>
+                <td>Local mic and system audio (WASAPI / CoreAudio Process Tap), Live Notepad, speaker grouping, and Tasks</td>
+                <td>No</td>
+                <td>Call detection, dual audio, and local/cloud diarization</td>
+                <td>Dual mic and system audio recorder plus AI notes</td>
+              </tr>
+              <tr>
+                <td><strong>Command line and MCP</strong></td>
+                <td>Bundled <code>draftr-cli</code> plus local <code>draftr mcp</code> (read-only default)</td>
+                <td>Community CLI offshoots</td>
+                <td>Public API and MCP server</td>
+                <td>Focused on tray push-to-talk</td>
+              </tr>
+              <tr>
+                <td><strong>License</strong></td>
+                <td>MIT license</td>
+                <td>MIT license</td>
+                <td>MIT license</td>
+                <td>MIT license</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="method-note">Source: Published GitHub repository documentation as of December 2026. Handy, OpenWhispr, and PipeVoice have not been run through Draftr’s local 15-trial stopwatch harness.</p>
+        <div class="link-row">
+          <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.27.3-speech-models.md">Full Windows v1.27.3 model benchmark</a>
+          <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md">Full Windows v1.20.1 report</a>
+          <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/r03-macos-m2.md">Full Apple M2 (8 GB) report</a>
+          <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv">Trial data CSV</a>
+          <a href="benchmark-v1.16.0.md">Archived v1.16.0 report (Markdown)</a>
+        </div>
+      </div>
+    </section>
+    <section class="band" id="architecture" aria-labelledby="arch-title">
+      <div class="container">
+        <div class="section-head">
+          <h2 id="arch-title">Isolated workers keep Windows responsive</h2>
+          <p class="lead">Native C/C++ speech and LLM runtimes live in child processes bound to Win32 Job Objects so OpenGL UI rendering never shares memory heaps with inference threads.</p>
+        </div>
+
+        <div class="split-even">
+          <figure class="frame-media">
+            <svg class="arch-svg" width="800" height="215" viewBox="0 0 800 215" role="img" aria-label="Draftr process architecture diagram: Global Hotkey and Audio Capture flows to Isolated Speech Worker, then Optional AI Cleanup, then Target Paste and Clipboard Recovery; speech and cleanup write to Local Storage in APPDATA, which feeds Pure-Rust UI and CLI or MCP Automation.">
+              <defs>
+                <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+                  <polygon class="arch-arrow" points="0 0, 10 3.5, 0 7"></polygon>
+                </marker>
+              </defs>
+              <rect class="arch-box" x="10" y="25" width="160" height="62" rx="8"></rect>
+              <text class="arch-title" x="90" y="51" text-anchor="middle">Global Hotkey &amp;</text>
+              <text class="arch-sub" x="90" y="69" text-anchor="middle">Audio Capture (cpal)</text>
+
+              <rect class="arch-box-accent" x="215" y="25" width="160" height="62" rx="8"></rect>
+              <text class="arch-title" x="295" y="51" text-anchor="middle">Isolated Speech Worker</text>
+              <text class="arch-sub" x="295" y="69" text-anchor="middle">Cohere / Parakeet / Whisper</text>
+
+              <rect class="arch-box" x="420" y="25" width="165" height="62" rx="8"></rect>
+              <text class="arch-title" x="502" y="51" text-anchor="middle">Optional AI Cleanup</text>
+              <text class="arch-sub" x="502" y="69" text-anchor="middle">llama-server / Ollama / Cloud</text>
+
+              <rect class="arch-box" x="630" y="25" width="160" height="62" rx="8"></rect>
+              <text class="arch-title" x="710" y="51" text-anchor="middle">Target Paste &amp;</text>
+              <text class="arch-sub" x="710" y="69" text-anchor="middle">Clipboard Recovery</text>
+
+              <path class="arch-line" d="M 170 56 L 213 56" marker-end="url(#arrowhead)"></path>
+              <path class="arch-line" d="M 375 56 L 418 56" marker-end="url(#arrowhead)"></path>
+              <path class="arch-line" d="M 585 56 L 628 56" marker-end="url(#arrowhead)"></path>
+
+              <rect class="arch-box" x="215" y="135" width="195" height="58" rx="8"></rect>
+              <text class="arch-title" x="312" y="160" text-anchor="middle">Local Storage</text>
+              <text class="arch-sub" x="312" y="178" text-anchor="middle">%APPDATA%\Draftr JSON/JSONL</text>
+
+              <rect class="arch-box-accent" x="465" y="135" width="225" height="58" rx="8"></rect>
+              <text class="arch-title" x="577" y="160" text-anchor="middle">Pure-Rust UI &amp; Automation</text>
+              <text class="arch-sub" x="577" y="178" text-anchor="middle">eframe / Lantern, draftr-cli, MCP</text>
+
+              <path class="arch-line" d="M 295 87 L 295 133" marker-end="url(#arrowhead)"></path>
+              <path class="arch-line" d="M 465 87 L 380 133" marker-end="url(#arrowhead)"></path>
+              <path class="arch-line" d="M 410 164 L 463 164" marker-end="url(#arrowhead)"></path>
+            </svg>
+            <figcaption class="frame-caption">Every local AI or speech child exits automatically when Draftr closes via Win32 Job Objects.</figcaption>
+          </figure>
+
+          <pre class="code-block"><code>draftr/
+├── src/                # Pure-Rust app, Windows hooks, speech/LLM workers, UI, and unit tests
+│   ├── bin/            # draftr_cli.rs (headless CLI) and draftr_sign.rs (Ed25519 release signer)
+│   └── ui/             # Native egui screens, Prompt Lab, Settings, and 8 WCAG AA-verified themes
+├── examples/           # 3 self-contained PowerShell CLI and MCP automation examples
+├── tools/              # Mechanics parity checker (check_mechanics.py) and Windows benchmark harness
+├── docs/images/readme/ # v1.31.1 screenshots and earlier animated GIFs
+├── assets/             # App icons and bundled Sora-SemiBold brand font
+└── .github/            # CI workflow, PR template, and structured bug/feature issue forms</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="site-footer">
+    <div class="container footer-mast">
+      <div class="footer-brand">
+        <a href="./" class="brand-link" aria-label="Draftr home">
+          <img src="images/draftr-icon.png" alt="" width="30" height="30">
+          <span>Draft<span class="brand-accent">r</span></span>
+        </a>
+        <p>Built in 2026 by Cam (@Sczitzo) under the MIT License.</p>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="./">Home</a>
+        <a href="about.html">About</a>
+        <a href="faq.html">FAQ</a>
+        <a href="guides/transcribe-mp3-offline.html">MP3 Guide</a>
+        <a href="guides/transcribe-meeting-without-bot.html">Meetings Guide</a>
+        <a href="./#credit-and-voluntary-support">Support</a>
+        <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.31.1">Release v1.31.1</a>
+        <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security</a>
+        <a href="https://github.com/Sczitzo/Draftr/blob/main/PRIVACY.md">Privacy policy</a>
+        <a href="https://github.com/Sczitzo/Draftr/blob/main/CODE_SIGNING.md">Code signing policy</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="sitemap.xml">sitemap.xml</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var board = document.getElementById("pc-vs-mac-chart");
+      if (!board) return;
+      var tabs = Array.from(board.querySelectorAll('[role="tab"]'));
+      var titleEl = document.getElementById("bench3d-title");
+      var subEl = document.getElementById("bench3d-sub");
+      function activate(tab, moveFocus) {
+        tabs.forEach(function (btn) {
+          var active = btn === tab;
+          btn.setAttribute("aria-selected", String(active));
+          btn.tabIndex = active ? 0 : -1;
+          var panel = document.getElementById(btn.getAttribute("aria-controls"));
+          if (panel) panel.hidden = !active;
+        });
+        if (titleEl && tab.dataset.title) titleEl.textContent = tab.dataset.title;
+        if (subEl && tab.dataset.sub) subEl.textContent = tab.dataset.sub;
+        if (moveFocus) tab.focus();
+      }
+      tabs.forEach(function (btn, idx) {
+        btn.addEventListener("click", function () { activate(btn, false); });
+        btn.addEventListener("keydown", function (e) {
+          if (e.key === "ArrowRight") { e.preventDefault(); activate(tabs[(idx + 1) % tabs.length], true); }
+          else if (e.key === "ArrowLeft") { e.preventDefault(); activate(tabs[(idx - 1 + tabs.length) % tabs.length], true); }
+          else if (e.key === "Home") { e.preventDefault(); activate(tabs[0], true); }
+          else if (e.key === "End") { e.preventDefault(); activate(tabs[tabs.length - 1], true); }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
