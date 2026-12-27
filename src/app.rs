@@ -772,6 +772,8 @@ pub struct DraftrApp {
     cached_model_status: Option<ModelStatusSnapshot>,
     last_cleanup_install_run_id: u64,
     pending_speech_runtime_reload: bool,
+    /// Downloaded while no speech model worked, so it's used without another click.
+    pending_first_model: Option<String>,
     cached_api_keys: (bool, bool, bool),
     cached_elevenlabs_key: bool,
     assistant_reply: Option<crate::engine::AssistantReply>,
@@ -1514,6 +1516,7 @@ impl DraftrApp {
             cached_model_status: None,
             last_cleanup_install_run_id: 0,
             pending_speech_runtime_reload: false,
+            pending_first_model: None,
             cached_api_keys,
             cached_elevenlabs_key,
             assistant_reply: None,
@@ -3530,7 +3533,7 @@ impl DraftrApp {
         &self.cached_history_stats.as_ref().unwrap().1
     }
 
-    fn finish_transcribe_runtime_sync(&mut self, toast_on_complete: bool) {
+    fn follow_managed_transcribe_runtime(&mut self) {
         if storage::is_legacy_or_default_transcribe_dir(Path::new(&self.settings.transcribe_dir)) {
             self.settings.transcribe_dir.clear();
             if !self.preview() {
@@ -3538,6 +3541,10 @@ impl DraftrApp {
             }
         }
         self.cached_diagnostics_summary = None;
+    }
+
+    fn finish_transcribe_runtime_sync(&mut self, toast_on_complete: bool) {
+        self.follow_managed_transcribe_runtime();
         let can_reload_now = can_reload_speech_runtime_now(
             self.preview(),
             self.core.phase(),
@@ -3559,6 +3566,40 @@ impl DraftrApp {
                 self.toast("Speech engine v0.6.0 ready — will activate once idle or on restart.");
             }
         }
+    }
+
+    /// Uses the model that was downloaded while none worked. Someone who already has a working model
+    /// chooses when to switch.
+    fn use_pending_first_model(&mut self) {
+        let Some(id) = self.pending_first_model.clone() else {
+            return;
+        };
+        if self.preview() || !self.core.can_reload_engine() {
+            return;
+        }
+        // Save open edits first, because choosing a model reads the saved settings back.
+        self.persist();
+        if self.pending_permission_warning().is_some() {
+            return;
+        }
+        self.pending_first_model = None;
+        let name = models::find_speech_entry(&id).map_or("The speech model", |entry| entry.name);
+        if self.select_speech_model(&id) {
+            self.toast(format!("Draftr now uses {name}"));
+        } else {
+            self.toast(format!("{name} is installed. Choose it in Settings → Voice & AI."));
+        }
+    }
+
+    fn select_speech_model(&mut self, id: &str) -> bool {
+        if !crate::settings_bridge::set_speech_model(&self.core, id) {
+            return false;
+        }
+        self.settings = self.core.settings.lock().unwrap().clone();
+        self.saved = self.settings.clone();
+        self.invalidate_vocab_cache();
+        self.invalidate_model_cache();
+        true
     }
 
     fn drain_pending_speech_runtime_reload(&mut self) -> bool {
@@ -3641,7 +3682,11 @@ impl DraftrApp {
             Some("speech") => {
                 let no_err = install["error"].as_str().unwrap_or("").is_empty();
                 let id = install["id"].as_str().unwrap_or("");
-                if no_err && (id.starts_with("transcribe:") || id == models::PARAKEET_ID) {
+                if no_err && !id.is_empty() && matches!(self.snap.engine, EngineState::Unavailable(_)) {
+                    // Choosing it also loads the engine, so nothing is reloaded here.
+                    self.follow_managed_transcribe_runtime();
+                    self.pending_first_model = Some(id.to_owned());
+                } else if no_err && (id.starts_with("transcribe:") || id == models::PARAKEET_ID) {
                     self.finish_transcribe_runtime_sync(false);
                 }
             }
@@ -7288,12 +7333,8 @@ impl DraftrApp {
                             self.toast(msg);
                             continue;
                         }
-                        let ok = crate::settings_bridge::set_speech_model(&self.core, &id);
-                        if ok {
-                            self.settings = self.core.settings.lock().unwrap().clone();
-                            self.saved = self.settings.clone();
-                            self.invalidate_vocab_cache();
-                            self.invalidate_model_cache();
+                        self.pending_first_model = None;
+                        if self.select_speech_model(&id) {
                             self.toast("Switched active speech model");
                         } else {
                             self.toast("Could not switch to that speech model.");
@@ -19007,6 +19048,7 @@ impl eframe::App for DraftrApp {
             winput::hide_window(self.hwnd);
         }
         let _ = self.drain_pending_speech_runtime_reload();
+        self.use_pending_first_model();
 
         self.tour_registry.begin_frame();
         let tone_comparison_was_visible = self.tone_comparison_visible();
@@ -21256,6 +21298,7 @@ mod close_policy_tests {
             cached_model_status: None,
             last_cleanup_install_run_id: 0,
             pending_speech_runtime_reload: false,
+            pending_first_model: None,
             cached_api_keys: (false, false, false),
             cached_elevenlabs_key: false,
             assistant_reply: None,
@@ -34977,6 +35020,21 @@ mod close_policy_tests {
             app.settings.transcribe_dir.is_empty(),
             "speech_runtime completion must clear legacy 0.4.2 transcribe_dir"
         );
+        // A model that arrives while none works is used by itself. Nobody else is switched.
+        for (run_id, engine, picked) in [
+            (100, super::EngineState::Ready("Parakeet".into()), None),
+            (101, super::EngineState::Loading, None),
+            (102, super::EngineState::Unavailable("missing".into()), Some(super::models::COHERE_NANO_ID)),
+        ] {
+            app.pending_first_model = None;
+            app.snap.engine = engine;
+            app.apply_model_install_completion(&serde_json::json!({
+                "run_id": run_id, "kind": "speech", "id": super::models::COHERE_NANO_ID, "done": true, "error": ""
+            }));
+            assert_eq!(app.pending_first_model.as_deref(), picked, "run {run_id}");
+        }
+        app.use_pending_first_model();
+        assert!(app.pending_first_model.is_some(), "sample mode must not change the speech model");
         // Deferred reload respects preview mode and only activates once completely idle.
         app.pending_speech_runtime_reload = true;
         assert!(
