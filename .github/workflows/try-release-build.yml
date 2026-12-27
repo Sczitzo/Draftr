@@ -1,7 +1,6 @@
 name: Try the release build
 
-# Temporary: goes through the new release steps with a made-up version and a throwaway key.
-# It makes one draft release, which only the owner can see, and deletes it at the end.
+# Temporary: runs the release's own interface check on GitHub's build and on the public 1.30.0.
 on:
   push:
     branches: [try-release-build]
@@ -10,142 +9,40 @@ permissions:
   contents: read
   actions: read
 
-env:
-  GH_REPO: ${{ github.repository }}
-
 jobs:
-  pack:
+  interface:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: Draftr-windows-x64-unsigned
-          path: dist/Draftr
+          path: github
+          repository: Sczitzo/Draftr
           run-id: 52079713131
           github-token: ${{ github.token }}
-      - name: Pack with a made-up version
-        shell: bash
-        run: |
-          cp dist/Draftr/Draftr.exe dist/Draftr/draftr-cli.exe dist/
-          python tools/fake_version.py
-          time python tools/release_files.py pack
-          cat dist/release-notes.md
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Draftr-release-files
-          path: |
-            dist/Draftr-v*-windows-x64.zip
-            dist/Draftr.exe
-            dist/draftr-cli.exe
-            dist/release-notes.md
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-
-  draft-release:
-    needs: pack
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          path: source
-      - uses: actions/download-artifact@v4
-        with:
-          name: Draftr-release-files
-          path: files
-      - name: Run the real step, first where it must refuse
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 -c "import yaml; w = yaml.safe_load(open('source/.github/workflows/windows-package.yml')); print(w['jobs']['draft-release']['steps'][-1]['run'])" > step.sh
-          main=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
-          refuse() { if out=$(TAG=$1 GITHUB_SHA=$2 bash -e step.sh 2>&1); then echo "FAILED: it accepted $1"; exit 1; fi; echo "refused as it should: $out"; grep -q "$3" <<< "$out"; }
-          refuse v1.30.0 "$GITHUB_SHA" "not on main"
-          refuse v1.30.0 "$main" "already has a release"
-          refuse v0.0.1 "$main" "tag"
-          sed -i 's/ --verify-tag//' step.sh
-          TAG=v0.0.1 GITHUB_SHA=$main bash -e step.sh
-          refuse v0.0.1 "$main" "already has a release"
-
-  sign:
-    needs: draft-release
-    runs-on: windows-latest
-    timeout-minutes: 45
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Sign the draft the way the owner's PC would
-        shell: bash
-        run: |
-          python tools/fake_version.py
-          public=$(cargo run --release --locked --bin draftr-sign -- keygen throwaway.b64 | sed -n 's/^PUBLIC_KEY_B64=//p' | tr -d '\r')
-          # The real command first: there is no such tag, so it has to refuse.
-          if python tools/release_files.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"; then echo "FAILED: no tag"; exit 1; fi
-          # v1.30.0 is a real tag here and on GitHub, but this copy isn't checked out at it.
-          git fetch -q --depth 1 origin tag v1.30.0
-          if python tools/release_files.py sign v1.30.0 --key throwaway.b64; then echo "FAILED: wrong source"; exit 1; fi
-          git status --short
-          cat > trial.py <<'P'
-          import sys
-          sys.path.insert(0, "tools")
-          import release_files as rf
-          real = rf.run
-          def run(*command, capture=False):
-              if command[0] == "git" or "/commits/v0.0.1" in str(command):
-                  return "" if command[1] == "status" else "made-up commit"
-              return real(*command, capture=capture)
-          rf.run = run
-          rf.main()
-          P
-          python trial.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"
-          python trial.py check v0.0.1 --pubkey "$public"
-          if python trial.py check v0.0.1; then echo "FAILED: accepted a throwaway key"; exit 1; fi
-          ls -l dist/release-v0.0.1
-          if python trial.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"; then echo "FAILED: signed twice"; exit 1; fi
-          gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[]|select(.tag_name=="v0.0.1")|"draft=\(.draft) by \(.author.login)", (.assets[]|"\(.name) \(.size) \(.uploader.login) \(.digest)")'
-          gh api "repos/$GH_REPO/releases/latest" --jq '"latest is still \(.tag_name)"'
-      - name: Add a software graphics driver, because this machine has no graphics card
+      - name: Add a software graphics driver and the public version
         shell: pwsh
         run: |
-          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa"
+          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'No graphics driver' }
-      - name: Check the interface in the signed files
+          curl.exe --fail --location --silent --show-error --output public.zip https://github.com/Sczitzo/Draftr/releases/download/v1.30.0/Draftr-v1.30.0-windows-x64.zip
+          New-Item -ItemType Directory public | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf public.zip -C public
+      - name: Check the interface
         shell: pwsh
         run: |
           $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
-          $dir = '.\dist\release-v0.0.1\Draftr'
-          Copy-Item C:\msys64\ucrt64\bin\opengl32.dll $dir
-          Get-ChildItem C:\msys64\ucrt64\bin\libgallium* | Copy-Item -Destination $dir
-          $p = Start-Process -Wait -PassThru -FilePath "$dir\Draftr.exe" -ArgumentList '--ui-check', "$env:TEMP\draftr-ui-check"
-          "ui-check exit code $($p.ExitCode)"
-          Get-ChildItem -Recurse "$env:TEMP\draftr-ui-check" -ErrorAction SilentlyContinue | Select-Object -First 60 Name, Length
-          Get-ChildItem -Recurse "$env:TEMP\draftr-ui-check" -Include *.txt,*.log,*.json -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.Name)"; Get-Content $_ -TotalCount 60 }
-          if ($p.ExitCode -ne 0) { exit 1 }
-
-  clean-up:
-    if: always()
-    needs: [draft-release, sign]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Delete the draft that this run made
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[]|select(.draft and .tag_name=="v0.0.1" and .author.login=="github-actions[bot]")|.id' |
-            while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; echo "deleted $id"; done
-          gh api "repos/$GH_REPO/releases?per_page=100" --jq '[.[]|select(.draft)]|"\(length) drafts left"'
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          $failed = $false
+          foreach ($name in 'github', 'public') {
+            Copy-Item C:\msys64\ucrt64\bin\opengl32.dll $name
+            Get-ChildItem C:\msys64\ucrt64\bin\libgallium* | Copy-Item -Destination $name
+            $out = Join-Path $env:RUNNER_TEMP "ui-$name"
+            $p = Start-Process -Wait -PassThru -FilePath ".\$name\Draftr.exe" -ArgumentList '--ui-check', $out
+            $result = Join-Path $out 'result.json'
+            $checks = if (Test-Path $result) { $r = Get-Content -Raw $result | ConvertFrom-Json; "passed=$($r.passed), $(@($r.checks | Where-Object ok).Count) of $($r.checks.Count) screens" } else { 'no result' }
+            "RESULT ${name}: exit code $($p.ExitCode), $checks"
+            if ($p.ExitCode -ne 0) { $failed = $true }
+          }
+          if ($failed) { exit 1 }
