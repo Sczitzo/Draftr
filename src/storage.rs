@@ -941,6 +941,9 @@ pub fn resolve_effective_transcribe_dir(
 pub const COHERE_FILE: &str = "cohere-transcribe-2.0-nano-Q8_0.gguf";
 /// The speech model packaged up to 1.29.1, now an optional download.
 pub const PARAKEET_FILE: &str = "parakeet-unified-en-0.6b-Q8_0.gguf";
+/// Other models that Draftr downloads and that run on the same engine, in the order they are tried
+/// when nothing else is there.
+pub const OTHER_DOWNLOADED_FILES: [&str; 3] = [COHERE_FILE, "parakeet-ultra-Q8_0.gguf", "Qwen3-ASR-1.7B-Q5_K_M.gguf"];
 
 /// `<exe>\models`, where the packaged speech model lives.
 pub fn packaged_models_dir() -> Option<PathBuf> {
@@ -983,6 +986,9 @@ fn pick_speech_model(configured: &str, packaged: Option<&Path>, downloaded: &Pat
         .find_map(|dir| found(dir, PARAKEET_FILE))
         .or_else(|| (same_path(Path::new(trimmed), cached) && cached.is_file()).then(|| cached.to_path_buf()))
         .or_else(|| packaged.and_then(|dir| found(dir, COHERE_FILE)))
+        .or_else(|| cached.is_file().then(|| cached.to_path_buf()))
+        // Draftr came without a model, and closed before the choice for this one was saved.
+        .or_else(|| OTHER_DOWNLOADED_FILES.iter().find_map(|name| found(downloaded, name)))
         .unwrap_or_else(|| cached.to_path_buf())
 }
 
@@ -3522,13 +3528,22 @@ mod tests {
 
         // Nothing installed: the old cache path, as before.
         assert_eq!(pick(""), cached);
+        // Draftr came without a model and downloaded one: any of them works, Cohere first.
+        for name in OTHER_DOWNLOADED_FILES.iter().rev() {
+            let only = put(&downloads, name);
+            assert_eq!((pick(""), pick(&cached.to_string_lossy())), (only.clone(), only));
+        }
+        // A copy in the cache was used before, so it stays ahead of them.
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, b"GGUF").unwrap();
+        assert_eq!(pick(""), cached);
+        std::fs::remove_file(&cached).unwrap();
         // A new download has only Cohere.
         let cohere = put(&app, COHERE_FILE);
         assert_eq!(pick(""), cohere);
         // Someone whose old folder is gone still gets a working model.
         assert_eq!(pick(r"C:\Old Draftr\models\parakeet-unified-en-0.6b-Q8_0.gguf"), cohere);
         // A copy in the Hugging Face cache counts once someone chose it.
-        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
         std::fs::write(&cached, b"GGUF").unwrap();
         assert_eq!((pick(""), pick(&cached.to_string_lossy())), (cohere.clone(), cached.clone()));
         // Downloading Parakeet doesn't switch anyone who is on Cohere, even after a move.

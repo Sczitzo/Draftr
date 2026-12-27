@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Model downloads carry on where they stopped, after a dropped connection or after quitting Draftr. They used to start over. Pressing **Cancel** still removes the unfinished file.
 - Draftr tries again by itself when a download's connection drops, and checks for enough disk space before it starts.
 - When a download fails, the message says what went wrong and how much is saved.
+- If no speech model works yet, Draftr uses the one you download as soon as it arrives. If one already works, you still choose when to switch.
 
 ## [1.30.0] - 2026-12-27
 

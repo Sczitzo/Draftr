@@ -4070,6 +4070,7 @@ mod tests {
         assert!(parakeet.download_url.contains(storage::PARAKEET_REVISION));
         for entry in [ultra, cohere, qwen] {
             assert_eq!(entry.backend, SpeechBackendKind::TranscribeGguf);
+            assert!(storage::OTHER_DOWNLOADED_FILES.contains(&entry.filename), "{}", entry.id);
         }
         assert!(shows_live_words(PARAKEET_ID) && !shows_live_words("whisper-cpp"));
         assert!(no_live_words_note(COHERE_NANO_ID).is_some() && no_live_words_note(PARAKEET_ID).is_none());
