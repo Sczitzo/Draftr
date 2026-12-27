@@ -10,7 +10,7 @@ Draftr is a free, MIT open-source, 100% pure-Rust desktop app (no Electron, WebV
 
 **[Download for Windows](https://github.com/Sczitzo/Draftr/releases/download/v1.30.0/Draftr-v1.30.0-windows-x64.zip)** · **[Download for Mac v1.24.1](https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg)** · [Windows release notes and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.30.0)
 
-**Windows 10/11 x64:** 514 MB portable ZIP, with offline speech in 14 languages included. **Mac:** 14.7 MB DMG for Apple Silicon on macOS 14.2+, with speech model setup after launch.
+**Windows 10/11 x64:** 516 MB portable ZIP, with offline speech in 14 languages included. **Mac:** 14.7 MB DMG for Apple Silicon on macOS 14.2+, with speech model setup after launch.
 
 **New in Windows v1.30.0:** The list of speech models now opens with a recommendation for the language you speak, next to the model you use. New downloads come with **Cohere Transcribe 2.0 Nano**, which is open source and knows 14 languages. Updating keeps the model you have. Long dictations with Cohere keep more of your words, and Draftr tells you if it couldn't make out part of what you said. New installations first show what Draftr sends, and send nothing until you choose **Continue**. There is now a [privacy policy](PRIVACY.md) and a [code signing policy](CODE_SIGNING.md). [All changes](CHANGELOG.md)
 
@@ -80,7 +80,7 @@ Most voice tools stop at turning speech into a raw text dump. Draftr keeps your 
 - **Windows runtime.** If Draftr fails to start with error `0xc0000135` or Windows reports a missing `MSVCP140.dll`, `VCRUNTIME140.dll` or `VCRUNTIME140_1.dll`, install [Microsoft’s Visual C++ v14 Redistributable for x64](https://aka.ms/vc14/vc_redist.x64.exe) and reopen Draftr. For an offline PC, save the installer before disconnecting. Draftr does not install this prerequisite or include it in app updates. [Microsoft’s download guide](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)
 
 - **CPU & RAM (offline English & multilingual dictation):** 64-bit Windows 10 or 11 (x64) or **Apple Silicon macOS 14.2 Sonoma+** (`arm64` — M1/M2/M3/M4) and a microphone. On Windows, the bundled `Cohere Transcribe 2.0 Nano` (`503 MiB`, `Apache-2.0`, 14 languages, `~549 MiB` GPU VRAM or `0 MB` VRAM / `27 MiB` Private Commit / `541 MiB` RSS on CPU) and optional 1-click `Parakeet 0.6B` (English, `~718 MiB` GPU VRAM or `0 MB` VRAM / `350 MiB` Private Commit on CPU) try Vulkan GPU automatically and fall back to CPU if the GPU is unavailable or fails. Set `DRAFTR_SPEECH_GPU=0` before starting Draftr to force CPU-only recognition. On Apple Silicon Mac, Draftr runs native Metal-accelerated Whisper (or Apple SpeechAnalyzer on macOS 26+) and caps CPU fallback threads to Apple Performance cores for `8 GB+` unified-memory Macs. **8 GB+ system RAM** is recommended; latency on older 4-core Windows laptops has not been benchmarked. No dedicated GPU, account, API key, Python, or Node.js is required.
-- **Disk space:** On Windows, allow **2 GB free** on the same drive to download (`514 MB`) and extract (`625 MB`) the ZIP. On macOS, `Draftr-v1.24.1-macos-arm64.dmg` is **14.7 MB** plus whichever offline speech model you choose in **App Preferences → Shortcuts & Engines** (for example, `Whisper Small.en` ~190 MB or `Large v3 Turbo` ~574 MB). Leave extra room for recordings and any optional local AI models you download.
+- **Disk space:** On Windows, allow **2 GB free** on the same drive to download (`516 MB`) and extract (`625 MB`) the ZIP. On macOS, `Draftr-v1.24.1-macos-arm64.dmg` is **14.7 MB** plus whichever offline speech model you choose in **App Preferences → Shortcuts & Engines** (for example, `Whisper Small.en` ~190 MB or `Large v3 Turbo` ~574 MB). Leave extra room for recordings and any optional local AI models you download.
 - **Optional Built-in Local AI cleanup (GPU & automatic fallback):** Downloadable in one click inside **App Preferences → Shortcuts & Engines**, built-in `llama-server` runs on Vulkan GPUs (Windows) or Apple Metal GPUs (macOS) (`0 MB` startup VRAM; unloads back to `0 MB` after 3 minutes idle or when a fullscreen 3D game runs on Windows) with Apache-2.0 models including:
   - **Qwen 2.5 1.5B (`Q4_K_M`)** — `986 MB` disk, `~1.5 GB` VRAM *(fast default; fits 4 GB GPUs and 8 GB Apple Silicon Macs)*
   - **Qwen 3 4B (`Q4_K_M`)** — `2.5 GB` disk, `~3.3 GB` VRAM *(balanced; suited for 6–8 GB+ GPUs)*
@@ -99,7 +99,7 @@ Run the command for your platform in the folder where you saved the download. If
 
 ```powershell
 $zip = ".\Draftr-v1.30.0-windows-x64.zip"
-if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "0000000000000000000000000000000000000000000000000000000000000000") { throw "SHA-256 mismatch" }
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "D6F9197B0C36D91A491E48C2A3914DFC1AE3793595A5D5880EC21C1D3107707B") { throw "SHA-256 mismatch" }
 ```
 
 **macOS Terminal**
@@ -114,7 +114,7 @@ echo "2818eb0427fff628234da23870c955d24c25fdb6d1eada6714b1a94c0bd31a3e  Draftr-v
 
 Download the Windows ZIP from [v1.30.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.30.0). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it.
 
-- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.30.0) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~39.4 MB) verify SHA-256 and Ed25519 signatures before replacing binaries. See the [Code signing policy](CODE_SIGNING.md).
+- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.30.0) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~39.5 MB) verify SHA-256 and Ed25519 signatures before replacing binaries. See the [Code signing policy](CODE_SIGNING.md).
 
 | Inside the v1.30.0 Windows ZIP | Extracted size |
 | --- | ---: |
@@ -124,7 +124,7 @@ Download the Windows ZIP from [v1.30.0](https://github.com/Sczitzo/Draftr/releas
 | Speech runtime, setup files and documentation | 57.4 MB |
 | **Total for all 26 files** | **624.6 MB** |
 
-The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~39.4 MB) and keep your local speech model (upgrading the local `transcribe.cpp` speech runtime automatically to `v0.6.0` on relaunch). [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.30.0)
+The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~39.5 MB) and keep your local speech model (upgrading the local `transcribe.cpp` speech runtime automatically to `v0.6.0` on relaunch). [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.30.0)
 
 #### Portable lifecycle, system tray & shortcuts
 
