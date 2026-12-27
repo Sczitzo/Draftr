@@ -269,8 +269,8 @@ Measured on an **8 GB Apple M2 MacBook Pro** (4 Performance + 4 Efficiency cores
 | Model & mode (Apple M2 8 GB, 4 P-core threads) | Speed | Accuracy / Quality | Peak RSS |
 | --- | ---: | --- | ---: |
 | **Whisper Small.en (`Q5_1`, CPU-only 4t)** | **7.02 s** (**12.88× real time**) | **2.51% WER** (6/239 edits) | 416.5 MiB |
-| **Whisper Large v3 Turbo (`Q5_0`, CPU-only 4t)** | **23.92 s** (**3.78× real time**) | **2.93% WER** (7/239 edits) | 818.6 MiB |
-| **Apple SpeechAnalyzer (OS reference)** | **1.80 s** (**50.29× real time**) | 3.77% WER (synthetic TTS) | 13.8 MiB helper |
+| **Whisper Large v3 Turbo (`Q5_0`, CPU-only 4t)** | **23.92 s** (**3.78× real time**) | **2.93% WER** (7/239 edits) | 807.9 MiB |
+| **Apple SpeechAnalyzer (OS reference)** | **1.80 s** (**50.29× real time**) | 8.79% WER (21/239 edits) | 13.8 MiB helper |
 | **Qwen 2.5 1.5B (`Q4_K_M`, CPU-only 4t `Style::Clean`)** | **37.7 tok/s** (771 ms quick clip) | Fillers removed · 6/6 jargon · clean | 2,157.8 MiB |
 | **Qwen 3.5 2B (`Q4_K_M`, CPU-only 4t `Style::Clean`)** | **31.5 tok/s** (963 ms quick clip) | Fillers removed · 6/6 jargon · clean | 2,340.4 MiB |
 
