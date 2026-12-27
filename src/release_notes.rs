@@ -45,6 +45,7 @@ pub enum HighlightVisual {
     DownloadCarriesOn,
     SpeechSetup,
     OwnScript,
+    KeepsEr,
 }
 
 #[allow(dead_code)]
@@ -91,6 +92,17 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.31.1",
+        date: "December 2026",
+        summary: "AI cleanup keeps the German and Dutch word \"er\", and the speech setup shows each page at once in high contrast.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "\"Er\" stays in German and Dutch",
+                detail: "AI cleanup could take out \"er\" because it sounds like a hesitation in English. In German it means \"he\", so that changed what you said. Draftr now keeps it when your speech language is German or Dutch.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.31.0",
         date: "December 2026",
@@ -1057,13 +1069,18 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.31.0" | "1.30.0" | "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.31.1" | "1.31.0" | "1.30.0" | "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.31.1", 0) => HighlightSpotlight {
+            visual: HighlightVisual::KeepsEr,
+            cta_label: "Show voice settings",
+            target: HighlightTarget::Feature("settings.voice_recognition"),
+        },
         ("1.31.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::DownloadCarriesOn,
             cta_label: "Show speech models",

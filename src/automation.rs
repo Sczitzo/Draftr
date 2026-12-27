@@ -1857,9 +1857,7 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             let effective_vocab = merge_automation_vocab(&settings.vocab, &dict.entries);
             let result = if ctx.allow_local_llm {
                 let (mut sys, usr) = transforms::build_transform_prompt(recipe, text);
-                if crate::formatting::um_must_stay(text, &settings.speech_language) {
-                    sys.push_str(crate::formatting::KEEP_UM);
-                }
+                sys.push_str(&crate::formatting::keep_words_instruction(text, &settings.speech_language));
                 match try_local_ai_chat_with_limit(
                     ctx,
                     &settings,
