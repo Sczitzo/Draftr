@@ -7936,7 +7936,7 @@ fn clean_dictation_streaming(
     seed_live_clean_stream_for_gen(core, gen, stream_prefix);
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
     if crate::formatting::um_is_a_word(raw, &s.speech_language) {
-        system.push_str(cleanup::KEEP_UM);
+        system.push_str(crate::formatting::KEEP_UM);
     }
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
         system.push('\n');
@@ -8020,7 +8020,7 @@ fn clean_dictation_with_resolver_and_timeout(
 ) -> Result<String, String> {
     let mut system = cleanup::system_prompt_with_tone(s.style, effective_vocab, tone);
     if crate::formatting::um_is_a_word(raw, &s.speech_language) {
-        system.push_str(cleanup::KEEP_UM);
+        system.push_str(crate::formatting::KEEP_UM);
     }
     if let Some(block) = style_prompt_block.map(str::trim).filter(|b| !b.is_empty()) {
         system.push('\n');
@@ -8073,7 +8073,7 @@ fn run_transform_resolved(
     }
     let (mut system, user) = crate::transforms::build_transform_prompt(recipe, input);
     if crate::formatting::um_is_a_word(input, &s.speech_language) {
-        system.push_str(cleanup::KEEP_UM);
+        system.push_str(crate::formatting::KEEP_UM);
     }
     let raw_out = cleanup::run_resolved_local_chat(
         &resolved,

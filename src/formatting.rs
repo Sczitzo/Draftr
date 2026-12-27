@@ -446,6 +446,9 @@ fn is_negative_word(word: &str) -> bool {
     ) || word.ends_with("n't")
 }
 
+/// Added to an AI instruction when the text is in a language where "um" is a word, such as German or Portuguese.
+pub const KEEP_UM: &str = " In this text, \"um\" is a word and not a filler, so keep it.";
+
 /// Everyday words of the two languages in Draftr's menu where "um" is a word: German ("um drei Uhr")
 /// and Portuguese ("um carro"). Words that English also uses, such as "die" and "as", are left out.
 const UM_LANGUAGE_WORDS: &[&str] = &[

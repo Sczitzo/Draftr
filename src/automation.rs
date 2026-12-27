@@ -1858,7 +1858,7 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
             let result = if ctx.allow_local_llm {
                 let (mut sys, usr) = transforms::build_transform_prompt(recipe, text);
                 if crate::formatting::um_is_a_word(text, &settings.speech_language) {
-                    sys.push_str(crate::cleanup::KEEP_UM);
+                    sys.push_str(crate::formatting::KEEP_UM);
                 }
                 match try_local_ai_chat_with_limit(
                     ctx,
