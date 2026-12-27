@@ -14824,6 +14824,28 @@ impl DraftrApp {
                     }
                 }
             }
+            HighlightVisual::SpeechPicks => {
+                // Two equal picks for English, and what each one is better at.
+                let gap = 10.0;
+                let half_w = (inner.width() - gap) * 0.5;
+                for (i, (head, lines)) in [
+                    ("Parakeet", ["Words as you speak", "English"]),
+                    ("Cohere", ["14 languages", "Smaller file"]),
+                ].into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(inner.left() + i as f32 * (half_w + gap), inner.top()), vec2(half_w, inner.height()));
+                    painter.rect_filled(r, CornerRadius::same(7), p.surface);
+                    painter.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, p.line_soft()), StrokeKind::Inside);
+                    let at = Rect::from_center_size(pos2(r.left() + 22.0, r.top() + 18.0), vec2(16.0, 16.0));
+                    ui::widgets::draw_icon(&painter, at, ui::widgets::Icon::Mic, p.accent);
+                    painter.text(pos2(r.left() + 38.0, at.center().y), Align2::LEFT_CENTER, head, FontId::new(12.0, semibold.clone()), p.fg);
+                    for (n, line) in lines.into_iter().enumerate() {
+                        let y = r.top() + 42.0 + n as f32 * 20.0;
+                        let mark = Rect::from_center_size(pos2(r.left() + 20.0, y), vec2(12.0, 12.0));
+                        ui::widgets::draw_icon(&painter, mark, ui::widgets::Icon::Check, p.muted);
+                        painter.text(pos2(r.left() + 32.0, y), Align2::LEFT_CENTER, line, FontId::proportional(12.0), p.fg);
+                    }
+                }
+            }
             HighlightVisual::MicAndPasteSounds => {
                 // What still makes a sound, and what stays quiet.
                 let gap = 10.0;
@@ -27768,6 +27790,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.voice_recognition", "settings.updates"]);
+        let v1291 = crate::tour::release_tour_steps("1.29.1").unwrap();
+        assert_eq!(v1291.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["lab.engineer"]);
         let v1290 = crate::tour::release_tour_steps("1.29.0").unwrap();
         assert_eq!(v1290.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -27980,7 +28005,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "lab.engineer")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.updates")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -28205,6 +28230,12 @@ mod close_policy_tests {
         app.handle_actions(&ctx, vec![UiAction::WhatsNewStartWalkthrough]);
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
+        assert_eq!(app.page, super::Page::Settings);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.voice_recognition");
+        app.handle_actions(&ctx, vec![UiAction::TourNext]);
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.updates");
+        let v1291 = app.tour_state.start_release_tour("1.29.1").unwrap();
+        app.apply_tour_nav(v1291);
         assert_eq!(app.page, super::Page::Lab);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "lab.engineer");
         let v1290 = app.tour_state.start_release_tour("1.29.0").unwrap();

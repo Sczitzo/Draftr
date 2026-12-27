@@ -4,7 +4,7 @@ Draftr has no accounts, ads or usage tracking. Speech recognition runs on your c
 
 ## What Draftr sends, and when
 
-On a new installation, Draftr shows a summary of this list first and sends nothing until you choose **Continue**. This applies to versions after 1.29.1.
+On a new installation, Draftr shows a summary of this list first and sends nothing until you choose **Continue**. This applies from version 1.30.0.
 
 - **Update check:** on launch, Draftr asks GitHub whether a newer version exists. Turn this off in the first-launch summary, or later in **App Preferences → System & Connections → Check for updates on launch** (called **Look for updates when I start** in the Command deck and The Line styles).
 - **Downloads:** when you choose to install an update, a speech model or an AI model, Draftr downloads it from GitHub or Hugging Face, or through Ollama if you use it. After an update, Draftr may download a matching speech engine from GitHub by itself. On a Mac, Apple's speech files come from Apple.

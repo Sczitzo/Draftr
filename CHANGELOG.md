@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.30.0] - 2026-12-27
+
+### Windows
+
 - New Windows downloads come with Cohere Transcribe 2.0 Nano for speech, which made fewer mistakes than Parakeet in our test and knows 14 languages. It doesn't show words while you speak. Updating inside Draftr keeps the model you have. If you unpack the new download somewhere else and delete the old folder, you get Cohere. Parakeet is now an optional download in the speech settings.
 - The list of speech models now opens with a recommendation for the language you speak, next to the model you use. It says when to keep yours, which one shows words while you speak, and when another makes fewer mistakes or is quicker. The scores are from public tests of recorded reading and come with Draftr, so nothing is sent, and nothing downloads or switches by itself. Windows only for now.
 - On Windows, each speech model shows its public test score. Every one shows its license.
