@@ -8,6 +8,7 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int t, bool r);
 }
 '@
 try { Set-DisplayResolution -Width 1600 -Height 1200 -Force } catch { Write-Host "Screen size: $_" }
@@ -59,6 +60,7 @@ function Save-Names($P, $Name) {
 function Click-Part($P, $Name, $Type = 'Button', $Wait = 3) {
   foreach ($try in 1..20) {
     $part = Get-Parts $P | Where-Object { $_.Current.Name -eq $Name -and $_.Current.ControlType.ProgrammaticName -eq "ControlType.$Type" } | Select-Object -First 1
+    if (-not $part) { $part = Get-Parts $P | Where-Object { $_.Current.Name.StartsWith($Name) -and $_.Current.ControlType.ProgrammaticName -eq "ControlType.$Type" } | Select-Object -First 1 }
     if ($part) { break }; Start-Sleep 1
   }
   if (-not $part) { throw "Nothing called '$Name' on the screen" }
@@ -84,12 +86,21 @@ function Set-Settings([hashtable]$New) {
   $all | Add-Member -NotePropertyName last_seen_version -NotePropertyValue '1.29.1' -Force
   $all | ConvertTo-Json -Depth 30 | Set-Content $file -Encoding utf8NoBOM
 }
+function Scroll-Down($Notches) {
+  [Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+  [Win]::SetCursorPos($script:X, 700) | Out-Null; Start-Sleep -Milliseconds 300
+  foreach ($i in 1..$Notches) { [Win]::mouse_event(0x0800, 0, 0, [uint32]4294967176, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60 }
+  Start-Sleep 2
+}
 function Show-List($Name, $Button, [hashtable]$New, [string]$Expect) {
   Set-Settings $New
   $p = Start-Draftr @('--page', 'settings', '--settings-section', 'speech'); Start-Sleep 5
+  $w = if ($New.layout -eq 'Compact') { 480 } else { 1000 }
+  [Win]::MoveWindow($p.MainWindowHandle, 200, 0, $w, 1150, $true) | Out-Null; $script:X = 200 + [int]($w * 0.6); Start-Sleep 2
+  if ($New.look -eq 'command_deck') { Click-Part $p 'Speech and AI' }
   Save-Shot "$Name-closed"
   Click-Part $p $Button
-  $names = Save-Names $p $Name; Save-Shot $Name
+  $names = Save-Names $p $Name; Scroll-Down 12; Save-Shot $Name
   Write-Host "RESULT ${Name}: expected words shown: $($names.Contains($Expect))"
   $p
 }
