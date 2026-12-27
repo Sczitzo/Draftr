@@ -14869,14 +14869,33 @@ impl DraftrApp {
                     }
                 }
             }
-            HighlightVisual::ScheduledTime => {
-                // What you say, and what Draftr writes.
+            HighlightVisual::ScheduledTime
+            | HighlightVisual::DownloadCarriesOn
+            | HighlightVisual::SpeechSetup
+            | HighlightVisual::OwnScript => {
+                use ui::widgets::Icon;
+                // Before on the left, after on the right.
+                let panels = match visual {
+                    HighlightVisual::DownloadCarriesOn => [
+                        ("Connection lost", Icon::Refresh, ["300 of 528 MB", "Saved"]),
+                        ("Back again", Icon::Check, ["Carries on from", "300 MB"]),
+                    ],
+                    HighlightVisual::SpeechSetup => [
+                        ("No speech model", Icon::Mic, ["Pick your language", "Get a model for it"]),
+                        ("Ready", Icon::Check, ["Try your voice", "Start dictating"]),
+                    ],
+                    HighlightVisual::OwnScript => [
+                        ("You speak", Icon::Mic, ["Japanese, Chinese", "or Korean"]),
+                        ("Draftr shows", Icon::Check, ["Your words", "No empty boxes"]),
+                    ],
+                    _ => [
+                        ("You say", Icon::Mic, ["Thursday at three", "forty-five"]),
+                        ("Draftr writes", Icon::Check, ["Thursday at 3:45", ""]),
+                    ],
+                };
                 let gap = 10.0;
                 let half_w = (inner.width() - gap) * 0.5;
-                for (i, (head, icon, lines)) in [
-                    ("You say", ui::widgets::Icon::Mic, ["Thursday at three", "forty-five"]),
-                    ("Draftr writes", ui::widgets::Icon::Check, ["Thursday at 3:45", ""]),
-                ].into_iter().enumerate() {
+                for (i, (head, icon, lines)) in panels.into_iter().enumerate() {
                     let r = Rect::from_min_size(pos2(inner.left() + i as f32 * (half_w + gap), inner.top()), vec2(half_w, inner.height()));
                     let after = i == 1;
                     painter.rect_filled(r, CornerRadius::same(7), p.surface);
@@ -27902,6 +27921,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.voice_recognition"]);
+        let v1300 = crate::tour::release_tour_steps("1.30.0").unwrap();
+        assert_eq!(v1300.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.voice_recognition", "settings.updates"]);
         let v1291 = crate::tour::release_tour_steps("1.29.1").unwrap();
         assert_eq!(v1291.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -28117,7 +28139,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.updates")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.voice_recognition")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -28324,6 +28346,9 @@ mod close_policy_tests {
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.voice_recognition");
+        let v1300 = app.tour_state.start_release_tour("1.30.0").unwrap();
+        app.apply_tour_nav(v1300);
+        assert_eq!(app.page, super::Page::Settings);
         app.handle_actions(&ctx, vec![UiAction::TourNext]);
         assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.updates");
         let v1291 = app.tour_state.start_release_tour("1.29.1").unwrap();
