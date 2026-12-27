@@ -412,7 +412,7 @@ const RELEASE_1_31_1_TOUR_STEPS: &[TourStep] = &[
         page: Page::Settings,
         settings_section: Some(SettingsSection::VoiceAi),
         title: "Choose the language you speak",
-        body: "Draftr uses this to tell a word from a hesitation. With German chosen, \"er\" and \"um\" always stay.",
+        body: "Draftr uses this to tell a word from a hesitation. With German chosen, it keeps \"er\" and \"um\".",
         sample_action: None,
     },
 ];

@@ -466,11 +466,12 @@ const UM_LANGUAGE_WORDS: &[&str] = &[
 ];
 
 /// Everyday words of German ("er kommt", he comes) and Dutch ("er is", there is), where "er" is a word.
+/// Words that English or its names also use, such as "hat", "van" and "von", are left out.
 const ER_LANGUAGE_WORDS: &[&str] = &[
-    "aber", "auch", "auf", "bitte", "das", "dass", "dem", "der", "dit", "een", "ein", "eine", "einem", "einen",
-    "einer", "en", "für", "geen", "geht", "hat", "heeft", "het", "heute", "hier", "ich", "ist", "je", "kann",
-    "kommt", "maar", "macht", "mit", "morgen", "naar", "nicht", "niet", "nog", "ook", "sagt", "sagte", "sich",
-    "sie", "sind", "staat", "und", "van", "voor", "von", "wie", "wir", "wird", "zijn", "zu",
+    "aan", "aber", "auch", "auf", "bitte", "das", "dass", "dat", "dem", "dit", "een", "ein", "eine", "einem",
+    "einen", "einer", "für", "geen", "geht", "heeft", "het", "heute", "hier", "ich", "ik", "ist", "kann", "kommt",
+    "maar", "macht", "mit", "morgen", "naar", "nicht", "niet", "nog", "ook", "sagt", "sagte", "sich", "sie",
+    "sind", "staat", "und", "voor", "wie", "wir", "wird", "wordt", "zijn", "zu",
 ];
 
 /// English stopwords that say nothing here, because German or Portuguese has them or borrows them.
@@ -520,7 +521,11 @@ fn judge(text: &str, language: &str, target: &str, languages: &[&str], language_
         let word = word.to_lowercase().replace('’', "'");
         if language_words.contains(&word.as_str()) {
             other += 1;
-        } else if is_english_stopword(&word) && !SHARED_WITH_UM_LANGUAGES.contains(&word.as_str()) {
+        } else if is_english_stopword(&word)
+            && !SHARED_WITH_UM_LANGUAGES.contains(&word.as_str())
+            // Dutch has these two: "Er is een probleem."
+            && !(target == "er" && matches!(word.as_str(), "is" | "we"))
+        {
             english += 1;
         }
     }
@@ -543,17 +548,26 @@ fn plain_words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase)
 }
 
-/// Whether `after` lost a `target` ("um" or "er") that `before` had. It may go together with the word it belongs
-/// to, or when it was said twice.
+/// Whether `after` lost a `target` ("um" or "er") that `before` had: the word next to it now stands
+/// without it more often than before. So it may go together with that word, or when it was said twice.
 fn loses_word(before: &str, after: &str, target: &str) -> bool {
-    let (before, after): (Vec<_>, Vec<_>) = (plain_words(before).collect(), plain_words(after).collect());
-    let pair_kept = |a: &str, b: &str| after.windows(2).any(|pair| pair[0] == a && pair[1] == b);
-    before.iter().enumerate().filter(|(_, word)| *word == target).any(|(at, _)| {
-        match before[at + 1..].iter().find(|word| *word != target) {
-            Some(next) => after.contains(next) && !pair_kept(target, next),
-            None => before[..at].iter().rev().find(|word| *word != target)
-                .is_some_and(|previous| after.contains(previous) && !pair_kept(previous, target)),
-        }
+    let words = |text: &str| {
+        let mut words: Vec<_> = plain_words(text)
+            .filter(|word| !matches!(word.as_str(), "uh" | "uhh" | "eh" | "äh" | "ähm" | "öh" | "hm" | "hmm" | "erm"))
+            .collect();
+        words.dedup();
+        words
+    };
+    let (before, after) = (words(before), words(after));
+    let without_before = |words: &[String], next: &str| {
+        (0..words.len()).filter(|&at| words[at] == next && (at == 0 || words[at - 1] != target)).count()
+    };
+    let without_after = |words: &[String], previous: &str| {
+        (0..words.len()).filter(|&at| words[at] == previous && words.get(at + 1).is_none_or(|w| w != target)).count()
+    };
+    before.iter().enumerate().filter(|(_, word)| *word == target).any(|(at, _)| match before.get(at + 1) {
+        Some(next) => without_before(&after, next) > without_before(&before, next),
+        None => at > 0 && without_after(&after, &before[at - 1]) > without_after(&before, &before[at - 1]),
     })
 }
 
@@ -9868,12 +9882,27 @@ mod tests {
             ("en", "Er, let's meet at three.", false), ("auto", "Er, sounds good.", false),
             ("auto", "I think er we should go.", false), ("en", "I er like das Auto.", false),
             ("pt", "Er, eu tenho um carro.", false), ("de", "Wir warten.", false),
+            ("auto", "Er is iemand aan de deur.", true), ("auto", "Ik denk dat er iets mis is.", true),
+            ("en", "I er lost a hat in a van.", false), ("auto", "Buy er a hat.", false), ("auto", "I er bought a van.", false),
+            ("en", "Call Vincent van der Berg er tomorrow.", false), ("auto", "Call Vincent van der Berg er tomorrow.", false),
         ] {
             assert_eq!(er_must_stay(text, language), stays, "{language}: {text}");
             assert_eq!(keep_words_instruction(text, language).contains("\"er\""), stays, "{language}: {text}");
         }
         assert_eq!(keep_words_instruction("Um, er, let's go.", "en"), "");
         assert!(ER_LANGUAGE_WORDS.iter().all(|word| !is_english_stopword(word)));
+        for (before, after, lost) in [
+            ("Ich glaube er äh kommt morgen", "Ich glaube, kommt morgen.", true),
+            ("Ich glaube er äh kommt morgen", "Ich glaube, er kommt morgen.", false),
+            ("er kommt kommt morgen", "Kommt morgen.", true), ("er er kommt", "Er kommt.", false),
+            ("er kommt und er kommt nicht", "Er kommt und kommt nicht.", true),
+            ("wann kommt er", "Wann kommt?", true), ("wann kommt er", "Wann kommt er?", false),
+            ("Er ist krank, nein, sie ist krank heute", "Sie ist krank heute.", false),
+            ("Er also er kommt morgen mit dem Auto also", "Er kommt morgen mit dem Auto also.", false),
+            ("Ich glaube er kommt also kommt er morgen", "Ich glaube, also kommt er morgen.", false),
+        ] {
+            assert_eq!(loses_word(before, after, "er"), lost, "{before} -> {after}");
+        }
         for style in [crate::storage::Style::Clean, crate::storage::Style::Tighten] {
             let mut prepared = prepare_dictation("ich glaube er kommt morgen", "");
             prepared.set_language("ich glaube er kommt morgen", "de");

@@ -99,7 +99,7 @@ pub const RELEASES: &[ReleaseEntry] = &[
         highlights: &[
             ReleaseHighlight {
                 title: "\"Er\" stays in German and Dutch",
-                detail: "AI cleanup could take out \"er\" because it sounds like a hesitation in English. In German it means \"he\", so that changed what you said. Draftr now keeps it when your speech language is German or Dutch, or when the words around it are. In English, \"er\" still goes.",
+                detail: "AI cleanup could take out \"er\" because it sounds like a hesitation in English. In German it means \"he\", so that changed what you said. Draftr now keeps it when your speech language is German or Dutch.",
             },
         ],
     },
