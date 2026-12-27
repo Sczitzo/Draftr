@@ -412,7 +412,7 @@ const RELEASE_1_30_0_TOUR_STEPS: &[TourStep] = &[
         page: Page::Settings,
         settings_section: Some(SettingsSection::VoiceAi),
         title: "See which speech model fits",
-        body: "On Windows, the advice above the list is for the language you speak. Your model stays until you pick another.",
+        body: "On Windows, open the model list for advice on the language you speak. Your model stays until you pick another.",
         sample_action: None,
     },
     TourStep {
