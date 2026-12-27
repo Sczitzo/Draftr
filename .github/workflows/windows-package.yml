@@ -98,7 +98,7 @@ jobs:
         run: |
           $lines = @("Built from commit ``$env:GITHUB_SHA``", '', '| File | SHA-256 |', '| --- | --- |')
           $lines += Get-ChildItem dist\Draftr -File | ForEach-Object { "| $($_.Name) | ``$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)`` |" }
-          $lines += Get-Item dist\Draftr-v*-windows-x64.zip | ForEach-Object { "| $($_.Name) | ``$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)`` |" }
+          $lines += Get-Item dist\Draftr-v*-windows-x64*.zip | ForEach-Object { "| $($_.Name) | ``$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)`` |" }
           $lines | Add-Content $env:GITHUB_STEP_SUMMARY
 
       - name: Save the package
@@ -116,6 +116,7 @@ jobs:
           name: Draftr-release-files
           path: |
             dist/Draftr-v*-windows-x64.zip
+            dist/Draftr-v*-windows-x64-small.zip
             dist/Draftr.exe
             dist/draftr-cli.exe
             dist/release-notes.md
@@ -152,4 +153,4 @@ jobs:
             echo "::error::$TAG already has a release. If it is a draft, delete the draft and run this job again."; exit 1
           fi
           gh release create "$TAG" --draft --verify-tag --title "Draftr $TAG for Windows" --notes-file files/release-notes.md \
-            "files/Draftr-$TAG-windows-x64.zip" files/Draftr.exe files/draftr-cli.exe
+            "files/Draftr-$TAG-windows-x64.zip" "files/Draftr-$TAG-windows-x64-small.zip" files/Draftr.exe files/draftr-cli.exe

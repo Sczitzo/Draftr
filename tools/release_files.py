@@ -5,7 +5,8 @@ On the owner's PC, for the draft release that GitHub made:
                                py tools/release_files.py sign vX.Y.Z
 Right before publishing it:    py tools/release_files.py check vX.Y.Z
 
-`pack` puts the ZIP and the release notes next to the two programs in dist.
+`pack` puts both ZIPs and the release notes next to the two programs in dist. The small ZIP is the same
+package without its speech model, which Draftr then offers to download at its first launch.
 `sign` downloads GitHub's files, checks them, signs the update manifest with the key that stays on
 the PC and adds only that manifest to the draft. `check` changes nothing. No command publishes.
 """
@@ -41,26 +42,39 @@ def zip_name(version):
     return f"Draftr-v{version}-windows-x64.zip"
 
 
+def small_zip_name(version):
+    return f"Draftr-v{version}-windows-x64-small.zip"
+
+
+def zip_names(version):
+    return zip_name(version), small_zip_name(version)
+
+
 def sha256(path):
     with open(path, "rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def make_zip(folder, target):
+def package_files(folder, small=False):
+    """Everything in the package. The small download leaves out the speech model and its licence."""
+    return {path.relative_to(folder).as_posix(): path for path in sorted(folder.rglob("*"))
+            if path.is_file() and not (small and path.relative_to(folder).parts[0] == "models")}
+
+
+def make_zip(folder, target, small=False):
     """The files sit at the top of the ZIP. Fixed dates keep the same input giving the same ZIP."""
-    files = sorted(path for path in folder.rglob("*") if path.is_file())
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in files:
-            entry = zipfile.ZipInfo(path.relative_to(folder).as_posix(), (1980, 1, 1, 0, 0, 0))
+        for name, path in package_files(folder, small).items():
+            entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
             entry.compress_type = zipfile.ZIP_DEFLATED
             entry.file_size = path.stat().st_size
             with open(path, "rb") as source, archive.open(entry, "w") as packed:
                 shutil.copyfileobj(source, packed, 1 << 20)
-    check_zip(target, folder)
+    check_zip(target, folder, small)
 
 
-def check_zip(target, folder):
-    wanted = {path.relative_to(folder).as_posix(): path for path in folder.rglob("*") if path.is_file()}
+def check_zip(target, folder, small=False):
+    wanted = package_files(folder, small)
     with zipfile.ZipFile(target) as archive:
         if sorted(archive.namelist()) != sorted(wanted):
             raise SystemExit(f"{target.name} doesn't hold the same files as {folder}")
@@ -84,6 +98,9 @@ def release_notes(version, changelog, files, commit, run_url):
 
 ### Download
 
+- `{zip_name(version)}` has speech inside, so it works without internet from the start.
+- `{small_zip_name(version)}` is the same Draftr without a speech model. It offers to download one when you first open it.
+
 Extract all files of the ZIP before you open `Draftr.exe`. If you already use Draftr, choose **Check for updates** in Draftr instead.
 
 GitHub built these files from commit [`{commit[:7]}`]({REPO_URL}/commit/{commit}) in [this run]({run_url}).
@@ -106,9 +123,12 @@ def pack(root, commit, run_url):
     for name in PROGRAMS:
         if sha256(dist / name) != sha256(dist / "Draftr" / name):
             raise SystemExit(f"dist/{name} isn't the packaged {name}")
-    target = dist / zip_name(version)
-    make_zip(dist / "Draftr", target)
-    files = [target, *(dist / name for name in PROGRAMS)]
+    full, small = (dist / name for name in zip_names(version))
+    make_zip(dist / "Draftr", full)
+    make_zip(dist / "Draftr", small, small=True)
+    if len(package_files(dist / "Draftr")) == len(package_files(dist / "Draftr", small=True)):
+        raise SystemExit("dist/Draftr has no speech model for the full download")
+    files = [full, small, *(dist / name for name in PROGRAMS)]
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     notes = release_notes(version, changelog, files, commit, run_url)
     (dist / "release-notes.md").write_text(notes, encoding="utf-8", newline="\n")
@@ -121,7 +141,7 @@ def check_draft(release, version, with_manifest=False):
     if not release["draft"]:
         raise SystemExit(f"v{version} is already published")
     assets = {asset["name"]: asset for asset in release["assets"]}
-    built = {zip_name(version), *PROGRAMS}
+    built = {*zip_names(version), *PROGRAMS}
     wanted = built | ({MANIFEST} if with_manifest else set())
     if set(assets) != wanted:
         raise SystemExit(f"The draft holds {sorted(assets)}, expected {sorted(wanted)}")
@@ -186,6 +206,7 @@ def sign(tag, key, pubkey=None):
             raise SystemExit(f"{name} doesn't match GitHub's checksum")
     with zipfile.ZipFile(folder / zip_name(version)) as archive:
         archive.extractall(folder / "Draftr")
+    check_zip(folder / small_zip_name(version), folder / "Draftr", small=True)
     for name in PROGRAMS:
         if sha256(folder / "Draftr" / name) != digests[name]:
             raise SystemExit(f"{name} in the ZIP isn't the one on the release")

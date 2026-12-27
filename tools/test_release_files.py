@@ -54,7 +54,10 @@ class PackTests(unittest.TestCase):
             with zipfile.ZipFile(target) as archive:
                 self.assertEqual(sorted(archive.namelist()), ["Draftr.exe", "draftr-cli.exe", "models/speech.gguf"])
             notes = (root / "dist" / "release-notes.md").read_text()
-            for path in (target, *(root / "dist" / name for name in rf.PROGRAMS)):
+            small = root / "dist" / "Draftr-v9.8.7-windows-x64-small.zip"
+            with zipfile.ZipFile(small) as archive:
+                self.assertEqual(sorted(archive.namelist()), ["Draftr.exe", "draftr-cli.exe"])
+            for path in (target, small, *(root / "dist" / name for name in rf.PROGRAMS)):
                 self.assertIn(rf.sha256(path).upper(), notes)
             self.assertIn("blob/main/PRIVACY.md", notes)
             self.assertIn("](https://example.com)", notes)
@@ -72,6 +75,13 @@ class PackTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 rf.pack(root, "abcdef1", "")
 
+    def test_a_full_download_without_a_model_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = project(folder)
+            (root / "dist" / "Draftr" / "models" / "speech.gguf").unlink()
+            with self.assertRaises(SystemExit):
+                rf.pack(root, "abcdef1", "")
+
     def test_a_version_without_notes_is_refused(self):
         for version in ("9.8.8", "9.8"):
             with self.assertRaises(SystemExit):
@@ -79,7 +89,7 @@ class PackTests(unittest.TestCase):
 
 
 class DraftTests(unittest.TestCase):
-    files = ("Draftr-v9.8.7-windows-x64.zip", *rf.PROGRAMS)
+    files = ("Draftr-v9.8.7-windows-x64.zip", "Draftr-v9.8.7-windows-x64-small.zip", *rf.PROGRAMS)
 
     def test_the_files_from_github_are_accepted(self):
         self.assertEqual(set(rf.check_draft(draft(*self.files), "9.8.7")), set(self.files))
@@ -88,7 +98,7 @@ class DraftTests(unittest.TestCase):
         release = draft(*self.files, rf.MANIFEST)
         release["assets"][-1]["uploader"]["login"] = "owner"
         rf.check_draft(release, "9.8.7", with_manifest=True)
-        for index in range(3):
+        for index in range(4):
             changed = copy.deepcopy(release)
             changed["assets"][index]["uploader"]["login"] = "owner"
             with self.assertRaises(SystemExit):
@@ -101,7 +111,7 @@ class DraftTests(unittest.TestCase):
         unfinished["assets"][0]["state"] = "starter"
         no_digest = draft(*self.files)
         no_digest["assets"][0]["digest"] = None
-        for release in (published, unfinished, no_digest, draft(*self.files[:2]),
+        for release in (published, unfinished, no_digest, draft(*self.files[:3]), draft(*self.files[1:]),
                         draft(*self.files, "extra.exe"), draft(*self.files, rf.MANIFEST)):
             with self.assertRaises(SystemExit):
                 rf.check_draft(release, "9.8.7")
@@ -185,6 +195,20 @@ class SignTests(unittest.TestCase):
     def test_a_program_that_differs_inside_the_zip_is_never_signed(self):
         (self.tools.site / "Draftr.exe").write_bytes(b"MZ other")
         self.refuse()
+
+    def test_a_small_download_that_differs_is_never_signed(self):
+        small = self.tools.site / rf.small_zip_name("9.8.7")
+        for names in (("Draftr.exe",), ("Draftr.exe", "draftr-cli.exe", "extra.dll")):
+            with zipfile.ZipFile(small, "w") as archive:
+                for name in names:
+                    archive.writestr(name, b"MZ" + name.encode())
+            self.refuse()
+            for path in (self.root / "dist" / "release-v9.8.7").rglob("*"):
+                if path.is_file():
+                    path.unlink()
+            for path in sorted((self.root / "dist" / "release-v9.8.7").rglob("*"), reverse=True):
+                path.rmdir()
+            (self.root / "dist" / "release-v9.8.7").rmdir()
 
     def test_a_leftover_folder_is_not_reused(self):
         (self.root / "dist" / "release-v9.8.7").mkdir()
