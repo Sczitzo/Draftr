@@ -126,15 +126,17 @@ fn testing_here(ui: &mut Ui, cx: &mut Cx<'_, '_>, speech: bool) {
 fn listens(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
     use crate::engine::EngineState;
     let ms = cx.view.model_status;
-    let small = match &cx.view.snap.engine {
-        EngineState::Ready(_) => "Turns your voice into text on this PC",
-        EngineState::Loading => "Getting ready",
-        EngineState::Unavailable(_) => "Not working right now",
+    let advice = speech_advice(cx.view);
+    let small = match (&cx.view.snap.engine, advice.as_ref().filter(|a| a.switch)) {
+        (EngineState::Ready(_), Some(better)) => format!("Turns your voice into text on this PC. {}", better.title),
+        (EngineState::Ready(_), None) => "Turns your voice into text on this PC".to_owned(),
+        (EngineState::Loading, _) => "Getting ready".to_owned(),
+        (EngineState::Unavailable(_), _) => "Not working right now".to_owned(),
     };
     let open = cx.st.voice_modal == LISTENS;
     let label = if open { "Close" } else { "Change" };
     let title = format!("What listens: {}", active_speech_short_label(cx.view));
-    cx.row(ui, &title, small, row_width(ui, &[label]), |ui, cx| change(ui, cx, LISTENS, "what listens"));
+    cx.row(ui, &title, &small, row_width(ui, &[label]), |ui, cx| change(ui, cx, LISTENS, "what listens"));
     if let EngineState::Unavailable(why) = &cx.view.snap.engine {
         cx.warn(ui, why);
     }
@@ -161,18 +163,22 @@ fn listens(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
     installing(ui, cx, false);
     testing_here(ui, cx, true);
     if open {
+        if let Some(advice) = &advice {
+            let p = cx.p;
+            look::boxed(ui, p, |ui| {
+                ui.add(egui::Label::new(RichText::new(&advice.title).font(semibold(15.0)).color(p.fg)).wrap());
+                ui.add_space(3.0);
+                for line in &advice.lines {
+                    ui.add(egui::Label::new(RichText::new(line).size(14.0).color(p.fg)).wrap());
+                }
+                ui.add_space(3.0);
+                note(ui, p, &speech_picks::source());
+            });
+            ui.add_space(12.0);
+        }
         for entry in SPEECH_CATALOG.iter().filter(|e| !(cfg!(target_os = "macos") && e.id == PARAKEET_ID)) {
             speech_model(ui, cx, entry);
         }
-    }
-}
-
-fn speech_installed(ms: &crate::ui::ModelStatusSnapshot, entry: &models::SpeechCatalogEntry) -> bool {
-    use models::SpeechBackendKind::{BuiltinParakeet, MacosNative, TranscribeGguf, WhisperCpp};
-    match entry.backend {
-        BuiltinParakeet => ms.parakeet_installed,
-        MacosNative | TranscribeGguf => ms.installed_speech_ids.contains(entry.id),
-        WhisperCpp => ms.installed_whisper_ids.contains(entry.id),
     }
 }
 
@@ -200,18 +206,23 @@ fn speech_model(ui: &mut Ui, cx: &mut Cx<'_, '_>, entry: &models::SpeechCatalogE
         }
     };
     let tested = ms.saved_benchmarks.results.get(&models::benchmark_key_speech(entry.id)).filter(|_| installed);
-    let good_for = match entry.id {
-        _ if best_benchmarked_speech(cx.view) == Some(entry.id) => "Best in your speed tests. ",
-        models::COHERE_NANO_ID => "Best for most people. ",
-        APPLE_SPEECH_ID => "Best on a Mac. ",
-        "whisper:ggml-large-v3-turbo-q5_0.bin" => "Best for other languages. ",
+    use speech_picks::Role;
+    let good_for = match (speech_picks::role(entry.id, &spoken_language(cx.view)), entry.id) {
+        (Some(Role::Everyday), _) => "My pick for your language. ",
+        (Some(Role::Live), _) => "My pick if you want to see words as you speak. ",
+        (Some(Role::Accurate), _) => "The fewest mistakes, but slower. ",
+        (None, APPLE_SPEECH_ID) => "Best on a Mac. ",
+        (None, "whisper:ggml-large-v3-turbo-q5_0.bin") if cfg!(target_os = "macos") => "Best for other languages. ",
         _ => "",
     };
-    let small = lines([
-        Some(format!("{good_for}{} {} MB, {}", entry.note, entry.size_mb, entry.ram_note)),
+    let fastest = if fastest_tested_speech(ms) == Some(entry.id) { "Fastest in your speed tests. " } else { "" };
+    let small = [
+        Some(format!("{good_for}{fastest}{} {} MB, {}", entry.note, entry.size_mb, entry.ram_note)),
+        speech_model_facts(entry.id, &spoken_language(cx.view)),
         why.map(str::to_owned),
         tested.map(score),
-    ]);
+    ];
+    let small = small.into_iter().flatten().collect::<Vec<_>>().join("\n");
     model(ui, cx, Model { name: entry.name, small, does });
 }
 

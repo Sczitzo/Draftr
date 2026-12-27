@@ -14,6 +14,9 @@ Optional on-demand `transcribe.cpp` speech GGUF model catalog on Windows (downlo
 - cohere-transcribe-2.0-nano-Q8_0.gguf (https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf, revision `e964315c3683c5c767418452ccce0819f455ac11`, upstream `CohereLabs/cohere-transcribe-2.0-nano`, Apache-2.0 License)
 - Qwen3-ASR-1.7B-Q5_K_M.gguf (https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf, revision `0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f`, upstream `Qwen/Qwen3-ASR-1.7B`, Apache-2.0 License)
 
+Speech model test scores (`src/speech_picks.json`, made by `tools/update_speech_picks.py`):
+- transcribe.cpp model catalog (https://github.com/handy-computer/transcribe.cpp, folder `catalog`, commit `fcdf11ce393741db1bf7a84c9d3b6d74c6684866`, MIT License): published accuracy on the FLEURS recordings, and license names except for the Whisper models, which Draftr downloads from whisper.cpp under the MIT License
+
 Third-party Rust TLS & WebSocket transport:
 - tungstenite v0.30.0 (https://github.com/snapview/tungstenite-rs, MIT OR Apache-2.0 License)
 - rustls v0.23.46 (https://github.com/rustls/rustls, Apache-2.0 OR ISC OR MIT License)

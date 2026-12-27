@@ -168,6 +168,22 @@ A matching checksum confirms file integrity, not publisher identity. For network
 
 </details>
 
+### Choose a speech model (Windows)
+
+Draftr works with the speech model it comes with. You can download others for free in **App Preferences → Shortcuts & Engines** (called **Speech and AI** in the Command deck and The Line styles). They run on your PC.
+
+| If you want | Use | Download | License |
+| --- | --- | ---: | --- |
+| To see words while you speak, in English | Parakeet Unified 0.6B | 698 MB | NVIDIA Open Model License |
+| One of 14 languages, or a smaller file | Cohere Transcribe 2.0 Nano | 503 MB | Apache 2.0 |
+| Russian or another European language | Parakeet Ultra 0.6B | 706 MB | CC BY 4.0 |
+| Hindi, or fewer mistakes in Chinese | Qwen3-ASR 1.7B, slower | 1,447 MB | Apache 2.0 |
+| Turkish, or one of 99 languages | Whisper Large v3 Turbo, slower | 574 MB | MIT |
+
+**Why is Parakeet a separate download?** Up to version 1.29.1, Parakeet comes with the Windows download. From the next version, Cohere does. Parakeet is just as accurate in English, but NVIDIA's license isn't an open source license, and we want everything inside the Draftr download to be open source. You can still add Parakeet with one click, and updating inside Draftr keeps the model you have.
+
+From the next version, Draftr also compares these models for your language, using public test scores that come with the app.
+
 ### Try it
 
 1. Open **Notepad** / **Notes** (or any text box), hold **Right Ctrl** (Windows) or **Right Option (`⌥`)** (macOS), and say: *"This is my first dictation."* Release the key to paste.
@@ -193,7 +209,7 @@ Measured on **Windows 11** (`Intel Core i5-14400F` 6P+4E, `32 GB` RAM, `8 GB RTX
 | **Parakeet Unified 0.6B + Dictionary Vocab (`v0.6.0`)** | **Vulkan GPU** | 787.4 ms | 0.92 s | 111.10× RT | 65.2 ms | 2.09% (`5/239`) | 2/4 | 957.3 MiB | 125.0 MiB | 708 MiB |
 
 **Which offline speech model should I pick on Windows?**
-- **Pick Cohere Transcribe 2.0 Nano (`Q8_0`, 1-click download in App Preferences → Shortcuts & Engines)** for the lowest word error rate (**1.26% WER** zero-shot — nearly 3× fewer errors than unboosted Parakeet, getting `Cargo.toml`, `RTX 4060`, `SteelSeries GG`, and `4 pm` right automatically), **4/4** trailing sentence periods, **2.7× faster CPU load** (`97.7 ms`), **1.28× faster CPU throughput**, **23.5% less GPU VRAM** (`549 MiB` vs `718 MiB`), and **14 languages** (`Apache-2.0`). Note: Cohere Nano runs non-streaming (`speculative_tail: false`), committing `15–18 s` pause segments during long takes and decoding the active utterance on key release (`62.5 ms` GPU / `245.5 ms` CPU for a 5.2 s reply; `104.2 ms` GPU / `503.1 ms` CPU median across all 5 clips).
+- **Pick Cohere Transcribe 2.0 Nano (`Q8_0`, 1-click download in App Preferences → Shortcuts & Engines)** for the lowest word error rate (**1.26% WER** zero-shot — nearly 3× fewer errors than unboosted Parakeet, getting `Cargo.toml`, `RTX 4060`, `SteelSeries GG`, and `4 pm` right automatically), **4/4** trailing sentence periods, **2.7× faster CPU load** (`97.7 ms`), **1.28× faster CPU throughput**, **23.5% less GPU VRAM** (`549 MiB` vs `718 MiB`), and **14 languages** (`Apache-2.0`). This is our own short test of 239 words. In [much larger public tests](https://github.com/handy-computer/transcribe.cpp/tree/main/catalog), the two make about the same number of mistakes. Note: Cohere Nano runs non-streaming (`speculative_tail: false`), committing `15–18 s` pause segments during long takes and decoding the active utterance on key release (`62.5 ms` GPU / `245.5 ms` CPU for a 5.2 s reply; `104.2 ms` GPU / `503.1 ms` CPU median across all 5 clips).
 - **Keep bundled Parakeet Unified English 0.6B** when you want zero extra downloads out of the box, live mid-sentence streaming words while holding the shortcut (`speculative_tail: true`, reducing post-release decode to `0 ms` when you pause `350 ms` before releasing), or `v0.6.0` Dictionary priority phrase boosting (`3.77% → 2.09% WER` on jargon).
 - **Download Parakeet Ultra 0.6B, Qwen3-ASR 1.7B, or Whisper** when you need `25–99+` languages (Parakeet Ultra covers 25 European languages; Qwen3-ASR 1.7B covers 30+ and auto-unloads VRAM when idle; Whisper covers 99+).
 
