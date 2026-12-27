@@ -1,0 +1,119 @@
+name: Try the release build
+
+# Temporary: goes through the new release steps with a made-up version and a throwaway key.
+# It makes one draft release, which only the owner can see, and deletes it at the end.
+on:
+  push:
+    branches: [try-release-build]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  pack:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Draftr-windows-x64-unsigned
+          path: dist/Draftr
+          run-id: 52079713131
+          github-token: ${{ github.token }}
+      - name: Pack with a made-up version
+        shell: bash
+        run: |
+          cp dist/Draftr/Draftr.exe dist/Draftr/draftr-cli.exe dist/
+          python tools/fake_version.py
+          time python tools/release_files.py pack
+          cat dist/release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Draftr-release-files
+          path: |
+            dist/Draftr-v*-windows-x64.zip
+            dist/Draftr.exe
+            dist/draftr-cli.exe
+            dist/release-notes.md
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  draft-release:
+    needs: pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: source
+      - uses: actions/download-artifact@v4
+        with:
+          name: Draftr-release-files
+          path: files
+      - name: Run the real step, first where it must refuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -c "import yaml; w = yaml.safe_load(open('source/.github/workflows/windows-package.yml')); print(w['jobs']['draft-release']['steps'][-1]['run'])" > step.sh
+          main=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          refuse() { if out=$(TAG=$1 GITHUB_SHA=$2 bash -e step.sh 2>&1); then echo "FAILED: it accepted $1"; exit 1; fi; echo "refused as it should: $out"; grep -q "$3" <<< "$out"; }
+          refuse v1.30.0 "$GITHUB_SHA" "not on main"
+          refuse v1.30.0 "$main" "already has a release"
+          refuse v0.0.1 "$main" "tag"
+          sed -i 's/ --verify-tag//' step.sh
+          TAG=v0.0.1 GITHUB_SHA=$main bash -e step.sh
+          refuse v0.0.1 "$main" "already has a release"
+
+  sign:
+    needs: draft-release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Sign the draft the way the owner's PC would
+        shell: bash
+        run: |
+          python tools/fake_version.py
+          public=$(cargo run --release --locked --bin draftr-sign -- keygen throwaway.b64 | sed -n 's/^PUBLIC_KEY_B64=//p' | tr -d '\r')
+          python tools/release_files.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"
+          ls -l dist/release-v0.0.1
+          if python tools/release_files.py sign v0.0.1 --key throwaway.b64 --pubkey "$public"; then echo "FAILED: signed twice"; exit 1; fi
+          gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[]|select(.tag_name=="v0.0.1")|"draft=\(.draft) by \(.author.login)", (.assets[]|"\(.name) \(.size) \(.uploader.login) \(.digest)")'
+          gh api "repos/$GH_REPO/releases/latest" --jq '"latest is still \(.tag_name)"'
+      - name: Check the interface in the signed files
+        shell: pwsh
+        run: |
+          $p = Start-Process -Wait -PassThru -FilePath .\dist\release-v0.0.1\Draftr\Draftr.exe -ArgumentList '--ui-check', "$env:TEMP\draftr-ui-check"
+          "ui-check exit code $($p.ExitCode)"
+
+  clean-up:
+    if: always()
+    needs: [draft-release, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete the draft that this run made
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[]|select(.draft and .tag_name=="v0.0.1" and .author.login=="github-actions[bot]")|.id' |
+            while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; echo "deleted $id"; done
+          gh api "repos/$GH_REPO/releases?per_page=100" --jq '[.[]|select(.draft)]|"\(length) drafts left"'
