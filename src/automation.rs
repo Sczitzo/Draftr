@@ -1869,10 +1869,10 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                         tier: TransformTier::Tier1Llm,
                         note: None,
                     },
-                    Ok(None) => transforms::run_tier0_fallback(recipe, text, &effective_vocab),
+                    Ok(None) => transforms::run_tier0_fallback_in(recipe, text, &effective_vocab, &settings.speech_language),
                     Err(reason) => {
                         let mut fallback =
-                            transforms::run_tier0_fallback(recipe, text, &effective_vocab);
+                            transforms::run_tier0_fallback_in(recipe, text, &effective_vocab, &settings.speech_language);
                         let outcome = if fallback.output == text {
                             "left text unchanged."
                         } else {
@@ -1883,7 +1883,7 @@ fn tool_manage_personalization(ctx: &AutomationContext, args: &Value) -> Result<
                     }
                 }
             } else {
-                transforms::run_tier0_fallback(recipe, text, &effective_vocab)
+                transforms::run_tier0_fallback_in(recipe, text, &effective_vocab, &settings.speech_language)
             };
 
             Ok(json!({

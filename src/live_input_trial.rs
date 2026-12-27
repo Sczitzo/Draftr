@@ -41,7 +41,7 @@ fn cleaned(raw: &str) -> String {
         return String::new();
     }
     let local = prepared.local_fallback().unwrap_or(&prepared.corrected);
-    strip_vocal_fillers(local, "").0.trim().to_owned()
+    strip_vocal_fillers(local, "", false).0.trim().to_owned()
 }
 
 #[derive(Clone, Copy)]

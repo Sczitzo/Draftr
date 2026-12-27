@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The list of speech models now opens with a recommendation for the language you speak, next to the model you use. It says when to keep yours, which one shows words while you speak, and when another makes fewer mistakes or is quicker. The scores are from public tests of recorded reading and come with Draftr, so nothing is sent, and nothing downloads or switches by itself. Windows only for now.
 - Long dictations with Cohere are heard in longer pieces, so short words are less often misheard or dropped. If a part comes back blank, Draftr listens to it again.
 - If Draftr still can't make out about a second or more of a dictation, it shows **Check for missing words** after your text arrives.
+- German and Portuguese dictations keep the word "um", as in "um drei Uhr" or "um carro". Draftr used to delete it as a filler word. English dictations still lose it.
 - Times after a day or an event get a colon, so "Thursday at three forty-five" becomes "Thursday at 3:45". Draftr never adds AM or PM that you didn't say.
 - On Windows, each speech model shows its public test score. Every one shows its license.
 - **Top benchmarked** is now **Fastest in your tests** for speech models, and needs two tested models. The four test sentences can show speed, but nearly every model gets them right.

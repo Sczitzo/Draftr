@@ -541,9 +541,15 @@ Return ONLY the transformed text with no preamble, no explanation, and no surrou
     (system, user)
 }
 
+#[cfg(test)]
+pub fn run_tier0_fallback(recipe: &TransformRecipe, input: &str, vocab: &str) -> TransformResult {
+    run_tier0_fallback_in(recipe, input, vocab, "en")
+}
+
 /// Give safe basic formatting when a model is unavailable. Leave the source
 /// untouched when the recipe requires understanding that formatting can't supply.
-pub fn run_tier0_fallback(recipe: &TransformRecipe, input: &str, vocab: &str) -> TransformResult {
+/// `language` is the chosen speech language, which helps to tell whether "um" is a word.
+pub fn run_tier0_fallback_in(recipe: &TransformRecipe, input: &str, vocab: &str, language: &str) -> TransformResult {
     let unchanged = |note| TransformResult {
         output: input.to_owned(),
         tier: TransformTier::Tier0Fallback,
@@ -564,7 +570,7 @@ pub fn run_tier0_fallback(recipe: &TransformRecipe, input: &str, vocab: &str) ->
         return unchanged(Some(note.into()));
     }
 
-    let (base, _) = formatting::strip_vocal_fillers(input.trim(), vocab);
+    let (base, _) = formatting::strip_vocal_fillers(input.trim(), vocab, formatting::um_is_a_word(input, language));
     let (output, note) = match recipe.id.as_str() {
         "make-concise" => (
             base.clone(),
