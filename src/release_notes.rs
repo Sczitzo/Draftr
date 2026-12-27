@@ -41,6 +41,7 @@ pub enum HighlightVisual {
     MicAndPasteSounds,
     RulesKeptGapsFilled,
     SpeechPicks,
+    ScheduledTime,
 }
 
 #[allow(dead_code)]
@@ -95,6 +96,10 @@ pub const RELEASES: &[ReleaseEntry] = &[
             ReleaseHighlight {
                 title: "Find the speech model that suits you",
                 detail: "On Windows, the speech model list now opens with a recommendation for your language, next to the model you use. It says when to keep yours. The scores come with Draftr, so nothing is sent, and nothing downloads or switches by itself. Updating keeps the model you have. New downloads come with Cohere, which is open source.",
+            },
+            ReleaseHighlight {
+                title: "Long dictations keep more of your words",
+                detail: "With Cohere, Draftr listens in longer pieces and tries again when a part comes back blank. If it still can't make out part of a dictation, you see Check for missing words. Times after a day or an event are written like 3:45, and AM or PM is only there if you say it.",
             },
             ReleaseHighlight {
                 title: "See what Draftr sends, and when",
@@ -1043,6 +1048,11 @@ pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
             target: HighlightTarget::Feature("settings.voice_recognition"),
         },
         ("1.30.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::ScheduledTime,
+            cta_label: "Show voice settings",
+            target: HighlightTarget::Feature("settings.voice_recognition"),
+        },
+        ("1.30.0", 2) => HighlightSpotlight {
             visual: HighlightVisual::AppUpdates,
             cta_label: "Show update settings",
             target: HighlightTarget::Feature("settings.updates"),

@@ -12,7 +12,7 @@ Draftr is a free, MIT open-source, 100% pure-Rust desktop app (no Electron, WebV
 
 **Windows 10/11 x64:** 514 MB portable ZIP, with offline speech in 14 languages included. **Mac:** 14.7 MB DMG for Apple Silicon on macOS 14.2+, with speech model setup after launch.
 
-**New in Windows v1.30.0:** The list of speech models now opens with a recommendation for the language you speak, next to the model you use. New downloads come with **Cohere Transcribe 2.0 Nano**, which is open source and knows 14 languages. Updating keeps the model you have. New installations first show what Draftr sends, and send nothing until you choose **Continue**. There is now a [privacy policy](PRIVACY.md) and a [code signing policy](CODE_SIGNING.md). [All changes](CHANGELOG.md)
+**New in Windows v1.30.0:** The list of speech models now opens with a recommendation for the language you speak, next to the model you use. New downloads come with **Cohere Transcribe 2.0 Nano**, which is open source and knows 14 languages. Updating keeps the model you have. Long dictations with Cohere keep more of your words, and Draftr tells you if it couldn't make out part of what you said. New installations first show what Draftr sends, and send nothing until you choose **Continue**. There is now a [privacy policy](PRIVACY.md) and a [code signing policy](CODE_SIGNING.md). [All changes](CHANGELOG.md)
 
 **Added in Windows v1.29.1:** **Prompt Lab** no longer throws away a good rewrite because it moved or reworded one of your rules. The AI that scores the rewrite checks those rules instead, in the same step, so there is no extra AI call. Rewrites that plainly break a rule are still refused. **Refine** and **Rewrite from scratch** now look for real gaps, such as what to do when a step fails.
 

@@ -14846,6 +14846,28 @@ impl DraftrApp {
                     }
                 }
             }
+            HighlightVisual::ScheduledTime => {
+                // What you say, and what Draftr writes.
+                let gap = 10.0;
+                let half_w = (inner.width() - gap) * 0.5;
+                for (i, (head, icon, lines)) in [
+                    ("You say", ui::widgets::Icon::Mic, ["Thursday at three", "forty-five"]),
+                    ("Draftr writes", ui::widgets::Icon::Check, ["Thursday at 3:45", ""]),
+                ].into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(inner.left() + i as f32 * (half_w + gap), inner.top()), vec2(half_w, inner.height()));
+                    let after = i == 1;
+                    painter.rect_filled(r, CornerRadius::same(7), p.surface);
+                    let edge = if after { Stroke::new(1.5_f32, p.accent) } else { Stroke::new(1.0_f32, p.line_soft()) };
+                    painter.rect_stroke(r, CornerRadius::same(7), edge, StrokeKind::Inside);
+                    let at = Rect::from_center_size(pos2(r.left() + 22.0, r.top() + 18.0), vec2(16.0, 16.0));
+                    ui::widgets::draw_icon(&painter, at, icon, if after { p.accent } else { p.muted });
+                    painter.text(pos2(r.left() + 38.0, at.center().y), Align2::LEFT_CENTER, head, FontId::new(12.0, semibold.clone()), p.fg);
+                    for (n, line) in lines.into_iter().enumerate() {
+                        let y = r.top() + 42.0 + n as f32 * 20.0;
+                        painter.text(pos2(r.left() + 14.0, y), Align2::LEFT_CENTER, line, FontId::proportional(12.0), p.fg);
+                    }
+                }
+            }
             HighlightVisual::MicAndPasteSounds => {
                 // What still makes a sound, and what stays quiet.
                 let gap = 10.0;
