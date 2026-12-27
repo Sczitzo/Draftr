@@ -9824,7 +9824,7 @@ mod tests {
             ("en", "Um, let's meet at three.", "Let's meet at three."), ("en", "Um, ship now.", "Ship now."),
             ("en", "Um, EU tariffs.", "EU tariffs."), ("en", "Um, call von Braun.", "Call von Braun."),
             ("es", "Um, necesito el informe.", "Necesito el informe."), ("auto", "Um, sounds good.", "Sounds good."),
-            ("auto", "Buy milk, um, eggs, um, bread.", "Buy milk, eggs, bread."),
+            ("auto", "Buy milk, um, today.", "Buy milk today."),
             ("en", "Um das Auto and um the van are with them.", "Das Auto and the van are with them."),
             ("auto", "I think um we should go.", "I think we should go."),
             ("auto", "Um, can you send it to the team?", "Can you send it to the team?"),
