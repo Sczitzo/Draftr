@@ -9,7 +9,8 @@
 
 pub mod dictate_lab;
 pub mod feature_options;
-pub(crate) mod first_run_privacy;
+pub(crate) mod first_launch;
+pub(crate) mod first_lines;
 pub mod help;
 pub mod insights_view;
 pub(crate) mod look_pages;
@@ -739,6 +740,8 @@ pub struct DictateUiState {
     pub kept: KeptState,
     pub active_info_card_idx: usize,
     pub hands_free: bool,
+    /// This computer has no speech model at all.
+    pub speech_missing: bool,
     pub file_picker_open: bool,
     pub active_drawer: HomeDrawer,
     pub polishing_active: bool,
@@ -1468,6 +1471,8 @@ pub enum UiAction {
     MicQuizFinishWhisperTest,
     MicQuizApplyRecommendations,
     RefreshMics,
+    /// Opens the speech part of the first launch again.
+    SetUpSpeech,
 
     // Call Auto-Detect banner
     CallRecordNow,

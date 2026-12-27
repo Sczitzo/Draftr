@@ -759,7 +759,7 @@ mod tests {
     #[test]
     fn a_title_gets_smaller_before_it_loses_words() {
         let ctx = egui::Context::default();
-        crate::app::install_look_fonts(&ctx, crate::look_style::Look::CommandDeck);
+        crate::app::install_look_fonts(&ctx, crate::look_style::Look::CommandDeck, None);
         let title = "What should I change?";
         let (_, full) = title_in(&ctx, 500.0, title);
         for room in (full.x * 0.75) as u32..full.x as u32 {

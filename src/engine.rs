@@ -211,6 +211,8 @@ pub enum UiEvent {
     History(HistoryEntry),
     Retained { text: String, reason: String, kind: RetainedKind },
     HomeSandbox(String),
+    /// Someone tried to dictate while speech isn't available.
+    SpeechMissing,
     ToWorkspace {
         text: String,
         draft: Option<(u64, u64)>,
@@ -2276,7 +2278,7 @@ impl Core {
     }
 
     /// Show how the recording ended on the floating card for `secs` seconds.
-    fn set_outcome(&self, text: &str, secs: f32) {
+    pub(crate) fn set_outcome(&self, text: &str, secs: f32) {
         let mut sh = self.shared.lock().unwrap();
         sh.outcome = Some((text.to_string(), Instant::now() + Duration::from_secs_f32(secs)));
         sh.live_note.clear();
@@ -4849,6 +4851,7 @@ fn handle_dictation_start(
         EngineState::Unavailable(e) => {
             core.set_status(format!("Can't record: speech isn't available ({e})."));
             core.cue(Cue::Error);
+            core.emit(UiEvent::SpeechMissing);
             return;
         }
     }

@@ -678,6 +678,9 @@ pub struct Settings {
     /// Draftr early shows the notice again before the launch update check may run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub privacy_notice_pending: bool,
+    /// A new user has not finished the first launch. Saved, so it carries on after an early quit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_launch_pending: bool,
     #[serde(flatten)]
     pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -1216,6 +1219,7 @@ impl Default for Settings {
             toolbox_file_path: String::new(),
             pending_first_gui_launch: false,
             privacy_notice_pending: false,
+            first_launch_pending: false,
             extra_fields: serde_json::Map::new(),
         }
     }

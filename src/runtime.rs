@@ -396,6 +396,8 @@ pub(crate) fn prepare_startup_settings_baseline(
     if is_fresh_install && !preview {
         settings.privacy_notice_pending = true;
     }
+    // Also for someone who left 1.30.0 at its privacy notice. It stays until the first launch is done.
+    settings.first_launch_pending |= settings.privacy_notice_pending && !preview;
     saved_baseline
 }
 

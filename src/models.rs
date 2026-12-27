@@ -368,6 +368,15 @@ pub fn managed_speech_model_path(entry: &SpeechCatalogEntry) -> Option<PathBuf> 
     Some(speech_models_dir().join(entry.filename))
 }
 
+/// True when Draftr has no speech model at all, as after the small download.
+pub fn no_speech_model(settings: &Settings) -> bool {
+    !cfg!(target_os = "macos")
+        && !storage::effective_speech_model(&settings.speech_model).is_file()
+        && installed_transcribe_models().is_empty()
+        && installed_managed_whisper_models(&speech_models_dir()).is_empty()
+        && !Path::new(settings.whisper_model.trim()).is_file()
+}
+
 /// Whether words appear while someone is still speaking. Other models show them after the
 /// recording, or in parts during a long one (see `Speech::supports_speculative_tail`).
 pub fn shows_live_words(speech_id: &str) -> bool {
@@ -391,6 +400,10 @@ pub fn knows_language(speech_id: &str, language: &str) -> bool {
         COHERE_NANO_ID => "cohere",
         PARAKEET_ID => "parakeet",
         PARAKEET_ULTRA_ID => "",
+        // Whisper's `.en` files know nothing else.
+        id if id.starts_with("whisper:") && id.contains(".en-") => {
+            return matches!(language.to_ascii_lowercase().as_str(), "en" | "auto")
+        }
         _ => return true,
     };
     language.eq_ignore_ascii_case("auto")
@@ -802,6 +815,11 @@ impl InstallManager {
         lock_unpoisoned(&self.state).active
     }
 
+    /// Someone pressed Cancel, and the download hasn't stopped yet.
+    pub fn is_stopping(&self) -> bool {
+        self.is_active() && self.cancel.load(Ordering::Relaxed)
+    }
+
     pub fn cancel(&self) -> bool {
         self.discard.store(true, Ordering::Relaxed);
         self.stop_for_exit()
@@ -1045,7 +1063,10 @@ impl InstallManager {
                 .map_err(|e| format!("Could not create models folder: {e}"))?;
             sweep_stale_artifacts(&models_dir);
             let dest = models_dir.join(entry.filename);
-            self.download_speech_model(entry, &dest)?;
+            // A file gets its final name only after its checksum matched, so one that is here is good.
+            if !is_installed_transcribe_gguf_file(&dest) {
+                self.download_speech_model(entry, &dest)?;
+            }
             if !is_installed_transcribe_gguf_file(&dest) {
                 let _ = std::fs::remove_file(&dest);
                 return Err("Downloaded GGUF speech model file was incomplete or invalid.".into());
@@ -1078,7 +1099,9 @@ impl InstallManager {
             .map_err(|e| format!("Could not create models folder: {e}"))?;
         sweep_stale_artifacts(&models_dir);
         let dest = models_dir.join(entry.filename);
-        self.download_speech_model(entry, &dest)?;
+        if !is_installed_whisper_file(&dest) {
+            self.download_speech_model(entry, &dest)?;
+        }
         if !is_installed_whisper_file(&dest) {
             let _ = std::fs::remove_file(&dest);
             return Err("Downloaded speech model file was incomplete.".into());
@@ -3512,8 +3535,9 @@ mod tests {
         assert!(mgr.cancel.load(Ordering::Relaxed) && !mgr.discard.load(Ordering::Relaxed));
         mgr.cancel();
         assert!(mgr.discard.load(Ordering::Relaxed));
-        // Only the Cancel button may remove it. Quitting and updating use `stop_for_exit`.
-        for (name, source, cancels) in [("app.rs", include_str!("app.rs"), 1), ("runtime.rs", include_str!("runtime.rs"), 0)] {
+        // Only the two buttons that stop a download may remove it, in Settings and in the first
+        // launch. Quitting and updating use `stop_for_exit`.
+        for (name, source, cancels) in [("app.rs", include_str!("app.rs"), 2), ("runtime.rs", include_str!("runtime.rs"), 0)] {
             assert_eq!(source.matches("installer.cancel()").count(), cancels, "{name}");
         }
     }
@@ -4077,6 +4101,8 @@ mod tests {
         assert!(knows_language(COHERE_NANO_ID, "ja") && knows_language(COHERE_NANO_ID, "auto"));
         assert!(!knows_language(COHERE_NANO_ID, "hi") && !knows_language(PARAKEET_ID, "fr"));
         assert!(knows_language(PARAKEET_ULTRA_ID, "ru") && knows_language(QWEN3_ASR_1_7B_ID, "hi"));
+        assert!(knows_language("whisper:ggml-large-v3-turbo-q5_0.bin", "tr"));
+        assert!(knows_language("whisper:ggml-small.en-q5_1.bin", "en") && !knows_language("whisper:ggml-small.en-q5_1.bin", "es"));
         for entry in [ultra, cohere, qwen] {
             assert!(!shows_live_words(entry.id), "{}", entry.id);
         }

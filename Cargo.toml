@@ -25,6 +25,7 @@ name = "draftr-cli"
 path = "src/bin/draftr_cli.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 eframe = "0.31"
 cpal = "0.15"
 serde = { version = "1", features = ["derive"] }

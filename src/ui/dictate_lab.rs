@@ -2204,6 +2204,17 @@ pub(crate) fn hero_ready_status(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Without any speech model, setup is the way out. With one, the settings say what is wrong with it.
+fn speech_fix_btn(ui: &mut Ui, p: &Palette, missing: bool, actions: &mut Vec<UiAction>) {
+    if missing {
+        if widgets::primary_btn(ui, p, "Set up speech", true).clicked() {
+            actions.push(UiAction::SetUpSpeech);
+        }
+    } else if widgets::secondary_btn(ui, p, "Open Voice & AI", true).clicked() {
+        actions.push(UiAction::OpenSettingsSection(SettingsSection::VoiceAi));
+    }
+}
+
 fn render_hero_details(
     ui: &mut Ui,
     p: &Palette,
@@ -2273,6 +2284,8 @@ fn render_hero_details(
         "Working…"
     } else if loading {
         "Getting ready…"
+    } else if unavailable && dictate_ui.speech_missing {
+        "Speech isn't set up yet"
     } else if unavailable {
         "Speech unavailable"
     } else if no_mic {
@@ -2319,6 +2332,8 @@ fn render_hero_details(
         }
     } else if loading {
         "Loading local speech engine…".to_owned()
+    } else if unavailable && dictate_ui.speech_missing {
+        "Draftr needs one speech model to write what you say. Setup picks one for your language.".to_owned()
     } else if let EngineState::Unavailable(reason) = &view.snap.engine {
         if reason.trim().is_empty() {
             "Speech engine unavailable. Check Settings -> Voice & AI.".to_owned()
@@ -2370,9 +2385,7 @@ fn render_hero_details(
                 );
                 if unavailable {
                     ui.add_space(6.0);
-                    if widgets::secondary_btn(ui, p, "Open Voice & AI", true).clicked() {
-                        actions.push(UiAction::OpenSettingsSection(SettingsSection::VoiceAi));
-                    }
+                    speech_fix_btn(ui, p, dictate_ui.speech_missing, actions);
                 } else if no_mic || missing_saved_mic {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -2465,9 +2478,7 @@ fn render_hero_details(
         ui.add(egui::Label::new(RichText::new(&subtitle).size(12.5).color(p.muted)).wrap());
         if unavailable {
             ui.add_space(6.0);
-            if widgets::secondary_btn(ui, p, "Open Voice & AI", true).clicked() {
-                actions.push(UiAction::OpenSettingsSection(SettingsSection::VoiceAi));
-            }
+            speech_fix_btn(ui, p, dictate_ui.speech_missing, actions);
         } else if no_mic || missing_saved_mic {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -12886,6 +12897,34 @@ mod tests {
         assert!(!labels.iter().any(|(s, _)| s == "Ready when you are"));
         for needle in ["Speech unavailable", "Missing speech model", "Open Voice & AI"] {
             assert!(labels.iter().any(|(s,r)| s.contains(needle) && r.right() <= 480.0 && r.bottom() <= 760.0), "{needle}");
+        }
+        for size in [vec2(480.0, 760.0), vec2(960.0, 720.0)] {
+            let mut actions = Vec::new();
+            let mut labels: Vec<(String, Rect)> = Vec::new();
+            for click in [None, None, Some(true), Some(false)] {
+                let events = click.map(|pressed| {
+                    let pos = labels.iter().find(|(s, _)| s == "Set up speech").expect("the button").1.center();
+                    let button = egui::PointerButton::Primary;
+                    vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]
+                });
+                let out = ctx_idle.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events: events.unwrap_or_default(),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_dictate(ui, &p, &missing_view, &mut DictateUiState { speech_missing: true, ..Default::default() },
+                            &mut false, &mut false, &mut actions);
+                    });
+                });
+                labels.clear();
+                for c in &out.shapes {
+                    collect_text_rects(&c.shape, &mut labels);
+                }
+            }
+            assert!(actions.iter().any(|a| matches!(a, UiAction::SetUpSpeech)));
+            assert!(labels.iter().any(|(s, _)| s == "Speech isn't set up yet"));
+            assert!(!labels.iter().any(|(s, _)| s.contains("Missing speech model")), "no file paths for a new user");
         }
         let (ctx_hf, _) = test_egui_ctx(ThemeId::WarmCharcoal);
         let mut dictate_ui = DictateUiState {

@@ -1962,7 +1962,7 @@ pub fn animations_enabled() -> bool {
         return !crate::macos::reduce_motion_enabled();
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    false
+    return std::env::var_os("DRAFTR_FORCE_LINES").is_some();
 }
 
 #[cfg(windows)]
