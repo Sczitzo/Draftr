@@ -17,7 +17,7 @@ Follow this 7-step workflow for every owner-approved Draftr release so GitHub, t
 ## 3. Let GitHub Build, Then Sign
 The files people download are always the ones GitHub built. `package.bat` on the PC is only for trying things out. Never put its files on a release, and never sign them with the release key.
 - Open the version bump as a pull request. Changing `Cargo.toml` makes the **Windows package** workflow build and check the whole package. Try that run's `Draftr-windows-x64-unsigned` download before merging, including live-mic checks when speech or capture changed.
-- After merging, get the owner's explicit yes, then tag that commit on `main` as `vX.Y.Z` and push only the tag. GitHub builds it again and makes a **draft** release with the ZIP, `Draftr.exe`, `draftr-cli.exe` and the changelog. Only the owner can see a draft.
+- After merging, get the owner's explicit yes, then tag that commit on `main` as `vX.Y.Z` and push only the tag. GitHub builds it again and makes a **draft** release with the full ZIP, the small ZIP without a speech model, `Draftr.exe`, `draftr-cli.exe` and the changelog. Only the owner can see a draft.
 - On the PC, check out the tag and run `py tools/release_files.py sign vX.Y.Z`. It refuses files that GitHub's build didn't add, signs `update-manifest.json` with the key that stays on the PC, and adds only that file to the draft. The checked files are in `dist\release-vX.Y.Z`.
 - Run `$p = Start-Process -Wait -PassThru -FilePath .\dist\release-vX.Y.Z\Draftr\Draftr.exe -ArgumentList "--ui-check", "$env:TEMP\draftr-ui-check"`, assert `$p.ExitCode -eq 0`, and remove the temp folder.
 - When speech or capture changed, repeat the live-mic check with `dist\release-vX.Y.Z\Draftr\Draftr.exe`, because that is the build people get.
