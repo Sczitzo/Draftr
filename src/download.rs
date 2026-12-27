@@ -61,8 +61,15 @@ enum Fault {
     Final(String),
     /// This address can't help. The next one might.
     Source(String),
-    /// The connection failed. The same address may work in a moment.
-    Retry(String),
+    /// The same address may work in a moment. The second text says what to do if it doesn't.
+    Retry(String, &'static str),
+}
+
+const CHECK_CONNECTION: &str = "Check your internet connection and try again.";
+const TRY_LATER: &str = "Try again in a few minutes.";
+
+fn dropped(message: &str) -> Fault {
+    Fault::Retry(message.into(), CHECK_CONNECTION)
 }
 
 pub(crate) fn fetch(job: &Job, mut on_progress: impl FnMut(&str, u64, u64)) -> Result<(), String> {
@@ -76,7 +83,7 @@ fn fetch_with(net: &Net, job: &Job, on_progress: &mut dyn FnMut(&str, u64, u64))
         .and_then(|mut partial| run(net, job, &mut partial, on_progress))
         // The file is closed here. Windows won't rename an open one.
         .and_then(|()| {
-            std::fs::rename(&path, job.dest)
+            rename_patiently(&path, job.dest)
                 .map_err(|e| Fault::Final(format!("Could not finalize downloaded file: {e}")))
         });
     let fault = match result {
@@ -90,11 +97,22 @@ fn fetch_with(net: &Net, job: &Job, on_progress: &mut dyn FnMut(&str, u64, u64))
     Err(match fault {
         Fault::Canceled => CANCELED.into(),
         Fault::Final(message) | Fault::Source(message) => message,
-        Fault::Retry(message) if job.keep && kept > 0 => {
+        Fault::Retry(message, _) if job.keep && kept > 0 => {
             format!("{message} {} MB is saved, so the next try carries on from there.", kept / 1_000_000)
         }
-        Fault::Retry(message) => format!("{message} Check your internet connection and try again."),
+        Fault::Retry(message, advice) => format!("{message} {advice}"),
     })
+}
+
+/// A virus scanner can hold a new file for a moment.
+fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        if std::fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::rename(from, to)
 }
 
 fn run(net: &Net, job: &Job, partial: &mut Partial, on_progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), Fault> {
@@ -106,8 +124,9 @@ fn run(net: &Net, job: &Job, partial: &mut Partial, on_progress: &mut dyn FnMut(
     let mut last = Fault::Final("This file has no download address.".into());
     for source in job.sources {
         let mut misses = 0;
+        // Only bytes beyond this count as progress. A site that starts over each time makes none.
+        let mut furthest = partial.len;
         loop {
-            let before = partial.received;
             let fault = match attempt(net, job, &agent, source, partial, on_progress) {
                 Ok(()) => return Ok(()),
                 Err(fault) => fault,
@@ -118,9 +137,10 @@ fn run(net: &Net, job: &Job, partial: &mut Partial, on_progress: &mut dyn FnMut(
                     last = fault;
                     break;
                 }
-                Fault::Retry(_) => last = fault,
+                Fault::Retry(..) => last = fault,
             }
-            if partial.received - before >= PROGRESS_BYTES {
+            if partial.len >= furthest + PROGRESS_BYTES {
+                furthest = partial.len;
                 misses = 0;
             }
             misses += 1;
@@ -164,7 +184,7 @@ fn attempt(
         Answer::NothingLeft => return check(job, partial),
         Answer::StartOver => {
             partial.restart()?;
-            return Err(Fault::Retry("The download could not carry on.".into()));
+            return Err(Fault::Retry("The download could not carry on.".into(), TRY_LATER));
         }
     };
     let mut buf = [0u8; 64 * 1024];
@@ -179,11 +199,11 @@ fn attempt(
             Ok(n) => n,
             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                 if last_activity.elapsed() > net.stall {
-                    return Err(Fault::Retry("The download stopped moving.".into()));
+                    return Err(dropped("The download stopped moving."));
                 }
                 continue;
             }
-            Err(_) => return Err(Fault::Retry("The connection dropped.".into())),
+            Err(_) => return Err(dropped("The connection dropped.")),
         };
         last_activity = Instant::now();
         if partial.len + n as u64 > job.max_bytes {
@@ -194,7 +214,7 @@ fn attempt(
         on_progress(job.label, partial.len, partial.total);
     }
     if partial.total > 0 && partial.len < partial.total {
-        return Err(Fault::Retry("The connection dropped.".into()));
+        return Err(dropped("The connection dropped."));
     }
     check(job, partial)
 }
@@ -210,7 +230,7 @@ fn check(job: &Job, partial: &mut Partial) -> Result<(), Fault> {
     let had_saved_bytes = partial.from_disk;
     partial.restart()?;
     let message = "The downloaded file didn't match the one Draftr expects, so it was deleted.".to_owned();
-    Err(if had_saved_bytes { Fault::Retry(message) } else { Fault::Source(message) })
+    Err(if had_saved_bytes { Fault::Retry(message, TRY_LATER) } else { Fault::Source(message) })
 }
 
 enum Answer {
@@ -243,10 +263,10 @@ fn open(net: &Net, job: &Job, agent: &ureq::Agent, source: &str, offset: u64) ->
             }
             Err(ureq::Error::Status(code, _)) => {
                 let message = format!("The download site answered with error {code}.");
-                return Err(if matches!(code, 408 | 425 | 429 | 500..=599) { Fault::Retry(message) } else { Fault::Source(message) });
+                return Err(if matches!(code, 408 | 425 | 429 | 500..=599) { Fault::Retry(message, TRY_LATER) } else { Fault::Source(message) });
             }
             Err(ureq::Error::Transport(_)) => {
-                return Err(Fault::Retry("Draftr could not reach the download site.".into()));
+                return Err(dropped("Draftr could not reach the download site."));
             }
         };
         match response.status() {
@@ -364,12 +384,8 @@ fn is_kept(path: &Path) -> bool {
 }
 
 /// Someone who cancels a download wants its space back.
-pub(crate) fn discard_kept(dir: &Path) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if is_kept(&entry.path()) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+pub(crate) fn discard_kept(dest: &Path, sha256: &str) {
+    let _ = std::fs::remove_file(partial_path(dest, sha256, true));
 }
 
 /// An unfinished file that nobody came back to in two weeks only takes up space.
@@ -461,6 +477,7 @@ mod tests {
     enum Reply {
         /// Sends the asked part, but hangs up after this many bytes.
         Cut(usize),
+        CutFromZero(usize),
         Whole,
         IgnoresRange,
         WrongFile,
@@ -523,6 +540,7 @@ mod tests {
             Reply::IgnoresRange => start = 0,
             Reply::WrongFile => data.iter_mut().for_each(|b| *b ^= 1),
             Reply::Cut(bytes) => cut = bytes,
+            Reply::CutFromZero(bytes) => (start, cut) = (0, bytes),
             Reply::Whole | Reply::Silent | Reply::WrongPart => {}
         }
         if start >= total {
@@ -546,8 +564,8 @@ mod tests {
         Net {
             allowed: |url| url.starts_with("http://127.0.0.1:"),
             first_pause: Duration::from_millis(1),
-            read_timeout: Duration::from_millis(500),
-            stall: Duration::from_millis(800),
+            read_timeout: Duration::from_secs(10),
+            stall: Duration::from_secs(20),
             free_space: |_| Some(u64::MAX / 2),
         }
     }
@@ -606,8 +624,25 @@ mod tests {
     fn a_silent_connection_is_given_up_and_tried_again() {
         let folder = Folder::new("silent");
         let site = site(&[Reply::Silent, Reply::Whole]);
-        download(&test_net(), &folder, &[&site], true).unwrap();
+        let net = Net { read_timeout: Duration::from_millis(500), stall: Duration::from_millis(800), ..test_net() };
+        download(&net, &folder, &[&site], true).unwrap();
         assert_whole(&folder);
+    }
+
+    #[test]
+    fn a_site_that_always_starts_over_and_drops_is_given_up() {
+        let folder = Folder::new("loop");
+        let site = site(&[Reply::CutFromZero(1_500_000)]);
+        let message = download(&test_net(), &folder, &[&site], true).unwrap_err();
+        assert!(message.contains("connection dropped"), "{message}");
+        assert!(site.asked.lock().unwrap().len() < 10, "it must not fetch the same bytes forever");
+    }
+
+    #[test]
+    fn a_busy_site_is_not_blamed_on_the_connection() {
+        let folder = Folder::new("busy");
+        let message = download(&test_net(), &folder, &[&site(&[Reply::Status(503)])], true).unwrap_err();
+        assert_eq!(message, "The download site answered with error 503. Try again in a few minutes.");
     }
 
     #[test]
@@ -734,8 +769,11 @@ mod tests {
             assert_eq!(message.unwrap_err(), CANCELED);
             assert!(started.elapsed() < Duration::from_secs(10));
             assert!(!dest.exists());
-            discard_kept(&folder.0);
-            assert!(folder.files().is_empty());
+            let other = folder.0.join("other.gguf.0123456789ab.resume");
+            std::fs::write(&other, b"another model").unwrap();
+            discard_kept(&dest, &sha256);
+            assert_eq!(folder.files(), ["other.gguf.0123456789ab.resume"], "another model's saved part must stay");
+            std::fs::remove_file(other).unwrap();
         }
     }
 
