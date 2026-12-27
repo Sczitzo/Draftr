@@ -759,3 +759,62 @@ fn the_new_settings_can_do_all_that_the_old_ones_can() {
         .collect();
     assert!(missing.is_empty(), "the new Settings can't do {missing:?}");
 }
+
+/// The comparison of speech models fits every window of both redesigns, and never acts by itself.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_speech_model_list_opens_with_a_recommendation() {
+    use crate::models::{COHERE_NANO_ID, PARAKEET_ID};
+    let (path, mut app) = settings("look-settings-picks");
+    app.settings.dictation_only = false;
+    // As if someone had chosen this model's file.
+    let speech = |app: &mut DraftrApp, active: &str, language: &str| {
+        let file = format!("C:\\models\\{}", crate::models::find_speech_entry(active).unwrap().filename);
+        app.settings.speech_language = language.into();
+        if active.starts_with("whisper:") {
+            (app.settings.speech_engine, app.settings.whisper_model) = (SpeechChoice::WhisperCli, file);
+        } else {
+            (app.settings.speech_engine, app.settings.speech_model) = (SpeechChoice::Transcribe, file);
+        }
+        let disk = app.cached_disk_models.as_mut().unwrap();
+        disk.installed_speech_ids = [active.to_owned()].into();
+        disk.installed_whisper_ids = [active.to_owned()].into();
+        disk.parakeet_installed = active == PARAKEET_ID;
+        app.cached_model_status = None;
+    };
+    for look in LOOKS {
+        for window in [WIDE, SMALL, ONLY] {
+            let at = format!("{look:?} {window:?}");
+            let stage = open(&mut app, look, window);
+            show(&stage, &mut app, "listens");
+            app.settings_ui.voice_modal = 1;
+            let read = |app: &mut DraftrApp, active: &str, language: &str| {
+                speech(app, active, language);
+                stage.run(app, vec![]);
+                let seen = stage.run(app, vec![]);
+                assert!(seen.actions.is_empty(), "{at}: it only gives advice, got {:?}", seen.actions);
+                words(&seen)
+            };
+            let cohere = read(&mut app, COHERE_NANO_ID, "en");
+            assert!(cohere.contains("Keep Cohere Transcribe 2.0 Nano"), "{at}: {cohere}");
+            assert!(cohere.contains("just as accurate and shows words while you speak"), "{at}");
+            assert!(cohere.contains("License: NVIDIA Open Model License"), "{at}: the licence stands by its Install button");
+            assert!(cohere.contains("Nothing is sent"), "{at}");
+            assert!(read(&mut app, PARAKEET_ID, "en").contains("Keep Parakeet Unified English 0.6B"), "{at}");
+            assert!(read(&mut app, "whisper:ggml-small.en-q5_1.bin", "en").contains("For English, try Cohere"), "{at}");
+            assert!(read(&mut app, PARAKEET_ID, "de").contains("For German, try Cohere"), "{at}");
+            assert!(read(&mut app, COHERE_NANO_ID, "auto").contains("Choose the one you speak"), "{at}");
+            // Chosen, but its file is gone: there is nothing to keep.
+            app.cached_disk_models.as_mut().unwrap().installed_speech_ids.clear();
+            app.settings.speech_language = "en".into();
+            app.cached_model_status = None;
+            assert!(words(&stage.run(&mut app, vec![])).contains("For English, try Cohere"), "{at}");
+            // A language typed into the settings file that the tests don't cover.
+            let other = read(&mut app, COHERE_NANO_ID, "sv");
+            assert!(!other.contains("Keep ") && !other.contains("mistakes in 100"), "{at}: {other}");
+            app.settings_ui.voice_modal = 0;
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}

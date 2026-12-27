@@ -60,6 +60,7 @@ mod screen_capture;
 mod settings_bridge;
 mod snippets;
 mod speech;
+mod speech_picks;
 mod storage;
 mod style_profile;
 mod tasks;

@@ -22,6 +22,7 @@ jobs:
       - name: Test the build and licence helpers
         run: |
           python3 tools/test_check_licenses.py
+          python3 tools/test_update_speech_picks.py
           rustc --edition 2021 --test tools/version_resource.rs -o "$RUNNER_TEMP/version_resource"
           "$RUNNER_TEMP/version_resource"
 

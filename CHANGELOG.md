@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 - New Windows downloads come with Cohere Transcribe 2.0 Nano for speech, which made fewer mistakes than Parakeet in our test and knows 14 languages. It doesn't show words while you speak. Updating inside Draftr keeps the model you have. If you unpack the new download somewhere else and delete the old folder, you get Cohere. Parakeet is now an optional download in the speech settings.
+- The list of speech models now opens with a recommendation for the language you speak, next to the model you use. It says when to keep yours, which one shows words while you speak, and which makes fewer mistakes but is slower. The scores are from public tests and come with Draftr, so nothing is sent, and nothing downloads or switches by itself. Windows only for now.
+- Each speech model shows its public test score and its license.
+- **Top benchmarked** is now **Fastest in your tests** for speech models, and needs two tested models. The four test sentences can show speed, but nearly every model gets them right.
 - New installations first show what Draftr sends, and when. Nothing is sent until you choose **Continue**, and you can turn off the launch update check there.
 - On Windows, the live dictation setup now says that it adds an input method and asks for administrator approval.
 - All four Draftr files for Windows show the product name and version in their properties.

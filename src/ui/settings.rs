@@ -10,6 +10,7 @@ use crate::local_llm::{self, LOCAL_LLM_CATALOG};
 use crate::models::{
     self, APPLE_SPEECH_ID, CLEANUP_CATALOG, PARAKEET_ID, QWEN3_ASR_ID, SPEECH_CATALOG,
 };
+use crate::speech_picks;
 use crate::storage::{
     Destination, Hotkey, LocalAiBackend, PromptProvider, PromptTarget, SpeechChoice,
     ZonosVoiceStyle, CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
@@ -5263,33 +5264,42 @@ fn paint_bench_bar(ui: &mut Ui, p: &Palette, ratio: f32, fill_color: Color32) {
     painter.rect_filled(fill_rect, CornerRadius::same(3), fill_color);
 }
 
-fn best_benchmarked_speech<'a>(view: &'a UiView<'_>) -> Option<&'a str> {
-    let ms = view.model_status;
-    SPEECH_CATALOG
+fn speech_installed(ms: &crate::ui::ModelStatusSnapshot, entry: &models::SpeechCatalogEntry) -> bool {
+    use models::SpeechBackendKind::{BuiltinParakeet, MacosNative, TranscribeGguf, WhisperCpp};
+    match entry.backend {
+        BuiltinParakeet => ms.parakeet_installed,
+        MacosNative | TranscribeGguf => ms.installed_speech_ids.contains(entry.id),
+        WhisperCpp => ms.installed_whisper_ids.contains(entry.id),
+    }
+}
+
+/// The quickest installed speech model in this PC's own tests, once there are two to compare.
+/// The test has four short sentences, so nearly every model gets them right: it can tell speed, not accuracy.
+fn fastest_tested_speech(ms: &crate::ui::ModelStatusSnapshot) -> Option<&'static str> {
+    let tested: Vec<(&'static str, f64)> = SPEECH_CATALOG
         .iter()
-        .filter(|entry| {
-            ms.installed_whisper_ids.contains(entry.id)
-                || ms.installed_speech_ids.contains(entry.id)
-                || (entry.id == PARAKEET_ID && ms.parakeet_installed)
-        })
+        .filter(|entry| speech_installed(ms, entry))
         .filter_map(|entry| {
-            let key = models::benchmark_key_speech(entry.id);
-            ms.saved_benchmarks
-                .results
-                .get(&key)
-                .filter(|r| r.effective_task() == "speech" && r.cases > 0)
-                .map(|r| (entry.id, r))
+            let rec = ms.saved_benchmarks.results.get(&models::benchmark_key_speech(entry.id))?;
+            let rtf = rec.rtf.filter(|r| *r > 0.0)?;
+            (rec.effective_task() == "speech" && rec.effective_score_pct() >= 85).then_some((entry.id, rtf))
         })
-        .max_by(|(_, a), (_, b)| {
-            a.effective_score_pct()
-                .cmp(&b.effective_score_pct())
-                .then_with(|| {
-                    b.median_seconds
-                        .partial_cmp(&a.median_seconds)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-        })
-        .map(|(id, _)| id)
+        .collect();
+    (tested.len() >= 2).then(|| tested.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|t| t.0)).flatten()
+}
+
+fn spoken_language(view: &UiView<'_>) -> String {
+    crate::storage::normalize_speech_language(&view.settings.speech_language)
+}
+
+/// Which speech model suits this person, next to the one they use now.
+fn speech_advice(view: &UiView<'_>) -> Option<speech_picks::Advice> {
+    let ms = view.model_status;
+    let installed = |id: &str| models::find_speech_entry(id).is_some_and(|e| speech_installed(ms, e));
+    // A model that is chosen but not on this PC is nothing to keep.
+    let active = ms.active_speech_id.as_str();
+    let active = if models::find_speech_entry(active).is_some() && !installed(active) { "" } else { active };
+    speech_picks::advice(active, &spoken_language(view), &installed, &ms.saved_benchmarks)
 }
 
 fn best_benchmarked_writing(view: &UiView<'_>) -> Option<String> {
@@ -5833,20 +5843,19 @@ pub(crate) fn render_voice_ai(
             grouped_sheet_card(ui, p, |ui| {
                 // Row 1: Voice recognition
                 let speech_name = active_speech_short_label(view);
-                let speech_rec = if matches!(
-                    ms.active_speech_id.as_str(),
-                    models::COHERE_NANO_ID | APPLE_SPEECH_ID | "whisper:ggml-large-v3-turbo-q5_0.bin"
-                ) {
-                    " (Recommended)"
-                } else {
-                    ""
+                let speech_rec = match speech_model_label(&ms.active_speech_id, &spoken_language(view)) {
+                    Some(label) if label.starts_with("Recommended") => " (Recommended)",
+                    _ => "",
                 };
                 let speech_status = match &view.snap.engine {
                     crate::engine::EngineState::Ready(_) => "Ready on this PC",
                     crate::engine::EngineState::Loading => "Loading on this PC",
                     crate::engine::EngineState::Unavailable(_) => "Unavailable · check setup",
                 };
-                let speech_sub = format!("{speech_status} · {speech_name}{speech_rec}");
+                let mut speech_sub = format!("{speech_status} · {speech_name}{speech_rec}");
+                if let Some(advice) = speech_advice(view).filter(|a| a.switch) {
+                    speech_sub.push_str(&format!(". {}", advice.title));
+                }
                 let speech_help = if view.settings.dictation_only {
                     "Turns your voice into text locally on your device."
                 } else {
@@ -6231,6 +6240,48 @@ fn render_active_tag(ui: &mut Ui, p: &Palette) {
     ui.label(RichText::new("Active").size(12.5).strong().color(p.fg));
 }
 
+fn speech_model_label(id: &str, language: &str) -> Option<&'static str> {
+    use speech_picks::Role;
+    match (speech_picks::role(id, language), id) {
+        (Some(Role::Everyday), _) => Some("Recommended"),
+        (Some(Role::Live), _) => Some("Recommended, shows words while you speak"),
+        (Some(Role::Accurate), _) => Some("Fewest mistakes, slower"),
+        (None, PARAKEET_ID) => Some("Shows words while you speak"),
+        (None, APPLE_SPEECH_ID) => Some("Recommended on macOS"),
+        // The Mac, or no language chosen: there is nothing to compare for.
+        (None, models::COHERE_NANO_ID) if language == "auto" => Some("Recommended"),
+        (None, "whisper:ggml-large-v3-turbo-q5_0.bin") if cfg!(target_os = "macos") => Some("Recommended for other languages"),
+        _ => None,
+    }
+}
+
+/// How accurate a model is, and the licence it comes with.
+fn speech_model_facts(id: &str, language: &str) -> Option<String> {
+    let license = speech_picks::license(id)?;
+    Some(match speech_picks::mistakes(id, language) {
+        Some(mistakes) => format!("{mistakes}. License: {license}"),
+        None => format!("License: {license}"),
+    })
+}
+
+fn speech_advice_card(ui: &mut Ui, p: &Palette, advice: &speech_picks::Advice) {
+    Frame::default()
+        .fill(blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.05 }))
+        .stroke(Stroke::new(1.0_f32, p.line_soft()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add(egui::Label::new(RichText::new(&advice.title).size(13.5).strong().color(p.fg)).wrap());
+            for line in &advice.lines {
+                ui.add(egui::Label::new(RichText::new(line).size(12.0).color(p.fg)).wrap());
+            }
+            ui.add(egui::Label::new(RichText::new(speech_picks::source()).size(11.5).color(p.muted)).wrap());
+        });
+    ui.add_space(10.0);
+}
+
 fn modal_model_card(
     ui: &mut Ui,
     p: &Palette,
@@ -6449,22 +6500,17 @@ fn render_voice_drilldown(
                                 actions,
                             );
                             let action_busy = ms.install_active || ms.benchmark_active;
-                            let top_speech = best_benchmarked_speech(view);
+                            let fastest = fastest_tested_speech(ms);
+                            let language = spoken_language(view);
+                            if let Some(advice) = speech_advice(view) {
+                                speech_advice_card(ui, p, &advice);
+                            }
 
                             for entry in SPEECH_CATALOG {
                                 if cfg!(target_os = "macos") && entry.id == PARAKEET_ID {
                                     continue;
                                 }
-                                let installed = match entry.backend {
-                                    models::SpeechBackendKind::BuiltinParakeet => ms.parakeet_installed,
-                                    models::SpeechBackendKind::MacosNative
-                                    | models::SpeechBackendKind::TranscribeGguf => {
-                                        ms.installed_speech_ids.contains(entry.id)
-                                    }
-                                    models::SpeechBackendKind::WhisperCpp => {
-                                        ms.installed_whisper_ids.contains(entry.id)
-                                    }
-                                };
+                                let installed = speech_installed(ms, entry);
                                 let active = ms.active_speech_id == entry.id;
                                 let installing_this = ms.install_active
                                     && !is_ai_install_kind(&ms.install_kind)
@@ -6472,16 +6518,7 @@ fn render_voice_drilldown(
                                 let benching_this = ms.benchmark_active
                                     && ms.benchmark_target_kind == "speech"
                                     && ms.benchmark_target_id == entry.id;
-                                let is_top = top_speech == Some(entry.id);
-                                let rec = match entry.id {
-                                    models::COHERE_NANO_ID => Some("Recommended"),
-                                    PARAKEET_ID => Some("Shows words while you speak"),
-                                    APPLE_SPEECH_ID => Some("Recommended on macOS"),
-                                    "whisper:ggml-large-v3-turbo-q5_0.bin" => {
-                                        Some("Recommended for other languages")
-                                    }
-                                    _ => None,
-                                };
+                                let rec = speech_model_label(entry.id, &language);
                                 let bench_key = models::benchmark_key_speech(entry.id);
                                 let saved_rec = ms.saved_benchmarks.results.get(&bench_key);
 
@@ -6512,20 +6549,13 @@ fn render_voice_drilldown(
                                                 }
                                             };
                                             widgets::badge(ui, p, badge_label, Some(badge_color));
-                                            if is_top {
-                                                ui.label(
-                                                    RichText::new("Top benchmarked")
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(p.green),
-                                                );
-                                            } else if let Some(r) = rec {
-                                                ui.label(
-                                                    RichText::new(r)
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(p.fg),
-                                                );
+                                            for (label, color) in [
+                                                (rec, p.fg),
+                                                ((fastest == Some(entry.id)).then_some("Fastest in your tests"), p.green),
+                                            ] {
+                                                if let Some(label) = label {
+                                                    ui.label(RichText::new(label).size(11.5).strong().color(color));
+                                                }
                                             }
                                         });
                                         ui.add(
@@ -6539,6 +6569,9 @@ fn render_voice_drilldown(
                                             )
                                             .wrap(),
                                         );
+                                        if let Some(facts) = speech_model_facts(entry.id, &language) {
+                                            ui.add(egui::Label::new(RichText::new(facts).size(12.0).color(p.muted)).wrap());
+                                        }
                                         if installed {
                                             ui.add_space(4.0);
                                             render_benchmark_score_strip(
@@ -16637,6 +16670,70 @@ mod tests {
                 .any(|(t, _)| t.contains("No microphone detected")),
             "Detected microphones must hide the No microphone detected hint"
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn speech_advice_fits_every_theme_and_the_small_window() {
+        use crate::models::{BenchmarkRecord, COHERE_NANO_ID, QWEN3_ASR_1_7B_ID};
+        let small = "whisper:ggml-small.en-q5_1.bin";
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            let fill = blend(p.surface, p.accent, if p.dark { 0.14 } else { 0.05 });
+            for text in [p.fg, p.muted] {
+                assert!(crate::theme::contrast_ratio(text, fill) >= 4.5, "{theme:?}: hard to read");
+            }
+            for size in [vec2(480.0, 760.0), vec2(900.0, 900.0)] {
+                let (ctx, _) = init_modal_test_ctx();
+                crate::theme::apply(&ctx, &p, 1.0);
+                let settings = Settings { theme, ..Default::default() };
+                let status = ModelStatusSnapshot {
+                    active_speech_id: small.into(),
+                    installed_whisper_ids: [small.to_owned()].into(),
+                    transcribe_v060_ready: true,
+                    ..Default::default()
+                };
+                let view = UiView { model_status: &status, ..crate::ui::make_test_view(Page::Settings, &settings) };
+                let mut state = SettingsUiState { section: SettingsSection::VoiceAi, voice_modal: 1, ..Default::default() };
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+                let mut out = egui::FullOutput::default();
+                let mut actions = Vec::new();
+                for _ in 0..2 {
+                    out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| render_voice_ai(ui, &p, &view, &mut state, &mut actions));
+                    });
+                }
+                assert!(actions.is_empty(), "advice must never download or switch: {actions:?}");
+                let mut seen = 0;
+                for shape in &out.shapes {
+                    let mut texts = Vec::new();
+                    collect_modal_texts(&shape.shape, &mut texts);
+                    for (text, rect) in texts {
+                        if text.contains("For English, try Cohere") || text.contains("fewer mistakes in English") || text.contains("Nothing is sent") {
+                            assert!(rect.left() >= 0.0 && rect.right() <= size.x, "{theme:?} {size:?} {text}");
+                            seen += 1;
+                        }
+                    }
+                }
+                assert!(seen >= 3, "{theme:?} {size:?}: {seen}");
+            }
+        }
+        // One test says nothing about speed. Two do, and a model that got the words wrong can't win.
+        let record = |rtf, pct| BenchmarkRecord { task: "speech".into(), cases: 4, passed: 4, rtf: Some(rtf), score_pct: Some(pct), ..Default::default() };
+        let mut status = ModelStatusSnapshot {
+            installed_speech_ids: [COHERE_NANO_ID.to_owned(), QWEN3_ASR_1_7B_ID.to_owned()].into(),
+            installed_whisper_ids: [small.to_owned()].into(),
+            ..Default::default()
+        };
+        assert_eq!(fastest_tested_speech(&status), None);
+        status.saved_benchmarks.results.insert(models::benchmark_key_speech(QWEN3_ASR_1_7B_ID), record(0.3, 98));
+        assert_eq!(fastest_tested_speech(&status), None);
+        status.saved_benchmarks.results.insert(models::benchmark_key_speech(small), record(0.01, 40));
+        assert_eq!(fastest_tested_speech(&status), None);
+        status.saved_benchmarks.results.insert(models::benchmark_key_speech(COHERE_NANO_ID), record(0.07, 98));
+        assert_eq!(fastest_tested_speech(&status), Some(COHERE_NANO_ID));
+        status.installed_speech_ids.remove(COHERE_NANO_ID);
+        assert_eq!(fastest_tested_speech(&status), None);
     }
 
     #[cfg(not(target_os = "macos"))]
