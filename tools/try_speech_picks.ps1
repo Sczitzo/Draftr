@@ -56,7 +56,10 @@ function Save-Names($P, $Name) {
   $names -join "`n"
 }
 function Click-Part($P, $Name, $Type = 'Button', $Wait = 3) {
-  $part = Get-Parts $P | Where-Object { $_.Current.Name -eq $Name -and $_.Current.ControlType.ProgrammaticName -eq "ControlType.$Type" } | Select-Object -First 1
+  foreach ($try in 1..20) {
+    $part = Get-Parts $P | Where-Object { $_.Current.Name -eq $Name -and $_.Current.ControlType.ProgrammaticName -eq "ControlType.$Type" } | Select-Object -First 1
+    if ($part) { break }; Start-Sleep 1
+  }
   if (-not $part) { throw "Nothing called '$Name' on the screen" }
   $r = $part.Current.BoundingRectangle
   [Win]::SetForegroundWindow($P.MainWindowHandle) | Out-Null

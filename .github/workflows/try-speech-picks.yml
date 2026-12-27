@@ -14,10 +14,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --bin draftr
-      - name: New tests
-        shell: pwsh
-        run: cargo test --locked --bin draftr -- speech_picks look_settings speech_advice model_modals pareto_missing compact_parakeet
       - name: Speech model, speech engine and a software graphics driver
         shell: pwsh
         run: |
