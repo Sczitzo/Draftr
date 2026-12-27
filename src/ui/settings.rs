@@ -5280,9 +5280,7 @@ fn fastest_tested_speech(ms: &crate::ui::ModelStatusSnapshot) -> Option<&'static
         .iter()
         .filter(|entry| speech_installed(ms, entry))
         .filter_map(|entry| {
-            let rec = ms.saved_benchmarks.results.get(&models::benchmark_key_speech(entry.id))?;
-            let rtf = rec.rtf.filter(|r| *r > 0.0)?;
-            (rec.effective_task() == "speech" && rec.effective_score_pct() >= 85).then_some((entry.id, rtf))
+            Some((entry.id, speech_picks::tested_speed(entry.id, &ms.saved_benchmarks)?))
         })
         .collect();
     (tested.len() >= 2).then(|| tested.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|t| t.0)).flatten()
@@ -5292,13 +5290,30 @@ fn spoken_language(view: &UiView<'_>) -> String {
     crate::storage::normalize_speech_language(&view.settings.speech_language)
 }
 
+/// Draftr runs any other speech file someone chose in Parakeet's place, but it has no public score.
+fn own_speech_file(chosen: &str) -> bool {
+    let name = chosen.trim().rsplit(['\\', '/']).next().unwrap_or("");
+    !name.is_empty() && !SPEECH_CATALOG.iter().any(|e| e.filename.eq_ignore_ascii_case(name))
+}
+
 /// Which speech model suits this person, next to the one they use now.
 fn speech_advice(view: &UiView<'_>) -> Option<speech_picks::Advice> {
     let ms = view.model_status;
+    if !ms.transcribe_v060_ready && !ms.transcribe_upgrade_available {
+        // Someone's own older speech folder can't run most of the picks.
+        return None;
+    }
     let installed = |id: &str| models::find_speech_entry(id).is_some_and(|e| speech_installed(ms, e));
     // A model that is chosen but not on this PC is nothing to keep.
     let active = ms.active_speech_id.as_str();
-    let active = if models::find_speech_entry(active).is_some() && !installed(active) { "" } else { active };
+    let own_file = active == PARAKEET_ID && own_speech_file(&view.settings.speech_model);
+    let active = if own_file {
+        "custom"
+    } else if models::find_speech_entry(active).is_some() && !installed(active) {
+        ""
+    } else {
+        active
+    };
     speech_picks::advice(active, &spoken_language(view), &installed, &ms.saved_benchmarks)
 }
 
@@ -6248,8 +6263,6 @@ fn speech_model_label(id: &str, language: &str) -> Option<&'static str> {
         (Some(Role::Accurate), _) => Some("Fewest mistakes, slower"),
         (None, PARAKEET_ID) => Some("Shows words while you speak"),
         (None, APPLE_SPEECH_ID) => Some("Recommended on macOS"),
-        // The Mac, or no language chosen: there is nothing to compare for.
-        (None, models::COHERE_NANO_ID) if language == "auto" => Some("Recommended"),
         (None, "whisper:ggml-large-v3-turbo-q5_0.bin") if cfg!(target_os = "macos") => Some("Recommended for other languages"),
         _ => None,
     }
@@ -16726,6 +16739,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(fastest_tested_speech(&status), None);
+        assert!(own_speech_file(r"D:\models\mine.gguf") && !own_speech_file("") && !own_speech_file(r"D:\x\parakeet-unified-en-0.6b-q8_0.gguf"));
         status.saved_benchmarks.results.insert(models::benchmark_key_speech(QWEN3_ASR_1_7B_ID), record(0.3, 98));
         assert_eq!(fastest_tested_speech(&status), None);
         status.saved_benchmarks.results.insert(models::benchmark_key_speech(small), record(0.01, 40));
@@ -16758,7 +16772,7 @@ mod tests {
             ..Default::default()
         };
         let mut actions = Vec::new();
-        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1500.0));
         let mut out = egui::FullOutput::default();
         for _ in 0..2 {
             actions.clear();

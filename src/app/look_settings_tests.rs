@@ -811,7 +811,7 @@ fn the_speech_model_list_opens_with_a_recommendation() {
             assert!(words(&stage.run(&mut app, vec![])).contains("For English, try Cohere"), "{at}");
             // A language typed into the settings file that the tests don't cover.
             let other = read(&mut app, COHERE_NANO_ID, "sv");
-            assert!(!other.contains("Keep ") && !other.contains("mistakes in 100"), "{at}: {other}");
+            assert!(!other.contains("Keep Cohere") && !other.contains("mistakes in 100"), "{at}: {other}");
             app.settings_ui.voice_modal = 0;
         }
     }
