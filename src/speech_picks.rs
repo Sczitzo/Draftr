@@ -100,7 +100,7 @@ pub fn license(id: &str) -> Option<&'static str> {
 /// Where the numbers come from, shown under the advice.
 pub fn source() -> String {
     format!(
-        "From public tests of recorded reading, checked {}. Your voice and PC may differ, so use what works best for you. These picks come with Draftr. Nothing is sent.",
+        "From public tests of recorded reading, checked {}. Your voice may differ, so use what works best for you. Nothing is sent.",
         data().checked
     )
 }

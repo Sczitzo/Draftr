@@ -5299,8 +5299,8 @@ fn own_speech_file(chosen: &str) -> bool {
 /// Which speech model suits this person, next to the one they use now.
 fn speech_advice(view: &UiView<'_>) -> Option<speech_picks::Advice> {
     let ms = view.model_status;
-    if !ms.transcribe_v060_ready && !ms.transcribe_upgrade_available {
-        // Someone's own older speech folder can't run most of the picks.
+    if !ms.transcribe_v060_ready {
+        // An older speech engine can't run most of the picks. Updating it comes first.
         return None;
     }
     let installed = |id: &str| models::find_speech_entry(id).is_some_and(|e| speech_installed(ms, e));
