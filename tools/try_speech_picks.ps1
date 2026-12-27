@@ -10,6 +10,7 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 }
 '@
+try { Set-DisplayResolution -Width 1600 -Height 1200 -Force } catch { Write-Host "Screen size: $_" }
 [Win]::SetProcessDPIAware() | Out-Null
 New-Item -ItemType Directory -Force $Out | Out-Null
 $exe = (Resolve-Path (Join-Path $App 'Draftr.exe')).Path
@@ -61,6 +62,8 @@ function Click-Part($P, $Name, $Type = 'Button', $Wait = 3) {
     if ($part) { break }; Start-Sleep 1
   }
   if (-not $part) { throw "Nothing called '$Name' on the screen" }
+  $can = $null
+  if ($part.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$can)) { $can.Invoke(); Start-Sleep $Wait; return }
   $r = $part.Current.BoundingRectangle
   [Win]::SetForegroundWindow($P.MainWindowHandle) | Out-Null
   [Win]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) | Out-Null
@@ -78,6 +81,7 @@ $model = Join-Path $App 'models\cohere-transcribe-2.0-nano-Q8_0.gguf'
 function Set-Settings([hashtable]$New) {
   $all = Get-Content $file -Raw | ConvertFrom-Json
   foreach ($k in $New.Keys) { $all | Add-Member -NotePropertyName $k -NotePropertyValue $New[$k] -Force }
+  $all | Add-Member -NotePropertyName last_seen_version -NotePropertyValue '1.29.1' -Force
   $all | ConvertTo-Json -Depth 30 | Set-Content $file -Encoding utf8NoBOM
 }
 function Show-List($Name, $Button, [hashtable]$New, [string]$Expect) {
@@ -95,9 +99,9 @@ try {
   Stop-Process $p -Force; Start-Sleep 2
   $p = Show-List 'a-original-cohere' 'Change' @{ speech_language = 'en' } 'Keep Cohere Transcribe 2.0 Nano'
   Stop-Process $p -Force; Start-Sleep 2
-  $p = Show-List 'b-small-window' 'Change' @{ layout = 'compact' } 'Keep Cohere Transcribe 2.0 Nano'
+  $p = Show-List 'b-small-window' 'Change' @{ layout = 'Compact' } 'Keep Cohere Transcribe 2.0 Nano'
   Stop-Process $p -Force; Start-Sleep 2
-  $p = Show-List 'c-deck-russian' 'Change what listens' @{ layout = 'sidebar'; look = 'command_deck'; look_pages = 'new'; speech_language = 'ru' } 'For Russian, try Parakeet Ultra 0.6B'
+  $p = Show-List 'c-deck-russian' 'Change what listens' @{ layout = 'Sidebar'; look = 'command_deck'; look_pages = 'new'; speech_language = 'ru' } 'For Russian, try Parakeet Ultra 0.6B'
   Stop-Process $p -Force; Start-Sleep 2
   Move-Item $model "$model.away"
   New-NetFirewallRule -DisplayName 'No internet for Draftr' -Direction Outbound -Program $exe -Action Block | Out-Null
