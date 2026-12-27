@@ -4,14 +4,18 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.31.0] - 2026-12-27
 
-- Model downloads carry on where they stopped, after a dropped connection or after quitting Draftr. They used to start over. Pressing **Cancel** still removes the unfinished file.
+### Windows
+
+- There is now a small Windows download without a speech model. Draftr offers to get one for your language when you first open it. The full download still has speech inside.
+- GitHub now builds the Windows downloads from the public source code, and each release page links to the run that made them.
+- Downloads of speech and built-in AI models carry on where they stopped after a dropped connection. If you quit Draftr, start the download again and it uses what was saved. They used to start over. Pressing **Cancel** still removes the unfinished file.
 - Draftr tries again by itself when a download's connection drops, and checks for enough disk space before it starts.
-- When a download fails, the message says what went wrong and how much is saved.
-- New first launch. After the privacy summary, Draftr asks which language you speak, gets a speech model that knows it if it needs one, and lets you try your voice before you start. It keeps going if you close the window, and carries on if you quit. On a PC without a graphics card, or with Windows animations off, the picture stays still.
+- When a download fails, the message says what went wrong and, if the connection dropped, how much is saved.
+- New first launch. After the privacy summary, Draftr asks which language you speak, gets a speech model that knows it if it needs one, and lets you try your voice before you start. It keeps going if you close the window. If you quit, the setup opens again next time and the download can carry on. On a PC without a graphics card, or with Windows animations off, the picture stays still.
 - If Draftr finds no speech model, as after deleting the folder it was in, it offers to download one instead of only saying that speech is unavailable.
-- When you speak Japanese, Chinese or Korean, Draftr's own windows show your words with your computer's font for it. They used to show empty boxes.
+- When the speech language is set to Japanese, Chinese or Korean, Draftr's own windows show your words with your computer's font for it. They used to show empty boxes.
 - If no speech model works yet, Draftr uses the one you download as soon as it arrives. If one already works, you still choose when to switch.
 
 ## [1.30.0] - 2026-12-27

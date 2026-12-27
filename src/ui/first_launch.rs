@@ -838,7 +838,10 @@ impl FirstLaunch {
         let error = view.arrival.error.as_str();
         let (start, end, text) = match trouble {
             Trouble::Room => ("Not enough room ", "yet", error.to_owned()),
-            Trouble::Dropped => ("The line ", "went quiet", format!("{error} It carries on from there, not from the start.")),
+            Trouble::Dropped => {
+                let (start, end, text, _) = dropped_words(error);
+                (start, end, text)
+            }
             Trouble::Offline => ("No connection ", "yet", format!("{error} Speech needs one download.")),
             Trouble::Engine => (
                 "Speech ",
@@ -858,7 +861,7 @@ impl FirstLaunch {
         ui.horizontal_wrapped(|ui| {
             let label = match trouble {
                 Trouble::Room => "Check again",
-                Trouble::Dropped => "Carry on",
+                Trouble::Dropped => dropped_words(error).3,
                 Trouble::Offline | Trouble::Engine => "Try again",
             };
             if go_btn(ui, p, label).clicked() {
@@ -1195,6 +1198,16 @@ fn note(ui: &mut Ui, p: &Palette, text: &str) {
         });
 }
 
+/// The heading, the message and the button for a download that stopped partway. The message comes
+/// from `download.rs`, which knows whether anything was saved.
+fn dropped_words(error: &str) -> (&'static str, &'static str, String, &'static str) {
+    if error.contains("carries on from there") {
+        ("The line ", "went quiet", error.to_owned(), "Carry on")
+    } else {
+        ("The download ", "didn't finish", error.to_owned(), "Try again")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,6 +1298,14 @@ mod tests {
         assert_eq!(down(&screens, &mut check), None);
         screens.down_since = Instant::now().checked_sub(Duration::from_secs(3));
         assert_eq!(down(&screens, &mut check), Some(Trouble::Engine));
+    }
+
+    #[test]
+    fn only_a_saved_download_promises_to_carry_on() {
+        let saved = "Draftr could not reach the download site. 84 MB is saved, so the next try carries on from there.";
+        assert_eq!(dropped_words(saved), ("The line ", "went quiet", saved.to_owned(), "Carry on"));
+        let gone = "The downloaded file didn't match the one Draftr expects, so it was deleted.";
+        assert_eq!(dropped_words(gone), ("The download ", "didn't finish", gone.to_owned(), "Try again"));
     }
 
     #[test]

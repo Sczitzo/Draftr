@@ -42,6 +42,9 @@ pub enum HighlightVisual {
     RulesKeptGapsFilled,
     SpeechPicks,
     ScheduledTime,
+    DownloadCarriesOn,
+    SpeechSetup,
+    OwnScript,
 }
 
 #[allow(dead_code)]
@@ -88,6 +91,25 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.31.0",
+        date: "December 2026",
+        summary: "Model downloads carry on where they stopped, and Draftr helps you get speech working when a model is missing.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "Downloads carry on where they stopped",
+                detail: "If the connection drops, a speech or built-in AI model download picks up from what it already saved. If you quit Draftr, start the download again and it uses the saved part. Draftr also checks for enough disk space. Pressing Cancel still removes the unfinished file.",
+            },
+            ReleaseHighlight {
+                title: "Help when speech isn't set up",
+                detail: "If Draftr finds no speech model, it asks which language you speak, offers a model that knows it, and lets you try your voice. New users see the same steps at their first launch. If speech already works for you, nothing changes.",
+            },
+            ReleaseHighlight {
+                title: "See Japanese, Chinese and Korean words",
+                detail: "When your speech language is set to one of these, Draftr's own windows now show your words with your computer's font for it. They used to show empty boxes. Text typed into your other apps was always fine.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.30.0",
         date: "December 2026",
@@ -1035,13 +1057,28 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.30.0" | "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.31.0" | "1.30.0" | "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.31.0", 0) => HighlightSpotlight {
+            visual: HighlightVisual::DownloadCarriesOn,
+            cta_label: "Show speech models",
+            target: HighlightTarget::Feature("settings.voice_recognition"),
+        },
+        ("1.31.0", 1) => HighlightSpotlight {
+            visual: HighlightVisual::SpeechSetup,
+            cta_label: "Show voice settings",
+            target: HighlightTarget::Feature("settings.voice_recognition"),
+        },
+        ("1.31.0", 2) => HighlightSpotlight {
+            visual: HighlightVisual::OwnScript,
+            cta_label: "Show voice settings",
+            target: HighlightTarget::Feature("settings.voice_recognition"),
+        },
         ("1.30.0", 0) => HighlightSpotlight {
             visual: HighlightVisual::SpeechPicks,
             cta_label: "Show speech models",
