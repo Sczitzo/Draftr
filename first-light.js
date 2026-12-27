@@ -4,7 +4,8 @@
 'use strict';
 const root = document.documentElement, $ = q => document.querySelector(q), calm = matchMedia('(prefers-reduced-motion: reduce)');
 const cv = $('#letters'), gl = cv && cv.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
-const giveUp = () => { root.classList.remove('boot', 'live'); };
+let off = false; /* true while the page shows its still pictures */
+const giveUp = () => { off = true; root.classList.remove('boot', 'live'); root.style.cssText = ''; document.querySelectorAll('.formed,.cap,.copy,.sub,.act,.fine').forEach(e => e.style.opacity = ''); const b = $('#still'), m = $('.top'); if (b) b.hidden = true; m.dataset.tone = 'dark'; m.classList.remove('solid', 'gone'); };
 if (!gl) return giveUp();
 
 /* ---------- small helpers ---------- */
@@ -60,7 +61,7 @@ void main(){
  float v=clamp((u.y-hz)/(1.-hz),0.,1.);
  vec3 w=mix(sea,deep,pow(v,.55));
  float path=exp(-pow(d.x/(.05+.22*v+sun.x*.34),2.))*(1.-v*.75);
- w+=glow*path*sun.z*.62*(.86+.14*sin(u.y*210.+sin(u.x*16.+t*.7)*2.+t*1.3));
+ w+=glow*path*sun.z*.5*(.86+.14*sin(u.y*210.+sin(u.x*16.+t*.7)*2.+t*1.3));
  float under=smoothstep(hz-.0012,hz+.0012,u.y)*wet;
  c+=glow*halo*sun.z*(1.-under);
  c=mix(c,w,under);
@@ -97,11 +98,11 @@ const C = { sun0: hex('#fff8e2'), sun1: hex('#ff9a3a'), rose: hex('#ffb59b'), cr
 
 /* the letters of a real element on the page, exactly where the browser put them */
 function words(el, color, pin) {
-  const out = [], r0 = pin.getBoundingClientRect(), z = parseFloat(getComputedStyle(el).fontSize), w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), r = document.createRange();
+  const out = [], y0 = pin.getBoundingClientRect().y, z = parseFloat(getComputedStyle(el).fontSize), w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), r = document.createRange();
   for (let n; n = w.nextNode();) {
     if (n.parentElement.closest('.lab')) continue;
     const del = n.parentElement.closest('del');
-    for (let i = 0; i < n.length; i++) { const h = n.data[i]; if (!(h in code)) continue; r.setStart(n, i); r.setEnd(n, i + 1); const b = r.getBoundingClientRect(); if (b.width) { const s = [b.x + b.width / 2 - r0.x, b.y + b.height / 2 - r0.y, z, 1, del ? C.amber : color, TEXT, h]; s.del = !!del; out.push(s); } }
+    for (let i = 0; i < n.length; i++) { const h = n.data[i]; if (!(h in code)) continue; r.setStart(n, i); r.setEnd(n, i + 1); const b = r.getBoundingClientRect(); if (b.width) { const s = [b.x + b.width / 2, b.y + b.height / 2 - y0, z, 1, del ? C.amber : color, TEXT, h]; s.del = !!del; out.push(s); } }
   }
   return out;
 }
@@ -150,7 +151,7 @@ function lockOf(r) {
 
 /* ---------- give every letter its place in every scene ---------- */
 let who, F = [], text = {}, geo = {};
-const rel = (el, pin) => { const a = el.getBoundingClientRect(), b = pin.getBoundingClientRect(); return { x: a.x - b.x, y: a.y - b.y, width: a.width, height: a.height }; };
+const rel = (el, pin) => { const a = el.getBoundingClientRect(), b = pin.getBoundingClientRect(); return { x: a.x, y: a.y - b.y, width: a.width, height: a.height }; };
 const pinOf = n => $(`[data-scene=${n}] .pin`);
 function pack(slots, prev, hold) {
   /* letters that spell real words come first and must match; small writing matches where it can */
@@ -218,21 +219,21 @@ function build() {
 const NIGHT = ['#070d24', '#0c1537', '#13204f', '#0a1330', '#070d24'];
 const SKY = [
   [...NIGHT, [.2, .8, 0, .5], 0], [...NIGHT, [.2, .78, .06, .5], 0],
-  ['#121f5a', '#54478a', '#ffab7c', '#3f4080', '#0a1435', [.125, .64, .9, .5], 1],
+  ['#101b52', '#473a7e', '#ffa677', '#373a78', '#0a1435', [.125, .64, .84, .5], 1],
   ['#86b5e8', '#c9e0f5', '#fff1d8', '#fff1d8', '#ffe3b8', [.5, 1.0, .1, .7], 0], ['#7fb2ea', '#cfe5f8', '#fff4df', '#fff1d8', '#ffe3b8', [.55, 1.0, .16, .7], 0],
-  ['#1e2560', '#563c7c', '#b8627c', '#b8627c', '#7a4477', [.4, 1.08, .15, .3], 0],
+  ['#1a2058', '#4c3572', '#a0506c', '#a0506c', '#6c3c6c', [.4, 1.08, .15, .3], 0],
   ['#060b20', '#0b1436', '#152456', '#152456', '#0b1436', [.26, .52, .13, .74], 0],
-  ['#1c4a9c', '#5f93d4', '#ffe0ac', '#5b86cf', '#173c86', [.13, .55, .72, .5], 1],
+  ['#133880', '#3f74bd', '#ffd9a0', '#4b76c0', '#143678', [.12, .55, .66, .5], 1],
 ].map(s => [...s.slice(0, 5).map(hex), s[5], s[6]]);
 
 /* ---------- time and scroll ---------- */
-const scenes = ['dawn', 'page', 'talk', 'lock', 'day'].map(n => ({ n, el: $(`[data-scene=${n}]`), pin: pinOf(n) })), paper = $('.paper'), foot = $('footer');
+const scenes = ['dawn', 'page', 'talk', 'lock', 'day'].map(n => ({ n, el: $(`[data-scene=${n}]`), pin: pinOf(n), copy: document.querySelectorAll(`[data-scene=${n}] :is(.copy,.sub,.act,.fine)`) })), paper = $('.paper'), foot = $('footer');
 const HOME = [0, 0, 0, 1, 1, 2, 3, 4, 0], PAR = [1, 1, .4, 1, 1, 1, 1, .4, 1];
 let keys = [], y = 0, s = 0, t = 0, last = 0, born = window.DRAFTR_FULL || 0, intro = true, still = calm.matches, mx = -999, my = -999, pushT = 0, push = 0, running = false, level = 0, slow = 0, seen = 0, lastKey = '';
 const show = {}; const shown = (k, el, v) => { v = Math.round(clamp(v) * 50) / 50; if (show[k] !== v) { show[k] = v; el.style.opacity = v; } return 1 - v; };
 function measure() {
   for (const q of scenes) { q.top = q.el.offsetTop + (q.el.offsetParent === document.body ? 0 : 0); q.h = q.el.offsetHeight; q.ph = q.pin.offsetHeight; }
-  const [a, b, c, d, e] = scenes, v = PH; keys = [[0, 2], [a.top + v * .22, 2], [b.top - v * .02, 3], [b.top + v * .45, 3], [b.top + v * 1.35, 4], [b.top + b.h - v * .9, 4], [c.top, 5], [c.top + c.h - v * .9, 5], [d.top, 6], [d.top + d.h - v, 6], [e.top - v * .5, 6], [e.top + v * .12, 7], [1e9, 7]];
+  const [a, b, c, d, e] = scenes, v = PH; keys = [[0, 2], [a.top + v * .22, 2], [b.top - v * .1, 3], [b.top + v * .45, 3], [b.top + v * 1.35, 4], [b.top + b.h - v * .9, 4], [c.top - v * .1, 5], [c.top + c.h - v * .9, 5], [d.top - v * .1, 6], [d.top + d.h - v, 6], [e.top - v * .5, 6], [e.top + v * .12, 7], [1e9, 7]];
   geo.paperTop = paper.offsetTop; geo.paperEnd = paper.offsetTop + paper.offsetHeight; geo.foot = foot.offsetTop;
 }
 const goal = () => { for (let i = 1; i < keys.length; i++) if (y <= keys[i][0]) { const [a, u] = keys[i - 1], [b, v] = keys[i]; return u === v ? u : mix(u, v, clamp((y - a) / (b - a))); } return 7; };
@@ -245,6 +246,8 @@ function draw() {
     1: shown('spoken', $('.spoken'), intro ? near(1) : 0), 2: shown('h1', $('h1'), start ? 1 - loose * 40 : near(2)), 3: shown('say', $('.say'), near(3)), 4: shown('got', $('.got'), near(4)),
     5: shown('q', $('.q .formed'), near(5)), 7: shown('reveal', $('.reveal'), near(7)) }; $('.a .formed').style.opacity = $('.cap').style.opacity = show.q; const body = clamp(1 - Math.abs(s - clamp(s, 3, 4)) * 6); if (show.body !== body || show.b5 !== show.q) { show.body = body; show.b5 = show.q; root.style.setProperty('--sheet', body); root.style.setProperty('--talk', show.q); }
   T[8] = T[2];
+  /* a scene's own text comes and goes with its sky */
+  for (const q of scenes) { const far = Math.max(q.top - y, y - (q.top + q.h - q.ph), 0); q.copy.forEach((e, n) => shown(q.n + n, e, 1.25 - far / (q.ph * .42))); }
   const d = Math.min(level ? 1 : 2, devicePixelRatio || 1), cw = Math.round(W * d), ch = Math.round(H * d); if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; } gl.viewport(0, 0, cw, ch);
   /* sky */
   const sea = i >= 6 ? 7 : 2, lift = sea === 2 ? offset(2) * PAR[2] / H : offset(7) * PAR[7] / H, hz = (sea === 2 ? geo.hz : geo.day) + lift;
@@ -268,7 +271,7 @@ function bar() { /* the menu takes the color of what is under it */
 const visible = () => y < geo.paperTop + 2 || (y + H > geo.paperEnd && y < geo.foot);
 function frame(now) {
   running = false; const dt = Math.min(.2, (now - last) / 1000 || .016); const gap = now - last; last = now;
-  if (!visible() || document.hidden) return bar();
+  if (off) return; if (!visible() || document.hidden) return bar();
   y = scrollY; if (!still) t += dt;
   const want = goal();
   if (intro && y > PH * .5) { intro = false; s = Math.max(s, 1.2); }
@@ -283,30 +286,39 @@ function frame(now) {
     go();
   }
 }
-const go = () => { if (!running) { running = true; requestAnimationFrame(frame); } };
+const go = () => { if (!off && !running) { running = true; requestAnimationFrame(frame); } };
 
 /* ---------- start ---------- */
+/* every scene has to fit its screen whole. A low or heavily zoomed window gets the plain page with still pictures instead */
+function fits() {
+  const box = e => e.getBoundingClientRect(), fine = 2;
+  return innerHeight >= 540 && box($('.sub')).bottom < box($('.act')).top && scenes.every(q => { const p = box(q.pin); return [...q.pin.querySelectorAll('.copy,.sheet>p,.talk>p,.reveal,.fine')].every(e => { const b = box(e); return b.bottom <= (e.parentElement.matches('.sheet') ? box(e.parentElement).bottom : p.bottom) + fine && (b.top > p.top + 50 || e.matches('.reveal')); }); });
+}
+function place() { if (dead) return; root.classList.add('live'); root.classList.remove('boot'); if (!fits()) return giveUp(); off = false; lastKey = ''; for (const k in show) delete show[k]; build(); measure(); }
+let dead = false, spot = null; /* where the reader is, so that turning a phone keeps the scene */
+const mark = () => { const q = scenes.find(q => y >= q.top && y < q.top + q.h); spot = q && [q.el, (y - q.top) / q.h]; };
 async function start() {
   try {
     let late = true; const fonts = Promise.all(['500 40px Sora', '600 18px Sora', '400 18px Figtree', '600 18px Figtree'].map(f => document.fonts.load(f))).then(() => late = false, () => 0);
     await Promise.race([fonts, new Promise(r => setTimeout(r, 1500))]);
-    setup(); root.classList.add('live'); root.classList.remove('boot'); build(); measure();
+    setup(); place(); const aim = () => { const e = location.hash.length > 1 && document.getElementById(location.hash.slice(1)); if (e) e.scrollIntoView(); }; aim();
     y = scrollY; if (still || y > PH * .3 || location.hash) { intro = false; s = goal(); if (still) s = Math.round(s); }
-    draw(); go();
-    if (late) fonts.then(() => { setup(); build(); measure(); go(); }); /* slow connection: place everything again once the real type is in */
-  } catch (e) { console.error(e); return giveUp(); }
-  addEventListener('scroll', () => { y = scrollY; go(); if (!visible()) bar(); }, { passive: true });
-  let w = innerWidth, h = innerHeight, later; const again = () => { clearTimeout(later); later = setTimeout(() => { if (innerWidth === w && Math.abs(innerHeight - h) < 130) return measure(); w = innerWidth; h = innerHeight; build(); measure(); go(); }, 160); };
+    if (!off) { draw(); go(); }
+    if (late) fonts.then(() => { const there = Math.abs(scrollY - y) < 4 && performance.now() < 8000; setup(); place(); if (there) aim(); go(); }); /* slow connection: place everything again once the real type is in */
+  } catch (e) { console.error(e); dead = true; return giveUp(); }
+  let w = innerWidth, h = innerHeight; const touch = matchMedia('(pointer: coarse)').matches;
+  addEventListener('scroll', () => { y = scrollY; if (off) return; if (innerWidth === w) mark(); go(); if (!visible()) bar(); }, { passive: true });
+  let later; const again = () => { clearTimeout(later); later = setTimeout(() => { if (innerWidth === w && Math.abs(innerHeight - h) < (touch ? 130 : 1)) return measure(); const turned = innerWidth !== w && spot; w = innerWidth; h = innerHeight; place(); if (turned) scrollTo({ top: turned[0].offsetTop + turned[1] * turned[0].offsetHeight, behavior: 'instant' }); y = scrollY; go(); }, 160); };
   addEventListener('resize', again); new ResizeObserver(() => { measure(); go(); }).observe(paper);
   if (matchMedia('(hover: hover)').matches) addEventListener('pointermove', e => { mx = e.clientX; my = e.clientY; pushT = 1; }, { passive: true });
   document.addEventListener('visibilitychange', () => { last = performance.now(); go(); });
   pause.addEventListener('click', () => { still = !still; if (!still) { level = Math.min(level, 1); seen = slow = 0; } intro = false; label(); last = performance.now(); go(); });
   calm.addEventListener('change', () => { still = calm.matches; intro = false; go(); });
-  cv.addEventListener('webglcontextlost', e => { e.preventDefault(); giveUp(); });
+  cv.addEventListener('webglcontextlost', e => { e.preventDefault(); dead = true; giveUp(); });
 }
 
-/* ---------- the download button knows your computer ---------- */
+/* ---------- the download button knows your computer (a Mac visitor still has to see which Macs it runs on) ---------- */
 const ua = navigator.userAgent, phone = /Android|iPhone|iPad|Mobile/.test(ua) || (/Mac/.test(ua) && navigator.maxTouchPoints > 1), os = phone ? '' : /Windows/.test(ua) ? 'win' : /Mac/.test(ua) ? 'mac' : '';
-if (os) { const file = $(`[data-os=${os}] .go`).href, name = os === 'win' ? 'Windows' : 'Mac'; const b = $('.lead .go'); b.href = file; b.textContent = `Download for ${name}`; b.addEventListener('click', () => setTimeout(() => $('#windows-download-status').scrollIntoView(), 900)); if (os === 'mac') $('.os').prepend($('[data-os=mac]')); }
+if (os) { const file = $(`[data-os=${os}] .go`).href, name = os === 'win' ? 'Windows' : 'Mac'; const b = $('.lead .go'); if (os === 'win') b.href = file; b.textContent = `Download for ${name}`; if (os === 'win') b.addEventListener('click', () => setTimeout(() => $('#windows-download-status').scrollIntoView(), 900)); if (os === 'mac') $('.os').prepend($('[data-os=mac]')); }
 start();
 })();

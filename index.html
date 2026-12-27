@@ -95,8 +95,8 @@
       <div class="pin split">
         <div class="copy">
           <h2 id="h-dictate">It writes what you meant, not every word you said.</h2>
-          <p>Change your mind mid-sentence. Draftr drops the ums, keeps the correction, and types the result into the app you’re already in: email, chat, a document, your code editor.</p>
-          <p class="note">A real recording. This sentence was cleaned and pasted 545 milliseconds after the key came up, on a Windows 11 PC with an RTX 4060 and Draftr’s optional local AI. <a href="benchmarks.html">See how it was timed</a></p>
+          <p>Hold Right Ctrl on Windows or Right Option on Mac, and talk. Change your mind mid-sentence: Draftr drops the ums, keeps the correction, and types the result into the app you’re already in: email, chat, a document, your code editor.</p>
+          <p class="note">A real recording, published with Draftr 1.23.1 in December 2026. The optional Qwen3 4B local AI cleaned this sentence, and it was pasted 545 milliseconds after the key came up. <a href="images/proof-clean-self-correction.gif">Watch it, uncut</a></p>
         </div>
         <div class="sheet stage">
           <p class="say formed"><span class="lab">You say</span><del>Um,</del> let’s text <del>Jose at 3 PM, uh, actually, that’s</del> Sarah at 4 PM so everyone has the notes.</p>
@@ -108,10 +108,10 @@
     <section class="scene" id="meetings" data-scene="talk" data-tone="dark" aria-labelledby="h-meet">
       <div class="pin split flip">
         <div class="copy">
-          <h2 id="h-meet">Remember the whole call. No bot joins it.</h2>
-          <p>Draftr listens to your microphone and your computer’s sound, so nothing shows up in the guest list on Zoom, Teams or Meet. You get a transcript, a summary and a task list, saved on your computer.</p>
+          <h2 id="h-meet">Meeting notes, with no bot in the call.</h2>
+          <p>Draftr listens to your microphone and your computer’s sound, so nothing shows up in the guest list on Zoom, Teams or Meet. The transcript is made and kept on your computer. Add a free local AI model or your own AI service, and it writes the summary and task list too.</p>
           <p>Later, just ask. Your own AI assistant can look through your calls and answer.</p>
-          <p class="note"><a href="guides/transcribe-meeting-without-bot.html">How to transcribe a meeting without a bot</a></p>
+          <p class="note"><a href="guides/transcribe-meeting-without-bot.html">How to transcribe a meeting without a bot</a>, or <a href="images/draftr-meetings-preview.gif">watch 8 silent seconds of it</a></p>
         </div>
         <div class="talk stage">
           <p class="q"><span class="formed">Hey, what did I promise to send today?</span></p>
@@ -125,8 +125,8 @@
       <div class="pin split">
         <div class="copy">
           <h2 id="h-private">Turn off the internet. It still works.</h2>
-          <p>Your voice becomes text on your own computer. There is no account to make, no subscription, and no usage tracking.</p>
-          <p>Draftr goes online only for things you can see: a check for updates, which you can switch off, a download you ask for, a comment you send, or an AI service you decide to connect.</p>
+          <p>Your voice becomes text on your own computer, with no account, no subscription and no usage tracking. The full Windows download is ready from the start. The small one and the Mac version need one speech model first.</p>
+          <p>Draftr goes online by itself to check for updates, which you can switch off, and to fetch a matching speech engine after an update. The rest waits for you: a download you choose, a comment you send, an AI service you connect.</p>
           <p class="note"><a href="https://github.com/Sczitzo/Draftr/blob/main/PRIVACY.md">Read the privacy policy</a></p>
         </div>
         <div class="lock stage" aria-hidden="true"><img class="still" src="images/first-light-lock.webp" alt="" width="900" height="900" loading="lazy"></div>
@@ -143,14 +143,14 @@
       <section class="band" id="benchmarks" aria-labelledby="h-measured">
         <h2 id="h-measured">Measured, with the stopwatch shown.</h2>
         <dl class="figures">
-          <div><dt>From letting go of the key to pasted text</dt><dd>363 <small>ms</small></dd><dd class="how">Middle result of 5 live sentences, no graphics card used. Parakeet 0.6B model, Draftr 1.23.1, December 14, 2026.</dd></div>
-          <div><dt>The same, with ums and corrections cleaned up by local AI</dt><dd>502 <small>ms</small></dd><dd class="how">Middle result of 5 messy sentences, cleaned by Qwen3 4B on an RTX 4060. Draftr 1.23.1, December 14, 2026.</dd></div>
+          <div><dt>From letting go of the key to pasted text</dt><dd>363 <small>ms</small></dd><dd class="how">Middle result of 5 live sentences, no graphics card used. Parakeet 0.6B speech model, now a free extra download. Draftr 1.23.1, December 14, 2026.</dd></div>
+          <div><dt>The same, with ums and corrections cleaned up by local AI</dt><dd>502 <small>ms</small></dd><dd class="how">Middle result of 5 messy sentences, heard by the same Parakeet model and cleaned by Qwen3 4B on an RTX 4060. Draftr 1.23.1, December 14, 2026.</dd></div>
           <div><dt>Words wrong with the speech model included today</dt><dd>3 <small>in 239</small></dd><dd class="how">1.26%, on 6 short computer-voiced clips. Cohere Transcribe 2.0 Nano, Draftr 1.27.3, December 22, 2026.</dd></div>
         </dl>
         <p class="more">All on one Windows 11 PC with an Intel Core i5-14400F and 32 GB of memory. Your computer will differ. <a href="benchmarks.html">See every test, the Mac results and the comparison with Wispr Flow and Superwhisper</a></p>
       </section>
 
-      <section class="looks" aria-labelledby="h-looks">
+      <section class="looks" id="styles" aria-labelledby="h-looks">
         <div class="band">
           <h2 id="h-looks">Pick the one that feels like you.</h2>
           <p class="intro">Draftr on Windows comes in three styles, each with its own pages, sounds, and day and night colors. Switch whenever you like.</p>
@@ -164,14 +164,15 @@
       </section>
 
       <section class="band box" id="workflows" aria-labelledby="h-box">
-        <h2 id="h-box">Also in the box.</h2>
+        <h2 id="h-box">More than voice typing.</h2>
+        <p class="intro">Command Mode, Prompt Lab and meeting summaries need an AI model: a free download, Ollama, or your own key. Ask Screen needs one that can read pictures.</p>
         <dl>
           <div><dt>Turn recordings into text</dt><dd>Drop in an MP3, WAV, M4A, FLAC, AAC or MP4 and get a transcript, offline. <a href="guides/transcribe-mp3-offline.html">How to transcribe an MP3</a></dd></div>
           <div><dt>Edit by talking</dt><dd>Highlight text in any app, hold a shortcut, and say what to change. It’s called Command Mode.</dd></div>
           <div><dt>One task list</dt><dd>What you promised in a call and what you jotted in a note end up in the same place, with a link back to where it came from.</dd></div>
           <div><dt>Better prompts for your AI</dt><dd>Prompt Lab scores a coding prompt against your own project files and shows what’s missing.</dd></div>
           <div><dt>Ask about your screen</dt><dd>Point Draftr at the window in front of you and ask it a question. Windows only for now.</dd></div>
-          <div><dt>14 languages, ready to go</dt><dd>The full Windows download understands 14 languages offline. Free extra models cover more than 99.</dd></div>
+          <div><dt>Speech-to-text in 14 languages</dt><dd>The full Windows download recognizes 14 languages offline, 12 of them in its language menu. Free extra models reach 99+.</dd></div>
           <div id="architecture"><dt>Small and native</dt><dd>Written in Rust, with no browser hidden inside. <a href="benchmarks.html#architecture">How it’s built</a></dd></div>
           <div><dt>Open source, MIT license</dt><dd>Read the code, change it, share it. <a href="https://github.com/Sczitzo/Draftr">Draftr on GitHub</a></dd></div>
         </dl>
@@ -182,13 +183,13 @@
           <div>
             <h2 id="h-ai">Your AI can already know.</h2>
             <p>Connect Draftr to Claude Desktop, Claude Code, Cursor, VS Code, Codex or Antigravity. Then ask about last week’s calls, your notes or your open tasks, with nothing to copy and paste.</p>
-            <p>It works through MCP, the common way for AI apps to use other tools. The assistant can only read until you allow it to change things. What it reads may go to the company that runs it.</p>
+            <p>It works through MCP, a standard that lets AI apps use other tools. The assistant can only read until you allow it to change things. What it reads may go to the company that runs it.</p>
             <p><a href="faq.html#cli-and-mcp">All 10 tools and the command line</a></p>
           </div>
           <div>
             <p class="ask">“What did we agree about onboarding pricing across calls?”</p>
             <p class="ask">“Show my open meeting tasks and recent voice notes.”</p>
-            <pre tabindex="0" aria-label="Commands to list meetings and open tasks, and to connect Claude"><code>.\draftr-cli.exe --json meetings list
+            <pre tabindex="0" role="region" aria-label="Commands to list meetings and open tasks, and to connect Claude"><code>.\draftr-cli.exe --json meetings list
 .\draftr-cli.exe --json tasks list --status open
 .\draftr-cli.exe mcp-config claude</code></pre>
           </div>
@@ -209,13 +210,22 @@
           <h3>Why does Windows warn me when I open it?</h3>
           <p>Draftr isn’t signed with a paid certificate yet, so Windows doesn’t recognize it. The steps below show how to check that your download is the real one before you open it.</p>
           <p class="more"><a href="faq.html">Read all 26 answers</a></p>
+          <details id="trailer">
+            <summary>Read the words of the 27-second film</summary>
+            <p><b>Dictation:</b> “Um, let’s text José at 3 p.m. Actually, that’s Sarah at 4 p.m. So everyone has the notes.”</p>
+            <p>The next exchange is dramatized and shows a sample meeting.</p>
+            <p><b>Cam:</b> “Hey, what did I promise to send today?”</p>
+            <p><b>Agent:</b> “The first cut of the 15-second teaser. It’s due at 1 this afternoon.”</p>
+            <p><b>Closing:</b> “Say it. Keep it. Find it. Download Draftr.”</p>
+            <p><a href="https://www.youtube.com/shorts/MZ8qQzKOZck">Watch it on YouTube</a></p>
+          </details>
         </div>
       </section>
 
       <section class="download" id="windows-download-status" aria-labelledby="h-get">
         <div class="band">
           <h2 id="h-get">Start talking.</h2>
-          <div class="os">
+          <div class="os" id="quickstart">
             <div data-os="win">
               <h3>Windows</h3>
               <p><a class="go" href="https://github.com/Sczitzo/Draftr/releases/download/v1.31.1/Draftr-v1.31.1-windows-x64.zip">Download for Windows</a></p>
@@ -227,7 +237,7 @@
                 <li><b>Open Draftr.exe.</b> Windows will say “Windows protected your PC”, because the app isn’t code-signed yet. If the check in step 1 matched, choose <b>More info</b>, then <b>Run anyway</b>.</li>
               </ol>
             </div>
-            <div data-os="mac">
+            <div data-os="mac" id="macos-download">
               <h3>Mac</h3>
               <p><a class="go" href="https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg">Download for Mac</a></p>
               <p>Version 1.24.1 for Apple Silicon Macs with macOS 14.2 or newer. 14.7 MB. You choose a speech model after you open it.</p>
@@ -235,7 +245,7 @@
               <ol>
                 <li><b>Check it.</b> Compare the file’s SHA-256 with the one on the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1">Mac release page</a>.</li>
                 <li><b>Move it.</b> Drag Draftr into your Applications folder.</li>
-                <li><b>Open it.</b> The first time, macOS will stop it. If the check matched, choose <b>Open Anyway</b> in System Settings, under Privacy &amp; Security. Then allow the microphone and Accessibility.</li>
+                <li><b>Open it.</b> The first time, macOS will stop it. If the check matched, choose <b>Open Anyway</b> in System Settings, under Privacy &amp; Security. Then allow the microphone and Accessibility, and System Audio Recording when you record your first meeting.</li>
               </ol>
             </div>
           </div>
