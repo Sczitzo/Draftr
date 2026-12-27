@@ -66,145 +66,93 @@
   }
   </script>
 
-  <link rel="stylesheet" href="style.css">
+  <meta name="theme-color" content="#1a2058">
+  <link rel="preload" href="fonts/sora.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/figtree.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="first-light.css">
+  <link rel="stylesheet" href="reading.css">
+  <script src="letters.js" defer></script>
 </head>
-<body>
-  <a class="skip-link" href="#main">Skip to content</a>
+<body class="about">
+  <a class="skip" href="#main">Skip to content</a>
 
-  <header class="site-header">
-    <div class="container header-inner">
-      <a href="./" class="brand-link" aria-label="Draftr home">
-        <img src="images/draftr-icon.png" alt="" width="30" height="30">
-        <span>Draft<span class="brand-accent">r</span></span>
-      </a>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="./#ai-memory">AI and MCP</a>
-        <a href="./#features">Workflows</a>
-        <a href="benchmarks.html">Benchmarks</a>
-        <a href="./#windows-download-status">Download</a>
-        <a href="about.html" aria-current="page">About</a>
-        <a href="faq.html">FAQ</a>
-        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
-      </nav>
-    </div>
+  <header class="top" data-tone="dark">
+    <a class="brand" href="./"><img src="images/draftr-icon-96.webp" alt="" width="32" height="32">Draftr</a>
+    <nav aria-label="Primary">
+      <a class="wide" href="./#features">What it does</a>
+      <a class="wide" href="benchmarks.html">Measured</a>
+      <a class="wide" href="faq.html">Questions</a>
+      <a class="wide" href="https://github.com/Sczitzo/Draftr">GitHub</a>
+      <a class="get" href="./#windows-download-status">Download</a>
+    </nav>
   </header>
 
   <main id="main">
-    <section class="hero" aria-labelledby="about-title">
-      <div class="container stack-lg">
-        <div class="stack-md">
-          <h1 id="about-title">About Cam</h1>
-          <p class="lead">Building fast, private, offline voice tools for Windows and Mac without subscriptions or accounts.</p>
-          <div class="hero-actions">
-            <a href="https://github.com/Sczitzo" class="btn-primary">View GitHub Profile</a>
-            <a href="./" class="btn-secondary">Explore Draftr</a>
-          </div>
+    <div class="sky sunset" data-tone="dark">
+      <div class="in">
+        <div>
+          <h1 id="about-title">Cam makes Draftr.</h1>
+          <p class="sub">Fast, private, offline voice tools for Windows and Mac, without subscriptions or accounts.</p>
+          <p class="act"><a class="go" href="./#windows-download-status">Download Draftr</a> <a class="quiet" href="https://github.com/Sczitzo">Cam on GitHub</a></p>
         </div>
-
-        <div class="owner-profile">
-          <img src="images/cam-avatar.webp" alt="Cam (@Sczitzo), creator of Draftr" class="owner-avatar" width="132" height="132" fetchpriority="high">
-          <div class="stack-md">
-            <h2>Cam (@Sczitzo)</h2>
-            <p>Baby vibecoder. Late bloomer.</p>
-            <p>Driven by a focus on practical, local-first Windows and macOS software that helps people work smarter without handing over their privacy, hardware, or time.</p>
-          </div>
-        </div>
+        <div class="shape" data-shape="raven"><noscript><img src="images/letters-raven.webp" alt="" width="400" height="400"></noscript></div>
+      </div>
+    </div>
+    <section class="duo" aria-labelledby="who">
+      <h2 id="who">Baby vibecoder. Late bloomer.</h2>
+      <div>
+        <p>Cam (@Sczitzo) is driven by a focus on practical, local-first Windows and macOS software that helps people work smarter without handing over their privacy, hardware, or time.</p>
+        <p>Draftr was built out of frustration with bloated everyday tools that demand subscriptions, accounts, and cloud logins just to work.</p>
       </div>
     </section>
 
-    <section class="band" aria-labelledby="highlights-title">
-      <div class="container">
-        <div class="section-head">
-          <h2 id="highlights-title">Draftr project highlights</h2>
-          <p class="lead">Verified engineering and privacy milestones as of Draftr v1.31.1 for Windows (December 27, 2026).</p>
-        </div>
-
-        <div class="stats-strip">
-          <div class="stat-item">
-            <span class="stat-num">100%</span>
-            <span class="stat-caption">Pure-Rust native Win + Mac UI</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-num">1,456</span>
-            <span class="stat-caption">Automated Rust tests passing</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-num">0</span>
-            <span class="stat-caption">Telemetry or cloud lock-in</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-num">MIT</span>
-            <span class="stat-caption">Free and open-source license</span>
-          </div>
-        </div>
+    <section class="motto" data-tone="dark">
+      <div class="band">
+        <blockquote>“Technology should help, not complicate. My goal is to build practical tools that fade into the background so you can focus on what matters most.”</blockquote>
+        <p>Cam</p>
       </div>
     </section>
 
-    <section class="section-space" aria-labelledby="philosophy-title">
-      <div class="container split-even">
-        <div class="stack-md">
-          <h2 id="philosophy-title">The philosophy behind Draftr</h2>
-          <p class="lead">Voice computing should be fast, private, and open to everyone.</p>
-          <p>Draftr was built out of frustration with bloated everyday tools that demand subscriptions, accounts, and cloud logins just to work.</p>
+    <section class="band box" aria-labelledby="philosophy-title">
+      <h2 id="philosophy-title">What that means in Draftr.</h2>
+      <dl>
+        <div><dt>Your voice stays on your computer</dt><dd>The full Windows download recognizes speech in 14 languages offline, with or without a graphics card.</dd></div>
+        <div><dt>It gets out of the way</dt><dd>The optional AI model leaves the graphics card’s memory after 3 minutes without use, and when a fullscreen game starts.</dd></div>
+        <div><dt>No bot in your meetings</dt><dd>Draftr records your microphone and your computer’s sound, on your own machine. <a href="guides/transcribe-meeting-without-bot.html">How it works</a></dd></div>
+        <div><dt>Your AI can read your notes, if you let it</dt><dd>An assistant you connect can look through saved meetings, notes and tasks. <a href="faq.html#cli-and-mcp">What it can reach</a></dd></div>
+        <div><dt>Numbers you can check</dt><dd>Test reports and the raw timings are public. <a href="benchmarks.html">See every test</a></dd></div>
+        <div><dt>Free, and yours to change</dt><dd>MIT license. Credit is appreciated and support is voluntary. <a href="./#credit-and-voluntary-support">Credit and support</a></dd></div>
+      </dl>
+    </section>
 
-          <blockquote class="quote-pull">
-            “Technology should help, not complicate. My goal is to build practical tools that fade into the background so you can focus on what matters most.”
-          </blockquote>
-
-          <div class="hero-actions">
-            <a href="./#credit-and-voluntary-support" class="btn-secondary">Credit and voluntary support</a>
-            <a href="faq.html" class="btn-secondary">Read the 26-question FAQ</a>
-          </div>
-        </div>
-
-        <ul class="prompt-list" aria-label="Core engineering principles">
-          <li>
-            <strong>Bundled offline speech (GPU + CPU fallback)</strong>
-            Speech recognition in 14 languages runs locally out of the box on Windows with automatic Vulkan GPU acceleration and zero-VRAM CPU fallback — no account or dedicated GPU required.
-          </li>
-          <li>
-            <strong>Automatic 0 MB idle GPU unloading</strong>
-            Optional Built-in Local AI loads on demand and releases VRAM automatically when idle or during fullscreen games.
-          </li>
-          <li>
-            <strong>Bot-free local meeting notes</strong>
-            Captures your microphone and computer audio locally (Windows WASAPI and macOS 14.2+ CoreAudio Process Tap) with Live Notepad and unified Tasks.
-          </li>
-          <li>
-            <strong>Zero-copy-paste AI agent access</strong>
-            Built-in local MCP and CLI tools let your AI assistant query saved meetings, notes, and tasks directly.
-          </li>
-          <li>
-            <strong>Honest, reproducible benchmarks</strong>
-            Every latency, memory, and accuracy figure is backed by open test scripts and raw trial CSVs.
-          </li>
-        </ul>
-      </div>
+    <section class="band facts" aria-labelledby="highlights-title">
+      <h2 id="highlights-title">Draftr today.</h2>
+      <dl class="figures">
+        <div><dt>Automated tests passed on Windows</dt><dd>1,841</dd><dd class="how">And 1,721 on a Mac, in <a href="https://github.com/Sczitzo/Draftr/actions/runs/52162911592">GitHub’s public check</a> of December 27, 2026.</dd></div>
+        <div><dt>App screens written in Rust</dt><dd>100<small>%</small></dd><dd class="how">On Windows and Mac, with no browser hidden inside.</dd></div>
+        <div><dt>Usage tracking</dt><dd>0</dd><dd class="how">No account either. <a href="https://github.com/Sczitzo/Draftr/blob/main/PRIVACY.md">Read the privacy policy</a></dd></div>
+        <div><dt>Questions answered</dt><dd>26</dd><dd class="how">From warnings on first launch to building it yourself. <a href="faq.html">Read them</a></dd></div>
+      </dl>
+      <p class="more small">As of Draftr v1.31.1 for Windows, December 27, 2026.</p>
     </section>
   </main>
 
-  <footer class="site-footer">
-    <div class="container footer-mast">
-      <div class="footer-brand">
-        <a href="./" class="brand-link" aria-label="Draftr home">
-          <img src="images/draftr-icon.png" alt="" width="30" height="30">
-          <span>Draft<span class="brand-accent">r</span></span>
-        </a>
-        <p>Built in 2026 by Cam (@Sczitzo) under the MIT License.</p>
-      </div>
-      <nav class="footer-links" aria-label="Footer">
-        <a href="./">Home</a>
+  <footer data-tone="dark">
+    <div class="band">
+      <p class="thanks" id="credit-and-voluntary-support">Draftr is made by <a href="about.html">Cam</a> and free under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. If you sell it, please credit Cam (Sczitzo) and link back here; sharing some of what you earn is voluntary. If it saves you time, you can <a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">buy Cam a taco</a>.</p>
+      <nav aria-label="Footer">
         <a href="about.html">About</a>
-        <a href="faq.html">FAQ</a>
-        <a href="guides/transcribe-mp3-offline.html">MP3 Guide</a>
-        <a href="guides/transcribe-meeting-without-bot.html">Meetings Guide</a>
-        <a href="./#credit-and-voluntary-support">Support</a>
+        <a href="faq.html">Questions</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="guides/transcribe-mp3-offline.html">MP3 guide</a>
+        <a href="guides/transcribe-meeting-without-bot.html">Meetings guide</a>
+        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
         <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.31.1">Release v1.31.1</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/PRIVACY.md">Privacy policy</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/CODE_SIGNING.md">Code signing policy</a>
         <a href="llms.txt">llms.txt</a>
-        <a href="sitemap.xml">sitemap.xml</a>
+        <a href="sitemap.xml">Sitemap</a>
       </nav>
     </div>
   </footer>

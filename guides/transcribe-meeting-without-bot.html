@@ -65,41 +65,45 @@
     ]
   }
   </script>
-  <link rel="stylesheet" href="../style.css">
+  <meta name="theme-color" content="#94c0ec">
+  <link rel="preload" href="../fonts/sora.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../fonts/figtree.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../first-light.css">
+  <link rel="stylesheet" href="../reading.css">
+  <script src="../letters.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to content</a>
-  <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand-link" href="../" aria-label="Draftr home">
-        <img src="../images/draftr-icon.png" alt="" width="30" height="30">
-        <span>Draft<span class="brand-accent">r</span></span>
-      </a>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="../#ai-memory">AI and MCP</a>
-        <a href="../#features">Workflows</a>
-        <a href="../benchmarks.html">Benchmarks</a>
-        <a href="../#windows-download-status">Download</a>
-        <a href="../about.html">About</a>
-        <a href="../faq.html">FAQ</a>
-        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
-      </nav>
-    </div>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top" data-tone="light">
+    <a class="brand" href="../"><img src="../images/draftr-icon-96.webp" alt="" width="32" height="32">Draftr</a>
+    <nav aria-label="Primary">
+      <a class="wide" href="../#features">What it does</a>
+      <a class="wide" href="../benchmarks.html">Measured</a>
+      <a class="wide" href="../faq.html">Questions</a>
+      <a class="wide" href="https://github.com/Sczitzo/Draftr">GitHub</a>
+      <a class="get" href="../#windows-download-status">Download</a>
+    </nav>
   </header>
 
-  <main class="band" id="main">
-    <article class="container guide">
-      <h1>How to transcribe a meeting on Windows and Mac without a bot</h1>
-      <p class="lead">Draftr records your microphone and computer audio locally on Windows (WASAPI) and Apple Silicon macOS 14.2+ (CoreAudio Process Tap). Follow the transcript and write notes without inviting a bot into the call.</p>
-      <p class="guide-notice"><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.31.1">Draftr v1.31.1</a> (516 MB download, 625 MB extracted on Windows; <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1">Mac v1.24.1</a> 14.7 MB DMG on Apple Silicon macOS 14.2+). <a href="../#windows-download-status">Check file sizes, SmartScreen, and macOS Gatekeeper details</a>. Updated December 27, 2026 by Cam (@Sczitzo).</p>
-
-      <section class="guide-section" aria-labelledby="record">
+  <main id="main">
+    <div class="sky morning" data-tone="light">
+      <div class="in">
+        <div>
+          <h1>How to transcribe a meeting on Windows and Mac without a bot</h1>
+          <p class="sub">Draftr records your microphone and your computer’s sound on your own computer. Follow the transcript and write notes, with nobody extra in the call.</p>
+        </div>
+        <div class="shape" data-shape="talk"><noscript><img src="../images/letters-talk.webp" alt="" width="480" height="340"></noscript></div>
+      </div>
+    </div>
+    <article class="solo">
+      <section aria-labelledby="record">
         <h2 id="record">Record and review a meeting</h2>
-        <ol>
-          <li>Let people know you’re recording before you start. In Draftr, open <strong>Meetings</strong>.</li>
-          <li>Check that <strong>System audio: On</strong> appears if you want to capture what you hear through your speakers or headset. Select <strong>Start meeting</strong>.</li>
-          <li>Write the points you want to keep in the <strong>Live Notepad</strong> while the transcript updates.</li>
-          <li>Select <strong>Stop &amp; summarize</strong>. Open the saved meeting, then select <strong>My Notes</strong> for what you wrote or <strong>Transcript</strong> for what was said.</li>
+        <ol class="steps">
+          <li><span>Let people know you’re recording before you start. In Draftr, open <strong>Meetings</strong>.</span></li>
+          <li><span>Check that <strong>System audio: On</strong> appears if you want to capture what you hear through your speakers or headset. Select <strong>Start meeting</strong>.</span></li>
+          <li><span>Write the points you want to keep in the <strong>Live Notepad</strong> while the transcript updates.</span></li>
+          <li><span>Select <strong>Stop &amp; summarize</strong>. Open the saved meeting, then select <strong>My Notes</strong> for what you wrote or <strong>Transcript</strong> for what was said.</span></li>
         </ol>
         <p>Draftr saves the transcript before it tries to summarize. AI summaries need a configured model. For a local option, set up Draftr’s built-in model or Ollama.</p>
       </section>
@@ -109,41 +113,43 @@
         <figcaption class="frame-caption">Saved example notes from the replay. <a href="../images/draftr-meetings-preview.gif">Watch the 8-second silent preview.</a></figcaption>
       </figure>
 
-      <section class="guide-section" aria-labelledby="check">
+      <section aria-labelledby="check">
         <h2 id="check">Check the transcript before sharing</h2>
         <p>If only your voice appears, check your Windows output device (or allow macOS’s one-time <strong>System Audio Recording</strong> prompt on macOS 14.2+) and try a short recording. Draftr can fall back to microphone-only recording when computer audio is unavailable.</p>
         <p>Check names and speaker labels. The other voices on a call share one computer audio track, so Draftr can group people together. It initially placed both voices in this replay under <strong>Speaker 1</strong>. The turns and names were corrected using NASA’s transcript, and a short pause was added between speakers in the original replay.</p>
         <p>Replay source: NASA’s <a href="https://www.nasa.gov/podcasts/houston-we-have-a-podcast/lesser-known-stories-of-apollo-11/">“Lesser-Known Stories of Apollo 11” podcast and transcript</a>.</p>
       </section>
 
-      <section class="guide-section" aria-label="Related guide">
-        <a href="transcribe-mp3-offline.html">Transcribe an existing recording offline</a>
+      <section class="next" aria-label="Before you start and related guide">
+        <div>
+          <h2>What you need</h2>
+          <p class="small"><a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.31.1">Draftr v1.31.1</a> for Windows (516 MB download, 625 MB extracted) or <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.24.1">v1.24.1 for Mac</a> (14.7 MB, Apple Silicon, macOS 14.2+). <a href="../#windows-download-status">Download Draftr and see how to check the file</a>.</p>
+        </div>
+        <div>
+          <h2>Read next</h2>
+          <p><a href="transcribe-mp3-offline.html">Transcribe an existing recording offline</a></p>
+          <p class="small">Updated December 27, 2026 by <a href="../about.html">Cam</a>.</p>
+        </div>
       </section>
     </article>
   </main>
 
-  <footer class="site-footer">
-    <div class="container footer-mast">
-      <div class="footer-brand">
-        <a href="../" class="brand-link" aria-label="Draftr home">
-          <img src="../images/draftr-icon.png" alt="" width="30" height="30">
-          <span>Draft<span class="brand-accent">r</span></span>
-        </a>
-        <p>Built in 2026 by <a href="../about.html">Cam (@Sczitzo)</a> under the MIT License.</p>
-      </div>
-      <nav class="footer-links" aria-label="Footer">
-        <a href="../">Home</a>
+  <footer data-tone="dark">
+    <div class="band">
+      <p class="thanks" id="credit-and-voluntary-support">Draftr is made by <a href="../about.html">Cam</a> and free under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. If you sell it, please credit Cam (Sczitzo) and link back here; sharing some of what you earn is voluntary. If it saves you time, you can <a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">buy Cam a taco</a>.</p>
+      <nav aria-label="Footer">
         <a href="../about.html">About</a>
-        <a href="../faq.html">FAQ</a>
-        <a href="transcribe-mp3-offline.html">MP3 Guide</a>
-        <a href="transcribe-meeting-without-bot.html">Meetings Guide</a>
-        <a href="../#credit-and-voluntary-support">Support</a>
+        <a href="../faq.html">Questions</a>
+        <a href="../benchmarks.html">Benchmarks</a>
+        <a href="../guides/transcribe-mp3-offline.html">MP3 guide</a>
+        <a href="../guides/transcribe-meeting-without-bot.html">Meetings guide</a>
+        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
         <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.31.1">Release v1.31.1</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/PRIVACY.md">Privacy policy</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/CODE_SIGNING.md">Code signing policy</a>
         <a href="../llms.txt">llms.txt</a>
-        <a href="../sitemap.xml">sitemap.xml</a>
+        <a href="../sitemap.xml">Sitemap</a>
       </nav>
     </div>
   </footer>

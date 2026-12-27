@@ -17,58 +17,60 @@
   <script type="application/ld+json">
   {"@context":"https://schema.org","@type":"TechArticle","headline":"Draftr benchmarks: offline dictation speed and accuracy","description":"How fast and accurate Draftr is on Windows and Mac, with dates, versions, machines and raw data, and timed side by side with Wispr Flow and Superwhisper.","url":"https://sczitzo.github.io/Draftr/benchmarks.html","dateModified":"2026-12-27","author":{"@type":"Person","name":"Cam","url":"https://sczitzo.github.io/Draftr/about.html"},"about":{"@type":"SoftwareApplication","name":"Draftr","url":"https://sczitzo.github.io/Draftr/"}}
   </script>
-  <link rel="stylesheet" href="style.css?v=trailer-card-1">
+  <meta name="theme-color" content="#143b86">
+  <link rel="preload" href="fonts/sora.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/figtree.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="first-light.css">
+  <link rel="stylesheet" href="reading.css">
+  <script src="letters.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to content</a>
-  <header class="site-header">
-    <div class="container header-inner">
-      <a href="./" class="brand-link" aria-label="Draftr home">
-        <img src="images/draftr-icon.png" alt="" width="30" height="30">
-        <span>Draft<span class="brand-accent">r</span></span>
-      </a>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="./#ai-memory">AI and MCP</a>
-        <a href="./#features">Workflows</a>
-        <a href="benchmarks.html" aria-current="page">Benchmarks</a>
-        <a href="./#windows-download-status">Download</a>
-        <a href="about.html">About</a>
-        <a href="faq.html">FAQ</a>
-        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
-      </nav>
-    </div>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top" data-tone="dark">
+    <a class="brand" href="./"><img src="images/draftr-icon-96.webp" alt="" width="32" height="32">Draftr</a>
+    <nav aria-label="Primary">
+      <a class="wide" href="./#features">What it does</a>
+      <a class="wide" href="benchmarks.html" aria-current="page">Measured</a>
+      <a class="wide" href="faq.html">Questions</a>
+      <a class="wide" href="https://github.com/Sczitzo/Draftr">GitHub</a>
+      <a class="get" href="./#windows-download-status">Download</a>
+    </nav>
   </header>
 
   <main id="main">
-    <section class="section-space-lg" id="benchmarks" aria-labelledby="benchmarks-title">
-      <div class="container">
-        <div class="section-head">
-          <h1 id="benchmarks-title">Draftr benchmarks: measured from key release to paste</h1>
-          <p class="lead">Live-microphone and synthetic Windows 11 timings on Intel Core i5-14400F, 32 GB RAM, and 8 GB RTX 4060.</p>
+    <div class="sky noon" data-tone="dark">
+      <div class="in">
+        <div>
+          <h1>Every test, with the stopwatch shown.</h1>
+          <p class="sub">Draftr benchmarks for Windows and Mac: speed, accuracy and memory, with the date, the version and the computer beside each number.</p>
         </div>
+        <div class="shape" data-shape="watch"><noscript><img src="images/letters-watch.webp" alt="" width="400" height="400"></noscript></div>
+      </div>
+    </div>
+    <div class="read">
+      <nav aria-label="Tests on this page">
+        <a href="#speech-models">Speech models</a>
+        <a href="#live">Real voice, real wait</a>
+        <a href="#synthetic">Repeated recordings</a>
+        <a href="#mac">On a Mac</a>
+        <a href="#compared">Next to Wispr Flow and Superwhisper</a>
+        <a href="#open-source">Other open-source apps</a>
+        <a href="#architecture">How it’s built</a>
+      </nav>
+      <div>
+      <section id="benchmarks" aria-label="Benchmarks">
+        <dl class="figures">
+          <div><dt>From letting go of the key to pasted text</dt><dd>363 <small>ms</small></dd><dd class="how">Middle result of 5 live sentences, no graphics card used. Parakeet 0.6B speech model, now a free extra download. Draftr 1.23.1, December 14, 2026.</dd></div>
+          <div><dt>The same, with ums and corrections cleaned up by local AI</dt><dd>502 <small>ms</small></dd><dd class="how">Middle result of 5 messy sentences, heard by the same Parakeet model and cleaned by Qwen3 4B on an RTX 4060. Draftr 1.23.1, December 14, 2026.</dd></div>
+          <div><dt>Words wrong with the speech model included today</dt><dd>3 <small>in 239</small></dd><dd class="how">1.26%, on 6 short computer-voiced clips. Cohere Transcribe 2.0 Nano, Draftr 1.27.3, December 22, 2026.</dd></div>
+        </dl>
+        <p class="sub-note top-note">Windows figures on this page: one Windows 11 PC with an Intel Core i5-14400F, 32 GB of memory and an 8 GB RTX 4060. Your computer will differ.</p>
 
-        <div class="stats-strip" aria-label="Measured v1.23.1 and v1.20.1 figures">
-          <div class="stat-item">
-            <span class="stat-num">363 ms</span>
-            <span class="stat-caption">Live CPU warm median (v1.23.1)</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-num">502 ms</span>
-            <span class="stat-caption">Clean Qwen3-4B GPU median (v1.23.1)</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-num">2.9%</span>
-            <span class="stat-caption">Synthetic word error rate (v1.20.1)</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-num">0 MB</span>
-            <span class="stat-caption">Idle Built-in AI LLM VRAM</span>
-          </div>
-        </div>
-
-        <h2 class="sub-heading first">Windows 11 speech model benchmark: Parakeet 0.6B vs. Cohere Transcribe 2.0 Nano (v1.27.3, December 22, 2026)</h2>
+        <h2 id="speech-models" class="sub-heading first">Windows 11 speech model benchmark: Parakeet 0.6B vs. Cohere Transcribe 2.0 Nano (v1.27.3, December 22, 2026)</h2>
+        <p class="plain">The speech model in today’s Windows download got 3 of 239 words wrong. Parakeet, a free extra, got 9 wrong and shows English words while you talk.</p>
         <p class="sub-note">Measured through Draftr <code>v1.27.3</code>&rsquo;s isolated <code>--speech-worker</code> (<code>transcribe.cpp v0.6.0</code>) across 6 synthetic 16 kHz WAV clips (101.81 s scored audio, 239 scored words; 5 warm runs after 1 cold run per default config, 3 warm runs for Dictionary vocabulary boosting; no LLM cleanup).</p>
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Windows 11 speech model benchmark: Parakeet 0.6B vs. Cohere Transcribe 2.0 Nano">
           <table class="compare-table">
             <thead>
               <tr>
@@ -156,9 +158,10 @@
         </div>
         <p class="method-note"><strong>Choosing a model:</strong> Bundled <strong>Cohere Transcribe 2.0 Nano</strong> (<code>Apache-2.0</code>, 14 languages) works offline immediately. In this short test of 239 words it made nearly 3x fewer errors than Parakeet 0.6B (<strong>1.26%</strong> WER against 3.77%), with 4/4 sentence periods, 2.7x faster CPU ready, and 23.5% less GPU VRAM. In <a href="https://github.com/handy-computer/transcribe.cpp/tree/main/catalog">much larger public tests</a>, the two make about the same number of mistakes. Cohere shows no words while you speak and decodes on key release (62.5 ms GPU / 245.5 ms CPU for a 5.2 s reply). One-click <strong>Parakeet 0.6B</strong> (in <strong>App Preferences, Shortcuts &amp; Engines</strong>) shows English words while you speak (<code>speculative_tail: true</code>) and adds <code>v0.6.0</code> Dictionary phrase boosting. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.27.3-speech-models.md">Full v1.27.3 speech model report</a>.</p>
 
-        <h2 class="sub-heading">Live microphone warm latency and local AI cleanup (v1.23.1, December 14, 2026)</h2>
+        <h2 id="live" class="sub-heading">Live microphone warm latency and local AI cleanup (v1.23.1, December 14, 2026)</h2>
+        <p class="plain">How long the wait is after you let go of the key, with a real voice and a real microphone.</p>
         <p class="sub-note">Measured across 10 unique live spoken sentences (5 Plain CPU, 5 messy sentences with fillers and spoken self-corrections, after 1 warm-up per mode) from physical key release to confirmed paste.</p>
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Live microphone warm latency and local AI cleanup">
           <table class="compare-table">
             <thead>
               <tr>
@@ -225,9 +228,10 @@
           </div>
         </div>
 
-        <h2 class="sub-heading">Synthetic virtual-microphone benchmark (v1.20.1, December 11, 2026)</h2>
+        <h2 id="synthetic" class="sub-heading">Synthetic virtual-microphone benchmark (v1.20.1, December 11, 2026)</h2>
+        <p class="plain">The same recordings played again and again, with a script holding the key, so that every run is alike.</p>
         <p class="sub-note">Why <code>34 ms</code> differs from <code>363 ms</code> above: Draftr transcribes while you speak, and this automated stopwatch held <code>Right Ctrl</code> for <code>350 ms</code> after playback ended before releasing, whereas the live-mic test measures natural human key release.</p>
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Synthetic virtual-microphone benchmark">
           <table class="compare-table">
             <thead>
               <tr>
@@ -260,7 +264,8 @@
           </table>
         </div>
 
-        <h2 class="sub-heading">Apple M2 MacBook Pro (8 GB unified RAM) CPU-only benchmark (December 15, 2026)</h2>
+        <h2 id="mac" class="sub-heading">Apple M2 MacBook Pro (8 GB unified RAM) CPU-only benchmark (December 15, 2026)</h2>
+        <p class="plain">A small MacBook Pro with its graphics chip left out of the test. The normal Mac app uses it.</p>
         <p class="sub-note">Measured across 5 synthetic clips totaling 90.47 s (3 rounds for speech; 1 timed pass after warmup for local AI) with GPU offload disabled (<code>-ng</code> / <code>--n-gpu-layers 0</code>). Normal macOS <code>Draftr.app</code> builds also enable Apple Metal GPU acceleration. 4 Performance-core threads beat 8 threads (4P+4E) by 1.25 to 1.73x on Whisper and 1.86 to 2.34x on <code>llama-server</code>.</p>
 
         <div class="bench3d-board" id="pc-vs-mac-chart" aria-labelledby="bench3d-title">
@@ -415,7 +420,7 @@
           <p class="bench3d-foot">Speech bars show CPU baselines (RTX 4060 Vulkan GPU reaches 107.3x RT on Cohere Nano and 116.5x RT on Parakeet 0.6B); normal <code>Draftr.app</code> on macOS also enables Apple Metal GPU.</p>
         </div>
 
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Apple M2 MacBook Pro">
           <table class="compare-table">
             <thead>
               <tr>
@@ -461,8 +466,9 @@
         </div>
 
         <h2 id="compared" class="sub-heading">Directly tested desktop dictation comparison: Draftr vs. Wispr Flow &amp; Superwhisper (November 30 to December 1, 2026)</h2>
+        <p class="plain">Three apps, one PC, the same five recordings. Draftr was at version 1.4.3 then.</p>
         <p class="sub-note">Same PC and same 5 synthetic clips with a 350 ms post-audio hold. Wispr Flow and Superwhisper have not been retested since December 1, 2026.</p>
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Directly tested desktop dictation comparison: Draftr vs. Wispr Flow &amp; Superwhisper">
           <table class="compare-table">
             <thead>
               <tr>
@@ -506,8 +512,9 @@
           </table>
         </div>
 
-        <h2 class="sub-heading">Open-source offline voice dictation comparison: Draftr vs. Handy, OpenWhispr &amp; PipeVoice (published repo specs, December 2026)</h2>
-        <div class="table-scroll">
+        <h2 id="open-source" class="sub-heading">Open-source offline voice dictation comparison: Draftr vs. Handy, OpenWhispr &amp; PipeVoice (published repo specs, December 2026)</h2>
+        <p class="plain">What each project says about itself. Nobody put a stopwatch on the other three.</p>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Open-source offline voice dictation comparison: Draftr vs. Handy, OpenWhispr &amp; PipeVoice">
           <table class="compare-table">
             <thead>
               <tr>
@@ -579,18 +586,13 @@
           <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv">Trial data CSV</a>
           <a href="benchmark-v1.16.0.md">Archived v1.16.0 report (Markdown)</a>
         </div>
-      </div>
-    </section>
-    <section class="band" id="architecture" aria-labelledby="arch-title">
-      <div class="container">
-        <div class="section-head">
-          <h2 id="arch-title">Isolated workers keep Windows responsive</h2>
-          <p class="lead">Native C/C++ speech and LLM runtimes live in child processes bound to Win32 Job Objects so OpenGL UI rendering never shares memory heaps with inference threads.</p>
-        </div>
+      </section>
+    <section id="architecture" aria-labelledby="arch-title">
+        <h2 id="arch-title">Isolated workers keep Windows responsive</h2>
+          <p class="plain">Native C/C++ speech and LLM runtimes live in child processes bound to Win32 Job Objects so OpenGL UI rendering never shares memory heaps with inference threads.</p>
 
-        <div class="split-even">
           <figure class="frame-media">
-            <svg class="arch-svg" width="800" height="215" viewBox="0 0 800 215" role="img" aria-label="Draftr process architecture diagram: Global Hotkey and Audio Capture flows to Isolated Speech Worker, then Optional AI Cleanup, then Target Paste and Clipboard Recovery; speech and cleanup write to Local Storage in APPDATA, which feeds Pure-Rust UI and CLI or MCP Automation.">
+            <div class="arch-scroll" tabindex="0" role="region" aria-label="Diagram, scrolls sideways"><svg class="arch-svg" width="800" height="215" viewBox="0 0 800 215" role="img" aria-label="Draftr process architecture diagram: Global Hotkey and Audio Capture flows to Isolated Speech Worker, then Optional AI Cleanup, then Target Paste and Clipboard Recovery; speech and cleanup write to Local Storage in APPDATA, which feeds Pure-Rust UI and CLI or MCP Automation.">
               <defs>
                 <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
                   <polygon class="arch-arrow" points="0 0, 10 3.5, 0 7"></polygon>
@@ -627,11 +629,11 @@
               <path class="arch-line" d="M 295 87 L 295 133" marker-end="url(#arrowhead)"></path>
               <path class="arch-line" d="M 465 87 L 380 133" marker-end="url(#arrowhead)"></path>
               <path class="arch-line" d="M 410 164 L 463 164" marker-end="url(#arrowhead)"></path>
-            </svg>
+            </svg></div>
             <figcaption class="frame-caption">Every local AI or speech child exits automatically when Draftr closes via Win32 Job Objects.</figcaption>
           </figure>
 
-          <pre class="code-block"><code>draftr/
+          <pre class="code-block" tabindex="0" role="region" aria-label="Folders in the source code"><code>draftr/
 ├── src/                # Pure-Rust app, Windows hooks, speech/LLM workers, UI, and unit tests
 │   ├── bin/            # draftr_cli.rs (headless CLI) and draftr_sign.rs (Ed25519 release signer)
 │   └── ui/             # Native egui screens, Prompt Lab, Settings, and 8 WCAG AA-verified themes
@@ -640,36 +642,30 @@
 ├── docs/images/readme/ # v1.31.1 screenshots and earlier animated GIFs
 ├── assets/             # App icons and bundled Sora-SemiBold brand font
 └── .github/            # CI workflow, PR template, and structured bug/feature issue forms</code></pre>
-        </div>
-      </div>
     </section>
-  </main>
-  <footer class="site-footer">
-    <div class="container footer-mast">
-      <div class="footer-brand">
-        <a href="./" class="brand-link" aria-label="Draftr home">
-          <img src="images/draftr-icon.png" alt="" width="30" height="30">
-          <span>Draft<span class="brand-accent">r</span></span>
-        </a>
-        <p>Built in 2026 by Cam (@Sczitzo) under the MIT License.</p>
       </div>
-      <nav class="footer-links" aria-label="Footer">
-        <a href="./">Home</a>
+    </div>
+  </main>
+
+  <footer data-tone="dark">
+    <div class="band">
+      <p class="thanks" id="credit-and-voluntary-support">Draftr is made by <a href="about.html">Cam</a> and free under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. If you sell it, please credit Cam (Sczitzo) and link back here; sharing some of what you earn is voluntary. If it saves you time, you can <a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">buy Cam a taco</a>.</p>
+      <nav aria-label="Footer">
         <a href="about.html">About</a>
-        <a href="faq.html">FAQ</a>
-        <a href="guides/transcribe-mp3-offline.html">MP3 Guide</a>
-        <a href="guides/transcribe-meeting-without-bot.html">Meetings Guide</a>
-        <a href="./#credit-and-voluntary-support">Support</a>
+        <a href="faq.html">Questions</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="guides/transcribe-mp3-offline.html">MP3 guide</a>
+        <a href="guides/transcribe-meeting-without-bot.html">Meetings guide</a>
+        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
         <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.31.1">Release v1.31.1</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/PRIVACY.md">Privacy policy</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/CODE_SIGNING.md">Code signing policy</a>
         <a href="llms.txt">llms.txt</a>
-        <a href="sitemap.xml">sitemap.xml</a>
+        <a href="sitemap.xml">Sitemap</a>
       </nav>
     </div>
   </footer>
-
   <script>
     (function () {
       var board = document.getElementById("pc-vs-mac-chart");

@@ -82,55 +82,49 @@
   }
   </script>
 
-  <link rel="stylesheet" href="style.css">
+  <meta name="theme-color" content="#0a1330">
+  <link rel="preload" href="fonts/sora.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/figtree.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="first-light.css">
+  <link rel="stylesheet" href="reading.css">
+  <script src="letters.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to content</a>
+  <a class="skip" href="#main">Skip to content</a>
 
-  <header class="site-header">
-    <div class="container header-inner">
-      <a href="./" class="brand-link" aria-label="Draftr home">
-        <img src="images/draftr-icon.png" alt="" width="30" height="30">
-        <span>Draft<span class="brand-accent">r</span></span>
-      </a>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="./#ai-memory">AI and MCP</a>
-        <a href="./#features">Workflows</a>
-        <a href="benchmarks.html">Benchmarks</a>
-        <a href="./#windows-download-status">Download</a>
-        <a href="about.html">About</a>
-        <a href="faq.html" aria-current="page">FAQ</a>
-        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
-      </nav>
-    </div>
+  <header class="top" data-tone="dark">
+    <a class="brand" href="./"><img src="images/draftr-icon-96.webp" alt="" width="32" height="32">Draftr</a>
+    <nav aria-label="Primary">
+      <a class="wide" href="./#features">What it does</a>
+      <a class="wide" href="benchmarks.html">Measured</a>
+      <a class="wide" href="faq.html" aria-current="page">Questions</a>
+      <a class="wide" href="https://github.com/Sczitzo/Draftr">GitHub</a>
+      <a class="get" href="./#windows-download-status">Download</a>
+    </nav>
   </header>
 
   <main id="main">
-    <section class="hero" aria-labelledby="page-title">
-      <div class="container stack-md">
-        <h1 id="page-title">Frequently asked questions</h1>
-        <p class="lead">Verified answers for Draftr v1.31.1 on 64-bit Windows 10/11 and v1.24.1 for Apple Silicon macOS (14.2+).</p>
-        <p class="hero-note">Updated December 27, 2026 by <a href="about.html">Cam (@Sczitzo)</a>. Covers Windows and macOS specs, speech model benchmarks, SmartScreen &amp; Gatekeeper, offline speech, bot-free meetings, local MCP and CLI tools, and comparisons.</p>
-
-        <div class="faq-controls">
-          <nav class="jump-links" aria-label="FAQ sections">
-            <a href="#getting-started">Getting started</a>
-            <a href="#features">Features</a>
-            <a href="#performance">Performance</a>
-            <a href="#privacy-security">Privacy and SmartScreen</a>
-            <a href="#technical">CLI, MCP, and architecture</a>
-            <a href="#support-license">Support and license</a>
-          </nav>
-          <button type="button" class="toggle-all-btn" id="toggle-all-faq" aria-expanded="false">
-            <span class="label-expand">Expand all</span>
-            <span class="label-collapse">Collapse all</span>
-          </button>
+    <div class="sky before-dawn" data-tone="dark">
+      <div class="in">
+        <div>
+          <h1>Good questions, straight answers.</h1>
+          <p class="sub">Everything people ask about Draftr v1.31.1 for Windows and v1.24.1 for Mac, from what it needs to where your words are kept.</p>
+          <p class="fine-print">26 answers, updated December 27, 2026 by <a href="about.html">Cam</a>.</p>
         </div>
+        <div class="shape" data-shape="question"><noscript><img src="images/letters-question.webp" alt="" width="400" height="400"></noscript></div>
       </div>
-    </section>
-
-    <div class="section-space" id="faq-accordion-root">
-      <div class="container">
+    </div>
+    <div class="read" id="faq-accordion-root">
+      <nav aria-label="Question topics">
+        <a href="#getting-started">Getting started</a>
+        <a href="#features">What it can do</a>
+        <a href="#performance">Speed and comparisons</a>
+        <a href="#privacy-security">Privacy and warnings</a>
+        <a href="#technical">For developers</a>
+        <a href="#support-license">Help and license</a>
+        <button type="button" id="toggle-all-faq" aria-expanded="false"><span class="label-expand">Open all answers</span><span class="label-collapse">Close all answers</span></button>
+      </nav>
+      <div>
         <section class="faq-category" id="getting-started" aria-labelledby="cat-getting-started">
           <h2 id="cat-getting-started">Getting started and hardware</h2>
 
@@ -144,7 +138,7 @@
             <div class="faq-answer">
               <p><strong>Draftr is a free, MIT-licensed desktop app for 64-bit Windows 10/11 (v1.31.1) and Apple Silicon macOS 14.2+ (v1.24.1) for offline voice typing, local audio file transcription, bot-free meeting notes, and local MCP/CLI agent access.</strong></p>
               <p>Its pure-Rust native interface runs offline with bundled speech in 14 languages (<code>Cohere Transcribe 2.0 Nano</code> on <code>transcribe.cpp v0.6.0</code> with automatic Vulkan GPU and CPU fallback) on Windows and Metal-accelerated Whisper or Apple <code>SpeechAnalyzer</code> (macOS 26+) on Apple Silicon Mac — with no account, subscription, dedicated GPU, Python, or Node.js. Optional local AI cleanup, Prompt Lab, Rewrite text, Command Mode, and Ask Screen (Windows) are available when you add a local model or your own cloud API key.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#what-is-draftr" aria-label="Link to What is Draftr">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#what-is-draftr" aria-label="Link to What is Draftr">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -163,7 +157,7 @@
                 <li><strong>macOS Apple Silicon (14.2+):</strong> <code>Draftr-v1.24.1-macos-arm64.dmg</code> is <strong>14.7 MB</strong> plus your chosen Whisper model in <strong>App Preferences, Shortcuts &amp; Engines</strong> (for example, <code>Whisper Small.en</code> ~190 MB or <code>Large v3 Turbo</code> ~574 MB; or Apple <code>SpeechAnalyzer</code> on macOS 26+). Runs on 8 GB+ Apple Silicon Macs with P-core thread caps and a single-instance lock protecting unified memory.</li>
                 <li><strong>Building from source:</strong> Rust MSVC toolchain + Windows 10/11 SDK on Windows; Rust <code>aarch64-apple-darwin</code> + Xcode Command Line Tools + CMake on macOS.</li>
               </ul>
-                          <p class="faq-permalink"><a class="anchor-link" href="#system-requirements" aria-label="Link to CPU, RAM, and disk requirements">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#system-requirements" aria-label="Link to CPU, RAM, and disk requirements">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -182,7 +176,7 @@
                 <li><strong>Heavy (8 GB+ GPUs):</strong> <strong>Qwen 2.5 7B Instruct (Q4_K_M)</strong>: <code>4.7 GB</code> download, <code>~5.4 GB</code> VRAM.</li>
                 <li><strong>Automatic fallback and zero idle VRAM:</strong> Built-in <code>llama-server.exe</code> loads on demand (<code>0 MB</code> startup VRAM), unloads back to <code>0 MB</code> after 3 minutes idle or when a fullscreen 3D game launches, retries automatically on CPU (<code>--n-gpu-layers 0</code>) if Vulkan fails, and enforces a <strong>15-second live dictation timeout</strong> falling back to instant deterministic filler and self-correction cleanup so dictation never hangs.</li>
               </ul>
-                          <p class="faq-permalink"><a class="anchor-link" href="#gpu-requirements" aria-label="Link to GPU requirements and CPU fallback">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#gpu-requirements" aria-label="Link to GPU requirements and CPU fallback">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -199,7 +193,7 @@
                 <li><strong>Windows:</strong> Download <code>Draftr-v1.31.1-windows-x64.zip</code> from the <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.31.1">GitHub Releases page</a>, verify its <code>SHA-256</code> hash, extract all 26 files, and open <code>Draftr.exe</code>. If you pick the small ZIP instead, extract all 24 files, and Draftr offers to download a speech model when you first open it. Future normal in-app updates download only the updated executables (<code>~39.7 MB</code>), verify <code>SHA-256</code> and <code>Ed25519</code> signatures, and keep the speech model you already have.</li>
                 <li><strong>macOS (Apple Silicon, 14.2+):</strong> Download <a href="https://github.com/Sczitzo/Draftr/releases/download/v1.24.1/Draftr-v1.24.1-macos-arm64.dmg"><code>Draftr-v1.24.1-macos-arm64.dmg</code></a> (<code>14.7 MB</code>), verify its <code>SHA-256</code> hash, and drag <code>Draftr.app</code> to <strong>Applications</strong>. Clear browser quarantine once (<code>xattr -cr /Applications/Draftr.app</code>) or approve it in <strong>System Settings, Privacy &amp; Security, Open Anyway</strong>, grant <strong>Microphone</strong> and <strong>Accessibility</strong>, and download a Whisper model in <strong>App Preferences, Shortcuts &amp; Engines</strong>. On macOS, update checks are read-only and open GitHub Releases to download the latest <code>.dmg</code>.</li>
               </ol>
-                          <p class="faq-permalink"><a class="anchor-link" href="#install-and-updates" aria-label="Link to installation and updates">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#install-and-updates" aria-label="Link to installation and updates">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -217,7 +211,7 @@
                 <li><strong>System tray, macOS Menu Bar, and startup:</strong> On Windows, closing the window hides Draftr to the system tray (right-click and choose <strong>Quit</strong> to exit; drop a shortcut into <code>shell:startup</code> for login launch). On macOS, closing the window keeps Draftr in the Menu Bar / Smart Dock mode (<code>Cmd+Q</code> quits completely).</li>
                 <li><strong>Default shortcuts:</strong> Windows uses <code>Right Ctrl</code> (non-blocking observer; rebind in <strong>App Preferences, Shortcuts &amp; Engines</strong> if VirtualBox/VMware uses it) and macOS uses <code>Right Option (⌥)</code> (rebindable to <code>Right Command</code>, <code>Right Shift</code>, <code>Fn</code>, <code>Left Control</code>, or mouse buttons).</li>
               </ul>
-                          <p class="faq-permalink"><a class="anchor-link" href="#portable-tray-shortcuts" aria-label="Link to portable lifecycle, tray, startup, and Right Ctrl">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#portable-tray-shortcuts" aria-label="Link to portable lifecycle, tray, startup, and Right Ctrl">Permalink to this answer</a></p>
             </div>
           </details>
         </section>
@@ -235,7 +229,7 @@
             <div class="faq-answer">
               <p><strong>On Windows, 14 languages work offline out of the box with bundled <code>Cohere Transcribe 2.0 Nano</code> (12 of them are in Draftr’s language menu; it starts on English, so choose yours there), and up to 99+ are supported via 1-click downloads in App Preferences, Shortcuts &amp; Engines.</strong></p>
               <p>The list of speech models opens with a recommendation for the language you speak. You can also download <strong>Parakeet Unified 0.6B</strong> (<code>698 MiB</code>, English, shows words while you speak), <strong>Parakeet Ultra 0.6B</strong> (<code>706 MiB</code>, 25 European languages), <strong>Qwen3-ASR 1.7B</strong> (<code>1,447 MiB</code>, 30+ languages, auto-unloads when idle), or multilingual Whisper models (such as <code>Whisper Large v3 Turbo Q5_0</code>, <code>548 MiB</code>, 99+ languages on CPU) before going offline.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#languages" aria-label="Link to supported languages">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#languages" aria-label="Link to supported languages">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -253,7 +247,7 @@
                 <li><strong>Optional Built-in Local AI:</strong> Downloads MIT <code>llama-server.exe</code> plus your choice of Apache-2.0 GGUF model (fast default <strong>Qwen 2.5 1.5B</strong>, balanced <strong>Qwen 3 4B</strong>, or heavy <strong>Qwen 2.5 7B</strong>) to remove fillers, fix punctuation across pauses, resolve natural spoken self-corrections (for example, <em>“text Jose at 3 PM, uh, actually, that’s Sarah at 4 PM”</em>), and apply per-app writing tones.</li>
                 <li><strong>Ollama or Cloud BYOK:</strong> You can also point Draftr at local Ollama or opt-in cloud providers using your own environment-variable API keys.</li>
               </ul>
-                          <p class="faq-permalink"><a class="anchor-link" href="#ai-cleanup" aria-label="Link to AI cleanup and model downloads">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#ai-cleanup" aria-label="Link to AI cleanup and model downloads">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -267,7 +261,7 @@
             <div class="faq-answer">
               <p><strong>Yes. Draftr transcribes WAV, MP3, M4A, FLAC, AAC, and MP4 audio tracks locally on both Windows (Media Foundation, plus WMA) and macOS (native <code>AVAssetReader</code>, plus MOV).</strong></p>
               <p>On <strong>Home</strong>, select <strong>Audio file</strong> and drop or browse for a recording. If an import stops early, Draftr clearly marks the partial text <strong>Incomplete</strong> across Scratchpad, Meetings, History, and copies so it is never mistaken for a finished transcript. See the <a href="guides/transcribe-mp3-offline.html">offline MP3 transcription guide</a>.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#audio-file-transcription" aria-label="Link to audio file transcription">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#audio-file-transcription" aria-label="Link to audio file transcription">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -284,7 +278,7 @@
                 <li><strong>Controls and placement:</strong> Drag the six-dot handle to park the Lantern wherever you like (it stays stationary by default; enable optional <strong>Classic dodge</strong> cursor avoidance from its gear menu), click <strong>Finish</strong> or <strong>Discard</strong>, or press <code>Esc</code> to cancel.</li>
                 <li><strong>UIPI, Administrator apps, and Recovery:</strong> Windows blocks automated pasting into Administrator apps unless Draftr runs with matching privileges. If a paste cannot be confirmed, your text is never lost: Draftr stages it in <strong>Home, Kept, Review all</strong> and surfaces a clickable Lantern recovery card.</li>
               </ul>
-                          <p class="faq-permalink"><a class="anchor-link" href="#lantern-and-recovery" aria-label="Link to Lantern and Recovery">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#lantern-and-recovery" aria-label="Link to Lantern and Recovery">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -298,7 +292,7 @@
             <div class="faq-answer">
               <p><strong>Open Meetings and click Start meeting to record your microphone and computer audio locally without inviting any bot into the call.</strong></p>
               <p>Take notes in the <strong>Live Notepad</strong> while the transcript streams in, then review <strong>My Notes</strong> and <strong>Transcript</strong> afterward with folders, templates, Meeting Skills, grouped speaker selection with undoable renames, and unified <strong>Tasks</strong> tracking. Once saved, you can query your meeting notes and transcripts directly from your AI agent via MCP or CLI. System audio capture uses Windows WASAPI loopback on Windows and native CoreAudio Process Tap on macOS 14.2+ (allow macOS’s one-time System Audio Recording prompt). Because system audio mixes remote participants onto one track, verify speaker labels before sharing notes and always inform participants when recording. See the <a href="guides/transcribe-meeting-without-bot.html">bot-free meeting guide</a>.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#meeting-notes" aria-label="Link to bot-free meeting notes">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#meeting-notes" aria-label="Link to bot-free meeting notes">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -312,7 +306,7 @@
             <div class="faq-answer">
               <p><strong>Prompt Lab (Writing, Prompt Lab) is a local workspace to dictate, score, annotate, and refine AI prompts grounded in your own project folder.</strong></p>
               <p>Use <strong>Add project folder</strong> to attach a local codebase (respecting nested <code>.gitignore</code> rules and scrubbing secrets automatically), inspect the 10-point rubric score and inline annotations, and run <strong>Engineer</strong>, <strong>Refine</strong>, or <strong>Check</strong> with your local model or configured cloud provider.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#prompt-lab" aria-label="Link to Prompt Lab">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#prompt-lab" aria-label="Link to Prompt Lab">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -329,7 +323,7 @@
                 <li><strong>Rewrite text (Writing, Rewrite text):</strong> Highlight any passage, right-click (or click <strong>Edit selection</strong>), and run recipes inline with separate per-draft undo.</li>
                 <li><strong>Command Mode (system-wide):</strong> Assign a Command Mode hotkey in <strong>App Preferences, Shortcuts &amp; Engines</strong>, highlight text anywhere in Windows or macOS, hold the shortcut, and speak an instruction such as <em>“make this shorter”</em>.</li>
               </ul>
-                          <p class="faq-permalink"><a class="anchor-link" href="#rewrite-vs-command-mode" aria-label="Link to Rewrite text vs Command Mode">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#rewrite-vs-command-mode" aria-label="Link to Rewrite text vs Command Mode">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -343,7 +337,7 @@
             <div class="faq-answer">
               <p><strong>Ask Screen (currently Windows-only; macOS capture coming next) captures the active window (or monitor) once on demand in RAM so you can ask a spoken or typed question about what is on your screen, with zero background screen recording.</strong></p>
               <p>Use local Ollama vision models to keep captures completely offline on your PC, or optionally connect Gemini Live, Claude, or OpenAI with your own environment-variable API keys. Replies appear in a non-focus-stealing card and can be spoken aloud via free built-in Windows voice (SAPI), Gemini Live audio, or optional ElevenLabs.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#ask-screen" aria-label="Link to Ask Screen">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#ask-screen" aria-label="Link to Ask Screen">Permalink to this answer</a></p>
             </div>
           </details>
         </section>
@@ -361,7 +355,7 @@
             <div class="faq-answer">
               <p><strong>In paired Windows 11 benchmarks on Draftr v1.27.3 (December 22, 2026), Cohere Transcribe 2.0 Nano (<code>Q8_0</code>, 503 MiB, Apache-2.0, 14 languages) achieved <span class="benchmark-value">1.26% WER</span> (3/239 edits) with 4/4 sentence periods, <span class="benchmark-value">21.05x real time</span> on 8-thread CPU (97.7 ms ready), and <span class="benchmark-value">549 MiB</span> GPU VRAM (62.5 ms on a 5.2 s reply), while Parakeet Unified 0.6B offers live mid-sentence streaming and <code>v0.6.0</code> Dictionary phrase boosting (3.77% base / 2.09% boosted WER).</strong></p>
               <p>Cohere comes with Windows downloads from v1.30.0. Parakeet came with them up to v1.29.1 and is now a free one-click download. This was our own short test of 239 words. In <a href="https://github.com/handy-computer/transcribe.cpp/tree/main/catalog">much larger public tests</a>, the two make about the same number of mistakes. Updating inside Draftr keeps the model you have.</p>
-              <div class="table-scroll">
+              <div class="table-scroll" tabindex="0" role="region" aria-label="Table: How does Cohere Transcribe 2.0 Nano compare to Parakeet 0.6B in Draftr?">
                 <table class="compare-table">
                   <thead>
                     <tr>
@@ -449,7 +443,7 @@
                 <li><strong>Synthetic virtual-microphone benchmark (v1.20.1, Dec 11, 2026):</strong> Measured <span class="benchmark-value">34 ms median</span> (<code>15 to 356 ms</code>), <span class="benchmark-value">2.9% WER</span> (21 edits in 717 words, all in the technical prompt), <strong>15/15</strong> text delivery and clipboard restoration, and <span class="benchmark-value">16.2x real time</span> offline batch throughput (101.81 s of audio in 6.30 s). <em>Why 34 ms differs from 363 ms:</em> Draftr transcribes while you speak, and the automated stopwatch held <code>Right Ctrl</code> for <code>350 ms</code> after playback ended before releasing, whereas the live-mic test measures natural human key release right after speaking. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/v1.20.1.md">Full v1.20.1 report</a>.</li>
                 <li><strong>Apple M2 MacBook Pro (8 GB unified RAM) CPU-only benchmark (Dec 15, 2026):</strong> Across 5 synthetic clips totaling 90.47 s with GPU offload disabled (normal macOS builds also enable Apple Metal GPU), 4 Performance-core threads ran <code>Whisper Small.en (Q5_1)</code> at <span class="benchmark-value">12.88x real time</span> (7.02 s, <span class="benchmark-value">2.51% WER</span>, 416.5 MiB RSS), <code>Apple SpeechAnalyzer</code> at <span class="benchmark-value">50.29x real time</span> (1.80 s), and CPU-only <code>Qwen 2.5 1.5B</code> / <code>Qwen 3.5 2B</code> at <span class="benchmark-value">37.7</span> / <span class="benchmark-value">31.5 tok/s</span>. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/r03-macos-m2.md">Full Apple M2 report</a>.</li>
               </ul>
-                          <p class="faq-permalink"><a class="anchor-link" href="#cold-vs-warm-latency" aria-label="Link to cold start vs warm latency">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#cold-vs-warm-latency" aria-label="Link to cold start vs warm latency">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -462,7 +456,7 @@
             </summary>
             <div class="faq-answer">
               <p><strong>In our November 30 to December 1, 2026 synthetic 15-trial desktop comparison on Windows 11, Draftr delivered lower delay and memory usage than Wispr Flow and Superwhisper while restoring the clipboard 15/15 times.</strong></p>
-              <div class="table-scroll">
+              <div class="table-scroll" tabindex="0" role="region" aria-label="Table: How did Draftr perform against Wispr Flow and Superwhisper in direct timing tests?">
                 <table class="compare-table">
                   <thead>
                     <tr>
@@ -506,7 +500,7 @@
                 </table>
               </div>
               <p class="method-note">Source: Directly tested on Windows 11 (Intel Core i5-14400F, 32 GB RAM) using five synthetic clips across three rounds with a 350 ms post-audio key hold (same method as v1.20.1, where Draftr measured 34 ms median). Wispr Flow and Superwhisper have not been retested since December 1, 2026. <a href="https://github.com/Sczitzo/Draftr/blob/main/tools/benchmark/desktop-trials.csv">Raw trial CSV</a>.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#compare-timed" aria-label="Link to direct timing comparison">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#compare-timed" aria-label="Link to direct timing comparison">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -519,7 +513,7 @@
             </summary>
             <div class="faq-answer">
               <p><strong>All four are MIT-licensed local-first voice tools; Draftr focuses on a 100% pure-Rust native Windows experience with bundled offline speech in 14 languages, built-in llama.cpp AI cleanup, Prompt Lab, bot-free meeting notes, and bundled CLI/MCP tools.</strong></p>
-              <div class="table-scroll">
+              <div class="table-scroll" tabindex="0" role="region" aria-label="Table: How does Draftr compare to open-source tools like Handy, OpenWhispr, and PipeVoice?">
                 <table class="compare-table">
                   <thead>
                     <tr>
@@ -584,7 +578,7 @@
                 </table>
               </div>
               <p class="method-note">Source: Published public GitHub repository documentation as of December 2026. Handy, OpenWhispr, and PipeVoice have not been run through Draftr’s local 15-trial stopwatch benchmark; speed and accuracy depend on the model and hardware selected.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#compare-open-source" aria-label="Link to open-source peer comparison">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#compare-open-source" aria-label="Link to open-source peer comparison">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -598,7 +592,7 @@
             <div class="faq-answer">
               <p><strong>Yes. Dictation with the bundled speech model, local audio file transcription, Scratchpad, Tasks, and bot-free meeting recording all run 100% offline.</strong></p>
               <p>Internet access is only needed if you choose to download optional speech models (Parakeet 0.6B, Parakeet Ultra 0.6B, Qwen3-ASR 1.7B, or multilingual Whisper), download a Built-in Local AI model once, use opt-in cloud API providers, submit a voluntary note via <strong>Help &amp; Tour, Leave a comment</strong>, or check GitHub Releases for app updates (which can be disabled in <strong>App Preferences, System &amp; Connections</strong>). After an update, Draftr may also download a matching speech engine from GitHub by itself.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#offline-support" aria-label="Link to offline usage">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#offline-support" aria-label="Link to offline usage">Permalink to this answer</a></p>
             </div>
           </details>
         </section>
@@ -620,7 +614,7 @@
                 <li><strong>Windows:</strong> After the checksum matches, click <strong>More info</strong> and <strong>Run anyway</strong> in SmartScreen. Subsequent normal in-app updates (<code>~39.7 MB</code>) verify <code>SHA-256</code> hashes and an <code>Ed25519</code> signature on <code>update-manifest.json</code> before swapping binaries.</li>
                 <li><strong>macOS (Apple Silicon):</strong> After dragging <code>Draftr.app</code> to Applications and verifying the SHA-256 checksum, run <code>xattr -cr /Applications/Draftr.app</code> in Terminal or click <strong>Open Anyway</strong> under <strong>System Settings, Privacy &amp; Security</strong>.</li>
               </ol>
-                          <p class="faq-permalink"><a class="anchor-link" href="#windows-smartscreen" aria-label="Link to Windows SmartScreen on first launch">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#windows-smartscreen" aria-label="Link to Windows SmartScreen on first launch">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -638,7 +632,7 @@
                 <li><strong>Opt-in cloud keys only:</strong> Cloud requests happen only if you explicitly enable a cloud provider and set environment-variable API keys (<code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>ELEVENLABS_API_KEY</code>). Keys are never saved in plaintext settings or logs.</li>
                 <li><strong>Update checks and voluntary comments:</strong> Automatic update checks contact GitHub Releases and can be disabled in <strong>App Preferences, System &amp; Connections</strong>. Voluntary notes submitted via <strong>Help &amp; Tour, Leave a comment</strong> send only when you click send.</li>
               </ul>
-                          <p class="faq-permalink"><a class="anchor-link" href="#data-storage-privacy" aria-label="Link to data storage and zero telemetry">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#data-storage-privacy" aria-label="Link to data storage and zero telemetry">Permalink to this answer</a></p>
             </div>
           </details>
         </section>
@@ -661,7 +655,7 @@
                 <li><strong>Isolated LLM supervisor (<code>llama-server.exe</code>):</strong> Bound to <code>127.0.0.1</code> on an ephemeral port with a per-launch random Bearer API key, Win32 Job Object cleanup on exit, and idle/fullscreen-game VRAM unloading.</li>
               </ul>
               <p>See <a href="https://github.com/Sczitzo/Draftr/blob/main/MECHANICS.md">MECHANICS.md</a> and the <a href="./#architecture">Architecture diagram</a> for details.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#architecture" aria-label="Link to technical architecture">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#architecture" aria-label="Link to technical architecture">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -686,7 +680,7 @@
 .\draftr-cli.exe --json tasks list --status open
 .\draftr-cli.exe mcp-config claude</code></pre>
               <p>See the <a href="https://github.com/Sczitzo/Draftr/blob/main/examples/README.md">CLI and MCP examples</a>.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#cli-and-mcp" aria-label="Link to CLI and MCP capabilities">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#cli-and-mcp" aria-label="Link to CLI and MCP capabilities">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -699,7 +693,7 @@
             </summary>
             <div class="faq-answer">
               <p><strong>All AI models are optional; Draftr supports 3 one-click Built-in Apache-2.0 GGUF models, local Ollama models, and opt-in cloud APIs via environment variables.</strong></p>
-              <div class="table-scroll">
+              <div class="table-scroll" tabindex="0" role="region" aria-label="Table: Which AI models are supported for cleanup, rewrites, and Prompt Lab?">
                 <table class="compare-table">
                   <thead>
                     <tr>
@@ -727,7 +721,7 @@
                   </tbody>
                 </table>
               </div>
-                          <p class="faq-permalink"><a class="anchor-link" href="#supported-ai-models" aria-label="Link to supported AI models">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#supported-ai-models" aria-label="Link to supported AI models">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -745,7 +739,7 @@ cd draftr
 cargo test --locked
 cargo build --release --locked   # Windows (or `bash scripts/build-mac.sh` on macOS)</code></pre>
               <p>Compiled binaries land in <code>target\release\</code>. See <a href="https://github.com/Sczitzo/Draftr/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a> for packaging, UI smoke tests, and permissive-license rules.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#build-from-source" aria-label="Link to building from source">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#build-from-source" aria-label="Link to building from source">Permalink to this answer</a></p>
             </div>
           </details>
         </section>
@@ -766,7 +760,7 @@ cargo build --release --locked   # Windows (or `bash scripts/build-mac.sh` on ma
                 <li><strong>Bug reports and feature requests:</strong> <a href="https://github.com/Sczitzo/Draftr/issues/new/choose">Choose a GitHub issue template</a> (you can copy sanitized local diagnostics from Draftr’s Help or Settings screen without leaking keys or drafts).</li>
                 <li><strong>Starter contributor tasks:</strong> Browse <a href="https://github.com/Sczitzo/Draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">good first issue</a> and <a href="https://github.com/Sczitzo/Draftr/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22">help wanted</a>, and read <a href="https://github.com/Sczitzo/Draftr/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>.</li>
               </ul>
-                          <p class="faq-permalink"><a class="anchor-link" href="#get-help" aria-label="Link to reporting bugs and contributing">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#get-help" aria-label="Link to reporting bugs and contributing">Permalink to this answer</a></p>
             </div>
           </details>
 
@@ -781,40 +775,34 @@ cargo build --release --locked   # Windows (or `bash scripts/build-mac.sh` on ma
               <p><strong>Draftr is free and open-source under the MIT License, with optional voluntary PayPal support (“Buy Me a Taco”).</strong></p>
               <p>You are welcome to use, modify, and distribute Draftr under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. If you sell Draftr as-is or under your own name, please credit Cam (Sczitzo) and link back to <a href="https://github.com/Sczitzo/Draftr">github.com/Sczitzo/Draftr</a>; sharing a portion of commercial resale proceeds is voluntary and appreciated.</p>
               <p>To support development directly, use the voluntary <a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">Buy Me a Taco (PayPal donation)</a> link. Draftr remains free and open-source regardless of donations.</p>
-                          <p class="faq-permalink"><a class="anchor-link" href="#license-and-donations" aria-label="Link to license and voluntary support">Permalink to this answer</a></p>
+              <p class="faq-permalink"><a class="anchor-link" href="#license-and-donations" aria-label="Link to license and voluntary support">Permalink to this answer</a></p>
             </div>
           </details>
         </section>
+
       </div>
     </div>
   </main>
 
-  <footer class="site-footer">
-    <div class="container footer-mast">
-      <div class="footer-brand">
-        <a href="./" class="brand-link" aria-label="Draftr home">
-          <img src="images/draftr-icon.png" alt="" width="30" height="30">
-          <span>Draft<span class="brand-accent">r</span></span>
-        </a>
-        <p>Built in 2026 by <a href="about.html">Cam (@Sczitzo)</a> under the MIT License.</p>
-      </div>
-      <nav class="footer-links" aria-label="Footer">
-        <a href="./">Home</a>
+  <footer data-tone="dark">
+    <div class="band">
+      <p class="thanks" id="credit-and-voluntary-support">Draftr is made by <a href="about.html">Cam</a> and free under the <a href="https://github.com/Sczitzo/Draftr/blob/main/LICENSE">MIT License</a>. If you sell it, please credit Cam (Sczitzo) and link back here; sharing some of what you earn is voluntary. If it saves you time, you can <a href="https://www.paypal.com/donate/?hosted_button_id=7UZT2UBJ6E9XG">buy Cam a taco</a>.</p>
+      <nav aria-label="Footer">
         <a href="about.html">About</a>
-        <a href="faq.html">FAQ</a>
-        <a href="guides/transcribe-mp3-offline.html">MP3 Guide</a>
-        <a href="guides/transcribe-meeting-without-bot.html">Meetings Guide</a>
-        <a href="./#credit-and-voluntary-support">Support</a>
+        <a href="faq.html">Questions</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="guides/transcribe-mp3-offline.html">MP3 guide</a>
+        <a href="guides/transcribe-meeting-without-bot.html">Meetings guide</a>
+        <a href="https://github.com/Sczitzo/Draftr">GitHub</a>
         <a href="https://github.com/Sczitzo/Draftr/releases/tag/v1.31.1">Release v1.31.1</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/SECURITY.md">Security</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/PRIVACY.md">Privacy policy</a>
         <a href="https://github.com/Sczitzo/Draftr/blob/main/CODE_SIGNING.md">Code signing policy</a>
         <a href="llms.txt">llms.txt</a>
-        <a href="sitemap.xml">sitemap.xml</a>
+        <a href="sitemap.xml">Sitemap</a>
       </nav>
     </div>
   </footer>
-
   <script>
     (function () {
       const root = document.getElementById("faq-accordion-root");
