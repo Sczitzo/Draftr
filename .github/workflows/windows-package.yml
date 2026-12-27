@@ -30,6 +30,7 @@ on:
 permissions:
   contents: read
 
+# Outside actions are named by their exact commit, because what this builds reaches everyone who updates.
 jobs:
   package:
     runs-on: windows-latest
@@ -41,7 +42,7 @@ jobs:
       MODEL_SHA256: 2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -54,7 +55,9 @@ jobs:
 
       # No build cache here: a release is compiled from the source alone.
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Download the speech runtime and model
         shell: pwsh
@@ -73,7 +76,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the speech runtime' }
           Get-Checked $env:MODEL_URL 'dist\Draftr\models\cohere-transcribe-2.0-nano-Q8_0.gguf' $env:MODEL_SHA256
 
-      # Runs without the update signing key, so package.bat skips update-manifest.json.
+      # The update signing key is never here. The owner's PC signs update-manifest.json afterwards.
       # Windows signing isn't set up. When it is, sign the two live dictation helpers first, then
       # build Draftr.exe around them, then sign it and draftr-cli.exe, then sign the manifest.
       - name: Build and package
@@ -99,7 +102,7 @@ jobs:
           $lines | Add-Content $env:GITHUB_STEP_SUMMARY
 
       - name: Save the package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Draftr-windows-x64-unsigned
           path: dist/Draftr
@@ -108,7 +111,7 @@ jobs:
 
       - name: Save the release files
         if: github.event_name == 'push' && github.ref_type == 'tag'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Draftr-release-files
           path: |
@@ -129,7 +132,7 @@ jobs:
       contents: write
     steps:
       - name: Get the release files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: Draftr-release-files
           path: files

@@ -15,15 +15,17 @@ Follow this 7-step workflow for every owner-approved Draftr release so GitHub, t
 - Update `Cargo.toml`, `Cargo.lock`, `src/release_notes.rs` (prepend `RELEASES[0]` with custom visuals), `src/tour.rs`, `src/app.rs`, and the version's section in `CHANGELOG.md`. GitHub copies that section onto the draft release, and the package build stops without it.
 
 ## 3. Let GitHub Build, Then Sign
-The files people download are always the ones GitHub built. `package.bat` on the PC is only for trying things out. Never put its files, its ZIP or its `dist\update-manifest.json` on a release.
+The files people download are always the ones GitHub built. `package.bat` on the PC is only for trying things out. Never put its files on a release, and never sign them with the release key.
 - Open the version bump as a pull request. Changing `Cargo.toml` makes the **Windows package** workflow build and check the whole package. Try that run's `Draftr-windows-x64-unsigned` download before merging, including live-mic checks when speech or capture changed.
 - After merging, get the owner's explicit yes, then tag that commit on `main` as `vX.Y.Z` and push only the tag. GitHub builds it again and makes a **draft** release with the ZIP, `Draftr.exe`, `draftr-cli.exe` and the changelog. Only the owner can see a draft.
 - On the PC, check out the tag and run `py tools/release_files.py sign vX.Y.Z`. It refuses files that GitHub's build didn't add, signs `update-manifest.json` with the key that stays on the PC, and adds only that file to the draft. The checked files are in `dist\release-vX.Y.Z`.
 - Run `$p = Start-Process -Wait -PassThru -FilePath .\dist\release-vX.Y.Z\Draftr\Draftr.exe -ArgumentList "--ui-check", "$env:TEMP\draftr-ui-check"`, assert `$p.ExitCode -eq 0`, and remove the temp folder.
+- When speech or capture changed, repeat the live-mic check with `dist\release-vX.Y.Z\Draftr\Draftr.exe`, because that is the build people get.
+- If `sign` stopped after it added the manifest, run `py tools/release_files.py check vX.Y.Z` instead of signing again.
 - If a fault turns up now, delete the draft and fix it in the next patch version. Never move a tag, and never swap a file on the draft.
 
 ## 4. Refresh Screenshots & Sync GitHub Docs
-Work on a new branch from `main`, not on the checked-out tag.
+Work on a new branch from `main`, not on the checked-out tag. The tag itself keeps the previous version's sizes and checksum in its README. That's expected.
 - Capture native `Classic blueprint` screenshots (isolating `.profile` sidecars in temp):
   ```powershell
   py tools/sync_release_surfaces.py capture-screens --exe dist\release-vX.Y.Z\Draftr\Draftr.exe --readme-dir docs\images\readme
@@ -33,7 +35,7 @@ Work on a new branch from `main`, not on the checked-out tag.
 
 ## 5. Publish & Verify GitHub Release + About
 - Finish the draft's title and text with `gh release edit vX.Y.Z --title ... --notes-file ...`. Keep the checksum table and the line that names GitHub's run.
-- Confirm explicit owner approval before publishing. Verify `git config user.email` and `git log --format="%ae|%ce" origin/main..HEAD` all use `46541128+Sczitzo@users.noreply.github.com`. The README changes from step 4 come after the tag, because they need the size and checksum of GitHub's ZIP. Merge them, then publish right away with `gh release edit vX.Y.Z --draft=false --latest`.
+- Confirm explicit owner approval before publishing. Verify `git config user.email` and `git log --format="%ae|%ce" origin/main..HEAD` all use `46541128+Sczitzo@users.noreply.github.com`. The README changes from step 4 come after the tag, because they need the size and checksum of GitHub's ZIP. Merge them, run `py tools/release_files.py check vX.Y.Z`, and only if it passes publish right away with `gh release edit vX.Y.Z --draft=false --latest --verify-tag`.
 - Verify the public ZIP **once** via `python -I -B "G:\Apps\Listen\.ai-context\downloads\fetch_zip.py" vX.Y.Z --by <tool> --output "<fresh.zip>"` (never bypass with a direct ZIP download or record a duplicate receipt), verify the public `update-manifest.json` Ed25519 signature, and update GitHub About (`gh repo edit --description`).
 
 ## 6. Sync & Verify `gh-pages` Website
