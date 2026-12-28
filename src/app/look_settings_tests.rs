@@ -818,3 +818,44 @@ fn the_speech_model_list_opens_with_a_recommendation() {
     drop(app);
     close_policy_tests::remove_test_profile(&path);
 }
+
+/// A writing score that would mislead says why, and equal best scores are a tie.
+#[test]
+fn writing_scores_are_honest_on_the_new_page() {
+    use crate::models::BenchmarkRecord;
+    let (path, mut app) = settings("look-settings-scores");
+    app.settings.dictation_only = false;
+    app.settings.local_ai_backend = LocalAiBackend::Ollama;
+    let rec = |passed, failed, style: &str| BenchmarkRecord {
+        passed,
+        cases: 12,
+        failed_cases: failed,
+        style: style.into(),
+        task: "writing".into(),
+        recorded: "2026-12-02".into(),
+        ..Default::default()
+    };
+    let all = [("errored:1b", rec(4, 8, "clean")), ("other:1b", rec(11, 0, "tighten")), ("tied:1b", rec(10, 0, "clean")), ("tied:2b", rec(10, 0, "clean"))];
+    app.models = all.iter().map(|(n, _)| (*n).to_owned()).collect();
+    for look in LOOKS {
+        for window in [WIDE, SMALL] {
+            let at = format!("{look:?} {window:?}");
+            let stage = open(&mut app, look, window);
+            let disk = app.cached_disk_models.as_mut().unwrap();
+            disk.saved_benchmarks.results = all.iter().map(|(n, r)| ((*n).to_owned(), r.clone())).collect();
+            app.cached_model_status = None;
+            let seen = show(&stage, &mut app, "tests");
+            assert!(seen.contains("Incomplete: 4 of 4 answered samples passed"), "{at}: {seen}");
+            assert!(seen.contains("Not comparable: tested with a different cleanup style"), "{at}: {seen}");
+            assert!(!seen.contains("4 of 12 right"), "{at}: {seen}");
+            show(&stage, &mut app, "tidies");
+            app.settings_ui.voice_modal = 2;
+            stage.run(&mut app, vec![]);
+            let seen = words(&stage.run(&mut app, vec![]));
+            assert_eq!(seen.matches("Tied for best in your speed tests").count(), 2, "{at}: {seen}");
+            app.settings_ui.voice_modal = 0;
+        }
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}

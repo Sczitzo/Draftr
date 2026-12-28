@@ -1836,6 +1836,46 @@ impl BenchmarkRecord {
             0
         }
     }
+
+    /// A writing test where some samples got no answer, so the score is not about quality.
+    pub fn is_incomplete(&self) -> bool {
+        self.effective_task() != "speech" && self.failed_cases > 0
+    }
+
+    /// Passes out of the samples that were answered.
+    pub fn answered_score(&self) -> String {
+        format!("{} of {} answered samples passed", self.passed, self.cases.saturating_sub(self.failed_cases))
+    }
+
+    /// Why a writing score cannot be compared with one from the cleanup style in use.
+    pub fn not_comparable(&self, style: Style) -> Option<String> {
+        if self.effective_task() == "speech" || self.style == style_id(style) {
+            return None;
+        }
+        let tested = if self.style.is_empty() { "an unknown" } else { "a different" };
+        Some(format!("Not comparable: tested with {tested} cleanup style"))
+    }
+}
+
+/// The saved name of a cleanup style in a benchmark record.
+pub fn style_id(style: Style) -> &'static str {
+    match style {
+        Style::Clean => "clean",
+        Style::Tighten => "tighten",
+    }
+}
+
+/// Keys of the writing models that share the best score. Only complete tests of the style in use count.
+pub fn top_writing_keys(records: &[(String, &BenchmarkRecord)], style: Style) -> Vec<String> {
+    let fair: Vec<_> = records
+        .iter()
+        .filter(|(_, r)| r.passed > 0 && !r.is_incomplete() && r.not_comparable(style).is_none())
+        .collect();
+    let best = fair.iter().map(|(_, r)| r.effective_score_pct()).max();
+    fair.into_iter()
+        .filter(|(_, r)| Some(r.effective_score_pct()) == best)
+        .map(|(key, _)| key.clone())
+        .collect()
 }
 
 pub fn benchmark_key_builtin(model_id: &str) -> String {
@@ -2717,7 +2757,7 @@ impl BenchmarkManager {
         let prev_status = local_llm::supervisor().status();
         let was_same_running =
             prev_status.running && prev_status.model_id.as_deref() == Some(model_id);
-        let style_label = if settings.style == Style::Clean { "clean" } else { "tighten" };
+        let style_label = style_id(settings.style);
         let total_cases = BENCHMARK_CASES.len();
 
         self.set_status(
@@ -2888,7 +2928,7 @@ impl BenchmarkManager {
         path: &Path,
         saved: &mut SavedBenchmarks,
     ) -> Result<(), String> {
-        let style_label = if settings.style == Style::Clean { "clean" } else { "tighten" };
+        let style_label = style_id(settings.style);
         let total_cases = BENCHMARK_CASES.len();
 
         self.set_status(
@@ -3469,6 +3509,85 @@ mod tests {
         assert_eq!(loaded.results["qwen3.5:4b"].passed, 11);
         assert_eq!(loaded.results["qwen3.5:4b"].cases, 12);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replays the writing samples on installed models and prints every answer beside its grade.
+    /// `DRAFTR_AUDIT_MODELS` is a comma list; a `builtin:` prefix selects a Built-in AI model.
+    #[test]
+    #[ignore = "needs installed local AI models"]
+    fn benchmark_grading_audit_live() {
+        let list = std::env::var("DRAFTR_AUDIT_MODELS").expect("set DRAFTR_AUDIT_MODELS");
+        for name in list.split(',') {
+            for run in 1..=2 {
+                let mut passed = 0;
+                let mut s = Settings { style: Style::Clean, local_model: name.into(), ..Default::default() };
+                s.vocab.clear();
+                let system = cleanup::system_prompt_with_tone(s.style, "", crate::app_tone::TonePreset::Default);
+                for (i, case) in BENCHMARK_CASES.iter().enumerate() {
+                    let prepared = formatting::prepare_dictation(case.raw, "");
+                    let res = match name.strip_prefix("builtin:") {
+                        Some(id) => local_llm::supervisor().ensure_ready_cancelable(id, 300, None).and_then(|ep| {
+                            let prompt = cleanup::wrap_untrusted_xml("transcript", prepared.model_input());
+                            cleanup::local_openai_compat_chat(&ep, &system, &prompt, cleanup::CLEANUP_TIMEOUT, 1024, None, None)
+                        }),
+                        None => cleanup::clean_dictation_cancelable(&s, prepared.model_input(), None),
+                    };
+                    let out = res.unwrap_or_else(|e| format!("ERROR {e}"));
+                    let ok = eval_benchmark_case(case, case.raw, &prepared, &out, s.style);
+                    let safe = prepared.is_safe_output_for_style(out.trim(), s.style, &[]);
+                    passed += u32::from(ok);
+                    println!("AUDIT|{name}|run{run}|{i}|{}|safe={safe}|in={:?}|out={out:?}", if ok { "PASS" } else { "FAIL" }, prepared.model_input());
+                }
+                println!("AUDIT-TOTAL|{name}|run{run}|{passed}/12");
+            }
+            if name.starts_with("builtin:") {
+                local_llm::supervisor().unload_now();
+            }
+        }
+    }
+
+    fn writing_record(passed: u32, failed: u32, median: f64, style: &str) -> BenchmarkRecord {
+        BenchmarkRecord {
+            passed,
+            cases: 12,
+            failed_cases: failed,
+            median_seconds: median,
+            style: style.into(),
+            task: "writing".into(),
+            score_pct: Some((passed * 100 + 6) / 12),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn best_writing_score_shows_ties_and_skips_unfair_records() {
+        let fast = writing_record(10, 0, 0.13, "clean");
+        let slow = writing_record(10, 0, 4.0, "clean");
+        let low = writing_record(7, 0, 0.07, "clean");
+        let errored = writing_record(11, 1, 0.1, "clean");
+        let other_style = writing_record(12, 0, 0.1, "tighten");
+        let no_style = writing_record(12, 0, 0.1, "");
+        let none_right = writing_record(0, 0, 0.1, "clean");
+        let top = |list: &[(&str, &BenchmarkRecord)], style| {
+            let list: Vec<_> = list.iter().map(|(k, r)| ((*k).to_owned(), *r)).collect();
+            top_writing_keys(&list, style)
+        };
+        assert_eq!(top(&[("fast", &fast), ("low", &low)], Style::Clean), ["fast"]);
+        assert_eq!(top(&[("slow", &slow), ("low", &low), ("fast", &fast)], Style::Clean), ["slow", "fast"]);
+        assert_eq!(
+            top(&[("err", &errored), ("other", &other_style), ("old", &no_style), ("low", &low)], Style::Clean),
+            ["low"]
+        );
+        assert_eq!(top(&[("fast", &fast), ("other", &other_style)], Style::Tighten), ["other"]);
+        assert!(top(&[("none", &none_right), ("err", &errored)], Style::Clean).is_empty());
+        assert_eq!(writing_record(4, 8, 1.0, "clean").answered_score(), "4 of 4 answered samples passed");
+        assert_eq!(
+            no_style.not_comparable(Style::Clean).as_deref(),
+            Some("Not comparable: tested with an unknown cleanup style")
+        );
+        // Word scores of speech models do not depend on the cleanup style.
+        let speech = BenchmarkRecord { task: "speech".into(), failed_cases: 1, style: "speech".into(), ..Default::default() };
+        assert!(!speech.is_incomplete() && speech.not_comparable(Style::Clean).is_none());
     }
 
     #[test]
