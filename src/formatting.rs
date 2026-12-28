@@ -1,6 +1,7 @@
 //! Presentation checks for Draftr (MIT, Sczitzo).
 
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 static WORD: LazyLock<Regex> =
@@ -37,6 +38,15 @@ static PREAMBLE: LazyLock<Regex> = LazyLock::new(|| {
 ).unwrap()
 });
 static BACKTICKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`+").unwrap());
+/// One emoji, with its skin tone and joined parts. Symbols that show as plain text (♪, ☐, ™) are not emoji.
+static EMOJI: LazyLock<Regex> = LazyLock::new(|| {
+    let first = r"(?:[\p{Emoji_Presentation}❤[\p{Extended_Pictographic}&&[\x{1F000}-\x{1FFFF}]]]|[\p{Extended_Pictographic}--©®™]\x{FE0F})";
+    let extra = r"[\x{FE0F}\p{Emoji_Modifier}\x{E0020}-\x{E007F}]*";
+    Regex::new(&format!(
+        r"\p{{Regional_Indicator}}{{2}}|[0-9#*]\x{{FE0F}}?\x{{20E3}}|{first}{extra}(?:\x{{200D}}\p{{Extended_Pictographic}}{extra})*"
+    ))
+    .unwrap()
+});
 static URL_SPAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\b(?:https?://|www\.)[^\s<>"'`)\]]+"#).unwrap());
 static EMAIL_SPAN: LazyLock<Regex> =
@@ -658,6 +668,91 @@ fn without_comma_fillers(raw: &str) -> String {
     result
 }
 
+/// `raw` without the comma-separated fillers that `cleaned` left out. Each one may stay or go on its own.
+fn without_dropped_fillers(raw: &str, cleaned: &str) -> String {
+    let after = words(cleaned);
+    let after = ordered_words(&after);
+    let parts: Vec<&str> = raw.split(',').collect();
+    // How many of the cleaned words `part` accounts for, after the first `used` of them.
+    let follow = |part: &[String], mut used: usize| {
+        for word in part.iter().filter(|word| !filler(word)) {
+            if used > 0 && after[used - 1] == word {
+                continue;
+            }
+            if !after.get(used).is_some_and(|next| words_match_loose(next, word)) {
+                return None;
+            }
+            used += 1;
+        }
+        Some(used)
+    };
+    // For each part: the counts it can reach, each with the count before it and whether it was kept.
+    let mut steps: Vec<BTreeMap<usize, (usize, bool)>> = Vec::with_capacity(parts.len());
+    let mut reached = vec![0];
+    for (i, part) in parts.iter().enumerate() {
+        let may_go = i > 0 && i + 1 < parts.len() && SPOKEN_FILLER.is_match(part);
+        let part = words(part);
+        let mut step = BTreeMap::new();
+        for used in reached {
+            if let Some(now) = follow(&part, used) {
+                step.insert(now, (used, true));
+            }
+            if may_go {
+                step.entry(used).or_insert((used, false));
+            }
+        }
+        reached = step.keys().copied().collect();
+        // A very long run of fillers has too many ways to match. Callers also try all and none.
+        if reached.len() > 64 {
+            return raw.to_owned();
+        }
+        steps.push(step);
+    }
+    let mut used = after.len();
+    let mut kept = Vec::with_capacity(parts.len());
+    for (part, step) in parts.iter().zip(&steps).rev() {
+        let Some(&(before, keep)) = step.get(&used) else {
+            return raw.to_owned();
+        };
+        if keep {
+            kept.push(*part);
+        }
+        used = before;
+    }
+    kept.reverse();
+    kept.join(",")
+}
+
+/// The word checks do not see emoji or code fences. The answer may not add, swap or lose one.
+/// A spoken "emoji" or "smiley" may become one emoji, and "emojis" several.
+fn keeps_emoji_and_fences(raw: &str, formatted: &str) -> bool {
+    let fences = |text| tokens(&BACKTICKS, text).filter(|run| run.len() >= 3).count();
+    if fences(raw) != fences(formatted) {
+        return false;
+    }
+    let emoji = |text| tokens(&EMOJI, text).map(|e| e.replace('\u{FE0F}', "")).collect::<Vec<_>>();
+    let mut missing: BTreeMap<String, isize> = BTreeMap::new();
+    for one in emoji(raw) {
+        *missing.entry(one).or_default() += 1;
+    }
+    for one in emoji(formatted) {
+        *missing.entry(one).or_default() -= 1;
+    }
+    if missing.values().any(|&count| count > 0) {
+        return false;
+    }
+    let added = -missing.values().sum::<isize>();
+    if added == 0 {
+        return true;
+    }
+    let (before, after) = (words(raw), words(formatted));
+    let used_up = |names: &[&str]| {
+        let count = |list: &[String]| list.iter().filter(|word| names.contains(&word.as_str())).count() as isize;
+        count(&before) - count(&after)
+    };
+    used_up(&["emojis"]) > 0 || added <= used_up(&["emoji", "emoji's", "emoticon", "smiley", "winky"])
+}
+
 fn is_possessive_s_pair(a: &str, b: &str) -> bool {
     let check = |plain: &str, poss: &str| {
         plain.len() >= 3
@@ -703,7 +798,8 @@ fn operator_contexts_match(a: &[(Vec<String>, &str)], b: &[(Vec<String>, &str)])
         })
 }
 
-fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
+/// `sources` are `raw` and the versions of it without some of its fillers. The answer must match one.
+fn same_words(raw: &str, sources: &[&str], cleaned: &str, vocabulary: &str) -> bool {
     let before = words(raw);
     let after = words(cleaned);
     if before.is_empty() || after.is_empty() || after.len() > before.len() * 5 / 4 + 2 {
@@ -743,9 +839,10 @@ fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
             return false;
         }
     }
-    let check = |source: &[String]| {
-        let src_ord = ordered_words(source);
-        let aft_ord = ordered_words(&after);
+    let aft_ord = ordered_words(&after);
+    sources.iter().any(|source| {
+        let source = words(source);
+        let src_ord = ordered_words(&source);
         src_ord.len() == aft_ord.len()
             && src_ord
                 .iter()
@@ -754,8 +851,7 @@ fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
             && after
                 .iter()
                 .all(|word| source.iter().any(|s| words_match_loose(s, word)))
-    };
-    check(&before) || check(&words(&without_comma_fillers(raw)))
+    })
 }
 
 fn operator_context(text: &str) -> Vec<(Vec<String>, &str)> {
@@ -1863,6 +1959,7 @@ fn reconcile_raw_with_vocab(raw: &str, formatted: &str, vocabulary: &str) -> Str
 fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
     if !tokens(&ARROW, raw).eq(tokens(&ARROW, formatted))
         || !technical_literals_match(raw, formatted)
+        || !keeps_emoji_and_fences(raw, formatted)
     {
         return false;
     }
@@ -1882,10 +1979,11 @@ fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let no_fillers = without_comma_fillers(raw);
+    let some_fillers = without_dropped_fillers(raw, &content);
+    let sources = [raw, no_fillers.as_str(), some_fillers.as_str()];
     let context = operator_context(&content);
-    if !operator_contexts_match(&operator_context(raw), &context)
-        && !operator_contexts_match(&operator_context(&without_comma_fillers(raw)), &context)
-    {
+    if !sources.iter().any(|source| operator_contexts_match(&operator_context(source), &context)) {
         return false;
     }
     if ARROW.is_match(raw) {
@@ -1907,7 +2005,7 @@ fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
         && final_code
             .iter()
             .all(|(_, value)| raw.to_lowercase().contains(&value.to_lowercase()))
-        && same_words(raw, &content, vocabulary)
+        && same_words(raw, &sources, &content, vocabulary)
 }
 
 pub(crate) fn is_safe(raw: &str, formatted: &str, vocabulary: &str) -> bool {
@@ -3192,6 +3290,112 @@ fn preserves_requests(before: &[String], after: &[String]) -> bool {
     cues(before) == cues(after)
 }
 
+/// True when the answer cut a "like" that is a real word, as in "I like it", "looks like rain" or
+/// "apps like Slack", out of words it kept. It counts as real unless a pause or the words beside it
+/// mark a filler.
+fn loses_real_like(src: &str, before: &[String], kept: &[bool]) -> bool {
+    if !before.iter().zip(kept).any(|(word, kept)| word == "like" && !kept) {
+        return false;
+    }
+    let starts = before_word_starts(src, before.len());
+    if starts.is_empty() {
+        return false;
+    }
+    let len = before.len();
+    // The nearest words that are not fillers, and how many "like" were kept so far.
+    let (mut prevs, mut nexts, mut likes) = (vec![None; len], vec![None; len], vec![0; len + 1]);
+    let is_filler: Vec<bool> = before.iter().map(|word| is_tighten_filler(word)).collect();
+    let mut near = None;
+    for i in 0..len {
+        prevs[i] = near;
+        if !is_filler[i] {
+            near = Some(i);
+        }
+        likes[i + 1] = likes[i] + usize::from(before[i] == "like" && kept[i]);
+    }
+    near = None;
+    for i in (0..len).rev() {
+        nexts[i] = near;
+        // The answer may cut an article together with the "like".
+        if !is_filler[i] && (kept[i] || !matches!(before[i].as_str(), "a" | "an" | "the")) {
+            near = Some(i);
+        }
+    }
+    (0..len).filter(|&i| before[i] == "like" && !kept[i]).any(|i| {
+        let left = src[..starts[i]].trim_end();
+        let right = src[starts[i]..].trim_start_matches(char::is_alphanumeric);
+        // The word "like" in quotes, and "like-minded".
+        let quoted = left.ends_with(['"', '“', '\'', '‘', '`']) && right.starts_with(['"', '”', '\'', '’', '`']);
+        if quoted || right.starts_with('-') {
+            return true;
+        }
+        let right = right.trim_start();
+        // A pause before it marks a filler. In "I, uh, like it" the pause belongs to the "uh".
+        let pause = left.chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        if pause && (right.starts_with(',') || i == 0 || !is_vocal_filler_word(&before[i - 1])) {
+            return false;
+        }
+        let Some(prev) = prevs[i] else {
+            return false;
+        };
+        // In "I think I like it" the second "I" may be cut together with the "like".
+        let from = if !kept[prev] && matches!(before[prev].as_str(), "i" | "you" | "we" | "they") {
+            prevs[prev]
+        } else {
+            Some(prev)
+        };
+        let Some(from) = from.filter(|&from| kept[from]) else {
+            return false;
+        };
+        // Another "like" beside it stayed.
+        if likes[nexts[i].unwrap_or(len)] > likes[from] {
+            return false;
+        }
+        // At the end of a sentence, or "like to" cut as a pair.
+        let cut_to = before.get(i + 1).is_some_and(|word| word == "to") && !kept[i + 1];
+        if cut_to || right.is_empty() || right.starts_with(['.', '?', '!']) {
+            return true;
+        }
+        let Some(next) = nexts[i].filter(|&next| kept[next]) else {
+            return false;
+        };
+        // "Kind of like how it looks" is no "of like ten".
+        let kind_of = before[prev] == "of" && prev > 0 && matches!(before[prev - 1].as_str(), "kind" | "sort");
+        !like_is_filler_between(if kind_of { "" } else { &before[prev] }, &before[next])
+    })
+}
+
+/// "Like" with no pause around it: is it a filler after `prev` and before `next`?
+fn like_is_filler_between(prev: &str, next: &str) -> bool {
+    // "We like went home", "I like never know". These rarely follow a real "like".
+    if matches!(
+        next,
+        "never" | "always" | "probably" | "totally" | "completely" | "want" | "wanted" | "went"
+            | "go" | "get" | "got" | "need" | "needed" | "know" | "knew" | "think" | "thought" | "forgot"
+            | "tried" | "started" | "finished" | "make" | "tell" | "ask" | "send"
+    ) {
+        return true;
+    }
+    if matches!(next, "him" | "them" | "me" | "us") {
+        return false;
+    }
+    if matches!(prev, "and" | "but" | "or" | "because" | "if" | "when" | "then" | "that" | "know" | "mean") {
+        return true;
+    }
+    // "It costs like ten dollars", but "paid like a king".
+    if matches!(prev, "cost" | "costs" | "paid" | "spent") {
+        return is_number_like(next);
+    }
+    // "It was like chaos", "we need like a plan", "on like Monday". But "it is like this".
+    matches!(
+        prev,
+        "is" | "are" | "am" | "was" | "were" | "be" | "been" | "there" | "need" | "needs" | "needed"
+            | "want" | "wants" | "wanted" | "have" | "has" | "had" | "got" | "get" | "take" | "takes" | "took"
+            | "make" | "makes" | "made" | "for" | "in" | "at" | "by" | "with" | "of" | "after" | "before"
+            | "about" | "on" | "until" | "since" | "from" | "around" | "every"
+    ) && !matches!(next, "it" | "this" | "that" | "these" | "those" | "her" | "you")
+}
+
 fn is_safe_tighten(
     raw: &str,
     formatted: &str,
@@ -3208,6 +3412,7 @@ fn is_safe_tighten(
 
     if !tokens(&ARROW, src).eq(tokens(&ARROW, formatted))
         || !technical_literals_match(src, formatted)
+        || !keeps_emoji_and_fences(src, formatted)
     {
         return false;
     }
@@ -3237,6 +3442,7 @@ fn is_safe_tighten(
         let clean_src = without_comma_fillers(src);
         if !operator_segments_match_tighten(src, &content)
             && !operator_segments_match_tighten(&clean_src, &content)
+            && !operator_segments_match_tighten(&without_dropped_fillers(src, &content), &content)
         {
             return false;
         }
@@ -3311,6 +3517,10 @@ fn is_safe_tighten(
         } else {
             return false;
         };
+
+    if loses_real_like(src, &before_exp, &before_kept) {
+        return false;
+    }
 
     let word_starts = if tightened_by_two_plus {
         before_word_starts(src, before_exp.len())
@@ -11101,6 +11311,222 @@ see you Monday."),
         for (input, expected) in tech_cases {
             let (out, _) = apply_vocab_postpass_with_exclusions(input, vocab, &[]);
             assert_eq!(out, expected, "technical utterance capitalization mismatch");
+        }
+    }
+
+    const PASTE_RAW: &str =
+        "um, basically, like, we need to make paste instant instead of, uh, typing letter by letter";
+
+    fn wrong_verdicts(cases: &[(&str, &str, &str, bool)]) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for style in [Style::Clean, Style::Tighten] {
+            for (raw, out, vocab, good) in cases {
+                if prepare_dictation(raw, vocab).is_safe_output_for_style(out, style, &[]) != *good {
+                    wrong.push(format!("{style:?} should be {good}: {raw:?} -> {out:?}"));
+                }
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn each_comma_filler_may_stay_or_go() {
+        let wrong = wrong_verdicts(&[
+            (PASTE_RAW, "Basically, we need to make paste instant instead of typing letter by letter.", "", true),
+            (PASTE_RAW, "Like, we need to make paste instant instead of typing letter by letter.", "", true),
+            (PASTE_RAW, "We need to make paste instant instead of typing letter by letter.", "", true),
+            (PASTE_RAW, "Basically, like, we need to make paste instant instead of typing letter by letter.", "", true),
+            (PASTE_RAW, "Basically, we must make paste instant instead of typing letter by letter.", "", false),
+            (PASTE_RAW, "Basically, we don't need to make paste instant instead of typing letter by letter.", "", false),
+            (PASTE_RAW, "Basically, make typing instant instead of paste letter by letter.", "", false),
+            // The same filler twice, one kept.
+            ("we should, like, test it and, like, ship it", "We should test it and, like, ship it.", "", true),
+            ("we should, like, test it and, like, ship it", "We should, like, test it and ship it.", "", true),
+            // A filler followed by the same words in earnest.
+            ("well, you know, basically, you know what I mean", "Well, basically, you know what I mean.", "", true),
+            // A repeat on both sides of a dropped filler.
+            ("we, like, we need, basically, more time", "We need, basically, more time.", "", true),
+            // Operators, flags, numbers and names next to a kept filler.
+            ("um, basically, like, check if x < 10 today", "Basically, check if x < 10 today.", "", true),
+            ("um, basically, like, check if x < 10 today", "Basically, check if x > 10 today.", "", false),
+            ("um, basically, like, check if x < 10 today", "Basically, check if x < 11 today.", "", false),
+            ("um, basically, like, run it with --locked now", "Basically, run it with --locked now.", "", true),
+            ("um, basically, like, run it with --locked now", "Basically, run it now.", "", false),
+            ("um, basically, like, do not ask Sarah again", "Basically, do not ask Sarah again.", "", true),
+            ("um, basically, like, do not ask Sarah again", "Basically, do ask Sarah again.", "", false),
+            ("um, basically, like, do not ask Sarah again", "Basically, do not ask again.", "", false),
+            ("if x == 5, basically, like, stop the job", "If x == 5, like, stop the job.", "", true),
+            // The next clause repeats the dropped filler in earnest.
+            ("um we need a smoke test, like, (like last time) before release", "We need a smoke test (like last time) before release.", "", true),
+            // A dictionary word is never a filler.
+            ("um, basically, like, we need more time", "Basically, we need more time.", "Like", false),
+        ]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_long_run_of_fillers_is_checked_quickly() {
+        let run = "you know, ".repeat(3000);
+        let raw = format!("well, {run}we need more time");
+        let start = std::time::Instant::now();
+        assert!(is_safe_for_style(&raw, &raw, "", Style::Clean, &[]));
+        assert!(is_safe_for_style(&raw, "Well, we need more time.", "", Style::Clean, &[]));
+        let raw = format!("I {}it", "like ".repeat(6000));
+        assert!(is_safe_for_style(&raw, "I like it.", "", Style::Tighten, &[]));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn tighten_drops_like_only_as_a_filler() {
+        let mut wrong = Vec::new();
+        for (raw, out, good) in [
+            // Real words.
+            ("I like it", "I it.", false),
+            ("I really like it", "I really it.", false),
+            ("um I really like it", "I it.", false),
+            ("I, uh, like it", "I it.", false),
+            ("we don't like the new menu", "We don't the new menu.", false),
+            ("I like the blue one more", "I blue one more.", false),
+            ("I'd like to order a pizza", "I'd to order a pizza.", false),
+            ("it looks like rain", "It looks rain.", false),
+            ("it feels like a trap", "It feels a trap.", false),
+            ("something like that would help", "Something that would help.", false),
+            ("do it like this from now on", "Do it this from now on.", false),
+            ("it works like a charm", "It works a charm.", false),
+            ("use apps like Slack for this", "Use apps Slack for this.", false),
+            ("tell me what it's like", "Tell me what it's.", false),
+            ("what is it like to live there", "What is it to live there?", false),
+            ("um, basically, like, I like the blue one", "I the blue one.", false),
+            // Fillers.
+            ("we should, like, test it", "We should test it.", true),
+            ("like, we need more time", "We need more time.", true),
+            ("so like we need more time", "We need more time.", true),
+            ("it was like really slow today", "It was slow today.", true),
+            ("it took like ten minutes", "It took ten minutes.", true),
+            ("we need like a hundred copies", "We need a hundred copies.", true),
+            ("wait for like a week", "Wait for a week.", true),
+            ("and like the build is broken", "And the build is broken.", true),
+            ("but like it was broken before", "But it was broken before.", true),
+            ("it was like you know a mess", "It was a mess.", true),
+            ("I, like, forgot the keys", "I forgot the keys.", true),
+            // Nouns, questions and comparisons.
+            ("my kids like pizza on Fridays", "My kids pizza on Fridays.", false),
+            ("would Tom like to come", "Would Tom to come?", false),
+            ("we sell fruit like apples and pears", "We sell fruit apples and pears.", false),
+            ("I never like going there", "I never going there.", false),
+            ("I know and like him", "I know and him.", false),
+            ("I'd like two tickets for Friday", "I'd two tickets for Friday.", false),
+            ("would they like a second quote", "Would they a second quote?", false),
+            ("I kind of like how it turned out", "I kind of how it turned out.", false),
+            ("I think I like it", "I think it.", false),
+            ("it is like this every day", "It is this every day.", false),
+            ("my kids like two sugars", "My kids two sugars.", false),
+            ("it feels like a hundred degrees", "It feels a hundred degrees.", false),
+            ("it looks like you know the answer", "It looks you know the answer.", false),
+            ("he said the word \"like\" too often", "He said the word too often.", false),
+            ("we work with like-minded people", "We work with minded people.", false),
+            ("I like to cook at home", "I cook at home.", false),
+            ("I like kind people", "I kind people.", false),
+            ("he paid like a king", "He paid a king.", false),
+            ("fixed costs like insurance stay the same", "Fixed costs insurance stay the same.", false),
+            ("I like to go hiking", "I go hiking.", false),
+            ("they like to ask first", "They ask first.", false),
+            ("I like, I like it", "I it.", false),
+            // Fillers with no pause.
+            ("I, I like forgot the keys", "I forgot the keys.", true),
+            ("I like totally forgot the invoice", "I totally forgot the invoice.", true),
+            ("they like went to the beach", "They went to the beach.", true),
+            ("it costs like ten dollars", "It costs ten dollars.", true),
+            ("we need like to test it", "We need to test it.", true),
+            ("he said \"yes,\" like, ten times", "He said \"yes,\" ten times.", true),
+            ("the kids' like, whole room is a mess", "The kids' whole room is a mess.", true),
+            ("we meet on like Monday or Tuesday", "We meet on Monday or Tuesday.", true),
+            ("they said like you know a week", "They said a week.", true),
+            ("I, um, like, forgot the keys", "I forgot the keys.", true),
+            ("I like like it", "I like it.", true),
+            // A letter whose small form is shorter.
+            ("I li\u{212A}e it", "I it.", false),
+            // One of two stays, and a restart may go whole.
+            ("I, like, like it", "I like it.", true),
+            ("I, like, I like it", "I like it.", true),
+            ("I like the red I want the blue one", "I want the blue one.", true),
+        ] {
+            if is_safe_for_style(raw, out, "", Style::Tighten, &[]) != good {
+                wrong.push(format!("should be {good}: {raw} -> {out}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn clean_keeps_like_and_basically_when_they_are_real_words() {
+        let mut wrong = Vec::new();
+        for (raw, out) in [
+            ("I like it", "I it."),
+            ("it looks like rain", "It looks rain."),
+            ("basically, like, I like it", "Basically, like, I it."),
+            ("um, basically, like, I like the blue one", "Basically, I the blue one."),
+            ("um, basically, like, it looks like rain today", "Basically, it looks rain today."),
+            ("the plan is basically done", "The plan is done."),
+        ] {
+            if is_safe_for_style(raw, out, "", Style::Clean, &[]) {
+                wrong.push(format!("Clean: {raw} -> {out}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn added_emoji_and_code_blocks_are_refused() {
+        let good = "We need to make paste instant instead of typing letter by letter.";
+        let mut cases = vec![(PASTE_RAW.to_owned(), good.to_owned(), "", true)];
+        for emoji in ["🎉", "👍🏽", "❤️", "🇨🇦", "👩‍💻", "✅", "1️⃣"] {
+            cases.push((PASTE_RAW.into(), format!("{good} {emoji}"), "", false));
+            cases.push((PASTE_RAW.into(), format!("{emoji} {good}"), "", false));
+            // Already in the words: it stays, and is neither swapped nor doubled.
+            let said = format!("um we shipped the new build today {emoji}");
+            cases.push((said.clone(), format!("We shipped the new build today {emoji}"), "", true));
+            cases.push((said.clone(), "We shipped the new build today.".into(), "", false));
+            cases.push((said.clone(), "We shipped the new build today 🐢".into(), "", false));
+            cases.push((said, format!("We shipped the new build today {emoji} {emoji}"), "", false));
+        }
+        for fenced in [
+            format!("```\n{good}\n```"),
+            format!("```{good}```"),
+            format!("````\n{good}\n````"),
+            format!("```\n{good}"),
+        ] {
+            cases.push((PASTE_RAW.into(), fenced, "", false));
+        }
+        let code = "```\nlet total\n```";
+        cases.push((code.into(), code.into(), "", true));
+        // Ordinary inline code and typographic marks are not emoji.
+        cases.push(("um please run cargo test now".into(), "Please run `cargo test` now.".into(), "", true));
+        cases.push(("um it’s the Acme™ build — ready".into(), "It's the Acme build… ready.".into(), "", true));
+        // Neither are music notes and plain symbols.
+        cases.push(("♪ um thanks for watching tonight ♪".into(), "Thanks for watching tonight.".into(), "", true));
+        cases.push(("um press ✔ to save the file".into(), "Press ✓ to save the file.".into(), "", true));
+        // A different flag, a lone skin tone.
+        cases.push(("um go 🏴󠁧󠁢󠁥󠁮󠁧󠁿 today".into(), "Go 🏴󠁧󠁢󠁳󠁣󠁴󠁿 today.".into(), "", false));
+        cases.push(("um go now please".into(), "Go now please 🏽".into(), "", false));
+        // A dictionary entry may carry its own emoji.
+        cases.push(("um open party time now".into(), "Open Party Time 🎉 now.".into(), "Party Time 🎉", true));
+        let cases: Vec<_> = cases.iter().map(|(r, o, v, g)| (r.as_str(), o.as_str(), *v, *g)).collect();
+        let wrong = wrong_verdicts(&cases);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Tighten may turn a spoken "emoji" into one, and only one.
+        let raw = "thanks so much for all of your help with the launch party emoji";
+        for (out, ok) in [
+            ("Thanks so much for all of your help with the launch 🎉", true),
+            ("Thanks so much for all of your help with the launch 🎉🎉", false),
+            ("Thanks so much for all of your help with the launch party emoji 🎉", false),
+        ] {
+            assert_eq!(is_safe_for_style(raw, out, "", Style::Tighten, &[]), ok, "{out}");
+        }
+        for (said, shown) in [("two party emojis", "🎉🎉"), ("smiley face", "🙂"), ("winky face", "😉")] {
+            let raw = format!("thanks so much for all of your help with the launch today {said}");
+            let out = format!("Thanks so much for all of your help with the launch today {shown}");
+            assert!(is_safe_for_style(&raw, &out, "", Style::Tighten, &[]), "{said}");
         }
     }
 }
