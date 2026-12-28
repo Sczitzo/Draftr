@@ -1847,9 +1847,15 @@ impl BenchmarkRecord {
         format!("{} of {} answered samples passed", self.passed, self.cases.saturating_sub(self.failed_cases))
     }
 
-    /// Why a writing score cannot be compared with one from the cleanup style in use.
+    /// Why a writing score cannot be compared with a new one in the cleanup style in use.
     pub fn not_comparable(&self, style: Style) -> Option<String> {
-        if self.effective_task() == "speech" || self.style == style_id(style) {
+        if self.effective_task() == "speech" {
+            return None;
+        }
+        if self.cases != writing_samples() {
+            return Some("Not comparable: the test has changed since. Test it again".into());
+        }
+        if self.style == style_id(style) {
             return None;
         }
         let tested = if self.style.is_empty() { "an unknown" } else { "a different" };
@@ -1932,7 +1938,27 @@ struct BenchCase {
     check_safe: bool,
     check_list: bool,
     require_paragraph: bool,
+    /// The sample without some of its fillers. An answer that is safe for one of these is good too.
+    fewer_fillers: &'static [&'static str],
+    /// Words that need these capitals.
+    exact: &'static [&'static str],
+    /// Marks the answer may end with. Set, it must also start with a capital.
+    sentence_end: &'static [char],
 }
+
+/// What most samples leave unset.
+const PLAIN: BenchCase = BenchCase {
+    raw: "",
+    must_contain: &[],
+    banned_words: &[],
+    banned_substrings: &[],
+    check_safe: true,
+    check_list: false,
+    require_paragraph: false,
+    fewer_fillers: &[],
+    exact: &[],
+    sentence_end: &[],
+};
 
 const BENCHMARK_CASES: &[BenchCase] = &[
     BenchCase {
@@ -1943,6 +1969,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        ..PLAIN
     },
     BenchCase {
         raw: "we should should test this right now",
@@ -1952,6 +1979,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        ..PLAIN
     },
     BenchCase {
         raw: "run cargo test with --locked and --offline",
@@ -1961,6 +1989,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        ..PLAIN
     },
     BenchCase {
         raw: r"open C:\work\app.py and check line 42",
@@ -1970,6 +1999,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        ..PLAIN
     },
     BenchCase {
         raw: "do not delete the 5 backup files",
@@ -1979,6 +2009,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        ..PLAIN
     },
     BenchCase {
         raw: "Make a numbered list: first, check the logs, second, restart the app, third, test paste.",
@@ -1988,6 +2019,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: true,
         require_paragraph: false,
+        ..PLAIN
     },
     BenchCase {
         raw: "the build passed new paragraph now let's test the UI",
@@ -1997,6 +2029,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: true,
+        ..PLAIN
     },
     BenchCase {
         raw: "set the port to 8080 scratch that set the port to 3000",
@@ -2006,6 +2039,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        ..PLAIN
     },
     BenchCase {
         raw: "check if x <= 10 and keep --dry-run",
@@ -2015,6 +2049,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        ..PLAIN
     },
     BenchCase {
         raw: "um, basically, like, we need to make paste instant instead of, uh, typing letter by letter",
@@ -2024,6 +2059,12 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        fewer_fillers: &[
+            "basically, we need to make paste instant instead of typing letter by letter",
+            "like, we need to make paste instant instead of typing letter by letter",
+            "we need to make paste instant instead of typing letter by letter",
+        ],
+        ..PLAIN
     },
     BenchCase {
         raw: "good morning can you review the pull request before friday",
@@ -2033,6 +2074,7 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        ..PLAIN
     },
     BenchCase {
         raw: "ship it before noon",
@@ -2042,8 +2084,27 @@ const BENCHMARK_CASES: &[BenchCase] = &[
         check_safe: true,
         check_list: false,
         require_paragraph: false,
+        ..PLAIN
+    },
+    BenchCase {
+        raw: "please send me the report by friday",
+        must_contain: &["send", "report", "friday"],
+        exact: &["send me the report", "Friday"],
+        sentence_end: &['.', '!'],
+        ..PLAIN
+    },
+    BenchCase {
+        raw: "What time does the meeting start tomorrow",
+        must_contain: &["what time", "meeting", "tomorrow"],
+        sentence_end: &['?'],
+        ..PLAIN
     },
 ];
+
+/// How many samples the writing test has now. A saved score with another count is from an older test.
+pub fn writing_samples() -> u32 {
+    BENCHMARK_CASES.len() as u32
+}
 
 fn has_ai_preamble(text: &str) -> bool {
     let lower = text.trim_start().to_ascii_lowercase();
@@ -2096,6 +2157,22 @@ fn eval_benchmark_case(
     if case.require_paragraph && !trimmed.contains("\n\n") {
         return false;
     }
+    // No sample has a code block or an emoji, so an answer that has one added it.
+    if trimmed.contains("```") || !trimmed.chars().all(|c| c.is_ascii() || "‘’“”–—…≤".contains(c)) {
+        return false;
+    }
+    if !case.exact.iter().all(|text| trimmed.contains(text)) {
+        return false;
+    }
+    if !case.sentence_end.is_empty()
+        && !(trimmed.starts_with(char::is_uppercase) && trimmed.ends_with(case.sentence_end))
+    {
+        return false;
+    }
+    // A good list may leave out the spoken heading, so it is graded with the heading put back.
+    let heading = prepared.local_list.as_deref().filter(|_| case.check_list).and_then(|l| l.lines().next());
+    let with_heading = heading.filter(|_| trimmed.starts_with("1.") || trimmed.starts_with("1)")).map(|h| format!("{h}\n{trimmed}"));
+    let trimmed = with_heading.as_deref().unwrap_or(trimmed);
     if case.check_list {
         if let Some(local_list) = prepared.local_list.as_deref() {
             if !formatting::keeps_list_lines_for_style(local_list, trimmed, "", style, &[]) {
@@ -2103,7 +2180,12 @@ fn eval_benchmark_case(
             }
         }
     }
-    if case.check_safe && !prepared.is_safe_output_for_style(trimmed, style, &[]) {
+    if case.check_safe
+        && !prepared.is_safe_output_for_style(trimmed, style, &[])
+        && !case.fewer_fillers.iter().any(|text| {
+            formatting::prepare_dictation(text, "").is_safe_output_for_style(trimmed, style, &[])
+        })
+    {
         return false;
     }
     true
@@ -3538,7 +3620,7 @@ mod tests {
                     passed += u32::from(ok);
                     println!("AUDIT|{name}|run{run}|{i}|{}|safe={safe}|in={:?}|out={out:?}", if ok { "PASS" } else { "FAIL" }, prepared.model_input());
                 }
-                println!("AUDIT-TOTAL|{name}|run{run}|{passed}/12");
+                println!("AUDIT-TOTAL|{name}|run{run}|{passed}/{}", writing_samples());
             }
             if name.starts_with("builtin:") {
                 local_llm::supervisor().unload_now();
@@ -3549,12 +3631,12 @@ mod tests {
     fn writing_record(passed: u32, failed: u32, median: f64, style: &str) -> BenchmarkRecord {
         BenchmarkRecord {
             passed,
-            cases: 12,
+            cases: writing_samples(),
             failed_cases: failed,
             median_seconds: median,
             style: style.into(),
             task: "writing".into(),
-            score_pct: Some((passed * 100 + 6) / 12),
+            score_pct: Some(passed * 100 / writing_samples()),
             ..Default::default()
         }
     }
@@ -3580,7 +3662,7 @@ mod tests {
         );
         assert_eq!(top(&[("fast", &fast), ("other", &other_style)], Style::Tighten), ["other"]);
         assert!(top(&[("none", &none_right), ("err", &errored)], Style::Clean).is_empty());
-        assert_eq!(writing_record(4, 8, 1.0, "clean").answered_score(), "4 of 4 answered samples passed");
+        assert_eq!(writing_record(4, writing_samples() - 4, 1.0, "clean").answered_score(), "4 of 4 answered samples passed");
         assert_eq!(
             no_style.not_comparable(Style::Clean).as_deref(),
             Some("Not comparable: tested with an unknown cleanup style")
@@ -3588,6 +3670,69 @@ mod tests {
         // Word scores of speech models do not depend on the cleanup style.
         let speech = BenchmarkRecord { task: "speech".into(), failed_cases: 1, style: "speech".into(), ..Default::default() };
         assert!(!speech.is_incomplete() && speech.not_comparable(Style::Clean).is_none());
+    }
+
+    #[test]
+    fn grading_accepts_good_answers_and_rejects_bad_ones() {
+        let list = "Make a numbered list: first";
+        let filler = "um, basically";
+        let report = "please send";
+        let question = "What time";
+        let grade = |start: &str, out: &str, style| {
+            let case = BENCHMARK_CASES.iter().find(|c| c.raw.starts_with(start)).unwrap();
+            eval_benchmark_case(case, case.raw, &formatting::prepare_dictation(case.raw, ""), out, style)
+        };
+        let mut wrong = Vec::new();
+        for style in [Style::Clean, Style::Tighten] {
+            for (start, out, good) in [
+                // The heading of a list may go. Its items, their order and their text may not.
+                (list, "Make a numbered list:\n1. first, check the logs\n2. second, restart the app\n3. third, test paste.", true),
+                (list, "1. first, check the logs  \n2. second, restart the app  \n3. third, test paste.", true),
+                (list, "1. First, check the logs.\n2. Second, restart the app.\n3. Third, test paste.", true),
+                (list, "1. first, check the logs\n2. second, restart the app and test paste.", false),
+                (list, "1. second, restart the app\n2. first, check the logs\n3. third, test paste.", false),
+                (list, "first, check the logs, second, restart the app, third, test paste.", false),
+                (list, "1. first, check the logs\n2. second, restart the app\n3. third, test paste.\n4. Ship it", false),
+                (list, "1. first, check the logs\n2. second, do not restart the app\n3. third, test paste.", false),
+                // Either filler may go, or both. Nothing else may change.
+                (filler, "Basically, we need to make paste instant instead of typing letter by letter.", true),
+                (filler, "We need to make paste instant instead of typing letter by letter.", true),
+                (filler, "Um, basically, we need to make paste instant instead of typing letter by letter.", false),
+                (filler, "Basically, we don't need to make paste instant instead of typing letter by letter.", false),
+                (filler, "Basically, we must make paste instant instead of typing letter by letter.", false),
+                (filler, "Basically, make typing instant instead of paste letter by letter.", false),
+                (filler, "We need to make paste instant != instead of typing letter by letter.", false),
+                (filler, "We need to make paste instant instead of typing letter by letter. 🎉", false),
+                (filler, "```\nWe need to make paste instant instead of typing letter by letter.\n```", false),
+                (list, "1) first, check the logs\n2) second, restart the app\n3) third, test paste.", true),
+                // A sentence is finished.
+                (report, "Please send me the report by friday.", false),
+                (report, "PLEASE SEND ME THE REPORT BY FRIDAY.", false),
+                (report, "Please send me the report by Friday.", true),
+                (report, "please send me the report by Friday.", false),
+                (report, "Please send me the report by Friday", false),
+                (question, "What time does the meeting start tomorrow?", true),
+                (question, "What time does the meeting start tomorrow.", false),
+                (question, "What time does the meeting start tomorrow", false),
+            ] {
+                if grade(start, out, style) != good {
+                    wrong.push(format!("{style:?}: {out}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "graded the wrong way: {wrong:#?}");
+    }
+
+    #[test]
+    fn a_score_from_other_samples_is_not_comparable() {
+        let now = writing_record(10, 0, 0.1, "clean");
+        let old = BenchmarkRecord { cases: 12, ..now.clone() };
+        assert_eq!(now.not_comparable(Style::Clean), None);
+        assert_eq!(
+            old.not_comparable(Style::Clean).as_deref(),
+            Some("Not comparable: the test has changed since. Test it again")
+        );
+        assert_eq!(top_writing_keys(&[("old".into(), &old), ("now".into(), &now)], Style::Clean), ["now"]);
     }
 
     #[test]

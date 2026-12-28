@@ -828,14 +828,14 @@ fn writing_scores_are_honest_on_the_new_page() {
     app.settings.local_ai_backend = LocalAiBackend::Ollama;
     let rec = |passed, failed, style: &str| BenchmarkRecord {
         passed,
-        cases: 12,
+        cases: crate::models::writing_samples(),
         failed_cases: failed,
         style: style.into(),
         task: "writing".into(),
         recorded: "2026-12-02".into(),
         ..Default::default()
     };
-    let all = [("errored:1b", rec(4, 8, "clean")), ("other:1b", rec(11, 0, "tighten")), ("tied:1b", rec(10, 0, "clean")), ("tied:2b", rec(10, 0, "clean"))];
+    let all = [("errored:1b", rec(4, crate::models::writing_samples() - 4, "clean")), ("other:1b", rec(11, 0, "tighten")), ("tied:1b", rec(10, 0, "clean")), ("tied:2b", rec(10, 0, "clean"))];
     app.models = all.iter().map(|(n, _)| (*n).to_owned()).collect();
     for look in LOOKS {
         for window in [WIDE, SMALL] {
@@ -847,7 +847,7 @@ fn writing_scores_are_honest_on_the_new_page() {
             let seen = show(&stage, &mut app, "tests");
             assert!(seen.contains("Incomplete: 4 of 4 answered samples passed"), "{at}: {seen}");
             assert!(seen.contains("Not comparable: tested with a different cleanup style"), "{at}: {seen}");
-            assert!(!seen.contains("4 of 12 right"), "{at}: {seen}");
+            assert!(!seen.contains("4 of 14 right"), "{at}: {seen}");
             show(&stage, &mut app, "tidies");
             app.settings_ui.voice_modal = 2;
             stage.run(&mut app, vec![]);

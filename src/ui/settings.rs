@@ -12860,18 +12860,17 @@ mod tests {
         use crate::models::{BenchmarkRecord, SavedBenchmarks};
         let rec = |passed, failed, style: &str, note: &str| BenchmarkRecord {
             passed,
-            cases: 12,
+            cases: models::writing_samples(),
             failed_cases: failed,
             median_seconds: 0.2,
             recorded: "2026-12-02".into(),
             style: style.into(),
             task: "writing".into(),
-            score_pct: Some((passed * 100 + 6) / 12),
             summary_note: note.into(),
             ..Default::default()
         };
         let all = [
-            ("errored:1b", rec(4, 8, "clean", "8 sample(s) errored: Ollama isn't running")),
+            ("errored:1b", rec(4, models::writing_samples() - 4, "clean", "10 sample(s) errored: Ollama isn't running")),
             ("other:1b", rec(11, 0, "tighten", "")),
             ("tied:1b", rec(10, 0, "clean", "")),
             ("tied:2b", rec(10, 0, "clean", "")),
@@ -12925,7 +12924,7 @@ mod tests {
                 let at = format!("{width} wide, {shown} models: {texts:?}");
                 assert_eq!(count("Incomplete"), 1, "{at}");
                 assert_eq!(count("4 of 4 answered samples passed"), 1, "{at}");
-                assert_eq!(count("4/12"), 0, "{at}");
+                assert_eq!(count("4/"), 0, "{at}");
                 assert_eq!(count("Not comparable: tested with a different cleanup style"), 1, "{at}");
                 assert_eq!(count("Tied for top score"), tied, "{at}");
                 assert_eq!(count("Top benchmarked"), usize::from(tied == 0), "{at}");
@@ -12947,7 +12946,7 @@ mod tests {
         let names = vec!["one:1b".to_owned()];
         for (backend, key) in [(LocalAiBackend::Ollama, "one:1b"), (LocalAiBackend::BuiltIn, "builtin:qwen2.5-1.5b")] {
             for (failed, tested, says, score) in [
-                (0, "clean", "11/12", true),
+                (0, "clean", "11/14", true),
                 (1, "clean", "speed test incomplete", false),
                 (0, "tighten", "speed test not comparable", false),
             ] {
@@ -12961,7 +12960,7 @@ mod tests {
                 };
                 let rec = BenchmarkRecord {
                     passed: 11,
-                    cases: 12,
+                    cases: models::writing_samples(),
                     failed_cases: failed,
                     style: tested.into(),
                     task: "writing".into(),
@@ -13003,7 +13002,7 @@ mod tests {
                 out.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut texts));
                 let all: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
                 assert!(all.contains(says), "{key}, {tested}, {failed} errors: {all}");
-                assert_eq!(all.contains("11/12"), score, "{key}: {all}");
+                assert_eq!(all.contains("11/14"), score, "{key}: {all}");
             }
         }
     }
