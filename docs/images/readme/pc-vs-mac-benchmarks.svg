@@ -120,7 +120,7 @@
         <rect x="1.5" y="8.5" width="371" height="9" rx="4.5" fill="url(#bar-mac)"/>
         <rect x="1.5" y="8.5" width="371" height="9" rx="4.5" fill="url(#bar-sheen)"/>
       </g>
-      <text x="0" y="32" class="meta">macOS Neural Engine · 3.8% WER · 14 MiB helper</text>
+      <text x="0" y="32" class="meta">macOS Neural Engine · 8.79% WER · 14 MiB helper</text>
     </g>
 
     <!-- Row 2: Cohere Transcribe 2.0 Nano (21.05 / 55 = 38.3% of 408 = 156) -->
