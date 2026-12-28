@@ -3290,6 +3290,117 @@ fn preserves_requests(before: &[String], after: &[String]) -> bool {
     cues(before) == cues(after)
 }
 
+/// True when the answer cut a "like" that is a real word, as in "I like it", "looks like rain" or
+/// "apps like Slack", out of words it kept. It counts as real unless a pause or the words beside it
+/// mark a filler.
+fn loses_real_like(src: &str, before: &[String], kept: &[bool]) -> bool {
+    if !before.iter().zip(kept).any(|(word, kept)| word == "like" && !kept) {
+        return false;
+    }
+    let starts = before_word_starts(src, before.len());
+    if starts.is_empty() {
+        return false;
+    }
+    let len = before.len();
+    // The nearest words that are not fillers, and how many "like" were kept so far.
+    let (mut prevs, mut nexts, mut likes) = (vec![None; len], vec![None; len], vec![0; len + 1]);
+    let is_filler: Vec<bool> = before.iter().map(|word| is_tighten_filler(word)).collect();
+    let mut near = None;
+    for i in 0..len {
+        prevs[i] = near;
+        if !is_filler[i] {
+            near = Some(i);
+        }
+        likes[i + 1] = likes[i] + usize::from(before[i] == "like" && kept[i]);
+    }
+    near = None;
+    for i in (0..len).rev() {
+        nexts[i] = near;
+        // The answer may cut an article together with the "like".
+        if !is_filler[i] && (kept[i] || !matches!(before[i].as_str(), "a" | "an" | "the")) {
+            near = Some(i);
+        }
+    }
+    (0..len).filter(|&i| before[i] == "like" && !kept[i]).any(|i| {
+        let left = src[..starts[i]].trim_end();
+        let right = src[starts[i]..].trim_start_matches(char::is_alphanumeric).trim_start();
+        // A pause before it marks a filler. In "I, uh, like it" the pause belongs to the "uh".
+        let pause = left.chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        if pause && (right.starts_with(',') || i == 0 || !is_vocal_filler_word(&before[i - 1])) {
+            return false;
+        }
+        let Some(prev) = prevs[i] else {
+            return false;
+        };
+        // In "I think I like it" the second "I" may be cut together with the "like".
+        let from = if !kept[prev] && matches!(before[prev].as_str(), "i" | "you" | "we" | "they") {
+            prevs[prev]
+        } else {
+            Some(prev)
+        };
+        let Some(from) = from.filter(|&from| kept[from]) else {
+            return false;
+        };
+        // Another "like" beside it stayed.
+        if likes[nexts[i].unwrap_or(len)] > likes[from] {
+            return false;
+        }
+        if right.is_empty() || right.starts_with(['.', '?', '!']) {
+            return true;
+        }
+        let Some(next) = nexts[i].filter(|&next| kept[next]) else {
+            return false;
+        };
+        // "Kind of like how it looks" is no "of like ten".
+        let kind_of = before[prev] == "of" && prev > 0 && matches!(before[prev - 1].as_str(), "kind" | "sort");
+        !like_is_filler_between(if kind_of { "" } else { &before[prev] }, &before[next..])
+    })
+}
+
+/// "Like" with no pause around it: is it a filler after `prev` and before `rest`?
+fn like_is_filler_between(prev: &str, rest: &[String]) -> bool {
+    let next = rest[0].as_str();
+    let then = rest.get(1).map_or("", String::as_str);
+    if matches!((next, then), ("you", "know") | ("i", "mean")) {
+        return true;
+    }
+    // "It took like ten minutes", "costs like a hundred dollars".
+    let amount = |word: &str| {
+        is_number_like(word) || matches!(word, "hundred" | "thousand" | "million" | "couple" | "few" | "lot" | "bunch" | "dozen")
+    };
+    let wish = matches!(
+        prev,
+        "i" | "you" | "we" | "they" | "to" | "would" | "not" | "more"
+            | "i'd" | "you'd" | "we'd" | "they'd" | "he'd" | "she'd" | "who'd"
+    );
+    if !wish && (amount(next) || next == "a" && amount(then)) {
+        return true;
+    }
+    // "We like went home", "I like never know". A verb cannot follow the verb "like".
+    if matches!(
+        next,
+        "never" | "always" | "probably" | "totally" | "completely" | "kind" | "want" | "wanted" | "went"
+            | "go" | "get" | "got" | "need" | "needed" | "know" | "knew" | "think" | "thought" | "forgot"
+            | "tried" | "started" | "finished" | "make" | "tell" | "ask" | "send"
+    ) {
+        return true;
+    }
+    if matches!(next, "him" | "them" | "me" | "us") {
+        return false;
+    }
+    if matches!(prev, "and" | "but" | "or" | "because" | "if" | "when" | "then" | "that" | "know" | "mean") {
+        return true;
+    }
+    // "It was like chaos", "we need like a plan", "on like Monday". But "it is like this".
+    matches!(
+        prev,
+        "is" | "are" | "am" | "was" | "were" | "be" | "been" | "there" | "need" | "needs" | "needed"
+            | "want" | "wants" | "wanted" | "have" | "has" | "had" | "got" | "get" | "take" | "takes" | "took"
+            | "make" | "makes" | "made" | "for" | "in" | "at" | "by" | "with" | "of" | "after" | "before"
+            | "about" | "on" | "until" | "since" | "from" | "around" | "every"
+    ) && !matches!(next, "it" | "this" | "that" | "these" | "those" | "her" | "you")
+}
+
 fn is_safe_tighten(
     raw: &str,
     formatted: &str,
@@ -3411,6 +3522,10 @@ fn is_safe_tighten(
         } else {
             return false;
         };
+
+    if loses_real_like(src, &before_exp, &before_kept) {
+        return false;
+    }
 
     let word_starts = if tightened_by_two_plus {
         before_word_starts(src, before_exp.len())
@@ -11261,7 +11376,76 @@ see you Monday."),
         let start = std::time::Instant::now();
         assert!(is_safe_for_style(&raw, &raw, "", Style::Clean, &[]));
         assert!(is_safe_for_style(&raw, "Well, we need more time.", "", Style::Clean, &[]));
+        let raw = format!("I {}it", "like ".repeat(6000));
+        assert!(is_safe_for_style(&raw, "I like it.", "", Style::Tighten, &[]));
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn tighten_drops_like_only_as_a_filler() {
+        let mut wrong = Vec::new();
+        for (raw, out, good) in [
+            // Real words.
+            ("I like it", "I it.", false),
+            ("I really like it", "I really it.", false),
+            ("um I really like it", "I it.", false),
+            ("I, uh, like it", "I it.", false),
+            ("we don't like the new menu", "We don't the new menu.", false),
+            ("I like the blue one more", "I blue one more.", false),
+            ("I'd like to order a pizza", "I'd to order a pizza.", false),
+            ("it looks like rain", "It looks rain.", false),
+            ("it feels like a trap", "It feels a trap.", false),
+            ("something like that would help", "Something that would help.", false),
+            ("do it like this from now on", "Do it this from now on.", false),
+            ("it works like a charm", "It works a charm.", false),
+            ("use apps like Slack for this", "Use apps Slack for this.", false),
+            ("tell me what it's like", "Tell me what it's.", false),
+            ("what is it like to live there", "What is it to live there?", false),
+            ("um, basically, like, I like the blue one", "I the blue one.", false),
+            // Fillers.
+            ("we should, like, test it", "We should test it.", true),
+            ("like, we need more time", "We need more time.", true),
+            ("so like we need more time", "We need more time.", true),
+            ("it was like really slow today", "It was slow today.", true),
+            ("it took like ten minutes", "It took ten minutes.", true),
+            ("we need like a hundred copies", "We need a hundred copies.", true),
+            ("wait for like a week", "Wait for a week.", true),
+            ("and like the build is broken", "And the build is broken.", true),
+            ("but like it was broken before", "But it was broken before.", true),
+            ("it was like you know a mess", "It was a mess.", true),
+            ("I, like, forgot the keys", "I forgot the keys.", true),
+            // Nouns, questions and comparisons.
+            ("my kids like pizza on Fridays", "My kids pizza on Fridays.", false),
+            ("would Tom like to come", "Would Tom to come?", false),
+            ("we sell fruit like apples and pears", "We sell fruit apples and pears.", false),
+            ("I never like going there", "I never going there.", false),
+            ("I know and like him", "I know and him.", false),
+            ("I'd like two tickets for Friday", "I'd two tickets for Friday.", false),
+            ("would they like a second quote", "Would they a second quote?", false),
+            ("I kind of like how it turned out", "I kind of how it turned out.", false),
+            ("I think I like it", "I think it.", false),
+            ("I like, I like it", "I it.", false),
+            // Fillers with no pause.
+            ("I, I like forgot the keys", "I forgot the keys.", true),
+            ("I like totally forgot the invoice", "I totally forgot the invoice.", true),
+            ("they like went to the beach", "They went to the beach.", true),
+            ("it costs like a couple of dollars", "It costs a couple of dollars.", true),
+            ("we meet on like Monday or Tuesday", "We meet on Monday or Tuesday.", true),
+            ("they said like you know a week", "They said a week.", true),
+            ("I, um, like, forgot the keys", "I forgot the keys.", true),
+            ("I like like it", "I like it.", true),
+            // A letter whose small form is shorter.
+            ("I li\u{212A}e it", "I it.", false),
+            // One of two stays, and a restart may go whole.
+            ("I, like, like it", "I like it.", true),
+            ("I, like, I like it", "I like it.", true),
+            ("I like the red I want the blue one", "I want the blue one.", true),
+        ] {
+            if is_safe_for_style(raw, out, "", Style::Tighten, &[]) != good {
+                wrong.push(format!("should be {good}: {raw} -> {out}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
