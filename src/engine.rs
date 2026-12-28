@@ -14670,6 +14670,51 @@ mod offline_flow {
     }
 
     #[test]
+    fn cleanup_keeps_one_filler_but_refuses_added_emoji_and_code_blocks() {
+        use crate::snippets::validate_snippet;
+        use crate::storage::Style;
+
+        let raw = "um, basically, like, we need to make paste instant instead of, uh, typing letter by letter";
+        let one_filler = "Basically, we need to make paste instant instead of typing letter by letter.";
+        for style in [Style::Clean, Style::Tighten] {
+            let settings = Settings { cleanup: true, style, ..Settings::default() };
+            let (text, note) = clean_transcript(&settings, raw, |_| Ok(one_filler.into()));
+            assert_eq!((text.as_str(), note.as_str()), (one_filler, ""), "{style:?}");
+
+            for bad in [format!("{one_filler} 🎉"), format!("```\n{one_filler}\n```")] {
+                let (text, note) = clean_transcript(&settings, raw, |_| Ok(bad.clone()));
+                assert_eq!(
+                    text,
+                    "basically, like, we need to make paste instant instead of typing letter by letter",
+                    "{style:?} {bad}"
+                );
+                assert!(note.contains("Formatting changed too much"), "{note}");
+            }
+
+            // A snippet fills in its emoji after the check.
+            let settings = Settings {
+                snippets: vec![validate_snippet("party time", "Party time! 🎉").unwrap()],
+                ..settings
+            };
+            let outcome = resolve_dictation_outcome(
+                &settings,
+                "um we shipped the new build today so party time",
+                crate::app_tone::TonePreset::Default,
+                None,
+                |_| Ok("We shipped the new build today so party time".into()),
+            );
+            assert_eq!(
+                outcome,
+                TranscriptResult::Deliver {
+                    cleaned: "We shipped the new build today so Party time! 🎉".into(),
+                    note: String::new(),
+                },
+                "{style:?}"
+            );
+        }
+    }
+
+    #[test]
     fn style_tighten_accepts_trigger_preserving_condensation_and_rejects_trigger_drop() {
         use crate::app_tone::TonePreset;
         use crate::snippets::validate_snippet;

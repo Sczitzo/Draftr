@@ -1,6 +1,7 @@
 //! Presentation checks for Draftr (MIT, Sczitzo).
 
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 static WORD: LazyLock<Regex> =
@@ -37,6 +38,15 @@ static PREAMBLE: LazyLock<Regex> = LazyLock::new(|| {
 ).unwrap()
 });
 static BACKTICKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`+").unwrap());
+/// One emoji, with its skin tone and joined parts. Symbols that show as plain text (♪, ☐, ™) are not emoji.
+static EMOJI: LazyLock<Regex> = LazyLock::new(|| {
+    let first = r"(?:[\p{Emoji_Presentation}❤[\p{Extended_Pictographic}&&[\x{1F000}-\x{1FFFF}]]]|[\p{Extended_Pictographic}--©®™]\x{FE0F})";
+    let extra = r"[\x{FE0F}\p{Emoji_Modifier}\x{E0020}-\x{E007F}]*";
+    Regex::new(&format!(
+        r"\p{{Regional_Indicator}}{{2}}|[0-9#*]\x{{FE0F}}?\x{{20E3}}|{first}{extra}(?:\x{{200D}}\p{{Extended_Pictographic}}{extra})*"
+    ))
+    .unwrap()
+});
 static URL_SPAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\b(?:https?://|www\.)[^\s<>"'`)\]]+"#).unwrap());
 static EMAIL_SPAN: LazyLock<Regex> =
@@ -658,6 +668,91 @@ fn without_comma_fillers(raw: &str) -> String {
     result
 }
 
+/// `raw` without the comma-separated fillers that `cleaned` left out. Each one may stay or go on its own.
+fn without_dropped_fillers(raw: &str, cleaned: &str) -> String {
+    let after = words(cleaned);
+    let after = ordered_words(&after);
+    let parts: Vec<&str> = raw.split(',').collect();
+    // How many of the cleaned words `part` accounts for, after the first `used` of them.
+    let follow = |part: &[String], mut used: usize| {
+        for word in part.iter().filter(|word| !filler(word)) {
+            if used > 0 && after[used - 1] == word {
+                continue;
+            }
+            if !after.get(used).is_some_and(|next| words_match_loose(next, word)) {
+                return None;
+            }
+            used += 1;
+        }
+        Some(used)
+    };
+    // For each part: the counts it can reach, each with the count before it and whether it was kept.
+    let mut steps: Vec<BTreeMap<usize, (usize, bool)>> = Vec::with_capacity(parts.len());
+    let mut reached = vec![0];
+    for (i, part) in parts.iter().enumerate() {
+        let may_go = i > 0 && i + 1 < parts.len() && SPOKEN_FILLER.is_match(part);
+        let part = words(part);
+        let mut step = BTreeMap::new();
+        for used in reached {
+            if let Some(now) = follow(&part, used) {
+                step.insert(now, (used, true));
+            }
+            if may_go {
+                step.entry(used).or_insert((used, false));
+            }
+        }
+        reached = step.keys().copied().collect();
+        // A very long run of fillers has too many ways to match. Callers also try all and none.
+        if reached.len() > 64 {
+            return raw.to_owned();
+        }
+        steps.push(step);
+    }
+    let mut used = after.len();
+    let mut kept = Vec::with_capacity(parts.len());
+    for (part, step) in parts.iter().zip(&steps).rev() {
+        let Some(&(before, keep)) = step.get(&used) else {
+            return raw.to_owned();
+        };
+        if keep {
+            kept.push(*part);
+        }
+        used = before;
+    }
+    kept.reverse();
+    kept.join(",")
+}
+
+/// The word checks do not see emoji or code fences. The answer may not add, swap or lose one.
+/// A spoken "emoji" or "smiley" may become one emoji, and "emojis" several.
+fn keeps_emoji_and_fences(raw: &str, formatted: &str) -> bool {
+    let fences = |text| tokens(&BACKTICKS, text).filter(|run| run.len() >= 3).count();
+    if fences(raw) != fences(formatted) {
+        return false;
+    }
+    let emoji = |text| tokens(&EMOJI, text).map(|e| e.replace('\u{FE0F}', "")).collect::<Vec<_>>();
+    let mut missing: BTreeMap<String, isize> = BTreeMap::new();
+    for one in emoji(raw) {
+        *missing.entry(one).or_default() += 1;
+    }
+    for one in emoji(formatted) {
+        *missing.entry(one).or_default() -= 1;
+    }
+    if missing.values().any(|&count| count > 0) {
+        return false;
+    }
+    let added = -missing.values().sum::<isize>();
+    if added == 0 {
+        return true;
+    }
+    let (before, after) = (words(raw), words(formatted));
+    let used_up = |names: &[&str]| {
+        let count = |list: &[String]| list.iter().filter(|word| names.contains(&word.as_str())).count() as isize;
+        count(&before) - count(&after)
+    };
+    used_up(&["emojis"]) > 0 || added <= used_up(&["emoji", "emoji's", "emoticon", "smiley", "winky"])
+}
+
 fn is_possessive_s_pair(a: &str, b: &str) -> bool {
     let check = |plain: &str, poss: &str| {
         plain.len() >= 3
@@ -703,7 +798,8 @@ fn operator_contexts_match(a: &[(Vec<String>, &str)], b: &[(Vec<String>, &str)])
         })
 }
 
-fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
+/// `sources` are `raw` and the versions of it without some of its fillers. The answer must match one.
+fn same_words(raw: &str, sources: &[&str], cleaned: &str, vocabulary: &str) -> bool {
     let before = words(raw);
     let after = words(cleaned);
     if before.is_empty() || after.is_empty() || after.len() > before.len() * 5 / 4 + 2 {
@@ -743,9 +839,10 @@ fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
             return false;
         }
     }
-    let check = |source: &[String]| {
-        let src_ord = ordered_words(source);
-        let aft_ord = ordered_words(&after);
+    let aft_ord = ordered_words(&after);
+    sources.iter().any(|source| {
+        let source = words(source);
+        let src_ord = ordered_words(&source);
         src_ord.len() == aft_ord.len()
             && src_ord
                 .iter()
@@ -754,8 +851,7 @@ fn same_words(raw: &str, cleaned: &str, vocabulary: &str) -> bool {
             && after
                 .iter()
                 .all(|word| source.iter().any(|s| words_match_loose(s, word)))
-    };
-    check(&before) || check(&words(&without_comma_fillers(raw)))
+    })
 }
 
 fn operator_context(text: &str) -> Vec<(Vec<String>, &str)> {
@@ -1863,6 +1959,7 @@ fn reconcile_raw_with_vocab(raw: &str, formatted: &str, vocabulary: &str) -> Str
 fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
     if !tokens(&ARROW, raw).eq(tokens(&ARROW, formatted))
         || !technical_literals_match(raw, formatted)
+        || !keeps_emoji_and_fences(raw, formatted)
     {
         return false;
     }
@@ -1882,10 +1979,11 @@ fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let no_fillers = without_comma_fillers(raw);
+    let some_fillers = without_dropped_fillers(raw, &content);
+    let sources = [raw, no_fillers.as_str(), some_fillers.as_str()];
     let context = operator_context(&content);
-    if !operator_contexts_match(&operator_context(raw), &context)
-        && !operator_contexts_match(&operator_context(&without_comma_fillers(raw)), &context)
-    {
+    if !sources.iter().any(|source| operator_contexts_match(&operator_context(source), &context)) {
         return false;
     }
     if ARROW.is_match(raw) {
@@ -1907,7 +2005,7 @@ fn is_safe_strict(raw: &str, formatted: &str, vocabulary: &str) -> bool {
         && final_code
             .iter()
             .all(|(_, value)| raw.to_lowercase().contains(&value.to_lowercase()))
-        && same_words(raw, &content, vocabulary)
+        && same_words(raw, &sources, &content, vocabulary)
 }
 
 pub(crate) fn is_safe(raw: &str, formatted: &str, vocabulary: &str) -> bool {
@@ -3208,6 +3306,7 @@ fn is_safe_tighten(
 
     if !tokens(&ARROW, src).eq(tokens(&ARROW, formatted))
         || !technical_literals_match(src, formatted)
+        || !keeps_emoji_and_fences(src, formatted)
     {
         return false;
     }
@@ -3237,6 +3336,7 @@ fn is_safe_tighten(
         let clean_src = without_comma_fillers(src);
         if !operator_segments_match_tighten(src, &content)
             && !operator_segments_match_tighten(&clean_src, &content)
+            && !operator_segments_match_tighten(&without_dropped_fillers(src, &content), &content)
         {
             return false;
         }
@@ -11101,6 +11201,138 @@ see you Monday."),
         for (input, expected) in tech_cases {
             let (out, _) = apply_vocab_postpass_with_exclusions(input, vocab, &[]);
             assert_eq!(out, expected, "technical utterance capitalization mismatch");
+        }
+    }
+
+    const PASTE_RAW: &str =
+        "um, basically, like, we need to make paste instant instead of, uh, typing letter by letter";
+
+    fn wrong_verdicts(cases: &[(&str, &str, &str, bool)]) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for style in [Style::Clean, Style::Tighten] {
+            for (raw, out, vocab, good) in cases {
+                if prepare_dictation(raw, vocab).is_safe_output_for_style(out, style, &[]) != *good {
+                    wrong.push(format!("{style:?} should be {good}: {raw:?} -> {out:?}"));
+                }
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn each_comma_filler_may_stay_or_go() {
+        let wrong = wrong_verdicts(&[
+            (PASTE_RAW, "Basically, we need to make paste instant instead of typing letter by letter.", "", true),
+            (PASTE_RAW, "Like, we need to make paste instant instead of typing letter by letter.", "", true),
+            (PASTE_RAW, "We need to make paste instant instead of typing letter by letter.", "", true),
+            (PASTE_RAW, "Basically, like, we need to make paste instant instead of typing letter by letter.", "", true),
+            (PASTE_RAW, "Basically, we must make paste instant instead of typing letter by letter.", "", false),
+            (PASTE_RAW, "Basically, we don't need to make paste instant instead of typing letter by letter.", "", false),
+            (PASTE_RAW, "Basically, make typing instant instead of paste letter by letter.", "", false),
+            // The same filler twice, one kept.
+            ("we should, like, test it and, like, ship it", "We should test it and, like, ship it.", "", true),
+            ("we should, like, test it and, like, ship it", "We should, like, test it and ship it.", "", true),
+            // A filler followed by the same words in earnest.
+            ("well, you know, basically, you know what I mean", "Well, basically, you know what I mean.", "", true),
+            // A repeat on both sides of a dropped filler.
+            ("we, like, we need, basically, more time", "We need, basically, more time.", "", true),
+            // Operators, flags, numbers and names next to a kept filler.
+            ("um, basically, like, check if x < 10 today", "Basically, check if x < 10 today.", "", true),
+            ("um, basically, like, check if x < 10 today", "Basically, check if x > 10 today.", "", false),
+            ("um, basically, like, check if x < 10 today", "Basically, check if x < 11 today.", "", false),
+            ("um, basically, like, run it with --locked now", "Basically, run it with --locked now.", "", true),
+            ("um, basically, like, run it with --locked now", "Basically, run it now.", "", false),
+            ("um, basically, like, do not ask Sarah again", "Basically, do not ask Sarah again.", "", true),
+            ("um, basically, like, do not ask Sarah again", "Basically, do ask Sarah again.", "", false),
+            ("um, basically, like, do not ask Sarah again", "Basically, do not ask again.", "", false),
+            ("if x == 5, basically, like, stop the job", "If x == 5, like, stop the job.", "", true),
+            // The next clause repeats the dropped filler in earnest.
+            ("um we need a smoke test, like, (like last time) before release", "We need a smoke test (like last time) before release.", "", true),
+            // A dictionary word is never a filler.
+            ("um, basically, like, we need more time", "Basically, we need more time.", "Like", false),
+        ]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_long_run_of_fillers_is_checked_quickly() {
+        let run = "you know, ".repeat(3000);
+        let raw = format!("well, {run}we need more time");
+        let start = std::time::Instant::now();
+        assert!(is_safe_for_style(&raw, &raw, "", Style::Clean, &[]));
+        assert!(is_safe_for_style(&raw, "Well, we need more time.", "", Style::Clean, &[]));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn clean_keeps_like_and_basically_when_they_are_real_words() {
+        let mut wrong = Vec::new();
+        for (raw, out) in [
+            ("I like it", "I it."),
+            ("it looks like rain", "It looks rain."),
+            ("basically, like, I like it", "Basically, like, I it."),
+            ("um, basically, like, I like the blue one", "Basically, I the blue one."),
+            ("um, basically, like, it looks like rain today", "Basically, it looks rain today."),
+            ("the plan is basically done", "The plan is done."),
+        ] {
+            if is_safe_for_style(raw, out, "", Style::Clean, &[]) {
+                wrong.push(format!("Clean: {raw} -> {out}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn added_emoji_and_code_blocks_are_refused() {
+        let good = "We need to make paste instant instead of typing letter by letter.";
+        let mut cases = vec![(PASTE_RAW.to_owned(), good.to_owned(), "", true)];
+        for emoji in ["🎉", "👍🏽", "❤️", "🇨🇦", "👩‍💻", "✅", "1️⃣"] {
+            cases.push((PASTE_RAW.into(), format!("{good} {emoji}"), "", false));
+            cases.push((PASTE_RAW.into(), format!("{emoji} {good}"), "", false));
+            // Already in the words: it stays, and is neither swapped nor doubled.
+            let said = format!("um we shipped the new build today {emoji}");
+            cases.push((said.clone(), format!("We shipped the new build today {emoji}"), "", true));
+            cases.push((said.clone(), "We shipped the new build today.".into(), "", false));
+            cases.push((said.clone(), "We shipped the new build today 🐢".into(), "", false));
+            cases.push((said, format!("We shipped the new build today {emoji} {emoji}"), "", false));
+        }
+        for fenced in [
+            format!("```\n{good}\n```"),
+            format!("```{good}```"),
+            format!("````\n{good}\n````"),
+            format!("```\n{good}"),
+        ] {
+            cases.push((PASTE_RAW.into(), fenced, "", false));
+        }
+        let code = "```\nlet total\n```";
+        cases.push((code.into(), code.into(), "", true));
+        // Ordinary inline code and typographic marks are not emoji.
+        cases.push(("um please run cargo test now".into(), "Please run `cargo test` now.".into(), "", true));
+        cases.push(("um it’s the Acme™ build — ready".into(), "It's the Acme build… ready.".into(), "", true));
+        // Neither are music notes and plain symbols.
+        cases.push(("♪ um thanks for watching tonight ♪".into(), "Thanks for watching tonight.".into(), "", true));
+        cases.push(("um press ✔ to save the file".into(), "Press ✓ to save the file.".into(), "", true));
+        // A different flag, a lone skin tone.
+        cases.push(("um go 🏴󠁧󠁢󠁥󠁮󠁧󠁿 today".into(), "Go 🏴󠁧󠁢󠁳󠁣󠁴󠁿 today.".into(), "", false));
+        cases.push(("um go now please".into(), "Go now please 🏽".into(), "", false));
+        // A dictionary entry may carry its own emoji.
+        cases.push(("um open party time now".into(), "Open Party Time 🎉 now.".into(), "Party Time 🎉", true));
+        let cases: Vec<_> = cases.iter().map(|(r, o, v, g)| (r.as_str(), o.as_str(), *v, *g)).collect();
+        let wrong = wrong_verdicts(&cases);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Tighten may turn a spoken "emoji" into one, and only one.
+        let raw = "thanks so much for all of your help with the launch party emoji";
+        for (out, ok) in [
+            ("Thanks so much for all of your help with the launch 🎉", true),
+            ("Thanks so much for all of your help with the launch 🎉🎉", false),
+            ("Thanks so much for all of your help with the launch party emoji 🎉", false),
+        ] {
+            assert_eq!(is_safe_for_style(raw, out, "", Style::Tighten, &[]), ok, "{out}");
+        }
+        for (said, shown) in [("two party emojis", "🎉🎉"), ("smiley face", "🙂"), ("winky face", "😉")] {
+            let raw = format!("thanks so much for all of your help with the launch today {said}");
+            let out = format!("Thanks so much for all of your help with the launch today {shown}");
+            assert!(is_safe_for_style(&raw, &out, "", Style::Tighten, &[]), "{said}");
         }
     }
 }
