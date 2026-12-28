@@ -5317,7 +5317,7 @@ fn speech_advice(view: &UiView<'_>) -> Option<speech_picks::Advice> {
     speech_picks::advice(active, &spoken_language(view), &installed, &ms.saved_benchmarks)
 }
 
-fn best_benchmarked_writing(view: &UiView<'_>) -> Option<String> {
+fn best_benchmarked_writing(view: &UiView<'_>) -> Vec<String> {
     let ms = view.model_status;
     let mut candidates: Vec<(String, &models::BenchmarkRecord)> = Vec::new();
     for entry in LOCAL_LLM_CATALOG {
@@ -5334,18 +5334,16 @@ fn best_benchmarked_writing(view: &UiView<'_>) -> Option<String> {
             candidates.push((key, rec));
         }
     }
-    candidates
-        .into_iter()
-        .max_by(|(_, a), (_, b)| {
-            a.effective_score_pct()
-                .cmp(&b.effective_score_pct())
-                .then_with(|| {
-                    b.median_seconds
-                        .partial_cmp(&a.median_seconds)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-        })
-        .map(|(key, _)| key)
+    models::top_writing_keys(&candidates, view.settings.style)
+}
+
+/// What a one-line summary says instead of a score that would mislead.
+fn unfair_score(rec: &models::BenchmarkRecord, style: crate::storage::Style) -> Option<&'static str> {
+    if rec.is_incomplete() {
+        Some("speed test incomplete")
+    } else {
+        rec.not_comparable(style).map(|_| "speed test not comparable")
+    }
 }
 
 fn render_benchmark_score_strip(
@@ -5353,6 +5351,7 @@ fn render_benchmark_score_strip(
     p: &Palette,
     rec: Option<&models::BenchmarkRecord>,
     empty_hint: &str,
+    style: crate::storage::Style,
 ) {
     let Some(rec) = rec else {
         ui.label(RichText::new(empty_hint).size(12.0).color(p.muted));
@@ -5394,7 +5393,10 @@ fn render_benchmark_score_strip(
             );
         });
     } else {
-        let bar_col = if pct >= 85 {
+        let not_comparable = rec.not_comparable(style);
+        let bar_col = if not_comparable.is_some() {
+            p.muted
+        } else if pct >= 85 {
             p.green
         } else if pct >= 60 {
             p.amber
@@ -5403,12 +5405,15 @@ fn render_benchmark_score_strip(
         };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
-            paint_bench_bar(ui, p, ratio, bar_col);
+            let result = if rec.is_incomplete() {
+                ui.label(RichText::new("Incomplete").size(11.5).strong().color(p.amber));
+                rec.answered_score()
+            } else {
+                paint_bench_bar(ui, p, ratio, bar_col);
+                format!("{}/{} ({pct}%)", rec.passed, rec.cases)
+            };
             let lbl = ui.label(
-                RichText::new(format!(
-                    "{}/{} ({pct}%)  {:.2}s median",
-                    rec.passed, rec.cases, rec.median_seconds
-                ))
+                RichText::new(format!("{result}  {:.2}s median", rec.median_seconds))
                 .font(FontId::monospace(11.5))
                 .color(p.fg),
             );
@@ -5422,6 +5427,9 @@ fn render_benchmark_score_strip(
             };
             ui.label(RichText::new(meta).size(11.5).color(p.muted));
         });
+        if let Some(why) = not_comparable {
+            ui.add(egui::Label::new(RichText::new(why).size(11.5).color(p.muted)).wrap());
+        }
     }
     if !rec.summary_note.is_empty() {
         ui.add(egui::Label::new(RichText::new(&rec.summary_note).size(11.5).color(p.amber)).wrap());
@@ -5971,16 +5979,12 @@ pub(crate) fn render_voice_ai(
                     let bid = resolved_builtin_model_id(view);
                     let rec_key = models::benchmark_key_builtin(bid);
                     if let Some(rec) = ms.saved_benchmarks.results.get(&rec_key) {
-                        format!(
-                            "{} {} — {}/{} ({}%), {:.2}s median · {}",
-                            ai.backend_tag,
-                            ai.model_label,
-                            rec.passed,
-                            rec.cases,
-                            rec.effective_score_pct(),
-                            rec.median_seconds,
-                            ai.status_label
-                        )
+                        let result = if let Some(why) = unfair_score(rec, view.settings.style) {
+                            why.to_owned()
+                        } else {
+                            format!("{}/{} ({}%), {:.2}s median", rec.passed, rec.cases, rec.effective_score_pct(), rec.median_seconds)
+                        };
+                        format!("{} {} — {result} · {}", ai.backend_tag, ai.model_label, ai.status_label)
                     } else {
                         let rec = if bid == "qwen2.5-1.5b" {
                             "Recommended fast default, "
@@ -5991,10 +5995,14 @@ pub(crate) fn render_voice_ai(
                     }
                 } else if ai.status_label == "ready on Ollama" {
                     if let Some(rec) = ms.saved_benchmarks.results.get(ai.model_label.as_str()) {
-                        format!(
-                            "Ollama {} — {}/{} passed, {:.2}s median",
-                            ai.model_label, rec.passed, rec.cases, rec.median_seconds
-                        )
+                        if let Some(why) = unfair_score(rec, view.settings.style) {
+                            format!("Ollama {} — {why}", ai.model_label)
+                        } else {
+                            format!(
+                                "Ollama {} — {}/{} passed, {:.2}s median",
+                                ai.model_label, rec.passed, rec.cases, rec.median_seconds
+                            )
+                        }
                     } else {
                         format!("Ollama {} — {}", ai.model_label, ai.status_label)
                     }
@@ -6592,6 +6600,7 @@ fn render_voice_drilldown(
                                                 p,
                                                 saved_rec,
                                                 "Not benchmarked yet — click Benchmark to measure word accuracy & speed",
+                                                view.settings.style,
                                             );
                                         } else if entry.id == APPLE_SPEECH_ID {
                                             ui.add_space(4.0);
@@ -7030,7 +7039,8 @@ fn render_voice_drilldown(
 
                             let action_busy = ms.install_active || ms.benchmark_active;
                             if state.voice_ai_tab == 0 {
-                                let top_key = best_benchmarked_writing(view);
+                                let top_keys = best_benchmarked_writing(view);
+                                let top_label = if top_keys.len() > 1 { "Tied for top score" } else { "Top benchmarked" };
                                 let resolved_builtin = resolved_builtin_model_id(view);
                                 let mut any_installed = false;
 
@@ -7085,7 +7095,7 @@ fn render_voice_drilldown(
                                         let active =
                                             ai.using_builtin && resolved_builtin == entry.id;
                                         let bench_key = models::benchmark_key_builtin(entry.id);
-                                        let is_top = top_key.as_deref() == Some(bench_key.as_str());
+                                        let is_top = top_keys.contains(&bench_key);
                                         let benching_this = ms.benchmark_active
                                             && ms.benchmark_target_kind == "builtin"
                                             && ms.benchmark_target_id == entry.id;
@@ -7117,7 +7127,7 @@ fn render_voice_drilldown(
                                                     );
                                                     if is_top {
                                                         ui.label(
-                                                            RichText::new("Top benchmarked")
+                                                            RichText::new(top_label)
                                                                 .size(11.5)
                                                                 .strong()
                                                                 .color(p.green),
@@ -7159,6 +7169,7 @@ fn render_voice_drilldown(
                                                         p,
                                                         saved_rec,
                                                         "Not benchmarked yet — click Benchmark to test dictation cleanup",
+                                                        view.settings.style,
                                                     );
                                                     if !ms.benchmark_active
                                                         && ms.benchmark_target_kind == "builtin"
@@ -7280,7 +7291,7 @@ fn render_voice_drilldown(
                                             )
                                             .is_some());
                                     let bench_key = models::benchmark_key_ollama(m);
-                                    let is_top = top_key.as_deref() == Some(bench_key.as_str());
+                                    let is_top = top_keys.contains(&bench_key);
                                     let is_rec =
                                         m == "qwen3.5:4b" || m.starts_with("qwen3.5:4b:");
                                     let benching_this = ms.benchmark_active
@@ -7316,7 +7327,7 @@ fn render_voice_drilldown(
                                                 );
                                                 if is_top {
                                                     ui.label(
-                                                        RichText::new("Top benchmarked")
+                                                        RichText::new(top_label)
                                                             .size(11.5)
                                                             .strong()
                                                             .color(p.green),
@@ -7349,6 +7360,7 @@ fn render_voice_drilldown(
                                                     p,
                                                     saved_rec,
                                                     empty_hint,
+                                                    view.settings.style,
                                                 );
                                                 if !ms.benchmark_active
                                                     && ms.benchmark_target_kind == "ollama"
@@ -12840,6 +12852,158 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }]);
             assert_eq!(state.voice_modal, 0);
+        }
+    }
+
+    #[test]
+    fn writing_scores_say_when_they_are_incomplete_not_comparable_or_tied() {
+        use crate::models::{BenchmarkRecord, SavedBenchmarks};
+        let rec = |passed, failed, style: &str, note: &str| BenchmarkRecord {
+            passed,
+            cases: models::writing_samples(),
+            failed_cases: failed,
+            median_seconds: 0.2,
+            recorded: "2026-12-02".into(),
+            style: style.into(),
+            task: "writing".into(),
+            summary_note: note.into(),
+            ..Default::default()
+        };
+        let all = [
+            ("errored:1b", rec(4, models::writing_samples() - 4, "clean", "10 sample(s) errored: Ollama isn't running")),
+            ("other:1b", rec(11, 0, "tighten", "")),
+            ("tied:1b", rec(10, 0, "clean", "")),
+            ("tied:2b", rec(10, 0, "clean", "")),
+        ];
+        let settings = Settings { style: crate::storage::Style::Clean, ..Settings::default() };
+        let p = crate::theme::ThemeId::ClassicBlueprint.palette();
+        for width in [480.0, 900.0] {
+            // Everything, then only one of the tied models.
+            for (shown, tied) in [(4, 2), (3, 0)] {
+                let names: Vec<String> = all[..shown].iter().map(|(n, _)| (*n).to_owned()).collect();
+                let status = ModelStatusSnapshot {
+                    saved_benchmarks: SavedBenchmarks {
+                        results: all.iter().map(|(n, r)| ((*n).to_owned(), r.clone())).collect(),
+                    },
+                    ..Default::default()
+                };
+                let view = UiView {
+                    models: &names,
+                    ollama_available: true,
+                    model_status: &status,
+                    ..crate::ui::make_test_view(Page::Settings, &settings)
+                };
+                let ctx = egui::Context::default();
+                let mut fonts = egui::FontDefinitions::default();
+                let prop = fonts.families[&egui::FontFamily::Proportional].clone();
+                for fam in ["semibold", "humanist", "serif"] {
+                    fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+                }
+                ctx.set_fonts(fonts);
+                crate::theme::apply(&ctx, &p, 1.0);
+                let mut state = SettingsUiState {
+                    section: SettingsSection::VoiceAi,
+                    voice_modal: 2,
+                    ..Default::default()
+                };
+                let mut texts = Vec::new();
+                for _ in 0..2 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1600.0))),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_voice_ai(ui, &p, &view, &mut state, &mut Vec::new());
+                        });
+                    });
+                    texts.clear();
+                    out.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+                }
+                let count = |what: &str| texts.iter().filter(|(t, _)| t.contains(what)).count();
+                let at = format!("{width} wide, {shown} models: {texts:?}");
+                assert_eq!(count("Incomplete"), 1, "{at}");
+                assert_eq!(count("4 of 4 answered samples passed"), 1, "{at}");
+                assert_eq!(count("4/"), 0, "{at}");
+                assert_eq!(count("Not comparable: tested with a different cleanup style"), 1, "{at}");
+                assert_eq!(count("Tied for top score"), tied, "{at}");
+                assert_eq!(count("Top benchmarked"), usize::from(tied == 0), "{at}");
+                for (text, rect) in &texts {
+                    if ["Incomplete", "Not comparable", "Tied for"].iter().any(|w| text.contains(w)) {
+                        assert!(rect.right() <= width, "{text} runs off the screen at {rect:?}, {width} wide");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_ai_model_row_never_shows_a_misleading_score() {
+        use crate::models::{BenchmarkRecord, SavedBenchmarks};
+        use crate::storage::{LocalAiBackend, Style};
+        let p = crate::theme::ThemeId::ClassicBlueprint.palette();
+        let ids: std::collections::HashSet<String> = ["qwen2.5-1.5b".to_owned()].into();
+        let names = vec!["one:1b".to_owned()];
+        for (backend, key) in [(LocalAiBackend::Ollama, "one:1b"), (LocalAiBackend::BuiltIn, "builtin:qwen2.5-1.5b")] {
+            for (failed, tested, says, score) in [
+                (0, "clean", "11/14", true),
+                (1, "clean", "speed test incomplete", false),
+                (0, "tighten", "speed test not comparable", false),
+            ] {
+                let settings = Settings {
+                    style: Style::Clean,
+                    cleanup: true,
+                    local_ai_backend: backend,
+                    local_ai_model_id: "qwen2.5-1.5b".into(),
+                    local_model: "one:1b".into(),
+                    ..Settings::default()
+                };
+                let rec = BenchmarkRecord {
+                    passed: 11,
+                    cases: models::writing_samples(),
+                    failed_cases: failed,
+                    style: tested.into(),
+                    task: "writing".into(),
+                    ..Default::default()
+                };
+                let status = ModelStatusSnapshot {
+                    saved_benchmarks: SavedBenchmarks { results: [(key.to_owned(), rec)].into() },
+                    ..Default::default()
+                };
+                let stores = crate::ui::test_stores();
+                let runtime = crate::local_llm::LocalLlmStatus { runtime_installed: true, ..stores.local_llm_status.clone() };
+                let view = UiView {
+                    models: &names,
+                    ollama_available: true,
+                    model_status: &status,
+                    local_llm_status: &runtime,
+                    installed_local_llm_ids: &ids,
+                    ..crate::ui::make_test_view(Page::Settings, &settings)
+                };
+                let ctx = egui::Context::default();
+                let mut fonts = egui::FontDefinitions::default();
+                let prop = fonts.families[&egui::FontFamily::Proportional].clone();
+                for fam in ["semibold", "humanist", "serif"] {
+                    fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+                }
+                ctx.set_fonts(fonts);
+                crate::theme::apply(&ctx, &p, 1.0);
+                let mut state = SettingsUiState { section: SettingsSection::VoiceAi, ..Default::default() };
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1600.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_voice_ai(ui, &p, &view, &mut state, &mut Vec::new());
+                    });
+                });
+                let mut texts = Vec::new();
+                out.shapes.iter().for_each(|c| collect_modal_texts(&c.shape, &mut texts));
+                let all: String = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+                assert!(all.contains(says), "{key}, {tested}, {failed} errors: {all}");
+                assert_eq!(all.contains("11/14"), score, "{key}: {all}");
+            }
         }
     }
 

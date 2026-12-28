@@ -68,6 +68,9 @@ fn model(ui: &mut Ui, cx: &mut Cx<'_, '_>, m: Model<'_>) {
 
 /// How a model did in its speed test.
 fn score(rec: &models::BenchmarkRecord) -> String {
+    if rec.is_incomplete() {
+        return format!("Incomplete: {}, {:.2} seconds each", rec.answered_score(), rec.median_seconds);
+    }
     if rec.effective_task() != "speech" {
         return format!("{} of {} right, {:.2} seconds each", rec.passed, rec.cases, rec.median_seconds);
     }
@@ -321,8 +324,9 @@ fn writing_models(ui: &mut Ui, cx: &mut Cx<'_, '_>, ai: &ActiveAiSummary) {
     let free = !busy(cx);
     let best = best_benchmarked_writing(view);
     let small = |key: &str, good_for: Option<&str>, about: String| {
-        let good_for = if best.as_deref() == Some(key) { Some("Best in your speed tests") } else { good_for };
-        lines([Some(good_for.map_or(about.clone(), |g| format!("{g}. {about}"))), ms.saved_benchmarks.results.get(key).map(score), None])
+        let good_for = if best.iter().any(|b| b == key) { Some(if best.len() > 1 { "Tied for best in your speed tests" } else { "Best in your speed tests" }) } else { good_for };
+        let rec = ms.saved_benchmarks.results.get(key);
+        lines([Some(good_for.map_or(about.clone(), |g| format!("{g}. {about}"))), rec.map(score), rec.and_then(|r| r.not_comparable(view.settings.style))])
     };
     let getting = |kind: &str, id: &str| ms.install_active && ms.install_kind == kind && ms.install_target_id == id;
     // What is here already comes first.
@@ -469,7 +473,11 @@ fn tests(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
         let small = rec.map_or("Not tested yet".to_owned(), |r| {
             let load = r.load_seconds.map(|s| format!(", {s:.1} seconds to load")).unwrap_or_default();
             let clips = if r.effective_task() == "speech" { format!(". {} of {} clips, {:.2} seconds each", r.passed, r.cases, r.median_seconds) } else { String::new() };
-            lines([Some(format!("{}{clips}{load}", score(r))), Some(format!("Tested {}", r.recorded)), (!r.summary_note.is_empty()).then(|| r.summary_note.clone())])
+            let tested = match r.not_comparable(view.settings.style) {
+                Some(why) => format!("Tested {}. {why}", r.recorded),
+                None => format!("Tested {}", r.recorded),
+            };
+            lines([Some(format!("{}{clips}{load}", score(r))), Some(tested), (!r.summary_note.is_empty()).then(|| r.summary_note.clone())])
         });
         let running = ms.benchmark_active && ms.benchmark_target_kind == kind && ms.benchmark_target_id == id;
         let label = if rec.is_some() { "Test again" } else { "Test" };
