@@ -3614,7 +3614,8 @@ mod tests {
                         }),
                         None => cleanup::clean_dictation_cancelable(&s, prepared.model_input(), None),
                     };
-                    let out = res.unwrap_or_else(|e| format!("ERROR {e}"));
+                    // Provider errors can quote a request, so their text stays out of the printed log.
+                    let out = res.unwrap_or_else(|_| "ERROR: no answer".into());
                     let ok = eval_benchmark_case(case, case.raw, &prepared, &out, s.style);
                     let safe = prepared.is_safe_output_for_style(out.trim(), s.style, &[]);
                     passed += u32::from(ok);
