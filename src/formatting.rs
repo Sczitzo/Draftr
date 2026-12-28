@@ -3316,14 +3316,19 @@ fn loses_real_like(src: &str, before: &[String], kept: &[bool]) -> bool {
     near = None;
     for i in (0..len).rev() {
         nexts[i] = near;
-        // The answer may cut an article together with the "like".
-        if !is_filler[i] && (kept[i] || !matches!(before[i].as_str(), "a" | "an" | "the")) {
+        // The answer may cut an article or a "to" together with the "like".
+        if !is_filler[i] && (kept[i] || !matches!(before[i].as_str(), "a" | "an" | "the" | "to")) {
             near = Some(i);
         }
     }
     (0..len).filter(|&i| before[i] == "like" && !kept[i]).any(|i| {
         let left = src[..starts[i]].trim_end();
-        let right = src[starts[i]..].trim_start_matches(char::is_alphanumeric).trim_start();
+        let right = src[starts[i]..].trim_start_matches(char::is_alphanumeric);
+        // The word "like" in quotes, and "like-minded".
+        if left.ends_with(['"', '“', '\'', '‘', '`']) || right.starts_with('-') {
+            return true;
+        }
+        let right = right.trim_start();
         // A pause before it marks a filler. In "I, uh, like it" the pause belongs to the "uh".
         let pause = left.chars().next_back().is_none_or(|c| !c.is_alphanumeric());
         if pause && (right.starts_with(',') || i == 0 || !is_vocal_filler_word(&before[i - 1])) {
@@ -3353,33 +3358,16 @@ fn loses_real_like(src: &str, before: &[String], kept: &[bool]) -> bool {
         };
         // "Kind of like how it looks" is no "of like ten".
         let kind_of = before[prev] == "of" && prev > 0 && matches!(before[prev - 1].as_str(), "kind" | "sort");
-        !like_is_filler_between(if kind_of { "" } else { &before[prev] }, &before[next..])
+        !like_is_filler_between(if kind_of { "" } else { &before[prev] }, &before[next])
     })
 }
 
-/// "Like" with no pause around it: is it a filler after `prev` and before `rest`?
-fn like_is_filler_between(prev: &str, rest: &[String]) -> bool {
-    let next = rest[0].as_str();
-    let then = rest.get(1).map_or("", String::as_str);
-    if matches!((next, then), ("you", "know") | ("i", "mean")) {
-        return true;
-    }
-    // "It took like ten minutes", "costs like a hundred dollars".
-    let amount = |word: &str| {
-        is_number_like(word) || matches!(word, "hundred" | "thousand" | "million" | "couple" | "few" | "lot" | "bunch" | "dozen")
-    };
-    let wish = matches!(
-        prev,
-        "i" | "you" | "we" | "they" | "to" | "would" | "not" | "more"
-            | "i'd" | "you'd" | "we'd" | "they'd" | "he'd" | "she'd" | "who'd"
-    );
-    if !wish && (amount(next) || next == "a" && amount(then)) {
-        return true;
-    }
-    // "We like went home", "I like never know". A verb cannot follow the verb "like".
+/// "Like" with no pause around it: is it a filler after `prev` and before `next`?
+fn like_is_filler_between(prev: &str, next: &str) -> bool {
+    // "We like went home", "I like never know". These rarely follow a real "like".
     if matches!(
         next,
-        "never" | "always" | "probably" | "totally" | "completely" | "kind" | "want" | "wanted" | "went"
+        "never" | "always" | "probably" | "totally" | "completely" | "want" | "wanted" | "went"
             | "go" | "get" | "got" | "need" | "needed" | "know" | "knew" | "think" | "thought" | "forgot"
             | "tried" | "started" | "finished" | "make" | "tell" | "ask" | "send"
     ) {
@@ -3391,12 +3379,12 @@ fn like_is_filler_between(prev: &str, rest: &[String]) -> bool {
     if matches!(prev, "and" | "but" | "or" | "because" | "if" | "when" | "then" | "that" | "know" | "mean") {
         return true;
     }
-    // "It was like chaos", "we need like a plan", "on like Monday". But "it is like this".
+    // "It was like chaos", "it costs like ten dollars", "on like Monday". But "it is like this".
     matches!(
         prev,
         "is" | "are" | "am" | "was" | "were" | "be" | "been" | "there" | "need" | "needs" | "needed"
             | "want" | "wants" | "wanted" | "have" | "has" | "had" | "got" | "get" | "take" | "takes" | "took"
-            | "make" | "makes" | "made" | "for" | "in" | "at" | "by" | "with" | "of" | "after" | "before"
+            | "make" | "makes" | "made" | "cost" | "costs" | "paid" | "spent" | "for" | "in" | "at" | "by" | "with" | "of" | "after" | "before"
             | "about" | "on" | "until" | "since" | "from" | "around" | "every"
     ) && !matches!(next, "it" | "this" | "that" | "these" | "those" | "her" | "you")
 }
@@ -11424,6 +11412,14 @@ see you Monday."),
             ("would they like a second quote", "Would they a second quote?", false),
             ("I kind of like how it turned out", "I kind of how it turned out.", false),
             ("I think I like it", "I think it.", false),
+            ("it is like this every day", "It is this every day.", false),
+            ("my kids like two sugars", "My kids two sugars.", false),
+            ("it feels like a hundred degrees", "It feels a hundred degrees.", false),
+            ("it looks like you know the answer", "It looks you know the answer.", false),
+            ("he said the word \"like\" too often", "He said the word too often.", false),
+            ("we work with like-minded people", "We work with minded people.", false),
+            ("I like to cook at home", "I cook at home.", false),
+            ("I like kind people", "I kind people.", false),
             ("I like, I like it", "I it.", false),
             // Fillers with no pause.
             ("I, I like forgot the keys", "I forgot the keys.", true),
