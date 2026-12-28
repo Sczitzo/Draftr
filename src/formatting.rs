@@ -3316,8 +3316,8 @@ fn loses_real_like(src: &str, before: &[String], kept: &[bool]) -> bool {
     near = None;
     for i in (0..len).rev() {
         nexts[i] = near;
-        // The answer may cut an article or a "to" together with the "like".
-        if !is_filler[i] && (kept[i] || !matches!(before[i].as_str(), "a" | "an" | "the" | "to")) {
+        // The answer may cut an article together with the "like".
+        if !is_filler[i] && (kept[i] || !matches!(before[i].as_str(), "a" | "an" | "the")) {
             near = Some(i);
         }
     }
@@ -3325,7 +3325,8 @@ fn loses_real_like(src: &str, before: &[String], kept: &[bool]) -> bool {
         let left = src[..starts[i]].trim_end();
         let right = src[starts[i]..].trim_start_matches(char::is_alphanumeric);
         // The word "like" in quotes, and "like-minded".
-        if left.ends_with(['"', '“', '\'', '‘', '`']) || right.starts_with('-') {
+        let quoted = left.ends_with(['"', '“', '\'', '‘', '`']) && right.starts_with(['"', '”', '\'', '’', '`']);
+        if quoted || right.starts_with('-') {
             return true;
         }
         let right = right.trim_start();
@@ -3350,7 +3351,9 @@ fn loses_real_like(src: &str, before: &[String], kept: &[bool]) -> bool {
         if likes[nexts[i].unwrap_or(len)] > likes[from] {
             return false;
         }
-        if right.is_empty() || right.starts_with(['.', '?', '!']) {
+        // At the end of a sentence, or "like to" cut as a pair.
+        let cut_to = before.get(i + 1).is_some_and(|word| word == "to") && !kept[i + 1];
+        if cut_to || right.is_empty() || right.starts_with(['.', '?', '!']) {
             return true;
         }
         let Some(next) = nexts[i].filter(|&next| kept[next]) else {
@@ -3379,12 +3382,16 @@ fn like_is_filler_between(prev: &str, next: &str) -> bool {
     if matches!(prev, "and" | "but" | "or" | "because" | "if" | "when" | "then" | "that" | "know" | "mean") {
         return true;
     }
-    // "It was like chaos", "it costs like ten dollars", "on like Monday". But "it is like this".
+    // "It costs like ten dollars", but "paid like a king".
+    if matches!(prev, "cost" | "costs" | "paid" | "spent") {
+        return is_number_like(next);
+    }
+    // "It was like chaos", "we need like a plan", "on like Monday". But "it is like this".
     matches!(
         prev,
         "is" | "are" | "am" | "was" | "were" | "be" | "been" | "there" | "need" | "needs" | "needed"
             | "want" | "wants" | "wanted" | "have" | "has" | "had" | "got" | "get" | "take" | "takes" | "took"
-            | "make" | "makes" | "made" | "cost" | "costs" | "paid" | "spent" | "for" | "in" | "at" | "by" | "with" | "of" | "after" | "before"
+            | "make" | "makes" | "made" | "for" | "in" | "at" | "by" | "with" | "of" | "after" | "before"
             | "about" | "on" | "until" | "since" | "from" | "around" | "every"
     ) && !matches!(next, "it" | "this" | "that" | "these" | "those" | "her" | "you")
 }
@@ -11420,12 +11427,19 @@ see you Monday."),
             ("we work with like-minded people", "We work with minded people.", false),
             ("I like to cook at home", "I cook at home.", false),
             ("I like kind people", "I kind people.", false),
+            ("he paid like a king", "He paid a king.", false),
+            ("fixed costs like insurance stay the same", "Fixed costs insurance stay the same.", false),
+            ("I like to go hiking", "I go hiking.", false),
+            ("they like to ask first", "They ask first.", false),
             ("I like, I like it", "I it.", false),
             // Fillers with no pause.
             ("I, I like forgot the keys", "I forgot the keys.", true),
             ("I like totally forgot the invoice", "I totally forgot the invoice.", true),
             ("they like went to the beach", "They went to the beach.", true),
-            ("it costs like a couple of dollars", "It costs a couple of dollars.", true),
+            ("it costs like ten dollars", "It costs ten dollars.", true),
+            ("we need like to test it", "We need to test it.", true),
+            ("he said \"yes,\" like, ten times", "He said \"yes,\" ten times.", true),
+            ("the kids' like, whole room is a mess", "The kids' whole room is a mess.", true),
             ("we meet on like Monday or Tuesday", "We meet on Monday or Tuesday.", true),
             ("they said like you know a week", "They said a week.", true),
             ("I, um, like, forgot the keys", "I forgot the keys.", true),
