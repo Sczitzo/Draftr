@@ -14873,7 +14873,9 @@ impl DraftrApp {
             | HighlightVisual::DownloadCarriesOn
             | HighlightVisual::SpeechSetup
             | HighlightVisual::OwnScript
-            | HighlightVisual::KeepsEr => {
+            | HighlightVisual::KeepsEr
+            | HighlightVisual::KeepsLike
+            | HighlightVisual::HonestScores => {
                 use ui::widgets::Icon;
                 // Before on the left, after on the right.
                 let panels = match visual {
@@ -14892,6 +14894,14 @@ impl DraftrApp {
                     HighlightVisual::KeepsEr => [
                         ("You say", Icon::Mic, ["Ich glaube, er", "kommt morgen."]),
                         ("Draftr keeps", Icon::Check, ["\"er\" (he)", ""]),
+                    ],
+                    HighlightVisual::KeepsLike => [
+                        ("You say", Icon::Mic, ["Um, I like it", ""]),
+                        ("Draftr writes", Icon::Check, ["I like it.", ""]),
+                    ],
+                    HighlightVisual::HonestScores => [
+                        ("Before", Icon::Refresh, ["4 of 14 passed", "10 had no answer"]),
+                        ("Now", Icon::Check, ["Incomplete", "4 of 4 answered"]),
                     ],
                     _ => [
                         ("You say", Icon::Mic, ["Thursday at three", "forty-five"]),
@@ -27926,6 +27936,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            ["settings.local_ai"]);
+        let v1311 = crate::tour::release_tour_steps("1.31.1").unwrap();
+        assert_eq!(v1311.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.voice_recognition"]);
         let v1310 = crate::tour::release_tour_steps("1.31.0").unwrap();
         assert_eq!(v1310.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -28147,7 +28160,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.voice_recognition")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.local_ai")));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -28353,7 +28366,10 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.voice_recognition");
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.local_ai");
+        let v1311 = app.tour_state.start_release_tour("1.31.1").unwrap();
+        app.apply_tour_nav(v1311);
+        assert_eq!(app.page, super::Page::Settings);
         let v1310 = app.tour_state.start_release_tour("1.31.0").unwrap();
         app.apply_tour_nav(v1310);
         assert_eq!(app.page, super::Page::Settings);

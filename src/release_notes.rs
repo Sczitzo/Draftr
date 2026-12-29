@@ -46,6 +46,8 @@ pub enum HighlightVisual {
     SpeechSetup,
     OwnScript,
     KeepsEr,
+    KeepsLike,
+    HonestScores,
 }
 
 #[allow(dead_code)]
@@ -92,6 +94,21 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
 
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.31.2",
+        date: "December 2026",
+        summary: "AI cleanup keeps \"like\" when you mean it and adds no emoji of its own, and writing-model scores are easier to trust.",
+        highlights: &[
+            ReleaseHighlight {
+                title: "\"Like\" stays when you mean it",
+                detail: "Tighten could take a real \"like\" for a filler, so \"I like it\" became \"I it\". Draftr now spots that and keeps your words. It also turns down an answer that adds an emoji or a code block you didn't say. Some extra \"like\"s will stay in too.",
+            },
+            ReleaseHighlight {
+                title: "Scores you can compare",
+                detail: "Writing-model scores now say when a test didn't finish, when a score can't be compared with the others, and when models tie. The test itself is fairer too, so older scores say \"Not comparable\" until you test the model again.",
+            },
+        ],
+    },
     ReleaseEntry {
         version: "1.31.1",
         date: "December 2026",
@@ -1069,13 +1086,23 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.31.1" | "1.31.0" | "1.30.0" | "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.31.2" | "1.31.1" | "1.31.0" | "1.30.0" | "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.31.2", 0) => HighlightSpotlight {
+            visual: HighlightVisual::KeepsLike,
+            cta_label: "Show cleanup settings",
+            target: HighlightTarget::Feature("settings.local_ai"),
+        },
+        ("1.31.2", 1) => HighlightSpotlight {
+            visual: HighlightVisual::HonestScores,
+            cta_label: "Show AI models",
+            target: HighlightTarget::Feature("settings.local_ai"),
+        },
         ("1.31.1", 0) => HighlightSpotlight {
             visual: HighlightVisual::KeepsEr,
             cta_label: "Show voice settings",

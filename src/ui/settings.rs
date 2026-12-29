@@ -7230,7 +7230,7 @@ fn render_voice_drilldown(
                                                         !action_busy,
                                                     ))
                                                     .on_hover_text(
-                                                        "Run 12-case dictation cleanup benchmark on this Built-in model",
+                                                        format!("Run {}-case dictation cleanup benchmark on this Built-in model", models::writing_samples()),
                                                     )
                                                     .clicked()
                                                     {
@@ -7428,7 +7428,7 @@ fn render_voice_drilldown(
                                                     )
                                                 } else {
                                                     btn.on_hover_text(
-                                                        "Run 12-case dictation cleanup benchmark on this Ollama model",
+                                                        format!("Run {}-case dictation cleanup benchmark on this Ollama model", models::writing_samples()),
                                                     )
                                                 };
                                                 if btn.clicked() {

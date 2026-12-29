@@ -4,10 +4,15 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.31.2] - 2026-12-28
 
 ### Windows
 
+- Tighten keeps "like" when it is a real word. It could turn "I like it" into "I it". Some extra "like"s with no comma around them now stay in too.
+- "Keep my words" (called "Keep words" in the Original style) can take out one filler and leave another. Before, one kept filler could throw away the whole tidied version.
+- AI cleanup no longer adds an emoji or a code block that you didn't say. If the AI adds one, Draftr uses its basic cleanup, which keeps your words.
+- Writing-model test scores say when they are incomplete, when they can't be compared with the others, and when models tie for the top score.
+- The writing test is fairer to lists and fillers, and it now has 14 samples. Older scores say "Not comparable" until you test the model again.
 - In Command deck and The Line, words in the Before and After view are no longer pulled apart to fill the line.
 
 ## [1.31.1] - 2026-12-27
