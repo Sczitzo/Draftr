@@ -405,6 +405,18 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_31_2_TOUR_STEPS: &[TourStep] = &[
+    TourStep {
+        id: "v1312-cleanup-ai",
+        target_id: "settings.local_ai",
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::VoiceAi),
+        title: "The AI that tidies your words",
+        body: "Its writing test changed, so test your models again before you compare scores. How much it may reword is set just below.",
+        sample_action: None,
+    },
+];
+
 const RELEASE_1_31_1_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1311-language",
@@ -923,6 +935,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.31.2" => Some(RELEASE_1_31_2_TOUR_STEPS),
         "1.31.1" => Some(RELEASE_1_31_1_TOUR_STEPS),
         "1.31.0" => Some(RELEASE_1_31_0_TOUR_STEPS),
         "1.30.0" => Some(RELEASE_1_30_0_TOUR_STEPS),
