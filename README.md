@@ -99,7 +99,7 @@ Run the command for your platform in the folder where you saved the download. If
 
 ```powershell
 $zip = ".\Draftr-v1.31.2-windows-x64.zip"
-if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "1BF5E755307C534FC2407422C5A2C5CC39BFE71D3BF0DCA5ED58BAD593315678") { throw "SHA-256 mismatch" }
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash -ne "F61C96FD84186021C468F8D408ACC553D474383D48BD56CDB716D60BC9EE6578") { throw "SHA-256 mismatch" }
 ```
 
 **macOS Terminal**
@@ -112,19 +112,19 @@ echo "2818eb0427fff628234da23870c955d24c25fdb6d1eada6714b1a94c0bd31a3e  Draftr-v
 
 ### Windows download
 
-Download the Windows ZIP from [v1.31.2](https://github.com/Sczitzo/Draftr/releases/tag/v1.31.2). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it. For the small download, extract all 24 files (97 MB). Its SHA-256 is `FCF6D0BC3EA0563384CCEB08FD1739ABF74920B6EB4AAC9C60869DAE87FB70EF`.
+Download the Windows ZIP from [v1.31.2](https://github.com/Sczitzo/Draftr/releases/tag/v1.31.2). Compare its SHA-256 against the checksum on that release page, extract the full ZIP to a new folder of your choice, then open `Draftr.exe` from that folder. Keep the model and runtime files alongside it. For the small download, extract all 24 files (97 MB). Its SHA-256 is `8D189A8945754C330EEEE299B745D9E5A0087138EB0492248C8D1437BD746A94`.
 
-- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.31.2) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~39.7 MB) verify SHA-256 and Ed25519 signatures before replacing binaries. See the [Code signing policy](CODE_SIGNING.md).
+- **First launch & Windows SmartScreen:** The desktop executable is not Windows code-signed, so SmartScreen may warn about an unrecognized app. Verify the ZIP against the [published SHA-256](https://github.com/Sczitzo/Draftr/releases/tag/v1.31.2) first. Do not disable Windows protection or override a malware detection. Normal in-app updates (~39.9 MB) verify SHA-256 and Ed25519 signatures before replacing binaries. See the [Code signing policy](CODE_SIGNING.md).
 
 | Inside the v1.31.2 Windows ZIP | Extracted size |
 | --- | ---: |
 | Speech model (14 languages) | 527.8 MB |
-| Desktop app (`Draftr.exe`) | 35.7 MB |
+| Desktop app (`Draftr.exe`) | 35.9 MB |
 | Command-line app (`draftr-cli.exe`) | 4.0 MB |
 | Speech runtime, setup files and documentation | 57.4 MB |
-| **Total for all 26 files** | **624.9 MB** |
+| **Total for all 26 files** | **625.0 MB** |
 
-The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~39.7 MB) and keep your local speech model (upgrading the local `transcribe.cpp` speech runtime automatically to `v0.6.0` on relaunch). [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.31.2)
+The desktop app needs the model and runtime alongside it. Normal in-app updates download only the updated executables (~39.9 MB) and keep your local speech model (upgrading the local `transcribe.cpp` speech runtime automatically to `v0.6.0` on relaunch). [Exact sizes and checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.31.2)
 
 #### Portable lifecycle, system tray & shortcuts
 
@@ -302,7 +302,7 @@ Draftr offers free, open-source Windows dictation, local file transcription and 
 | Capability | **Draftr (`v1.31.2`)** | **[Handy](https://github.com/cjpais/Handy)** | **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** | **[PipeVoice](https://github.com/SignalEngine/PipeVoice)** |
 | --- | --- | --- | --- | --- |
 | **Platforms** | Windows 10/11 x64, macOS 14.2+ (Apple Silicon) | Windows, macOS, Linux | Windows, macOS, Linux | Windows 10/11 |
-| **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `35.7 MB` Windows exe, `14.7 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
+| **Desktop runtime** | 100% Pure Rust (`eframe` + Win32 / AppKit-Metal; `35.9 MB` Windows exe, `14.7 MB` macOS DMG) | Tauri v2 + Rust + React | Electron + React/TypeScript | Native Windows tray utility |
 | **Offline speech engines** | Bundled Cohere Transcribe 2.0 Nano (`transcribe.cpp v0.6.0`, `625 MB` extracted, `1.26%` WER, 14 langs) + 1-click Parakeet 0.6B (`2.09–3.77%` WER), Parakeet Ultra, Qwen3-ASR 1.7B, Whisper (`99+` langs) & Apple SpeechAnalyzer (macOS 26+) | Local Parakeet & Whisper (downloaded on setup) | Local Whisper & Parakeet + Cloud BYOK | Local Whisper (`~150 MB`) + Deepgram / OpenAI BYOK |
 | **Local AI cleanup & rewrites** | Built-in `llama.cpp` (Vulkan/Metal + CPU fallback) + Ollama + Cloud BYOK + Command Mode & Prompt Lab | Focused on raw speech-to-text | Local & Cloud BYOK cleanup, assistant & translation | Ollama or Gemini / OpenAI cleanup |
 | **Bot-free meeting notes** | Local mic + system audio (WASAPI / CoreAudio Process Tap), Live Notepad, speaker grouping & Tasks | No | Call detection, dual audio & local/cloud diarization | Dual mic + system audio recorder & AI notes |
