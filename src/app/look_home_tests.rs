@@ -34,6 +34,8 @@ pub(super) struct Seen {
     pub texts: Vec<(String, Rect)>,
     /// Words that lose their left or right end to the edge they are drawn in.
     pub cut: Vec<String>,
+    /// Lines whose letters or words were pulled apart to fill the width.
+    pub stretched: Vec<String>,
     /// Every filled box, for checking drawings.
     pub boxes: Vec<(Rect, egui::Color32)>,
 }
@@ -49,6 +51,9 @@ impl Seen {
         let mut wrong = Vec::new();
         if !self.cut.is_empty() {
             wrong.push(format!("{at}: the edge cuts {:?}", self.cut));
+        }
+        if !self.stretched.is_empty() {
+            wrong.push(format!("{at}: pulled apart to fill the width {:?}", self.stretched));
         }
         for (i, (a, ra)) in self.texts.iter().enumerate() {
             for (b, rb) in &self.texts[i + 1..] {
@@ -112,7 +117,7 @@ impl Stage {
                 })
                 .collect()
         });
-        let mut seen = Seen { actions, named, read, texts: vec![], cut: vec![], boxes: vec![] };
+        let mut seen = Seen { actions, named, read, texts: vec![], cut: vec![], stretched: vec![], boxes: vec![] };
         for shape in &out.shapes {
             collect(&shape.shape, shape.clip_rect, &mut seen);
         }
@@ -153,6 +158,10 @@ fn collect(shape: &egui::Shape, clip: Rect, out: &mut Seen) {
                 let words: String = row.glyphs.iter().map(|g| g.chr).collect();
                 if whole.y_range().intersects(clip.y_range()) && (whole.left() < clip.left() - 1.0 || whole.right() > clip.right() + 1.0) {
                     out.cut.push(words.clone());
+                }
+                // Some letter pairs sit this far apart anyway, so only look where lines are made to fill the width.
+                if t.galley.job.justify && row.glyphs.windows(2).any(|g| g[1].pos.x - g[0].pos.x - g[0].advance_width > 1.0) {
+                    out.stretched.push(words.clone());
                 }
                 if r.is_positive() {
                     out.texts.push((words, r));

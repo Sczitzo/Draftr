@@ -74,6 +74,24 @@ fn preview() -> crate::project_context::ProjectContextPreview {
 }
 
 #[test]
+fn the_comparison_keeps_its_words_together() {
+    let (path, mut app) = lab("look-lab-comparison");
+    let long = "Connect to the television with `adb connect` and stop if it does not answer.\nInstall the tools first with `winget install Google.PlatformTools`, then ask me before each batch.";
+    for look in LOOKS {
+        for window in windows() {
+            fill(&mut app);
+            (app.lab_ui.draft, app.lab_ui.prev_draft) = (format!("{long}\nTell me what changed."), Some(long.into()));
+            app.lab_ui.show_diff = true;
+            let stage = Stage::at(&mut app, look, window, Page::Lab);
+            let seen = stage.run(&mut app, vec![]);
+            assert!(seen.says("Before") && seen.says("After"), "{look:?} {window:?}");
+            seen.assert_tidy(&format!("{look:?} {window:?}"));
+        }
+    }
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
 fn every_prompt_lab_feature_is_still_in_reach() {
     let (path, mut app) = lab("look-lab-features");
     for look in LOOKS {

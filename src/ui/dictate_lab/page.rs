@@ -203,9 +203,12 @@ fn versions(ui: &mut Ui, p: &Palette, state: &mut LabUiState, actions: &mut Vec<
 
 fn before_and_after(ui: &mut Ui, p: &Palette, before: &str, after: &str, most: f32) -> Response {
     let show = |ui: &mut Ui, name: &str, text: &str| {
-        ui.label(RichText::new(name).font(look::semibold(15.0)).color(p.fg));
-        ui.add_space(6.0);
-        look::reading(ui, p, name, text, 16.0, most);
+        // Columns make everything fill their width, which pulls the letters of a wrapped line apart.
+        ui.vertical(|ui| {
+            ui.label(RichText::new(name).font(look::semibold(15.0)).color(p.fg));
+            ui.add_space(6.0);
+            look::reading(ui, p, name, text, 16.0, most);
+        });
     };
     ui.scope(|ui| {
         if ui.available_width() >= 560.0 {
