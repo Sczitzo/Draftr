@@ -5273,6 +5273,18 @@ fn speech_installed(ms: &crate::ui::ModelStatusSnapshot, entry: &models::SpeechC
     }
 }
 
+/// The model in use is here but doesn't start, so its file may be damaged.
+fn speech_needs_repair(view: &UiView<'_>, entry: &models::SpeechCatalogEntry) -> bool {
+    matches!(view.snap.engine, crate::engine::EngineState::Unavailable(_))
+        && view.model_status.active_speech_id == entry.id
+        && speech_installed(view.model_status, entry)
+        // Without the newer speech engine, a good file wouldn't start either.
+        && (entry.backend != models::SpeechBackendKind::TranscribeGguf || view.model_status.transcribe_v060_ready)
+        && models::can_repair(view.settings, entry)
+}
+
+const REPAIR_NOTE: &str = "It doesn't start. Repair checks its file, and downloads it again only if it is damaged.";
+
 /// The quickest installed speech model in this PC's own tests, once there are two to compare.
 /// The test has four short sentences, so nearly every model gets them right: it can tell speed, not accuracy.
 fn fastest_tested_speech(ms: &crate::ui::ModelStatusSnapshot) -> Option<&'static str> {
@@ -6637,7 +6649,14 @@ fn render_voice_drilldown(
                                                 Some(p.amber),
                                             );
                                         } else if installed {
-                                            if active {
+                                            if active && speech_needs_repair(view, entry) {
+                                                if track_focus(widgets::secondary_btn(ui, p, "Repair", !action_busy))
+                                                    .on_hover_text(REPAIR_NOTE)
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::RepairSpeechModel(entry.id.to_owned()));
+                                                }
+                                            } else if active {
                                                 ui.horizontal(|ui| {
                                                     render_active_tag(ui, p);
                                                 });

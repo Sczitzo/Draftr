@@ -819,6 +819,67 @@ fn the_speech_model_list_opens_with_a_recommendation() {
     close_policy_tests::remove_test_profile(&path);
 }
 
+/// A speech model that is here but doesn't start can be repaired from its row and from the list. One
+/// that works, or a file someone chose themselves, has no Repair button.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_speech_model_that_does_not_start_can_be_repaired() {
+    use crate::engine::EngineState;
+    use crate::models::{COHERE_NANO_ID, PARAKEET_ID};
+    let (path, mut app) = settings("look-settings-repair");
+    app.settings.dictation_only = false;
+    let down = || EngineState::Unavailable("couldn't load the model: status 3".into());
+    let set = |app: &mut DraftrApp, active: &str, file: &str, engine: EngineState| {
+        (app.settings.speech_engine, app.settings.speech_model) = (SpeechChoice::Transcribe, file.to_owned());
+        app.snap.engine = engine;
+        let disk = app.cached_disk_models.as_mut().unwrap();
+        disk.installed_speech_ids = [active.to_owned()].into();
+        disk.parakeet_installed = active == PARAKEET_ID;
+        app.cached_model_status = None;
+    };
+    let cohere = "C:/models/cohere-transcribe-2.0-nano-Q8_0.gguf";
+    let repairs = |id: &'static str| move |a: &UiAction| matches!(a, UiAction::RepairSpeechModel(to) if to == id);
+    for look in LOOKS {
+        for window in [WIDE, SMALL, ONLY] {
+            let at = format!("{look:?} {window:?}");
+            let stage = open(&mut app, look, window);
+            show(&stage, &mut app, "listens");
+            set(&mut app, COHERE_NANO_ID, cohere, down());
+            has(&stage.click(&mut app, "Repair what listens"), repairs(COHERE_NANO_ID), &at);
+            app.settings_ui.voice_modal = 1;
+            stage.run(&mut app, vec![]);
+            assert!(stage.run(&mut app, vec![]).says("Repair checks its file"), "{at}");
+            has(&stage.click(&mut app, "Repair: Cohere"), repairs(COHERE_NANO_ID), &at);
+            set(&mut app, PARAKEET_ID, "", down());
+            has(&stage.click(&mut app, "Repair: Parakeet"), repairs(PARAKEET_ID), &at);
+            for (active, file, engine) in [
+                (COHERE_NANO_ID, cohere, EngineState::Ready("Cohere".into())),
+                (COHERE_NANO_ID, cohere, EngineState::Loading),
+                (PARAKEET_ID, "C:/models/my-own-model.gguf", down()),
+            ] {
+                set(&mut app, active, file, engine);
+                stage.run(&mut app, vec![]);
+                let seen = stage.run(&mut app, vec![]);
+                assert!(!seen.named.iter().any(|n| n.0.starts_with("Repair")), "{at}: {active} {file}");
+            }
+            app.settings_ui.voice_modal = 0;
+        }
+    }
+    // Original and the Classic pages have their own list.
+    app.settings.look = Look::Original;
+    set(&mut app, COHERE_NANO_ID, cohere, down());
+    app.settings_ui.section = SettingsSection::VoiceAi;
+    app.settings_ui.voice_modal = 1;
+    let mut stage = Stage::at(&mut app, Look::Original, WIDE, Page::Settings);
+    stage.size.y = 3000.0;
+    stage.run(&mut app, vec![]);
+    let seen = stage.run(&mut app, vec![]);
+    let repair = seen.texts.iter().find(|t| t.0 == "Repair").unwrap_or_else(|| panic!("no Repair: {}", words(&seen)));
+    has(&stage.press(&mut app, repair.1.center()), repairs(COHERE_NANO_ID), "Original");
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
 /// A writing score that would mislead says why, and equal best scores are a tie.
 #[test]
 fn writing_scores_are_honest_on_the_new_page() {

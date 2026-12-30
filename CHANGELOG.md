@@ -4,6 +4,14 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Windows
+
+- If you choose **Not now** in the speech setup, it no longer opens again each time Draftr starts. Your talk key and the **Set up speech** button still open it.
+- Settings has a **Repair** button when the speech model you use doesn't start. It checks the model's file, and downloads it again only if it is damaged.
+- **Check for missing words** no longer shows just because a fan or other steady noise kept running after you stopped talking.
+
 ## [1.31.2] - 2026-12-28
 
 ### Windows

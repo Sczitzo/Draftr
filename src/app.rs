@@ -32,7 +32,7 @@ mod updates;
 use crate::call_detect::DetectedCall;
 use crate::cleanup;
 use crate::runtime::{
-    persist_settings_rmw_at, prepare_startup_settings_baseline, run_local_text_prompt_with_model,
+    opens_first_launch, persist_settings_rmw_at, prepare_startup_settings_baseline, run_local_text_prompt_with_model,
     ActiveLabJob, DraftrRuntime, RetainedSource, ScanError,
 };
 use crate::deeplink::DeepLinkTarget;
@@ -1470,7 +1470,7 @@ impl DraftrApp {
         // Someone who quit early carries on where they were.
         let newcomer = show_privacy_notice || settings.first_launch_pending;
         let no_speech = !preview && models::no_speech_model(&settings);
-        let show_first_launch = !preview && opts.hardware_trial.is_none() && (newcomer || no_speech);
+        let show_first_launch = !preview && opts.hardware_trial.is_none() && opens_first_launch(&settings, newcomer, no_speech);
         let first_launch_model = (show_first_launch && !no_speech).then(|| models::active_speech_id(&settings));
         let first_launch = show_first_launch.then(|| {
             let mut screens = ui::first_launch::FirstLaunch::new(newcomer, &settings.speech_language);
@@ -1496,6 +1496,8 @@ impl DraftrApp {
             );
         let saved_baseline =
             prepare_startup_settings_baseline(&mut settings, opts.is_fresh_install, preview);
+        // "Not now" holds until a model is there. Someone who loses that model later is asked again.
+        settings.speech_setup_declined &= no_speech;
         let pending_start_hidden = !preview
             && opts.hardware_trial.is_none()
             && !show_first_launch
@@ -3721,9 +3723,15 @@ impl DraftrApp {
             Some("speech") => {
                 let no_err = install["error"].as_str().unwrap_or("").is_empty();
                 let id = install["id"].as_str().unwrap_or("");
-                if no_err && !id.is_empty()
-                    // In the first launch, downloading a model is choosing it.
-                    && (self.first_launch.is_some() || matches!(self.snap.engine, EngineState::Unavailable(_)))
+                let repair = install["repair"].as_bool() == Some(true);
+                if no_err && repair && install["undamaged"].as_bool() == Some(true) {
+                    // Nothing was wrong with it. If it still doesn't start, Settings shows why.
+                    let name = models::find_speech_entry(id).map_or("The speech model", |entry| entry.name);
+                    self.toast(format!("{name} isn't damaged. Trying it again"));
+                    self.core.send(Cmd::ReloadEngine);
+                } else if no_err && !id.is_empty()
+                    // In the first launch, downloading a model is choosing it. So is repairing one.
+                    && (repair || self.first_launch.is_some() || matches!(self.snap.engine, EngineState::Unavailable(_)))
                 {
                     // Choosing it also loads the engine, so nothing is reloaded here.
                     self.follow_managed_transcribe_runtime();
@@ -7313,7 +7321,9 @@ impl DraftrApp {
                     self.invalidate_model_cache();
                     self.toast("Refreshing local models…");
                 }
-                UiAction::InstallSpeechModel(id) => {
+                UiAction::InstallSpeechModel(_) | UiAction::RepairSpeechModel(_) => {
+                    let repair = matches!(action, UiAction::RepairSpeechModel(_));
+                    let (UiAction::InstallSpeechModel(id) | UiAction::RepairSpeechModel(id)) = action else { continue };
                     if self.core.phase() != Phase::Idle
                         || self.core.speech_busy()
                         || self.core.meeting_active()
@@ -7322,9 +7332,17 @@ impl DraftrApp {
                     {
                         self.toast("Stop the active dictation, meeting, audio import, or benchmark before installing a speech model.");
                     } else {
-                        let res = self.runtime.installer.start("speech", &id, self.settings.ollama_url.clone(), self.preview());
+                        let res = if repair {
+                            self.runtime.installer.repair_speech(&id, &self.settings, self.preview())
+                        } else {
+                            self.runtime.installer.start("speech", &id, self.settings.ollama_url.clone(), self.preview())
+                        };
                         self.invalidate_model_cache();
-                        if res["ok"].as_bool() != Some(true) {
+                        if res["ok"].as_bool() == Some(true) {
+                            // If Draftr quits before it is done, the setup carries on at the next launch.
+                            self.settings.speech_setup_declined = false;
+                            self.persist();
+                        } else {
                             self.toast(res["message"].as_str().unwrap_or("Could not start install"));
                         }
                     }
@@ -13749,6 +13767,13 @@ impl DraftrApp {
                 self.first_launch_refusal.clear();
                 self.first_launch_queue = Some(id);
                 self.start_queued_model();
+                // If Draftr quits before it is done, the setup carries on at the next launch.
+                self.settings.speech_setup_declined = false;
+                self.persist();
+            }
+            Act::NotNow => {
+                self.settings.speech_setup_declined = true;
+                self.persist();
             }
             Act::SetMode { dictation_only } => {
                 self.set_dictation_only(dictation_only);
@@ -27595,6 +27620,39 @@ mod close_policy_tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn not_now_stops_the_setup_from_opening_at_each_launch() {
+        use crate::ui::first_launch::{Act, Moment};
+        use eframe::egui::{self, vec2};
+
+        let path = test_profile("first-launch-not-now");
+        let mut app = make_test_app(&path);
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let size = vec2(960.0, 720.0);
+        let mut screens = crate::ui::first_launch::FirstLaunch::new(false, "en");
+        screens.moment = Moment::Language;
+        app.first_launch = Some(Box::new(screens));
+        assert!(super::opens_first_launch(&app.settings, false, true), "no model and no answer yet: it opens");
+        first_launch_click(&mut app, &ctx, size, "Not now");
+        // The answer counts at once, and it is in the settings file.
+        let reload = |app: &super::DraftrApp| -> crate::storage::Settings {
+            serde_json::from_str(&serde_json::to_string(&app.saved).unwrap()).unwrap()
+        };
+        assert!(!super::opens_first_launch(&reload(&app), false, true), "\"Not now\" holds at the next launch");
+        assert!(super::opens_first_launch(&reload(&app), true, true), "someone new still sees the rest");
+        first_launch_click(&mut app, &ctx, size, "Open Draftr");
+        assert!(app.first_launch.is_none() && !super::opens_first_launch(&reload(&app), false, true));
+        // Starting a download takes it back, so quitting halfway brings the setup back to carry on.
+        app.first_launch_act(&ctx, Act::Download(crate::models::COHERE_NANO_ID.into()));
+        assert!(super::opens_first_launch(&reload(&app), false, true));
+        // With a model there is nothing to set up.
+        assert!(!super::opens_first_launch(&reload(&app), false, false));
+        drop(app);
+        remove_test_profile(&path);
+    }
+
+    #[test]
     fn a_window_behind_the_taskbar_moves_clear_of_it() {
         use eframe::egui::{pos2, vec2, Rect};
         let work = Rect::from_min_max(pos2(0.0, 0.0), pos2(1024.0, 720.0));
@@ -35104,6 +35162,18 @@ mod close_policy_tests {
                 "run_id": run_id, "kind": "speech", "id": super::models::COHERE_NANO_ID, "done": true, "error": ""
             }));
             assert_eq!(app.pending_first_model.as_deref(), picked, "run {run_id}");
+        }
+        // A repaired model is used, even if speech is just starting. An undamaged one is only tried again.
+        for (run_id, undamaged, picked) in [(103, true, None), (104, false, Some(super::models::COHERE_NANO_ID))] {
+            app.pending_first_model = None;
+            app.toast = None;
+            app.snap.engine = super::EngineState::Loading;
+            app.apply_model_install_completion(&serde_json::json!({
+                "run_id": run_id, "kind": "speech", "id": super::models::COHERE_NANO_ID, "done": true, "error": "",
+                "repair": true, "undamaged": undamaged
+            }));
+            assert_eq!(app.pending_first_model.as_deref(), picked, "run {run_id}");
+            assert_eq!(app.toast.as_ref().is_some_and(|t| t.0.contains("isn't damaged")), undamaged, "run {run_id}");
         }
         app.use_pending_first_model();
         assert!(app.pending_first_model.is_some(), "sample mode must not change the speech model");

@@ -98,16 +98,16 @@ impl Speech {
     /// Forgets earlier gaps and sets how loud speech is in the current recording.
     pub fn start_speech_check(&mut self, silence_rms: f32) {
         if let Speech::Dll(e) = self {
-            e.missed_speech = false;
+            e.missed = Gap::None;
             e.silence_rms = silence_rms;
         }
     }
 
-    /// True once if speech in a recognized recording stayed blank even after a retry.
-    pub fn take_missed_speech(&mut self) -> bool {
+    /// What stayed blank in a recognized recording even after a retry. Asking again gives nothing.
+    pub fn take_missed(&mut self) -> Gap {
         match self {
-            Speech::Dll(e) => std::mem::take(&mut e.missed_speech),
-            _ => false,
+            Speech::Dll(e) => std::mem::take(&mut e.missed),
+            _ => Gap::None,
         }
     }
 
@@ -186,7 +186,7 @@ impl Speech {
             Speech::Dll(e) => {
                 let chunks = if e.profile.long_pieces { split_long_chunks(samples) } else { split_chunks(samples) };
                 let (text, missed) = transcribe_chunks(&chunks, e.silence_rms, is_canceled, |chunk| e.run(chunk, vocab, finishing))?;
-                e.missed_speech |= missed;
+                e.missed = e.missed.max(missed);
                 Ok(text)
             }
             Speech::WhisperServer(srv) => srv.transcribe_cancelable(samples, vocab, cancel),
@@ -231,16 +231,15 @@ impl Speech {
     }
 }
 
-/// Recognizes each chunk in order. The flag is true when part of the speech
-/// stayed blank although other parts were recognized.
+/// Recognizes each chunk in order. The gap says what stayed blank although other parts were recognized.
 fn transcribe_chunks(
     chunks: &[&[f32]],
     silence_rms: f32,
     is_canceled: impl Fn() -> bool,
     mut run: impl FnMut(&[f32]) -> Result<String, String>,
-) -> Result<(String, bool), String> {
+) -> Result<(String, Gap), String> {
     let mut parts = Vec::new();
-    let mut missed = false;
+    let mut missed = Gap::None;
     for chunk in chunks {
         if is_canceled() {
             return Err("Cancelled.".into());
@@ -254,13 +253,14 @@ fn transcribe_chunks(
             parts.push(t);
             continue;
         }
-        let mut lost = voiced_samples(chunk, silence_rms);
-        if lost < RETRY_VOICED {
+        let mut voiced = voiced_samples(chunk, silence_rms);
+        if voiced < RETRY_VOICED {
             continue;
         }
+        let mut speech = speech_samples(chunk, silence_rms);
         // The same audio gives the same blank, so listen once more in two parts.
         if chunk.len() >= 4 * SAMPLE_RATE {
-            lost = 0;
+            (voiced, speech) = (0, 0);
             for part in split_chunks_max(chunk, chunk.len() * 6 / 10, chunk.len() * 4 / 10) {
                 if is_canceled() {
                     return Err("Cancelled.".into());
@@ -270,23 +270,23 @@ fn transcribe_chunks(
                 let t = match run(part) {
                     Err(e) if !heard_before || is_canceled() => return Err(e),
                     Err(_) => {
-                        missed = true;
+                        missed = Gap::Speech;
                         String::new()
                     }
                     Ok(t) => t,
                 };
                 if t.is_empty() {
-                    lost += voiced_samples(part, silence_rms);
+                    voiced += voiced_samples(part, silence_rms);
+                    speech += speech_samples(part, silence_rms);
                 } else {
                     parts.push(t);
                 }
             }
         }
-        missed |= lost >= MISSED_VOICED;
+        missed = missed.max(Gap::from_samples(voiced, speech));
     }
     // A fully blank result is the caller's to report.
-    let missed = missed && !parts.is_empty();
-    Ok((parts.join(" "), missed))
+    Ok((parts.join(" "), if parts.is_empty() { Gap::None } else { missed }))
 }
 
 /// Enough sound for a short word: worth asking the model again when it returned nothing.
@@ -297,6 +297,86 @@ pub(crate) const MISSED_VOICED: usize = SAMPLE_RATE;
 /// How many samples sit in 10 ms frames at or above `threshold`.
 pub(crate) fn voiced_samples(s: &[f32], threshold: f32) -> usize {
     s.chunks(160).filter(|w| rms(w) >= threshold).map(<[f32]>::len).sum()
+}
+
+/// Like [`voiced_samples`], but steady noise, such as a fan, doesn't count however loud it is.
+/// Speech gets louder and softer with each syllable, so even without a pause about half of it stands
+/// out from its softest moments, and that half counts double. Steady noise never stands out.
+fn speech_samples(s: &[f32], threshold: f32) -> usize {
+    const FRAME: usize = SAMPLE_RATE * 60 / 1000;
+    // A high-pass near 150 Hz. The rumble and hum below it swing too slowly to look steady.
+    const KEEP: f32 = 0.94;
+    let (mut before, mut high) = (0.0, 0.0);
+    let clear: Vec<f32> = s
+        .iter()
+        .map(|&v| {
+            high = KEEP * (high + v - before);
+            before = v;
+            high
+        })
+        .collect();
+    let levels: Vec<(f32, f32, usize)> =
+        s.chunks(FRAME).zip(clear.chunks(FRAME)).map(|(raw, clear)| (rms(raw), rms(clear), raw.len())).collect();
+    // Digital silence is padding or a closed microphone, not the sound of the room.
+    let mut heard: Vec<f32> = levels.iter().filter(|l| l.0 >= 1e-4).map(|l| l.1).collect();
+    heard.sort_by(f32::total_cmp);
+    let floor = heard.get(heard.len() / 10).copied().unwrap_or(0.0);
+    let standing_out: usize = levels.iter().filter(|l| l.0 >= threshold && l.1 >= floor * 1.5).map(|l| l.2).sum();
+    voiced_samples(s, threshold).min(standing_out * 2)
+}
+
+/// What a part held that the model left blank. Later ones are worse, so the worst can be kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Gap {
+    /// Silence, a click or a cough.
+    #[default]
+    None,
+    /// Steady noise, as far as Draftr can tell. Worth hearing again, but no reason to alarm anyone.
+    Noise,
+    /// Enough speech to tell the user that words may be missing.
+    Speech,
+}
+
+impl Gap {
+    fn from_samples(voiced: usize, speech: usize) -> Self {
+        match (voiced >= MISSED_VOICED, speech >= MISSED_VOICED) {
+            (false, _) => Gap::None,
+            (true, false) => Gap::Noise,
+            (true, true) => Gap::Speech,
+        }
+    }
+
+    pub(crate) fn in_blank(s: &[f32], threshold: f32) -> Self {
+        Gap::from_samples(voiced_samples(s, threshold), speech_samples(s, threshold))
+    }
+}
+
+/// Fluent sound that gets louder and softer like syllables, without a pause. It starts at `level`.
+#[cfg(test)]
+pub(crate) fn test_syllables(level: f32, len: usize) -> Vec<f32> {
+    let (syllable, loud) = (SAMPLE_RATE / 4, SAMPLE_RATE * 3 / 20);
+    (0..len)
+        .map(|i| if i % syllable < loud { level } else { level * 0.5 })
+        .enumerate()
+        .map(|(i, v)| if i % 16 < 8 { v } else { -v })
+        .collect()
+}
+
+/// A fan or air conditioner: a rumble, a hum and some hiss, with an average loudness of `level`.
+#[cfg(test)]
+pub(crate) fn test_fan(level: f32, len: usize) -> Vec<f32> {
+    let (mut seed, mut rumble) = (1_u32, 0.0);
+    let sound: Vec<f32> = (0..len)
+        .map(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let hiss = (seed >> 8) as f32 / 8_388_608.0 - 1.0;
+            rumble = rumble * 0.99 + hiss;
+            let hum = (i as f32 * 120.0 / SAMPLE_RATE as f32 * std::f32::consts::TAU).sin();
+            rumble + 2.0 * hum
+        })
+        .collect();
+    let gain = level / rms(&sound).max(f32::MIN_POSITIVE);
+    sound.iter().map(|v| v * gain).collect()
 }
 
 pub fn rms(s: &[f32]) -> f32 {
@@ -1128,7 +1208,7 @@ pub struct DllEngine {
     profile: DllModelProfile,
     last_used: Instant,
     backend: Option<DllBackend>,
-    missed_speech: bool,
+    missed: Gap,
     silence_rms: f32,
 }
 
@@ -1268,7 +1348,7 @@ impl DllEngine {
             language: crate::storage::normalize_speech_language(language),
             profile,
             last_used: Instant::now(),
-            missed_speech: false,
+            missed: Gap::None,
             silence_rms: crate::audio::NORMAL_SILENCE_RMS,
             backend: Some(backend),
         })
@@ -3949,10 +4029,34 @@ mod tests {
     }
 
     #[test]
+    fn steady_noise_is_not_lost_speech_but_a_phrase_inside_it_is() {
+        let sr = SAMPLE_RATE;
+        for level in [0.008, 0.02, 0.1] {
+            assert_eq!(Gap::in_blank(&test_fan(level, 12 * sr), 0.004), Gap::Noise, "fan at {level}");
+        }
+        // Padding and a plain hum change nothing.
+        let mut padded = test_fan(0.008, sr * 3 / 2);
+        padded.resize(4 * sr, 0.0);
+        assert_eq!(Gap::in_blank(&padded, 0.004), Gap::Noise);
+        let hum: Vec<f32> = (0..6 * sr).map(|i| 0.02 * (i as f32 * 60.0 * std::f32::consts::TAU / sr as f32).sin()).collect();
+        assert_eq!(Gap::in_blank(&hum, 0.004), Gap::Noise);
+        // Speech without a pause counts in full, also while the fan runs.
+        let phrase = test_syllables(0.05, 2 * sr);
+        assert_eq!(speech_samples(&phrase, 0.004), phrase.len());
+        let mut fan = test_fan(0.008, 12 * sr);
+        for (i, v) in phrase.iter().enumerate() {
+            fan[5 * sr + i] += v;
+        }
+        assert_eq!(Gap::in_blank(&fan, 0.004), Gap::Speech);
+        assert_eq!(Gap::in_blank(&phrase[..sr / 2], 0.004), Gap::None);
+        assert_eq!(Gap::in_blank(&[], 0.004), Gap::None);
+    }
+
+    #[test]
     fn blank_long_chunk_is_retried_in_two_parts_and_never_lost_silently() {
         let sr = SAMPLE_RATE;
-        let first = vec![0.05; 18 * sr];
-        let second = vec![0.06; 10 * sr];
+        let first = test_syllables(0.05, 18 * sr);
+        let second = test_syllables(0.06, 10 * sr);
         let chunks = [&first[..], &second[..]];
         // The first chunk comes back blank as a whole, but not in parts.
         let (text, missed) = transcribe_chunks(&chunks, 0.004, || false, |c| Ok(match c {
@@ -3961,14 +4065,14 @@ mod tests {
             c => { assert!(c.len() >= 6 * sr); "part".into() }
         })).unwrap();
         assert_eq!(text, "part part second");
-        assert!(!missed);
+        assert_eq!(missed, Gap::None);
         // Still blank after one retry: keep the rest and report the gap.
         let mut calls = 0;
         let (text, missed) = transcribe_chunks(&chunks, 0.004, || false, |c| {
             calls += 1;
             Ok(if c[0] > 0.055 { "second".into() } else { String::new() })
         }).unwrap();
-        assert_eq!((text.as_str(), missed, calls), ("second", true, 4));
+        assert_eq!((text.as_str(), missed, calls), ("second", Gap::Speech, 4));
         // A failed retry keeps the words before it, unless there are none or the user cancelled.
         for (heard, canceled) in [(true, false), (false, false), (true, true)] {
             let stop = std::cell::Cell::new(false);
@@ -3977,22 +4081,22 @@ mod tests {
                 c if c.len() == 18 * sr => Ok(String::new()),
                 _ => { stop.set(canceled); Err("status 7".into()) }
             });
-            let expected = if heard && !canceled { Ok(("second".into(), true)) } else { Err("status 7".into()) };
+            let expected = if heard && !canceled { Ok(("second".into(), Gap::Speech)) } else { Err("status 7".into()) };
             assert_eq!(result, expected);
         }
         // One recovered half must not hide the other.
-        let mut ramp = vec![0.05; 18 * sr];
-        ramp[7 * sr..].fill(0.07);
+        let mut ramp = test_syllables(0.05, 18 * sr);
+        ramp[7 * sr..].copy_from_slice(&test_syllables(0.07, 11 * sr));
         let (text, missed) = transcribe_chunks(&[&ramp, &second], 0.004, || false,
             |c| Ok(match c {
-                c if c.len() == 18 * sr || c[0] > 0.065 => String::new(),
+                c if c.len() == 18 * sr || c[..sr].iter().any(|v| *v > 0.065) => String::new(),
                 c if c[0] > 0.055 => "second".into(),
                 _ => "first".into(),
             })).unwrap();
-        assert_eq!((text.as_str(), missed), ("first second", true));
+        assert_eq!((text.as_str(), missed), ("first second", Gap::Speech));
         // Quiet mode uses a lower threshold, so soft speech is retried there.
-        let soft = vec![0.002; 18 * sr];
-        for (threshold, expected) in [(0.0012, true), (0.004, false)] {
+        let soft = test_syllables(0.002, 18 * sr);
+        for (threshold, expected) in [(0.0012, Gap::Speech), (0.004, Gap::None)] {
             let (_, missed) = transcribe_chunks(&[&soft, &second], threshold, || false,
                 |c| Ok(if c[0] > 0.055 { "second".into() } else { String::new() })).unwrap();
             assert_eq!(missed, expected);
@@ -4005,7 +4109,17 @@ mod tests {
             calls += 1;
             Ok(if c[0] > 0.055 { "second".into() } else { String::new() })
         }).unwrap();
-        assert_eq!((text.as_str(), missed, calls), ("second", false, 2));
+        assert_eq!((text.as_str(), missed, calls), ("second", Gap::None, 2));
+        // A fan can be louder than soft speech. The model listens again, but no words were lost.
+        for level in [0.008, 0.02, 0.1] {
+            let fan = test_fan(level, 18 * sr);
+            let mut calls = 0;
+            let (text, missed) = transcribe_chunks(&[&fan, &second], 0.004, || false, |c| {
+                calls += 1;
+                Ok(if c.len() == 10 * sr { "second".into() } else { String::new() })
+            }).unwrap();
+            assert_eq!((text.as_str(), missed, calls), ("second", Gap::Noise, 4), "fan at {level}");
+        }
         assert!(transcribe_chunks(&chunks, 0.004, || true, |_| Ok("x".into())).is_err());
     }
 

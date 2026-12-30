@@ -139,7 +139,16 @@ fn listens(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
     let open = cx.st.voice_modal == LISTENS;
     let label = if open { "Close" } else { "Change" };
     let title = format!("What listens: {}", active_speech_short_label(cx.view));
-    cx.row(ui, &title, &small, row_width(ui, &[label]), |ui, cx| change(ui, cx, LISTENS, "what listens"));
+    let broken = models::find_speech_entry(&ms.active_speech_id).filter(|e| speech_needs_repair(cx.view, e) && !busy(cx));
+    let labels: Vec<&str> = broken.iter().map(|_| "Repair").chain([label]).collect();
+    cx.row(ui, &title, &small, row_width(ui, &labels), |ui, cx| {
+        if let Some(entry) = broken {
+            if look::named_button(ui, cx.p, "Repair", "Repair what listens", Kind::Main, true, REPAIR_NOTE).clicked() {
+                cx.out.push(UiAction::RepairSpeechModel(entry.id.to_owned()));
+            }
+        }
+        change(ui, cx, LISTENS, "what listens");
+    });
     if let EngineState::Unavailable(why) = &cx.view.snap.engine {
         cx.warn(ui, why);
     }
@@ -191,10 +200,12 @@ fn speech_model(ui: &mut Ui, cx: &mut Cx<'_, '_>, entry: &models::SpeechCatalogE
     let installed = speech_installed(ms, entry);
     // These need the newer speech engine first.
     let old = entry.backend == models::SpeechBackendKind::TranscribeGguf && !ms.transcribe_v060_ready;
-    let (does, why) = if ms.active_speech_id == entry.id && installed {
-        (Err("In use"), None)
-    } else if ms.install_active && !is_ai_install_kind(&ms.install_kind) && ms.install_target_id == entry.id {
+    let (does, why) = if ms.install_active && !is_ai_install_kind(&ms.install_kind) && ms.install_target_id == entry.id {
         (Err("Installing"), None)
+    } else if speech_needs_repair(cx.view, entry) {
+        (Ok(("Repair", free, UiAction::RepairSpeechModel(entry.id.to_owned()))), Some(REPAIR_NOTE))
+    } else if ms.active_speech_id == entry.id && installed {
+        (Err("In use"), None)
     } else if old && installed && ms.transcribe_upgrade_available {
         (Ok(("Update engine", free, UiAction::UpgradeTranscribeRuntime)), Some("It needs the newer speech engine"))
     } else if old && !ms.transcribe_upgrade_available {

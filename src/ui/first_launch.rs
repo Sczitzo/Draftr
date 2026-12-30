@@ -138,6 +138,8 @@ pub(crate) enum Act {
     SetLanguage(String),
     Download(String),
     CancelDownload,
+    /// "Not now": Draftr opens without asking again at each launch.
+    NotNow,
     GetFullDownload,
     Talk,
     StopTalking,
@@ -631,6 +633,7 @@ impl FirstLaunch {
                 self.more = !self.more;
             }
             if alt_btn(ui, p, "Not now").clicked() {
+                acts.push(Act::NotNow);
                 self.go(Moment::End(false));
             }
         });
@@ -846,7 +849,7 @@ impl FirstLaunch {
             Trouble::Engine => (
                 "Speech ",
                 "didn't start",
-                format!("{} The model is here, so nothing has to be downloaded again.", view.engine_error.unwrap_or_default()),
+                format!("{} If trying again doesn't help, Settings can check the model's file and repair it.", view.engine_error.unwrap_or_default()),
             ),
         };
         heading(ui, p, start, end, 40.0);
@@ -884,6 +887,7 @@ impl FirstLaunch {
                 if trouble == Trouble::Engine {
                     acts.push(Act::Finish);
                 } else {
+                    acts.push(Act::NotNow);
                     self.go(Moment::End(false));
                 }
             }
