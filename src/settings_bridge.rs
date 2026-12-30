@@ -254,10 +254,10 @@ pub fn set_speech_model(core: &Core, id: &str) -> bool {
     }
     let saved = update(core, |s| match id {
         PARAKEET => {
-            let file = models::parakeet_path(s);
+            let file = models::parakeet_to_save(s);
             let done = apply_transcribe_speech_selection(s, PARAKEET, None);
             // Remember where it is, so another copy of Draftr with another model still finds it.
-            if s.speech_model.is_empty() && file.is_file() {
+            if let Some(file) = file {
                 s.speech_model = file.to_string_lossy().into_owned();
             }
             done

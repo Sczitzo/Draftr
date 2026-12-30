@@ -681,6 +681,10 @@ pub struct Settings {
     /// A new user has not finished the first launch. Saved, so it carries on after an early quit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_launch_pending: bool,
+    /// Someone without a speech model chose "Not now", so the setup doesn't open by itself at launch.
+    /// The talk key and the button on Home still open it. Starting a download takes this back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub speech_setup_declined: bool,
     #[serde(flatten)]
     pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -1220,6 +1224,7 @@ impl Default for Settings {
             pending_first_gui_launch: false,
             privacy_notice_pending: false,
             first_launch_pending: false,
+            speech_setup_declined: false,
             extra_fields: serde_json::Map::new(),
         }
     }

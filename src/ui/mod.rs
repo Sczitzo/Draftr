@@ -1855,6 +1855,8 @@ pub enum UiAction {
     UpgradeTranscribeRuntime,
     InstallCleanupModel(String),
     SelectSpeechModel(String),
+    /// Checks the model in use, and downloads it again if its file is damaged.
+    RepairSpeechModel(String),
     CancelModelInstall,
     StartBenchmark,
     StartSpeechBenchmark(String),

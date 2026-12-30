@@ -401,6 +401,11 @@ pub(crate) fn prepare_startup_settings_baseline(
     saved_baseline
 }
 
+/// Whether the first launch, or only its speech part, opens by itself.
+pub(crate) fn opens_first_launch(settings: &Settings, newcomer: bool, no_speech: bool) -> bool {
+    newcomer || (no_speech && !settings.speech_setup_declined)
+}
+
 pub(crate) fn persist_settings_rmw_at(
     path: &std::path::Path,
     settings: &mut Settings,

@@ -37,6 +37,7 @@ const MAX_LLAMA_RUNTIME_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_LLAMA_ARCHIVE_ENTRIES: usize = 256;
 const MAX_LOCAL_LLM_MODEL_BYTES: u64 = 6_000_000_000;
 const MAX_SPEECH_MODEL_BYTES: u64 = 2500 * 1024 * 1024;
+const CHECKING_MODEL: &str = "Checking the model's file";
 const OLLAMA_PULL_STALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,6 +633,67 @@ pub fn parakeet_path(settings: &Settings) -> PathBuf {
     storage::parakeet_model(if is_managed_transcribe_gguf_path(custom) { "" } else { custom })
 }
 
+/// The Parakeet file to save when someone picks or repairs Parakeet, or `None` to keep a file of
+/// their own. A copy that Draftr downloaded passed its check, so it comes before the others.
+pub fn parakeet_to_save(settings: &Settings) -> Option<PathBuf> {
+    find_speech_entry(PARAKEET_ID).filter(|entry| can_repair(settings, entry))?;
+    [Some(speech_models_dir()), storage::packaged_models_dir()]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(storage::PARAKEET_FILE))
+        .chain([parakeet_path(settings)])
+        .find(|file| file.is_file())
+}
+
+/// Whether Draftr can put a good copy in place of the file these settings use for this model. A
+/// Parakeet file with a name of its own was chosen by hand, and Draftr can't tell what it should hold.
+pub fn can_repair(settings: &Settings, entry: &SpeechCatalogEntry) -> bool {
+    let saved = settings.speech_model.trim();
+    !entry.filename.is_empty()
+        && (entry.id != PARAKEET_ID
+            || saved.is_empty()
+            || is_managed_transcribe_gguf_path(saved)
+            || saved.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case(entry.filename)))
+}
+
+/// The file these settings use for a model, wherever it is. `None` when it has no file of its own.
+fn file_in_use(settings: &Settings, entry: &SpeechCatalogEntry) -> Option<PathBuf> {
+    match entry.backend {
+        SpeechBackendKind::WhisperCpp => Some(PathBuf::from(settings.whisper_model.trim())),
+        SpeechBackendKind::TranscribeGguf | SpeechBackendKind::BuiltinParakeet => {
+            Some(storage::effective_speech_model(&settings.speech_model))
+        }
+        SpeechBackendKind::MacosNative => None,
+    }
+}
+
+/// Whether a model file holds exactly what it should. One that can't be read is as good as damaged.
+fn is_undamaged(file: &Path, sha256: &str, looks_installed: fn(&Path) -> bool) -> bool {
+    looks_installed(file) && sha256_file_hex(file).is_ok_and(|hex| hex.eq_ignore_ascii_case(sha256.trim()))
+}
+
+/// True when a good copy is among Draftr's own downloads or beside the program. If only the packaged
+/// one is good, a damaged download goes, because Draftr looks at downloads first.
+fn has_good_copy(
+    sha256: &str,
+    downloaded: &Path,
+    packaged: Option<&Path>,
+    looks_installed: fn(&Path) -> bool,
+) -> Result<bool, String> {
+    if is_undamaged(downloaded, sha256, looks_installed) {
+        return Ok(true);
+    }
+    if !packaged.is_some_and(|file| is_undamaged(file, sha256, looks_installed)) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(downloaded) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("Could not remove the damaged model file: {e}"))
+        }
+        _ => Ok(true),
+    }
+}
+
 pub fn parakeet_installed(settings: &Settings) -> bool {
     let dir = storage::effective_transcribe_dir(&settings.transcribe_dir);
     dir.join("transcribe.dll").is_file() && parakeet_path(settings).is_file()
@@ -770,6 +832,10 @@ pub struct InstallState {
     pub total: u64,
     pub percent: Option<u8>,
     pub done: bool,
+    /// Started by Repair, for the model in use.
+    pub repair: bool,
+    /// Repair found the file in use undamaged, so it changed nothing.
+    pub undamaged: bool,
     pub error: String,
 }
 
@@ -786,6 +852,8 @@ impl InstallState {
             "total": self.total,
             "percent": self.percent,
             "done": self.done,
+            "repair": self.repair,
+            "undamaged": self.undamaged,
             "error": self.error,
         })
     }
@@ -847,6 +915,23 @@ impl InstallManager {
         ollama_url: String,
         preview: bool,
     ) -> Value {
+        self.start_job(kind, id, ollama_url, preview, None)
+    }
+
+    /// Checks the file that `settings` use for this speech model, and gets a good copy if it is damaged.
+    pub fn repair_speech(self: &Arc<Self>, id: &str, settings: &Settings, preview: bool) -> Value {
+        let in_use = find_speech_entry(id).and_then(|entry| file_in_use(settings, entry));
+        self.start_job("speech", id, String::new(), preview, in_use)
+    }
+
+    fn start_job(
+        self: &Arc<Self>,
+        kind: &str,
+        id: &str,
+        ollama_url: String,
+        preview: bool,
+        in_use: Option<PathBuf>,
+    ) -> Value {
         if preview {
             return json!({"ok": false, "message": "Downloads are disabled in sample mode."});
         }
@@ -898,6 +983,8 @@ impl InstallManager {
                 total: 0,
                 percent: None,
                 done: false,
+                repair: in_use.is_some(),
+                undamaged: false,
                 error: String::new(),
             };
             next_id
@@ -912,7 +999,7 @@ impl InstallManager {
                     "cleanup" => mgr.run_ollama_pull(&ollama_url, &id_owned),
                     "local_llm" => mgr.run_local_llm_install(&id_owned),
                     "speech_runtime" => mgr.run_transcribe_runtime_install(),
-                    _ => mgr.run_speech_install(&id_owned),
+                    _ => mgr.run_speech_install(&id_owned, in_use.as_deref()),
                 };
                 if result.is_err() && mgr.discard.load(Ordering::Relaxed) {
                     mgr.discard_unfinished(&kind_owned, &id_owned);
@@ -1038,7 +1125,7 @@ impl InstallManager {
         ))
     }
 
-    fn run_speech_install(&self, id: &str) -> Result<String, String> {
+    fn run_speech_install(&self, id: &str, in_use: Option<&Path>) -> Result<String, String> {
         if cfg!(target_os = "macos") && id == PARAKEET_ID {
             return Err("Parakeet is Windows-only. Choose a macOS speech engine in Settings.".into());
         }
@@ -1063,10 +1150,12 @@ impl InstallManager {
                 .map_err(|e| format!("Could not create models folder: {e}"))?;
             sweep_stale_artifacts(&models_dir);
             let dest = models_dir.join(entry.filename);
-            // A file gets its final name only after its checksum matched, so one that is here is good.
-            if !is_installed_transcribe_gguf_file(&dest) {
-                self.download_speech_model(entry, &dest)?;
+            // A file gets its final name only after its checksum matched, but it can get damaged later.
+            let packaged = storage::packaged_models_dir().map(|dir| dir.join(entry.filename));
+            if self.is_here(entry, in_use, &dest, packaged.as_deref(), is_installed_transcribe_gguf_file)? {
+                return Ok(format!("{} is here and not damaged.", entry.name));
             }
+            self.download_speech_model(entry, &dest)?;
             if !is_installed_transcribe_gguf_file(&dest) {
                 let _ = std::fs::remove_file(&dest);
                 return Err("Downloaded GGUF speech model file was incomplete or invalid.".into());
@@ -1099,14 +1188,34 @@ impl InstallManager {
             .map_err(|e| format!("Could not create models folder: {e}"))?;
         sweep_stale_artifacts(&models_dir);
         let dest = models_dir.join(entry.filename);
-        if !is_installed_whisper_file(&dest) {
-            self.download_speech_model(entry, &dest)?;
+        if self.is_here(entry, in_use, &dest, None, is_installed_whisper_file)? {
+            return Ok(format!("{} is here and not damaged.", entry.name));
         }
+        self.download_speech_model(entry, &dest)?;
         if !is_installed_whisper_file(&dest) {
             let _ = std::fs::remove_file(&dest);
             return Err("Downloaded speech model file was incomplete.".into());
         }
         Ok(format!("Installed {}. Click Use to switch to it.", entry.name))
+    }
+
+    /// Checks a model that is already here. Reading a large one takes a few seconds.
+    fn is_here(
+        &self,
+        entry: &SpeechCatalogEntry,
+        in_use: Option<&Path>,
+        dest: &Path,
+        packaged: Option<&Path>,
+        looks_installed: fn(&Path) -> bool,
+    ) -> Result<bool, String> {
+        self.update_progress(CHECKING_MODEL, 0, 0);
+        let undamaged = in_use.is_some_and(|file| is_undamaged(file, entry.sha256, looks_installed));
+        let here = undamaged || has_good_copy(entry.sha256, dest, packaged, looks_installed)?;
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("Download canceled.".into());
+        }
+        lock_unpoisoned(&self.state).undamaged = undamaged;
+        Ok(here)
     }
 
     fn install_whisper_runtime(&self, runtime_dir: &Path) -> Result<(), String> {
@@ -1252,7 +1361,6 @@ fn consume_ollama_pull_stream<R: BufRead>(
     Ok(succeeded)
 }
 
-#[cfg(test)]
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
     use ring::digest::{Context as Sha256Context, SHA256};
     let mut file =
@@ -3805,6 +3913,64 @@ mod tests {
         for (name, source, cancels) in [("app.rs", include_str!("app.rs"), 2), ("runtime.rs", include_str!("runtime.rs"), 0)] {
             assert_eq!(source.matches("installer.cancel()").count(), cancels, "{name}");
         }
+    }
+
+    #[test]
+    fn repair_trusts_a_model_only_after_checking_what_is_in_it() {
+        let base = std::env::temp_dir().join(format!("draftr-repair-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (downloads, app) = (base.join("downloads"), base.join("app"));
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let (downloaded, packaged) = (downloads.join("model.gguf"), app.join("model.gguf"));
+        let mut good = b"GGUF".to_vec();
+        good.resize(1_200_000, 7);
+        // One wrong byte: the size and the first letters still look right.
+        let mut damaged = good.clone();
+        damaged[600_000] = 8;
+        std::fs::write(&packaged, &good).unwrap();
+        let sha = sha256_file_hex(&packaged).unwrap().to_uppercase();
+        let check = |packaged: Option<&Path>| has_good_copy(&sha, &downloaded, packaged, is_installed_transcribe_gguf_file);
+
+        // The one that came with Draftr is fine.
+        assert_eq!(check(Some(&packaged)), Ok(true));
+        // The one that came with Draftr is damaged. It looks installed, but it needs a download.
+        std::fs::write(&packaged, &damaged).unwrap();
+        assert!(is_installed_transcribe_gguf_file(&packaged));
+        assert_eq!(check(Some(&packaged)), Ok(false));
+        assert_eq!(std::fs::read(&packaged).unwrap(), damaged, "Draftr leaves its own folder alone");
+        // Once a good copy has arrived, nothing has to be downloaded again.
+        std::fs::write(&downloaded, &good).unwrap();
+        assert_eq!(check(Some(&packaged)), Ok(true));
+        // A damaged download stays until a new one replaces it, unless the packaged copy can take over.
+        std::fs::write(&downloaded, &damaged).unwrap();
+        assert_eq!((check(Some(&packaged)), check(None)), (Ok(false), Ok(false)));
+        assert!(downloaded.is_file());
+        std::fs::write(&packaged, &good).unwrap();
+        assert_eq!(check(Some(&packaged)), Ok(true));
+        assert!(!downloaded.exists() && packaged.is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repair_leaves_a_parakeet_file_of_your_own_alone() {
+        let with = |speech_model: &str| Settings { speech_model: speech_model.into(), ..Settings::default() };
+        let entry = |id| find_speech_entry(id).unwrap();
+        let parakeet = entry(PARAKEET_ID);
+        for ours in ["", r"C:\Draftr\models\parakeet-unified-en-0.6b-Q8_0.gguf"] {
+            assert!(can_repair(&with(ours), parakeet), "{ours}");
+        }
+        let own = with(r"C:\models\my-own-model.gguf");
+        assert!(!can_repair(&own, parakeet) && parakeet_to_save(&own).is_none());
+        #[cfg(not(target_os = "macos"))]
+        {
+            // The saved file is then the other model's, so Parakeet's is the one that Draftr finds.
+            assert!(can_repair(&with("/x/cohere-transcribe-2.0-nano-Q8_0.gguf"), parakeet));
+            assert!(can_repair(&own, entry(COHERE_NANO_ID)));
+        }
+        // The Mac's own speech has no file to download.
+        #[cfg(target_os = "macos")]
+        assert!(!can_repair(&with(""), entry(APPLE_SPEECH_ID)));
     }
 
     #[test]
