@@ -13,6 +13,8 @@ mod look_home_tests;
 #[cfg(test)]
 mod look_write_tests;
 #[cfg(test)]
+mod permission_tests;
+#[cfg(test)]
 mod look_lab_tests;
 #[cfg(test)]
 mod look_meet_tests;
@@ -305,6 +307,18 @@ impl Page {
     }
 }
 
+/// The microphones to choose from. On a Mac, looking makes macOS ask its question and freezes the
+/// window until it is answered, so Draftr waits for the answer first.
+fn list_mics(preview: bool, permissions: Option<crate::permissions::State>) -> Vec<String> {
+    if preview {
+        vec!["Default Microphone (Simulated)".into()]
+    } else if permissions.is_some_and(|s| s.access.mic == crate::permissions::Mic::NotAsked) {
+        Vec::new()
+    } else {
+        audio::input_devices()
+    }
+}
+
 #[derive(Default)]
 pub struct LaunchOptions {
     pub ui_check: Option<PathBuf>,
@@ -327,6 +341,8 @@ pub struct LaunchOptions {
     pub demo_polishing: bool,
     pub demo_lantern: bool,
     pub demo_score_tooltip: bool,
+    /// Shows what a Mac says when permissions are missing: `ask`, `mic` or `keys`.
+    pub demo_permissions: Option<crate::permissions::State>,
     pub launch_target: Option<winput::Target>,
     pub is_fresh_install: bool,
     pub dictation_only: Option<bool>,
@@ -1040,8 +1056,14 @@ impl DraftrApp {
             live.live_text = DEMO_LIVE.into();
             core.level.store(0.08_f32.to_bits(), Ordering::Relaxed);
         }
+        let permissions = if preview { opts.demo_permissions } else { crate::permissions::now() };
         if !preview {
             winput::spawn_hotkey_thread(core.clone());
+            #[cfg(target_os = "macos")]
+            {
+                let core = core.clone();
+                crate::permissions::watch(move || core.repaint());
+            }
         }
         let icon_accent = crate::look::icon_accent(&settings);
         let look = LookKey::of(&settings, crate::look::Room::Talk);
@@ -1484,6 +1506,8 @@ impl DraftrApp {
         });
         if show_first_launch {
             core.capture_paused.store(true, Ordering::Relaxed);
+        } else if !preview {
+            crate::permissions::ready_to_ask();
         }
         let show_whats_new = (!preview || (opts.screenshot.is_some() && opts.after_update))
             && opts.hardware_trial.is_none()
@@ -1526,7 +1550,7 @@ impl DraftrApp {
             history,
             favorites,
             last_unsaved_dictation: None,
-            dictate_ui: DictateUiState::default(),
+            dictate_ui: DictateUiState { permissions, ..Default::default() },
             focused_draftr_field: FocusedDraftrField::None,
             show_how: false,
             recent_open: true,
@@ -1659,7 +1683,7 @@ impl DraftrApp {
             models_refreshing: false,
             was_voice_ai_open: false,
             was_voice_modal_2_open: false,
-            mics: if preview { vec!["Default Microphone (Simulated)".into()] } else { audio::input_devices() },
+            mics: list_mics(preview, permissions),
             ui_check: opts.ui_check,
             ui_check_step_idx: 0,
             screenshot: opts.screenshot,
@@ -3895,6 +3919,7 @@ impl DraftrApp {
             last_lab_summary: lab_line,
             recent_events,
             latest_crash,
+            permissions: self.dictate_ui.permissions.map(|s| crate::permissions::summary(s.access)),
         }
     }
 
@@ -4586,6 +4611,70 @@ impl DraftrApp {
         }
     }
 
+    /// Takes in what macOS allows now. Someone can change it in System Settings at any time.
+    fn refresh_permissions(&mut self) {
+        if self.preview() || cfg!(test) {
+            return;
+        }
+        if let Some(now) = crate::permissions::now() {
+            self.permissions_are(now.access);
+        }
+    }
+
+    fn permissions_are(&mut self, access: crate::permissions::Access) {
+        let Some(state) = &mut self.dictate_ui.permissions else { return };
+        let was_off = state.mic_off();
+        if !state.update(access) {
+            return;
+        }
+        if was_off != state.mic_off() {
+            // The list stays empty until macOS lets Draftr look, and the old error is no longer true.
+            self.handle_mic_change();
+        }
+    }
+
+    /// True when macOS keeps the microphone from Draftr. Then it asks, or shows what to do.
+    fn microphone_blocked(&mut self) -> bool {
+        use crate::permissions::{Mic, Need};
+        let Some(state) = self.dictate_ui.permissions.as_mut().filter(|s| s.mic_off()) else {
+            return false;
+        };
+        (state.hidden, state.steps) = (false, true);
+        if state.access.mic == Mic::NotAsked {
+            state.asked = Some(Need::Mic);
+            if !self.preview() {
+                crate::permissions::ask(Need::Mic);
+            }
+        }
+        true
+    }
+
+    fn permission_action(&mut self, action: &UiAction) {
+        use crate::permissions::{self, Need};
+        let preview = self.preview() || cfg!(test);
+        let Some(state) = &mut self.dictate_ui.permissions else { return };
+        match *action {
+            UiAction::AskPermission(need) => {
+                state.asked = Some(need);
+                state.hidden = false;
+                state.steps = true;
+                if !preview {
+                    permissions::ask(need);
+                }
+            }
+            UiAction::OpenPermissionSettings(need) => {
+                state.steps |= need != Need::MeetingSound;
+                let place = permissions::path(need, state.macos);
+                if !preview && permissions::open_settings(need).is_err() {
+                    self.toast(format!("Couldn't open System Settings. Go to {place}."));
+                }
+            }
+            UiAction::ShowPermissionSteps => (state.hidden, state.steps) = (false, true),
+            UiAction::HidePermissionNotice => state.hidden = true,
+            _ => {}
+        }
+    }
+
     fn active_mic_missing(&self) -> bool {
         if self.mics.is_empty() {
             return true;
@@ -4595,11 +4684,19 @@ impl DraftrApp {
     }
 
     fn refresh_mics(&mut self) {
-        self.mics = if self.preview() {
-            vec!["Default Microphone (Simulated)".into()]
-        } else {
-            audio::input_devices()
-        };
+        self.mics = list_mics(self.preview(), self.dictate_ui.permissions);
+    }
+
+    fn handle_mic_change(&mut self) {
+        self.refresh_mics();
+        if !self.active_mic_missing() {
+            let err = self.snap.recording_error.to_ascii_lowercase();
+            if err.contains("microphone") || err.contains("input device") {
+                self.core.shared.lock().unwrap().recording_error.clear();
+                self.snap.recording_error.clear();
+            }
+            self.mic_quiz.error = None;
+        }
     }
 
     fn handle_deeplink_target(&mut self, target: DeepLinkTarget) {
@@ -5924,6 +6021,9 @@ impl DraftrApp {
                     };
                 }
                 UiAction::StartDictation => {
+                    if self.microphone_blocked() {
+                        continue;
+                    }
                     if !self.preview() && self.mics.is_empty() {
                         self.refresh_mics();
                     }
@@ -8496,17 +8596,11 @@ impl DraftrApp {
                     self.mic_quiz.open_with_mic(self.settings.microphone.clone());
                 }
                 UiAction::SetUpSpeech => self.open_speech_setup(),
-                UiAction::RefreshMics => {
-                    self.refresh_mics();
-                    if !self.active_mic_missing() {
-                        let err = self.snap.recording_error.to_ascii_lowercase();
-                        if err.contains("microphone") || err.contains("input device") {
-                            self.core.shared.lock().unwrap().recording_error.clear();
-                            self.snap.recording_error.clear();
-                        }
-                        self.mic_quiz.error = None;
-                    }
-                }
+                UiAction::RefreshMics => self.handle_mic_change(),
+                UiAction::AskPermission(_)
+                | UiAction::OpenPermissionSettings(_)
+                | UiAction::ShowPermissionSteps
+                | UiAction::HidePermissionNotice => self.permission_action(&action),
                 UiAction::MicQuizClose => {
                     self.mic_quiz.close();
                     self.stop_mic_quiz_monitor();
@@ -11267,8 +11361,12 @@ impl DraftrApp {
             self.lantern_animation = lantern::animations_enabled();
             self.last_anim_check = now;
         }
+        self.refresh_permissions();
         let speaking = self.core.tts_speaking();
         let mut sh = self.core.shared.lock().unwrap();
+        if self.dictate_ui.permissions.is_some() && self.dictate_ui.key_trouble != sh.shortcut_error {
+            self.dictate_ui.key_trouble.clone_from(&sh.shortcut_error);
+        }
         if sh.phase == Phase::Idle {
             if let Some((t, until)) = sh.outcome.as_mut() {
                 update_lantern_deadline(t, until, now, speaking, self.lantern.is_hovered(),
@@ -13728,9 +13826,13 @@ impl DraftrApp {
                 working: self.snap.phase == Phase::Working,
                 level: self.core.level(),
                 recording_error: &self.snap.recording_error,
+                permissions: self.dictate_ui.permissions.as_ref(),
                 hidden,
             },
         );
+        if screens.wants_voice() && !self.preview() {
+            crate::permissions::ready_to_ask();
+        }
         if hidden && was == Moment::Arriving && screens.moment == Moment::Clean {
             self.core.set_outcome("Speech is ready", 5.0);
         }
@@ -13786,7 +13888,12 @@ impl DraftrApp {
                     self.runtime.installer.cancel();
                 }
             }
+            Act::AskPermission(need) => self.permission_action(&UiAction::AskPermission(need)),
+            Act::OpenPermissionSettings(need) => self.permission_action(&UiAction::OpenPermissionSettings(need)),
             Act::Talk => {
+                if self.microphone_blocked() {
+                    return;
+                }
                 if !self.preview() && self.mics.is_empty() {
                     self.refresh_mics();
                 }
@@ -13844,6 +13951,9 @@ impl DraftrApp {
         }
         self.settings.first_launch_pending = false;
         self.persist();
+        if !self.preview() {
+            crate::permissions::ready_to_ask();
+        }
     }
 
     fn dismiss_whats_new(&mut self) {
@@ -15308,8 +15418,10 @@ impl DraftrApp {
             match &self.snap.engine {
                 EngineState::Loading => ("Loading", p.amber),
                 EngineState::Unavailable(_) => ("Offline", p.rec),
+                EngineState::Ready(_) if self.dictate_ui.mic_off() => ("Mic off", p.amber),
                 EngineState::Ready(_) if self.mics.is_empty() => ("No mic", p.amber),
                 EngineState::Ready(_) if self.active_mic_missing() => ("Mic offline", p.amber),
+                EngineState::Ready(_) if self.dictate_ui.keys_off() => ("Key off", p.amber),
                 EngineState::Ready(_) => ("Ready", p.green),
             }
         }
@@ -16174,6 +16286,7 @@ impl DraftrApp {
         }
 
         self.settings_ui.mcp_access_warning = self.mcp_access_warning();
+        self.settings_ui.permissions = self.dictate_ui.permissions;
         if !self.settings.new_pages() {
             // Original and the Classic pages have their own.
             self.settings_ui.page = Default::default();
@@ -19104,6 +19217,9 @@ impl eframe::App for DraftrApp {
         if self.pending_start_hidden && self.hwnd != 0 {
             self.pending_start_hidden = false;
             winput::hide_window(self.hwnd);
+            if let Some(notice) = self.dictate_ui.permissions.as_ref().and_then(crate::permissions::notice) {
+                self.core.set_outcome(&format!("{}. Open Draftr to fix it", notice.title), 10.0);
+            }
         }
         let _ = self.drain_pending_speech_runtime_reload();
         self.use_pending_first_model();

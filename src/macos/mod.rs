@@ -3,6 +3,7 @@
 
 pub mod input;
 pub mod paste;
+pub mod permissions;
 
 use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::rc::autoreleasepool;
@@ -61,7 +62,7 @@ static INSTANCE_LOCK: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` when Accessibility permission is granted for `CGEventTap` / `CGEventPost` / `AXUIElement`.
-/// When `prompt` is `true` and access is missing, asks macOS to display the Accessibility prompt once.
+/// When `prompt` is `true` and access is missing, asks macOS to show its question. macOS decides if it does.
 #[allow(dead_code)]
 pub fn accessibility_trusted(prompt: bool) -> bool {
     unsafe {
@@ -99,7 +100,6 @@ pub fn reduce_motion_enabled() -> bool {
 }
 
 /// Opens an allowlisted macOS Privacy & Security System Settings pane.
-#[allow(dead_code)]
 pub fn open_system_settings(pane: &str) -> Result<(), String> {
     let allowed = matches!(
         pane,

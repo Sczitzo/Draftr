@@ -42,6 +42,10 @@ const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
 const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
 const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
 
+const K_CF_RUN_LOOP_RUN_TIMED_OUT: i32 = 3;
+
+const SECURE_INPUT: &str = "Your talk key is paused. Another app has locked the keyboard, which happens in password boxes and in Terminal's Secure Keyboard Entry. It works again when you leave that app.";
+
 const K_VK_MAC_ESCAPE: u16 = 0x35;
 const K_VK_MAC_RIGHT_CMD: u16 = 0x36;
 const K_VK_MAC_LEFT_CTRL: u16 = 0x3B;
@@ -70,6 +74,7 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFRunLoopCommonModes: *const c_void;
+    static kCFRunLoopDefaultMode: *const c_void;
     fn CFMachPortCreateRunLoopSource(
         allocator: *const c_void,
         port: *mut c_void,
@@ -77,7 +82,7 @@ extern "C" {
     ) -> *mut c_void;
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
-    fn CFRunLoopRun();
+    fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source_handled: u8) -> i32;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -542,14 +547,11 @@ fn spawn_event_tap_loop(core: Arc<Core>, tx: mpsc::SyncSender<TapSignal>) {
     let _ = std::thread::Builder::new()
         .name("draftr-cgeventtap".into())
         .spawn(move || {
-            let mut prompted = false;
             loop {
-                if !super::accessibility_trusted(!prompted) {
-                    prompted = true;
+                // `permissions::watch` asks for it, and the screens say what is missing.
+                if !super::accessibility_trusted(false) {
                     TAP_ACTIVE.store(false, Ordering::Release);
-                    core.set_shortcut_error(
-                        "Accessibility permission is required for global hotkeys and auto-paste. Enable Draftr in System Settings → Privacy & Security → Accessibility.",
-                    );
+                    core.set_shortcut_error("");
                     std::thread::sleep(Duration::from_secs(2));
                     continue;
                 }
@@ -577,7 +579,7 @@ fn spawn_event_tap_loop(core: Arc<Core>, tx: mpsc::SyncSender<TapSignal>) {
                     unsafe { drop(Box::from_raw(ctx_ptr)) };
                     TAP_ACTIVE.store(false, Ordering::Release);
                     core.set_shortcut_error(
-                        "Input Monitoring / Accessibility access is blocked. Enable Draftr in System Settings → Privacy & Security.",
+                        "macOS isn't letting Draftr notice your talk key yet. Quit Draftr and open it again.",
                     );
                     std::thread::sleep(Duration::from_secs(2));
                     continue;
@@ -598,7 +600,11 @@ fn spawn_event_tap_loop(core: Arc<Core>, tx: mpsc::SyncSender<TapSignal>) {
                     let rl = CFRunLoopGetCurrent();
                     CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
                     CGEventTapEnable(tap, true);
-                    CFRunLoopRun();
+                    // macOS doesn't say when the permission is taken away, so look up every second.
+                    // `watch` does the asking: this thread hears every key and must never wait.
+                    while CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0) == K_CF_RUN_LOOP_RUN_TIMED_OUT
+                        && super::permissions::keys_allowed()
+                    {}
                     CFRelease(src);
                     CFRelease(tap);
                     drop(Box::from_raw(ctx_ptr));
@@ -1021,12 +1027,10 @@ pub fn spawn_hotkey_thread(core: Arc<Core>) {
 
                 let secure = unsafe { IsSecureEventInputEnabled() };
                 if secure && TAP_ACTIVE.load(Ordering::Relaxed) {
-                    core.set_shortcut_error(
-                        "Secure Input is active in another app (like a password field or Terminal). macOS pauses global hotkeys until you leave it.",
-                    );
+                    core.set_shortcut_error(SECURE_INPUT);
                 } else if !secure && TAP_ACTIVE.load(Ordering::Relaxed) {
                     let cur_err = core.shared.lock().unwrap().shortcut_error.clone();
-                    if cur_err.starts_with("Secure Input is active") {
+                    if cur_err == SECURE_INPUT {
                         core.set_shortcut_error("");
                     }
                 }

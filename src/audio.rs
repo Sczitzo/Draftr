@@ -191,6 +191,7 @@ impl Recorder {
     }
 
     pub fn start_with_options(&self, device: &str, quiet_mode: bool) -> Result<String, String> {
+        crate::permissions::mic_check()?;
         let (t, r) = mpsc::channel();
         let abandoned = Arc::new(AtomicBool::new(false));
         let _ = self.tx.send(Cmd::Start(
@@ -384,6 +385,7 @@ pub struct MicLevelMonitor {
 
 impl MicLevelMonitor {
     pub fn start(device: &str) -> Result<Self, String> {
+        crate::permissions::mic_check()?;
         let level = Arc::new(AtomicU32::new(0));
         let level_bg = Arc::clone(&level);
         let device_owned = device.to_owned();
@@ -1534,6 +1536,7 @@ impl MeetingRecorder {
         include_system_audio: bool,
         gen: u64,
     ) -> Result<MeetingStartInfo, String> {
+        crate::permissions::mic_check()?;
         let (t, r) = mpsc::channel();
         let abandoned = Arc::new(AtomicBool::new(false));
         let _ = self.tx.send(MeetingCmd::Start(

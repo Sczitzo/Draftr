@@ -126,6 +126,8 @@ pub(crate) struct DiagnosticContext {
     pub last_lab_summary: Option<String>,
     pub recent_events: Vec<String>,
     pub latest_crash: Option<String>,
+    /// What macOS allows. `None` on Windows.
+    pub permissions: Option<String>,
 }
 
 fn diag_log_lock() -> &'static Mutex<()> {
@@ -752,6 +754,9 @@ pub(crate) fn format_markdown_report(ctx: &DiagnosticContext) -> String {
         "- Data dir: `{}`\n",
         sanitize_single_line(&ctx.data_dir_redacted, 120)
     ));
+    if let Some(permissions) = &ctx.permissions {
+        out.push_str(&format!("- Permissions: {}\n", sanitize_single_line(permissions, 120)));
+    }
     if let Some(lab) = &ctx.last_lab_summary {
         out.push_str(&format!("- {}\n", sanitize_single_line(lab, 160)));
     }
@@ -1712,6 +1717,7 @@ mod tests {
             last_lab_summary: None,
             recent_events: vec!["[1] [error] sample".into()],
             latest_crash: Some("Source: src\\main.rs:10:1\n".repeat(40)),
+            permissions: None,
         };
 
         let bug_url = build_github_issue_url(IssueKind::Bug, &ctx);

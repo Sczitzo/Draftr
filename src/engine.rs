@@ -5027,6 +5027,10 @@ fn handle_dictation_start(
             let message = format!("Couldn't start recording: {e}.");
             core.shared.lock().unwrap().recording_error = message.clone();
             core.set_status(message);
+            if crate::permissions::now().is_some_and(|s| s.mic_off()) {
+                // They can be in any app, where only the floating bar can say it.
+                core.set_outcome("macOS keeps the microphone off. Open Draftr to fix it", 6.0);
+            }
             core.cue(Cue::Error);
         }
     }

@@ -484,10 +484,10 @@ fn read_pasteboard_utf8() -> Option<String> {
 
 fn post_cmd_key(keycode: u16) -> Result<(), String> {
     if !super::accessibility_trusted(false) {
-        return Err(
-            "Accessibility permission is needed to paste into other apps. Grant it in System Settings → Privacy & Security → Accessibility."
-                .into(),
-        );
+        return Err(format!(
+            "macOS needs your OK before Draftr can paste into other apps. Allow it in {}.",
+            super::permissions::keys_path()
+        ));
     }
     unsafe {
         let down = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, true);

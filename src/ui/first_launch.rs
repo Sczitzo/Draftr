@@ -8,6 +8,7 @@ use super::first_lines::{self, Lines, Mood, Part, Scene};
 use super::widgets;
 use crate::models;
 use crate::speech_picks;
+use crate::permissions::{self, Need, Notice};
 use crate::models::{COHERE_NANO_ID, PARAKEET_ID, PARAKEET_ULTRA_ID, QWEN3_ASR_1_7B_ID};
 use crate::theme::{Palette, ThemeId};
 use std::time::{Duration, Instant};
@@ -143,6 +144,8 @@ pub(crate) enum Act {
     GetFullDownload,
     Talk,
     StopTalking,
+    AskPermission(Need),
+    OpenPermissionSettings(Need),
     Finish,
 }
 
@@ -185,6 +188,8 @@ pub(crate) struct View<'a> {
     pub working: bool,
     pub level: f32,
     pub recording_error: &'a str,
+    /// What macOS allows. `None` on Windows.
+    pub permissions: Option<&'a permissions::State>,
     /// The window is closed to the tray, so nothing has to be drawn.
     pub hidden: bool,
 }
@@ -748,12 +753,49 @@ impl FirstLaunch {
         ui.add_space(24.0);
     }
 
+    /// Asks for the microphone before the first try, so nobody talks to a Mac that isn't listening.
+    fn mic_page(&mut self, ui: &mut Ui, p: &Palette, notice: &Notice, asked: bool, acts: &mut Vec<Act>) {
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(ui.available_width().min(620.0));
+            let end = if notice.open.is_some() { "is off" } else { "first" };
+            heading(ui, p, "Your microphone ", end, 36.0);
+            body(ui, p, &notice.says, 15.0, p.fg);
+            if !notice.steps.is_empty() {
+                ui.add_space(4.0);
+                body(ui, p, &notice.steps.join(" "), 14.0, p.muted);
+            }
+            ui.add_space(14.0);
+            centered_row(ui, |ui| {
+                if let Some(label) = notice.ask.map(|l| if asked { "Ask again" } else { l }) {
+                    if big_btn(ui, p, label, true, 48.0).clicked() {
+                        acts.push(Act::AskPermission(notice.need));
+                    }
+                }
+                if let Some(label) = notice.open {
+                    if big_btn(ui, p, label, true, 48.0).clicked() {
+                        acts.push(Act::OpenPermissionSettings(notice.need));
+                    }
+                }
+                if alt_btn(ui, p, "Skip this").clicked() {
+                    self.go(Moment::End(true));
+                }
+            });
+            ui.add_space(20.0);
+        });
+    }
+
     fn voice_page(&mut self, ui: &mut Ui, p: &Palette, view: &View<'_>, acts: &mut Vec<Act>) {
         let key = view.talk_key;
         let english = self.english();
+        let missing = view.permissions.and_then(permissions::notice);
+        if let Some(notice) = missing.as_ref().filter(|n| n.need == Need::Mic && !view.recording && !view.working) {
+            let asked = view.permissions.is_some_and(|s| s.asked == Some(Need::Mic));
+            return self.mic_page(ui, p, notice, asked, acts);
+        }
         ui.vertical_centered(|ui| {
-            ui.set_max_width(700.0);
-            let hold = format!("Hold {key} ");
+            ui.set_max_width(ui.available_width().min(700.0));
+            // The button works without the talk key's permission. The last page helps with that one.
+            let hold = if missing.is_some() { "Press the button ".to_owned() } else { format!("Hold {key} ") };
             let (start, end) = if view.recording && english {
                 ("Change your mind ", "halfway")
             } else if view.recording {
@@ -805,7 +847,32 @@ impl FirstLaunch {
 
     fn end_page(&mut self, ui: &mut Ui, p: &Palette, view: &View<'_>, done: bool, acts: &mut Vec<Act>) {
         let key = view.talk_key;
-        if done {
+        if let Some(notice) = view.permissions.and_then(permissions::notice).filter(|_| done) {
+            heading(ui, p, "Draftr needs ", "your OK", 36.0);
+            body(ui, p, &format!("{}. {}", notice.title, notice.says), 15.0, p.fg);
+            for (i, step) in notice.steps.iter().enumerate() {
+                body(ui, p, &format!("{}. {step}", i + 1), 14.0, p.fg);
+            }
+            if notice.need == Need::Mic && view.permissions.is_some_and(|s| !s.access.keys) {
+                body(ui, p, permissions::THEN_KEYS, 14.0, p.fg);
+            }
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(label) = notice.open {
+                    if go_btn(ui, p, label).clicked() {
+                        acts.push(Act::OpenPermissionSettings(notice.need));
+                    }
+                }
+                if let Some(label) = notice.ask {
+                    if alt_btn(ui, p, label).clicked() {
+                        acts.push(Act::AskPermission(notice.need));
+                    }
+                }
+                if alt_btn(ui, p, "Open Draftr").clicked() {
+                    acts.push(Act::Finish);
+                }
+            });
+        } else if done {
             heading(ui, p, "Talk anywhere ", "you can type", 40.0);
             body(ui, p, &format!("Hold {key} and talk. Draftr types where your cursor is, in any app."), 16.0, p.fg);
             ui.add_space(14.0);
@@ -1277,6 +1344,7 @@ mod tests {
             working: false,
             level: 0.0,
             recording_error: "",
+            permissions: None,
             hidden: false,
         }
     }

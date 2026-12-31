@@ -8975,6 +8975,7 @@ mod local_tests {
             last_lab_summary: None,
             recent_events: events,
             latest_crash: None,
+            permissions: None,
         };
         let md_report = crate::diagnostics::format_markdown_report(&report_ctx);
         assert!(md_report.contains("[cloud-ai] provider=gemini status=429 reason=rate_limit"));

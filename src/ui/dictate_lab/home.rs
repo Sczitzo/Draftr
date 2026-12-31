@@ -39,7 +39,7 @@ pub(super) fn render(
     let new = view.settings.new_pages();
     let talking = new && talk::render(ui, p, view, dictate_ui, &now, actions);
     let busy = now.working || now.loading;
-    let trouble = now.unavailable || !busy && mic_trouble(view).is_some();
+    let trouble = now.unavailable || !busy && mic_trouble(view, dictate_ui.mic_off()).is_some();
     if talking && !(trouble && dictate_ui.landed.is_some()) {
         // Your words have the place of the ready row.
     } else if now.recording || trouble {
@@ -104,13 +104,13 @@ pub(super) fn render(
         let side = (w * 0.4).clamp(236.0, 320.0);
         let (row, _) = ui.allocate_exact_size(vec2(w, 196.0), Sense::hover());
         week(ui, p, view, dictate_ui.lively, row.with_max_x(row.right() - side - GAP), actions);
-        switches(ui, p, view, row.with_min_x(row.right() - side), actions);
+        switches(ui, p, view, dictate_ui.mic_off(), row.with_min_x(row.right() - side), actions);
     } else {
         let (top, _) = ui.allocate_exact_size(vec2(w, 176.0), Sense::hover());
         week(ui, p, view, dictate_ui.lively, top, actions);
         ui.add_space(GAP);
         let (rest, _) = ui.allocate_exact_size(vec2(w, 112.0), Sense::hover());
-        switches(ui, p, view, rest, actions);
+        switches(ui, p, view, dictate_ui.mic_off(), rest, actions);
     }
 
     ui.add_space(GAP);
@@ -456,9 +456,11 @@ pub(super) fn smooth(at: &[Pos2]) -> Vec<Pos2> {
 }
 
 /// Why there is nothing to listen with, if that is so.
-fn mic_trouble(view: &UiView<'_>) -> Option<&'static str> {
+fn mic_trouble(view: &UiView<'_>, off: bool) -> Option<&'static str> {
     let mic = view.settings.microphone.trim();
-    if view.mics.is_empty() {
+    if off {
+        Some("Off for Draftr")
+    } else if view.mics.is_empty() {
         Some("Not found")
     } else if !mic.is_empty() && !view.mics.iter().any(|m| m == mic) {
         Some("Not plugged in")
@@ -484,7 +486,7 @@ fn ai_state(view: &UiView<'_>) -> (&'static str, bool) {
     }
 }
 
-fn switches(ui: &mut Ui, p: &Palette, view: &UiView<'_>, rect: Rect, actions: &mut Vec<UiAction>) {
+fn switches(ui: &mut Ui, p: &Palette, view: &UiView<'_>, mic_off: bool, rect: Rect, actions: &mut Vec<UiAction>) {
     let s = view.settings;
     let (ai, trouble) = ai_state(view);
     let mut ai_tip = match local_ai_strip_state(view) {
@@ -511,7 +513,7 @@ fn switches(ui: &mut Ui, p: &Palette, view: &UiView<'_>, rect: Rect, actions: &m
     let fix = UiAction::OpenSettingsSection(SettingsSection::VoiceAi);
     let mic = if s.microphone.trim().is_empty() { "Windows default".to_owned() } else { s.microphone.trim().to_owned() };
     let mic_tip = format!("{mic}, heard by {}. Click to switch it, test it, or change the speech engine", s.speech_engine.label());
-    let no_mic = mic_trouble(view);
+    let no_mic = mic_trouble(view, mic_off);
     let mic = no_mic.map_or(mic, str::to_owned);
     let tiles = [
         (Icon::Moon, "Quiet mode", on_off(s.quiet_mode), Some(s.quiet_mode), false, "Hears soft speech in a quiet room".to_owned(), UiAction::SetQuietMode(!s.quiet_mode)),

@@ -1899,6 +1899,9 @@ pub fn render_dictate(
             });
         ui.add_space(10.0);
     }
+    if let Some(state) = &dictate_ui.permissions {
+        super::permission_notice::card(ui, p, state, &dictate_ui.key_trouble, actions);
+    }
 
     let recording = view.snap.phase == Phase::Recording || view.demo_recording;
     let working = !recording && view.snap.phase == Phase::Working;
@@ -2267,16 +2270,18 @@ fn render_hero_details(
         });
         return;
     }
-    let no_mic = !recording && !working && !loading && !unavailable && view.mics.is_empty();
+    let mic_off = !recording && !working && !loading && !unavailable && dictate_ui.mic_off();
+    let no_mic = !recording && !working && !loading && !unavailable && !mic_off && view.mics.is_empty();
     let saved_mic = view.settings.microphone.trim();
     let missing_saved_mic = !recording
         && !working
         && !loading
         && !unavailable
         && !no_mic
+        && !mic_off
         && !saved_mic.is_empty()
         && !view.mics.iter().any(|m| m == saved_mic);
-    let can_start_hero = can_start && !no_mic && !missing_saved_mic;
+    let can_start_hero = can_start && !no_mic && !mic_off && !missing_saved_mic;
 
     let headline = if recording {
         "Listening"
@@ -2288,6 +2293,8 @@ fn render_hero_details(
         "Speech isn't set up yet"
     } else if unavailable {
         "Speech unavailable"
+    } else if mic_off {
+        "Microphone is off"
     } else if no_mic {
         "No microphone found"
     } else if missing_saved_mic {
@@ -2304,10 +2311,14 @@ fn render_hero_details(
         ("loading", p.amber, false, None)
     } else if unavailable {
         ("unavailable", p.rec, false, None)
+    } else if mic_off {
+        ("mic off", p.amber, false, Some("macOS has to allow the microphone first. The message above has the button for it."))
     } else if no_mic {
         ("no microphone", p.amber, false, Some("Connect or enable a microphone in Windows, then click Refresh mics."))
     } else if missing_saved_mic {
         ("mic unavailable", p.amber, false, Some("Your chosen microphone is disconnected. Choose another in Settings -> General."))
+    } else if dictate_ui.keys_off() {
+        ("shortcut off", p.amber, false, Some("macOS has to allow your shortcut first. The message above shows how."))
     } else {
         hero_ready_status(p, view)
     };
@@ -2340,18 +2351,24 @@ fn render_hero_details(
         } else {
             format!("Speech engine unavailable ({reason}). Check Settings -> Voice & AI.")
         }
+    } else if mic_off {
+        "Draftr can hear you as soon as macOS allows the microphone.".to_owned()
     } else if no_mic {
         "Connect or enable a microphone in Windows, then click Refresh mics or open General Settings.".to_owned()
     } else if missing_saved_mic {
         format!("Saved microphone \"{saved_mic}\" is not connected. Open General Settings to pick another or click Refresh mics.")
+    } else if dictate_ui.keys_off() {
+        "Press the mic to talk here. Your shortcut works once macOS allows it.".to_owned()
     } else if view.settings.dictation_only {
         "Click a text box in another app, then hold your shortcut. Test here with the mic. Finish saves to Recent on Home. Discard cancels.".to_owned()
     } else {
         "Click a text box in another app, then hold your shortcut. Test here with the mic. Finish saves to History. Discard cancels.".to_owned()
     };
 
-    let (puck_tip, puck_disabled_tip) =
-        puck_tips(view, recording, loading, unavailable, no_mic, missing_saved_mic);
+    let (puck_tip, puck_disabled_tip) = match puck_tips(view, recording, loading, unavailable, no_mic, missing_saved_mic) {
+        (tip, _) if mic_off => (tip, "macOS has to allow the microphone first."),
+        tips => tips,
+    };
 
     let wide_stage = ui.available_width() >= 560.0;
     if wide_stage {

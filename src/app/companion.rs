@@ -337,6 +337,8 @@ impl DraftrApp {
                 ("Check that app first".into(), "I kept your words, just in case")
             }
             Mode::Stuck => ("I couldn't paste that".into(), "I'm still holding your words"),
+            Mode::Idle if self.dictate_ui.mic_off() => ("I can't hear you yet".into(), "macOS keeps the microphone off"),
+            Mode::Idle if self.dictate_ui.keys_off() => ("Your talk key is off".into(), "macOS has to allow it first"),
             Mode::Idle => {
                 let (hotkey, _) = self.hotkey_display_parts();
                 (

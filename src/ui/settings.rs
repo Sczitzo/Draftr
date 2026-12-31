@@ -16,6 +16,7 @@ use crate::storage::{
     ZonosVoiceStyle, CLAUDE_MODEL_PRESETS, GEMINI_MODEL_PRESETS, OPENAI_MODEL_PRESETS,
 };
 use crate::theme::{blend, LayoutId, Palette, ThemeId};
+use crate::ui::permission_notice;
 use crate::ui::personalize;
 use crate::ui::widgets::{self, grouped_pref_row};
 use crate::ui::{
@@ -117,6 +118,9 @@ struct SettingsSearchEntry {
     target: SettingsSearchTarget,
     target_key: &'static str,
 }
+
+/// The Mac permissions card in System.
+const PERMISSIONS_KEY: &str = "system.permissions";
 
 const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
@@ -310,6 +314,15 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::System,
+        title: "Mac permissions",
+        location: "System",
+        keywords: "permission permissions allow access privacy microphone mic accessibility device control system app protection override hotkey talk key paste screen audio recording macos mac ask again",
+        dictation_only_ok: true,
+        target: SettingsSearchTarget::Tab,
+        target_key: PERMISSIONS_KEY,
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::System,
         title: "Clear dictation history",
         location: "System · Saved files & maintenance",
         keywords: "delete remove erase clear history privacy saved dictation voice profile",
@@ -425,7 +438,7 @@ fn search_settings_entries(query_lower: &str, dictation_only: bool) -> Vec<Setti
         .iter()
         .copied()
         .filter(|entry| {
-            if dictation_only && !entry.dictation_only_ok {
+            if dictation_only && !entry.dictation_only_ok || entry.target_key == PERMISSIONS_KEY && !crate::permissions::ON_MAC {
                 return false;
             }
             let title_l = entry.title.to_ascii_lowercase();
@@ -9451,6 +9464,28 @@ fn render_env_key_badge(ui: &mut Ui, p: &Palette, name: &str, present: bool) {
 // Section 6: System
 // ---------------------------------------------------------------------------
 
+/// What macOS lets Draftr do, with a way to change each answer.
+pub(crate) fn render_system_permissions_card(ui: &mut Ui, p: &Palette, view: &UiView<'_>, state: &mut SettingsUiState, actions: &mut Vec<UiAction>) {
+    let Some(now) = state.permissions else { return };
+    let card = ui.scope(|ui| {
+        widgets::frame_titled(ui, p, "Mac permissions", None, false, |ui| {
+            for (i, row) in permission_notice::rows(&now, view.settings.dictation_only).into_iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(8.0);
+                }
+                setting_status_row(ui, p, row.name, &row.now, None, |ui| permission_notice::row_buttons(ui, p, &row, actions));
+            }
+            if let Some(next) = permission_notice::next_steps(&now) {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(&next.says).size(13.0).color(p.fg)).wrap());
+                permission_notice::steps(ui, &next.steps, 13.0, p.fg);
+            }
+        });
+    });
+    maybe_highlight_search_target(ui, p, state, PERMISSIONS_KEY, card.response.rect);
+    ui.add_space(12.0);
+}
+
 fn render_system(
     ui: &mut Ui,
     p: &Palette,
@@ -9459,6 +9494,7 @@ fn render_system(
     actions: &mut Vec<UiAction>,
 ) {
     let sc = ui.scope(|ui| {
+        render_system_permissions_card(ui, p, view, state, actions);
         let avail_w = ui.available_width();
         if avail_w >= WORKBENCH_TWO_COL_MIN_W {
             workbench_two_col(
@@ -9791,7 +9827,7 @@ pub(crate) fn render_codex_live_setup(
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "In-field live typing is currently Windows-only (TSF input method). On macOS, Draftr pastes cleanly into the active app via Accessibility.",
+                        "In-field live typing is currently Windows-only (TSF input method). On macOS, Draftr pastes cleanly into the active app.",
                     )
                     .size(12.5)
                     .color(p.muted),

@@ -2744,6 +2744,7 @@ pub fn render_slim_app_preferences(
             settings::render_system_shortcuts_card(ui, p, view);
         }
         SlimPrefsTab::SystemConnections => {
+            settings::render_system_permissions_card(ui, p, view, settings_ui, actions);
             settings::render_system_updates_card(ui, p, view, actions);
             settings::render_codex_live_setup(ui, p, view, actions);
             if !view.settings.dictation_only {
