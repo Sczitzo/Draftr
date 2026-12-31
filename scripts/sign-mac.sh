@@ -17,12 +17,16 @@ fail() {
 [[ $# -ge 2 ]] || fail "Usage: scripts/sign-mac.sh IN.dmg OUT.dmg [SHA-1 of the expected certificate]"
 IN="$1"
 OUT="$2"
-EXPECTED="$(tr -d '[:space:]' <<< "${3:-}" | tr 'a-f' 'A-F')"
 [[ -f "$IN" ]] || fail "There is no $IN"
+EXPECTED=""
+if [[ $# -ge 3 ]]; then
+    EXPECTED="$(tr -d '[:space:]' <<< "$3" | tr 'a-f' 'A-F')"
+    [[ "$EXPECTED" =~ ^[0-9A-F]{40}$ ]] || fail "The expected certificate should be a SHA-1, not '$3'"
+fi
 [[ -n "${MAC_SIGN_CERTIFICATE:-}" && -n "${MAC_SIGN_PASSWORD:-}" ]] \
     || fail "MAC_SIGN_CERTIFICATE or MAC_SIGN_PASSWORD is missing, so this download can't be signed"
 
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/draftr-sign.XXXXXX")"
 KEYCHAIN="$WORK/draftr.keychain-db"
 BEFORE=()
 while IFS= read -r line; do BEFORE+=("$line"); done \
@@ -64,4 +68,6 @@ sign_app "$WORK/Draftr.app" "$FOUND" "$KEYCHAIN"
 codesign --verify --deep --strict "-R=$(signed_by "$FOUND")" "$WORK/Draftr.app"
 make_dmg "$WORK/Draftr.app" "$OUT"
 echo "Signed with certificate $FOUND"
-if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "certificate=$FOUND" >> "$GITHUB_OUTPUT"; fi
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    { echo "certificate=$FOUND"; echo "sha256=$(shasum -a 256 "$OUT" | cut -d' ' -f1)"; } >> "$GITHUB_OUTPUT"
+fi

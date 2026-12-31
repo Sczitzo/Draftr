@@ -267,7 +267,7 @@ def main():
 
         install(options.dmg)
         check_bundle(version)
-        if options.signer:
+        if options.signer is not None:
             check_signer(options.signer)
         open_app(f"after-{version}", 20, options.shots)
         if NOTE not in cli("notes", "list") or "Draftr" not in cli("dict", "list"):

@@ -27,6 +27,15 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
+      # Every workflow on every branch can read a secret that isn't in the environment.
+      - name: Check that the key isn't in the ordinary secrets
+        env:
+          MISPLACED: ${{ secrets.MAC_SIGN_CERTIFICATE != '' || secrets.MAC_SIGN_PASSWORD != '' }}
+        run: |
+          if [[ "$MISPLACED" != false ]]; then
+            echo "::error::Move MAC_SIGN_CERTIFICATE and MAC_SIGN_PASSWORD into the mac-signing environment"; exit 1
+          fi
+
       # This address only knows published releases.
       - name: Check that the release is published and has no Mac download yet
         if: inputs.tag != ''
@@ -36,6 +45,8 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$TAG is not a version tag"; exit 1; }
           files=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name')
           if grep -q '\.dmg$' <<< "$files"; then echo "::error::$TAG already has a Mac download"; exit 1; fi
+          gh api "repos/$GITHUB_REPOSITORY/contents/tools/macos/signer.sha1?ref=$GITHUB_SHA" --silent \
+            || { echo "::error::tools/macos/signer.sha1 has to name the certificate before a release"; exit 1; }
 
       - name: Get the source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -75,24 +86,29 @@ jobs:
       actions: read
     outputs:
       certificate: ${{ steps.sign.outputs.certificate }}
+      sha256: ${{ steps.sign.outputs.sha256 }}
     steps:
       - name: Get the signing script
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
+      # In a folder of its own. Outside code made this, and it must not replace the signing script.
       - name: Get the unsigned download
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: Draftr-macos-unsigned
+          path: ${{ runner.temp }}/unsigned
 
-      - name: Check that only chosen branches get the key
+      - name: Check that only main gets the key
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          rule=$(gh api "repos/$GITHUB_REPOSITORY/environments/mac-signing" --jq '.deployment_branch_policy')
-          if [[ -z "$rule" || "$rule" == null ]]; then
-            echo "::error::Every branch can use the key. Limit the mac-signing environment to main"; exit 1
+          allowed=$(gh api "repos/$GITHUB_REPOSITORY/environments/mac-signing/deployment-branch-policies" \
+            --jq '[.branch_policies[] | "\(.type // "branch") \(.name)"] | join(", ")') || allowed=""
+          if [[ "$allowed" != "branch main" ]]; then
+            echo "::error::The mac-signing environment has to allow the branch main and nothing else, not: ${allowed:-every branch}"
+            exit 1
           fi
 
       # People's permissions belong to one key. A release stops here without that key, or with another one.
@@ -102,12 +118,10 @@ jobs:
           MAC_SIGN_CERTIFICATE: ${{ secrets.MAC_SIGN_CERTIFICATE }}
           MAC_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
         run: |
-          known=""
-          if [[ -f tools/macos/signer.sha1 ]]; then known="$(< tools/macos/signer.sha1)"; fi
-          if [[ -n "$TAG" && -z "$known" ]]; then
-            echo "::error::tools/macos/signer.sha1 has to name the certificate before a release"; exit 1
-          fi
-          bash scripts/sign-mac.sh Draftr-unsigned.dmg "Draftr-${TAG:-test}-macos-arm64.dmg" "$known"
+          expected=()
+          if [[ -n "$TAG" || -f tools/macos/signer.sha1 ]]; then expected=("$(< tools/macos/signer.sha1)"); fi
+          bash scripts/sign-mac.sh "$RUNNER_TEMP/unsigned/Draftr-unsigned.dmg" "Draftr-${TAG:-test}-macos-arm64.dmg" \
+            ${expected[@]+"${expected[@]}"}
 
       - name: Save the Mac download
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -137,7 +151,9 @@ jobs:
       - name: Check that it opens, upgrades and understands speech
         env:
           CERTIFICATE: ${{ needs.sign.outputs.certificate }}
+          SHA256: ${{ needs.sign.outputs.sha256 }}
         run: |
+          echo "$SHA256  Draftr-${TAG:-test}-macos-arm64.dmg" | shasum -a 256 -c -
           version="${TAG#v}"
           [[ -n "$version" ]] || version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
           python3 tools/macos/try_packaged_app.py "Draftr-${TAG:-test}-macos-arm64.dmg" \
@@ -158,7 +174,7 @@ jobs:
 
   # The only job that may write to the repository. It downloads the finished file and doesn't run it.
   attach:
-    needs: check
+    needs: [sign, check]
     if: inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -172,10 +188,14 @@ jobs:
         with:
           name: Draftr-macos-signed
 
+      # Only the exact file that was signed may go out, because the check before this ran outside code.
       # Without --clobber this stops if the release already has a Mac download.
       - name: Add it to the release
+        env:
+          SHA256: ${{ needs.sign.outputs.sha256 }}
         run: |
           file="Draftr-$TAG-macos-arm64.dmg"
+          echo "$SHA256  $file" | sha256sum -c -
           gh release upload "$TAG" "$file"
           { echo "| File | Size | SHA-256 |"; echo "| --- | ---: | --- |"
             echo "| \`$file\` | $(stat -c %s "$file") bytes | \`$(sha256sum "$file" | cut -d' ' -f1)\` |"

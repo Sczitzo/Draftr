@@ -32,7 +32,7 @@ sign_app() {
 # make_dmg APP OUT.dmg
 make_dmg() {
     local stage
-    stage="$(mktemp -d)"
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/draftr-dmg.XXXXXX")"
     chmod 755 "$stage"
     ditto "$1" "$stage/Draftr.app"
     ln -s /Applications "$stage/Applications"

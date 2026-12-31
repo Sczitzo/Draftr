@@ -10,13 +10,20 @@ set -euo pipefail
 umask 077
 
 folder="${1:-$HOME/Draftr-signing-key}"
-key="$folder/Draftr-signing-key.p12"
+certificate="$folder/MAC_SIGN_CERTIFICATE.txt"
+password="$folder/MAC_SIGN_PASSWORD.txt"
 openssl=/usr/bin/openssl
 [[ -x "$openssl" ]] || openssl=openssl
+work="$(mktemp -d "${TMPDIR:-/tmp}/draftr-key.XXXXXX")"
+copied=no
+cleanup() {
+    rm -rf "$work"
+    if [[ "$copied" == yes ]]; then pbcopy < /dev/null; fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
 
 make_key() {
-    local work
-    work="$(mktemp -d)"
     cat > "$work/key.cnf" <<'CNF'
 [req]
 distinguished_name = name
@@ -37,33 +44,41 @@ CNF
     "$openssl" pkcs12 -export -name Draftr -inkey "$work/key.pem" -in "$work/cert.pem" -out "$work/key.p12" \
         -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
         -passin env:DRAFTR_KEY_PASSWORD -passout env:DRAFTR_KEY_PASSWORD
-    mkdir "$folder"
-    printf '%s' "$DRAFTR_KEY_PASSWORD" > "$folder/password.txt"
-    cp "$work/key.p12" "$key"
-    rm -rf "$work"
+    # The folder only appears once both files are complete.
+    mkdir "$work/done"
+    base64 < "$work/key.p12" | tr -d '\n' > "$work/done/MAC_SIGN_CERTIFICATE.txt"
+    printf '%s' "$DRAFTR_KEY_PASSWORD" > "$work/done/MAC_SIGN_PASSWORD.txt"
+    mv "$work/done" "$folder"
+}
+
+# copy_for_github NUMBER FILE
+copy_for_github() {
+    # Forget a Return that was pressed too early, or that came along with the pasted command.
+    while read -r -t 1 < /dev/tty; do :; done
+    copied=yes
+    pbcopy < "$2"
+    printf '\n%s of 2: the value for %s is copied. Paste it into GitHub and save it.\n' "$1" "$(basename "$2" .txt)"
+    read -r -p "Then press Return here. " < /dev/tty
 }
 
 if [[ ! -e "$folder" ]]; then
     make_key
-elif [[ $# -eq 0 && -s "$key" && -s "$folder/password.txt" ]]; then
+elif [[ $# -eq 0 && -s "$certificate" && -s "$password" ]]; then
     echo "Your key is already in $folder, so this copies the same one again."
 else
     echo "STOPPED: $folder is already there. Nothing was changed." >&2
     exit 1
 fi
-DRAFTR_KEY_PASSWORD="$(< "$folder/password.txt")"
+DRAFTR_KEY_PASSWORD="$(< "$password")"
 export DRAFTR_KEY_PASSWORD
-fingerprint="$("$openssl" pkcs12 -in "$key" -nokeys -passin env:DRAFTR_KEY_PASSWORD 2>/dev/null \
+"$openssl" base64 -d -A -in "$certificate" -out "$work/check.p12"
+number="$("$openssl" pkcs12 -in "$work/check.p12" -nokeys -passin env:DRAFTR_KEY_PASSWORD 2>/dev/null \
     | "$openssl" x509 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')"
 
 if [[ $# -eq 0 ]]; then
-    base64 < "$key" | tr -d '\n' | pbcopy
-    printf '\n1 of 2: the value for MAC_SIGN_CERTIFICATE is copied. Paste it into GitHub and save it.\n'
-    read -r -p "Then press Return here. " < /dev/tty
-    printf '%s' "$DRAFTR_KEY_PASSWORD" | pbcopy
-    printf '\n2 of 2: the value for MAC_SIGN_PASSWORD is copied. Paste it into GitHub and save it.\n'
-    read -r -p "Then press Return here. " < /dev/tty
-    pbcopy < /dev/null
-    printf '\nNow keep a copy of both files in your password manager. They are in:\n%s\n' "$folder"
+    copy_for_github 1 "$certificate"
+    copy_for_github 2 "$password"
+    printf '\nNow save the text of both files in your password manager. They are in:\n%s\n' "$folder"
+    printf 'Delete that folder once a signed Draftr works on your Mac.\n'
 fi
-echo "DONE: the key is ready. Its public number, which is not secret, is $fingerprint"
+echo "DONE: the key is ready. Its public number, which is not secret, is $number"
