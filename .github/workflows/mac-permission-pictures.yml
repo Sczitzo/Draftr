@@ -9,19 +9,9 @@ permissions:
   actions: read
 
 jobs:
-  pictures:
+  probe:
     runs-on: macos-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        case: [leftover, refused, granted, taken-away]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: Draftr-macos-arm64-dmg
-          path: app
-          run-id: 52899659096
-          github-token: ${{ github.token }}
-      - run: python3 -u tools/macos/permission_pictures.py ${{ matrix.case }} app/Draftr-macos-arm64.dmg
+      - run: python3 -u tools/macos/permission_probe.py
