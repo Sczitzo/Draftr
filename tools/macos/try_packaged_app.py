@@ -57,14 +57,19 @@ def download(url, path, sha256):
 
 
 def attach(dmg, mount):
-    """hdiutil sometimes says "Resource temporarily unavailable" for a moment."""
-    for wait in (3, 6, 9, None):
+    """hdiutil sometimes fails for a moment. retry() in scripts/mac-lib.sh waits and says the same."""
+    waited = 0
+    for number in range(1, 5):
         try:
             return run("hdiutil", "attach", dmg, "-nobrowse", "-readonly", "-mountpoint", mount, stdout=subprocess.DEVNULL)
         except subprocess.CalledProcessError:
-            if wait is None:
+            if number == 4:
+                print(f"hdiutil attach: gave up after 4 tries and {waited} seconds of waiting", file=sys.stderr)
                 raise
-            time.sleep(wait)
+            pause = number * 3
+            waited += pause
+            print(f"hdiutil attach: try {number} of 4 failed, trying again in {pause} seconds ({waited} in all)", file=sys.stderr)
+            time.sleep(pause)
 
 
 def install(dmg):
