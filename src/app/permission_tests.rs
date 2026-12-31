@@ -385,3 +385,18 @@ fn the_message_works_from_the_keyboard() {
     drop(app);
     close_policy_tests::remove_test_profile(&path);
 }
+
+/// On a Mac, looking for microphones can freeze the window behind a question that is still open.
+#[test]
+fn draftr_looks_for_microphones_only_once_they_are_allowed() {
+    let look = || vec!["Desk".to_owned()];
+    for mic in [Mic::NotAsked, Mic::Denied, Mic::Restricted] {
+        let state = State::new(Access { mic, keys: true }, (27, 4));
+        let found = super::list_mics(false, Some(state), || panic!("looked while {mic:?}"));
+        assert!(found.is_empty(), "{mic:?}");
+    }
+    let allowed = State::new(Access { mic: Mic::Allowed, keys: false }, (27, 4));
+    assert_eq!(super::list_mics(false, Some(allowed), look), ["Desk"]);
+    // Windows has no such question.
+    assert_eq!(super::list_mics(false, None, look), ["Desk"]);
+}

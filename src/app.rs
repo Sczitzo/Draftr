@@ -309,13 +309,17 @@ impl Page {
 
 /// The microphones to choose from. On a Mac, looking makes macOS ask its question and freezes the
 /// window until it is answered, so Draftr looks only once the microphone is allowed.
-fn list_mics(preview: bool, permissions: Option<crate::permissions::State>) -> Vec<String> {
+fn list_mics(
+    preview: bool,
+    permissions: Option<crate::permissions::State>,
+    look: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
     if preview {
         vec!["Default Microphone (Simulated)".into()]
     } else if permissions.is_some_and(|s| s.mic_off()) {
         Vec::new()
     } else {
-        audio::input_devices()
+        look()
     }
 }
 
@@ -1687,7 +1691,7 @@ impl DraftrApp {
             models_refreshing: false,
             was_voice_ai_open: false,
             was_voice_modal_2_open: false,
-            mics: list_mics(preview, permissions),
+            mics: list_mics(preview, permissions, audio::input_devices),
             ui_check: opts.ui_check,
             ui_check_step_idx: 0,
             screenshot: opts.screenshot,
@@ -4722,7 +4726,7 @@ impl DraftrApp {
     }
 
     fn refresh_mics(&mut self) {
-        self.mics = list_mics(self.preview(), self.dictate_ui.permissions);
+        self.mics = list_mics(self.preview(), self.dictate_ui.permissions, audio::input_devices);
     }
 
     fn handle_mic_change(&mut self) {
