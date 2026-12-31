@@ -308,11 +308,11 @@ impl Page {
 }
 
 /// The microphones to choose from. On a Mac, looking makes macOS ask its question and freezes the
-/// window until it is answered, so Draftr waits for the answer first.
+/// window until it is answered, so Draftr looks only once the microphone is allowed.
 fn list_mics(preview: bool, permissions: Option<crate::permissions::State>) -> Vec<String> {
     if preview {
         vec!["Default Microphone (Simulated)".into()]
-    } else if permissions.is_some_and(|s| s.access.mic == crate::permissions::Mic::NotAsked) {
+    } else if permissions.is_some_and(|s| s.mic_off()) {
         Vec::new()
     } else {
         audio::input_devices()
