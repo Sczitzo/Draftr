@@ -72,7 +72,7 @@ jobs:
           path: Draftr-unsigned.dmg
           if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          retention-days: 7
 
   # The only job that can read the key. It signs the finished app and doesn't run it, or anything else
   # that isn't in this branch. The mac-signing environment only lets the main branch in.
@@ -94,8 +94,9 @@ jobs:
           persist-credentials: false
 
       # In a folder of its own. Outside code made this, and it must not replace the signing script.
+      # Versions of this action before v7 let a file name with ".." in the middle out of that folder.
       - name: Get the unsigned download
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: Draftr-macos-unsigned
           path: ${{ runner.temp }}/unsigned
@@ -144,7 +145,7 @@ jobs:
           persist-credentials: false
 
       - name: Get the Mac download
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: Draftr-macos-signed
 
@@ -184,7 +185,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - name: Get the Mac download
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: Draftr-macos-signed
 

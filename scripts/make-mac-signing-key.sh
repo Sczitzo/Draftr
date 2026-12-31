@@ -17,6 +17,7 @@ openssl=/usr/bin/openssl
 work="$(mktemp -d "${TMPDIR:-/tmp}/draftr-key.XXXXXX")"
 copied=no
 cleanup() {
+    trap '' INT TERM HUP
     rm -rf "$work"
     if [[ "$copied" == yes ]]; then pbcopy < /dev/null; fi
 }
