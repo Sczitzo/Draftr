@@ -14,8 +14,8 @@ LOG = work / "log.txt"
     CFBundleIdentifier=ID, CFBundleExecutable="probe", CFBundleName="Probe", CFBundlePackageType="APPL", LSUIElement=True)))
 (work / "probe.swift").write_text('''import Cocoa
 import ApplicationServices
-setvbuf(stdout, nil, _IOLBF, 0)
 freopen(CommandLine.arguments[1], "a", stdout)
+setvbuf(stdout, nil, _IOLBF, 0)
 func tap(_ options: CGEventTapOptions, _ mask: CGEventMask) -> Bool {
     guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: options,
         eventsOfInterest: mask, callback: { _, _, e, _ in Unmanaged.passUnretained(e) }, userInfo: nil) else { return false }
@@ -35,7 +35,8 @@ Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     let post = CGPreflightPostEventAccess(), listen = CGPreflightListenEventAccess()
     let ms = Int(Date().timeIntervalSince(start) * 1000)
     print(Int(Date().timeIntervalSince1970), "AXIsProcessTrusted", AXIsProcessTrusted(), "| CGPreflightPost", post, "| CGPreflightListen", listen,
-          "| active tap", tap(.defaultTap, keys), "| listen tap", tap(.listenOnly, keys), "| AX call", ask(), "| \\\\(ms) ms")
+          "| active tap", tap(.defaultTap, keys), "| listen tap", tap(.listenOnly, keys), "| AX call", ask(), "| ms", ms)
+    fflush(stdout)
 }
 NSApplication.shared.run()
 ''')
@@ -60,11 +61,11 @@ def step(name, action=None):
     if action:
         action()
     before = len(LOG.read_text().splitlines()) if LOG.exists() else 0
-    time.sleep(5)
+    time.sleep(4)
     lines = LOG.read_text().splitlines()[before:] if LOG.exists() else []
     print(f"== {name}")
-    for line in lines[-2:]:
-        print("  ", line.split(" ", 1)[1])
+    for line in lines[-2:] or ["(nothing written)"]:
+        print("  ", line)
 
 
 def tell():
@@ -80,22 +81,22 @@ def run(*more):
     time.sleep(3)
 
 
-run()
-step("started without it")
-step("allowed in the list", lambda: allow(2))
-step("macOS told about it", tell)
-step("removed with Apple's tool", reset)
-step("allowed again", lambda: allow(2))
-step("switched off in the list", lambda: allow(0))
-subprocess.run(["killall", "probe"])
-time.sleep(1)
-allow(2)
-time.sleep(2)
-run("keep")
-step("NEW START, allowed from the start, with a key listener kept open")
-step("removed with Apple's tool", reset)
-step("allowed again", lambda: allow(2))
-step("switched off in the list", lambda: allow(0))
-step("macOS told about it", tell)
+if sys.argv[1] == "fresh":
+    run()
+    step("started without it")
+    step("allowed in the list", lambda: allow(2))
+    step("macOS told about it", tell)
+    step("removed with Apple's tool", reset)
+    step("allowed again", lambda: allow(2))
+    step("switched off in the list", lambda: allow(0))
+else:
+    allow(2)
+    time.sleep(2)
+    run("keep")
+    step("NEW START, allowed from the start, with a key listener kept open")
+    step("removed with Apple's tool", reset)
+    step("allowed again", lambda: allow(2))
+    step("switched off in the list", lambda: allow(0))
+    step("macOS told about it", tell)
 subprocess.run("ps ax -o comm | grep -E 'universalAccessAuthWarn|UserNotificationCenter' | grep -v grep", shell=True)
 subprocess.run(["killall", "probe"])

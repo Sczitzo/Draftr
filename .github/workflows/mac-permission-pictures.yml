@@ -12,6 +12,10 @@ jobs:
   probe:
     runs-on: macos-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [fresh, kept]
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -u tools/macos/permission_probe.py
+      - run: python3 -u tools/macos/permission_probe.py ${{ matrix.case }}
