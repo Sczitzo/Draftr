@@ -57,8 +57,9 @@ def download(url, path, sha256):
 
 
 def attach(dmg, mount):
-    """hdiutil sometimes says "Resource temporarily unavailable" for a moment."""
-    for wait in (3, 6, 9, None):
+    """hdiutil sometimes says "Resource temporarily unavailable". That can last longer than 18 seconds,
+    so this keeps trying for about three minutes."""
+    for wait in (3, 6, 9, 15, 30, 60, 60, None):
         try:
             return run("hdiutil", "attach", dmg, "-nobrowse", "-readonly", "-mountpoint", mount, stdout=subprocess.DEVNULL)
         except subprocess.CalledProcessError:

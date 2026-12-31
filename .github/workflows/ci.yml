@@ -24,6 +24,7 @@ jobs:
           python3 tools/test_check_licenses.py
           python3 tools/test_update_speech_picks.py
           python3 tools/test_release_files.py
+          python3 tools/test_try_packaged_app.py
           rustc --edition 2021 --test tools/version_resource.rs -o "$RUNNER_TEMP/version_resource"
           "$RUNNER_TEMP/version_resource"
 
