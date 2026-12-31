@@ -40,12 +40,13 @@ sign_app() {
 make_dmg() {
     local work status=0
     work="$(mktemp -d "${TMPDIR:-/tmp}/draftr-dmg.XXXXXX")"
-    mkdir "$work/image"
-    chmod 755 "$work/image"
-    ditto "$1" "$work/image/Draftr.app"
-    ln -s /Applications "$work/image/Applications"
-    { retry hdiutil create -volname "Draftr" -srcfolder "$work/image" -ov -format UDZO "$work/Draftr.dmg" >/dev/null \
-        && rm -f "$2" && cp "$work/Draftr.dmg" "$2"; } || status=1
+    rm -f "$2"
+    mkdir "$work/image" && chmod 755 "$work/image" \
+        && ditto "$1" "$work/image/Draftr.app" \
+        && ln -s /Applications "$work/image/Applications" \
+        && retry hdiutil create -volname "Draftr" -srcfolder "$work/image" -ov -format UDZO "$work/Draftr.dmg" >/dev/null \
+        && cp "$work/Draftr.dmg" "$2" \
+        || { rm -f "$2"; status=1; }
     rm -rf "$work"
     return "$status"
 }

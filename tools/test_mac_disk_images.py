@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -39,15 +40,17 @@ class DiskImages(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         (self.folder / "tmp").mkdir()
-        for name, text in {"hdiutil": HDIUTIL, "sleep": SLEEP, "ditto": DITTO}.items():
-            (self.folder / name).write_text(text)
-            (self.folder / name).chmod(0o755)
         (self.folder / "Draftr.app").mkdir()
+        self.programs = {"hdiutil": HDIUTIL, "sleep": SLEEP, "ditto": DITTO}
 
     def env(self, failures):
+        for name, text in self.programs.items():
+            (self.folder / "bin").mkdir(exist_ok=True)
+            (self.folder / "bin" / name).write_text(text)
+            (self.folder / "bin" / name).chmod(0o755)
         for name in ("calls", "slept", "held"):
             (self.folder / name).unlink(missing_ok=True)
-        return {**os.environ, "PATH": f"{self.folder}:{os.environ['PATH']}", "FAKE": str(self.folder),
+        return {**os.environ, "PATH": f"{self.folder}/bin:{os.environ['PATH']}", "FAKE": str(self.folder),
                 "FAILURES": str(failures), "TMPDIR": str(self.folder / "tmp")}
 
     def lines(self, name):
@@ -58,8 +61,8 @@ class DiskImages(unittest.TestCase):
         done = subprocess.run(command, env=self.env(failures), cwd=self.folder, capture_output=True, text=True)
         return done.returncode == 0, done.stderr, [int(pause) for pause in self.lines("slept")]
 
-    def shell(self, script, failures=0):
-        return self.result(["bash", "-c", f'source "{ROOT}/scripts/mac-lib.sh" && {script}'], failures)
+    def shell(self, script, failures=0, start="set -euo pipefail; "):
+        return self.result(["bash", "-c", f'{start}source "{ROOT}/scripts/mac-lib.sh"; {script}'], failures)
 
     def both(self, failures):
         """retry() in scripts/mac-lib.sh and attach() in tools/macos/try_packaged_app.py do and say the same."""
@@ -91,7 +94,7 @@ class DiskImages(unittest.TestCase):
         self.assertTrue(said.endswith("hdiutil attach: gave up after 4 tries and 18 seconds of waiting\n"), said)
 
     def test_a_new_image_opens_even_if_the_file_from_hdiutil_stays_in_use(self):
-        done, said, slept = self.shell("make_dmg Draftr.app out.dmg && retry hdiutil attach out.dmg")
+        done, said, slept = self.shell("make_dmg Draftr.app out.dmg; retry hdiutil attach out.dmg")
         self.assertTrue(done, said)
         self.assertEqual((said, slept), ("", []))
         self.assertEqual(self.lines("calls"), ["create", "attach"])
@@ -105,14 +108,21 @@ class DiskImages(unittest.TestCase):
             self.assertNotEqual(os.fstat(old.fileno()).st_ino, out.stat().st_ino)
         self.assertTrue(out.read_text().startswith("image "))
 
-    def test_no_image_comes_out_when_it_cannot_be_made(self):
-        done, said, slept = self.shell("make_dmg Draftr.app out.dmg", failures=1000)
-        self.assertFalse(done)
-        self.assertEqual(sum(slept), 18)
-        self.assertIn("hdiutil: create failed - Resource temporarily unavailable", said)
-        self.assertIn("hdiutil create: gave up after 4 tries", said)
-        self.assertFalse((self.folder / "out.dmg").exists())
-        self.assertEqual(list((self.folder / "tmp").iterdir()), [], "a working file is left behind")
+    def test_a_failure_stops_with_the_real_error_and_leaves_no_image(self):
+        half_a_copy = '#!/usr/bin/env bash\necho half > "${@: -1}"; echo "No space left" >&2; exit 1\n'
+        for broken, error in {"hdiutil": "hdiutil create: gave up after 4 tries", "ditto": "No space left",
+                              "cp": "No space left"}.items():
+            # The scripts stop at the first error, and tools/macos/try_signing.py doesn't.
+            for start in ("set -euo pipefail; ", ""):
+                with self.subTest(broken=broken, start=start), mock.patch.dict(self.programs):
+                    if broken != "hdiutil":
+                        self.programs[broken] = half_a_copy
+                    (self.folder / "out.dmg").write_text("old")
+                    done, said, _ = self.shell("make_dmg Draftr.app out.dmg", 1000 if broken == "hdiutil" else 0, start)
+                    self.assertFalse(done)
+                    self.assertIn(error, said)
+                    self.assertFalse((self.folder / "out.dmg").exists())
+                    self.assertEqual(list((self.folder / "tmp").iterdir()), [], "a working file is left behind")
 
 
 if __name__ == "__main__":
