@@ -106,13 +106,3 @@ jobs:
           path: mac-shots
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: TEMPORARY print the screenshots
-        if: always()
-        run: |
-          for shot in mac-shots/*.png; do
-            sips -Z 1400 -s format jpeg -s formatOptions 45 "$shot" --out shot.jpg >/dev/null
-            echo "SHOT-BEGIN $(basename "$shot" .png)"
-            base64 -b 3000 -i shot.jpg
-            echo "SHOT-END"
-          done
