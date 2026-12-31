@@ -83,7 +83,8 @@ if [[ -n "$APPLE_SPEECH_BIN" && -x "$APPLE_SPEECH_BIN" ]]; then
     chmod +x "$APP_DIR/Contents/Helpers/draftr-apple-speech"
 fi
 cp "$ICNS_PATH" "$APP_DIR/Contents/Resources/draftr.icns"
-sed "s/__VERSION__/${VERSION}/g" "$ROOT/tools/macos/Info.plist.template" > "$APP_DIR/Contents/Info.plist"
+# DRAFTR_BUILD makes one test version a different app file from the next, even when the code is the same.
+sed "s/__VERSION__/${VERSION}/g; s/__BUILD__/${VERSION}${DRAFTR_BUILD:+.$DRAFTR_BUILD}/g" "$ROOT/tools/macos/Info.plist.template" > "$APP_DIR/Contents/Info.plist"
 chmod +x "$APP_DIR/Contents/MacOS/draftr" "$APP_DIR/Contents/Helpers/draftr-whisper-worker" "$APP_DIR/Contents/Helpers/draftr-cli"
 
 SIGN_ID="${DRAFTR_MAC_SIGN_IDENTITY:-Draftr Local Signer}"

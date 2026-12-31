@@ -61,6 +61,8 @@ jobs:
           toolchain: stable
 
       - name: Build the Mac download
+        env:
+          DRAFTR_BUILD: ${{ inputs.tag == '' && github.run_number || '' }}
         run: |
           bash scripts/build-mac.sh
           mv dist/Draftr-macos-arm64.dmg Draftr-unsigned.dmg

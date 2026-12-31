@@ -86,6 +86,8 @@ jobs:
         run: cargo test --locked
 
       - name: Build Draftr.app and Draftr-macos-arm64.dmg
+        env:
+          DRAFTR_BUILD: ${{ github.run_number }}
         run: bash scripts/build-mac.sh
 
       - name: Upload macOS DMG artifact
