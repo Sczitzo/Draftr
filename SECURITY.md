@@ -8,7 +8,7 @@ The current release is [v1.32.0](https://github.com/Sczitzo/Draftr/releases/tag/
 | --- | --- |
 | `1.32.0` | Current release for Windows x64 and Apple Silicon macOS 14.2+ |
 | Windows before `1.32.0` | Not supported. Update in Draftr. |
-| Mac before `1.32.0` | Not supported. Download [v1.32.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.32.0) and replace the app. |
+| Mac before `1.32.0` | Not supported. Download [v1.32.0](https://github.com/Sczitzo/Draftr/releases/tag/v1.32.0), replace the app and allow it once more. |
 
 ## Reporting a Vulnerability
 
