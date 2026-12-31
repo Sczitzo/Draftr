@@ -1,102 +1,111 @@
-"""TEMPORARY: which macOS call notices a permission change while an app is open. Only for GitHub's throwaway Macs."""
+"""TEMPORARY: what a key listener notices, and what makes macOS ask. Only for GitHub's throwaway Macs."""
 import os, plistlib, subprocess, sys, time
 from pathlib import Path
 
 if os.environ.get("GITHUB_ACTIONS") != "true" or sys.platform != "darwin":
     raise SystemExit("Only for GitHub's Macs.")
-ID = "com.example.permission-probe"
 SYSTEM = "/Library/Application Support/com.apple.TCC/TCC.db"
+WARN = ("universalAccessAuthWarn", "UserNotificationCenter")
 work = Path("probe").resolve()
-app = work / "Probe.app"
-(app / "Contents/MacOS").mkdir(parents=True)
-LOG = work / "log.txt"
-(app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
-    CFBundleIdentifier=ID, CFBundleExecutable="probe", CFBundleName="Probe", CFBundlePackageType="APPL", LSUIElement=True)))
+work.mkdir()
 (work / "probe.swift").write_text('''import Cocoa
 import ApplicationServices
 freopen(CommandLine.arguments[1], "a", stdout)
-setvbuf(stdout, nil, _IOLBF, 0)
-func tap(_ options: CGEventTapOptions, _ mask: CGEventMask) -> Bool {
-    guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: options,
-        eventsOfInterest: mask, callback: { _, _, e, _ in Unmanaged.passUnretained(e) }, userInfo: nil) else { return false }
+let mode = CommandLine.arguments[2]
+let keys = CGEventMask(1 << CGEventType.keyDown.rawValue)
+func make(_ options: CGEventTapOptions) -> CFMachPort? {
+    CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: options, eventsOfInterest: keys,
+        callback: { _, _, e, _ in Unmanaged.passUnretained(e) }, userInfo: nil)
+}
+func works(_ options: CGEventTapOptions) -> Bool {
+    guard let port = make(options) else { return false }
     CGEvent.tapEnable(tap: port, enable: false)
     CFMachPortInvalidate(port)
     return true
 }
-func ask() -> Int32 {
-    var value: CFTypeRef?
-    return AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &value).rawValue
+var kept: CFMachPort? = nil
+if mode == "kept", let port = make(.listenOnly) {
+    kept = port
+    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
+    CGEvent.tapEnable(tap: port, enable: true)
 }
-let keys = CGEventMask(1 << CGEventType.keyDown.rawValue)
-let kept = CommandLine.arguments.contains("keep") ? CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-    options: .listenOnly, eventsOfInterest: keys, callback: { _, _, e, _ in Unmanaged.passUnretained(e) }, userInfo: nil) : nil
 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-    let start = Date()
-    let post = CGPreflightPostEventAccess(), listen = CGPreflightListenEventAccess()
-    let ms = Int(Date().timeIntervalSince(start) * 1000)
-    print(Int(Date().timeIntervalSince1970), "AXIsProcessTrusted", AXIsProcessTrusted(), "| CGPreflightPost", post, "| CGPreflightListen", listen,
-          "| active tap", tap(.defaultTap, keys), "| listen tap", tap(.listenOnly, keys), "| AX call", ask(), "| ms", ms)
+    switch mode {
+    case "active": print("active tap", works(.defaultTap))
+    case "listen": print("listen tap", works(.listenOnly))
+    case "ax":
+        var value: CFTypeRef?
+        print("AX call", AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &value).rawValue)
+    case "kept":
+        guard let port = kept else { print("no listener"); break }
+        let on = CGEvent.tapIsEnabled(tap: port), valid = CFMachPortIsValid(port)
+        if !on { CGEvent.tapEnable(tap: port, enable: true) }
+        print("AXIsProcessTrusted", AXIsProcessTrusted(), "| listener on", on, "valid", valid, "| on after a try", CGEvent.tapIsEnabled(tap: port), "| a new one works", works(.listenOnly))
+    default: print("AXIsProcessTrusted", AXIsProcessTrusted())
+    }
     fflush(stdout)
 }
 NSApplication.shared.run()
 ''')
-subprocess.run(["swiftc", "-O", str(work / "probe.swift"), "-o", str(app / "Contents/MacOS/probe")], check=True)
-subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
-subprocess.run(["sw_vers"])
+subprocess.run(["swiftc", "-O", str(work / "probe.swift"), "-o", str(work / "probe")], check=True)
+(work / "tell.swift").write_text('''import Foundation
+DistributedNotificationCenter.default().postNotificationName(.init("com.apple.accessibility.api"), object: nil, userInfo: nil, deliverImmediately: true)
+Thread.sleep(forTimeInterval: 0.5)
+''')
+subprocess.run(["swiftc", str(work / "tell.swift"), "-o", str(work / "tell")], check=True)
+subprocess.run(["sw_vers", "-productVersion"])
 
 
-def sql(text):
-    subprocess.run(["sudo", "sqlite3", SYSTEM, text], check=True)
+class Probe:
+    def __init__(self, mode):
+        self.id, self.log = f"com.example.probe-{mode}", work / f"{mode}.txt"
+        self.mode, self.app = mode, work / f"{mode}.app"
+        (self.app / "Contents/MacOS").mkdir(parents=True)
+        (self.app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier=self.id, CFBundleExecutable=mode,
+            CFBundleName=mode, CFBundlePackageType="APPL", LSUIElement=True)))
+        subprocess.run(["cp", str(work / "probe"), str(self.app / "Contents/MacOS" / mode)], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(self.app)], check=True, capture_output=True)
+
+    def allow(self):
+        subprocess.run(["sudo", "sqlite3", SYSTEM, f"DELETE FROM access WHERE client='{self.id}';"
+            "INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,"
+            "indirect_object_identifier_type,indirect_object_identifier,flags,last_modified) VALUES "
+            f"('kTCCServiceAccessibility','{self.id}',0,2,4,1,0,'UNUSED',0,{int(time.time())});"], check=True)
+        subprocess.run(["sudo", "killall", "tccd"])
+
+    def start(self):
+        subprocess.run(["open", "-n", str(self.app), "--args", str(self.log), self.mode], check=True)
+
+    def look(self, name, wait=4):
+        time.sleep(wait)
+        print(f"== {self.mode}: {name}")
+        for line in (self.log.read_text().splitlines() if self.log.exists() else ["(nothing written)"])[-1:]:
+            print("  ", line)
+
+    def stop(self):
+        subprocess.run(["killall", self.mode])
 
 
-def allow(value):
-    sql(f"DELETE FROM access WHERE service='kTCCServiceAccessibility' AND client='{ID}';")
-    sql("INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,"
-        "indirect_object_identifier_type,indirect_object_identifier,flags,last_modified) VALUES "
-        f"('kTCCServiceAccessibility','{ID}',0,{value},4,1,0,'UNUSED',0,{int(time.time())});")
-    subprocess.run(["sudo", "killall", "tccd"])
-
-
-def step(name, action=None):
-    if action:
-        action()
-    before = len(LOG.read_text().splitlines()) if LOG.exists() else 0
-    time.sleep(4)
-    lines = LOG.read_text().splitlines()[before:] if LOG.exists() else []
-    print(f"== {name}")
-    for line in lines[-2:] or ["(nothing written)"]:
-        print("  ", line)
-
-
-def tell():
+def told():
     subprocess.run(["notifyutil", "-p", "com.apple.tcc.access.changed"])
 
 
-def reset():
-    subprocess.run(["sudo", "tccutil", "reset", "Accessibility", ID], check=True)
+for mode in ("active", "listen", "ax"):
+    p = Probe(mode)
+    p.start(); p.look("without permission", 6)
+    print("   macOS asks:", [n for n in WARN if subprocess.run(["pgrep", "-x", n], capture_output=True).returncode == 0])
+    p.stop()
+    for n in WARN:
+        subprocess.run(["killall", n], capture_output=True)
+    time.sleep(1)
 
+k = Probe("kept"); k.allow(); time.sleep(1); k.start(); k.look("allowed from the start", 5)
+subprocess.run(["sudo", "tccutil", "reset", "Accessibility", k.id], check=True, capture_output=True); k.look("removed with Apple's tool")
+print("   macOS asks:", [n for n in WARN if subprocess.run(["pgrep", "-x", n], capture_output=True).returncode == 0])
+k.allow(); told(); k.look("allowed again")
+k.stop()
 
-def run(*more):
-    subprocess.run(["open", "-n", str(app), "--args", str(LOG), *more], check=True)
-    time.sleep(3)
-
-
-if sys.argv[1] == "fresh":
-    run()
-    step("started without it")
-    step("allowed in the list", lambda: allow(2))
-    step("macOS told about it", tell)
-    step("removed with Apple's tool", reset)
-    step("allowed again", lambda: allow(2))
-    step("switched off in the list", lambda: allow(0))
-else:
-    allow(2)
-    time.sleep(2)
-    run("keep")
-    step("NEW START, allowed from the start, with a key listener kept open")
-    step("removed with Apple's tool", reset)
-    step("allowed again", lambda: allow(2))
-    step("switched off in the list", lambda: allow(0))
-    step("macOS told about it", tell)
-subprocess.run("ps ax -o comm | grep -E 'universalAccessAuthWarn|UserNotificationCenter' | grep -v grep", shell=True)
-subprocess.run(["killall", "probe"])
+g = Probe("trust"); g.start(); g.look("without permission")
+g.allow(); told(); g.look("allowed")
+subprocess.run([str(work / "tell")]); g.look("and accessibility told")
+g.stop()
