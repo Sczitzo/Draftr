@@ -22,8 +22,9 @@ if args[1] == "--fresh" { print(say(args[2]), terminator: ""); exit(0) }
 freopen(args[1], "a", stdout)
 let mode = args[2]
 var heard = 0, port: CFMachPort? = nil
-var token: Int32 = 0, told = 0
-notify_register_check("com.apple.tcc.access.changed", &token)
+var told = 0
+CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), nil, { _, _, _, _, _ in told += 1 },
+    "com.apple.tcc.access.changed" as CFString, nil, .deliverImmediately)
 func fresh(_ which: String) -> String {
     let p = Process(), pipe = Pipe()
     p.executableURL = Bundle.main.executableURL; p.arguments = ["--fresh", which]; p.standardOutput = pipe
@@ -31,7 +32,6 @@ func fresh(_ which: String) -> String {
     return String(decoding: d, as: UTF8.self)
 }
 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-    var changed: Int32 = 0; notify_check(token, &changed); told += Int(changed)
     if mode.hasPrefix("in-") { print("in the app:", say(String(mode.dropFirst(3)))) }
     if mode.hasPrefix("new-") { print("new process:", fresh(String(mode.dropFirst(4))), "| macOS announced", told, "changes") }
     if mode == "press" {
