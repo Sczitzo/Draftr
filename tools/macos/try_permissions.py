@@ -54,3 +54,15 @@ subprocess.run(["sudo", "killall", "tccd"])
 time.sleep(6)
 shoot("permissions-live-given-back")
 print("still running:", app.running())
+
+# The pictures go into the log, small.
+import base64
+for picture in sorted(shots.glob("permissions-*.png")):
+    small = picture.with_suffix(".jpg")
+    subprocess.run(["sips", "-Z", "1100", "-s", "format", "jpeg", "-s", "formatOptions", "60", str(picture), "--out", str(small)],
+                   check=True, stdout=subprocess.DEVNULL)
+    text = base64.b64encode(small.read_bytes()).decode()
+    print(f"PICTURE {picture.stem}")
+    for i in range(0, len(text), 4000):
+        print(f"DATA {text[i:i + 4000]}")
+    print("END")
