@@ -1,6 +1,9 @@
 from pathlib import Path
+import contextlib
+import io
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -8,35 +11,62 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "macos"))
 import try_packaged_app as app
 
 
-def attach(busy_for):
-    """Open a disk image that macOS calls busy for that many seconds. Returns how long it waited."""
-    waited = []
+class InstallTests(unittest.TestCase):
+    """GitHub's Macs sometimes call one disk image busy and never stop, however long the check waits."""
 
-    def hdiutil(command, **_):
-        if sum(waited) < busy_for:
-            raise subprocess.CalledProcessError(1, command)
+    def install(self, busy, broken_log=False):
+        """Install from an image whose first `busy` openings fail. Returns the files opened and what else ran."""
+        opened, others = [], []
 
-    with mock.patch.object(app.subprocess, "run", hdiutil), mock.patch.object(app.time, "sleep", waited.append):
-        try:
-            app.attach("Draftr.dmg", "mount")
-        except subprocess.CalledProcessError:
-            return "gave up", sum(waited)
-    return "opened", sum(waited)
+        def fake(command, **_):
+            command = [str(part) for part in command]
+            if command[:2] == ["hdiutil", "attach"]:
+                opened.append(command[2])
+                self.assertEqual(Path(command[2]).read_bytes(), b"the image")
+                self.assertTrue(Path(command[command.index("-mountpoint") + 1]).is_dir())
+                if len(opened) <= busy:
+                    raise subprocess.CalledProcessError(1, command)
+                return
+            others.append(command)
+            if broken_log and command[0] != "ditto" and command[1] != "detach":
+                raise subprocess.TimeoutExpired(command, 30)
 
+        with tempfile.TemporaryDirectory() as name:
+            self.dmg = Path(name) / "Draftr.dmg"
+            self.dmg.write_bytes(b"the image")
+            with mock.patch.object(app.subprocess, "run", fake), mock.patch.object(app.time, "sleep"), \
+                    mock.patch.object(app, "APP", Path(name) / "Draftr.app"), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    app.install(self.dmg)
+                    self.installed = True
+                except subprocess.CalledProcessError:
+                    self.installed = False
+        return opened, others
 
-class AttachTests(unittest.TestCase):
-    def test_a_free_image_opens_at_once(self):
-        self.assertEqual(attach(0), ("opened", 0))
+    def test_every_try_opens_a_new_copy(self):
+        opened, _ = self.install(busy=3)
+        self.assertTrue(self.installed)
+        self.assertEqual(len(set(opened)), 4)
+        self.assertNotIn(str(self.dmg), opened)
 
-    def test_an_image_that_is_busy_for_two_minutes_still_opens(self):
-        # On 2026-12-31 it was busy for more than 18 seconds in two runs, and the check gave up.
-        for busy_for in (1, 19, 60, 120):
-            self.assertEqual(attach(busy_for)[0], "opened", busy_for)
+    def test_the_log_says_who_holds_each_copy_that_failed(self):
+        opened, others = self.install(busy=2)
+        asked = [command[-1] for command in others if "lsof" in command]
+        self.assertEqual(asked, opened[:2])
 
-    def test_an_image_that_never_opens_fails_within_five_minutes(self):
-        said, waited = attach(float("inf"))
-        self.assertEqual(said, "gave up")
-        self.assertLessEqual(waited, 300)
+    def test_a_good_image_needs_one_try_and_no_log(self):
+        opened, others = self.install(busy=0)
+        self.assertEqual((self.installed, len(opened)), (True, 1))
+        self.assertEqual([command[:2] for command in others if command[0] != "ditto"], [["hdiutil", "detach"]])
+
+    def test_an_image_that_never_opens_still_fails(self):
+        opened, others = self.install(busy=99)
+        self.assertEqual((self.installed, len(opened)), (False, 4))
+        self.assertFalse([command for command in others if command[0] == "ditto"])
+
+    def test_a_log_that_hangs_does_not_stop_the_next_try(self):
+        self.install(busy=1, broken_log=True)
+        self.assertTrue(self.installed)
 
 
 if __name__ == "__main__":

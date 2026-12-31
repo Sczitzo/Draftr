@@ -56,25 +56,41 @@ def download(url, path, sha256):
         raise SystemExit(f"{url} has SHA-256 {found}, expected {sha256}")
 
 
-def attach(dmg, mount):
-    """hdiutil sometimes says "Resource temporarily unavailable". That can last longer than 18 seconds,
-    so this keeps trying for about three minutes."""
-    for wait in (3, 6, 9, 15, 30, 60, 60, None):
+def log_who_holds(dmg):
+    """Which programs have this file open, and which disk images macOS has open."""
+    for command in (["sudo", "-n", "lsof", str(dmg)], ["hdiutil", "info"]):
+        print("$", *command, file=sys.stderr, flush=True)
         try:
-            return run("hdiutil", "attach", dmg, "-nobrowse", "-readonly", "-mountpoint", mount, stdout=subprocess.DEVNULL)
-        except subprocess.CalledProcessError:
-            if wait is None:
-                raise
-            time.sleep(wait)
+            subprocess.run(command, stdout=sys.stderr, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(error, file=sys.stderr, flush=True)
+
+
+def attach(dmg, folder, mount):
+    """hdiutil sometimes says "Resource temporarily unavailable" about a file, and still does three minutes
+    later. So every try opens a new copy."""
+    for wait in (0, 3, 6, 9):
+        copy = folder / f"copy-{wait}.dmg"
+        shutil.copyfile(dmg, copy)
+        time.sleep(wait)
+        try:
+            return run("hdiutil", "attach", copy, "-nobrowse", "-readonly", "-mountpoint", mount, stdout=subprocess.DEVNULL)
+        except subprocess.CalledProcessError as error:
+            failed = error
+            log_who_holds(copy)
+    raise failed
 
 
 def install(dmg):
     """Do what a person does: open the disk image and drag the app over the old one."""
-    with tempfile.TemporaryDirectory(prefix="draftr-dmg-") as mount:
-        attach(dmg, mount)
+    with tempfile.TemporaryDirectory(prefix="draftr-dmg-") as name:
+        folder = Path(name)
+        mount = folder / "mount"
+        mount.mkdir()
+        attach(dmg, folder, mount)
         try:
             shutil.rmtree(APP, ignore_errors=True)
-            run("ditto", Path(mount) / "Draftr.app", APP)
+            run("ditto", mount / "Draftr.app", APP)
         finally:
             run("hdiutil", "detach", mount, "-force", stdout=subprocess.DEVNULL)
 
