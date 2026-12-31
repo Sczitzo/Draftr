@@ -1911,6 +1911,12 @@ mod tests {
                     "{name}: modal {kind} banner fg vs fill = {cr:.2} (< 4.5)"
                 );
             }
+            // The Mac permission message: its words, and the plain "Steps" and "Not now" buttons.
+            let notice_bg = crate::ui::permission_notice::fill(&p);
+            for (part, color) in [("words", Palette::ensure_text_aa(p.fg, notice_bg, p.fg)), ("plain button", p.muted)] {
+                let cr = contrast_ratio(color, notice_bg);
+                assert!(cr >= 4.5, "{name}: permission message {part} vs fill = {cr:.2} (< 4.5)");
+            }
             // History report-issue hover amber stroke against card_composite_bg
             let rep_fg = Palette::ensure_text_aa(p.amber, p.card_composite_bg(), p.fg);
             let rep_cr = contrast_ratio(rep_fg, p.card_composite_bg());

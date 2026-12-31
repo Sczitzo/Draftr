@@ -222,3 +222,32 @@ fn the_first_launch_asks_before_the_first_try() {
         }
     }
 }
+
+#[test]
+fn the_message_works_from_the_keyboard() {
+    let (path, mut app) = mac("permissions-keyboard", permissions::demo("keys"));
+    let event = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    for look in LOOKS {
+        let stage = Stage::at(&mut app, look, SMALL, Page::Dictate);
+        let named = stage.run(&mut app, vec![]).named;
+        let mut done = Vec::new();
+        // Enter only on the message's own buttons: "More" opens a menu that keeps the keyboard.
+        for _ in 0..40 {
+            stage.run(&mut app, vec![event(egui::Key::Tab, true)]);
+            stage.run(&mut app, vec![event(egui::Key::Tab, false)]);
+            let focus = stage.ctx.memory(|m| m.focused()).and_then(|id| stage.ctx.read_response(id)).map(|r| r.rect.center());
+            for name in ["Open System Settings", "Ask again", "Steps", "Not now"] {
+                if named.iter().any(|(n, place)| n == name && focus.is_some_and(|at| place.contains(at))) {
+                    done.extend(stage.run(&mut app, vec![event(egui::Key::Enter, true)]).actions);
+                    stage.run(&mut app, vec![event(egui::Key::Enter, false)]);
+                }
+            }
+        }
+        assert!(done.iter().any(|a| matches!(a, UiAction::OpenPermissionSettings(Need::Keys))), "{look:?}: open");
+        assert!(done.iter().any(|a| matches!(a, UiAction::AskPermission(Need::Keys))), "{look:?}: ask");
+        assert!(done.iter().any(|a| matches!(a, UiAction::ShowPermissionSteps)), "{look:?}: steps");
+        assert!(done.iter().any(|a| matches!(a, UiAction::HidePermissionNotice)), "{look:?}: not now");
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
