@@ -4,10 +4,11 @@ All notable changes to Draftr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.32.0] - 2026-12-31
 
 ### Mac
 
+- Updates keep your permissions. Draftr for Mac is now signed with its own key, so macOS can tell that an update is still Draftr. The key is new, so **you have to allow Draftr once more after this update**. In System Settings, open Privacy & Security, and on two pages remove Draftr with the minus button and add it again with the plus button. The pages are **Input Monitoring** and **Accessibility**. macOS 27.0 to 27.2 calls the second one **Device Control and Data Access**, and 27.3 or later calls it **System & App Protection Override**. macOS may ask for the microphone again too. Later updates signed with the same key keep working without that.
 - Draftr says when macOS is blocking your talk key, pasting or the microphone. The message is on Home, with a button that opens the right page in System Settings and the steps for your version of macOS. It goes away once you allow it. Before, the talk key just did nothing.
 - Draftr asks macOS for the permissions it can, one at a time, and only after you have read its privacy screen. **Ask again** repeats the question for the talk key. macOS asks for the microphone only once, so after a no Draftr shows you where to turn it on.
 - **Not now** shrinks the message to one line and stays that way after a restart, so Draftr doesn't ask at every start.

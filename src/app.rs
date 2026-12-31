@@ -15068,7 +15068,11 @@ impl DraftrApp {
             | HighlightVisual::OwnScript
             | HighlightVisual::KeepsEr
             | HighlightVisual::KeepsLike
-            | HighlightVisual::HonestScores => {
+            | HighlightVisual::HonestScores
+            | HighlightVisual::MacPermissions
+            | HighlightVisual::KeepsPermissions
+            | HighlightVisual::SpeechRepair
+            | HighlightVisual::AsksLess => {
                 use ui::widgets::Icon;
                 // Before on the left, after on the right.
                 let panels = match visual {
@@ -15095,6 +15099,22 @@ impl DraftrApp {
                     HighlightVisual::HonestScores => [
                         ("Before", Icon::Refresh, ["4 of 14 passed", "10 had no answer"]),
                         ("Now", Icon::Check, ["Incomplete", "4 of 4 answered"]),
+                    ],
+                    HighlightVisual::MacPermissions => [
+                        ("Before", Icon::Mic, ["Talk key blocked", "Nothing happened"]),
+                        ("Now", Icon::Check, ["Draftr says why", "and shows the steps"]),
+                    ],
+                    HighlightVisual::KeepsPermissions => [
+                        ("This update", Icon::Refresh, ["Allow Draftr", "once more"]),
+                        ("Later updates", Icon::Check, ["Your permissions", "stay on"]),
+                    ],
+                    HighlightVisual::SpeechRepair => [
+                        ("Won't start", Icon::Mic, ["The model's file", "is damaged"]),
+                        ("After Repair", Icon::Check, ["A good copy", "Start dictating"]),
+                    ],
+                    HighlightVisual::AsksLess => [
+                        ("Before", Icon::Refresh, ["Setup came back", "at every start"]),
+                        ("Now", Icon::Check, ["Stays closed", "after Not now"]),
                     ],
                     _ => [
                         ("You say", Icon::Mic, ["Thursday at three", "forty-five"]),
@@ -27998,6 +28018,7 @@ mod close_policy_tests {
         let mut app = make_test_app(&path);
         app.settings.layout = crate::theme::LayoutId::Compact;
         app.settings.dictation_only = false;
+        app.dictate_ui.permissions = crate::permissions::demo("fine").filter(|_| crate::permissions::ON_MAC);
         let ctx = egui::Context::default();
         super::install_fonts(&ctx);
         let p = app.settings.theme.palette();
@@ -28075,6 +28096,7 @@ mod close_policy_tests {
             let mut app = make_test_app(&path);
             app.settings.layout = layout;
             app.settings.dictation_only = false;
+            app.dictate_ui.permissions = crate::permissions::demo("fine").filter(|_| crate::permissions::ON_MAC);
             let ctx = egui::Context::default();
             super::install_fonts(&ctx);
             let p = app.settings.theme.palette();
@@ -28138,6 +28160,7 @@ mod close_policy_tests {
                         "settings.look" => "Style",
                         "settings.theme_deck" => "Color scheme",
                         "settings.local_ai" => "AI model",
+                        "settings.permissions" => "Mac permissions",
                         "scratchpad.dictate" => "+ New note",
                         "tasks.add" => "Add",
                         "insights.history" => "Group by:",
@@ -28170,6 +28193,9 @@ mod close_policy_tests {
         let current = crate::tour::release_tour_steps(latest.version).unwrap();
         assert_eq!(latest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(current.iter().map(|s| s.target_id).collect::<Vec<_>>(),
+            [crate::release_notes::V1320_TARGET]);
+        let v1312 = crate::tour::release_tour_steps("1.31.2").unwrap();
+        assert_eq!(v1312.iter().map(|s| s.target_id).collect::<Vec<_>>(),
             ["settings.local_ai"]);
         let v1311 = crate::tour::release_tour_steps("1.31.1").unwrap();
         assert_eq!(v1311.iter().map(|s| s.target_id).collect::<Vec<_>>(),
@@ -28394,7 +28420,7 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert!(jump_actions.iter().any(|a| matches!(a,
-            UiAction::ShowReleaseFeature(_, step) if step.target_id == "settings.local_ai")));
+            UiAction::ShowReleaseFeature(_, step) if step.target_id == crate::release_notes::V1320_TARGET)));
 
         // Reopen resets slide to 0, and clicking "Got it" dismisses cleanly.
         app.handle_actions(&ctx, vec![UiAction::OpenWhatsNew]);
@@ -28600,7 +28626,10 @@ mod close_policy_tests {
         assert!(!app.show_whats_new);
         assert_eq!(app.settings.last_seen_version, crate::updater::CURRENT_VERSION);
         assert_eq!(app.page, super::Page::Settings);
-        assert_eq!(app.tour_state.active_card().unwrap().target_id, "settings.local_ai");
+        assert_eq!(app.tour_state.active_card().unwrap().target_id, crate::release_notes::V1320_TARGET);
+        let v1312 = app.tour_state.start_release_tour("1.31.2").unwrap();
+        app.apply_tour_nav(v1312);
+        assert_eq!(app.page, super::Page::Settings);
         let v1311 = app.tour_state.start_release_tour("1.31.1").unwrap();
         app.apply_tour_nav(v1311);
         assert_eq!(app.page, super::Page::Settings);

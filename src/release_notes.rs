@@ -48,6 +48,10 @@ pub enum HighlightVisual {
     KeepsEr,
     KeepsLike,
     HonestScores,
+    MacPermissions,
+    KeepsPermissions,
+    SpeechRepair,
+    AsksLess,
 }
 
 #[allow(dead_code)]
@@ -92,8 +96,44 @@ pub(crate) const PRIMARY_SHORTCUT_TARGET: &str = if cfg!(windows) {
     "settings.dictation_keys"
 };
 
+// Windows and the Mac got different changes in v1.32.0, so each shows its own.
+pub(crate) const ON_MAC: bool = cfg!(target_os = "macos");
+pub(crate) const V1320_TARGET: &str = if ON_MAC {
+    "settings.permissions"
+} else {
+    "settings.voice_recognition"
+};
+
 #[allow(dead_code)]
 pub const RELEASES: &[ReleaseEntry] = &[
+    ReleaseEntry {
+        version: "1.32.0",
+        date: "December 2026",
+        summary: "Draftr can repair a speech model that won't start, and asks less. On a Mac, it says when macOS blocks your talk key, and updates keep your permissions.",
+        highlights: if ON_MAC {
+            &[
+                ReleaseHighlight {
+                    title: "Draftr says what macOS is blocking",
+                    detail: "If your talk key, pasting or the microphone is off, Home now says so. A button opens the right page in System Settings, with the steps for your version of macOS. Before, the talk key just did nothing.",
+                },
+                ReleaseHighlight {
+                    title: "Updates keep your permissions",
+                    detail: "Draftr for Mac is now signed with its own key, so macOS can tell that an update is still Draftr. The key is new, so you have to allow Draftr once more after this update. Home shows you how. Later updates signed with the same key keep your permissions.",
+                },
+            ]
+        } else {
+            &[
+                ReleaseHighlight {
+                    title: "Repair a speech model that won't start",
+                    detail: "If the model you dictate with doesn't start, Settings now shows a Repair button. It checks the model's file, and downloads it again only if it is damaged.",
+                },
+                ReleaseHighlight {
+                    title: "Draftr asks less",
+                    detail: "If you choose Not now in the speech setup, it stays closed when Draftr starts. Your talk key and the Set up speech button still open it. And a fan or other steady noise no longer makes Check for missing words show up.",
+                },
+            ]
+        },
+    },
     ReleaseEntry {
         version: "1.31.2",
         date: "December 2026",
@@ -1086,13 +1126,23 @@ pub fn current() -> &'static ReleaseEntry {
 #[allow(dead_code)]
 pub fn has_release_walkthrough(version: &str) -> bool {
     let clean = version.trim().trim_start_matches('v');
-    matches!(clean, "1.31.2" | "1.31.1" | "1.31.0" | "1.30.0" | "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
+    matches!(clean, "1.32.0" | "1.31.2" | "1.31.1" | "1.31.0" | "1.30.0" | "1.29.1" | "1.29.0" | "1.28.0" | "1.27.3" | "1.27.2" | "1.27.1" | "1.27.0" | "1.26.1" | "1.26.0" | "1.25.0" | "1.24.1" | "1.24.0" | "1.23.1" | "1.23.0" | "1.22.1" | "1.22.0" | "1.21.0" | "1.20.2" | "1.20.1" | "1.20.0" | "1.19.1" | "1.19.0" | "1.18.0" | "1.17.1" | "1.17.0" | "1.16.0" | "1.15.0" | "1.14.4" | "1.14.3")
 }
 
 #[allow(dead_code)]
 pub fn spotlight_for(version: &str, idx: usize) -> HighlightSpotlight {
     let clean = version.trim().trim_start_matches('v');
     match (clean, idx) {
+        ("1.32.0", 0) => HighlightSpotlight {
+            visual: if ON_MAC { HighlightVisual::MacPermissions } else { HighlightVisual::SpeechRepair },
+            cta_label: if ON_MAC { "Show Mac permissions" } else { "Show speech models" },
+            target: HighlightTarget::Feature(V1320_TARGET),
+        },
+        ("1.32.0", 1) => HighlightSpotlight {
+            visual: if ON_MAC { HighlightVisual::KeepsPermissions } else { HighlightVisual::AsksLess },
+            cta_label: if ON_MAC { "Show Mac permissions" } else { "Show voice settings" },
+            target: HighlightTarget::Feature(V1320_TARGET),
+        },
         ("1.31.2", 0) => HighlightSpotlight {
             visual: HighlightVisual::KeepsLike,
             cta_label: "Show cleanup settings",

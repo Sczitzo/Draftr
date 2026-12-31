@@ -405,6 +405,28 @@ pub const RELEASE_1_14_3_TOUR_STEPS: &[TourStep] = &[
     },
 ];
 
+const RELEASE_1_32_0_TOUR_STEPS: &[TourStep] = if crate::release_notes::ON_MAC {
+    &[TourStep {
+        id: "v1320-mac-permissions",
+        target_id: crate::release_notes::V1320_TARGET,
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::System),
+        title: "What macOS lets Draftr do",
+        body: "This shows whether the microphone, the talk key and pasting are on. If one is off, a button opens the right page and the steps are here too.",
+        sample_action: None,
+    }]
+} else {
+    &[TourStep {
+        id: "v1320-speech-repair",
+        target_id: crate::release_notes::V1320_TARGET,
+        page: Page::Settings,
+        settings_section: Some(SettingsSection::VoiceAi),
+        title: "What turns your voice into text",
+        body: "If the speech model you use doesn't start, a Repair button shows up here. It downloads the model again only if its file is damaged.",
+        sample_action: None,
+    }]
+};
+
 const RELEASE_1_31_2_TOUR_STEPS: &[TourStep] = &[
     TourStep {
         id: "v1312-cleanup-ai",
@@ -935,6 +957,7 @@ const RELEASE_1_19_0_TOUR_STEPS: &[TourStep] = &[
 pub fn release_tour_steps(version: &str) -> Option<&'static [TourStep]> {
     let clean = version.trim().trim_start_matches('v');
     match clean {
+        "1.32.0" => Some(RELEASE_1_32_0_TOUR_STEPS),
         "1.31.2" => Some(RELEASE_1_31_2_TOUR_STEPS),
         "1.31.1" => Some(RELEASE_1_31_1_TOUR_STEPS),
         "1.31.0" => Some(RELEASE_1_31_0_TOUR_STEPS),
