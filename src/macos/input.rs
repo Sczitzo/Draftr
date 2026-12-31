@@ -544,13 +544,39 @@ extern "C" fn event_tap_callback(
     event
 }
 
+/// Whether macOS lets Draftr hear keys right now. After the permission is taken away, macOS keeps
+/// telling an open app that it has it, and only opening a new listener shows the truth.
+/// Ask only while `accessibility_trusted` says yes: without the permission this makes macOS ask.
+pub(super) fn can_listen() -> bool {
+    extern "C" fn ignore(_: *mut c_void, _: u32, event: *mut c_void, _: *mut c_void) -> *mut c_void {
+        event
+    }
+    unsafe {
+        let tap = CGEventTapCreate(
+            K_CG_SESSION_EVENT_TAP,
+            K_CG_HEAD_INSERT_EVENT_TAP,
+            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+            1_u64 << K_CG_EVENT_KEY_DOWN,
+            ignore,
+            std::ptr::null_mut(),
+        );
+        if tap.is_null() {
+            return false;
+        }
+        CGEventTapEnable(tap, false);
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+    }
+    true
+}
+
 fn spawn_event_tap_loop(core: Arc<Core>, tx: mpsc::SyncSender<TapSignal>) {
     let _ = std::thread::Builder::new()
         .name("draftr-cgeventtap".into())
         .spawn(move || {
             loop {
                 // `permissions::watch` asks for it, and the screens say what is missing.
-                if !super::accessibility_trusted(false) {
+                if !super::permissions::keys_work() {
                     TAP_ACTIVE.store(false, Ordering::Release);
                     core.set_shortcut_error("");
                     std::thread::sleep(Duration::from_secs(2));

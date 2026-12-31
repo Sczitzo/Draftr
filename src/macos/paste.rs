@@ -203,7 +203,7 @@ pub fn history_app(target: Target) -> Option<(String, Option<String>)> {
 }
 
 pub fn browser_tone_title(target: Target) -> Option<String> {
-    if !super::accessibility_trusted(false) {
+    if !super::permissions::keys_work() {
         return None;
     }
     let name = app_name(target)?;
@@ -483,7 +483,7 @@ fn read_pasteboard_utf8() -> Option<String> {
 }
 
 fn post_cmd_key(keycode: u16) -> Result<(), String> {
-    if !super::accessibility_trusted(false) {
+    if !super::permissions::keys_work() {
         return Err(format!(
             "macOS needs your OK before Draftr can paste into other apps. Allow it in {}.",
             super::permissions::keys_path()

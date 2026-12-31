@@ -11,74 +11,63 @@ APP_ID = "com.sczitzo.draftr"
 USER = Path.home() / "Library/Application Support/com.apple.TCC/TCC.db"
 SYSTEM = Path("/Library/Application Support/com.apple.TCC/TCC.db")
 MIC, KEYS = "kTCCServiceMicrophone", "kTCCServiceAccessibility"
-shots = Path("pictures")
+QUESTIONS = ("UserNotificationCenter", "universalAccessAuthWarn")
+shots = Path("pictures").resolve()
 shots.mkdir(exist_ok=True)
 
-WINDOWS = shots / "windows.swift"
-WINDOWS.write_text('''import CoreGraphics
-let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as! [[String: Any]]
-for w in all {
+
+def swift(name, code):
+    (shots / f"{name}.swift").write_text(code)
+    app.run("swiftc", "-O", shots / f"{name}.swift", "-o", shots / name, timeout=180)
+    return str(shots / name)
+
+
+# The windows a person can see, and what System Settings says to open apps after a change.
+SEEN = swift("windows", '''import CoreGraphics
+for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as! [[String: Any]] {
     let owner = w["kCGWindowOwnerName"] as? String ?? "?"
-    if ["Draftr", "UserNotificationCenter", "universalAccessAuthWarn"].contains(owner) {
-        let b = w["kCGWindowBounds"] as? [String: Any] ?? [:]
-        print(owner, "layer", w["kCGWindowLayer"] ?? "", "on screen", w["kCGWindowIsOnscreen"] ?? 0, "size", b["Width"] ?? "", b["Height"] ?? "")
-    }
+    if ["Draftr", "UserNotificationCenter", "universalAccessAuthWarn"].contains(owner) { print(owner, terminator: "; ") }
 }
 ''')
-READER = shots / "windows"
-app.run("swiftc", "-O", WINDOWS, "-o", READER, timeout=180)
-
-
-def sql(db, text):
-    done = subprocess.run(["sudo", "sqlite3", str(db), text], capture_output=True, text=True)
-    return f"{done.stdout.strip()} {done.stderr.strip()}".strip()
+TELL = swift("tell", '''import Foundation
+DistributedNotificationCenter.default().postNotificationName(.init("com.apple.accessibility.api"), object: nil, userInfo: nil, deliverImmediately: true)
+Thread.sleep(forTimeInterval: 0.5)
+''')
 
 
 def answer(service, value):
     db = USER if service == MIC else SYSTEM
-    sql(db, f"DELETE FROM access WHERE service='{service}' AND client='{APP_ID}';")
+    text = f"DELETE FROM access WHERE service='{service}' AND client='{APP_ID}';"
     if value is not None:
-        sql(db, "INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,"
-                "indirect_object_identifier_type,indirect_object_identifier,flags,last_modified) VALUES "
-                f"('{service}','{APP_ID}',0,{value},4,1,0,'UNUSED',0,{int(time.time())});")
+        text += ("INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,"
+                 "indirect_object_identifier_type,indirect_object_identifier,flags,last_modified) VALUES "
+                 f"('{service}','{APP_ID}',0,{value},4,1,0,'UNUSED',0,{int(time.time())});")
+    subprocess.run(["sudo", "sqlite3", str(db), text], check=True)
 
 
-def reload():
+def answers(mic, keys):
+    answer(MIC, mic)
+    answer(KEYS, keys)
     subprocess.run(["sudo", "killall", "tccd"])
-    time.sleep(2)
+    time.sleep(1)
+    subprocess.run(["notifyutil", "-p", "com.apple.tcc.access.changed"])
 
 
 def dismiss():
-    for name in ("UserNotificationCenter", "universalAccessAuthWarn"):
+    for name in QUESTIONS:
         subprocess.run(["killall", name], capture_output=True)
-    time.sleep(3)
+    time.sleep(2)
 
 
 def look(name):
     subprocess.run(["screencapture", "-x", str(shots / f"{name}.png")], timeout=60)
-    print(f"== {name}: pid {app.running()}")
-    print(subprocess.run([str(READER)], capture_output=True, text=True).stdout.rstrip())
-    for db, service in ((USER, MIC), (SYSTEM, KEYS)):
-        print(f"  {service}: {sql(db, f'''SELECT auth_value,auth_reason FROM access WHERE service='{service}' AND client='{APP_ID}';''') or 'no answer'}")
+    seen = subprocess.run([SEEN], capture_output=True, text=True).stdout.strip()
+    print(f"== {name}: pid {app.running()} on screen: {seen or 'nothing'}")
 
 
-def waiting_on(name):
-    """The main thread's calls, to see what the window waits for."""
-    for pid in app.running():
-        out = shots / f"{name}.sample.txt"
-        subprocess.run(["sudo", "sample", str(pid), "2", "-file", str(out)], capture_output=True, timeout=60)
-        text = out.read_text(errors="replace") if out.exists() else ""
-        start = text.find("Call graph:")
-        block = text[start:].splitlines()[1:]
-        ends = [i for i, line in enumerate(block) if "Thread_" in line]
-        block = block[:ends[1]] if len(ends) > 1 else block
-        print(f"-- main thread, {name}")
-        print("\n".join(line[:200] for line in block[:90]))
-
-
-def start():
+def start(seconds=9):
     subprocess.run(["open", str(app.APP)])
-    time.sleep(12)
+    time.sleep(seconds)
 
 
 def stop():
@@ -96,35 +85,34 @@ def settings():
     path = app.DATA / "settings.json"
     found = json.loads(path.read_text()) if path.exists() else {}
     found.update(first_launch_pending=False, privacy_notice_pending=False, speech_setup_declined=True, mode_chosen=True,
-                 last_seen_version="1.31.2")
+                 last_seen_version="1.31.2", permission_notice_hidden=False)
     path.write_text(json.dumps(found))
 
 
-case = sys.argv[1]
-if case == "leftover":
-    # As in the first check: the old version asks, nobody answers, and the new version starts after it.
-    old = shots / "old.dmg"
-    app.download(app.OLD_URL, old, app.OLD_SHA256)
-    app.install(old)
-    start(); look("leftover-1-old-version"); stop()
-app.install(sys.argv[2])
+crashes = app.crash_files()
+app.install(sys.argv[1])
 settings()
-if case == "leftover":
-    answer(MIC, None); answer(KEYS, None); reload(); start(); look("leftover-2-not-asked"); waiting_on("leftover-2"); stop()
-    answer(MIC, 0); reload(); start(); look("leftover-3-refused"); waiting_on("leftover-3"); stop()
-    answer(MIC, 2); reload(); start(); look("leftover-4-allowed"); waiting_on("leftover-4")
-    dismiss(); look("leftover-5-question-gone")
-elif case == "refused":
-    answer(MIC, 0); answer(KEYS, None); reload(); start(); dismiss(); look("refused")
-elif case == "granted":
-    answer(MIC, 2); answer(KEYS, None); reload(); start(); dismiss(); look("granted-1-before")
-    answer(KEYS, 2); reload(); time.sleep(6); look("granted-2-after")
-elif case == "taken-away":
-    answer(MIC, 2); answer(KEYS, 2); reload(); start(); look("taken-1-before")
-    print(subprocess.run(["sudo", "tccutil", "reset", "Accessibility", APP_ID], capture_output=True, text=True))
-    time.sleep(6); look("taken-2-after")
-    dismiss(); look("taken-3-question-closed")
-    stop(); start(); dismiss(); look("taken-4-restarted")
+answers(2, 2); start(); look("1-all-allowed")
+for turn in ("a", "b"):
+    # Twice, because the listener has to come back before it can be taken away again.
+    subprocess.run(["sudo", "tccutil", "reset", "Accessibility", APP_ID], check=True, capture_output=True)
+    time.sleep(8); look(f"2{turn}-talk-key-taken-away-while-open")
+    answers(2, 2); time.sleep(8); look(f"3{turn}-given-back-while-open")
+stop()
+settings(); answers(0, None); start(); dismiss(); look("4-microphone-refused"); stop()
+settings(); answers(2, None); start(); dismiss(); look("5-talk-key-missing")
+answers(2, 2); subprocess.run([TELL]); time.sleep(4); look("6-allowed-while-open"); stop()
+# The old version asks, nobody answers, and the new version starts after it.
+answers(None, None)
+new = app.APP.with_name("Draftr-new.app")
+app.APP.rename(new)
+old = shots / "old.dmg"
+app.download(app.OLD_URL, old, app.OLD_SHA256)
+app.install(old); start(); look("7-old-version-asks"); stop()
+app.shutil.rmtree(app.APP); new.rename(app.APP)
+settings(); answers(None, None); start(); look("8-not-asked-old-question-open"); stop()
+settings(); answers(0, None); start(); look("9-refused-old-question-open"); stop()
+print("== crashes:", sorted(app.crash_files() - crashes) or "none")
 
 for picture in sorted(shots.glob("*.png")):
     small = picture.with_suffix(".jpg")

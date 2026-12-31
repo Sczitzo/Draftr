@@ -54,6 +54,11 @@ pub(super) fn keys_allowed() -> bool {
     LATEST.lock().unwrap().is_none_or(|access| access.keys)
 }
 
+/// Whether the talk key and pasting work now.
+pub(super) fn keys_work() -> bool {
+    super::accessibility_trusted(false) && keys_allowed()
+}
+
 /// macOS stops a program that asks without giving a reason. Only the packaged app has one.
 fn has_reason() -> bool {
     static REASON: OnceLock<bool> = OnceLock::new();
@@ -129,8 +134,13 @@ pub fn ready_to_ask() {
 pub fn watch(changed: impl Fn() + Send + 'static) {
     let _ = std::thread::Builder::new().name("draftr-permissions".into()).spawn(move || {
         let mut asked = Vec::new();
-        loop {
-            let access = read();
+        let mut can_listen = true;
+        for second in 0_u64.. {
+            let mut access = read();
+            if access.keys && second % 5 == 0 {
+                can_listen = super::input::can_listen();
+            }
+            access.keys &= can_listen;
             if LATEST.lock().unwrap().replace(access) != Some(access) {
                 changed();
             }
