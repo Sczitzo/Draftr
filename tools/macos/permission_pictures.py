@@ -91,25 +91,40 @@ def stop():
     print("did not quit")
 
 
-app.install(sys.argv[2])
-app.DATA.mkdir(parents=True, exist_ok=True)
-(app.DATA / "settings.json").write_text(json.dumps(dict(
-    first_launch_pending=False, privacy_notice_pending=False, speech_setup_declined=True, mode_chosen=True)))
+def settings():
+    app.DATA.mkdir(parents=True, exist_ok=True)
+    path = app.DATA / "settings.json"
+    found = json.loads(path.read_text()) if path.exists() else {}
+    found.update(first_launch_pending=False, privacy_notice_pending=False, speech_setup_declined=True, mode_chosen=True,
+                 last_seen_version="1.31.2")
+    path.write_text(json.dumps(found))
+
 
 case = sys.argv[1]
-if case == "again":
-    # What the first check did: a second start while macOS's question from the first one is still open.
-    answer(MIC, None); answer(KEYS, None); reload(); start(); look("again-1-not-asked"); stop()
-    answer(MIC, 0); reload(); start(); look("again-2-question-still-open"); waiting_on("again-2"); stop()
-    dismiss(); start(); look("again-3-question-gone"); waiting_on("again-3")
-else:
-    mic, keys = {"refused": (0, None), "keys-missing": (2, None), "allowed": (2, 2)}[case]
-    answer(MIC, mic); answer(KEYS, keys); reload(); start(); look(f"{case}-1"); waiting_on(case)
-    dismiss(); look(f"{case}-2-questions-closed")
-    if case == "allowed":
-        answer(KEYS, None); reload(); time.sleep(5); look("allowed-3-taken-away")
-        dismiss(); look("allowed-4-taken-away-closed")
-        answer(KEYS, 2); reload(); time.sleep(5); look("allowed-5-given-back")
+if case == "leftover":
+    # As in the first check: the old version asks, nobody answers, and the new version starts after it.
+    old = shots / "old.dmg"
+    app.download(app.OLD_URL, old, app.OLD_SHA256)
+    app.install(old)
+    start(); look("leftover-1-old-version"); stop()
+app.install(sys.argv[2])
+settings()
+if case == "leftover":
+    answer(MIC, None); answer(KEYS, None); reload(); start(); look("leftover-2-not-asked"); waiting_on("leftover-2"); stop()
+    answer(MIC, 0); reload(); start(); look("leftover-3-refused"); waiting_on("leftover-3"); stop()
+    answer(MIC, 2); reload(); start(); look("leftover-4-allowed"); waiting_on("leftover-4")
+    dismiss(); look("leftover-5-question-gone")
+elif case == "refused":
+    answer(MIC, 0); answer(KEYS, None); reload(); start(); dismiss(); look("refused")
+elif case == "granted":
+    answer(MIC, 2); answer(KEYS, None); reload(); start(); dismiss(); look("granted-1-before")
+    answer(KEYS, 2); reload(); time.sleep(6); look("granted-2-after")
+elif case == "taken-away":
+    answer(MIC, 2); answer(KEYS, 2); reload(); start(); look("taken-1-before")
+    print(subprocess.run(["sudo", "tccutil", "reset", "Accessibility", APP_ID], capture_output=True, text=True))
+    time.sleep(6); look("taken-2-after")
+    dismiss(); look("taken-3-question-closed")
+    stop(); start(); dismiss(); look("taken-4-restarted")
 
 for picture in sorted(shots.glob("*.png")):
     small = picture.with_suffix(".jpg")
