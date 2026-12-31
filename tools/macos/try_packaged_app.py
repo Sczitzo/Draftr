@@ -130,6 +130,11 @@ def check_bundle(version):
         if outside:
             raise SystemExit(f"{program.name} needs files that other Macs don't have: {outside}")
     print(f"ok: signature, version {version} and programs ({', '.join(p.name for p in programs)})")
+    # Draftr asks itself this way what macOS allows. Any other code would leave it guessing.
+    code = subprocess.run([str(programs[0]), "--look-up-keys"], timeout=30).returncode
+    if code not in range(64, 68):
+        raise SystemExit(f"The app answered {code} when asked what macOS allows")
+    print("ok: the app can look up what macOS allows")
 
 
 def check_screens(shots):

@@ -119,6 +119,14 @@ pub fn next_question(access: Access, asked: &mut Vec<Need>, settled: bool) -> Op
     Some(need)
 }
 
+/// Whether to try pasting. macOS 27.3 says no here to someone who only allowed single apps, and still
+/// lets Draftr paste there. `trusted` says yes for them. But in an open app it also stays yes after
+/// the permission is taken away, when macOS drops the paste without a word. So it only counts if
+/// pasting was never allowed since Draftr started.
+pub fn may_press(now: bool, before: bool, trusted: impl FnOnce() -> bool) -> bool {
+    now || (!before && trusted())
+}
+
 /// Programs built with older Apple tools are told macOS 26 is 16, and so on. 16 to 25 never shipped.
 pub fn real_macos((major, minor): (u32, u32)) -> (u32, u32) {
     (if (16..26).contains(&major) { major + 10 } else { major }, minor)
@@ -145,12 +153,17 @@ pub const THEN_KEYS: &str = "After this, your talk key needs an OK too.";
 
 /// For when both are missing and the microphone goes first.
 pub fn also_keys(state: &State) -> Option<&'static str> {
-    if state.access.keys_missing().is_none() || !state.mic_off() {
-        None
-    } else if state.access.mic == Mic::Restricted {
-        Some("Your talk key and pasting are off too. Draftr's Settings has a way to allow those.")
-    } else {
-        Some(THEN_KEYS)
+    if !state.mic_off() {
+        return None;
+    }
+    let blocked = state.access.mic == Mic::Restricted;
+    match (state.access.hear, state.access.press) {
+        (true, true) => None,
+        (false, false) if blocked => Some("Your talk key and pasting are off too. Draftr's Settings has a way to allow those."),
+        (false, true) if blocked => Some("Your talk key is off too. Draftr's Settings has a way to allow it."),
+        (true, false) if blocked => Some("Pasting is off too. Draftr's Settings has a way to allow it."),
+        (true, false) => Some("After this, pasting needs an OK too."),
+        _ => Some(THEN_KEYS),
     }
 }
 
@@ -250,7 +263,7 @@ pub fn about(need: Need, state: &State) -> Notice {
             if asked {
                 asked_again.to_owned()
             } else if state.access.hear {
-                format!("Your talk key works, but macOS doesn't let Draftr paste into every app yet. That needs your OK under {page}. It can warn that Draftr could control other apps.")
+                format!("macOS lets Draftr notice your talk key, but not paste into every app yet. That needs your OK under {page}. It can warn that Draftr could control other apps.")
             } else {
                 format!("macOS needs your OK first, under {page}. It can warn that Draftr could read your keys and control other apps. Draftr uses it to notice your talk key, to paste, and to match your tone to the web page you're on.")
             },
@@ -416,6 +429,15 @@ mod tests {
         }
     }
 
+    /// macOS drops a paste it doesn't allow without an error, and the words would be gone.
+    #[test]
+    fn a_paste_is_not_tried_once_the_permission_is_taken_away() {
+        assert!(may_press(true, true, || panic!("allowed already")));
+        assert!(may_press(false, false, || true), "someone who only allowed single apps can paste there");
+        assert!(!may_press(false, false, || false));
+        assert!(!may_press(false, true, || true), "an open app still hears yes after it was taken away");
+    }
+
     #[test]
     fn each_half_of_the_keys_leads_to_its_own_page() {
         for macos in VERSIONS {
@@ -442,6 +464,14 @@ mod tests {
         assert_eq!(also_keys(&state(Mic::Denied, false, (27, 4))), Some(THEN_KEYS));
         assert_eq!(also_keys(&state(Mic::Denied, true, (27, 4))), None);
         assert_eq!(also_keys(&state(Mic::Allowed, false, (27, 4))), None);
+        // Only what is really off gets a mention.
+        for mic in [Mic::NotAsked, Mic::Denied, Mic::Restricted] {
+            let also = |hear, press| also_keys(&State::new(Access { mic, hear, press }, (27, 4))).map(str::to_lowercase);
+            assert_eq!(also(true, true), None);
+            let (deaf, mute) = (also(false, true).unwrap(), also(true, false).unwrap());
+            assert!(deaf.contains("talk key") && !deaf.contains("pasting"), "{deaf}");
+            assert!(mute.contains("pasting") && !mute.contains("talk key"), "{mute}");
+        }
         // While macOS is asking, "off" would contradict its question.
         assert!(bar_words(Mic::NotAsked).unwrap().contains("Allow") && !bar_words(Mic::NotAsked).unwrap().contains("off"));
     }

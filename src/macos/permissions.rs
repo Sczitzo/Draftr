@@ -31,6 +31,10 @@ extern "C" {
 /// Nothing is asked before the person has seen what Draftr does with their voice.
 static READY: AtomicBool = AtomicBool::new(false);
 static LATEST: Mutex<Option<Access>> = Mutex::new(None);
+/// Whether pasting was allowed at any time since Draftr started.
+static PRESSED: AtomicBool = AtomicBool::new(false);
+/// Someone just went to change a permission.
+static CHANGING: AtomicBool = AtomicBool::new(false);
 
 fn mic() -> Mic {
     // AVAuthorizationStatus: 0 not determined, 1 restricted, 2 denied, 3 authorized.
@@ -52,8 +56,12 @@ fn mic() -> Mic {
 pub const LOOK_UP_KEYS: &str = "--look-up-keys";
 const ANSWER: i32 = 64;
 
+fn look_up_keys() -> (bool, bool) {
+    unsafe { (CGPreflightListenEventAccess(), CGPreflightPostEventAccess()) }
+}
+
 pub fn answer_keys() -> i32 {
-    let (hear, press) = unsafe { (CGPreflightListenEventAccess(), CGPreflightPostEventAccess()) };
+    let (hear, press) = look_up_keys();
     ANSWER + i32::from(hear) + 2 * i32::from(press)
 }
 
@@ -76,7 +84,7 @@ fn ask_new_process() -> Option<(bool, bool)> {
     loop {
         match look.try_wait() {
             Ok(Some(status)) => return understand(status.code()),
-            Ok(None) if start.elapsed() < Duration::from_secs(3) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) if start.elapsed() < Duration::from_secs(1) => std::thread::sleep(Duration::from_millis(5)),
             _ => {
                 let _ = look.kill();
                 let _ = look.wait();
@@ -86,18 +94,19 @@ fn ask_new_process() -> Option<(bool, bool)> {
     }
 }
 
-/// Whether Draftr can hear the talk key, and press keys to paste.
-fn keys() -> (bool, bool) {
-    let (hear, press) = ask_new_process().unwrap_or_else(|| {
-        let trusted = super::accessibility_trusted(false);
-        (false, trusted)
-    });
-    // A working listener beats any answer, so a wrong "no" can't keep the talk key off.
+/// Whether Draftr can hear the talk key, and press keys to paste. A look that fails says nothing
+/// about the permissions, so it keeps the answer from before.
+fn keys(before: Option<(bool, bool)>) -> (bool, bool) {
+    let (hear, press) = ask_new_process().or(before).unwrap_or_else(look_up_keys);
+    if press {
+        PRESSED.store(true, Ordering::Release);
+    }
+    // A listener that opens beats a "no", which must not keep a working talk key off.
     (hear || (press && super::input::can_listen()), press)
 }
 
 fn read() -> Access {
-    let (hear, press) = keys();
+    let (hear, press) = keys(None);
     Access { mic: autoreleasepool(|_| mic()), hear, press }
 }
 
@@ -136,9 +145,10 @@ pub(super) fn hears() -> bool {
     LATEST.lock().unwrap().is_some_and(|access| access.hear)
 }
 
-/// Whether macOS lets Draftr paste into every app. From the last look too.
-pub(super) fn presses() -> bool {
-    LATEST.lock().unwrap().is_some_and(|access| access.press)
+/// Whether to try pasting.
+pub(super) fn may_press() -> bool {
+    let now = LATEST.lock().unwrap().is_some_and(|access| access.press);
+    crate::permissions::may_press(now, PRESSED.load(Ordering::Acquire), || super::accessibility_trusted(false))
 }
 
 /// macOS stops a program that asks without giving a reason. Only the packaged app has one.
@@ -159,6 +169,7 @@ fn has_reason() -> bool {
 
 /// Puts the question to macOS. It answers later, and `watch` notices.
 pub fn ask(need: Need) {
+    CHANGING.store(true, Ordering::Release);
     match need {
         Need::Mic if has_reason() => autoreleasepool(|_| {
             let done = RcBlock::new(|_allowed: Bool| {});
@@ -186,6 +197,7 @@ pub fn keys_path() -> String {
 }
 
 pub fn open_settings(need: Need) -> Result<(), String> {
+    CHANGING.store(true, Ordering::Release);
     super::open_system_settings(match need {
         Need::Mic => "Privacy_Microphone",
         // Still opens the right page after Apple renamed it.
@@ -219,26 +231,33 @@ pub fn ready_to_ask() {
 /// This works while the window is hidden too.
 pub fn watch(changed: impl Fn() + Send + 'static) {
     let _ = std::thread::Builder::new().name("draftr-permissions".into()).spawn(move || {
-        // Often while something is missing, because someone may be fixing it right now.
+        // Often only while someone may be fixing it, to spare the battery.
         const SOON: Duration = Duration::from_secs(5);
         const LATER: Duration = Duration::from_secs(30);
-        let wait = |access: Access| if access.keys_missing().is_some() { SOON } else { LATER };
+        const FIXING: Duration = Duration::from_secs(300);
         let changes = Changes::listen();
         let mut asked = Vec::new();
         let mut access = now().map_or_else(read, |state| state.access);
         let mut same_since = Instant::now();
-        let mut next_look = same_since + wait(access);
+        let mut busy_since = same_since;
+        let mut last_look = same_since;
         loop {
             std::thread::sleep(Duration::from_secs(1));
-            access.mic = autoreleasepool(|_| mic());
+            // macOS can announce a change before it counts, so this keeps looking for a while.
             let told = changes.any();
-            if told || Instant::now() >= next_look {
-                (access.hear, access.press) = keys();
-                // macOS can announce a change before it counts, so look again soon.
-                next_look = Instant::now() + if told { SOON } else { wait(access) };
+            if told | CHANGING.swap(false, Ordering::AcqRel) {
+                busy_since = Instant::now();
+            }
+            let fixing = busy_since.elapsed() < FIXING && access.keys_missing().is_some();
+            let settling = busy_since.elapsed() < 2 * SOON;
+            access.mic = autoreleasepool(|_| mic());
+            if told || last_look.elapsed() >= if fixing || settling { SOON } else { LATER } {
+                (access.hear, access.press) = keys(Some((access.hear, access.press)));
+                last_look = Instant::now();
             }
             if LATEST.lock().unwrap().replace(access) != Some(access) {
                 same_since = Instant::now();
+                busy_since = same_since;
                 changed();
             }
             if READY.load(Ordering::Acquire) {
@@ -260,7 +279,16 @@ mod tests {
         assert_eq!([64, 65, 66, 67].map(|code| understand(Some(code))), answers);
         // Stopped by a signal, a normal exit, a crash, or a program that doesn't know the question.
         assert_eq!([None, Some(0), Some(1), Some(63), Some(68), Some(101)].map(understand), [None; 6]);
-        assert!(understand(Some(answer_keys())).is_some());
+        assert_eq!(understand(Some(answer_keys())), Some(look_up_keys()));
+    }
+
+    /// This test program doesn't know the question, so every look from here fails.
+    #[test]
+    fn a_failed_look_keeps_the_last_answer() {
+        assert_eq!(ask_new_process(), None);
+        assert_eq!(keys(Some((true, false))), (true, false));
+        assert_eq!(keys(Some((false, false))), (false, false));
+        assert_eq!(keys(None).1, look_up_keys().1);
     }
 
     /// Only reads. Asking from a test would stop it, because it has no reason to give.

@@ -300,6 +300,13 @@ fn why_the_talk_key_is_off_reaches_the_screen() {
         let stage = Stage::at(&mut app, look, SMALL, Page::Dictate);
         assert!(stage.run(&mut app, vec![]).says("Your talk key is paused"), "{look:?}");
     }
+    // Pasting can be off at the same time, and both have to show.
+    app.dictate_ui.permissions = permissions::demo("pasting");
+    for look in LOOKS {
+        let stage = Stage::at(&mut app, look, SMALL, Page::Dictate);
+        let seen = stage.run(&mut app, vec![]);
+        assert!(seen.says("Pasting is off") && seen.says("Your talk key is paused"), "{look:?}");
+    }
     // Windows has its own words for these.
     app.dictate_ui.permissions = None;
     app.dictate_ui.key_trouble.clear();

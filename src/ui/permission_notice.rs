@@ -19,7 +19,7 @@ pub(crate) fn fill(p: &Palette) -> Color32 {
 
 /// The card above everything else on the Talk page. True when it drew something.
 /// "Not now" shrinks it to one line, so a missing permission is never invisible.
-/// `key_trouble` is why the talk key is off although macOS allows it.
+/// `key_trouble` is why the talk key is off although macOS allows it. It can come with "Pasting is off".
 pub(crate) fn card(ui: &mut Ui, p: &Palette, state: &State, key_trouble: &str, actions: &mut Vec<UiAction>) -> bool {
     let notice = permissions::notice(state);
     if notice.is_none() && key_trouble.trim().is_empty() {
@@ -54,6 +54,10 @@ pub(crate) fn card(ui: &mut Ui, p: &Palette, state: &State, key_trouble: &str, a
             ui.add(egui::Label::new(RichText::new(notice.title).font(FontId::new(15.0, FontFamily::Name("semibold".into()))).color(words)).wrap());
             ui.add_space(2.0);
             line(ui, &notice.says);
+            if state.access.hear && !state.mic_off() && !key_trouble.trim().is_empty() {
+                ui.add_space(3.0);
+                line(ui, key_trouble.trim());
+            }
             let has_steps = !notice.steps.is_empty();
             let open_steps = state.steps == Some(notice.need);
             if has_steps && open_steps {
