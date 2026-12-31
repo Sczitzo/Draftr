@@ -56,10 +56,21 @@ def download(url, path, sha256):
         raise SystemExit(f"{url} has SHA-256 {found}, expected {sha256}")
 
 
+def attach(dmg, mount):
+    """hdiutil sometimes says "Resource temporarily unavailable" for a moment."""
+    for wait in (3, 6, 9, None):
+        try:
+            return run("hdiutil", "attach", dmg, "-nobrowse", "-readonly", "-mountpoint", mount, stdout=subprocess.DEVNULL)
+        except subprocess.CalledProcessError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def install(dmg):
     """Do what a person does: open the disk image and drag the app over the old one."""
     with tempfile.TemporaryDirectory(prefix="draftr-dmg-") as mount:
-        run("hdiutil", "attach", dmg, "-nobrowse", "-readonly", "-mountpoint", mount, stdout=subprocess.DEVNULL)
+        attach(dmg, mount)
         try:
             shutil.rmtree(APP, ignore_errors=True)
             run("ditto", Path(mount) / "Draftr.app", APP)
@@ -115,6 +126,17 @@ def open_app(label, seconds, shots):
 
 def cli(*arguments):
     return output(APP / "Contents/Helpers/draftr-cli", *arguments)
+
+
+def check_signer(certificate):
+    """macOS keeps a permission only for an app with exactly this rule."""
+    rule = f'identifier "com.sczitzo.draftr" and certificate leaf = H"{certificate.lower()}"'
+    shown = output("codesign", "-d", "-r-", APP)
+    if f"designated => {rule}" not in shown.splitlines():
+        raise SystemExit(f"The app should have the rule {rule}, but has: {shown}")
+    for program in [APP, *sorted((APP / "Contents/Helpers").iterdir())]:
+        run("codesign", "--verify", "--strict", f'-R=certificate leaf = H"{certificate}"', program)
+    print(f"ok: signed with certificate {certificate}")
 
 
 def check_bundle(version):
@@ -223,6 +245,7 @@ def main():
     parser.add_argument("dmg", type=Path)
     parser.add_argument("--shots", type=Path, required=True, help="Folder for screenshots")
     parser.add_argument("--version", help="Version the app should have. Without it, the one in Cargo.toml")
+    parser.add_argument("--signer", help="SHA-1 of the certificate that must have signed the app")
     options = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") != "true" or sys.platform != "darwin":
         raise SystemExit("This replaces the installed app and its data, so it only runs on GitHub's Macs.")
@@ -244,6 +267,8 @@ def main():
 
         install(options.dmg)
         check_bundle(version)
+        if options.signer:
+            check_signer(options.signer)
         open_app(f"after-{version}", 20, options.shots)
         if NOTE not in cli("notes", "list") or "Draftr" not in cli("dict", "list"):
             raise SystemExit("The old version's note or dictionary word is gone")

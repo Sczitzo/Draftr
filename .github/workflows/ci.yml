@@ -95,6 +95,9 @@ jobs:
           path: dist/Draftr-macos-arm64.dmg
           if-no-files-found: error
 
+      - name: Check that signing keeps two builds the same app to macOS
+        run: python3 tools/macos/try_signing.py dist/Draftr-macos-arm64.dmg
+
       - name: Check that the packaged app opens, upgrades and understands speech
         run: python3 tools/macos/try_packaged_app.py dist/Draftr-macos-arm64.dmg --shots mac-shots
 
