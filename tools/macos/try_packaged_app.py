@@ -217,13 +217,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dmg", type=Path)
     parser.add_argument("--shots", type=Path, required=True, help="Folder for screenshots")
+    parser.add_argument("--version", help="Version the app should have. Without it, the one in Cargo.toml")
     options = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") != "true" or sys.platform != "darwin":
         raise SystemExit("This replaces the installed app and its data, so it only runs on GitHub's Macs.")
     # The unit tests leave an empty data folder behind. The old version must start on a clean Mac.
     shutil.rmtree(DATA, ignore_errors=True)
     options.shots.mkdir(parents=True, exist_ok=True)
-    version = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.MULTILINE)[1]
+    version = options.version or re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.MULTILINE)[1]
 
     with tempfile.TemporaryDirectory(prefix="draftr-check-") as name:
         folder = Path(name)
