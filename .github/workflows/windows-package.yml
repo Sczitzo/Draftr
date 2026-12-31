@@ -35,6 +35,8 @@ jobs:
   package:
     runs-on: windows-latest
     timeout-minutes: 90
+    outputs:
+      sha256: ${{ steps.checksums.outputs.sha256 }}
     env:
       RUNTIME_URL: https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz
       RUNTIME_SHA256: d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f
@@ -93,6 +95,16 @@ jobs:
       - name: Make the release files
         run: python tools/release_files.py pack
 
+      - name: Note the checksums for the draft release
+        id: checksums
+        shell: bash
+        working-directory: dist
+        run: |
+          { echo 'sha256<<END'
+            sha256sum Draftr-v*-windows-x64.zip Draftr-v*-windows-x64-small.zip Draftr.exe draftr-cli.exe release-notes.md
+            echo END
+          } | tee -a "$GITHUB_OUTPUT"
+
       - name: Record what was built
         shell: pwsh
         run: |
@@ -132,11 +144,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      # In a folder of its own, because the job before this compiled outside code.
+      # Versions of this action before v7 let a file name with ".." in the middle out of that folder.
       - name: Get the release files
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: Draftr-release-files
           path: files
+
+      - name: Check that they are the files that were packed
+        working-directory: files
+        env:
+          SHA256: ${{ needs.package.outputs.sha256 }}
+        run: sha256sum --check --strict <<< "$SHA256"
 
       - name: Make a draft release
         env:
