@@ -634,15 +634,28 @@ pub fn parakeet_path(settings: &Settings) -> PathBuf {
 }
 
 /// The Parakeet file to save when someone picks or repairs Parakeet, or `None` to keep a file of
-/// their own. A copy that Draftr downloaded passed its check, so it comes before the others.
+/// their own. With more than one copy it reads them to find a good one, which can take a few seconds.
 pub fn parakeet_to_save(settings: &Settings) -> Option<PathBuf> {
-    find_speech_entry(PARAKEET_ID).filter(|entry| can_repair(settings, entry))?;
-    [Some(speech_models_dir()), storage::packaged_models_dir()]
-        .into_iter()
-        .flatten()
-        .map(|dir| dir.join(storage::PARAKEET_FILE))
-        .chain([parakeet_path(settings)])
-        .find(|file| file.is_file())
+    let entry = find_speech_entry(PARAKEET_ID).filter(|entry| can_repair(settings, entry))?;
+    let found = [Some(speech_models_dir()), storage::packaged_models_dir()];
+    let others = found.into_iter().flatten().map(|dir| dir.join(storage::PARAKEET_FILE));
+    first_good_copy(parakeet_path(settings), others, entry.sha256)
+}
+
+/// `usual`, unless it is damaged and one of the others is not. A single copy is used without a check.
+fn first_good_copy(usual: PathBuf, others: impl Iterator<Item = PathBuf>, sha256: &str) -> Option<PathBuf> {
+    let mut copies: Vec<PathBuf> = Vec::new();
+    for file in std::iter::once(usual).chain(others) {
+        if file.is_file() && !copies.contains(&file) {
+            copies.push(file);
+        }
+    }
+    let good = if copies.len() > 1 {
+        copies.iter().position(|file| is_undamaged(file, sha256, is_installed_transcribe_gguf_file))
+    } else {
+        None
+    };
+    (!copies.is_empty()).then(|| copies.swap_remove(good.unwrap_or(0)))
 }
 
 /// Whether Draftr can put a good copy in place of the file these settings use for this model. A
@@ -673,7 +686,7 @@ fn is_undamaged(file: &Path, sha256: &str, looks_installed: fn(&Path) -> bool) -
 }
 
 /// True when a good copy is among Draftr's own downloads or beside the program. If only the packaged
-/// one is good, a damaged download goes, because Draftr looks at downloads first.
+/// one is good, a damaged download goes, so nothing can use it later.
 fn has_good_copy(
     sha256: &str,
     downloaded: &Path,
@@ -3949,6 +3962,41 @@ mod tests {
         std::fs::write(&packaged, &good).unwrap();
         assert_eq!(check(Some(&packaged)), Ok(true));
         assert!(!downloaded.exists() && packaged.is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn choosing_parakeet_never_trades_a_good_copy_for_a_damaged_one() {
+        let base = std::env::temp_dir().join(format!("draftr-parakeet-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut good = b"GGUF".to_vec();
+        good.resize(1_200_000, 7);
+        let mut damaged = good.clone();
+        damaged[600_000] = 8;
+        let (usual, download) = (base.join("usual.gguf"), base.join("download.gguf"));
+        std::fs::write(&usual, &good).unwrap();
+        let sha = sha256_file_hex(&usual).unwrap();
+        let pick = || first_good_copy(usual.clone(), [download.clone(), usual.clone()].into_iter(), &sha);
+
+        // The only copy is used as it is, and a missing one is never picked.
+        assert_eq!(pick(), Some(usual.clone()));
+        // A damaged download doesn't take the place of a working copy.
+        std::fs::write(&download, &damaged).unwrap();
+        assert_eq!(pick(), Some(usual.clone()));
+        // With two good copies, the usual one stays.
+        std::fs::write(&download, &good).unwrap();
+        assert_eq!(pick(), Some(usual.clone()));
+        // After a repair, the usual one can still be damaged. The new download is used then.
+        std::fs::write(&usual, &damaged).unwrap();
+        assert_eq!(pick(), Some(download.clone()));
+        // With no good copy, nothing changes.
+        std::fs::write(&download, &damaged).unwrap();
+        assert_eq!(pick(), Some(usual.clone()));
+        std::fs::remove_file(&usual).unwrap();
+        assert_eq!(pick(), Some(download.clone()));
+        std::fs::remove_file(&download).unwrap();
+        assert_eq!(pick(), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
