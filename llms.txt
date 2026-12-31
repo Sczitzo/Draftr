@@ -1,6 +1,6 @@
 # Draftr
 
-> Draftr v1.32.0 (Windows) and v1.31.2 (Mac) are releases of a free, MIT-licensed pure-Rust desktop app for 64-bit Windows 10/11 (x64) and Apple Silicon macOS (14.2+) for offline voice dictation (voice-to-text), audio file transcription, bot-free meeting notes, and local MCP/CLI agent memory. Windows bundles offline Cohere Transcribe 2.0 Nano (Apache-2.0, 14 languages, 1.26% WER in our short test) on transcribe.cpp v0.6.0 with automatic Vulkan GPU acceleration and CPU fallback, and 1-click Parakeet 0.6B (words while you speak, Dictionary vocabulary boosting), Parakeet Ultra 0.6B, and Qwen3-ASR 1.7B downloads. Settings recommend a model for the language someone speaks. Offline dictation needs no account, subscription, or cloud service.
+> Draftr v1.32.0 (Windows and Mac) is a free, MIT-licensed pure-Rust desktop app for 64-bit Windows 10/11 (x64) and Apple Silicon macOS (14.2+) for offline voice dictation (voice-to-text), audio file transcription, bot-free meeting notes, and local MCP/CLI agent memory. Windows bundles offline Cohere Transcribe 2.0 Nano (Apache-2.0, 14 languages, 1.26% WER in our short test) on transcribe.cpp v0.6.0 with automatic Vulkan GPU acceleration and CPU fallback, and 1-click Parakeet 0.6B (words while you speak, Dictionary vocabulary boosting), Parakeet Ultra 0.6B, and Qwen3-ASR 1.7B downloads. Settings recommend a model for the language someone speaks. Offline dictation needs no account, subscription, or cloud service.
 
 ## Windows download
 
@@ -16,13 +16,13 @@
 
 ## macOS download (Apple Silicon, macOS 14.2+)
 
-- [Mac v1.31.2 release and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.31.2): Release notes and verification hash (`0e3193e4abb9081953f400f2115ac35c3ea4b5879b17c98860835ed705d8b834`)
-- [Download Draftr-v1.31.2-macos-arm64.dmg](https://github.com/Sczitzo/Draftr/releases/download/v1.31.2/Draftr-v1.31.2-macos-arm64.dmg): 19.0 MB DMG for Apple Silicon Macs (M1/M2/M3/M4) running macOS 14.2 Sonoma or newer
+- [Mac v1.32.0 release and SHA-256 checksums](https://github.com/Sczitzo/Draftr/releases/tag/v1.32.0): Release notes and verification hash (`186dce339264205ffe30c352e0faf3e43bbddb8f4370d6f195394954ebdaacd1`)
+- [Download Draftr-v1.32.0-macos-arm64.dmg](https://github.com/Sczitzo/Draftr/releases/download/v1.32.0/Draftr-v1.32.0-macos-arm64.dmg): 19.0 MB DMG for Apple Silicon Macs (M1/M2/M3/M4) running macOS 14.2 Sonoma or newer
 
 ### macOS package & parity details
 
 - Bundles `Draftr.app` with Metal-accelerated `draftr-whisper-worker`, `draftr-cli`, `draftr mcp`, and Apple `SpeechAnalyzer` helper (`draftr-apple-speech` on macOS 26+), plus single-instance `.instance.lock` protection for 8 GB+ unified-memory Macs.
-- First launch & Gatekeeper: `Draftr.app` uses free ad-hoc signing (not Apple-notarized). Verify SHA-256, drag to Applications, then run `xattr -cr /Applications/Draftr.app` or click Open Anyway in System Settings → Privacy & Security. Grant Microphone and Accessibility (called Device Control and Data Access on macOS 27.0 to 27.2, and System & App Protection Override from 27.3), plus System Audio Recording for Meetings.
+- First launch & Gatekeeper: From v1.32.0, `Draftr.app` is signed with Draftr's own key, not an Apple Developer ID, and isn't Apple-notarized. Coming from v1.31.2 or older, remove Draftr and add it again under Input Monitoring and Accessibility; later updates signed with the same key keep the permissions. Verify SHA-256, drag to Applications, then run `xattr -cr /Applications/Draftr.app` or click Open Anyway in System Settings → Privacy & Security. Grant Microphone and Accessibility (called Device Control and Data Access on macOS 27.0 to 27.2, and System & App Protection Override from 27.3), plus System Audio Recording for Meetings.
 - Parity: Dictation, native `NSPanel` Lantern, Command Mode, bot-free Meetings (CoreAudio Process Tap), 7-format `AVAssetReader` file import, Built-in Metal AI / Ollama / Cloud BYOK, Prompt Lab, Rewrite text, Scratchpad, Tasks, Insights, and local CLI/MCP run natively. Currently Windows-only: Ask Screen screenshot capture, Media Auto-Pause, `draftr://` deep links, WMA decoding, and in-place binary self-updating.
 
 ## Benchmarks and methodology
