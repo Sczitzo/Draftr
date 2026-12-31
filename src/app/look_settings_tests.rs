@@ -683,6 +683,7 @@ fn settings_never_run_into_each_other_or_off_the_window() {
 #[test]
 fn the_tour_finds_every_settings_stop_on_the_new_page() {
     let (path, mut app) = settings("look-settings-tour");
+    app.dictate_ui.permissions = crate::permissions::demo("fine").filter(|_| crate::permissions::ON_MAC);
     let (mut wrong, mut stops) = (Vec::new(), std::collections::BTreeSet::new());
     for look in LOOKS {
         for window in [WIDE, SMALL] {
