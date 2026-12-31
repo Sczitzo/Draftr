@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/mac-lib.sh"
 
 WHISPER_TAG="${DRAFTR_WHISPER_TAG:-v1.9.6}"
 VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
@@ -86,34 +87,16 @@ sed "s/__VERSION__/${VERSION}/g" "$ROOT/tools/macos/Info.plist.template" > "$APP
 chmod +x "$APP_DIR/Contents/MacOS/draftr" "$APP_DIR/Contents/Helpers/draftr-whisper-worker" "$APP_DIR/Contents/Helpers/draftr-cli"
 
 SIGN_ID="${DRAFTR_MAC_SIGN_IDENTITY:-Draftr Local Signer}"
-if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$SIGN_ID\""; then
+CERTIFICATE="$(security find-identity -v -p codesigning 2>/dev/null | grep -F "\"$SIGN_ID\"" | awk 'NR == 1 { print $2 }' || true)"
+if [[ -n "$CERTIFICATE" ]]; then
     echo "==> Signing Draftr.app with personal identity '$SIGN_ID'"
-    DESIGNATED="designated => identifier \"com.sczitzo.draftr\" and certificate leaf[subject.CN] = \"${SIGN_ID}\""
-    codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/draftr-whisper-worker"
-    codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/draftr-cli"
-    if [[ -x "$APP_DIR/Contents/Helpers/draftr-apple-speech" ]]; then
-        codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/draftr-apple-speech"
-    fi
-    codesign --force --sign "$SIGN_ID" -r="$DESIGNATED" "$APP_DIR"
 else
     echo "==> Personal cert '$SIGN_ID' not found; applying ad-hoc signature (-s -)"
-    codesign --force --sign - "$APP_DIR/Contents/Helpers/draftr-whisper-worker"
-    codesign --force --sign - "$APP_DIR/Contents/Helpers/draftr-cli"
-    if [[ -x "$APP_DIR/Contents/Helpers/draftr-apple-speech" ]]; then
-        codesign --force --sign - "$APP_DIR/Contents/Helpers/draftr-apple-speech"
-    fi
-    codesign --force --sign - "$APP_DIR"
 fi
+sign_app "$APP_DIR" "${CERTIFICATE:--}"
 
-DMG_STAGE="$ROOT/target/macos-dmg-stage"
 DMG_OUT="$ROOT/dist/Draftr-macos-arm64.dmg"
-rm -rf "$DMG_STAGE" "$DMG_OUT"
-mkdir -p "$DMG_STAGE"
-cp -R "$APP_DIR" "$DMG_STAGE/Draftr.app"
-ln -s /Applications "$DMG_STAGE/Applications"
-
-hdiutil create -volname "Draftr" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
-rm -rf "$DMG_STAGE"
+make_dmg "$APP_DIR" "$DMG_OUT"
 
 ls -lh "$DMG_OUT"
 shasum -a 256 "$DMG_OUT"
