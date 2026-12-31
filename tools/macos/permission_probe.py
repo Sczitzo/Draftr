@@ -10,24 +10,40 @@ ID = "com.example.probe"
 work = Path("probe").resolve(); work.mkdir()
 (work / "probe.swift").write_text('''import Cocoa
 import ApplicationServices
-func answers() -> String { "ax \\(AXIsProcessTrusted() ? 1 : 0) hear \\(CGPreflightListenEventAccess() ? 1 : 0) press \\(CGPreflightPostEventAccess() ? 1 : 0)" }
-if CommandLine.arguments.contains("--fresh") { print(answers(), terminator: ""); exit(0) }
-freopen(CommandLine.arguments[1], "a", stdout)
-func works(_ options: CGEventTapOptions) -> Int {
-    guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: options,
-        eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue), callback: { _, _, e, _ in Unmanaged.passUnretained(e) }, userInfo: nil) else { return 0 }
-    CGEvent.tapEnable(tap: port, enable: false); CFMachPortInvalidate(port); return 1
+func say(_ which: String) -> String {
+    var out: [String] = []
+    if which.contains("a") { out.append("ax \\(AXIsProcessTrusted() ? 1 : 0)") }
+    if which.contains("h") { out.append("hear \\(CGPreflightListenEventAccess() ? 1 : 0)") }
+    if which.contains("p") { out.append("press \\(CGPreflightPostEventAccess() ? 1 : 0)") }
+    return out.joined(separator: " ")
 }
-func fresh() -> String {
-    let p = Process(), pipe = Pipe(), t = Date()
-    p.executableURL = Bundle.main.executableURL; p.arguments = ["--fresh"]; p.standardOutput = pipe
+let args = CommandLine.arguments
+if args[1] == "--fresh" { print(say(args[2]), terminator: ""); exit(0) }
+freopen(args[1], "a", stdout)
+let mode = args[2]
+var heard = 0, port: CFMachPort? = nil
+var token: Int32 = 0, told = 0
+notify_register_check("com.apple.tcc.access.changed", &token)
+func fresh(_ which: String) -> String {
+    let p = Process(), pipe = Pipe()
+    p.executableURL = Bundle.main.executableURL; p.arguments = ["--fresh", which]; p.standardOutput = pipe
     try! p.run(); let d = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-    return String(decoding: d, as: UTF8.self) + " in \\(Int(Date().timeIntervalSince(t) * 1000)) ms"
+    return String(decoding: d, as: UTF8.self)
 }
-let tap = CommandLine.arguments.contains("tap"), ask = CommandLine.arguments.contains("ask")
-if ask { print("request says", CGRequestListenEventAccess()) }
 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-    print("open app: \\(answers())\\(tap ? " listener \\(works(.listenOnly))" : "") | new process: \\(fresh())"); fflush(stdout)
+    var changed: Int32 = 0; notify_check(token, &changed); told += Int(changed)
+    if mode.hasPrefix("in-") { print("in the app:", say(String(mode.dropFirst(3)))) }
+    if mode.hasPrefix("new-") { print("new process:", fresh(String(mode.dropFirst(4))), "| macOS announced", told, "changes") }
+    if mode == "press" {
+        if port == nil, fresh("ahp") == "ax 1 hear 1 press 1" {
+            port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue),
+                callback: { _, _, e, _ in if e.getIntegerValueField(.keyboardEventKeycode) == 80 { heard += 1 }; return Unmanaged.passUnretained(e) }, userInfo: nil)
+            if let port { CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes); CGEvent.tapEnable(tap: port, enable: true) }
+        }
+        if port != nil { for down in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: 80, keyDown: down)?.post(tap: .cghidEventTap) } }
+        print("app itself says", say("ahp"), "| listener", port != nil, "| own key presses that arrived", heard)
+    }
+    fflush(stdout)
 }
 NSApplication.shared.run()
 ''')
@@ -78,11 +94,11 @@ def stop():
 
 
 good, stale, off = (2, NEW), (2, OLD), (0, NEW)
-entries(); start(); look("nothing allowed, no listener opened"); entries(ax=good); look("allowed while open"); stop()
-entries(ax=good); start("tap"); look("page one allowed"); entries(ax=good, hear=off); look("hearing turned off while open"); entries(ax=good, hear=good); look("and on again")
-entries(hear=good); look("page one removed, hearing stays"); entries(); look("both removed"); stop()
-entries(ax=good, hear=stale); start("tap"); look("page one right, hearing for the old version"); entries(ax=good, hear=good); look("fixed while open"); stop()
-for name, want in dict(nothing={}, page_one=dict(ax=good), off=dict(ax=good, hear=off), old=dict(ax=good, hear=stale)).items():
-    entries(**want); start("ask"); look(f"asking for hearing with: {name}")
-    print("   request:", log.read_text().splitlines()[0])
-    print("   entry now:", subprocess.run(["sudo", "sqlite3", SYSTEM, f"SELECT service, auth_value, auth_reason FROM access WHERE client='{ID}'"], capture_output=True, text=True).stdout.split()); stop()
+for mode in ("new-a", "new-h", "new-p", "in-a", "in-h", "in-p", "new-ahp"):
+    entries(); start(mode); look(f"nothing allowed: {mode}", 2.5); stop()
+entries(hear=good); start("new-ahp"); look("only hearing allowed", 2.5); stop()
+entries(hear=stale, ax=stale); start("new-ahp"); look("both for the old version", 2.5); stop()
+entries(ax=good); start("new-ahp"); look("allowed", 2.5)
+subprocess.run(["sudo", "tccutil", "reset", "Accessibility", ID], check=True, capture_output=True); look("taken away by macOS's own tool", 2.5); stop()
+entries(); start("press"); look("press: nothing allowed", 2.5); entries(told=False, ax=good); look("press: allowed while open", 4); stop()
+entries(ax=good); start("press"); look("press: allowed from the start", 4); stop()
