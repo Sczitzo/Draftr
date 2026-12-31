@@ -252,12 +252,13 @@ pub fn set_speech_model(core: &Core, id: &str) -> bool {
     if !is_valid_speech_model(&settings, core.preview, id) {
         return false;
     }
+    // Finding a good copy can take a few seconds, so it happens before the settings are locked.
+    let parakeet = (id == PARAKEET).then(|| models::parakeet_to_save(&settings)).flatten();
     let saved = update(core, |s| match id {
         PARAKEET => {
-            let file = models::parakeet_to_save(s);
             let done = apply_transcribe_speech_selection(s, PARAKEET, None);
             // Remember where it is, so another copy of Draftr with another model still finds it.
-            if let Some(file) = file {
+            if let Some(file) = &parakeet {
                 s.speech_model = file.to_string_lossy().into_owned();
             }
             done
