@@ -37,6 +37,7 @@ def signed(key, dmg, out, *expected):
     done = sign(key, dmg, out, *expected)
     if done.returncode:
         raise SystemExit(f"Signing failed:\n{done.stdout}\n{done.stderr}")
+    print(done.stderr, end="", file=sys.stderr)  # Says so if it had to try again.
     return done.stdout
 
 

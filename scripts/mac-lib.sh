@@ -1,12 +1,17 @@
 # Shared by build-mac.sh and sign-mac.sh.
 
-# hdiutil sometimes says "Resource temporarily unavailable" for a moment.
+# hdiutil sometimes fails for a moment. attach() in tools/macos/try_packaged_app.py waits and says the same.
 retry() {
-    local attempt
-    for attempt in 1 2 3 4; do
+    local try pause waited=0
+    for try in 1 2 3 4; do
         "$@" && return 0
-        [[ "$attempt" == 4 ]] || sleep $((attempt * 3))
+        [[ "$try" != 4 ]] || break
+        pause=$((try * 3))
+        waited=$((waited + pause))
+        echo "${*:1:2}: try $try of 4 failed, trying again in $pause seconds ($waited in all)" >&2
+        sleep "$pause"
     done
+    echo "${*:1:2}: gave up after 4 tries and $waited seconds of waiting" >&2
     return 1
 }
 
@@ -30,12 +35,18 @@ sign_app() {
 }
 
 # make_dmg APP OUT.dmg
+# Now and then a helper of "hdiutil create" hangs and keeps the new image open. Opening that file then fails
+# with "Resource temporarily unavailable" for as long as the helper lives, so OUT.dmg is a copy it never saw.
 make_dmg() {
-    local stage
-    stage="$(mktemp -d "${TMPDIR:-/tmp}/draftr-dmg.XXXXXX")"
-    chmod 755 "$stage"
-    ditto "$1" "$stage/Draftr.app"
-    ln -s /Applications "$stage/Applications"
-    retry hdiutil create -volname "Draftr" -srcfolder "$stage" -ov -format UDZO "$2" >/dev/null
-    rm -rf "$stage"
+    local work status=0
+    work="$(mktemp -d "${TMPDIR:-/tmp}/draftr-dmg.XXXXXX")"
+    rm -f "$2"
+    mkdir "$work/image" && chmod 755 "$work/image" \
+        && ditto "$1" "$work/image/Draftr.app" \
+        && ln -s /Applications "$work/image/Applications" \
+        && retry hdiutil create -volname "Draftr" -srcfolder "$work/image" -ov -format UDZO "$work/Draftr.dmg" >/dev/null \
+        && cp "$work/Draftr.dmg" "$2" \
+        || { rm -f "$2"; status=1; }
+    rm -rf "$work"
+    return "$status"
 }
