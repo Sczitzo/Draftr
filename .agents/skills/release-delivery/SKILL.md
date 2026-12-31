@@ -31,7 +31,7 @@ Work on a new branch from `main`, not on the checked-out tag. The tag itself kee
   py tools/sync_release_surfaces.py capture-screens --exe dist\release-vX.Y.Z\Draftr\Draftr.exe --readme-dir docs\images\readme
   ```
 - Update `README.md` (download sizes/counts, feature tour, screenshot version label), `SECURITY.md`, and `llms.txt`. Preserve hand-recorded GIFs, crops, historical benchmark labels, and the voluntary-support taco link.
-- Run `py tools/sync_release_surfaces.py verify --main-root . --mac-version 1.24.1 --dist dist\release-vX.Y.Z` and expect `OK`.
+- Run `py tools/sync_release_surfaces.py verify --main-root . --mac-version 1.31.2 --dist dist\release-vX.Y.Z` and expect `OK`.
 
 ## 5. Publish & Verify GitHub Release + About
 - Finish the draft's title and text with `gh release edit vX.Y.Z --title ... --notes-file ...`. Keep the checksum table and the line that names GitHub's run.
@@ -46,7 +46,7 @@ Work on a new branch from `main`, not on the checked-out tag. The tag itself kee
   py tools/sync_release_surfaces.py capture-screens --exe dist\release-vX.Y.Z\Draftr\Draftr.exe --pages-dir target\wt-gh-pages\images
   ```
 - Update `index.html`, `guides/*.html`, copy `llms.txt`, and update `sitemap.xml` `<lastmod>`.
-- Pass `py tools/sync_release_surfaces.py verify --main-root . --pages-root target\wt-gh-pages --mac-version 1.24.1 --dist dist\release-vX.Y.Z`, commit and push `gh-pages`, verify HTTP `200` + `vX.Y.Z` on `https://sczitzo.github.io/Draftr/` and `https://sczitzo.github.io/Draftr/llms.txt` (case-sensitive `/Draftr/`), and remove `target\wt-gh-pages`.
+- Pass `py tools/sync_release_surfaces.py verify --main-root . --pages-root target\wt-gh-pages --mac-version 1.31.2 --dist dist\release-vX.Y.Z`, commit and push `gh-pages`, verify HTTP `200` + `vX.Y.Z` on `https://sczitzo.github.io/Draftr/` and `https://sczitzo.github.io/Draftr/llms.txt` (case-sensitive `/Draftr/`), and remove `target\wt-gh-pages`.
 
 ## 7. Owner-Approved Reddit Post Updates
 - Run `py tools/sync_release_surfaces.py reddit-brief --main-root . --dist dist\release-vX.Y.Z`.
