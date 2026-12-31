@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.31.2] - 2026-12-28
 
+### Mac
+
+- Draftr for Mac is current again. This download was added on December 31, built from the same source as Windows 1.31.2. The last Mac version was 1.24.1. Still Windows only: Ask Screen, the Cohere and Parakeet speech models, pausing media while you dictate, and updating inside the app.
+- To upgrade, download it from the [release page](https://github.com/Sczitzo/Draftr/releases/tag/v1.31.2) and replace the app. macOS may ask for the microphone and Accessibility permissions again.
+
 ### Windows
 
 - Tighten keeps "like" when it is a real word. It could turn "I like it" into "I it". Some extra "like"s with no comma around them now stay in too.
