@@ -49,7 +49,7 @@ jobs:
             || { echo "::error::tools/macos/signer.sha1 has to name the certificate before a release"; exit 1; }
 
       - name: Get the source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.sha }}
           persist-credentials: false
@@ -66,7 +66,7 @@ jobs:
           mv dist/Draftr-macos-arm64.dmg Draftr-unsigned.dmg
 
       - name: Hand it to the signing job
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Draftr-macos-unsigned
           path: Draftr-unsigned.dmg
@@ -89,7 +89,7 @@ jobs:
       sha256: ${{ steps.sign.outputs.sha256 }}
     steps:
       - name: Get the signing script
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -125,7 +125,7 @@ jobs:
             ${expected[@]+"${expected[@]}"}
 
       - name: Save the Mac download
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Draftr-macos-signed
           path: Draftr-*-macos-arm64.dmg
@@ -140,7 +140,7 @@ jobs:
     steps:
       # From this branch, because versions up to v1.31.2 don't have the check.
       - name: Get the check
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -166,7 +166,7 @@ jobs:
 
       - name: Save the screenshots
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Draftr-macos-screenshots
           path: mac-shots
