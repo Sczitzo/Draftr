@@ -97,48 +97,39 @@ app.DATA.mkdir(parents=True, exist_ok=True)
 (app.DATA / "settings.json").write_text(json.dumps(dict(first_launch_pending=False, privacy_notice_pending=False,
     speech_setup_declined=True, mode_chosen=True, last_seen_version="1.31.2")))
 
-# 1. The person allowed the old build. A new build replaces it.
-allow(RULES["the old build"][1])
-start("1-new-build-with-the-old-permission"); stop()
-start("2-the-same-after-a-restart")
-# 2. Off and on again in the list, which keeps the old rule.
-answer(KEYS, 0, RULES["the old build"][1]); time.sleep(1); allow(RULES["the old build"][1]); time.sleep(8); look("3-switched-off-and-on"); stop()
-# 3. Removed and added again, so macOS notes the new build.
-start("4-before-adding-again"); allow(RULES["the new build"][1]); time.sleep(8); look("5-added-again-while-open"); stop()
-start("6-added-again-after-a-restart"); stop()
-
-# 4. Would another way of signing keep the permission? Two different builds, one rule.
-def signed(name, *how):
-    kept = shots / f"{name}.app"
-    for build in ("a", "b"):
-        copy = shots / f"{name}-{build}.app"
-        subprocess.run(["ditto", str(app.APP), str(copy)], check=True)
-        (copy / "Contents/Resources").mkdir(exist_ok=True)
-        (copy / "Contents/Resources/build.txt").write_text(build)
-        done = sh("codesign", "--force", "--sign", *how, copy)
-        print(name, build, "signed" if done.returncode == 0 else done.stderr.strip()[:200])
-    a, b = (requirement(shots / f"{name}-{x}.app") for x in "ab")
-    print(name, "rule:", a[0][:160], "| same for both:", a == b)
-    RULES[name] = a
-    for build in ("a", "b"):
-        shutil.rmtree(app.APP); subprocess.run(["ditto", str(shots / f"{name}-{build}.app"), str(app.APP)], check=True)
-        if build == "a":
-            allow(a[1])
-        start(f"7-{name}-{build}"); stop()
+LISTEN, POST = "kTCCServiceListenEvent", "kTCCServicePostEvent"
+OLD, NEW = RULES["the old build"][1], RULES["the new build"][1]
 
 
-signed("by-name", "-", "-r=designated => identifier \"com.sczitzo.draftr\"")
-keys = Path(tempfile.mkdtemp())
-(keys / "c.cnf").write_text("[req]\ndistinguished_name=d\nx509_extensions=v\nprompt=no\n[d]\nCN=Draftr Test Signer\n[v]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\nbasicConstraints=critical,CA:false\n")
-app.run("/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-config", keys / "c.cnf", "-keyout", keys / "k.pem", "-out", keys / "c.pem", stderr=subprocess.DEVNULL)
-app.run("/usr/bin/openssl", "pkcs12", "-export", "-inkey", keys / "k.pem", "-in", keys / "c.pem", "-out", keys / "c.p12", "-passout", "pass:test")
-chain = keys / "test.keychain-db"
-app.run("security", "create-keychain", "-p", "test", chain); app.run("security", "unlock-keychain", "-p", "test", chain)
-app.run("security", "import", keys / "c.p12", "-k", chain, "-P", "test", "-T", "/usr/bin/codesign", stdout=subprocess.DEVNULL)
-app.run("security", "set-key-partition-list", "-S", "apple-tool:,apple:", "-s", "-k", "test", chain, stdout=subprocess.DEVNULL)
-app.run("security", "list-keychains", "-d", "user", "-s", chain, "login.keychain-db")
-print_ = sh("openssl", "x509", "-in", keys / "c.pem", "-noout", "-fingerprint", "-sha1").stdout.split("=")[1].strip().replace(":", "").lower()
-signed("own-certificate", "Draftr Test Signer", f'-r=designated => identifier "com.sczitzo.draftr" and certificate leaf = H"{print_}"')
+def rows():
+    print("   all entries:", sh("sudo", "sqlite3", SYSTEM, f"SELECT service, auth_value, auth_reason, length(csreq) FROM access WHERE client='{APP_ID}'").stdout.split())
+
+
+def case(name, *others):
+    for service in (LISTEN, POST):
+        subprocess.run(["sudo", "sqlite3", str(SYSTEM), f"DELETE FROM access WHERE service='{service}' AND client='{APP_ID}'"], check=True)
+    for service, value, rule in others:
+        answer(service, value, rule)
+    allow(STATE.get(name, NEW))
+    since = time.strftime("%Y-%m-%d %H:%M:%S")
+    subprocess.run(["open", str(app.APP)]); time.sleep(8); look(name); rows()
+    lines = sh("log", "show", "--start", since, "--info", "--debug", "--style", "compact", "--predicate", 'process == "tccd"').stdout.splitlines()
+    ids = {m for l in lines if APP_ID in l for m in re.findall(r"msgID=([0-9.]+)", l)}
+    mine = [l for l in lines if APP_ID in l or any(f"msgID={m}" in l for m in ids)]
+    mine = [l.split("[com.apple.TCC:", 1)[-1] for l in mine if re.search("Accessibility|ListenEvent|PostEvent|RESULT|requirement", l)]
+    print(f"   {len(lines)} lines, {len(mine)} about Draftr")
+    for line in list(dict.fromkeys(mine))[:16]:
+        print("   log:", line[:300])
+    stop()
+
+
+import re
+STATE = {"b-permission-of-the-old-build": OLD}
+case("a-right-permission")
+case("b-permission-of-the-old-build")
+case("c-input-monitoring-off", (LISTEN, 0, NEW))
+case("d-input-monitoring-of-the-old-build", (LISTEN, 2, OLD))
+case("e-posting-off", (POST, 0, NEW))
 
 for picture in sorted(shots.glob("*.png")):
     small = picture.with_suffix(".jpg")
