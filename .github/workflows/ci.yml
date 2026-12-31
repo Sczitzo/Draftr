@@ -98,9 +98,6 @@ jobs:
       - name: Check that the packaged app opens, upgrades and understands speech
         run: python3 tools/macos/try_packaged_app.py dist/Draftr-macos-arm64.dmg --shots mac-shots
 
-      - name: TEMPORARY, what Draftr shows for each permission answer
-        run: python3 tools/macos/try_permissions.py mac-shots
-
       - name: Save the screenshots
         if: always()
         uses: actions/upload-artifact@v4
