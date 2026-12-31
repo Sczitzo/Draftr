@@ -19065,34 +19065,10 @@ mod tests {
         let temp_wav = std::env::temp_dir().join(format!("draftr_toctou_{}.wav", std::process::id()));
         std::fs::write(&temp_wav, b"RIFF\x24\0\0\0WAVEfmt ").unwrap();
 
-        let (live_core, _lrx) = Core::new(Settings::default(), false);
-        *live_core.shared.lock().unwrap() = Shared {
-            engine: EngineState::Ready("Parakeet".into()),
-            ..Shared {
-                phase: Phase::Idle,
-                started: None,
-                engine: EngineState::Ready("Parakeet".into()),
-                status: String::new(),
-                last_target: None,
-                live_text: String::new(),
-                live_note: String::new(),
-                live_clean_stream: String::new(),
-                outcome: None,
-                rec_gen: 0,
-                recording_mode: RecordingMode::Dictation,
-                hands_free: false,
-                recording_error: String::new(),
-                shortcut_error: String::new(),
-                paste_waiting: false,
-                paste_note: None,
-                active_draft: None,
-                captured_draft: None,
-                captured_in_app: false,
-                captured_in_app_kind: InAppDictationKind::None,
-                captured_cleanup: false,
-                smart_recording: false,
-            }
-        };
+        // Not `Core::new(_, false)`: its controller thread loads the speech engine in the background
+        // and can overwrite the engine state this test relies on.
+        let live_core = recording_test_core();
+        *live_core.meeting.lock().unwrap() = MeetingState::default();
         live_core.controller_working.store(true, Ordering::SeqCst);
         let err_cw = live_core.start_file_import(temp_wav.clone()).unwrap_err();
         assert!(err_cw.contains("dictation"), "got {err_cw}");
