@@ -149,6 +149,10 @@ fn new_lantern_preview_profile() -> std::io::Result<PathBuf> {
 
 fn main() -> eframe::Result<()> {
     let first_arg = std::env::args().nth(1);
+    #[cfg(target_os = "macos")]
+    if first_arg.as_deref() == Some(macos::permissions::LOOK_UP_KEYS) {
+        std::process::exit(macos::permissions::answer_keys());
+    }
     if first_arg.as_deref() == Some("--speech-worker") {
         diagnostics::install_worker_crash_report(&storage::data_dir());
         std::process::exit(speech::run_worker_main());

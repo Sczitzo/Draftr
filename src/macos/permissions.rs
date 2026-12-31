@@ -8,11 +8,24 @@ use objc2::{class, msg_send};
 use objc2_foundation::{NSProcessInfo, NSString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {
     static AVMediaTypeAudio: &'static NSString;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+}
+
+// Part of libSystem, which every program has.
+extern "C" {
+    fn notify_register_check(name: *const std::ffi::c_char, token: *mut i32) -> u32;
+    fn notify_check(token: i32, changed: *mut i32) -> u32;
 }
 
 /// Nothing is asked before the person has seen what Draftr does with their voice.
@@ -31,8 +44,77 @@ fn mic() -> Mic {
     }
 }
 
+/// `Draftr --look-up-keys` answers with its exit code and does nothing else.
+///
+/// macOS keeps telling an open app what was true when it started. A new process hears the current
+/// answer. Looking up these two never shows a question, unlike `AXIsProcessTrusted`, and they tell
+/// apart what macOS 27.3 split up: that one also says yes to an app that may only control some apps.
+pub const LOOK_UP_KEYS: &str = "--look-up-keys";
+const ANSWER: i32 = 64;
+
+pub fn answer_keys() -> i32 {
+    let (hear, press) = unsafe { (CGPreflightListenEventAccess(), CGPreflightPostEventAccess()) };
+    ANSWER + i32::from(hear) + 2 * i32::from(press)
+}
+
+/// Hear and press, or nothing when the code isn't an answer.
+fn understand(code: Option<i32>) -> Option<(bool, bool)> {
+    let answer = code? - ANSWER;
+    (0..4).contains(&answer).then_some((answer & 1 != 0, answer & 2 != 0))
+}
+
+fn ask_new_process() -> Option<(bool, bool)> {
+    use std::process::{Command, Stdio};
+    let mut look = Command::new(std::env::current_exe().ok()?)
+        .arg(LOOK_UP_KEYS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match look.try_wait() {
+            Ok(Some(status)) => return understand(status.code()),
+            Ok(None) if start.elapsed() < Duration::from_secs(3) => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = look.kill();
+                let _ = look.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Whether Draftr can hear the talk key, and press keys to paste.
+fn keys() -> (bool, bool) {
+    let (hear, press) = ask_new_process().unwrap_or_else(|| {
+        let trusted = super::accessibility_trusted(false);
+        (false, trusted)
+    });
+    // A working listener beats any answer, so a wrong "no" can't keep the talk key off.
+    (hear || (press && super::input::can_listen()), press)
+}
+
 fn read() -> Access {
-    autoreleasepool(|_| Access { mic: mic(), keys: super::accessibility_trusted(false) })
+    let (hear, press) = keys();
+    Access { mic: autoreleasepool(|_| mic()), hear, press }
+}
+
+/// macOS announces when someone changes a permission.
+struct Changes(Option<i32>);
+
+impl Changes {
+    fn listen() -> Self {
+        let mut token = 0;
+        let ok = unsafe { notify_register_check(c"com.apple.tcc.access.changed".as_ptr(), &mut token) } == 0;
+        Self(ok.then_some(token))
+    }
+
+    fn any(&self) -> bool {
+        let mut changed = 0;
+        self.0.is_some_and(|token| unsafe { notify_check(token, &mut changed) } == 0 && changed != 0)
+    }
 }
 
 fn macos() -> (u32, u32) {
@@ -49,14 +131,14 @@ pub fn now() -> Option<State> {
     Some(State::new(access, macos()))
 }
 
-/// From the last look, so it never waits for macOS.
-pub(super) fn keys_allowed() -> bool {
-    LATEST.lock().unwrap().is_none_or(|access| access.keys)
+/// Whether macOS lets Draftr notice the talk key. From the last look, so it never waits for macOS.
+pub(super) fn hears() -> bool {
+    LATEST.lock().unwrap().is_some_and(|access| access.hear)
 }
 
-/// Whether the talk key and pasting work now.
-pub(super) fn keys_work() -> bool {
-    super::accessibility_trusted(false) && keys_allowed()
+/// Whether macOS lets Draftr paste into every app. From the last look too.
+pub(super) fn presses() -> bool {
+    LATEST.lock().unwrap().is_some_and(|access| access.press)
 }
 
 /// macOS stops a program that asks without giving a reason. Only the packaged app has one.
@@ -91,6 +173,9 @@ pub fn ask(need: Need) {
         Need::Keys => {
             super::accessibility_trusted(true);
         }
+        Need::Hearing => {
+            unsafe { CGRequestListenEventAccess() };
+        }
         Need::Mic | Need::MeetingSound => {}
     }
 }
@@ -105,6 +190,7 @@ pub fn open_settings(need: Need) -> Result<(), String> {
         Need::Mic => "Privacy_Microphone",
         // Still opens the right page after Apple renamed it.
         Need::Keys => "Privacy_Accessibility",
+        Need::Hearing => "Privacy_ListenEvent",
         Need::MeetingSound => "Privacy_ScreenCapture",
     })
 }
@@ -133,23 +219,33 @@ pub fn ready_to_ask() {
 /// This works while the window is hidden too.
 pub fn watch(changed: impl Fn() + Send + 'static) {
     let _ = std::thread::Builder::new().name("draftr-permissions".into()).spawn(move || {
+        // Often while something is missing, because someone may be fixing it right now.
+        const SOON: Duration = Duration::from_secs(5);
+        const LATER: Duration = Duration::from_secs(30);
+        let wait = |access: Access| if access.keys_missing().is_some() { SOON } else { LATER };
+        let changes = Changes::listen();
         let mut asked = Vec::new();
-        let mut can_listen = true;
-        for second in 0_u64.. {
-            let mut access = read();
-            if access.keys && second % 5 == 0 {
-                can_listen = super::input::can_listen();
+        let mut access = now().map_or_else(read, |state| state.access);
+        let mut same_since = Instant::now();
+        let mut next_look = same_since + wait(access);
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            access.mic = autoreleasepool(|_| mic());
+            let told = changes.any();
+            if told || Instant::now() >= next_look {
+                (access.hear, access.press) = keys();
+                // macOS can announce a change before it counts, so look again soon.
+                next_look = Instant::now() + if told { SOON } else { wait(access) };
             }
-            access.keys &= can_listen;
             if LATEST.lock().unwrap().replace(access) != Some(access) {
+                same_since = Instant::now();
                 changed();
             }
             if READY.load(Ordering::Acquire) {
-                if let Some(need) = next_question(access, &mut asked) {
+                if let Some(need) = next_question(access, &mut asked, same_since.elapsed() > 2 * SOON) {
                     ask(need);
                 }
             }
-            std::thread::sleep(Duration::from_secs(1));
         }
     });
 }
@@ -157,6 +253,15 @@ pub fn watch(changed: impl Fn() + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_real_answer_counts() {
+        let answers = [Some((false, false)), Some((true, false)), Some((false, true)), Some((true, true))];
+        assert_eq!([64, 65, 66, 67].map(|code| understand(Some(code))), answers);
+        // Stopped by a signal, a normal exit, a crash, or a program that doesn't know the question.
+        assert_eq!([None, Some(0), Some(1), Some(63), Some(68), Some(101)].map(understand), [None; 6]);
+        assert!(understand(Some(answer_keys())).is_some());
+    }
 
     /// Only reads. Asking from a test would stop it, because it has no reason to give.
     #[test]

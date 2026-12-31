@@ -115,14 +115,24 @@ pub(crate) fn rows(state: &State, dictation_only: bool) -> Vec<Row> {
             ask: (mic == Mic::NotAsked).then_some("Allow"),
             open: matches!(mic, Mic::Allowed | Mic::Denied),
         },
-        Row {
-            need: Need::Keys,
-            name: "Talk key and pasting",
-            now: format!("{}. macOS calls this {}", if state.access.keys { "Allowed" } else { "Off" }, permissions::page(Need::Keys, state.macos)),
-            ask: (!state.access.keys).then_some("Ask again"),
-            open: true,
-        },
     ];
+    let mut key_row = |need, name, on| {
+        rows.push(Row {
+            need,
+            name,
+            now: format!("{}. macOS calls this {}", if on { "Allowed" } else { "Off" }, permissions::page(need, state.macos)),
+            ask: (!on).then_some("Ask again"),
+            open: true,
+        });
+    };
+    let access = state.access;
+    if access.hear == access.press {
+        key_row(Need::Keys, "Talk key and pasting", access.press);
+    } else {
+        // Two pages in System Settings decide this, and only one of them is right.
+        key_row(Need::Keys, "Pasting", access.press);
+        key_row(Need::Hearing, "Talk key", access.hear);
+    }
     if !dictation_only {
         let words = permissions::about(Need::MeetingSound, state);
         rows.push(Row { need: Need::MeetingSound, name: words.title, now: words.says, ask: None, open: true });
@@ -135,7 +145,7 @@ pub(crate) fn next_steps(state: &State) -> Option<permissions::Notice> {
     let need = state.steps?;
     let missing = match need {
         Need::Mic => state.mic_off(),
-        Need::Keys => !state.access.keys,
+        Need::Keys | Need::Hearing => state.access.keys_missing() == Some(need),
         Need::MeetingSound => false,
     };
     missing.then(|| permissions::about(need, state))

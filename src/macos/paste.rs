@@ -203,7 +203,7 @@ pub fn history_app(target: Target) -> Option<(String, Option<String>)> {
 }
 
 pub fn browser_tone_title(target: Target) -> Option<String> {
-    if !super::permissions::keys_work() {
+    if !super::permissions::presses() {
         return None;
     }
     let name = app_name(target)?;
@@ -483,7 +483,8 @@ fn read_pasteboard_utf8() -> Option<String> {
 }
 
 fn post_cmd_key(keycode: u16) -> Result<(), String> {
-    if !super::permissions::keys_work() {
+    // Someone who chose single apps in macOS 27.3 hears "no" from the first, and can paste there.
+    if !super::permissions::presses() && !super::accessibility_trusted(false) {
         return Err(format!(
             "macOS needs your OK before Draftr can paste into other apps. Allow it in {}.",
             super::permissions::keys_path()

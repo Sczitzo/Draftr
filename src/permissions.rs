@@ -10,8 +10,11 @@ pub const ON_MAC: bool = cfg!(target_os = "macos");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
     Mic,
-    /// Noticing the talk key and pasting. macOS has one permission for both.
+    /// Pasting, and on most Macs noticing the talk key too.
     Keys,
+    /// Noticing the talk key, when macOS keeps an answer of its own for that. An update can leave an
+    /// old one behind that looks on and still blocks Draftr.
+    Hearing,
     /// The other side of a call. macOS has no way to look this one up.
     MeetingSound,
 }
@@ -30,8 +33,25 @@ pub enum Mic {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Access {
     pub mic: Mic,
-    /// macOS only says yes or no here, so "never asked" and "said no" look the same.
-    pub keys: bool,
+    /// Draftr notices the talk key. macOS only says yes or no here and for `press`, so "never asked"
+    /// and "said no" look the same.
+    pub hear: bool,
+    /// Draftr can press keys in every app, which is how it pastes.
+    pub press: bool,
+}
+
+impl Access {
+    /// Which permission for keys to fix next. Hearing comes second: the other one usually brings it
+    /// along, and asking too early leaves a "no" behind that blocks the talk key later.
+    pub fn keys_missing(&self) -> Option<Need> {
+        if !self.press {
+            Some(Need::Keys)
+        } else if !self.hear {
+            Some(Need::Hearing)
+        } else {
+            None
+        }
+    }
 }
 
 /// What the screens know. There is none of this on Windows.
@@ -68,26 +88,31 @@ impl State {
 
 /// A made-up answer for screenshots and tests.
 pub fn demo(name: &str) -> Option<State> {
-    let (mic, keys) = match name {
-        "ask" => (Mic::NotAsked, false),
-        "mic" => (Mic::Denied, false),
-        "blocked" => (Mic::Restricted, false),
-        "keys" => (Mic::Allowed, false),
-        "fine" => (Mic::Allowed, true),
+    let (mic, hear, press) = match name {
+        "ask" => (Mic::NotAsked, false, false),
+        "mic" => (Mic::Denied, false, false),
+        "blocked" => (Mic::Restricted, false, false),
+        "keys" => (Mic::Allowed, false, false),
+        "hearing" => (Mic::Allowed, false, true),
+        "pasting" => (Mic::Allowed, true, false),
+        "fine" => (Mic::Allowed, true, true),
         _ => return None,
     };
-    Some(State::new(Access { mic, keys }, (27, 4)))
+    Some(State::new(Access { mic, hear, press }, (27, 4)))
 }
 
 /// The question to put to macOS by itself, one at a time so two windows never cover each other.
 /// `asked` holds what this run is done asking. Someone who turns the keys off while Draftr is open
 /// did that on purpose, so once they were on, only a button asks for them again.
-pub fn next_question(access: Access, asked: &mut Vec<Need>) -> Option<Need> {
-    if access.keys && !asked.contains(&Need::Keys) {
-        asked.push(Need::Keys);
+/// `settled` is false right after a change: macOS can allow hearing a moment after pasting.
+pub fn next_question(access: Access, asked: &mut Vec<Need>, settled: bool) -> Option<Need> {
+    for (need, on) in [(Need::Keys, access.press), (Need::Hearing, access.hear)] {
+        if on && !asked.contains(&need) {
+            asked.push(need);
+        }
     }
-    let need = if access.mic == Mic::NotAsked { Need::Mic } else { Need::Keys };
-    if asked.contains(&need) {
+    let need = if access.mic == Mic::NotAsked { Need::Mic } else { access.keys_missing()? };
+    if asked.contains(&need) || (need == Need::Hearing && !settled) {
         return None;
     }
     asked.push(need);
@@ -104,6 +129,7 @@ pub fn page(need: Need, macos: (u32, u32)) -> &'static str {
     match need {
         Need::Mic => "Microphone",
         Need::MeetingSound => "Screen & System Audio Recording",
+        Need::Hearing => "Input Monitoring",
         Need::Keys if macos >= (27, 3) => "System & App Protection Override",
         Need::Keys if macos >= (27, 0) => "Device Control and Data Access",
         Need::Keys => "Accessibility",
@@ -119,7 +145,7 @@ pub const THEN_KEYS: &str = "After this, your talk key needs an OK too.";
 
 /// For when both are missing and the microphone goes first.
 pub fn also_keys(state: &State) -> Option<&'static str> {
-    if state.access.keys || !state.mic_off() {
+    if state.access.keys_missing().is_none() || !state.mic_off() {
         None
     } else if state.access.mic == Mic::Restricted {
         Some("Your talk key and pasting are off too. Draftr's Settings has a way to allow those.")
@@ -163,13 +189,7 @@ pub struct Notice {
 
 /// The first thing to fix. The microphone comes first, because nothing works without it.
 pub fn notice(state: &State) -> Option<Notice> {
-    let need = if state.mic_off() {
-        Need::Mic
-    } else if !state.access.keys {
-        Need::Keys
-    } else {
-        return None;
-    };
+    let need = if state.mic_off() { Need::Mic } else { state.access.keys_missing()? };
     Some(about(need, state))
 }
 
@@ -177,6 +197,7 @@ pub fn notice(state: &State) -> Option<Notice> {
 pub fn about(need: Need, state: &State) -> Notice {
     let page = page(need, state.macos);
     let asked = state.asked == Some(need);
+    let asked_again = "Draftr asked macOS again. If no question appeared, macOS won't show one, and these steps turn it on:";
     let (title, says, ask, open, steps) = match (need, state.access.mic) {
         (Need::Mic, Mic::NotAsked | Mic::Allowed) => (
             "Draftr needs your microphone",
@@ -208,10 +229,28 @@ pub fn about(need: Need, state: &State) -> Notice {
             None,
             Vec::new(),
         ),
-        (Need::Keys, _) => (
-            "Your talk key and pasting are off",
+        (Need::Hearing, _) => (
+            "Your talk key is off",
             if asked {
-                "Draftr asked macOS again. If no question appeared, macOS won't show one, and these steps turn it on:".to_owned()
+                asked_again.to_owned()
+            } else {
+                format!("macOS has a second page for this, called {page}. After an update, Draftr's switch there can look on and still not work. Draftr uses it to notice your talk key.")
+            },
+            Some("Ask again"),
+            Some("Open System Settings"),
+            vec![
+                format!("In Privacy & Security, open {page}."),
+                "If Draftr is listed, remove it with \u{2212}, even if its switch is on.".to_owned(),
+                "Choose +, pick Draftr from Applications, and make sure its switch is on.".to_owned(),
+                "If macOS offers to quit and reopen Draftr, let it. If this message stays, do that yourself.".to_owned(),
+            ],
+        ),
+        (Need::Keys, _) => (
+            if state.access.hear { "Pasting is off" } else { "Your talk key and pasting are off" },
+            if asked {
+                asked_again.to_owned()
+            } else if state.access.hear {
+                format!("Your talk key works, but macOS doesn't let Draftr paste into every app yet. That needs your OK under {page}. It can warn that Draftr could control other apps.")
             } else {
                 format!("macOS needs your OK first, under {page}. It can warn that Draftr could read your keys and control other apps. Draftr uses it to notice your talk key, to paste, and to match your tone to the web page you're on.")
             },
@@ -235,7 +274,7 @@ fn key_steps(macos: (u32, u32)) -> Vec<String> {
     let mut steps = vec![format!("In Privacy & Security, open {page}.")];
     if macos >= (27, 3) {
         steps.push("Choose +, pick Draftr from Applications, then Add. If an old Draftr is listed, remove it first.".to_owned());
-        steps.push("Choose Override System Protections. With Choose Apps, your talk key can stay off.".to_owned());
+        steps.push("Choose Override System Protections. With Choose Apps, your talk key or pasting can stay off.".to_owned());
         steps.push(format!("Read the warnings. If you agree, choose Allow {page} and confirm."));
     } else {
         steps.push("Turn on Draftr. If it isn't listed, choose + and pick it from Applications.".to_owned());
@@ -263,7 +302,8 @@ pub fn summary(access: Access) -> String {
         Mic::Denied => "denied",
         Mic::Restricted => "restricted",
     };
-    format!("microphone {mic}, keys and pasting {}", if access.keys { "allowed" } else { "missing" })
+    let or = |on: bool| if on { "allowed" } else { "missing" };
+    format!("microphone {mic}, talk key {}, pasting {}", or(access.hear), or(access.press))
 }
 
 #[cfg(target_os = "macos")]
@@ -283,7 +323,7 @@ mod elsewhere {
     pub fn now() -> Option<State> {
         #[cfg(test)]
         if let Some(mic) = PRETEND_MIC.get() {
-            return Some(State::new(super::Access { mic, keys: true }, (27, 4)));
+            return Some(State::new(super::Access { mic, hear: true, press: true }, (27, 4)));
         }
         None
     }
@@ -309,11 +349,11 @@ pub use elsewhere::PRETEND_MIC;
 mod tests {
     use super::*;
 
-    const ALL_GOOD: Access = Access { mic: Mic::Allowed, keys: true };
+    const ALL_GOOD: Access = Access { mic: Mic::Allowed, hear: true, press: true };
     const VERSIONS: [(u32, u32); 6] = [(14, 2), (15, 8), (26, 1), (27, 0), (27, 2), (27, 4)];
 
     fn state(mic: Mic, keys: bool, macos: (u32, u32)) -> State {
-        State::new(Access { mic, keys }, macos)
+        State::new(Access { mic, hear: keys, press: keys }, macos)
     }
 
     #[test]
@@ -335,24 +375,61 @@ mod tests {
     fn it_asks_one_question_at_a_time_and_each_only_once() {
         for mic in [Mic::Allowed, Mic::Denied, Mic::Restricted] {
             let mut asked = Vec::new();
-            let new = Access { mic: Mic::NotAsked, keys: false };
-            assert_eq!(next_question(new, &mut asked), Some(Need::Mic));
+            let new = Access { mic: Mic::NotAsked, hear: false, press: false };
+            assert_eq!(next_question(new, &mut asked, true), Some(Need::Mic));
             // While the microphone question is open, the other one waits.
-            assert_eq!(next_question(new, &mut asked), None);
-            let answered = Access { mic, keys: false };
-            assert_eq!(next_question(answered, &mut asked), Some(Need::Keys), "{mic:?}");
-            assert_eq!(next_question(answered, &mut asked), None, "{mic:?}");
+            assert_eq!(next_question(new, &mut asked, true), None);
+            let answered = Access { mic, ..new };
+            assert_eq!(next_question(answered, &mut asked, true), Some(Need::Keys), "{mic:?}");
+            assert_eq!(next_question(answered, &mut asked, true), None, "{mic:?}");
+            // macOS can allow hearing a second after pasting, so that question waits for it.
+            let pastes = Access { press: true, ..answered };
+            assert_eq!(next_question(pastes, &mut asked, false), None, "{mic:?}");
+            assert_eq!(next_question(pastes, &mut asked, true), Some(Need::Hearing), "{mic:?}");
+            assert_eq!(next_question(pastes, &mut asked, true), None, "{mic:?}");
         }
-        assert_eq!(next_question(ALL_GOOD, &mut Vec::new()), None);
+        assert_eq!(next_question(ALL_GOOD, &mut Vec::new(), true), None);
         // A denied microphone is never asked for: macOS would ignore it.
-        assert_eq!(next_question(Access { mic: Mic::Denied, keys: true }, &mut Vec::new()), None);
+        assert_eq!(next_question(Access { mic: Mic::Denied, ..ALL_GOOD }, &mut Vec::new(), true), None);
     }
 
     #[test]
     fn turning_the_keys_off_on_purpose_brings_no_question() {
         let mut asked = Vec::new();
-        assert_eq!(next_question(ALL_GOOD, &mut asked), None);
-        assert_eq!(next_question(Access { mic: Mic::Allowed, keys: false }, &mut asked), None);
+        assert_eq!(next_question(ALL_GOOD, &mut asked, true), None);
+        assert_eq!(next_question(Access { press: false, ..ALL_GOOD }, &mut asked, true), None);
+        assert_eq!(next_question(Access { hear: false, ..ALL_GOOD }, &mut asked, true), None);
+    }
+
+    /// Asked while pasting is still off, macOS writes down a "no" that later blocks the talk key.
+    #[test]
+    fn hearing_is_never_asked_for_before_pasting_is_allowed() {
+        for mic in [Mic::Allowed, Mic::NotAsked, Mic::Denied, Mic::Restricted] {
+            for hear in [false, true] {
+                let access = Access { mic, hear, press: false };
+                assert_ne!(access.keys_missing(), Some(Need::Hearing));
+                let mut asked = Vec::new();
+                for _ in 0..4 {
+                    assert_ne!(next_question(access, &mut asked, true), Some(Need::Hearing), "{access:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_half_of_the_keys_leads_to_its_own_page() {
+        for macos in VERSIONS {
+            let hearing = notice(&State::new(Access { hear: false, ..ALL_GOOD }, macos)).unwrap();
+            assert_eq!((hearing.need, hearing.title), (Need::Hearing, "Your talk key is off"));
+            assert!(hearing.says.contains("Input Monitoring") && hearing.steps[0].contains("Input Monitoring"));
+            assert!(!hearing.says.contains(page(Need::Keys, macos)), "that page is fine already");
+            assert!(hearing.steps[1].contains("even if its switch is on"), "off and on isn't enough");
+            assert!(hearing.ask.is_some() && hearing.open.is_some());
+
+            let pasting = notice(&State::new(Access { press: false, ..ALL_GOOD }, macos)).unwrap();
+            assert_eq!((pasting.need, pasting.title), (Need::Keys, "Pasting is off"));
+            assert!(pasting.says.contains(page(Need::Keys, macos)));
+        }
     }
 
     #[test]
@@ -410,7 +487,7 @@ mod tests {
         (s.steps, s.asked, s.hidden) = (Some(Need::Mic), Some(Need::Mic), true);
         assert!(!s.update(s.access), "nothing new keeps what the person chose");
         assert!(s.hidden && s.steps.is_some());
-        assert!(s.update(Access { mic: Mic::Allowed, keys: false }));
+        assert!(s.update(Access { mic: Mic::Allowed, hear: false, press: false }));
         assert_eq!((s.steps, s.asked, s.hidden), (None, None, false));
         assert_eq!(s.macos, (27, 4));
     }
@@ -427,7 +504,7 @@ mod tests {
 
     #[test]
     fn the_problem_report_line_only_has_states() {
-        assert_eq!(summary(ALL_GOOD), "microphone allowed, keys and pasting allowed");
-        assert_eq!(summary(Access { mic: Mic::Denied, keys: false }), "microphone denied, keys and pasting missing");
+        assert_eq!(summary(ALL_GOOD), "microphone allowed, talk key allowed, pasting allowed");
+        assert_eq!(summary(Access { mic: Mic::Denied, hear: false, press: true }), "microphone denied, talk key missing, pasting allowed");
     }
 }

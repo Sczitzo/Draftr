@@ -544,9 +544,8 @@ extern "C" fn event_tap_callback(
     event
 }
 
-/// Whether macOS lets Draftr hear keys right now. After the permission is taken away, macOS keeps
-/// telling an open app that it has it, and only opening a new listener shows the truth.
-/// Ask only while `accessibility_trusted` says yes: without the permission this makes macOS ask.
+/// Whether a listener opens right now. Only for when macOS lets Draftr paste: otherwise trying
+/// this makes macOS show its question.
 pub(super) fn can_listen() -> bool {
     extern "C" fn ignore(_: *mut c_void, _: u32, event: *mut c_void, _: *mut c_void) -> *mut c_void {
         event
@@ -576,7 +575,7 @@ fn spawn_event_tap_loop(core: Arc<Core>, tx: mpsc::SyncSender<TapSignal>) {
         .spawn(move || {
             loop {
                 // `permissions::watch` asks for it, and the screens say what is missing.
-                if !super::permissions::keys_work() {
+                if !super::permissions::hears() {
                     TAP_ACTIVE.store(false, Ordering::Release);
                     core.set_shortcut_error("");
                     std::thread::sleep(Duration::from_secs(2));
@@ -631,7 +630,7 @@ fn spawn_event_tap_loop(core: Arc<Core>, tx: mpsc::SyncSender<TapSignal>) {
                     // macOS doesn't say when the permission is taken away, so look up every second.
                     // `watch` does the asking: this thread hears every key and must never wait.
                     while CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0) == K_CF_RUN_LOOP_RUN_TIMED_OUT
-                        && super::permissions::keys_allowed()
+                        && super::permissions::hears()
                     {}
                     // This also takes it off the run loop, so nothing late can still use `ctx_ptr`.
                     CGEventTapEnable(tap, false);
