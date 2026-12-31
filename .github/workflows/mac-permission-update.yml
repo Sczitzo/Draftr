@@ -19,4 +19,4 @@ jobs:
           gh run download 52907466781 -n Draftr-macos-arm64-dmg -D new
           shasum -a 256 old.dmg new/*.dmg
           sw_vers -productVersion
-      - run: python3 -u tools/macos/permission_update_check.py old.dmg new/Draftr-macos-arm64.dmg
+      - run: python3 -u tools/macos/permission_probe.py
