@@ -1,22 +1,28 @@
-name: TEMPORARY Mac permission after an update
+name: TEMPORARY Mac permission check
 on:
   push:
     branches: [claude/busy-lovelace-hunh6m]
 permissions:
   contents: read
-  actions: read
 jobs:
   update:
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Get both builds
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: temporary-permission-check
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target/macos-whisper-src
+            target/macos-whisper-build
+          key: macos-arm64-whisper-v1.9.6-${{ hashFiles('tools/macos/CMakeLists.txt', 'tools/macos/whisper_worker.cpp') }}
+      - run: bash scripts/build-mac.sh > build.log 2>&1 || (tail -60 build.log; exit 1)
+      - run: |
           curl -fsSL -o old.dmg https://github.com/Sczitzo/Draftr/releases/download/v1.31.2/Draftr-v1.31.2-macos-arm64.dmg
-          gh run download 52907466781 -n Draftr-macos-arm64-dmg -D new
-          shasum -a 256 old.dmg new/*.dmg
+          shasum -a 256 old.dmg dist/Draftr-macos-arm64.dmg
           sw_vers -productVersion
-      - run: python3 -u tools/macos/permission_probe.py
+          python3 -u tools/macos/permission_update_check.py old.dmg dist/Draftr-macos-arm64.dmg

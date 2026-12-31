@@ -99,37 +99,64 @@ app.DATA.mkdir(parents=True, exist_ok=True)
 
 LISTEN, POST = "kTCCServiceListenEvent", "kTCCServicePostEvent"
 OLD, NEW = RULES["the old build"][1], RULES["the new build"][1]
+(shots / "taps.swift").write_text('''import CoreGraphics
+var n: UInt32 = 0
+CGGetEventTapList(0, nil, &n)
+var list = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(n))
+CGGetEventTapList(n, &list, &n)
+let pid = Int32(CommandLine.arguments[1])!
+print(list.prefix(Int(n)).filter { $0.tappingProcess == pid && $0.enabled }.count)
+''')
+TAPS = shots / "taps"
+app.run("swiftc", shots / "taps.swift", "-o", TAPS, timeout=180)
+asks = lambda: [w for w in ("universalAccessAuthWarn", "UserNotificationCenter") if sh("pgrep", "-x", w).returncode == 0]
 
 
-def rows():
-    print("   all entries:", sh("sudo", "sqlite3", SYSTEM, f"SELECT service, auth_value, auth_reason, length(csreq) FROM access WHERE client='{APP_ID}'").stdout.split())
+def permissions(**want):
+    text = f"DELETE FROM access WHERE client='{APP_ID}';"
+    for name, (value, rule) in want.items():
+        text += ("INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,indirect_object_identifier_type,"
+                 f"indirect_object_identifier,flags,last_modified) VALUES ('{dict(keys=KEYS, hear=LISTEN, press=POST)[name]}','{APP_ID}',0,{value},4,1,X'{rule}',0,'UNUSED',0,{int(time.time())});")
+    subprocess.run(["sudo", "sqlite3", str(SYSTEM), text], check=True)
+    answer(MIC, 2, None)
+    subprocess.run(["sudo", "killall", "tccd"]); time.sleep(1)
 
 
-def case(name, *others):
-    for service in (LISTEN, POST):
-        subprocess.run(["sudo", "sqlite3", str(SYSTEM), f"DELETE FROM access WHERE service='{service}' AND client='{APP_ID}'"], check=True)
-    for service, value, rule in others:
-        answer(service, value, rule)
-    allow(STATE.get(name, NEW))
-    since = time.strftime("%Y-%m-%d %H:%M:%S")
-    subprocess.run(["open", str(app.APP)]); time.sleep(8); look(name); rows()
-    lines = sh("log", "show", "--start", since, "--info", "--debug", "--style", "compact", "--predicate", 'process == "tccd"').stdout.splitlines()
-    ids = {m for l in lines if APP_ID in l for m in re.findall(r"msgID=([0-9.]+)", l)}
-    mine = [l for l in lines if APP_ID in l or any(f"msgID={m}" in l for m in ids)]
-    mine = [l.split("[com.apple.TCC:", 1)[-1] for l in mine if re.search("Accessibility|ListenEvent|PostEvent|RESULT|requirement", l)]
-    print(f"   {len(lines)} lines, {len(mine)} about Draftr")
-    for line in list(dict.fromkeys(mine))[:16]:
-        print("   log:", line[:300])
-    stop()
+def see(name, wait=7):
+    time.sleep(wait)
+    pid = app.running()
+    code = subprocess.run([str(app.APP / "Contents/MacOS/draftr"), "--look-up-keys"]).returncode
+    print(f"== {name}\n   running {len(pid)}, listeners {sh(TAPS, pid[0]).stdout.strip() if pid else '-'}, macOS asks {asks()}")
+    subprocess.run(["screencapture", "-x", str(shots / f"{name}.png")], timeout=60)
+    for w in asks():
+        subprocess.run(["killall", w])
 
 
-import re
-STATE = {"b-permission-of-the-old-build": OLD}
-case("a-right-permission")
-case("b-permission-of-the-old-build")
-case("c-input-monitoring-off", (LISTEN, 0, NEW))
-case("d-input-monitoring-of-the-old-build", (LISTEN, 2, OLD))
-case("e-posting-off", (POST, 0, NEW))
+def settings(**more):
+    (app.DATA / "settings.json").write_text(json.dumps(dict(dict(first_launch_pending=False, privacy_notice_pending=False,
+        speech_setup_declined=True, mode_chosen=True, last_seen_version="1.31.2"), **more)))
+
+
+go = lambda: subprocess.run(["open", str(app.APP)], check=True)
+good, stale, off = (2, NEW), (2, OLD), (0, NEW)
+permissions(keys=stale, hear=stale); go(); see("1-after-an-update-both-old")
+permissions(keys=good, hear=stale); see("2-first-page-fixed-while-open")
+permissions(keys=good, hear=good); see("3-second-page-fixed-while-open")
+app.run("sudo", "tccutil", "reset", "All", APP_ID); see("4-both-taken-away-while-open"); stop()
+permissions(keys=good, hear=stale); go(); see("5-your-mac-at-start"); stop()
+permissions(keys=good); go(); see("6-only-the-first-page"); stop()
+permissions(hear=good); go(); see("7-only-hearing"); stop()
+settings(first_launch_pending=True, privacy_notice_pending=True)
+permissions(); go(); see("8-first-launch-before-consent"); stop()
+settings()
+permissions(); go(); see("9-nothing-yet"); stop()
+subprocess.run(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"]); time.sleep(6)
+subprocess.run(["screencapture", "-x", str(shots / "91-settings-page.png")])
+begin = time.time()
+for _ in range(20):
+    subprocess.run([str(app.APP / "Contents/MacOS/draftr"), "--look-up-keys"])
+used = __import__("resource").getrusage(__import__("resource").RUSAGE_CHILDREN)
+print(f"one look-up takes {(time.time() - begin) * 50:.0f} ms")
 
 for picture in sorted(shots.glob("*.png")):
     small = picture.with_suffix(".jpg")
