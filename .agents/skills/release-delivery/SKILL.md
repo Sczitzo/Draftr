@@ -36,6 +36,7 @@ Work on a new branch from `main`, not on the checked-out tag. The tag itself kee
 ## 5. Publish & Verify GitHub Release + About
 - Finish the draft's title and text with `gh release edit vX.Y.Z --title ... --notes-file ...`. Keep the checksum table and the line that names GitHub's run.
 - Confirm explicit owner approval before publishing. Verify `git config user.email` and `git log --format="%ae|%ce" origin/main..HEAD` all use `46541128+Sczitzo@users.noreply.github.com`. The README changes from step 4 come after the tag, because they need the size and checksum of GitHub's ZIP. Merge them, run `py tools/release_files.py check vX.Y.Z`, and only if it passes publish right away with `gh release edit vX.Y.Z --draft=false --latest --verify-tag`.
+- Add the Mac download: start the **Mac package** workflow on `main` with the new tag. It builds that tag, checks that the app opens over v1.24.1 with its data, and only then adds `Draftr-vX.Y.Z-macos-arm64.dmg` to the published release. Without it, **Open Releases** in the Mac app leads to a page with only Windows files.
 - Verify the public ZIP **once** via `python -I -B "G:\Apps\Listen\.ai-context\downloads\fetch_zip.py" vX.Y.Z --by <tool> --output "<fresh.zip>"` (never bypass with a direct ZIP download or record a duplicate receipt), verify the public `update-manifest.json` Ed25519 signature, and update GitHub About (`gh repo edit --description`).
 
 ## 6. Sync & Verify `gh-pages` Website

@@ -94,3 +94,15 @@ jobs:
           name: Draftr-macos-arm64-dmg
           path: dist/Draftr-macos-arm64.dmg
           if-no-files-found: error
+
+      - name: Check that the packaged app opens, upgrades and understands speech
+        run: python3 tools/macos/try_packaged_app.py dist/Draftr-macos-arm64.dmg --shots mac-shots
+
+      - name: Save the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Draftr-macos-screenshots
+          path: mac-shots
+          if-no-files-found: ignore
+          retention-days: 7
