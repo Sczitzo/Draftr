@@ -37,6 +37,8 @@ fn a_missing_permission_is_clear_in_every_look_and_window() {
         for window in WINDOWS {
             for (name, title, buttons) in [
                 ("keys", "Your talk key and pasting are off", &["Open System Settings", "Ask again", "Steps", "Not now"][..]),
+                ("hearing", "Your talk key is off", &["Open System Settings", "Ask again", "Steps", "Not now"]),
+                ("pasting", "Pasting is off", &["Open System Settings", "Ask again", "Steps", "Not now"]),
                 ("mic", "The microphone is off for Draftr", &["Open microphone settings", "Steps", "Not now"]),
                 ("ask", "Draftr needs your microphone", &["Allow microphone", "Not now"]),
                 ("blocked", "This Mac blocks the microphone", &["Not now"]),
@@ -52,7 +54,7 @@ fn a_missing_permission_is_clear_in_every_look_and_window() {
                     assert!(place.bottom() < window.3 && place.right() < window.2, "{at}: {button} is off the screen");
                 }
                 // macOS shows the microphone question once, so nothing may promise it again.
-                assert_eq!(seen.named.iter().any(|(n, _)| n == "Ask again"), name == "keys", "{at}");
+                assert_eq!(seen.named.iter().any(|(n, _)| n == "Ask again"), ["keys", "hearing", "pasting"].contains(&name), "{at}");
             }
         }
     }
@@ -102,9 +104,51 @@ fn each_button_leads_to_the_next_step() {
     assert!(stage.run(&mut app, vec![]).says(steps), "the steps stay readable next to System Settings");
 
     // Allowed in System Settings while Draftr is open: the message goes away by itself.
-    app.permissions_are(Access { mic: Mic::Allowed, keys: true });
+    app.permissions_are(Access { mic: Mic::Allowed, hear: true, press: true });
     let seen = stage.run(&mut app, vec![]);
     assert!(!seen.says("Your talk key and pasting are off") && !seen.says("Key off"));
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+/// After an update, macOS can keep an old answer on two pages. Fixing the first has to lead to the
+/// second, by name. Draftr used to go on pointing at the page that was already right.
+#[test]
+fn the_message_moves_on_to_the_second_page() {
+    for look in LOOKS {
+        let (path, mut app) = mac("permissions-second", permissions::demo("keys"));
+        let stage = Stage::at(&mut app, look, SMALL, Page::Dictate);
+        // Lines can break inside a page's name.
+        let all = |seen: &super::look_home_tests::Seen| seen.texts.iter().flat_map(|(t, _)| t.split_whitespace()).collect::<Vec<_>>().join(" ");
+        let first = all(&stage.run(&mut app, vec![]));
+        assert!(first.contains("System & App Protection Override") && !first.contains("Input Monitoring"), "{look:?}: {first}");
+
+        app.permissions_are(Access { mic: Mic::Allowed, hear: false, press: true });
+        let second = all(&stage.run(&mut app, vec![]));
+        assert!(second.contains("Input Monitoring") && !second.contains("System & App Protection Override"), "{look:?}: {second}");
+        press(&stage, &mut app, "Open System Settings");
+        assert!(stage.run(&mut app, vec![]).says("even if its switch is on"), "{look:?}");
+        press(&stage, &mut app, "Ask again");
+        assert_eq!(state(&app).asked, Some(Need::Hearing), "{look:?}");
+        let steps = stage.run(&mut app, vec![]);
+        assert!(steps.says("If no question appeared") && steps.says("even if its switch is on"), "{look:?}");
+        assert!(steps.cut.is_empty(), "{look:?}: {:?}", steps.cut);
+
+        app.permissions_are(Access { mic: Mic::Allowed, hear: true, press: true });
+        let done = stage.run(&mut app, vec![]);
+        assert!(!done.says("Input Monitoring") && !done.says("talk key is off") && !done.says("Key off"), "{look:?}");
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+}
+
+#[test]
+fn only_a_deaf_talk_key_is_called_off() {
+    let (path, mut app) = mac("permissions-half", None);
+    for (name, off) in [("keys", true), ("hearing", true), ("pasting", false), ("fine", false)] {
+        app.dictate_ui.permissions = permissions::demo(name);
+        assert_eq!(app.dictate_ui.keys_off(), off, "{name}");
+    }
     drop(app);
     close_policy_tests::remove_test_profile(&path);
 }
@@ -122,7 +166,7 @@ fn a_blocked_microphone_never_starts_a_recording() {
         assert_eq!(state(&app).asked, asked, "{name}");
 
         // With the answer in, it starts.
-        app.permissions_are(Access { mic: Mic::Allowed, keys: false });
+        app.permissions_are(Access { mic: Mic::Allowed, hear: false, press: false });
         app.mics = vec!["Built-in".into()];
         app.handle_actions(&ctx, vec![UiAction::StartDictation]);
         assert!(app.dictate_ui.active_drawer == HomeDrawer::VoiceTest, "{name}");
@@ -135,12 +179,12 @@ fn a_blocked_microphone_never_starts_a_recording() {
 fn an_answer_clears_the_error_it_caused() {
     // A no counts too: "Choose Allow" next to "macOS won't ask again" would contradict itself.
     for (before, answer) in [(Mic::Denied, Mic::Allowed), (Mic::NotAsked, Mic::Denied), (Mic::NotAsked, Mic::Allowed)] {
-        let (path, mut app) = mac("permissions-error", Some(State::new(Access { mic: before, keys: true }, (27, 4))));
+        let (path, mut app) = mac("permissions-error", Some(State::new(Access { mic: before, hear: true, press: true }, (27, 4))));
         let error = format!("Couldn't start recording: {}.", permissions::mic_refusal(before).unwrap());
         app.core.shared.lock().unwrap().recording_error = error.clone();
         app.snap.recording_error = error.clone();
         app.mic_quiz.error = Some(error);
-        app.permissions_are(Access { mic: answer, keys: true });
+        app.permissions_are(Access { mic: answer, hear: true, press: true });
         assert!(app.snap.recording_error.is_empty() && app.mic_quiz.error.is_none(), "{before:?} {answer:?}");
         assert!(app.core.shared.lock().unwrap().recording_error.is_empty(), "{before:?} {answer:?}");
         drop(app);
@@ -214,10 +258,10 @@ fn not_now_lasts_and_any_change_takes_it_back() {
     assert!(!app.settings.permission_notice_hidden);
 
     app.handle_actions(&ctx, vec![UiAction::HidePermissionNotice]);
-    app.permissions_are(Access { mic: Mic::Allowed, keys: true });
+    app.permissions_are(Access { mic: Mic::Allowed, hear: true, press: true });
     assert!(!app.settings.permission_notice_hidden);
     // Taken away later, for example by an update: the full message is back.
-    app.permissions_are(Access { mic: Mic::Allowed, keys: false });
+    app.permissions_are(Access { mic: Mic::Allowed, hear: false, press: false });
     let stage = Stage::at(&mut app, Look::Original, SMALL, Page::Dictate);
     assert!(stage.run(&mut app, vec![]).named.iter().any(|(n, _)| n == "Open System Settings"));
     drop(app);
@@ -256,6 +300,13 @@ fn why_the_talk_key_is_off_reaches_the_screen() {
         let stage = Stage::at(&mut app, look, SMALL, Page::Dictate);
         assert!(stage.run(&mut app, vec![]).says("Your talk key is paused"), "{look:?}");
     }
+    // Pasting can be off at the same time, and both have to show.
+    app.dictate_ui.permissions = permissions::demo("pasting");
+    for look in LOOKS {
+        let stage = Stage::at(&mut app, look, SMALL, Page::Dictate);
+        let seen = stage.run(&mut app, vec![]);
+        assert!(seen.says("Pasting is off") && seen.says("Your talk key is paused"), "{look:?}");
+    }
     // Windows has its own words for these.
     app.dictate_ui.permissions = None;
     app.dictate_ui.key_trouble.clear();
@@ -280,6 +331,20 @@ fn settings_shows_every_permission_with_a_way_to_change_it() {
         press(&stage, &mut app, "Ask again");
         assert_eq!(state(&app).asked, Some(Need::Keys), "{window:?}");
         assert!(stage.run(&mut app, vec![]).says("Choose Override System Protections"), "{window:?}");
+    }
+    // Each half has its own row once macOS answers differently for the two.
+    for (name, off, page, steps) in [
+        ("hearing", Need::Hearing, "Off. macOS calls this Input Monitoring", "even if its switch is on"),
+        ("pasting", Need::Keys, "Off. macOS calls this System & App Protection Override", "Choose Override System Protections"),
+    ] {
+        app.dictate_ui.permissions = permissions::demo(name);
+        let stage = Stage::at(&mut app, Look::Original, SMALL, Page::Settings);
+        let seen = stage.run(&mut app, vec![]);
+        assert!(seen.says("Talk key") && seen.says("Pasting") && !seen.says("Talk key and pasting"), "{name}");
+        assert!(seen.says(page), "{name}: {page}");
+        press(&stage, &mut app, "Ask again");
+        assert_eq!(state(&app).asked, Some(off), "{name}");
+        assert!(stage.run(&mut app, vec![]).says(steps), "{name}: {steps}");
     }
     // Each row's button explains that row, even while the microphone is missing too.
     for name in ["mic", "ask", "blocked"] {
@@ -391,11 +456,11 @@ fn the_message_works_from_the_keyboard() {
 fn draftr_looks_for_microphones_only_once_they_are_allowed() {
     let look = || vec!["Desk".to_owned()];
     for mic in [Mic::NotAsked, Mic::Denied, Mic::Restricted] {
-        let state = State::new(Access { mic, keys: true }, (27, 4));
+        let state = State::new(Access { mic, hear: true, press: true }, (27, 4));
         let found = super::list_mics(false, Some(state), || panic!("looked while {mic:?}"));
         assert!(found.is_empty(), "{mic:?}");
     }
-    let allowed = State::new(Access { mic: Mic::Allowed, keys: false }, (27, 4));
+    let allowed = State::new(Access { mic: Mic::Allowed, hear: false, press: false }, (27, 4));
     assert_eq!(super::list_mics(false, Some(allowed), look), ["Desk"]);
     // Windows has no such question.
     assert_eq!(super::list_mics(false, None, look), ["Desk"]);

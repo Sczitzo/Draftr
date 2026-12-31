@@ -19,7 +19,7 @@ pub(crate) fn fill(p: &Palette) -> Color32 {
 
 /// The card above everything else on the Talk page. True when it drew something.
 /// "Not now" shrinks it to one line, so a missing permission is never invisible.
-/// `key_trouble` is why the talk key is off although macOS allows it.
+/// `key_trouble` is why the talk key is off although macOS allows it. It can come with "Pasting is off".
 pub(crate) fn card(ui: &mut Ui, p: &Palette, state: &State, key_trouble: &str, actions: &mut Vec<UiAction>) -> bool {
     let notice = permissions::notice(state);
     if notice.is_none() && key_trouble.trim().is_empty() {
@@ -54,6 +54,10 @@ pub(crate) fn card(ui: &mut Ui, p: &Palette, state: &State, key_trouble: &str, a
             ui.add(egui::Label::new(RichText::new(notice.title).font(FontId::new(15.0, FontFamily::Name("semibold".into()))).color(words)).wrap());
             ui.add_space(2.0);
             line(ui, &notice.says);
+            if state.access.hear && !state.mic_off() && !key_trouble.trim().is_empty() {
+                ui.add_space(3.0);
+                line(ui, key_trouble.trim());
+            }
             let has_steps = !notice.steps.is_empty();
             let open_steps = state.steps == Some(notice.need);
             if has_steps && open_steps {
@@ -115,14 +119,24 @@ pub(crate) fn rows(state: &State, dictation_only: bool) -> Vec<Row> {
             ask: (mic == Mic::NotAsked).then_some("Allow"),
             open: matches!(mic, Mic::Allowed | Mic::Denied),
         },
-        Row {
-            need: Need::Keys,
-            name: "Talk key and pasting",
-            now: format!("{}. macOS calls this {}", if state.access.keys { "Allowed" } else { "Off" }, permissions::page(Need::Keys, state.macos)),
-            ask: (!state.access.keys).then_some("Ask again"),
-            open: true,
-        },
     ];
+    let mut key_row = |need, name, on| {
+        rows.push(Row {
+            need,
+            name,
+            now: format!("{}. macOS calls this {}", if on { "Allowed" } else { "Off" }, permissions::page(need, state.macos)),
+            ask: (!on).then_some("Ask again"),
+            open: true,
+        });
+    };
+    let access = state.access;
+    if access.hear == access.press {
+        key_row(Need::Keys, "Talk key and pasting", access.press);
+    } else {
+        // Two pages in System Settings decide this, and only one of them is right.
+        key_row(Need::Keys, "Pasting", access.press);
+        key_row(Need::Hearing, "Talk key", access.hear);
+    }
     if !dictation_only {
         let words = permissions::about(Need::MeetingSound, state);
         rows.push(Row { need: Need::MeetingSound, name: words.title, now: words.says, ask: None, open: true });
@@ -135,7 +149,7 @@ pub(crate) fn next_steps(state: &State) -> Option<permissions::Notice> {
     let need = state.steps?;
     let missing = match need {
         Need::Mic => state.mic_off(),
-        Need::Keys => !state.access.keys,
+        Need::Keys | Need::Hearing => state.access.keys_missing() == Some(need),
         Need::MeetingSound => false,
     };
     missing.then(|| permissions::about(need, state))

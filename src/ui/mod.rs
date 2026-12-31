@@ -765,9 +765,9 @@ impl DictateUiState {
         self.permissions.is_some_and(|s| s.mic_off())
     }
 
-    /// macOS doesn't let Draftr notice the talk key or paste.
+    /// macOS doesn't let Draftr notice the talk key.
     pub fn keys_off(&self) -> bool {
-        self.permissions.is_some_and(|s| !s.access.keys)
+        self.permissions.is_some_and(|s| !s.access.hear)
     }
 }
 
