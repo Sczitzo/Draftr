@@ -75,6 +75,8 @@ export DRAFTR_KEY_PASSWORD
 "$openssl" base64 -d -A -in "$certificate" -out "$work/check.p12"
 number="$("$openssl" pkcs12 -in "$work/check.p12" -nokeys -passin env:DRAFTR_KEY_PASSWORD 2>/dev/null \
     | "$openssl" x509 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')"
+# Gone before this waits for anybody, because closing the window can skip the clean-up.
+rm -rf "$work"
 
 if [[ $# -eq 0 ]]; then
     copy_for_github 1 "$certificate"
