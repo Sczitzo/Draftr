@@ -1,0 +1,77 @@
+# Temporary, removed before merging. Made from the steps in windows-package.yml. It can't write to the repository.
+name: Rehearsal of the release handover
+'on':
+  push:
+    branches:
+    - claude/gracious-mccarthy-7xonr6
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.checksums.outputs.sha256 }}
+    steps:
+    - name: Make stand-in files
+      shell: bash
+      run: 'mkdir dist
+
+        cd dist
+
+        for f in Draftr-v9.9.9-windows-x64.zip Draftr-v9.9.9-windows-x64-small.zip Draftr.exe draftr-cli.exe release-notes.md; do head -c 300000 /dev/urandom > "$f"; done
+
+        '
+    - name: Note the checksums for the draft release
+      id: checksums
+      shell: bash
+      working-directory: dist
+      run: "{ echo 'sha256<<END'\n  sha256sum Draftr-v*-windows-x64.zip Draftr-v*-windows-x64-small.zip Draftr.exe draftr-cli.exe release-notes.md\n  echo END\n} | tee -a \"$GITHUB_OUTPUT\"\n"
+    - name: Save the release files
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: Draftr-release-files
+        path: 'dist/Draftr-v*-windows-x64.zip
+
+          dist/Draftr-v*-windows-x64-small.zip
+
+          dist/Draftr.exe
+
+          dist/draftr-cli.exe
+
+          dist/release-notes.md
+
+          '
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+  draft-release:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - name: Get the release files
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: Draftr-release-files
+        path: files
+    - name: Check that they are the files that were packed
+      working-directory: files
+      env:
+        SHA256: ${{ needs.package.outputs.sha256 }}
+      run: sha256sum --check --strict <<< "$SHA256"
+    - name: Show the folder
+      run: 'find files -type f | sort
+
+        [ "$(find files -type f | wc -l)" = 5 ]
+
+        '
+    - name: A changed file has to be refused
+      working-directory: files
+      env:
+        SHA256: ${{ needs.package.outputs.sha256 }}
+      run: 'echo x >> Draftr.exe
+
+        if sha256sum --check --strict <<< "$SHA256"; then echo ''::error::It was accepted''; exit 1; fi
+
+        '
