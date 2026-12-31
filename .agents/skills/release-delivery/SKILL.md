@@ -36,7 +36,7 @@ Work on a new branch from `main`, not on the checked-out tag. The tag itself kee
 ## 5. Publish & Verify GitHub Release + About
 - Finish the draft's title and text with `gh release edit vX.Y.Z --title ... --notes-file ...`. Keep the checksum table and the line that names GitHub's run.
 - Confirm explicit owner approval before publishing. Verify `git config user.email` and `git log --format="%ae|%ce" origin/main..HEAD` all use `46541128+Sczitzo@users.noreply.github.com`. The README changes from step 4 come after the tag, because they need the size and checksum of GitHub's ZIP. Merge them, run `py tools/release_files.py check vX.Y.Z`, and only if it passes publish right away with `gh release edit vX.Y.Z --draft=false --latest --verify-tag`.
-- Add the Mac download: start the **Mac package** workflow on `main` with the new tag. It builds that tag, checks that the app opens over v1.24.1 with its data, and only then adds `Draftr-vX.Y.Z-macos-arm64.dmg` to the published release. Without it, **Open Releases** in the Mac app leads to a page with only Windows files.
+- Add the Mac download: start the **Mac package** workflow on `main` with the new tag. It builds that tag, signs it (see "Mac signature" below), checks that the app opens over v1.24.1 with its data, and only then adds `Draftr-vX.Y.Z-macos-arm64.dmg` to the published release. Without it, **Open Releases** in the Mac app leads to a page with only Windows files.
 - Verify the public ZIP **once** via `python -I -B "G:\Apps\Listen\.ai-context\downloads\fetch_zip.py" vX.Y.Z --by <tool> --output "<fresh.zip>"` (never bypass with a direct ZIP download or record a duplicate receipt), verify the public `update-manifest.json` Ed25519 signature, and update GitHub About (`gh repo edit --description`).
 
 ## 6. Sync & Verify `gh-pages` Website
@@ -52,3 +52,12 @@ Work on a new branch from `main`, not on the checked-out tag. The tag itself kee
 - Run `py tools/sync_release_surfaces.py reddit-brief --main-root . --dist dist\release-vX.Y.Z`.
 - Present exact **Before** and **After** drafts for each watched post in `.ai-context/REDDIT-FEEDBACK.md` (keeping benchmark version labels tied to the measured build; use a short owner update comment if Reddit locks body edits on link/image posts).
 - **STOP and wait for explicit owner `"yes"`** before posting or editing Reddit. Never bypass Reddit anti-bot or CAPTCHA gates.
+
+## Mac signature
+macOS ties the talk key and paste permissions to who signed the app. Without a key, every version is a new app to macOS and people have to allow it again on two settings pages.
+- **Where the key is:** only in the `mac-signing` environment on GitHub (`MAC_SIGN_CERTIFICATE`, `MAC_SIGN_PASSWORD`), limited to `main`, and in the owner's password manager. The owner makes it with `scripts/make-mac-signing-key.sh`. Never ask for either value, and never put them in chat, logs or files.
+- **Which key it is:** `tools/macos/signer.sha1` holds the certificate's public number. A release stops without that file, without the key, or with another key. The first test version prints the number.
+- **Test version:** start **Mac package** on `main` with an empty tag. The signed file stays in that run for 14 days and isn't published.
+- **First signed release:** replace the words about ad-hoc signing in `README.md`, `llms.txt` and the website, and say in the release text that people have to allow Draftr once more on both pages.
+- **If the key is lost or stolen:** make a new one, replace both secrets and `signer.sha1`, and tell people to allow Draftr again. A free key can't be cancelled.
+- **Decision (2026-12-31, owner):** start with a free key of our own and move to an Apple Developer ID (99 US dollars a year) later. Rejected: staying without a key, and a rule that only names the app or the certificate, which anybody could copy. Moving to Apple changes the rule once more.

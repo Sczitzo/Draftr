@@ -388,7 +388,7 @@ draftr/
 │   ├── bin/            # draftr_cli.rs (headless CLI) and draftr_sign.rs (Ed25519 release signer)
 │   ├── macos/          # Native AppKit NSPanel Lantern, CGEventTap hotkeys, NSPasteboard & CoreAudio
 │   └── ui/             # Native egui screens, Prompt Lab, Settings, and 8 WCAG AA-verified themes
-├── scripts/            # macOS arm64 packaging & local signing scripts (build-mac.sh, setup-mac-cert.sh)
+├── scripts/            # macOS arm64 packaging & local signing scripts (build-mac.sh, sign-mac.sh, make-mac-signing-key.sh, setup-mac-cert.sh)
 ├── examples/           # 3 self-contained PowerShell CLI & MCP automation examples
 ├── tools/              # Mechanics parity checker, macOS native helpers (tools/macos/), & benchmarks
 ├── docs/images/readme/ # v1.31.2 screenshots and earlier animated GIFs
